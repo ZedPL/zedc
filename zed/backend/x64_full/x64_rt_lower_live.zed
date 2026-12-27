@@ -1,0 +1,482 @@
+//! Pure-Zed (`PortCaps = []`) live x86-64 lowering bridge from Wave-0 `IR_RT_*` SSA IR opcodes onto
+//! `x64_rt_intrinsics.zed` machine-code emission, plus Wave-0 `IR_RT_*` operand/immediate validator.
+//!
+//! Marshals register-allocated, spilled (`[rbp - off]`), and elided `IR_CONST_I64` operands cycle-safely into
+//! Linux x86-64 `syscall`, `lock xadd`, `lock cmpxchg`, `rep movsb`/`stosb`, `rdtsc`, `fs:[0]`, probed
+//! `stack_alloca`, and typed raw loads/stores while preserving live caller-saved pool registers.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, append_ints, fits_i32, fits_u32, gi};
+import inst.{OP, REG, inst_mem, inst_ri, inst_rr, mk_inst};
+import ir.{
+    IR,
+    IrFunc,
+    RegAllocPlan,
+    TY,
+    ir_is_rt_op,
+    ir_op_valid,
+    ir_produces_val,
+    ir_uses_a0,
+    ir_uses_a1,
+    ir_uses_a2,
+};
+import par_copy.{emit1, emit_par_copy, load_gpr, store_gpr, vreg_loc_id};
+import x64_abi_consts.{ABI};
+import x64_rt_intrinsics.{
+    X64CasMode,
+    X64RtErr,
+    X64RtScalarTy,
+    x64_lower_rt_atomic_cas,
+    x64_lower_rt_atomic_fetch_add,
+    x64_lower_rt_load,
+    x64_lower_rt_memcpy,
+    x64_lower_rt_memmove,
+    x64_lower_rt_memset,
+    x64_lower_rt_pause,
+    x64_lower_rt_rdtsc,
+    x64_lower_rt_stack_alloca,
+    x64_lower_rt_store,
+    x64_lower_rt_syscall6,
+    x64_lower_rt_tls_base,
+    x64_rt_check_caller,
+};
+
+/// Canonical authorized prelude caller paths used during live backend `IR_RT_*` lowering.
+RT_LIVE_CALLER_CORE = "zed/prelude/rt_core/rt_live_lower.zed";
+
+RT_LIVE_CALLER_OS = "zed/prelude/rt_os/os_live_lower.zed";
+
+local SYSCALL_STAGE_REGS = [REG[#rax], REG[#rdi], REG[#rsi], REG[#rdx], REG[#rcx], REG[#r8], REG[#r9]];
+
+local SYSCALL_SAVE_REGS = [REG[#rdi], REG[#rsi], REG[#r8], REG[#r9]];
+
+local MEM_SAVE_REGS = [REG[#rdi], REG[#rsi]];
+
+// --- 1. Wave-0 `IR_RT_*` Validation & Memory/Cryptosafe Predicates ---
+
+/// Returns `true` iff Wave-0 `IR_RT_*` opcode [op] writes memory.
+ir_rt_is_mem_write(op: int) -> bool = op >= IR[#rt_store_u8] && op <= IR[#rt_store_u64]
+    || op >= IR[#rt_atomic_fetch_add] && op <= IR[#rt_memset];
+
+/// Returns `true` iff Wave-0 `IR_RT_*` opcode [op] reads memory or performs a syscall.
+ir_rt_is_mem_read(op: int) -> bool = op >= IR[#rt_load_u8] && op <= IR[#rt_load_u64]
+    || op >= IR[#rt_syscall6] && op <= IR[#rt_memset];
+
+/// Returns `true` iff Wave-0 `IR_RT_*` opcode [op] takes a pointer address in `a0`.
+ir_rt_is_mem_addr_op(op: int) -> bool = op >= IR[#rt_load_u8] && op <= IR[#rt_store_u64]
+    || op >= IR[#rt_atomic_fetch_add] && op <= IR[#rt_memset];
+
+/// Returns `true` iff Wave-0 `IR_RT_*` opcode [op] is forbidden inside `@cryptosafe` functions.
+ir_rt_cs_forbidden(op: int) -> bool = op == IR[#rt_syscall6]
+    || op == IR[#rt_rdtsc]
+    || op == IR[#rt_stack_alloca];
+
+local dom_ok(tin: [int], tout: [int], ub: int, ib: int) -> bool = gi(tin, ub, 1) <= gi(tin, ib, 0)
+    && gi(tout, ib, 1) <= gi(tout, ub, 0);
+
+local rt_gpr_ok(fn: IrFunc, vb: [int], tin: [int], tout: [int], i: int, ib: int, u: int) -> bool {
+    (opu, ubu) = (gi(fn.ops, u, -1), gi(vb, u, -1));
+    u >= 0
+        && u < i
+        && ir_op_valid(opu)
+        && ir_produces_val(opu)
+        && gi(fn.types, u, -1) != TY[#f64]
+        && ubu >= 0
+        && (ubu == ib || dom_ok(tin, tout, ubu, ib))
+}
+
+/// Validates header, register-class, SSA dominance, arg count, and immediate bounds for `IR_RT_*` op [i].
+ir_validate_rt_op(
+    fn: IrFunc,
+    vb: [int],
+    tin: [int],
+    tout: [int],
+    i: int,
+    op: int,
+    ty: int,
+    sec: int,
+    ib: int,
+) -> bool {
+    (u0, u1, u2, im) = (gi(fn.a0, i, -1), gi(fn.a1, i, -1), gi(fn.a2, i, -1), gi(fn.imm, i, 0));
+    base_ok = ir_is_rt_op(op)
+        && ty >= 0
+        && ty <= 2
+        && ty != TY[#f64]
+        && (sec == 0 || sec == 1)
+        && ib >= 0
+        && (!ir_uses_a0(op) || rt_gpr_ok(fn, vb, tin, tout, i, ib, u0))
+        && (!ir_uses_a1(op) || rt_gpr_ok(fn, vb, tin, tout, i, ib, u1))
+        && (!ir_uses_a2(op) || rt_gpr_ok(fn, vb, tin, tout, i, ib, u2));
+    if !base_ok { false } else if op <= IR[#rt_store_u64] { fits_i32(im) } else if op == IR[#rt_syscall6] {
+        im == 0
+            && u1 >= 0
+            && u2 >= 0
+            && u2 <= ABI[#sysv_gpr_arg_max]
+            && u1 + u2 <= fn.call_args.len
+            && loop k {
+                initial .ok = true;
+                while k < u2 && ok;
+                ok' = rt_gpr_ok(fn, vb, tin, tout, i, ib, gi(fn.call_args, u1 + k, -1));
+            }.ok
+    } else if op == IR[#rt_atomic_cas] || op == IR[#rt_rdtsc] || op == IR[#rt_tls_base] {
+        im == 0 || im == 1
+    } else if op == IR[#rt_stack_alloca] { im > 0 && fits_i32(im) } else { im == 0 }
+}
+
+// --- 2. Register, Spill, Elided-Constant & Caller-Saved Pool Preservation Helpers ---
+
+local emit_const_gpr_live(buf: [int], dst: int, im: int) -> [int] = if im == 0 {
+    emit1(buf, inst_rr(EXT_OP[#xor32_rr], dst, dst))
+} else if dst == REG[#rax] && fits_u32(im) {
+    emit1(buf, inst_ri(OP[#mov_eax_imm32], REG[#rax], im))
+} else if fits_i32(im) { emit1(buf, inst_ri(OP[#mov_ri32], dst, im)) } else {
+    emit1(buf, inst_ri(OP[#movabs], dst, im))
+};
+
+local check_src_vreg(fn: IrFunc, ra: RegAllocPlan, v: int) -> #ok | X64RtErr = if v < 0 || v >= fn.ops.len {
+    #invalidReg
+} else {
+    (r, sp) = (gi(ra.vreg_reg, v, -1), gi(ra.vreg_spill, v, -1));
+    if r >= 0 { if r <= ABI[#reg_max] && r != REG[#rsp] then #ok else #invalidReg } else if sp >= 0
+        || gi(fn.ops, v, -1) == IR[#const_i64] { #ok } else { #invalidReg }
+};
+
+local check_dst_vreg(ra: RegAllocPlan, i: int, forbid_rbp: bool) -> (int, bool) | X64RtErr {
+    r = gi(ra.vreg_reg, i, -1);
+    if r >= 0 {
+        if r > ABI[#reg_max] || r == REG[#rsp] || forbid_rbp && r == REG[#rbp] { #invalidReg } else {
+            (r, true)
+        }
+    } else { (REG[#rax], false) }
+}
+
+local load_vreg_gpr(buf: [int], fn: IrFunc, ra: RegAllocPlan, v: int, dst: int) -> [int] {
+    r = gi(ra.vreg_reg, v, -1);
+    if r >= 0 { if r == dst then buf else emit1(buf, inst_rr(OP[#mov_rr], dst, r)) } else if gi(
+        ra.vreg_spill,
+        v,
+        -1,
+    )
+        >= 0 { load_gpr(buf, ra, v, dst) } else { emit_const_gpr_live(buf, dst, gi(fn.imm, v, 0)) }
+}
+
+local vreg_or_tmp(buf: [int], fn: IrFunc, ra: RegAllocPlan, v: int, tmp: int) -> ([int], int) {
+    r = gi(ra.vreg_reg, v, -1);
+    if r >= 0 && r != REG[#rsp] then (buf, r) else (load_vreg_gpr(buf, fn, ra, v, tmp), tmp)
+}
+
+local finish_dst(buf: [int], ra: RegAllocPlan, i: int, src_reg: int, direct: bool) -> [int] = if direct {
+    buf
+} else if gi(ra.vreg_spill, i, -1) >= 0 { store_gpr(buf, ra, i, src_reg) } else { buf };
+
+local finish_rax_dst(buf: [int], ra: RegAllocPlan, i: int, r_dst: int, direct: bool) -> [int] = if direct {
+    if r_dst == REG[#rax] then buf else emit1(buf, inst_rr(OP[#mov_rr], r_dst, REG[#rax]))
+} else { finish_dst(buf, ra, i, REG[#rax], false) };
+
+local push_regs(buf: [int], regs: [int]) -> [int] = loop k {
+    initial .b = buf;
+    while k < regs.len;
+    b' = emit1(b, mk_inst(OP[#push_r], 0, gi(regs, k, 0), 0, 0, 0, 0, 0));
+}.b;
+
+local pop_regs_rev(buf: [int], regs: [int]) -> [int] = loop k {
+    initial .b = buf;
+    while k < regs.len;
+    b' = emit1(b, mk_inst(OP[#pop_r], gi(regs, regs.len - 1 - k, 0), 0, 0, 0, 0, 0, 0));
+}.b;
+
+/// Cycle-safely stages SSA vregs [vs] into target GPRs [dst_regs] (none of which may be `r10`/`r11`),
+/// handling resident registers, `[rbp - off]` spills, duplicate sources, and elided `IR_CONST_I64`s.
+local stage_vregs_to_regs(buf: [int], fn: IrFunc, ra: RegAllocPlan, dst_regs: [int], vs: [int]) -> [int]
+    | X64RtErr {
+    st = loop k {
+        initial .pd: [int] = [];
+        initial .ps: [int] = [];
+        initial .cd: [int] = [];
+        initial .cv: [int] = [];
+        initial .err: #ok | X64RtErr = #ok;
+        while k < dst_regs.len && k < vs.len && err is #ok;
+        (dr, v) = (gi(dst_regs, k, -1), gi(vs, k, -1));
+        match check_src_vreg(fn, ra, v) {
+            (e is X64RtErr) -> {
+                err' = e;
+            },
+            #ok -> if gi(ra.vreg_reg, v, -1) >= 0 || gi(ra.vreg_spill, v, -1) >= 0 {
+                pd*.push(dr);
+                ps*.push(vreg_loc_id(ra, v));
+            } else {
+                cd*.push(dr);
+                cv*.push(gi(fn.imm, v, 0));
+            },
+        };
+    };
+    match st.err {
+        (e is X64RtErr) -> e,
+        #ok -> {
+            b1 = emit_par_copy(buf, ra, st.pd, st.ps, false);
+            loop k {
+                initial .b = b1;
+                while k < st.cd.len;
+                b' = emit_const_gpr_live(b, gi(st.cd, k, 0), gi(st.cv, k, 0));
+            }.b
+        },
+    }
+}
+
+local append_rt(buf: [int], res: [int] | X64RtErr) -> [int] | X64RtErr = match res {
+    (e is X64RtErr) -> e,
+    seq -> append_ints(buf, seq),
+};
+
+// --- 3. Per-Opcode Live Machine-Code Lowering Dispatch ---
+
+local scalar_ty_of(op: int) -> X64RtScalarTy = if op == IR[#rt_load_u8] || op == IR[#rt_store_u8] {
+    #u8
+} else if op == IR[#rt_load_u16] || op == IR[#rt_store_u16] { #u16 } else if op == IR[#rt_load_u32]
+    || op == IR[#rt_store_u32] { #u32 } else { #u64 };
+
+local lower_rt_load_op(buf: [int], fn: IrFunc, ra: RegAllocPlan, i: int, op: int, caller: Utf8String) -> [int]
+    | X64RtErr {
+    (u0, im) = (gi(fn.a0, i, -1), gi(fn.imm, i, 0));
+    match check_src_vreg(fn, ra, u0) {
+        (e is X64RtErr) -> e,
+        #ok -> match check_dst_vreg(ra, i, false) {
+            (e is X64RtErr) -> e,
+            (r_dst, direct) -> {
+                (b0, r_base) = vreg_or_tmp(buf, fn, ra, u0, REG[#r10]);
+                match append_rt(b0, x64_lower_rt_load(caller, scalar_ty_of(op), r_dst, r_base, im)) {
+                    (e is X64RtErr) -> e,
+                    b1 -> finish_dst(b1, ra, i, r_dst, direct),
+                }
+            },
+        },
+    }
+}
+
+local lower_rt_store_op(
+    buf: [int],
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    i: int,
+    op: int,
+    caller: Utf8String,
+) -> [int] | X64RtErr {
+    (u0, u1, im) = (gi(fn.a0, i, -1), gi(fn.a1, i, -1), gi(fn.imm, i, 0));
+    match check_src_vreg(fn, ra, u0) {
+        (e is X64RtErr) -> e,
+        #ok -> match check_src_vreg(fn, ra, u1) {
+            (e is X64RtErr) -> e,
+            #ok -> {
+                (b0, r_base) = vreg_or_tmp(buf, fn, ra, u0, REG[#r10]);
+                (b1, r_val) = if u1 == u0 then (b0, r_base) else vreg_or_tmp(b0, fn, ra, u1, REG[#r11]);
+                append_rt(b1, x64_lower_rt_store(caller, scalar_ty_of(op), r_base, im, r_val))
+            },
+        },
+    }
+}
+
+local lower_rt_syscall6_op(buf: [int], fn: IrFunc, ra: RegAllocPlan, i: int, caller: Utf8String) -> [int]
+    | X64RtErr {
+    (nr_v, st, ln) = (gi(fn.a0, i, -1), gi(fn.a1, i, -1), gi(fn.a2, i, -1));
+    if ln < 0 || ln > ABI[#sysv_gpr_arg_max] || st < 0 || st + ln > fn.call_args.len { #badArgCount } else {
+        match check_dst_vreg(ra, i, false) {
+            (e is X64RtErr) -> e,
+            (r_dst, direct) -> {
+                vs = loop k {
+                    initial .xs = [nr_v];
+                    while k < ln;
+                    xs*.push(gi(fn.call_args, st + k, -1));
+                }.xs;
+                dsts = SYSCALL_STAGE_REGS.slice(0, 1 + ln);
+                arg_rs = SYSCALL_STAGE_REGS.slice(1, 1 + ln);
+                match stage_vregs_to_regs(push_regs(buf, SYSCALL_SAVE_REGS), fn, ra, dsts, vs) {
+                    (e is X64RtErr) -> e,
+                    b_st -> match append_rt(
+                        b_st,
+                        x64_lower_rt_syscall6(caller, #linuxX64, REG[#rax], arg_rs),
+                    ) {
+                        (e is X64RtErr) -> e,
+                        b_sys -> finish_rax_dst(pop_regs_rev(b_sys, SYSCALL_SAVE_REGS), ra, i, r_dst, direct),
+                    },
+                }
+            },
+        }
+    }
+}
+
+local lower_rt_atomic_body(
+    buf: [int],
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    i: int,
+    op: int,
+    r_dst: int,
+    direct: bool,
+    caller: Utf8String,
+) -> [int] | X64RtErr {
+    (u0, u1, u2, im) = (gi(fn.a0, i, -1), gi(fn.a1, i, -1), gi(fn.a2, i, -1), gi(fn.imm, i, 0));
+    (b0, r_ptr) = vreg_or_tmp(buf, fn, ra, u0, REG[#r10]);
+    if op == IR[#rt_atomic_fetch_add] {
+        (b1, r_del) = if u1 == u0 then (b0, r_ptr) else vreg_or_tmp(b0, fn, ra, u1, REG[#rcx]);
+        match append_rt(b1, x64_lower_rt_atomic_fetch_add(caller, r_ptr, r_del, r_dst)) {
+            (e is X64RtErr) -> e,
+            b2 -> finish_dst(b2, ra, i, r_dst, direct),
+        }
+    } else {
+        (b1, r_des) = if u2 == u0 then (b0, r_ptr) else vreg_or_tmp(b0, fn, ra, u2, REG[#r11]);
+        (b2, r_exp) = if u1 == u0 then (b1, r_ptr) else if u1 == u2 then (b1, r_des) else vreg_or_tmp(
+            b1,
+            fn,
+            ra,
+            u1,
+            REG[#rcx],
+        );
+        mode: X64CasMode = if im == 1 then #boolSuccess else #oldVal;
+        match append_rt(b2, x64_lower_rt_atomic_cas(caller, r_ptr, r_exp, r_des, r_dst, mode)) {
+            (e is X64RtErr) -> e,
+            b3 -> finish_dst(b3, ra, i, r_dst, direct),
+        }
+    }
+}
+
+local lower_rt_atomic_op(
+    buf: [int],
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    i: int,
+    op: int,
+    caller: Utf8String,
+) -> [int] | X64RtErr {
+    (u0, u1, u2) = (gi(fn.a0, i, -1), gi(fn.a1, i, -1), gi(fn.a2, i, -1));
+    match check_src_vreg(fn, ra, u0) {
+        (e is X64RtErr) -> e,
+        #ok -> match check_src_vreg(fn, ra, u1) {
+            (e is X64RtErr) -> e,
+            #ok -> match if op == IR[#rt_atomic_cas] then check_src_vreg(fn, ra, u2) else #ok {
+                (e is X64RtErr) -> e,
+                #ok -> match check_dst_vreg(ra, i, false) {
+                    (e is X64RtErr) -> e,
+                    (r_dst, direct) -> lower_rt_atomic_body(buf, fn, ra, i, op, r_dst, direct, caller),
+                },
+            },
+        },
+    }
+}
+
+local lower_rt_mem_bulk_op(
+    buf: [int],
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    i: int,
+    op: int,
+    caller: Utf8String,
+) -> [int] | X64RtErr {
+    (u0, u1, u2) = (gi(fn.a0, i, -1), gi(fn.a1, i, -1), gi(fn.a2, i, -1));
+    match check_dst_vreg(ra, i, false) {
+        (e is X64RtErr) -> e,
+        (r_dst, direct) -> {
+            is_set = op == IR[#rt_memset];
+            save_rs = if is_set then [REG[#rdi]] else MEM_SAVE_REGS;
+            stage_rs = if is_set then [REG[#rdi], REG[#rax], REG[#rcx]] else [
+                REG[#rdi],
+                REG[#rsi],
+                REG[#rcx],
+            ];
+            match stage_vregs_to_regs(push_regs(buf, save_rs), fn, ra, stage_rs, [u0, u1, u2]) {
+                (e is X64RtErr) -> e,
+                b_st -> {
+                    seq = if op == IR[#rt_memcpy] {
+                        x64_lower_rt_memcpy(caller, REG[#rdi], REG[#rsi], REG[#rcx])
+                    } else if op == IR[#rt_memmove] {
+                        x64_lower_rt_memmove(caller, REG[#rdi], REG[#rsi], REG[#rcx])
+                    } else { x64_lower_rt_memset(caller, REG[#rdi], REG[#rax], REG[#rcx]) };
+                    match append_rt(b_st, seq) {
+                        (e is X64RtErr) -> e,
+                        b_op -> finish_rax_dst(pop_regs_rev(b_op, save_rs), ra, i, r_dst, direct),
+                    }
+                },
+            }
+        },
+    }
+}
+
+local lower_rt_misc_op(buf: [int], fn: IrFunc, ra: RegAllocPlan, i: int, op: int, caller: Utf8String) -> [int]
+    | X64RtErr {
+    im = gi(fn.imm, i, 0);
+    if op == IR[#rt_pause] { append_rt(buf, x64_lower_rt_pause(caller)) } else if op == IR[#rt_stack_alloca] {
+        u0 = gi(fn.a0, i, -1);
+        match check_src_vreg(fn, ra, u0) {
+            (e is X64RtErr) -> e,
+            #ok -> match check_dst_vreg(ra, i, true) {
+                (e is X64RtErr) -> e,
+                (r_dst, direct) -> {
+                    (b0, r_sz) = vreg_or_tmp(buf, fn, ra, u0, REG[#rax]);
+                    match append_rt(b0, x64_lower_rt_stack_alloca(caller, r_dst, r_sz, im)) {
+                        (e is X64RtErr) -> e,
+                        b1 -> finish_dst(b1, ra, i, r_dst, direct),
+                    }
+                },
+            },
+        }
+    } else {
+        match check_dst_vreg(ra, i, false) {
+            (e is X64RtErr) -> e,
+            (r_dst, direct) -> {
+                seq = if op == IR[#rt_rdtsc] { x64_lower_rt_rdtsc(caller, r_dst, im != 0) } else {
+                    x64_lower_rt_tls_base(caller, #linuxX64, r_dst, im != 0)
+                };
+                match append_rt(buf, seq) { (e is X64RtErr) -> e, b1 -> finish_dst(b1, ra, i, r_dst, direct) }
+            },
+        }
+    }
+}
+
+/// Caller-gated live lowering of one Wave-0 `IR_RT_*` instruction [i] onto `x64_rt_intrinsics.zed`.
+x64_lower_rt_ir_op_checked(buf: [int], fn: IrFunc, ra: RegAllocPlan, i: int, caller: Utf8String) -> [int]
+    | X64RtErr = match x64_rt_check_caller(caller) {
+    (e is X64RtErr) -> e,
+    #ok -> {
+        op = gi(fn.ops, i, -1);
+        if op >= IR[#rt_load_u8] && op <= IR[#rt_load_u64] {
+            lower_rt_load_op(buf, fn, ra, i, op, caller)
+        } else if op >= IR[#rt_store_u8] && op <= IR[#rt_store_u64] {
+            lower_rt_store_op(buf, fn, ra, i, op, caller)
+        } else if op == IR[#rt_syscall6] { lower_rt_syscall6_op(buf, fn, ra, i, caller) } else if op
+            == IR[#rt_atomic_fetch_add]
+            || op == IR[#rt_atomic_cas] { lower_rt_atomic_op(buf, fn, ra, i, op, caller) } else if op
+            >= IR[#rt_memcpy]
+            && op <= IR[#rt_memset] { lower_rt_mem_bulk_op(buf, fn, ra, i, op, caller) } else if op
+            >= IR[#rt_pause]
+            && op <= IR[#rt_stack_alloca] { lower_rt_misc_op(buf, fn, ra, i, op, caller) } else {
+            #unknownIntrinsic
+        }
+    },
+};
+
+/// Live pipeline lowering entrypoint called by `x64_fast_lower.zed` for every Wave-0 `IR_RT_*` opcode.
+x64_lower_rt_ir_op(buf: [int], fn: IrFunc, ra: RegAllocPlan, i: int) -> [int] {
+    op = gi(fn.ops, i, -1);
+    caller = if op == IR[#rt_syscall6] || op == IR[#rt_rdtsc] || op == IR[#rt_tls_base] {
+        RT_LIVE_CALLER_OS
+    } else { RT_LIVE_CALLER_CORE };
+    match x64_lower_rt_ir_op_checked(buf, fn, ra, i, caller) {
+        (e is X64RtErr) -> buf.push(ABI[#invalid_opc_64]),
+        nb -> nb,
+    }
+}
+
+/// Returns `true` iff [fn] contains any dynamic `IR_RT_STACK_ALLOCA` instruction requiring `rbp` restore.
+x64_rt_fn_has_alloca(fn: IrFunc) -> bool = loop i {
+    initial .hit = false;
+    while i < fn.ops.len && !hit;
+    hit' = gi(fn.ops, i, -1) == IR[#rt_stack_alloca];
+}.hit;
+
+/// Restores `rsp` from `rbp` before standard epilogue teardown when [fn] uses `IR_RT_STACK_ALLOCA`.
+x64_rt_emit_alloca_rsp_restore(buf: [int], fn: IrFunc, ra: RegAllocPlan) -> [int] = if !x64_rt_fn_has_alloca(
+    fn,
+) { buf } else {
+    disp = -(ra.callee_count * ABI[#stack_slot_bytes] + ra.sub_rsp);
+    emit1(buf, inst_mem(OP[#lea_mem], REG[#rsp], REG[#rbp], disp))
+};
