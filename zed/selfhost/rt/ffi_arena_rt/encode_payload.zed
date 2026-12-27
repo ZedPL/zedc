@@ -12,6 +12,7 @@ import rt.ffi_arena_rt.codec.{
     arena_node_bytes,
     arena_u32_max,
     codec_int_at,
+    codec_int_set,
     push_u32_le,
     push_u64_le,
     u64_node_map_insert,
@@ -31,14 +32,73 @@ local ENC_KIND = {
 /// Worklist task for strictly iterative postorder DAG encoding.
 type EncTask = #visit(int, int) | #emitContainer(int, int, int, int, [int]);
 
+/// Chained hash index for O(1) amortized node deduplication during flat-arena encoding.
+struct NodeDedupIdx { heads: [int], nexts: [int], hashes: [int] }
+
 /// Mutable state threaded through the iterative flat-arena encoder.
 struct ArenaEncState {
     limits: FfiArenaLimits,
     memo: U64NodeMap,
+    dedup: NodeDedupIdx,
     nodes: [ArenaNode],
     payload: [int],
     unique_heap_nodes: int,
     shared_edges: int,
+}
+
+local alloc_neg1(n: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(-1);
+}.out;
+
+/// Creates an empty [NodeDedupIdx] with power-of-two bucket count `cap` (minimum 16).
+dedup_idx_new(cap: int) -> NodeDedupIdx {
+    c = if cap < 16 { 16 } else { cap };
+    NodeDedupIdx(heads: alloc_neg1(c), nexts: [], hashes: [])
+}
+
+local dedup_mix(h: int, v: int) -> int = bitAnd(bitXor(h, bitAnd(v, 0xFFFF_FFFF)) * 16777619, 0xFFFF_FFFF);
+
+local dedup_mix64(h: int, v: int) -> int = dedup_mix(dedup_mix(h, v), shr(v, 32));
+
+local hash_direct_node(node: ArenaNode) -> int {
+    h0 = dedup_mix(dedup_mix(dedup_mix(dedup_mix(2166136261, node.kind), node.flags), node.aux), node.meta);
+    dedup_mix64(dedup_mix64(h0, node.data_a), node.data_b)
+}
+
+local hash_payload_node(kind: int, flags: int, meta: int, bs: [int]) -> int {
+    h0 = dedup_mix(dedup_mix(dedup_mix(dedup_mix(2166136261, kind), flags), meta), bs.len);
+    loop i {
+        initial .h = h0;
+        while i < bs.len;
+        h' = bitAnd(bitXor(h, bs[i]) * 16777619, 0xFFFF_FFFF);
+    }.h
+}
+
+local dedup_idx_grow(d: NodeDedupIdx, new_cap: int) -> NodeDedupIdx {
+    mask = new_cap - 1;
+    st = loop i {
+        initial .hs = alloc_neg1(new_cap);
+        initial .ns: [int] = [];
+        while i < d.hashes.len;
+        slot = bitAnd(d.hashes[i], mask);
+        prev = codec_int_at(hs, slot, -1);
+        hs' = codec_int_set(hs, slot, i);
+        ns' = ns.push(prev);
+    };
+    NodeDedupIdx(heads: st.hs, nexts: st.ns, hashes: d.hashes)
+}
+
+local dedup_idx_insert(d: NodeDedupIdx, id: int, h: int) -> NodeDedupIdx {
+    d1 = if (d.hashes.len + 1) * 10 >= d.heads.len * 7 { dedup_idx_grow(d, d.heads.len * 2) } else { d };
+    slot = bitAnd(h, d1.heads.len - 1);
+    prev = codec_int_at(d1.heads, slot, -1);
+    NodeDedupIdx(
+        heads: codec_int_set(d1.heads, slot, id),
+        nexts: d1.nexts.push(prev),
+        hashes: d1.hashes.push(h),
+    )
 }
 
 /// Checks whether adding one more node fits within `limits.max_nodes`.
@@ -80,35 +140,52 @@ local payload_slice_eq(payload: [int], off: int, bs: [int]) -> bool = if off < 0
     }.eq
 };
 
-/// Finds an existing node ID with identical scalar/atomPayload fields, or `-1`.
-local find_dup_direct_node(nodes: [ArenaNode], node: ArenaNode) -> int = loop i {
-    initial .found = -1;
-    while found < 0 && i < nodes.len;
-    n = nodes[i];
-    if n.kind == node.kind
-        && n.flags == node.flags
-        && n.aux == node.aux
-        && n.meta == node.meta
-        && n.data_a == node.data_a
-        && n.data_b == node.data_b {
-        found' = i;
-    };
-}.found;
+/// Finds an existing node ID with identical scalar/atomPayload fields in its hash bucket, or `-1`.
+local find_dup_direct_node(st: ArenaEncState, node: ArenaNode, h: int) -> int {
+    slot = bitAnd(h, st.dedup.heads.len - 1);
+    loop {
+        initial .cur = codec_int_at(st.dedup.heads, slot, -1);
+        initial .found = -1;
+        while found < 0 && cur >= 0;
+        if codec_int_at(st.dedup.hashes, cur, -1) == h {
+            n = st.nodes[cur]
+                else #outOfBounds -> ArenaNode(kind: -1, flags: 0, aux: 0, meta: 0, data_a: 0, data_b: 0);
+            if n.kind == node.kind
+                && n.flags == node.flags
+                && n.aux == node.aux
+                && n.meta == node.meta
+                && n.data_a == node.data_a
+                && n.data_b == node.data_b {
+                found' = cur;
+            };
+        };
+        cur' = codec_int_at(st.dedup.nexts, cur, -1);
+    }.found
+}
 
-/// Finds an existing payload-bearing node ID with identical header and payload bytes, or `-1`.
-local find_dup_payload_node(st: ArenaEncState, kind: int, flags: int, meta: int, bs: [int]) -> int = loop i {
-    initial .found = -1;
-    while found < 0 && i < st.nodes.len;
-    n = st.nodes[i];
-    if n.kind == kind
-        && n.flags == flags
-        && n.aux == 0
-        && n.meta == meta
-        && n.data_b == 0
-        && payload_slice_eq(st.payload, n.data_a, bs) {
-        found' = i;
-    };
-}.found;
+/// Finds an existing payload-bearing node ID with identical header and payload bytes in its hash bucket, or
+/// `-1`.
+local find_dup_payload_node(st: ArenaEncState, kind: int, flags: int, meta: int, bs: [int], h: int) -> int {
+    slot = bitAnd(h, st.dedup.heads.len - 1);
+    loop {
+        initial .cur = codec_int_at(st.dedup.heads, slot, -1);
+        initial .found = -1;
+        while found < 0 && cur >= 0;
+        if codec_int_at(st.dedup.hashes, cur, -1) == h {
+            n = st.nodes[cur]
+                else #outOfBounds -> ArenaNode(kind: -1, flags: 0, aux: 0, meta: 0, data_a: 0, data_b: 0);
+            if n.kind == kind
+                && n.flags == flags
+                && n.aux == 0
+                && n.meta == meta
+                && n.data_b == 0
+                && payload_slice_eq(st.payload, n.data_a, bs) {
+                found' = cur;
+            };
+        };
+        cur' = codec_int_at(st.dedup.nexts, cur, -1);
+    }.found
+}
 
 /// Records a deduplicated node reference in `st.memo` and increments `shared_edges`.
 local enc_reuse_node(st: ArenaEncState, existing: int, heap_key: int) -> (ArenaEncState, int) {
@@ -117,6 +194,7 @@ local enc_reuse_node(st: ArenaEncState, existing: int, heap_key: int) -> (ArenaE
         ArenaEncState(
             limits: st.limits,
             memo: memo1,
+            dedup: st.dedup,
             nodes: st.nodes,
             payload: st.payload,
             unique_heap_nodes: st.unique_heap_nodes,
@@ -126,36 +204,41 @@ local enc_reuse_node(st: ArenaEncState, existing: int, heap_key: int) -> (ArenaE
     )
 }
 
-/// Appends [node] to `st.nodes` (deduplicating direct nodes), memoizing `heap_key` when non-zero.
+local enc_append_node(st: ArenaEncState, node: ArenaNode, heap_key: int, h: int) -> (ArenaEncState, int)
+    | FfiArenaError = match enc_check_node_budget(st) {
+    (id is int) -> match enc_check_byte_budget(st, 0) {
+        #ok -> {
+            nodes1 = st.nodes.push(node);
+            dedup1 = dedup_idx_insert(st.dedup, id, h);
+            (memo1, uniq1) = if heap_key != 0 {
+                (u64_node_map_insert(st.memo, heap_key, id), st.unique_heap_nodes + 1)
+            } else { (st.memo, st.unique_heap_nodes) };
+            (
+                ArenaEncState(
+                    limits: st.limits,
+                    memo: memo1,
+                    dedup: dedup1,
+                    nodes: nodes1,
+                    payload: st.payload,
+                    unique_heap_nodes: uniq1,
+                    shared_edges: st.shared_edges,
+                ),
+                id,
+            )
+        },
+        (err is FfiArenaError) -> err,
+    },
+    (err is FfiArenaError) -> err,
+};
+
+/// Appends [node] to `st.nodes` (deduplicating direct nodes via hash index), memoizing `heap_key` when
+/// non-zero.
 enc_push_node(st: ArenaEncState, node: ArenaNode, heap_key: int) -> (ArenaEncState, int) | FfiArenaError {
+    h = hash_direct_node(node);
     dup = if node.kind <= 4 || node.kind == ENC_KIND[#atomPayload] {
-        find_dup_direct_node(st.nodes, node)
+        find_dup_direct_node(st, node, h)
     } else { -1 };
-    if dup >= 0 { enc_reuse_node(st, dup, heap_key) } else {
-        match enc_check_node_budget(st) {
-            (id is int) -> match enc_check_byte_budget(st, 0) {
-                #ok -> {
-                    nodes1 = st.nodes.push(node);
-                    (memo1, uniq1) = if heap_key != 0 {
-                        (u64_node_map_insert(st.memo, heap_key, id), st.unique_heap_nodes + 1)
-                    } else { (st.memo, st.unique_heap_nodes) };
-                    (
-                        ArenaEncState(
-                            limits: st.limits,
-                            memo: memo1,
-                            nodes: nodes1,
-                            payload: st.payload,
-                            unique_heap_nodes: uniq1,
-                            shared_edges: st.shared_edges,
-                        ),
-                        id,
-                    )
-                },
-                (err is FfiArenaError) -> err,
-            },
-            (err is FfiArenaError) -> err,
-        }
-    }
+    if dup >= 0 { enc_reuse_node(st, dup, heap_key) } else { enc_append_node(st, node, heap_key, h) }
 }
 
 /// Appends all bytes from `src` onto `dst`.
@@ -176,7 +259,8 @@ enc_emit_leaf_bytes(
     emitted: [int],
 ) -> (ArenaEncState, [int]) | FfiArenaError {
     full = if kind == ENC_KIND[#str] { bytes.push(0) } else { bytes };
-    dup = find_dup_payload_node(st, kind, flags, meta, full);
+    h = hash_payload_node(kind, flags, meta, full);
+    dup = find_dup_payload_node(st, kind, flags, meta, full, h);
     if dup >= 0 {
         (st1, id) = enc_reuse_node(st, dup, heap_key);
         (st1, emitted.push(id))
@@ -188,13 +272,14 @@ enc_emit_leaf_bytes(
                 st1 = ArenaEncState(
                     limits: st.limits,
                     memo: st.memo,
+                    dedup: st.dedup,
                     nodes: st.nodes,
                     payload: p2,
                     unique_heap_nodes: st.unique_heap_nodes,
                     shared_edges: st.shared_edges,
                 );
                 node = ArenaNode(kind:, flags:, aux: 0, meta:, data_a: off, data_b: 0);
-                match enc_push_node(st1, node, heap_key) {
+                match enc_append_node(st1, node, heap_key, h) {
                     (st2, id) -> (st2, emitted.push(id)),
                     (err is FfiArenaError) -> err,
                 }
@@ -376,7 +461,8 @@ enc_emit_container(
             child_count div 2
         } else { child_count };
         em1 = truncate_ints(emitted, start);
-        dup = find_dup_payload_node(st, kind, 0, meta, chunk);
+        h = hash_payload_node(kind, 0, meta, chunk);
+        dup = find_dup_payload_node(st, kind, 0, meta, chunk, h);
         if dup >= 0 {
             (st1, id) = enc_reuse_node(st, dup, heap_key);
             (st1, em1.push(id))
@@ -388,13 +474,14 @@ enc_emit_container(
                     st1 = ArenaEncState(
                         limits: st.limits,
                         memo: st.memo,
+                        dedup: st.dedup,
                         nodes: st.nodes,
                         payload: p1,
                         unique_heap_nodes: st.unique_heap_nodes,
                         shared_edges: st.shared_edges,
                     );
                     node = ArenaNode(kind:, flags: 0, aux: 0, meta:, data_a: off, data_b: 0);
-                    match enc_push_node(st1, node, heap_key) {
+                    match enc_append_node(st1, node, heap_key, h) {
                         (st2, id) -> (st2, em1.push(id)),
                         (err is FfiArenaError) -> err,
                     }
