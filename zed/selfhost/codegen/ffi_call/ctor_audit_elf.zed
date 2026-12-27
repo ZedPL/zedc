@@ -1,0 +1,387 @@
+//! ELF64 static constructor/destructor section, dynamic table, and extended `e_shnum` scanner.
+//!
+//! Helper module for `codegen.ffi_call.ctor_audit`.
+
+import codegen.ffi_call.ctor_audit_elf_crt.{
+    ElfCrtInfo,
+    ElfDynExempt,
+    check_crt_section_exempt,
+    elf64_is_ctor_section_name,
+    empty_dyn_exempt,
+    find_init_fini_sec_indices,
+    scan_elf64_symtabs,
+};
+import codegen.ffi_call.ctor_audit_formats.{
+    CtorAuditError,
+    CtorFinding,
+    byte_u8,
+    read_cstr_range,
+    u16_at,
+    u32_at,
+    u64_at,
+};
+import num.error.{int_dec_str};
+
+/// ELF64 header, section, and dynamic table constants.
+local ELF_CONST = {
+    #elf64Class -> 2,
+    #elf64HdrLen -> 64,
+    #elf64ShdrMin -> 64,
+    #elf64PhdrMin -> 56,
+    #etDyn -> 3,
+    #shnUndef -> 0,
+    #shnXindex -> 65535,
+    #shtDynamic -> 6,
+    #shtInitArray -> 14,
+    #shtFiniArray -> 15,
+    #shtPreinitArray -> 16,
+    #ptDynamic -> 2,
+    #dynEntrySize -> 16,
+    #dtInit -> 12,
+    #dtFini -> 13,
+    #dtInitArray -> 25,
+    #dtFiniArray -> 26,
+    #dtInitArraySz -> 27,
+    #dtFiniArraySz -> 28,
+    #ptrSize64 -> 8,
+};
+
+/// Map from ELF64 `DT_*` constructor/destructor dynamic tag values to canonical labels.
+local DT_CTOR_LABEL = {
+    12 -> "DT_INIT",
+    13 -> "DT_FINI",
+    25 -> "DT_INIT_ARRAY",
+    26 -> "DT_FINI_ARRAY",
+    32 -> "DT_PREINIT_ARRAY",
+};
+
+/// Extracts the diagnostic message from a `CtorAuditError`.
+local audit_err_msg(e: CtorAuditError) -> Utf8String = match e {
+    #auditError(m) -> m,
+    #ctorViolation(_, m) -> m,
+};
+
+/// Resolves ELF64 section header count, supporting extended `e_shnum == 0 && e_shoff != 0` via
+/// `shdr[0].sh_size`.
+local elf64_resolve_shnum(bytes: [int], shoff: int, shentsize: int, shnum: int, le: bool) -> #ok(int)
+    | #err(CtorAuditError) {
+    if shoff == 0 { #ok(0) } else if shentsize < ELF_CONST[#elf64ShdrMin] {
+        #err(#auditError("invalid ELF64 section header size"))
+    } else if shnum > 0 { #ok(shnum) } else if shoff < 0 || shoff + ELF_CONST[#elf64ShdrMin] > bytes.len {
+        #err(#auditError("truncated ELF64 shdr[0]"))
+    } else {
+        ext = u64_at(bytes, shoff + 32, le);
+        max_n = (bytes.len - shoff) div shentsize else #divByZero -> 0;
+        if ext < 0 || ext > max_n then #err(#auditError("truncated ELF64 shdr")) else #ok(ext)
+    }
+}
+
+/// Locates the ELF64 `.shstrtab` range `(off, end)` from the section header table.
+local elf64_shstrtab_range(
+    bytes: [int],
+    shoff: int,
+    shentsize: int,
+    shnum: int,
+    shstrndx: int,
+    le: bool,
+) -> #ok((int, int)) | #err(CtorAuditError) {
+    res_idx: #ok(int) | #err(CtorAuditError) = if shstrndx == ELF_CONST[#shnXindex] {
+        if shoff < 0 || shoff + ELF_CONST[#elf64ShdrMin] > bytes.len {
+            #err(#auditError("truncated ELF64 shdr[0]"))
+        } else { #ok(u32_at(bytes, shoff + 40, le)) }
+    } else { #ok(shstrndx) };
+    match res_idx {
+        #err(e) -> #err(e),
+        #ok(resolved) -> if resolved == ELF_CONST[#shnUndef] || resolved >= shnum { #ok((0, 0)) } else {
+            hdr_off = shoff + resolved * shentsize;
+            if hdr_off < 0 || hdr_off + ELF_CONST[#elf64ShdrMin] > bytes.len {
+                #err(#auditError("truncated ELF64 shstrtab shdr"))
+            } else {
+                off = u64_at(bytes, hdr_off + 24, le);
+                sz = u64_at(bytes, hdr_off + 32, le);
+                if off < 0 || sz < 0 || off + sz > bytes.len {
+                    #err(#auditError("truncated ELF64 shstrtab"))
+                } else { #ok((off, off + sz)) }
+            }
+        },
+    }
+}
+
+/// Reads `(DT_INIT_ARRAYSZ, DT_FINI_ARRAYSZ)` from an ELF64 dynamic table slice `[off, end)`.
+local read_dyn_array_sizes(bytes: [int], off: int, end: int, le: bool) -> (int, int) {
+    szs = loop i {
+        initial .cur = off;
+        initial .init_sz = -1;
+        initial .fini_sz = -1;
+        initial .done = false;
+        while !done && cur + ELF_CONST[#dynEntrySize] <= end;
+        tag = u64_at(bytes, cur, le);
+        val = u64_at(bytes, cur + 8, le);
+        done' = tag == 0;
+        if tag == ELF_CONST[#dtInitArraySz] {
+            init_sz' = val;
+        };
+        if tag == ELF_CONST[#dtFiniArraySz] {
+            fini_sz' = val;
+        };
+        cur' = cur + ELF_CONST[#dynEntrySize];
+    };
+    (szs.init_sz, szs.fini_sz)
+}
+
+/// Scans an ELF64 `DT_*` dynamic table slice `[off, off + size)` for load-time init/fini tags.
+local scan_elf64_dynamic(
+    bytes: [int],
+    off: int,
+    size: int,
+    le: bool,
+    ex: ElfDynExempt,
+    member: Utf8String,
+    has_member: bool,
+    out: [CtorFinding],
+) -> #ok([CtorFinding]) | #err(CtorAuditError) {
+    if off < 0 || size < 0 || off + size > bytes.len { #err(#auditError("truncated ELF64 dynamic")) } else {
+        end = off + size;
+        (init_sz, fini_sz) = read_dyn_array_sizes(bytes, off, end, le);
+        res = loop i {
+            initial .cur = off;
+            initial .acc = out;
+            initial .done = false;
+            while !done && cur + ELF_CONST[#dynEntrySize] <= end;
+            tag = u64_at(bytes, cur, le);
+            val = u64_at(bytes, cur + 8, le);
+            done' = tag == 0;
+            skip = tag == ELF_CONST[#dtInit] && ex.has_init && val == ex.init_addr
+                || tag == ELF_CONST[#dtFini] && ex.has_fini && val == ex.fini_addr
+                || tag == ELF_CONST[#dtInitArray]
+                    && ex.has_init_arr
+                    && val == ex.init_arr_addr
+                    && init_sz == ELF_CONST[#ptrSize64]
+                || tag == ELF_CONST[#dtFiniArray]
+                    && ex.has_fini_arr
+                    && val == ex.fini_arr_addr
+                    && fini_sz == ELF_CONST[#ptrSize64];
+            if !done' && val != 0 && !skip {
+                acc' = match DT_CTOR_LABEL.get(tag) {
+                    #notFound -> acc,
+                    label -> acc.push(
+                        CtorFinding(
+                            member:,
+                            has_member:,
+                            kind: #elfDynamicTag,
+                            detail: label,
+                            size_or_value: val,
+                        ),
+                    ),
+                };
+            };
+            cur' = cur + ELF_CONST[#dynEntrySize];
+        };
+        #ok(res.acc)
+    }
+}
+
+/// Checks whether `(p_off, p_sz)` was already scanned via `SHT_DYNAMIC`.
+local dyn_already_scanned(scanned: [(int, int)], p_off: int, p_sz: int) -> bool {
+    loop i {
+        initial .hit = false;
+        while i < scanned.len && !hit;
+        (s_off, s_sz) = scanned[i];
+        hit' = s_off == p_off && s_sz == p_sz;
+    }.hit
+}
+
+/// Pass 2 over ELF64 section headers: checks ctor sections, applies CRT exemption, and collects
+/// `SHT_DYNAMIC`.
+local scan_elf64_ctor_shdrs(
+    bytes: [int],
+    shoff: int,
+    shentsize: int,
+    shnum: int,
+    str_off: int,
+    str_end: int,
+    le: bool,
+    crt: ElfCrtInfo,
+    member: Utf8String,
+    has_member: bool,
+    out: [CtorFinding],
+) -> ([CtorFinding], [(int, int)], ElfDynExempt) {
+    pass2 = loop idx {
+        initial .acc = out;
+        initial .dyns: [(int, int)] = [];
+        initial .ex = empty_dyn_exempt();
+        while idx < shnum;
+        hoff = shoff + idx * shentsize;
+        sh_name = u32_at(bytes, hoff, le);
+        sh_type = u32_at(bytes, hoff + 4, le);
+        sh_addr = u64_at(bytes, hoff + 16, le);
+        sh_offset = u64_at(bytes, hoff + 24, le);
+        sh_size = u64_at(bytes, hoff + 32, le);
+        name = if str_end > str_off { read_cstr_range(bytes, str_off + sh_name, str_end) } else { "" };
+        is_ctor_type = sh_type == ELF_CONST[#shtInitArray]
+            || sh_type == ELF_CONST[#shtFiniArray]
+            || sh_type == ELF_CONST[#shtPreinitArray];
+        if sh_size > 0 && (is_ctor_type || elf64_is_ctor_section_name(name)) {
+            (is_ex, next_ex) = check_crt_section_exempt(
+                bytes,
+                crt,
+                ex,
+                idx,
+                name,
+                sh_type,
+                sh_addr,
+                sh_offset,
+                sh_size,
+                le,
+            );
+            ex' = next_ex;
+            if !is_ex {
+                det = if name == "" then "SHT(" ++ int_dec_str(sh_type) ++ ")" else name;
+                acc*.push(
+                    CtorFinding(member:, has_member:, kind: #elfSection, detail: det, size_or_value: sh_size),
+                );
+            };
+        };
+        if sh_type == ELF_CONST[#shtDynamic] && sh_size > 0 {
+            dyns*.push((sh_offset, sh_size));
+        };
+    };
+    (pass2.acc, pass2.dyns, pass2.ex)
+}
+
+/// Scans ELF64 section headers (symtabs, constructor sections, and `SHT_DYNAMIC`).
+local scan_elf64_sections(
+    bytes: [int],
+    shoff: int,
+    shentsize: int,
+    shnum: int,
+    shstrndx: int,
+    le: bool,
+    is_dyn: bool,
+    member: Utf8String,
+    has_member: bool,
+    out: [CtorFinding],
+) -> #ok(([CtorFinding], [(int, int)], ElfDynExempt)) | #err(CtorAuditError) {
+    if shoff == 0 || shnum <= 0 { #ok((out, [], empty_dyn_exempt())) } else {
+        match elf64_shstrtab_range(bytes, shoff, shentsize, shnum, shstrndx, le) {
+            #err(e) -> #err(e),
+            #ok((str_off, str_end)) -> {
+                (init_i, fini_i) = find_init_fini_sec_indices(
+                    bytes,
+                    shoff,
+                    shentsize,
+                    shnum,
+                    str_off,
+                    str_end,
+                    le,
+                );
+                match scan_elf64_symtabs(
+                    bytes,
+                    shoff,
+                    shentsize,
+                    shnum,
+                    le,
+                    is_dyn,
+                    init_i,
+                    fini_i,
+                    member,
+                    has_member,
+                    out,
+                ) {
+                    #err(e) -> #err(e),
+                    #ok((after_sym, crt)) -> {
+                        (after_sh, dyns, ex) = scan_elf64_ctor_shdrs(
+                            bytes,
+                            shoff,
+                            shentsize,
+                            shnum,
+                            str_off,
+                            str_end,
+                            le,
+                            crt,
+                            member,
+                            has_member,
+                            after_sym,
+                        );
+                        dyn_res = loop j {
+                            initial .acc = after_sh;
+                            initial .err = "";
+                            while j < dyns.len && err == "";
+                            (doff, dsz) = dyns[j];
+                            step = scan_elf64_dynamic(bytes, doff, dsz, le, ex, member, has_member, acc);
+                            acc' = match step { #ok(next_acc) -> next_acc, #err(_) -> acc };
+                            err' = match step { #ok(_) -> "", #err(e) -> audit_err_msg(e) };
+                        };
+                        if dyn_res.err != "" { #err(#auditError(dyn_res.err)) } else {
+                            #ok((dyn_res.acc, dyns, ex))
+                        }
+                    },
+                }
+            },
+        }
+    }
+}
+
+/// Scans an ELF64 binary (section headers, symtabs, and `PT_DYNAMIC` program headers) for static
+/// constructors.
+elf64_scan_binary(bytes: [int], member: Utf8String, has_member: bool, out: [CtorFinding]) -> #ok(
+    [CtorFinding],
+)
+    | #err(CtorAuditError) {
+    if bytes.len < ELF_CONST[#elf64HdrLen] || byte_u8(bytes, 4) != ELF_CONST[#elf64Class] {
+        #err(#auditError("expected valid ELF64 header"))
+    } else {
+        endian = byte_u8(bytes, 5);
+        if endian != 1 && endian != 2 { #err(#auditError("invalid ELF64 endianness")) } else {
+            le = endian == 1;
+            is_dyn = u16_at(bytes, 16, le) == ELF_CONST[#etDyn];
+            e_phoff = u64_at(bytes, 32, le);
+            e_shoff = u64_at(bytes, 40, le);
+            e_phentsize = u16_at(bytes, 54, le);
+            e_phnum = u16_at(bytes, 56, le);
+            e_shentsize = u16_at(bytes, 58, le);
+            e_shnum = u16_at(bytes, 60, le);
+            e_shstrndx = u16_at(bytes, 62, le);
+            match elf64_resolve_shnum(bytes, e_shoff, e_shentsize, e_shnum, le) {
+                #err(e) -> #err(e),
+                #ok(eff_shnum) -> match scan_elf64_sections(
+                    bytes,
+                    e_shoff,
+                    e_shentsize,
+                    eff_shnum,
+                    e_shstrndx,
+                    le,
+                    is_dyn,
+                    member,
+                    has_member,
+                    out,
+                ) {
+                    #err(e) -> #err(e),
+                    #ok((after_sh, scanned, ex)) -> if e_phoff == 0
+                        || e_phnum <= 0
+                        || e_phentsize < ELF_CONST[#elf64PhdrMin] { #ok(after_sh) } else {
+                        res = loop idx {
+                            initial .acc = after_sh;
+                            initial .err = "";
+                            while idx < e_phnum && err == "";
+                            poff = e_phoff + idx * e_phentsize;
+                            ok_p = poff >= 0 && poff + ELF_CONST[#elf64PhdrMin] <= bytes.len;
+                            ptype = if ok_p then u32_at(bytes, poff, le) else 0;
+                            p_off = if ok_p then u64_at(bytes, poff + 8, le) else 0;
+                            p_fsz = if ok_p then u64_at(bytes, poff + 32, le) else 0;
+                            step: #ok([CtorFinding]) | #err(CtorAuditError) = if !ok_p {
+                                #err(#auditError("truncated ELF64 phdr"))
+                            } else if ptype == ELF_CONST[#ptDynamic]
+                                && !dyn_already_scanned(scanned, p_off, p_fsz) {
+                                scan_elf64_dynamic(bytes, p_off, p_fsz, le, ex, member, has_member, acc)
+                            } else { #ok(acc) };
+                            acc' = match step { #ok(next_acc) -> next_acc, #err(_) -> acc };
+                            err' = match step { #ok(_) -> "", #err(e) -> audit_err_msg(e) };
+                        };
+                        if res.err != "" then #err(#auditError(res.err)) else #ok(res.acc)
+                    },
+                },
+            }
+        }
+    }
+}
