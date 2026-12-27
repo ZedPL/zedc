@@ -1,0 +1,446 @@
+//! Pre-`v0.9.1` RTG fuzz & verification suite for `struct ... grammar` binary parsing/serialization:
+//! 1. Mixed big/little-endian fixed-width fields (`u8/u16/u32/u64/i16/i32`) differential fuzz across
+//!    `syntax.user_grammar` (`validate` + `parse` + `serialize`) and `check.user_grammar_encode` ->
+//!    `rt.user_grammar_full` (`decode_zug1` + `parse_bytes_impl` + `serialize_bytes_impl`) against an
+//!    independent pure-Zed byte-order oracle with exact round-trip bit-identity.
+//! 2. Exhaustive truncated-prefix sweep (`0..42` bytes), corrupt magic, and trailing-byte `#syntaxError`
+//!    fail-closed verification across both engines.
+//! 3. Nested mixed-endian structs, dependent `length(cnt)` repeats, and `tagged(kind, ...)` unions with
+//!    positive round-trip bit-identity and negative controls (truncated repeats, unknown tags, trailing).
+//! 4. Scalar codec range/truncation negative controls, BE-vs-LE byte-reversal symmetry, and malformed `ZUG1`
+//!    blob rejection (`PortCaps = []`, `0` Perceus RC leaks under strict runtime).
+
+PortCaps = [];
+
+import check.user_grammar_encode.{encode_zug1};
+import intern.interner.{StringInterner, interner_get, interner_intern, interner_new};
+import rt.user_grammar_full.binary.{parse_bytes_impl};
+import rt.user_grammar_full.binary_encode.{serialize_bytes_impl};
+import rt.user_grammar_full.decode.{decode_zug1};
+import rt.user_grammar_full.scalar_codec.{decode_bin_scalar, encode_bin_scalar};
+import rt.user_grammar_full.types.{RtGrammarProgram, RtGrammarVal, rt_find_int_field};
+import syntax.user_grammar.binary.{compiled_ug_parse_bytes};
+import syntax.user_grammar.binary_encode.{compiled_ug_serialize_bytes};
+import syntax.user_grammar.binary_validate.{compiled_ug_validate_bytes};
+import syntax.user_grammar.compile.{compiled_user_grammar_compile};
+import syntax.user_grammar.compile_types.{CompiledUserGrammar};
+import syntax.user_grammar.ir.{UserGrammarSpec};
+import syntax.user_grammar.parse_spec.{parse_user_grammar_spec};
+import syntax.user_grammar.value.{ParsedDocument, doc_field_by_name, doc_node};
+import syntax.user_grammar.verify.{GrammarVerifyReport, verify_user_grammar};
+
+local CFG = { #lcgMul -> 1103515245, #lcgInc -> 12345, #lcgMod -> 2147483648, #mixFuzzN -> 48 };
+
+/// Compiled dual-engine bundle (`syntax.user_grammar` + `ZUG1` `rt.user_grammar_full`).
+local struct DualBundle { cg: CompiledUserGrammar, prog: RtGrammarProgram, it: StringInterner }
+
+/// Field layout descriptor for oracle verification of `MixHdr`.
+local struct MixFieldSpec { name: Utf8String, off: int, width: int, signed: bool, big: bool }
+
+/// Advances a deterministic 31-bit LCG state.
+local lcg_next(s: int) -> int {
+    r = (s * CFG[#lcgMul] + CFG[#lcgInc]) mod CFG[#lcgMod];
+    if r < 0 then r + CFG[#lcgMod] else r
+}
+
+/// Checks exact byte-for-byte equality of two byte arrays.
+local bytes_eq(a: [int], b: [int]) -> bool = if a.len != b.len { false } else {
+    loop i {
+        initial .ok = true;
+        while ok && i < a.len;
+        ok' = (a[i] else #outOfBounds -> @sentinel -1) == (b[i] else #outOfBounds -> @sentinel -2);
+    }.ok
+};
+
+/// Reverses a byte array (for BE <-> LE symmetry checks).
+local bytes_rev(bs: [int]) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < bs.len;
+    out' = out.push(bs[bs.len - 1 - i] else #outOfBounds -> @sentinel 0);
+}.out;
+
+/// Appends [src] bytes onto [dst].
+local append_bs(dst: [int], src: [int]) -> [int] = loop i {
+    initial .acc = dst;
+    while i < src.len;
+    acc' = acc.push(src[i]);
+}.acc;
+
+/// Independent pure-Zed unsigned byte-order oracle (`width` in `1, 2, 4, 8`).
+local oracle_uint(bs: [int], off: int, width: int, big: bool) -> int = loop i {
+    initial .acc = 0;
+    while i < width;
+    b = bitAnd(bs[off + i] else #outOfBounds -> @sentinel 0, 255);
+    acc' = if big then bitOr(shl(acc, 8), b) else bitOr(acc, shl(b, i * 8));
+}.acc;
+
+/// Independent pure-Zed signed/unsigned integer oracle for fixed-width fields.
+local oracle_int(bs: [int], off: int, width: int, signed: bool, big: bool) -> int {
+    u = oracle_uint(bs, off, width, big);
+    if !signed { u } else {
+        bits = width * 8;
+        half = shl(1, bits - 1);
+        if u >= half then u - shl(1, bits) else u
+    }
+}
+
+/// Extracts an integer field from a `syntax.user_grammar` `ParsedDocument` struct root.
+local doc_int_field(doc: ParsedDocument, name: Utf8String) -> int | #none = match doc_field_by_name(
+    doc,
+    doc.root,
+    name,
+) {
+    #none -> #none,
+    vid -> match doc_node(doc, vid) { #scalar(#int(n)) -> n, #scalar(#uInt(n)) -> n, _ -> #none },
+};
+
+/// Extracts an integer field by name from an `rt.user_grammar_full` `#record` value.
+local rt_int_field(it: StringInterner, val: RtGrammarVal, name: Utf8String) -> int | #none = match val {
+    #record(fs) -> match interner_get(it, name) { #none -> #none, sym -> rt_find_int_field(fs, sym.raw) },
+    _ -> #none,
+};
+
+/// Compiles [src] into both `CompiledUserGrammar` and decoded `ZUG1` `RtGrammarProgram`.
+local build_dual(src: Utf8String, field_names: [Utf8String]) -> DualBundle | #none {
+    parsed = parse_user_grammar_spec(src);
+    if !(parsed is UserGrammarSpec) { #none } else {
+        verified = verify_user_grammar(parsed);
+        if !(verified is GrammarVerifyReport) { #none } else {
+            compiled = compiled_user_grammar_compile(parsed);
+            if !(compiled is CompiledUserGrammar) { #none } else {
+                (it0, s_err) = interner_intern(interner_new(), "syntaxError");
+                (it1, s_pos) = interner_intern(it0, "pos");
+                (it2, s_exp) = interner_intern(it1, "expected");
+                (it3, s_none) = interner_intern(it2, "none");
+                it = loop i {
+                    initial .cur = it3;
+                    while i < field_names.len;
+                    (cur2, _) = interner_intern(cur, field_names[i]);
+                    cur' = cur2;
+                }.cur;
+                match encode_zug1(parsed, verified, it, (s_err, s_pos, s_exp, s_none)) {
+                    #none -> #none,
+                    blob -> match decode_zug1(blob) {
+                        #none -> #none,
+                        prog -> DualBundle(cg: compiled, prog:, it:),
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// Returns the 11-field mixed-endian layout table for `MixHdr`.
+local mix_specs() -> [MixFieldSpec] = [
+    MixFieldSpec(name: "a_u8", off: 2, width: 1, signed: false, big: true),
+    MixFieldSpec(name: "b_u16_be", off: 3, width: 2, signed: false, big: true),
+    MixFieldSpec(name: "c_u16_le", off: 5, width: 2, signed: false, big: false),
+    MixFieldSpec(name: "d_i16_be", off: 7, width: 2, signed: true, big: true),
+    MixFieldSpec(name: "e_i16_le", off: 9, width: 2, signed: true, big: false),
+    MixFieldSpec(name: "f_u32_be", off: 11, width: 4, signed: false, big: true),
+    MixFieldSpec(name: "g_u32_le", off: 15, width: 4, signed: false, big: false),
+    MixFieldSpec(name: "h_i32_be", off: 19, width: 4, signed: true, big: true),
+    MixFieldSpec(name: "j_i32_le", off: 23, width: 4, signed: true, big: false),
+    MixFieldSpec(name: "k_u64_be", off: 27, width: 8, signed: false, big: true),
+    MixFieldSpec(name: "m_u64_le", off: 35, width: 8, signed: false, big: false),
+];
+
+/// Verifies all 11 `MixHdr` fields across `doc`, `rtv`, and the independent byte-order oracle.
+local check_all_mix_fields(it: StringInterner, doc: ParsedDocument, rtv: RtGrammarVal, wire: [int]) -> bool {
+    specs = mix_specs();
+    loop i {
+        initial .ok = true;
+        while ok && i < specs.len;
+        sp = specs[i];
+        want = oracle_int(wire, sp.off, sp.width, sp.signed, sp.big);
+        d_ok = match doc_int_field(doc, sp.name) { #none -> false, v -> v == want };
+        r_ok = match rt_int_field(it, rtv, sp.name) { #none -> false, v -> v == want };
+        ok' = d_ok && r_ok;
+    }.ok
+}
+
+/// Verifies `MixHdr` validate/parse/serialize round-trip bit-identity across both engines.
+local verify_mix_wire(b: DualBundle, wire: [int]) -> int {
+    val_ok = match compiled_ug_validate_bytes(b.cg, "MixHdr", wire) {
+        #ok(n) -> n == wire.len,
+        #err(_) -> false,
+    };
+    if !val_ok { 1 } else {
+        match compiled_ug_parse_bytes(b.cg, "MixHdr", wire) {
+            #err(_) -> 2,
+            #ok(doc) -> match compiled_ug_serialize_bytes(b.cg, doc) {
+                #err(_) -> 3,
+                #ok(ser1) -> if !bytes_eq(ser1, wire) { 4 } else {
+                    match parse_bytes_impl(b.prog, 0, wire) {
+                        #ok(rtv) -> match serialize_bytes_impl(b.prog, 0, rtv) {
+                            #ok(#bytes(ser2)) -> if !bytes_eq(ser2, wire) { 6 } else if !check_all_mix_fields(
+                                b.it,
+                                doc,
+                                rtv,
+                                wire,
+                            ) { 7 } else { 0 },
+                            _ -> 5,
+                        },
+                        _ -> 8,
+                    }
+                },
+            },
+        }
+    }
+}
+
+/// Generates a deterministic 43-byte `MixHdr` wire buffer from LCG [seed].
+local gen_mix_wire(seed: int) -> (int, [int]) {
+    st = loop i {
+        initial .s = seed;
+        initial .bs: [int] = [0x5A, 0xE1];
+        while i < 41;
+        s1 = lcg_next(s);
+        s' = s1;
+        bs' = bs.push(bitAnd(shr(s1, 16), 255));
+    };
+    (st.s, st.bs)
+}
+
+/// Builds a 43-byte `MixHdr` filled with [fill] (or ramp `0x80 + i` when [fill] < 0).
+local fill_mix_wire(fill: int) -> [int] = loop i {
+    initial .bs: [int] = [0x5A, 0xE1];
+    while i < 41;
+    b = if fill >= 0 then fill else bitAnd(0x80 + i * 7, 255);
+    bs' = bs.push(b);
+}.bs;
+
+/// Suite 1: Mixed big/little-endian boundary vectors + 48 seeded differential fuzz frames.
+local suite1_mixed_endian_fuzz(b: DualBundle) -> int {
+    asym = append_bs(
+        append_bs([0x5A, 0xE1, 0xA5, 0x01, 0x02, 0x01, 0x02], [0x80, 0x00, 0x00, 0x80]),
+        append_bs(
+            append_bs([0x01, 0x02, 0x03, 0x04, 0x01, 0x02, 0x03, 0x04], [0x80, 0x00, 0x00, 0x01]),
+            append_bs(
+                [0x01, 0x00, 0x00, 0x80, 0x80, 0x01, 0x02, 0x03],
+                [0x04, 0x05, 0x06, 0xFF, 0xFF, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x80],
+            ),
+        ),
+    );
+    edges: [[int]] = [
+        fill_mix_wire(0),
+        fill_mix_wire(255),
+        fill_mix_wire(0x55),
+        fill_mix_wire(0xAA),
+        fill_mix_wire(-1),
+        asym,
+    ];
+    edge_rc = loop i {
+        initial .rc = 0;
+        while rc == 0 && i < edges.len;
+        r = verify_mix_wire(b, edges[i]);
+        rc' = if r != 0 then 100 + i * 10 + r else 0;
+    }.rc;
+    if edge_rc != 0 { edge_rc } else {
+        loop i {
+            initial .s = 0x16914;
+            initial .rc = 0;
+            while rc == 0 && i < CFG[#mixFuzzN];
+            (s1, wire) = gen_mix_wire(s);
+            r = verify_mix_wire(b, wire);
+            s' = s1;
+            rc' = if r != 0 then 200 + r else 0;
+        }.rc
+    }
+}
+
+/// Verifies that [bad] is rejected fail-closed with `#syntax` / `#syntaxError` by all three entry points.
+local expect_mix_syntax_error(b: DualBundle, bad: [int]) -> bool {
+    v_rej = match compiled_ug_validate_bytes(b.cg, "MixHdr", bad) {
+        #err(#syntax(e)) -> e.byte_pos >= 0 && e.byte_pos <= bad.len,
+        _ -> false,
+    };
+    p_rej = match compiled_ug_parse_bytes(b.cg, "MixHdr", bad) {
+        #err(#syntax(e)) -> e.byte_pos >= 0 && e.byte_pos <= bad.len,
+        _ -> false,
+    };
+    r_rej = match parse_bytes_impl(b.prog, 0, bad) {
+        #syntaxError(e) -> e.pos >= 0 && e.pos <= bad.len,
+        _ -> false,
+    };
+    v_rej && p_rej && r_rej
+}
+
+/// Suite 2: Exhaustive truncated-prefix sweep (`0..42`), bad magic, and trailing garbage `#syntaxError`.
+local suite2_truncated_and_malformed(b: DualBundle) -> int {
+    good = fill_mix_wire(0x3C);
+    trunc_rc = loop n {
+        initial .rc = 0;
+        while rc == 0 && n < good.len;
+        pref = good.slice(0, n);
+        rc' = if expect_mix_syntax_error(b, pref) then 0 else 300 + n;
+    }.rc;
+    if trunc_rc != 0 { trunc_rc } else {
+        bad_m0 = good.set(0, 0x00);
+        bad_m1 = good.set(1, 0x00);
+        trail1 = good.push(0x99);
+        trail4 = append_bs(good, [1, 2, 3, 4]);
+        if !expect_mix_syntax_error(b, bad_m0) { 350 } else if !expect_mix_syntax_error(b, bad_m1) {
+            351
+        } else if !expect_mix_syntax_error(b, trail1) { 352 } else if !expect_mix_syntax_error(b, trail4) {
+            353
+        } else { 0 }
+    }
+}
+
+/// Verifies a `Frame` wire buffer round-trips identically across `syntax.user_grammar` and `ZUG1` runtime.
+local check_frame_roundtrip(b: DualBundle, wire: [int]) -> bool {
+    v_ok = match compiled_ug_validate_bytes(b.cg, "Frame", wire) { #ok(n) -> n == wire.len, _ -> false };
+    s_ok = match compiled_ug_parse_bytes(b.cg, "Frame", wire) {
+        #ok(doc) -> match compiled_ug_serialize_bytes(b.cg, doc) {
+            #ok(ser) -> bytes_eq(ser, wire),
+            _ -> false,
+        },
+        _ -> false,
+    };
+    r_ok = match parse_bytes_impl(b.prog, 1, wire) {
+        #ok(rtv) -> match serialize_bytes_impl(b.prog, 1, rtv) {
+            #ok(#bytes(ser)) -> bytes_eq(ser, wire),
+            _ -> false,
+        },
+        _ -> false,
+    };
+    v_ok && s_ok && r_ok
+}
+
+/// Verifies that malformed `Frame` [bad] fails closed with `#syntax` / `#syntaxError` in both engines.
+local expect_frame_syntax_error(b: DualBundle, bad: [int]) -> bool {
+    v_rej = match compiled_ug_validate_bytes(b.cg, "Frame", bad) { #err(#syntax(_)) -> true, _ -> false };
+    p_rej = match compiled_ug_parse_bytes(b.cg, "Frame", bad) { #err(#syntax(_)) -> true, _ -> false };
+    r_rej = match parse_bytes_impl(b.prog, 1, bad) { #syntaxError(_) -> true, _ -> false };
+    v_rej && p_rej && r_rej
+}
+
+/// Suite 3: Nested structs, dependent `length(cnt)` repeats, and mixed-endian `tagged(kind, ...)` unions.
+local suite3_nested_repeat_tagged() -> int {
+    src = "struct Entry grammar {\n"
+        ++ "    k_be: u16 with endian(#big)\n"
+        ++ "    v_le: i32 with endian(#little)\n"
+        ++ "}\n"
+        ++ "struct Frame grammar {\n"
+        ++ "    bytes(0xBE, 0xEF)\n"
+        ++ "    cnt: u16 with endian(#little)\n"
+        ++ "    items: Entry* with length(cnt)\n"
+        ++ "    kind: u8\n"
+        ++ "    pay: (i16 with endian(#big) | u32 with endian(#little) | u64 with endian(#big)) "
+        ++ "with tagged(kind, 1, 2, 3)\n"
+        ++ "}\n";
+    match build_dual(src, ["k_be", "v_le", "cnt", "items", "kind", "pay"]) {
+        #none -> 400,
+        b -> {
+            w_t1 = [0xBE, 0xEF, 0x00, 0x00, 0x01, 0xFB, 0x2E];
+            w_t2 = append_bs(
+                [0xBE, 0xEF, 0x01, 0x00, 0x12, 0x34, 0xFE, 0xFF, 0xFF, 0xFF],
+                [0x02, 0xBE, 0xBA, 0xFE, 0xCA],
+            );
+            w_t3 = append_bs(
+                append_bs([0xBE, 0xEF, 0x02, 0x00, 0x00, 0x01], [0x00, 0x00, 0x00, 0x80]),
+                append_bs([0xFF, 0xFE, 0x7F, 0xFF, 0xFF, 0x7F, 0x03], [0x80, 0, 0, 0, 0, 0, 0, 0x42]),
+            );
+            bad_tag = [0xBE, 0xEF, 0x00, 0x00, 0x09, 0x00, 0x00];
+            trunc_rep = [0xBE, 0xEF, 0x02, 0x00, 0x12, 0x34, 0x01, 0x02, 0x03, 0x04];
+            trunc_pay = w_t3.slice(0, w_t3.len - 1);
+            trail = w_t1.push(0x00);
+            if !check_frame_roundtrip(b, w_t1) { 401 } else if !check_frame_roundtrip(b, w_t2) {
+                402
+            } else if !check_frame_roundtrip(b, w_t3) { 403 } else if !expect_frame_syntax_error(b, bad_tag) {
+                404
+            } else if !expect_frame_syntax_error(b, trunc_rep) { 405 } else if !expect_frame_syntax_error(
+                b,
+                trunc_pay,
+            ) { 406 } else if !expect_frame_syntax_error(b, trail) { 407 } else { 0 }
+        },
+    }
+}
+
+/// Suite 4: Scalar codec out-of-range/truncation negative controls, BE/LE byte-reversal, malformed ZUG1.
+local suite4_scalar_and_zug1_controls() -> int {
+    u64_over = shl(1, 64);
+    oor_ok = encode_bin_scalar(#u8, #big, #int(-1), []) is #invalid
+        && encode_bin_scalar(#u8, #big, #int(256), []) is #invalid
+        && encode_bin_scalar(#u16, #little, #int(-1), []) is #invalid
+        && encode_bin_scalar(#u16, #big, #int(65536), []) is #invalid
+        && encode_bin_scalar(#i16, #big, #int(-32769), []) is #invalid
+        && encode_bin_scalar(#i16, #little, #int(32768), []) is #invalid
+        && encode_bin_scalar(#u32, #big, #int(-1), []) is #invalid
+        && encode_bin_scalar(#u32, #little, #int(4294967296), []) is #invalid
+        && encode_bin_scalar(#i32, #big, #int(-2147483649), []) is #invalid
+        && encode_bin_scalar(#i32, #little, #int(2147483648), []) is #invalid
+        && encode_bin_scalar(#u64, #big, #int(-1), []) is #invalid
+        && encode_bin_scalar(#u64, #little, #int(u64_over), []) is #invalid;
+    trunc_ok = match decode_bin_scalar(#u8, #big, [], 0) { #err(0, _) -> true, _ -> false }
+        && match decode_bin_scalar(#u16, #big, [1], 0) { #err(0, _) -> true, _ -> false }
+        && match decode_bin_scalar(#i16, #little, [1], 0) { #err(0, _) -> true, _ -> false }
+        && match decode_bin_scalar(#u32, #big, [1, 2, 3], 0) { #err(0, _) -> true, _ -> false }
+        && match decode_bin_scalar(#i32, #little, [1, 2, 3], 0) { #err(0, _) -> true, _ -> false }
+        && match decode_bin_scalar(#u64, #big, [1, 2, 3, 4, 5, 6, 7], 0) { #err(0, _) -> true, _ -> false };
+    be16 = encode_bin_scalar(#i16, #big, #int(-259), []) else #invalid -> @sentinel [];
+    le16 = encode_bin_scalar(#i16, #little, #int(-259), []) else #invalid -> @sentinel [];
+    be32 = encode_bin_scalar(#i32, #big, #int(-16909060), []) else #invalid -> @sentinel [];
+    le32 = encode_bin_scalar(#i32, #little, #int(-16909060), []) else #invalid -> @sentinel [];
+    u64_hi = bitOr(shl(0x01020304, 32), 0x05060708);
+    be64 = encode_bin_scalar(#u64, #big, #int(u64_hi), []) else #invalid -> @sentinel [];
+    le64 = encode_bin_scalar(#u64, #little, #int(u64_hi), []) else #invalid -> @sentinel [];
+    rev_ok = be16.len == 2
+        && bytes_eq(be16, bytes_rev(le16))
+        && !bytes_eq(be16, le16)
+        && be32.len == 4
+        && bytes_eq(be32, bytes_rev(le32))
+        && !bytes_eq(be32, le32)
+        && be64.len == 8
+        && bytes_eq(be64, bytes_rev(le64))
+        && !bytes_eq(be64, le64);
+    bad_zug0 = append_bs([90, 85, 71, 48, 1], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    bad_mode = append_bs([90, 85, 71, 49, 2], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    zug_bad = decode_zug1([]) is #none && decode_zug1(bad_zug0) is #none && decode_zug1(bad_mode) is #none;
+    if !oor_ok { 501 } else if !trunc_ok { 502 } else if !rev_ok { 503 } else if !zug_bad { 504 } else { 0 }
+}
+
+/// Entrypoint returning `0` on full pass or a unique non-zero diagnostic code on failure.
+main() -> int {
+    mix_src = "struct MixHdr grammar {\n"
+        ++ "    bytes(0x5A, 0xE1)\n"
+        ++ "    a_u8: u8\n"
+        ++ "    b_u16_be: u16 with endian(#big)\n"
+        ++ "    c_u16_le: u16 with endian(#little)\n"
+        ++ "    d_i16_be: i16 with endian(#big)\n"
+        ++ "    e_i16_le: i16 with endian(#little)\n"
+        ++ "    f_u32_be: u32 with endian(#big)\n"
+        ++ "    g_u32_le: u32 with endian(#little)\n"
+        ++ "    h_i32_be: i32 with endian(#big)\n"
+        ++ "    j_i32_le: i32 with endian(#little)\n"
+        ++ "    k_u64_be: u64 with endian(#big)\n"
+        ++ "    m_u64_le: u64 with endian(#little)\n"
+        ++ "}\n";
+    mix_fields = [
+        "a_u8",
+        "b_u16_be",
+        "c_u16_le",
+        "d_i16_be",
+        "e_i16_le",
+        "f_u32_be",
+        "g_u32_le",
+        "h_i32_be",
+        "j_i32_le",
+        "k_u64_be",
+        "m_u64_le",
+    ];
+    match build_dual(mix_src, mix_fields) {
+        #none -> 10,
+        b -> {
+            r1 = suite1_mixed_endian_fuzz(b);
+            if r1 != 0 { r1 } else {
+                r2 = suite2_truncated_and_malformed(b);
+                if r2 != 0 { r2 } else {
+                    r3 = suite3_nested_repeat_tagged();
+                    if r3 != 0 { r3 } else { suite4_scalar_and_zug1_controls() }
+                }
+            }
+        },
+    }
+}
