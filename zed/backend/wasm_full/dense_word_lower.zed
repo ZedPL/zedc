@@ -1,0 +1,461 @@
+//! Pure-Zed WASM32/64 word-granularity `@dense` bit-packed array lowering (`PortCaps = []`).
+//!
+//! Implements the Chapter 5.9b word-granularity `@dense` ABI for WebAssembly 2.0 (`wasm32` / `wasm64`):
+//! strictly 8-byte aligned `i64.load` / `i64.shr_u` / `i64.and` / `i64.store`, backing byte lengths rounded
+//! to multiples of 8 bytes with `+1` zero guard word for non-pow2 `W` when `len > 0`, linear memory page-end
+//! bounds-safety verification (`64 KiB` pages), standalone Wasm32/64 module emission, and a page-bounded
+//! 64-bit word execution model for bit-exact conformance checking.
+
+PortCaps = [];
+
+import wasm_full.consts.{WASM_ALIGN, WASM_EXT, WASM_OP, WASM_SEC, WASM_VAL};
+import wasm_full.leb128.{append_bytes, get_byte, push_sleb_unchecked, push_uleb_unchecked};
+import wasm_full.sections.{
+    emit_code_section,
+    emit_export_section,
+    emit_function_section,
+    emit_memory_section,
+    emit_type_section,
+    encode_code_body,
+    encode_export_entry,
+    encode_func_type,
+    frame_section,
+    wasm_core_header,
+};
+
+/// Native backing word width in bits (`64`) and bytes (`8`) for WebAssembly `@dense` arrays.
+WASM_DENSE_WORD_BITS = 64;
+
+WASM_DENSE_WORD_BYTES = 8;
+
+/// Standard WebAssembly linear memory page size (`64 KiB`).
+WASM_DENSE_PAGE_BYTES = 65536;
+
+/// WebAssembly Memory64 limits flag (`0x04` = min-only 64-bit memory).
+WASM_MEM64_LIMITS_MIN = 4;
+
+/// Maximum signed 63-bit mask (`2^63 - 1`).
+local MAX_U63_MASK = 9223372036854775807;
+
+/// Target WebAssembly linear memory addressing mode (`i32` for wasm32, `i64` for wasm64).
+type WasmAddrMode = #wasm32 | #wasm64;
+
+/// Fail-closed error atoms returned by WASM `@dense` lowering and bounds verification.
+type DenseWasmErr = #invalidWidth | #invalidLen | #invalidAlign | #pageBoundsTrap | #outOfBounds;
+
+/// Normative 64-bit word-granularity backing geometry for a `@dense` array of `(width, len)`.
+struct DenseWasmLayout {
+    width: int,
+    len: int,
+    total_bits: int,
+    logical_bytes: int,
+    data_words: int,
+    guard_words: int,
+    alloc_words: int,
+    alloc_bytes: int,
+    needs_two_word: bool,
+}
+
+/// Verified WASM linear memory page-end bounds report for a `@dense` backing allocation.
+struct DensePageCheck {
+    base_addr: int,
+    alloc_bytes: int,
+    end_addr: int,
+    mem_limit: int,
+    max_read_end: int,
+    max_write_end: int,
+    guard_isolated: bool,
+}
+
+/// Returns `true` iff [width] is a power-of-two divisor of `64` (`1, 2, 4, 8, 16, 32, 64`).
+dense_is_pow2_divisor(width: int) -> bool = width >= 1 && width <= 64 && bitAnd(width, width - 1) == 0;
+
+/// Returns `log2(width)` (`0..=6`) when [width] divides `64`, or `-1` for non-pow2 widths.
+dense_pow2_log2(width: int) -> int = if width == 1 { 0 } else if width == 2 { 1 } else if width == 4 {
+    2
+} else if width == 8 { 3 } else if width == 16 { 4 } else if width == 32 { 5 } else if width == 64 {
+    6
+} else { -1 };
+
+/// Returns the canonical 64-bit bitmask `(1 << width) - 1` for [width] in `1..=64` (`-1` for `64`).
+dense_width_mask(width: int) -> int = if width == 64 { -1 } else if width == 63 { MAX_U63_MASK } else if width
+    >= 1
+    && width <= 62 { shl(1, width) - 1 } else { 0 };
+
+/// Unsigned logical right shift of a 64-bit word [x] by [sh] (`0..=63`).
+local u64_shr(x: int, sh: int) -> int = if sh <= 0 { x } else if sh >= 64 { 0 } else {
+    bitAnd(shr(x, sh), dense_width_mask(64 - sh))
+};
+
+/// Computes the normative WASM32/64 word-granularity backing geometry for `(width, len)`.
+///
+/// Backing `alloc_bytes` is always a multiple of 8 bytes, with `+1` zero guard word for every
+/// non-power-of-two width (`!dense_is_pow2_divisor(width)`) whenever `len > 0`.
+dense_wasm_layout(width: int, len: int) -> DenseWasmLayout | DenseWasmErr {
+    if width < 1 || width > WASM_DENSE_WORD_BITS { #invalidWidth } else if len < 0 { #invalidLen } else {
+        total_bits = len * width;
+        logical_bytes = if total_bits == 0 { 0 } else { shr(total_bits + 7, 3) };
+        data_words = if total_bits == 0 { 0 } else { shr(total_bits + 63, 6) };
+        pow2 = dense_is_pow2_divisor(width);
+        guard_words = if len == 0 || pow2 { 0 } else { 1 };
+        alloc_words = data_words + guard_words;
+        alloc_bytes = shl(alloc_words, 3);
+        DenseWasmLayout(
+            width:,
+            len:,
+            total_bits:,
+            logical_bytes:,
+            data_words:,
+            guard_words:,
+            alloc_words:,
+            alloc_bytes:,
+            needs_two_word: len > 0 && !pow2,
+        )
+    }
+}
+
+/// Returns the highest 8-byte-aligned base address placing [alloc_bytes] flush against the page end.
+dense_page_flush_base(mem_pages: int, alloc_bytes: int) -> int | DenseWasmErr {
+    if mem_pages < 1 || alloc_bytes < 0 { #pageBoundsTrap } else if bitAnd(alloc_bytes, 7) != 0 {
+        #invalidAlign
+    } else {
+        mem_limit = mem_pages * WASM_DENSE_PAGE_BYTES;
+        if alloc_bytes > mem_limit { #pageBoundsTrap } else { mem_limit - alloc_bytes }
+    }
+}
+
+/// Verifies that placing a `(width, len)` `@dense` buffer at [base_addr] in [mem_pages] pages is 8-byte
+/// aligned, trap-free on branchless 2-word reads, and write-isolated from the guard word.
+dense_verify_page_end_safe(base_addr: int, width: int, len: int, mem_pages: int) -> DensePageCheck
+    | DenseWasmErr {
+    if base_addr < 0 || bitAnd(base_addr, 7) != 0 { #invalidAlign } else if mem_pages < 1 {
+        #pageBoundsTrap
+    } else {
+        match dense_wasm_layout(width, len) {
+            (e is DenseWasmErr) -> e,
+            (lay is DenseWasmLayout) -> {
+                mem_limit = mem_pages * WASM_DENSE_PAGE_BYTES;
+                end_addr = base_addr + lay.alloc_bytes;
+                if end_addr > mem_limit { #pageBoundsTrap } else if len == 0 {
+                    DensePageCheck(
+                        base_addr:,
+                        alloc_bytes: 0,
+                        end_addr: base_addr,
+                        mem_limit:,
+                        max_read_end: base_addr,
+                        max_write_end: base_addr,
+                        guard_isolated: true,
+                    )
+                } else {
+                    last_word = shr((len - 1) * width, 6);
+                    read_words = if lay.needs_two_word { last_word + 2 } else { last_word + 1 };
+                    max_read_end = base_addr + shl(read_words, 3);
+                    data_end = base_addr + shl(lay.data_words, 3);
+                    if max_read_end > end_addr || max_read_end > mem_limit { #pageBoundsTrap } else {
+                        DensePageCheck(
+                            base_addr:,
+                            alloc_bytes: lay.alloc_bytes,
+                            end_addr:,
+                            mem_limit:,
+                            max_read_end:,
+                            max_write_end: data_end,
+                            guard_isolated: data_end + shl(lay.guard_words, 3) == end_addr,
+                        )
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Computes `(word_addr, sh, read_end, write_end)` for element [idx] and verifies linear memory bounds.
+dense_index_word_bounds(base_addr: int, width: int, len: int, idx: int, mem_pages: int) -> (
+    int,
+    int,
+    int,
+    int,
+)
+    | DenseWasmErr {
+    if idx < 0 || idx >= len { #outOfBounds } else {
+        match dense_verify_page_end_safe(base_addr, width, len, mem_pages) {
+            (e is DenseWasmErr) -> e,
+            (chk is DensePageCheck) -> {
+                bit_pos = idx * width;
+                w = shr(bit_pos, 6);
+                sh = bitAnd(bit_pos, 63);
+                word_addr = base_addr + shl(w, 3);
+                pow2 = dense_is_pow2_divisor(width);
+                read_end = word_addr + if pow2 { 8 } else { 16 };
+                write_end = word_addr + if sh + width > 64 { 16 } else { 8 };
+                if read_end > chk.end_addr || read_end > chk.mem_limit || write_end > chk.max_write_end {
+                    #pageBoundsTrap
+                } else { (word_addr, sh, read_end, write_end) }
+            },
+        }
+    }
+}
+
+/// Returns the WebAssembly value-type byte for pointer/address values under [mode].
+local addr_val_ty(mode: WasmAddrMode) -> int = match mode {
+    #wasm32 -> WASM_VAL[#i32],
+    #wasm64 -> WASM_VAL[#i64],
+};
+
+/// Emits `i64.const <val>` onto [buf].
+local emit_i64_const(buf: [int], val: int) -> [int] = push_sleb_unchecked(buf.push(WASM_OP[#i64Const]), val);
+
+/// Emits `local.get <idx>` onto [buf].
+local emit_local_get(buf: [int], idx: int) -> [int] = push_uleb_unchecked(buf.push(WASM_OP[#localGet]), idx);
+
+/// Emits `local.set <idx>` onto [buf].
+local emit_local_set(buf: [int], idx: int) -> [int] = push_uleb_unchecked(buf.push(WASM_OP[#localSet]), idx);
+
+/// Emits `local.tee <idx>` onto [buf].
+local emit_local_tee(buf: [int], idx: int) -> [int] = push_uleb_unchecked(buf.push(WASM_OP[#localTee]), idx);
+
+/// Emits strictly 8-byte aligned `i64.load align=8 offset=<off>` (`align` exponent `3`).
+local emit_i64_load_a8(buf: [int], off: int) -> [int] = push_uleb_unchecked(
+    buf.push(WASM_OP[#i64Load]).push(WASM_ALIGN[#a8]),
+    off,
+);
+
+/// Emits strictly 8-byte aligned `i64.store align=8 offset=<off>` (`align` exponent `3`).
+local emit_i64_store_a8(buf: [int], off: int) -> [int] = push_uleb_unchecked(
+    buf.push(WASM_OP[#i64Store]).push(WASM_ALIGN[#a8]),
+    off,
+);
+
+/// Emits `bit_pos = idx * width` (`i64`) leaving `bit_pos` on top of the Wasm stack.
+local emit_bit_pos(buf: [int], idx_local: int, width: int) -> [int] {
+    b0 = emit_local_get(buf, idx_local);
+    lg = dense_pow2_log2(width);
+    if lg == 0 { b0 } else if lg > 0 { emit_i64_const(b0, lg).push(WASM_OP[#i64Shl]) } else {
+        emit_i64_const(b0, width).push(WASM_OP[#i64Mul])
+    }
+}
+
+/// Emits address + bit-shift setup: stores `sh = bit_pos & 63` in [sh_local] and
+/// `addr = base + ((bit_pos >> 6) << 3)` in [addr_local], supporting both `#wasm32` and `#wasm64`.
+local emit_addr_and_shift(
+    buf: [int],
+    mode: WasmAddrMode,
+    width: int,
+    base_local: int,
+    idx_local: int,
+    sh_local: int,
+    addr_local: int,
+) -> [int] {
+    b0 = emit_bit_pos(buf, idx_local, width);
+    b1 = emit_local_tee(b0, sh_local);
+    b2 = emit_i64_const(b1, 6).push(WASM_OP[#i64ShrU]);
+    b3 = match mode {
+        #wasm32 -> push_sleb_unchecked(b2.push(WASM_OP[#i32WrapI64]).push(WASM_OP[#i32Const]), 3).push(
+            WASM_OP[#i32Shl],
+        ),
+        #wasm64 -> emit_i64_const(b2, 3).push(WASM_OP[#i64Shl]),
+    };
+    b4 = emit_local_get(b3, base_local);
+    add_op = match mode { #wasm32 -> WASM_OP[#i32Add], #wasm64 -> WASM_OP[#i64Add] };
+    b5 = emit_local_set(b4.push(add_op), addr_local);
+    b6 = emit_i64_const(emit_local_get(b5, sh_local), 63).push(WASM_OP[#i64And]);
+    emit_local_set(b6, sh_local)
+}
+
+/// Emits unsigned masking (`i64.and`) or two's-complement sign extension (`i64.shl` + `i64.shr_s`).
+local emit_extract_finish(buf: [int], width: int, signed: bool) -> [int] = if width == 64 {
+    buf
+} else if signed {
+    sh_ext = 64 - width;
+    b0 = emit_i64_const(buf, sh_ext).push(WASM_OP[#i64Shl]);
+    emit_i64_const(b0, sh_ext).push(WASM_OP[#i64ShrS])
+} else { emit_i64_const(buf, dense_width_mask(width)).push(WASM_OP[#i64And]) };
+
+/// Emits a complete WASM32/64 function body for `dense_get(base: addr_ty, idx: i64) -> i64`.
+///
+/// Uses strictly 8-byte aligned `i64.load align=8` with `i64.shr_u` and `i64.and` (or signed shift-extract).
+/// Non-pow2 widths emit the branchless 2-word `offset=0`/`offset=8` + `select` path.
+emit_dense_get_body(mode: WasmAddrMode, width: int, signed: bool) -> [int] | DenseWasmErr {
+    if width < 1 || width > WASM_DENSE_WORD_BITS { #invalidWidth } else {
+        hdr = match mode {
+            #wasm32 -> [2, 1, WASM_VAL[#i64], 1, WASM_VAL[#i32]],
+            #wasm64 -> [1, 2, WASM_VAL[#i64]],
+        };
+        b0 = emit_addr_and_shift(hdr, mode, width, 0, 1, 2, 3);
+        b1 = if dense_is_pow2_divisor(width) {
+            loaded = emit_i64_load_a8(emit_local_get(b0, 3), 0);
+            if width == 64 { loaded } else { emit_local_get(loaded, 2).push(WASM_OP[#i64ShrU]) }
+        } else {
+            lo_sh = emit_local_get(emit_i64_load_a8(emit_local_get(b0, 3), 0), 2).push(WASM_OP[#i64ShrU]);
+            zero_v = emit_i64_const(lo_sh, 0);
+            hi_ld = emit_i64_load_a8(emit_local_get(zero_v, 3), 8);
+            hi_sh = emit_local_get(emit_i64_const(hi_ld, 64), 2)
+                .push(WASM_OP[#i64Sub])
+                .push(WASM_OP[#i64Shl]);
+            cond = emit_local_get(hi_sh, 2).push(WASM_OP[#i64Eqz]);
+            cond.push(WASM_OP[#select]).push(WASM_OP[#i64Or])
+        };
+        emit_extract_finish(b1, width, signed).push(WASM_OP[#end])
+    }
+}
+
+/// Emits a complete WASM32/64 function body for `dense_set(base: addr_ty, idx: i64, val: i64) -> ()`.
+///
+/// Uses strictly 8-byte aligned `i64.load align=8` / `i64.store align=8`. For non-pow2 widths, the high-word
+/// RMW store is strictly guarded on `sh + width > 64` so the guard word is never written.
+emit_dense_set_body(mode: WasmAddrMode, width: int) -> [int] | DenseWasmErr {
+    if width < 1 || width > WASM_DENSE_WORD_BITS { #invalidWidth } else {
+        hdr = match mode {
+            #wasm32 -> [3, 1, WASM_VAL[#i64], 1, WASM_VAL[#i32], 2, WASM_VAL[#i64]],
+            #wasm64 -> [1, 4, WASM_VAL[#i64]],
+        };
+        b0 = emit_addr_and_shift(hdr, mode, width, 0, 1, 3, 4);
+        if width == 64 {
+            emit_i64_store_a8(emit_local_get(emit_local_get(b0, 4), 2), 0).push(WASM_OP[#end])
+        } else {
+            mask = dense_width_mask(width);
+            b1 = emit_local_set(emit_i64_const(emit_local_get(b0, 2), mask).push(WASM_OP[#i64And]), 5);
+            b2 = emit_local_get(b1, 4);
+            lo_ld = emit_i64_load_a8(emit_local_get(b2, 4), 0);
+            lo_msk = emit_local_get(emit_i64_const(lo_ld, mask), 3).push(WASM_OP[#i64Shl]);
+            lo_clr = emit_i64_const(lo_msk, -1).push(WASM_OP[#i64Xor]).push(WASM_OP[#i64And]);
+            lo_ins = emit_local_get(emit_local_get(lo_clr, 5), 3)
+                .push(WASM_OP[#i64Shl])
+                .push(WASM_OP[#i64Or]);
+            b3 = emit_i64_store_a8(lo_ins, 0);
+            b4 = if dense_is_pow2_divisor(width) { b3 } else {
+                cond = emit_i64_const(
+                    emit_i64_const(emit_local_get(b3, 3), width).push(WASM_OP[#i64Add]),
+                    64,
+                ).push(WASM_OP[#i64GtU]);
+                br0 = cond.push(WASM_OP[#if]).push(WASM_VAL[#blockVoid]);
+                br1 = emit_local_set(emit_local_get(emit_i64_const(br0, 64), 3).push(WASM_OP[#i64Sub]), 6);
+                br2 = emit_local_get(br1, 4);
+                hi_ld = emit_i64_load_a8(emit_local_get(br2, 4), 8);
+                hi_msk = emit_local_get(emit_i64_const(hi_ld, mask), 6).push(WASM_OP[#i64ShrU]);
+                hi_clr = emit_i64_const(hi_msk, -1).push(WASM_OP[#i64Xor]).push(WASM_OP[#i64And]);
+                hi_ins = emit_local_get(emit_local_get(hi_clr, 5), 6)
+                    .push(WASM_OP[#i64ShrU])
+                    .push(WASM_OP[#i64Or]);
+                emit_i64_store_a8(hi_ins, 8).push(WASM_OP[#end])
+            };
+            b4.push(WASM_OP[#end])
+        }
+    }
+}
+
+/// Frames a Memory section (`5`) for either `#wasm32` or `#wasm64` (Memory64 flag `0x04`).
+local emit_dense_mem_sec(mode: WasmAddrMode, min_pages: int[0..]) -> [int] = match mode {
+    #wasm32 -> emit_memory_section(min_pages, -1),
+    #wasm64 -> match frame_section(
+        WASM_SEC[#memory],
+        push_uleb_unchecked([1, WASM_MEM64_LIMITS_MIN], min_pages),
+    ) {
+        #wasmSectionBounds -> [],
+        (bs is [int]) -> bs,
+    },
+};
+
+/// Emits a complete standalone WASM32/64 binary module exporting `"memory"`, `"dense_get"`, and `"dense_set"`
+/// for the given `(mode, width, signed, min_pages)`.
+emit_dense_wasm_module(mode: WasmAddrMode, width: int, signed: bool, min_pages: int) -> [int] | DenseWasmErr {
+    if min_pages < 1 { #pageBoundsTrap } else {
+        match emit_dense_get_body(mode, width, signed) {
+            (e is DenseWasmErr) -> e,
+            (get_body is [int]) -> match emit_dense_set_body(mode, width) {
+                (e2 is DenseWasmErr) -> e2,
+                (set_body is [int]) -> {
+                    aty = addr_val_ty(mode);
+                    t0 = encode_func_type([aty, WASM_VAL[#i64]], [WASM_VAL[#i64]]);
+                    t1 = encode_func_type([aty, WASM_VAL[#i64], WASM_VAL[#i64]], []);
+                    sec_ty = emit_type_section(2, append_bytes(t0, t1));
+                    sec_fn = emit_function_section([0, 1]);
+                    sec_mem = emit_dense_mem_sec(mode, min_pages);
+                    ex0 = encode_export_entry("memory", WASM_EXT[#mem], 0);
+                    ex1 = encode_export_entry("dense_get", WASM_EXT[#func], 0);
+                    ex2 = encode_export_entry("dense_set", WASM_EXT[#func], 1);
+                    sec_ex = emit_export_section(3, append_bytes(append_bytes(ex0, ex1), ex2));
+                    bodies = append_bytes(encode_code_body(get_body), encode_code_body(set_body));
+                    sec_cd = emit_code_section(2, bodies);
+                    m0 = append_bytes(wasm_core_header(), sec_ty);
+                    m1 = append_bytes(append_bytes(m0, sec_fn), sec_mem);
+                    append_bytes(append_bytes(m1, sec_ex), sec_cd)
+                },
+            },
+        }
+    }
+}
+
+/// Allocates a canonical zero-initialized 64-bit word backing slab (`alloc_words` entries, including the `+1`
+/// zero guard word for non-pow2 widths when `len > 0`).
+dense_word_sim_alloc(width: int, len: int) -> [int] | DenseWasmErr = match dense_wasm_layout(width, len) {
+    (e is DenseWasmErr) -> e,
+    (lay is DenseWasmLayout) -> loop i {
+        initial .out: [int] = [];
+        while i < lay.alloc_words;
+        out' = out.push(0);
+    }.out,
+};
+
+/// Executes the lowered aligned `i64.load` / `i64.shr_u` / `select` / `i64.and` read model against [words],
+/// failing closed with `#pageBoundsTrap` if any word load would cross the backing end.
+dense_word_sim_get(words: [int], width: int, len: int, idx: int, signed: bool) -> int | DenseWasmErr {
+    if idx < 0 || idx >= len { #outOfBounds } else {
+        match dense_wasm_layout(width, len) {
+            (e is DenseWasmErr) -> e,
+            (lay is DenseWasmLayout) -> {
+                bit_pos = idx * width;
+                w = shr(bit_pos, 6);
+                sh = bitAnd(bit_pos, 63);
+                need_words = if lay.needs_two_word { w + 2 } else { w + 1 };
+                if need_words > words.len { #pageBoundsTrap } else {
+                    lo = get_byte(words, w, 0);
+                    raw = if !lay.needs_two_word {
+                        if width == 64 { lo } else { bitAnd(u64_shr(lo, sh), dense_width_mask(width)) }
+                    } else {
+                        hi = get_byte(words, w + 1, 0);
+                        hi_part = if sh == 0 { 0 } else { shl(hi, 64 - sh) };
+                        bitAnd(bitOr(u64_shr(lo, sh), hi_part), dense_width_mask(width))
+                    };
+                    if !signed || width == 64 { raw } else if bitAnd(raw, shl(1, width - 1)) != 0 {
+                        bitOr(raw, shl(-1, width))
+                    } else { raw }
+                }
+            },
+        }
+    }
+}
+
+/// Executes the lowered aligned `i64.load` / `i64.store` write model against [words], failing closed with
+/// `#pageBoundsTrap` if any write would touch past `data_words - 1` (enforcing guard isolation).
+dense_word_sim_set(words: [int], width: int, len: int, idx: int, val: int) -> [int] | DenseWasmErr {
+    if idx < 0 || idx >= len { #outOfBounds } else {
+        match dense_wasm_layout(width, len) {
+            (e is DenseWasmErr) -> e,
+            (lay is DenseWasmLayout) -> {
+                bit_pos = idx * width;
+                w = shr(bit_pos, 6);
+                sh = bitAnd(bit_pos, 63);
+                touches_hi = sh + width > 64;
+                if w >= lay.data_words
+                    || w >= words.len
+                    || touches_hi && (w + 1 >= lay.data_words || w + 1 >= words.len) {
+                    #pageBoundsTrap
+                } else if width == 64 { words.set(w, val) else #outOfBounds -> words } else {
+                    mask = dense_width_mask(width);
+                    mv = bitAnd(val, mask);
+                    lo = get_byte(words, w, 0);
+                    lo_clr = bitAnd(lo, bitXor(shl(mask, sh), -1));
+                    lo_new = bitOr(lo_clr, shl(mv, sh));
+                    w1 = words.set(w, lo_new) else #outOfBounds -> words;
+                    if !touches_hi { w1 } else {
+                        hi_sh = 64 - sh;
+                        hi = get_byte(w1, w + 1, 0);
+                        hi_clr = bitAnd(hi, bitXor(u64_shr(mask, hi_sh), -1));
+                        hi_new = bitOr(hi_clr, u64_shr(mv, hi_sh));
+                        w1.set(w + 1, hi_new) else #outOfBounds -> w1
+                    }
+                }
+            },
+        }
+    }
+}
