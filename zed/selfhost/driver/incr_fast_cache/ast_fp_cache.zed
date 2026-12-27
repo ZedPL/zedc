@@ -1,0 +1,413 @@
+//! Interned AST node arena with hash-consing deduplication, generation-stamped O(1) Merkle fingerprint
+//! caching, and alpha-invariant de Bruijn binder hashing
+//! (`zed/selfhost/driver/incr_fast_cache/ast_fp_cache.zed`).
+
+PortCaps = [];
+
+import driver.incr_fast_cache.fp128.{
+    Fp128,
+    fp128_zero,
+    fp_finish,
+    fp_hasher_new,
+    fp_write_fp,
+    fp_write_int,
+    fp_write_int_list,
+    fp_write_str,
+};
+
+/// Domain-separation and open-addressing constants for AST interning and fingerprinting.
+local AST_K = {
+    #dom_intern -> 0x4153_5449,
+    #dom_merkle -> 0x4153_544D,
+    #dom_alpha -> 0x4153_5441,
+    #dom_bound_var -> 0xB001,
+    #dom_free_var -> 0xF001,
+    #empty_slot -> -1,
+    #default_cap -> 32,
+    #grow_mul -> 2,
+    #load_num -> 7,
+    #load_den -> 10,
+};
+
+/// Canonical AST node kind tags.
+AST_LIT_INT = 1;
+
+AST_LIT_STR = 2;
+
+AST_IDENT = 3;
+
+AST_UNARY = 4;
+
+AST_BINARY = 5;
+
+AST_CALL = 6;
+
+AST_BLOCK = 7;
+
+AST_FN_DECL = 8;
+
+AST_TYPE_REF = 9;
+
+/// Compact immutable AST node stored in [AstFpCache].
+///
+/// ## Fields
+/// - [kind]: Node kind constant (`AST_LIT_INT`..`AST_TYPE_REF`).
+/// - [payload_int]: Integer literal, operator tag, symbol ID, or parameter count.
+/// - [payload_str]: String literal, identifier name, or declaration name.
+/// - [children]: Interned child `AstNodeId`s in canonical syntactic order.
+struct AstNode {
+    local _tag: #astNode = #astNode,
+    kind: int,
+    payload_int: int,
+    payload_str: Utf8String,
+    children: [int],
+}
+
+/// Arena-backed hash-consing AST interner and generation-stamped O(1) Merkle fingerprint cache.
+///
+/// ## Fields
+/// - [nodes]: Dense arena of deduplicated [AstNode] records indexed by `node_id`.
+/// - [intern_slots]: Power-of-2 open-addressed table mapping structural key -> `node_id` (`-1` empty).
+/// - [intern_hashes]: Cached 64-bit structural key hashes for zero-rehash growth.
+/// - [cached_lo]: Per-node cached lower 64-bit Merkle fingerprint lane.
+/// - [cached_hi]: Per-node cached upper 64-bit Merkle fingerprint lane.
+/// - [cached_gen]: Per-node cache generation stamp (`== epoch` means valid O(1) cache hit).
+/// - [epoch]: Current cache validity generation (bumped in O(1) to invalidate all cached entries).
+/// - [cache_hits]: Cumulative O(1) fingerprint cache hit count.
+/// - [cache_misses]: Cumulative fingerprint cache miss count.
+/// - [intern_dedups]: Cumulative hash-consing deduplication hit count.
+struct AstFpCache {
+    local _tag: #astFpCache = #astFpCache,
+    nodes: [AstNode],
+    intern_slots: [int],
+    intern_hashes: [int],
+    cached_lo: [int],
+    cached_hi: [int],
+    cached_gen: [int],
+    epoch: int,
+    cache_hits: int,
+    cache_misses: int,
+    intern_dedups: int,
+}
+
+/// Result returned when interning an [AstNode] into [AstFpCache].
+struct AstInternResult { cache: AstFpCache, node_id: int, deduplicated: bool }
+
+/// Result returned when querying a memoized [Fp128] from [AstFpCache].
+struct AstFpResult { cache: AstFpCache, fp: Fp128 }
+
+/// Safe integer read with fallback [def].
+local int_at(arr: [int], idx: int, def: int) -> int = if idx >= 0 && idx < arr.len { arr[idx] } else { def };
+
+/// Uniquely updates `arr[idx] = val` in place.
+local set_int_u(arr: [int], idx: int[0..], val: int) -> [int] = if idx < arr.len { arr.set(idx, val) } else {
+    arr
+};
+
+/// Exact equality of two integer arrays.
+local int_list_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && i < b.len && ok;
+        if a[i] != b[i] {
+            ok' = false;
+        };
+    }.ok;
+
+/// Exact structural equality of two [AstNode] records (shallow on interned child IDs).
+local ast_node_eq(a: AstNode, b: AstNode) -> bool = a.kind == b.kind
+    && a.payload_int == b.payload_int
+    && a.payload_str == b.payload_str
+    && int_list_eq(a.children, b.children);
+
+/// Computes the 64-bit structural interning key hash for [node].
+local ast_node_intern_hash(node: AstNode) -> int {
+    h0 = fp_hasher_new(AST_K[#dom_intern]);
+    h1 = fp_write_int(fp_write_int(h0, node.kind), node.payload_int);
+    h2 = fp_write_int_list(fp_write_str(h1, node.payload_str), node.children);
+    fp_finish(h2).lo
+}
+
+/// Allocates a fresh empty [AstFpCache].
+ast_fp_cache_new() -> AstFpCache {
+    cap = AST_K[#default_cap];
+    slots = for _i in 0..<cap { AST_K[#empty_slot] };
+    hashes = for _i in 0..<cap { 0 };
+    AstFpCache(
+        nodes: [],
+        intern_slots: slots,
+        intern_hashes: hashes,
+        cached_lo: [],
+        cached_hi: [],
+        cached_gen: [],
+        epoch: 1,
+        cache_hits: 0,
+        cache_misses: 0,
+        intern_dedups: 0,
+    )
+}
+
+/// Invalidates all memoized AST fingerprints in O(1) time by bumping the cache epoch.
+ast_cache_invalidate_all_o1(cache: AstFpCache) -> AstFpCache = cache with { epoch = cache.epoch + 1 };
+
+/// Inserts `(node_id, h)` into raw intern table arrays `(slots, hashes)` assuming free capacity.
+local intern_raw_put(slots: [int], hashes: [int], node_id: int, h: int) -> ([int], [int]) {
+    cap = slots.len;
+    mask = cap - 1;
+    st = loop step {
+        initial .slot = bitAnd(h, mask);
+        initial .done = false;
+        while step < cap && !done;
+        if int_at(slots, slot, AST_K[#empty_slot]) == AST_K[#empty_slot] {
+            done' = true;
+        } else {
+            slot' = bitAnd(slot + 1, mask);
+        };
+    };
+    idx = if st.slot >= 0 then st.slot else 0;
+    (set_int_u(slots, idx, node_id), set_int_u(hashes, idx, h))
+}
+
+/// Rehashes the hash-consing intern table to `new_cap` using cached 64-bit hashes.
+local rehash_intern_table(cache: AstFpCache, new_cap: int) -> AstFpCache {
+    init_slots = for _i in 0..<new_cap { AST_K[#empty_slot] };
+    init_hashes = for _i in 0..<new_cap { 0 };
+    st = loop i {
+        initial .slots = init_slots;
+        initial .hashes = init_hashes;
+        while i < cache.intern_slots.len;
+        nid = int_at(cache.intern_slots, i, AST_K[#empty_slot]);
+        if nid != AST_K[#empty_slot] {
+            (ns, nh) = intern_raw_put(slots, hashes, nid, int_at(cache.intern_hashes, i, 0));
+            slots' = ns;
+            hashes' = nh;
+        };
+    };
+    cache with { intern_slots = st.slots, intern_hashes = st.hashes }
+}
+
+/// Interns [node] into [cache] via hash-consing, returning an existing canonical ID on structural match.
+ast_cache_intern(cache: AstFpCache, node: AstNode) -> AstInternResult {
+    h = ast_node_intern_hash(node);
+    cap = cache.intern_slots.len;
+    mask = cap - 1;
+    probe = loop step {
+        initial .slot = bitAnd(h, mask);
+        initial .done = false;
+        initial .found_id = AST_K[#empty_slot];
+        while step < cap && !done;
+        nid = int_at(cache.intern_slots, slot, AST_K[#empty_slot]);
+        if nid == AST_K[#empty_slot] {
+            done' = true;
+        } else if int_at(cache.intern_hashes, slot, 0) == h
+            && nid >= 0
+            && nid < cache.nodes.len
+            && ast_node_eq(cache.nodes[nid], node) {
+            done' = true;
+            found_id' = nid;
+        } else {
+            slot' = bitAnd(slot + 1, mask);
+        };
+    };
+    if probe.found_id != AST_K[#empty_slot] {
+        AstInternResult(
+            cache: cache with { intern_dedups = cache.intern_dedups + 1 },
+            node_id: probe.found_id,
+            deduplicated: true,
+        )
+    } else {
+        grown = if (cache.nodes.len + 1) * AST_K[#load_den] > cap * AST_K[#load_num] {
+            rehash_intern_table(cache, cap * AST_K[#grow_mul])
+        } else { cache };
+        new_id = grown.nodes.len;
+        (ns, nh) = intern_raw_put(grown.intern_slots, grown.intern_hashes, new_id, h);
+        next_cache = AstFpCache(
+            nodes: grown.nodes.push(node),
+            intern_slots: ns,
+            intern_hashes: nh,
+            cached_lo: grown.cached_lo.push(0),
+            cached_hi: grown.cached_hi.push(0),
+            cached_gen: grown.cached_gen.push(0),
+            epoch: grown.epoch,
+            cache_hits: grown.cache_hits,
+            cache_misses: grown.cache_misses,
+            intern_dedups: grown.intern_dedups,
+        );
+        AstInternResult(cache: next_cache, node_id: new_id, deduplicated: false)
+    }
+}
+
+/// Combines one [AstNode]'s local fields with its already-computed child fingerprints.
+local hash_node_with_child_fps(node: AstNode, lo_arr: [int], hi_arr: [int]) -> Fp128 {
+    h0 = fp_hasher_new(AST_K[#dom_merkle]);
+    h1 = fp_write_str(fp_write_int(fp_write_int(h0, node.kind), node.payload_int), node.payload_str);
+    h2 = fp_write_int(h1, node.children.len);
+    h3 = loop i {
+        initial .cur = h2;
+        while i < node.children.len;
+        cid = node.children[i];
+        cfp = Fp128(lo: int_at(lo_arr, cid, 0), hi: int_at(hi_arr, cid, 0));
+        cur' = fp_write_fp(cur, cfp);
+    }.cur;
+    fp_finish(h3)
+}
+
+/// Pops the last element of an integer stack, returning `(prefix, top)`.
+local pop_int_stack(st: [int]) -> ([int], int) {
+    if st.len == 0 { ([], -1) } else {
+        top = st[st.len - 1];
+        rest = for i in 0..<st.len - 1 { st[i] };
+        (rest, top)
+    }
+}
+
+/// Computes or retrieves the memoized 128-bit Merkle fingerprint of [root_id] in [cache].
+ast_cache_fp(cache: AstFpCache, root_id: int) -> AstFpResult {
+    if root_id < 0 || root_id >= cache.nodes.len { AstFpResult(cache:, fp: fp128_zero()) } else if int_at(
+        cache.cached_gen,
+        root_id,
+        0,
+    )
+        == cache.epoch {
+        fp = Fp128(lo: int_at(cache.cached_lo, root_id, 0), hi: int_at(cache.cached_hi, root_id, 0));
+        AstFpResult(cache: cache with { cache_hits = cache.cache_hits + 1 }, fp:)
+    } else {
+        st = loop {
+            initial .ids = [root_id];
+            initial .phase = [0];
+            initial .lo_arr = cache.cached_lo;
+            initial .hi_arr = cache.cached_hi;
+            initial .gen_arr = cache.cached_gen;
+            initial .hits = cache.cache_hits;
+            initial .misses = cache.cache_misses;
+            while ids.len > 0;
+            (rest_ids, nid) = pop_int_stack(ids);
+            (rest_ph, ph) = pop_int_stack(phase);
+            if nid < 0 || nid >= cache.nodes.len {
+                ids' = rest_ids;
+                phase' = rest_ph;
+            } else if int_at(gen_arr, nid, 0) == cache.epoch {
+                ids' = rest_ids;
+                phase' = rest_ph;
+                hits' = hits + 1;
+            } else if ph == 0 {
+                node = cache.nodes[nid];
+                pushed = loop ci {
+                    initial .s_id = rest_ids.push(nid);
+                    initial .s_ph = rest_ph.push(1);
+                    while ci < node.children.len;
+                    cid = node.children[ci];
+                    if cid >= 0 && cid < cache.nodes.len && int_at(gen_arr, cid, 0) != cache.epoch {
+                        s_id' = s_id.push(cid);
+                        s_ph' = s_ph.push(0);
+                    };
+                };
+                ids' = pushed.s_id;
+                phase' = pushed.s_ph;
+            } else {
+                node = cache.nodes[nid];
+                fp = hash_node_with_child_fps(node, lo_arr, hi_arr);
+                ni = if nid >= 0 then nid else 0;
+                lo_arr' = set_int_u(lo_arr, ni, fp.lo);
+                hi_arr' = set_int_u(hi_arr, ni, fp.hi);
+                gen_arr' = set_int_u(gen_arr, ni, cache.epoch);
+                misses' = misses + 1;
+                ids' = rest_ids;
+                phase' = rest_ph;
+            };
+        };
+        next_cache = cache with {
+            cached_lo = st.lo_arr,
+            cached_hi = st.hi_arr,
+            cached_gen = st.gen_arr,
+            cache_hits = st.hits,
+            cache_misses = st.misses,
+        };
+        out_fp = Fp128(lo: int_at(st.lo_arr, root_id, 0), hi: int_at(st.hi_arr, root_id, 0));
+        AstFpResult(cache: next_cache, fp: out_fp)
+    }
+}
+
+/// Finds lexical de Bruijn index of [sym_id] in [bound_syms] (`-1` if free).
+local find_bound_index(bound_syms: [int], sym_id: int) -> int = loop i {
+    initial .found = -1;
+    while i < bound_syms.len && found < 0;
+    if bound_syms[i] == sym_id {
+        found' = i;
+    };
+}.found;
+
+/// Computes an alpha-invariant de Bruijn fingerprint for [root_id] with lexical [bound_syms].
+ast_cache_alpha_fp(cache: AstFpCache, root_id: int, bound_syms: [int]) -> Fp128 {
+    if root_id < 0 || root_id >= cache.nodes.len { fp128_zero() } else {
+        st = loop {
+            initial .stack = [root_id];
+            initial .h = fp_hasher_new(AST_K[#dom_alpha]);
+            while stack.len > 0;
+            (rest, nid) = pop_int_stack(stack);
+            if nid < 0 || nid >= cache.nodes.len {
+                stack' = rest;
+            } else {
+                node = cache.nodes[nid];
+                h1 = fp_write_int(h, node.kind);
+                h2 = if node.kind == AST_IDENT {
+                    bidx = find_bound_index(bound_syms, node.payload_int);
+                    if bidx >= 0 { fp_write_int(fp_write_int(h1, AST_K[#dom_bound_var]), bidx) } else {
+                        fp_write_str(
+                            fp_write_int(fp_write_int(h1, AST_K[#dom_free_var]), node.payload_int),
+                            node.payload_str,
+                        )
+                    }
+                } else { fp_write_str(fp_write_int(h1, node.payload_int), node.payload_str) };
+                h' = fp_write_int(h2, node.children.len);
+                stack' = loop ci {
+                    initial .cur = rest;
+                    while ci < node.children.len;
+                    cur' = cur.push(node.children[node.children.len - 1 - ci]);
+                }.cur;
+            };
+        };
+        fp_finish(st.h)
+    }
+}
+
+/// Uncached reference Merkle AST fingerprint oracle for bit-for-bit differential verification.
+naive_ast_fp(nodes: [AstNode], root_id: int) -> Fp128 {
+    if root_id < 0 || root_id >= nodes.len { fp128_zero() } else {
+        init_lo = for _i in 0..<nodes.len { 0 };
+        init_hi = for _i in 0..<nodes.len { 0 };
+        st = loop {
+            initial .ids = [root_id];
+            initial .phase = [0];
+            initial .lo_arr = init_lo;
+            initial .hi_arr = init_hi;
+            while ids.len > 0;
+            (rest_ids, nid) = pop_int_stack(ids);
+            (rest_ph, ph) = pop_int_stack(phase);
+            if nid < 0 || nid >= nodes.len {
+                ids' = rest_ids;
+                phase' = rest_ph;
+            } else if ph == 0 {
+                node = nodes[nid];
+                pushed = loop ci {
+                    initial .s_id = rest_ids.push(nid);
+                    initial .s_ph = rest_ph.push(1);
+                    while ci < node.children.len;
+                    s_id' = s_id.push(node.children[ci]);
+                    s_ph' = s_ph.push(0);
+                };
+                ids' = pushed.s_id;
+                phase' = pushed.s_ph;
+            } else {
+                node = nodes[nid];
+                fp = hash_node_with_child_fps(node, lo_arr, hi_arr);
+                ni = if nid >= 0 then nid else 0;
+                lo_arr' = set_int_u(lo_arr, ni, fp.lo);
+                hi_arr' = set_int_u(hi_arr, ni, fp.hi);
+                ids' = rest_ids;
+                phase' = rest_ph;
+            };
+        };
+        Fp128(lo: int_at(st.lo_arr, root_id, 0), hi: int_at(st.hi_arr, root_id, 0))
+    }
+}

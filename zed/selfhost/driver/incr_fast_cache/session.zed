@@ -1,0 +1,171 @@
+//! Unified compile-time incremental fast-cache session integrating O(1) symbol lookup tables, interned AST
+//! fingerprint caching, and incremental module graph hashing with early cutoff
+//! (`zed/selfhost/driver/incr_fast_cache/session.zed`).
+
+PortCaps = [];
+
+import driver.incr_fast_cache.ast_fp_cache.{
+    AstFpCache,
+    AstNode,
+    ast_cache_fp,
+    ast_cache_intern,
+    ast_fp_cache_new,
+};
+import driver.incr_fast_cache.fp128.{Fp128, fp128_zero};
+import driver.incr_fast_cache.module_graph_hash.{
+    FastModuleGraph,
+    ModuleEdit,
+    ModuleGraphError,
+    batch_update_incremental,
+    build_fast_module_graph,
+};
+import driver.incr_fast_cache.sym_lookup_table.{
+    FastSymTable,
+    SymLookupHit,
+    fast_sym_table_get_with_probes,
+    fast_sym_table_insert,
+    fast_sym_table_new,
+};
+
+/// Module registration record for initializing an [IncrFastCacheSession].
+///
+/// ## Fields
+/// - [name]: Canonical module path (e.g. `"math.linalg"`).
+/// - [dep_ids]: Direct dependency module IDs (`0..<n`).
+/// - [body_root]: Interned root `AstNodeId` of the module implementation body.
+/// - [export_root]: Interned root `AstNodeId` of the module public interface/exports.
+/// - [exported_syms]: Exported symbol names bound in the O(1) global symbol table.
+struct SessionModuleSpec {
+    name: Utf8String,
+    dep_ids: [int],
+    body_root: int,
+    export_root: int,
+    exported_syms: [Utf8String],
+}
+
+/// Integrated compile-time incremental cache session combining:
+/// 1. [mod_index] and [sym_table]: O(1) h2-tagged symbol and module lookup tables.
+/// 2. [ast_cache]: Hash-consed AST interner + generation-stamped O(1) Merkle fingerprint cache.
+/// 3. [graph]: Incremental module DAG hasher with early cutoff and bounded dirty-cone propagation.
+struct IncrFastCacheSession {
+    local _tag: #incrFastCacheSession = #incrFastCacheSession,
+    mod_index: FastSymTable,
+    sym_table: FastSymTable,
+    ast_cache: AstFpCache,
+    graph: FastModuleGraph,
+}
+
+/// Telemetry returned by an incremental wave commit on [IncrFastCacheSession].
+struct SessionWaveResult {
+    session: IncrFastCacheSession,
+    rehashed_mods: int,
+    cutoff_hits: int,
+    dirty_cone_size: int,
+    ast_hits_delta: int,
+    ast_misses_delta: int,
+}
+
+/// Interns one [AstNode] into a session's [AstFpCache] during pre-build construction.
+session_intern_ast(cache: AstFpCache, node: AstNode) -> (AstFpCache, int) {
+    res = ast_cache_intern(cache, node);
+    (res.cache, res.node_id)
+}
+
+/// Builds an [IncrFastCacheSession] from pre-interned [ast_cache] and module [specs].
+incr_fast_cache_session_new(ast_cache: AstFpCache, specs: [SessionModuleSpec]) -> IncrFastCacheSession
+    | ModuleGraphError {
+    n = specs.len;
+    init_state = loop i {
+        initial .mi = fast_sym_table_new();
+        initial .st = fast_sym_table_new();
+        initial .ac = ast_cache;
+        initial .deps_in: [[int]] = [];
+        initial .lfps: [Fp128] = [];
+        initial .efps: [Fp128] = [];
+        while i < n;
+        sp = specs[i];
+        mi' = fast_sym_table_insert(mi, sp.name, i);
+        st' = loop j {
+            initial .cur = st;
+            while j < sp.exported_syms.len;
+            sym_val = i * 100000 + j;
+            cur' = fast_sym_table_insert(cur, sp.exported_syms[j], sym_val);
+        }.cur;
+        r_body = ast_cache_fp(ac, sp.body_root);
+        r_exp = ast_cache_fp(r_body.cache, sp.export_root);
+        ac' = r_exp.cache;
+        deps_in' = deps_in.push(sp.dep_ids);
+        lfps' = lfps.push(r_body.fp);
+        efps' = efps.push(r_exp.fp);
+    };
+    match build_fast_module_graph(init_state.deps_in, init_state.lfps, init_state.efps) {
+        (g is FastModuleGraph) -> IncrFastCacheSession(
+            mod_index: init_state.mi,
+            sym_table: init_state.st,
+            ast_cache: init_state.ac,
+            graph: g,
+        ),
+        (err is ModuleGraphError) -> err,
+    }
+}
+
+/// Resolves a module name to its dense `mod_id` in O(1) expected time.
+session_lookup_module(
+    sess: IncrFastCacheSession,
+    mod_name: Utf8String,
+) -> SymLookupHit = fast_sym_table_get_with_probes(sess.mod_index, mod_name);
+
+/// Resolves an exported symbol name in O(1) expected time.
+session_lookup_symbol(
+    sess: IncrFastCacheSession,
+    sym_name: Utf8String,
+) -> SymLookupHit = fast_sym_table_get_with_probes(sess.sym_table, sym_name);
+
+/// Commits an edit to module [mod_name] with new interned `(new_body_root, new_export_root)` ASTs.
+session_commit_module_edit(
+    sess: IncrFastCacheSession,
+    mod_name: Utf8String,
+    new_body_root: int,
+    new_export_root: int,
+) -> SessionWaveResult {
+    hit = fast_sym_table_get_with_probes(sess.mod_index, mod_name);
+    if !hit.found {
+        SessionWaveResult(
+            session: sess,
+            rehashed_mods: 0,
+            cutoff_hits: 0,
+            dirty_cone_size: 0,
+            ast_hits_delta: 0,
+            ast_misses_delta: 0,
+        )
+    } else {
+        hits_before = sess.ast_cache.cache_hits;
+        misses_before = sess.ast_cache.cache_misses;
+        r_body = ast_cache_fp(sess.ast_cache, new_body_root);
+        r_exp = ast_cache_fp(r_body.cache, new_export_root);
+        upd = batch_update_incremental(
+            sess.graph,
+            [ModuleEdit(mod_id: hit.value, local_fp: r_body.fp, export_fp: r_exp.fp)],
+        );
+        next_sess = sess with { ast_cache = r_exp.cache, graph = upd.graph };
+        SessionWaveResult(
+            session: next_sess,
+            rehashed_mods: upd.rehashed_count,
+            cutoff_hits: upd.cutoff_hits,
+            dirty_cone_size: upd.dirty_cone_size,
+            ast_hits_delta: r_exp.cache.cache_hits - hits_before,
+            ast_misses_delta: r_exp.cache.cache_misses - misses_before,
+        )
+    }
+}
+
+/// Returns the current transitive build [Fp128] for [mod_name], or zero if unknown.
+session_module_trans_fp(sess: IncrFastCacheSession, mod_name: Utf8String) -> Fp128 {
+    hit = fast_sym_table_get_with_probes(sess.mod_index, mod_name);
+    if hit.found && hit.value >= 0 && hit.value < sess.graph.trans_fps.len {
+        sess.graph.trans_fps[hit.value]
+    } else { fp128_zero() }
+}
+
+/// Returns a fresh empty [AstFpCache] for callers constructing session inputs.
+session_empty_ast_cache() -> AstFpCache = ast_fp_cache_new();

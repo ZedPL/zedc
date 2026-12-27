@@ -1,0 +1,452 @@
+//! Compile-time incremental module graph hashing with deterministic topological ordering, early-cutoff
+//! interface fingerprinting, and bounded dirty-cone propagation
+//! (`zed/selfhost/driver/incr_fast_cache/module_graph_hash.zed`).
+
+PortCaps = [];
+
+import driver.incr_fast_cache.fp128.{
+    Fp128,
+    fp128_eq,
+    fp128_zero,
+    fp_finish,
+    fp_hasher_new,
+    fp_write_fp,
+    fp_write_int,
+};
+
+/// Domain-separation tags for module graph interface and build-unit fingerprinting.
+local MG_K = { #dom_iface -> 0x4D47_4946, #dom_build -> 0x4D47_4244, #dom_root -> 0x4D47_5254 };
+
+/// Error variants returned when constructing a [FastModuleGraph].
+type ModuleGraphError = #errCycleDetected | #errInvalidDep;
+
+/// Single module edit entry passed to batch incremental graph updates.
+///
+/// ## Fields
+/// - [mod_id]: Dense module identifier (`0 <= mod_id < n`).
+/// - [local_fp]: New 128-bit local body/implementation fingerprint.
+/// - [export_fp]: New 128-bit public exported interface fingerprint.
+struct ModuleEdit { mod_id: int, local_fp: Fp128, export_fp: Fp128 }
+
+/// Incremental module dependency DAG with cached per-module interface and transitive build hashes.
+///
+/// ## Fields
+/// - [deps]: Canonical sorted, deduplicated direct dependency lists (`deps[u]` = modules `u` imports).
+/// - [rev_deps]: Reverse adjacency lists (`rev_deps[v]` = modules directly importing `v`).
+/// - [topo_order]: Deterministic topological order (dependencies precede dependents).
+/// - [topo_rank]: Inverse permutation mapping `mod_id -> rank` in `topo_order`.
+/// - [local_fps]: Per-module local implementation fingerprint.
+/// - [export_fps]: Per-module public interface fingerprint.
+/// - [iface_trans_fps]: Memoized transitive interface fingerprint (stable across body-only edits).
+/// - [trans_fps]: Memoized full transitive build fingerprint (`H(local_fp, iface_trans_fp)`).
+/// - [wave]: Monotonic incremental update wave counter.
+struct FastModuleGraph {
+    local _tag: #fastModuleGraph = #fastModuleGraph,
+    deps: [[int]],
+    rev_deps: [[int]],
+    topo_order: [int],
+    topo_rank: [int],
+    local_fps: [Fp128],
+    export_fps: [Fp128],
+    iface_trans_fps: [Fp128],
+    trans_fps: [Fp128],
+    wave: int,
+}
+
+/// Outcome of an incremental module graph hashing update wave.
+///
+/// ## Fields
+/// - [graph]: Updated [FastModuleGraph].
+/// - [rehashed_count]: Exact number of modules whose hashes were recomputed in this wave.
+/// - [cutoff_hits]: Number of edited modules whose unchanged `export_fp` triggered early cutoff.
+/// - [dirty_cone_size]: Number of modules entering the interface-invalidation dirty cone.
+struct ModuleWaveUpdate {
+    graph: FastModuleGraph,
+    rehashed_count: int,
+    cutoff_hits: int,
+    dirty_cone_size: int,
+}
+
+/// Safe integer read with zero fallback.
+local int_at(arr: [int], idx: int) -> int = if idx >= 0 && idx < arr.len { arr[idx] } else { 0 };
+
+/// Safe [Fp128] read with zero fallback.
+local fp_at(arr: [Fp128], idx: int) -> Fp128 = if idx >= 0 && idx < arr.len { arr[idx] } else {
+    fp128_zero()
+};
+
+/// Uniquely updates `arr[idx] = val` in place for `[int]`.
+local set_int_u(arr: [int], idx: int[0..], val: int) -> [int] = if idx < arr.len { arr.set(idx, val) } else {
+    arr
+};
+
+/// Uniquely updates `arr[idx] = val` in place for `[Fp128]`.
+local set_fp_u(arr: [Fp128], idx: int[0..], val: Fp128) -> [Fp128] = if idx < arr.len {
+    arr.set(idx, val)
+} else { arr };
+
+/// Inserts integer [val] into sorted unique ascending list [xs].
+local insert_sorted_unique(xs: [int], val: int) -> [int] {
+    st = loop i {
+        initial .out: [int] = [];
+        initial .inserted = false;
+        while i < xs.len;
+        cur = xs[i];
+        if !inserted && val < cur {
+            out' = out.push(val).push(cur);
+            inserted' = true;
+        } else if !inserted && val == cur {
+            out' = out.push(cur);
+            inserted' = true;
+        } else {
+            out' = out.push(cur);
+        };
+    };
+    if st.inserted then st.out else st.out.push(val)
+}
+
+/// Canonicalizes a dependency list by sorting ascending and removing duplicates.
+local canonicalize_deps(raw: [int]) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < raw.len;
+    out' = insert_sorted_unique(out, raw[i]);
+}.out;
+
+/// Computes one module's transitive interface fingerprint from `export_fp[u]` and dep interface FPs.
+local compute_iface_fp(u: int, export_fp: Fp128, u_deps: [int], iface_fps: [Fp128]) -> Fp128 {
+    h0 = fp_write_fp(fp_write_int(fp_hasher_new(MG_K[#dom_iface]), u), export_fp);
+    h1 = fp_write_int(h0, u_deps.len);
+    h2 = loop i {
+        initial .cur = h1;
+        while i < u_deps.len;
+        d = u_deps[i];
+        cur' = fp_write_fp(fp_write_int(cur, d), fp_at(iface_fps, d));
+    }.cur;
+    fp_finish(h2)
+}
+
+/// Computes one module's transitive build fingerprint from `local_fp[u]` and `iface_trans_fp[u]`.
+local compute_build_fp(u: int, local_fp: Fp128, iface_fp: Fp128) -> Fp128 {
+    h0 = fp_write_int(fp_hasher_new(MG_K[#dom_build]), u);
+    fp_finish(fp_write_fp(fp_write_fp(h0, local_fp), iface_fp))
+}
+
+/// Validates and canonicalizes dependency lists; returns `#errInvalidDep` on out-of-range or self-edge.
+local validate_and_canon_deps(deps_in: [[int]]) -> [[int]] | #errInvalidDep {
+    n = deps_in.len;
+    st = loop u {
+        initial .ok = true;
+        initial .out: [[int]] = [];
+        while u < n && ok;
+        canon = canonicalize_deps(deps_in[u]);
+        valid_u = loop j {
+            initial .vok = true;
+            while j < canon.len && vok;
+            d = canon[j];
+            if d < 0 || d >= n || d == u {
+                vok' = false;
+            };
+        }.vok;
+        if !valid_u {
+            ok' = false;
+        } else {
+            out' = out.push(canon);
+        };
+    };
+    if st.ok then st.out else #errInvalidDep
+}
+
+/// Builds reverse adjacency lists `rev_deps[v]` for all modules `0..<n`.
+local build_rev_deps(deps: [[int]]) -> [[int]] {
+    n = deps.len;
+    empty_rev: [[int]] = for _i in 0..<n { [] };
+    loop u {
+        initial .rev = empty_rev;
+        while u < n;
+        u_deps = deps[u];
+        rev' = loop j {
+            initial .cur = rev;
+            while j < u_deps.len;
+            d = u_deps[j];
+            if d >= 0 && d < cur.len {
+                cur' = cur.set(d, cur[d].push(u));
+            };
+        }.cur;
+    }.rev
+}
+
+/// Runs deterministic Kahn topological sort (lowest ready ID first); returns empty on cycle.
+local compute_topo_order(deps: [[int]], rev_deps: [[int]]) -> [int] {
+    n = deps.len;
+    init_indeg = for u in 0..<n { deps[u].len };
+    init_done = for _u in 0..<n { 0 };
+    loop step {
+        initial .indeg = init_indeg;
+        initial .done = init_done;
+        initial .order: [int] = [];
+        initial .stuck = false;
+        while step < n && !stuck;
+        pick = loop u {
+            initial .chosen = -1;
+            while u < n && chosen < 0;
+            if int_at(done, u) == 0 && int_at(indeg, u) == 0 {
+                chosen' = u;
+            };
+        }.chosen;
+        if pick < 0 {
+            stuck' = true;
+        } else {
+            pi = if pick >= 0 then pick else 0;
+            done' = set_int_u(done, pi, 1);
+            order' = order.push(pick);
+            dependents = rev_deps[pi];
+            indeg' = loop j {
+                initial .cur = indeg;
+                while j < dependents.len;
+                w = dependents[j];
+                if w >= 0 && w < cur.len {
+                    cur' = set_int_u(cur, w, int_at(cur, w) - 1);
+                };
+            }.cur;
+        };
+    }.order
+}
+
+/// Constructs a validated [FastModuleGraph] and computes initial cached fingerprints in topo order.
+build_fast_module_graph(deps_in: [[int]], local_fps: [Fp128], export_fps: [Fp128]) -> FastModuleGraph
+    | ModuleGraphError {
+    n = deps_in.len;
+    if local_fps.len != n || export_fps.len != n { #errInvalidDep } else {
+        match validate_and_canon_deps(deps_in) {
+            #errInvalidDep -> #errInvalidDep,
+            (deps is [[int]]) -> {
+                rev_deps = build_rev_deps(deps);
+                topo_order = compute_topo_order(deps, rev_deps);
+                if topo_order.len != n { #errCycleDetected } else {
+                    init_rank = for _i in 0..<n { 0 };
+                    topo_rank = loop r {
+                        initial .rk = init_rank;
+                        while r < n;
+                        u = topo_order[r];
+                        ui = if u >= 0 then u else 0;
+                        rk' = set_int_u(rk, ui, r);
+                    }.rk;
+                    z_arr = for _i in 0..<n { fp128_zero() };
+                    hashed = loop r {
+                        initial .ifps = z_arr;
+                        initial .tfps = z_arr;
+                        while r < n;
+                        u = topo_order[r];
+                        ui = if u >= 0 then u else 0;
+                        ifp = compute_iface_fp(u, fp_at(export_fps, u), deps[ui], ifps);
+                        tfp = compute_build_fp(u, fp_at(local_fps, u), ifp);
+                        ifps' = set_fp_u(ifps, ui, ifp);
+                        tfps' = set_fp_u(tfps, ui, tfp);
+                    };
+                    FastModuleGraph(
+                        deps:,
+                        rev_deps:,
+                        topo_order:,
+                        topo_rank:,
+                        local_fps:,
+                        export_fps:,
+                        iface_trans_fps: hashed.ifps,
+                        trans_fps: hashed.tfps,
+                        wave: 0,
+                    )
+                }
+            },
+        }
+    }
+}
+
+/// Pops the top integer from [st], returning `(rest, top)`.
+local pop_stack(st: [int]) -> ([int], int) {
+    if st.len == 0 { ([], -1) } else {
+        top = st[st.len - 1];
+        rest = for i in 0..<st.len - 1 { st[i] };
+        (rest, top)
+    }
+}
+
+/// Marks all modules reachable from [seeds] along reverse dependencies (`rev_deps`).
+local mark_dirty_cone(rev_deps: [[int]], seeds: [int]) -> ([int], int) {
+    n = rev_deps.len;
+    init_dirty = for _i in 0..<n { 0 };
+    seeded = loop i {
+        initial .dirty = init_dirty;
+        initial .stack: [int] = [];
+        initial .cnt = 0;
+        while i < seeds.len;
+        s = seeds[i];
+        if s >= 0 && s < n && int_at(dirty, s) == 0 {
+            dirty' = set_int_u(dirty, s, 1);
+            stack' = stack.push(s);
+            cnt' = cnt + 1;
+        };
+    };
+    st = loop {
+        initial .dirty = seeded.dirty;
+        initial .stack = seeded.stack;
+        initial .cnt = seeded.cnt;
+        while stack.len > 0;
+        (rest, v) = pop_stack(stack);
+        vi = if v >= 0 && v < n then v else 0;
+        revs = rev_deps[vi];
+        pushed = loop j {
+            initial .d_cur = dirty;
+            initial .s_cur = rest;
+            initial .c_cur = cnt;
+            while j < revs.len;
+            w = revs[j];
+            if w >= 0 && w < n && int_at(d_cur, w) == 0 {
+                d_cur' = set_int_u(d_cur, w, 1);
+                s_cur' = s_cur.push(w);
+                c_cur' = c_cur + 1;
+            };
+        };
+        dirty' = pushed.d_cur;
+        stack' = pushed.s_cur;
+        cnt' = pushed.c_cur;
+    };
+    (st.dirty, st.cnt)
+}
+
+/// Coalesced batch edit state separating interface-invalidating seeds from early-cutoff body edits.
+local struct CoalescedEdits {
+    lfps: [Fp128],
+    efps: [Fp128],
+    iface_seeds: [int],
+    body_only: [int],
+    cutoffs: int,
+}
+
+/// Merges duplicate edits per module and classifies final `export_fp` changes against `g.export_fps`.
+local coalesce_batch_edits(g: FastModuleGraph, edits: [ModuleEdit]) -> CoalescedEdits {
+    n = g.deps.len;
+    init_touched = for _i in 0..<n { 0 };
+    merged = loop i {
+        initial .lfps = g.local_fps;
+        initial .efps = g.export_fps;
+        initial .touched = init_touched;
+        while i < edits.len;
+        ed = edits[i];
+        u = ed.mod_id;
+        if u >= 0 && u < n {
+            lfps' = set_fp_u(lfps, u, ed.local_fp);
+            efps' = set_fp_u(efps, u, ed.export_fp);
+            touched' = set_int_u(touched, u, 1);
+        };
+    };
+    classified = loop u {
+        initial .iface_seeds: [int] = [];
+        initial .body_only: [int] = [];
+        initial .cutoffs = 0;
+        while u < n;
+        if int_at(merged.touched, u) == 1 {
+            if fp128_eq(fp_at(g.export_fps, u), fp_at(merged.efps, u)) {
+                body_only' = body_only.push(u);
+                cutoffs' = cutoffs + 1;
+            } else {
+                iface_seeds' = iface_seeds.push(u);
+            };
+        };
+    };
+    CoalescedEdits(
+        lfps: merged.lfps,
+        efps: merged.efps,
+        iface_seeds: classified.iface_seeds,
+        body_only: classified.body_only,
+        cutoffs: classified.cutoffs,
+    )
+}
+
+/// Applies a batch of [edits] incrementally: coalesces duplicate edits per module, triggers early cutoff when
+/// final `export_fp` matches prior `export_fp`, and rehashes only the dirty cone once.
+batch_update_incremental(g: FastModuleGraph, edits: [ModuleEdit]) -> ModuleWaveUpdate {
+    n = g.deps.len;
+    applied = coalesce_batch_edits(g, edits);
+    (dirty_cone, cone_sz) = mark_dirty_cone(g.rev_deps, applied.iface_seeds);
+    cone_pass = if cone_sz == 0 { (g.iface_trans_fps, g.trans_fps, 0) } else {
+        st = loop r {
+            initial .ifps = g.iface_trans_fps;
+            initial .tfps = g.trans_fps;
+            initial .rehashed = 0;
+            while r < n;
+            u = g.topo_order[r];
+            if u >= 0 && u < n && int_at(dirty_cone, u) == 1 {
+                ifp = compute_iface_fp(u, fp_at(applied.efps, u), g.deps[u], ifps);
+                tfp = compute_build_fp(u, fp_at(applied.lfps, u), ifp);
+                ifps' = set_fp_u(ifps, u, ifp);
+                tfps' = set_fp_u(tfps, u, tfp);
+                rehashed' = rehashed + 1;
+            };
+        };
+        (st.ifps, st.tfps, st.rehashed)
+    };
+    (ifps1, tfps1, rehashed1) = cone_pass;
+    body_pass = loop i {
+        initial .tfps = tfps1;
+        initial .rehashed = rehashed1;
+        while i < applied.body_only.len;
+        u = applied.body_only[i];
+        if u >= 0 && u < n && int_at(dirty_cone, u) == 0 {
+            tfp = compute_build_fp(u, fp_at(applied.lfps, u), fp_at(ifps1, u));
+            tfps' = set_fp_u(tfps, u, tfp);
+            rehashed' = rehashed + 1;
+        };
+    };
+    next_g = g with {
+        local_fps = applied.lfps,
+        export_fps = applied.efps,
+        iface_trans_fps = ifps1,
+        trans_fps = body_pass.tfps,
+        wave = g.wave + 1,
+    };
+    ModuleWaveUpdate(
+        graph: next_g,
+        rehashed_count: body_pass.rehashed,
+        cutoff_hits: applied.cutoffs,
+        dirty_cone_size: cone_sz,
+    )
+}
+
+/// Applies a single module edit incrementally with early-cutoff and bounded dirty-cone hashing.
+update_module_incremental(
+    g: FastModuleGraph,
+    mod_id: int,
+    new_local_fp: Fp128,
+    new_export_fp: Fp128,
+) -> ModuleWaveUpdate = batch_update_incremental(
+    g,
+    [ModuleEdit(mod_id:, local_fp: new_local_fp, export_fp: new_export_fp)],
+);
+
+/// Computes a deterministic 128-bit whole-graph root fingerprint over all module transitive hashes.
+module_graph_root_fp(g: FastModuleGraph) -> Fp128 {
+    h0 = fp_write_int(fp_hasher_new(MG_K[#dom_root]), g.trans_fps.len);
+    h1 = loop i {
+        initial .cur = h0;
+        while i < g.trans_fps.len;
+        cur' = fp_write_fp(cur, g.trans_fps[i]);
+    }.cur;
+    fp_finish(h1)
+}
+
+/// Uncached from-scratch reference oracle recomputing all `(iface_trans_fps, trans_fps)` in topo order.
+naive_recompute_graph_fps(g: FastModuleGraph) -> ([Fp128], [Fp128]) {
+    n = g.deps.len;
+    z_arr = for _i in 0..<n { fp128_zero() };
+    st = loop r {
+        initial .ifps = z_arr;
+        initial .tfps = z_arr;
+        while r < n;
+        u = g.topo_order[r];
+        ui = if u >= 0 then u else 0;
+        ifp = compute_iface_fp(u, fp_at(g.export_fps, u), g.deps[ui], ifps);
+        tfp = compute_build_fp(u, fp_at(g.local_fps, u), ifp);
+        ifps' = set_fp_u(ifps, ui, ifp);
+        tfps' = set_fp_u(tfps, ui, tfp);
+    };
+    (st.ifps, st.tfps)
+}
