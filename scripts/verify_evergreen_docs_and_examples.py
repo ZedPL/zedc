@@ -28,8 +28,9 @@ Enforces five evergreen documentation & code-example invariants:
      handle) as the sole allowed `ZedLang` exception (exempting only the handle
      or X/Twitter URL itself, never the rest of the line).
   5. Complete standalone Zed examples (`main(...)` without `...` or external
-     imports) compiled with `zedc check` when a `zedc` binary is available or
-     requested via `--zedc` / `ZEDC` / `--require-zedc`.
+     imports) compiled with `zedc check` (required by default; reports
+     `"not run"` and fails when no `zedc` binary is found unless
+     `--allow-missing-zedc` is passed).
 
 Exits 0 with a machine-readable JSON summary when all checks pass, or 1 on any
 violation. Pass `--self-test` to execute built-in RED-then-GREEN positive and
@@ -926,7 +927,8 @@ def check_complete_examples_with_zedc(
 def audit_repo(
     repo_root: Path,
     zedc_bin: Path | None = None,
-    require_zedc: bool = False,
+    allow_missing_zedc: bool = False,
+    require_zedc: bool | None = None,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
     evergreen_docs, excluded_docs = collect_target_markdown_files(repo_root)
@@ -943,9 +945,11 @@ def audit_repo(
             "codemod_v091_grammar failed to import; grammar cross-check disabled"
         )
 
-    if require_zedc and zedc_bin is None:
+    must_have_zedc = bool(require_zedc) if require_zedc is not None else not allow_missing_zedc
+    if must_have_zedc and zedc_bin is None:
         compile_violations.append(
-            "zedc binary required (--require-zedc) to compile complete examples, but none found"
+            "zedc binary not found; 5_complete_examples_zedc_check not run "
+            "(pass --zedc <path> or --allow-missing-zedc)"
         )
 
     pre_code_blocks_total = 0
@@ -1042,7 +1046,17 @@ def audit_repo(
                 "violations": len(branding_violations),
             },
             "5_complete_examples_zedc_check": {
-                "ok": len(compile_violations) == 0,
+                "status": (
+                    "not run"
+                    if zedc_bin is None
+                    else ("PASS" if len(compile_violations) == 0 else "FAIL")
+                ),
+                "ok": (
+                    (False if must_have_zedc else None)
+                    if zedc_bin is None
+                    else (len(compile_violations) == 0)
+                ),
+                "ran": zedc_bin is not None,
                 "zedc_bin": str(zedc_bin) if zedc_bin is not None else None,
                 "complete_examples_checked": complete_examples_checked,
                 "violations": len(compile_violations),
@@ -1270,6 +1284,35 @@ def run_self_test(zedc_bin: Path | None = None) -> dict[str, Any]:
         )
         check("compile_red_broken_complete_example", n_bad == 1 and len(v_bad_ex) == 1)
 
+    # 6. P87 missing-zedc fail-closed & --allow-missing-zedc opt-out checks
+    with tempfile.TemporaryDirectory(prefix="zed_evergreen_p87_") as td:
+        td_root = Path(td)
+        (td_root / "README.md").write_text(
+            "# ZedPL\n\nWelcome to ZedPL (`zedpl`).\n\n"
+            "<pre><code>main() -&gt; <b>int</b> = 0;</code></pre>\n",
+            encoding="utf-8",
+        )
+        res_default = audit_repo(td_root, zedc_bin=None)
+        c5_default = res_default["checks"]["5_complete_examples_zedc_check"]
+        check(
+            "p87_red_missing_zedc_fails_by_default",
+            res_default["ok"] is False
+            and res_default["status"] == "FAIL"
+            and c5_default["status"] == "not run"
+            and c5_default["ok"] is False
+            and c5_default["ran"] is False,
+        )
+        res_allowed = audit_repo(td_root, zedc_bin=None, allow_missing_zedc=True)
+        c5_allowed = res_allowed["checks"]["5_complete_examples_zedc_check"]
+        check(
+            "p87_green_allow_missing_zedc_reports_not_run",
+            res_allowed["ok"] is True
+            and res_allowed["status"] == "PASS"
+            and c5_allowed["status"] == "not run"
+            and c5_allowed["ok"] is None
+            and c5_allowed["ran"] is False,
+        )
+
     failed = [name for name, ok, _ in cases if not ok]
     return {
         "ok": len(failed) == 0,
@@ -1294,7 +1337,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument(
         "--require-zedc",
         action="store_true",
-        help="Fail if no `zedc` binary is available to compile complete examples.",
+        help="Fail if no `zedc` binary is available to compile complete examples (default).",
+    )
+    ap.add_argument(
+        "--allow-missing-zedc",
+        action="store_true",
+        help="Allow audit to pass when no `zedc` binary is found (still reports check 5 as 'not run').",
     )
     ap.add_argument(
         "--self-test",
@@ -1337,9 +1385,19 @@ def main(argv: list[str] | None = None) -> int:
         if not st["ok"]:
             ok = False
 
+    if args.require_zedc and args.allow_missing_zedc:
+        payload["error"] = "--require-zedc and --allow-missing-zedc cannot be combined"
+        payload["ok"] = False
+        payload["status"] = "FAIL"
+        if args.compact:
+            print(json.dumps(payload, separators=(",", ":")))
+        else:
+            print(json.dumps(payload, indent=2))
+        return 1
+
     if not args.self_test_only:
         audit = audit_repo(
-            repo_root, zedc_bin=zedc_bin, require_zedc=args.require_zedc
+            repo_root, zedc_bin=zedc_bin, allow_missing_zedc=args.allow_missing_zedc
         )
         payload["audit"] = audit
         if not audit["ok"]:

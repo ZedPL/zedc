@@ -433,6 +433,18 @@ detect_host_target_id() {
   esac
 }
 
+validate_supported_target() {
+  local tgt="${1:-}"
+  case "$tgt" in
+    x86_64-linux|aarch64-linux|riscv64-linux|x86_64-macos|aarch64-macos|x86_64-windows|aarch64-windows|wasm32-wasi|wasm32-wasip1)
+      return 0
+      ;;
+    *)
+      die "unsupported target '${tgt}' (supported: x86_64-linux, aarch64-linux, riscv64-linux, x86_64-macos, aarch64-macos, x86_64-windows, aarch64-windows, wasm32-wasi, wasm32-wasip1)"
+      ;;
+  esac
+}
+
 artifact_name_for_target() {
   local tgt="$1"
   case "$tgt" in
@@ -2490,6 +2502,7 @@ cmd_build_native() {
   done
 
   [ -n "$target_id" ] || die "--target is required"
+  validate_supported_target "$target_id"
   [ -n "$tag_name" ] || die "--tag is required"
   local expected_ver
   expected_ver="$(validate_release_tag "$tag_name")"
@@ -3172,6 +3185,9 @@ cmd_test_suite() {
     esac
   done
   [ -n "$bin_dir" ] || die "--bin-dir is required"
+  if [ -n "$suite_target" ]; then
+    validate_supported_target "$suite_target"
+  fi
   if [ "$zero_c_shim" -eq 1 ] && [ -n "$suite_cc" ]; then
     die "--zero-c-shim forbids --cc '${suite_cc}' on test-suite (use --ld ld.lld or --ld ld)"
   fi
@@ -3191,8 +3207,8 @@ cmd_test_suite() {
     die "--expected-fail-manifest '${suite_expected_fail_manifest}' has no effect with --skip-rtg (no delegated scripts/check_all_test_suites.sh run)"
   fi
   if [ -n "$suite_shard" ]; then
-    if ! printf '%s' "$suite_shard" | grep -Eq '^[1-9][0-9]*/[1-9][0-9]*$'; then
-      die "--shard must be K/N with positive integers 1 <= K <= N, got: '${suite_shard}'"
+    if ! printf '%s' "$suite_shard" | grep -Eq '^[1-9][0-9]{0,5}/[1-9][0-9]{0,5}$'; then
+      die "--shard must be K/N with positive integers (up to 6 digits) 1 <= K <= N, got: '${suite_shard}'"
     fi
     suite_shard_idx="${suite_shard%%/*}"
     suite_shard_total="${suite_shard#*/}"
@@ -3213,6 +3229,7 @@ cmd_test_suite() {
   if [ -z "$suite_target" ]; then
     suite_target="$(infer_target_from_bin_dir "$bin_dir" "$runner")"
   fi
+  validate_supported_target "$suite_target"
   if [ "$zero_c_shim" -eq 1 ] && [ "$suite_target" != "x86_64-linux" ] \
     && { [ "$zero_c_shim_explicit" -eq 1 ] || [ "$full_suites" -eq 1 ] || [ "$run_rtg" -eq 1 ]; }; then
     die "--zero-c-shim pure-Zed runtime units currently support x86_64-linux only (got: ${suite_target})"
@@ -3647,6 +3664,7 @@ cmd_stage_backends() {
     esac
   done
   [ -n "$target_id" ] || target_id="$(detect_host_target_id)"
+  validate_supported_target "$target_id"
   [ -n "$stage_dir" ] || die "--stage-dir is required"
   if [ "$zero_c_shim" -eq 1 ] && ! is_wasi_target "$target_id" && [ "$allow_c_plugins" -ne 1 ]; then
     die "--zero-c-shim refuses C-template backend plugin compilation via scripts/build_backend_dynlibs.sh (12 native ZABI v1 plugins still require a C compiler; omit plugins or pass --allow-c-plugins to opt in explicitly)"
@@ -3712,6 +3730,7 @@ cmd_stage_pure_rt() {
   done
   [ -n "$stage_dir" ] || die "--stage-dir is required for stage-pure-rt"
   [ -n "$target_id" ] || target_id="$(detect_host_target_id)"
+  validate_supported_target "$target_id"
   if [ "$target_id" != "x86_64-linux" ]; then
     die "stage-pure-rt pure-Zed runtime units currently support x86_64-linux only (got: ${target_id})"
   fi
@@ -3733,6 +3752,7 @@ cmd_package_archive() {
     esac
   done
   [ -n "$target_id" ] || die "--target is required"
+  validate_supported_target "$target_id"
   [ -n "$tag_name" ] || die "--tag is required"
   validate_release_tag "$tag_name" >/dev/null
   if [ -z "$stage_dir" ]; then
@@ -3797,6 +3817,7 @@ cmd_build_stage1() {
     esac
   done
   [ -n "$target_id" ] || target_id="$(detect_host_target_id)"
+  validate_supported_target "$target_id"
   [ -n "$tag_name" ] || tag_name="$(resolve_source_tag)"
   [ "$zero_c_shim" -eq 1 ] || forbid_legacy_c_shim_in_release "build-stage1"
   if [ "$target_id" != "x86_64-linux" ]; then
