@@ -107,7 +107,126 @@ if os.path.isdir("zed/backend"):
         if os.path.isdir(sub):
             SEARCH_ROOTS.append(sub)
 
-imp_re = re.compile(r'^\s*import\s+([a-zA-Z0-9_.]+)')
+def _scan_zed_imports(txt: str) -> list[tuple[int, str]]:
+    """Lexical top-level Zed import scanner matching stage1_driver/import_scan.zed (S510)."""
+    n, i, depth, last_sig, line = len(txt), 0, 0, "", 1
+    out: list[tuple[int, str]] = []
+    def skip_line_c(p: int) -> int:
+        p += 2
+        while p < n and txt[p] not in "\n\r":
+            p += 1
+        return p
+    def skip_blk_c(p: int, allow_nl: bool) -> tuple[int, int]:
+        p, nest, nl = p + 2, 1, 0
+        while p < n and nest > 0:
+            if not allow_nl and txt[p] in "\n\r":
+                break
+            if txt[p] == "\n":
+                nl += 1
+            if txt[p:p + 2] == "/*":
+                nest += 1; p += 2
+            elif txt[p:p + 2] == "*/":
+                nest -= 1; p += 2
+            else:
+                p += 1
+        return p, nl
+    def skip_str(p: int) -> tuple[int, int]:
+        t = txt[p:p + 3] == '"""'
+        p += 3 if t else 1
+        stk, top_t, top_d, sld, nl = [], t, 0, (0 if t else 1), 0
+        while p < n:
+            allow_nl = sld == 0
+            c = txt[p]
+            if top_d == 0:
+                if top_t and txt[p:p + 3] == '"""':
+                    p += 3
+                    if not stk: break
+                    top_t, top_d = stk.pop()
+                elif not top_t and c == '"':
+                    p += 1; sld -= 1
+                    if not stk: break
+                    top_t, top_d = stk.pop()
+                elif not allow_nl and c in "\n\r":
+                    break
+                elif c == "\\":
+                    p += 2 if (p + 1 < n and txt[p + 1] not in "\n\r") else 1
+                elif txt[p:p + 2] == "${":
+                    top_d = 1; p += 2
+                else:
+                    if c == "\n": nl += 1
+                    p += 1
+            else:
+                if not allow_nl and c in "\n\r":
+                    break
+                elif c == "{": top_d += 1; p += 1
+                elif c == "}": top_d -= 1; p += 1
+                elif c == '"':
+                    in_t = txt[p:p + 3] == '"""'
+                    stk.append((top_t, top_d))
+                    top_t, top_d, sld = in_t, 0, sld + (0 if in_t else 1)
+                    p += 3 if in_t else 1
+                elif txt[p:p + 2] == "//": p = skip_line_c(p)
+                elif txt[p:p + 2] == "/*":
+                    p, dnl = skip_blk_c(p, allow_nl); nl += dnl
+                else:
+                    if c == "\n": nl += 1
+                    p += 1
+        return p, nl
+    def skip_ws_c(p: int) -> tuple[int, int]:
+        nl = 0
+        while p < n:
+            if txt[p] in " \t\r\n":
+                if txt[p] == "\n": nl += 1
+                p += 1
+            elif txt[p:p + 2] == "//": p = skip_line_c(p)
+            elif txt[p:p + 2] == "/*":
+                p, dnl = skip_blk_c(p, True); nl += dnl
+            else:
+                break
+        return p, nl
+    while i < n:
+        c = txt[i]
+        if txt[i:i + 2] == "//": i = skip_line_c(i)
+        elif txt[i:i + 2] == "/*": i, dnl = skip_blk_c(i, True); line += dnl
+        elif c in " \t\r\n":
+            if c == "\n": line += 1
+            i += 1
+        elif c == '"': i, dnl = skip_str(i); line += dnl; last_sig = '"'
+        elif c in "({[": depth += 1; last_sig = c; i += 1
+        elif c in ")}]": depth = max(0, depth - 1); last_sig = c; i += 1
+        elif (
+            depth == 0
+            and txt[i:i + 6] == "import"
+            and (i == 0 or not (txt[i - 1].isalnum() or txt[i - 1] == "_"))
+            and last_sig not in ("#", ".", "@")
+            and i + 6 < n
+            and (txt[i + 6] in " \t\r\n" or txt[i + 6:i + 8] in ("//", "/*"))
+        ):
+            imp_line = line
+            p, dnl = skip_ws_c(i + 6); line += dnl
+            segs = []
+            while p < n and (txt[p].isalpha() or txt[p] == "_"):
+                s0 = p
+                while p < n and (txt[p].isalnum() or txt[p] == "_"): p += 1
+                segs.append(txt[s0:p])
+                p2, dnl = skip_ws_c(p); line += dnl
+                if p2 < n and txt[p2] == ".":
+                    p3, dnl = skip_ws_c(p2 + 1); line += dnl
+                    if p3 < n and (txt[p3].isalpha() or txt[p3] == "_"):
+                        p = p3
+                        continue
+                    p = p3
+                    break
+                p = p2
+                break
+            if segs:
+                out.append((imp_line, ".".join(segs)))
+            last_sig = txt[p - 1] if p > i else last_sig
+            i = p
+        else:
+            last_sig = c; i += 1
+    return out
+
 
 def folder_prefix(rel_path):
     parts = rel_path.replace("\\", "/").split("/")
@@ -174,11 +293,8 @@ while queue:
                 violations.append(f"{path}: resolved folder matches forbidden segment '{bad_tok}'")
 
     with open(path, "r", encoding="utf-8") as fh:
-        for lineno, line in enumerate(fh, 1):
-            m = imp_re.match(line)
-            if not m:
-                continue
-            mod = m.group(1).rstrip(".")
+        for lineno, mod in _scan_zed_imports(fh.read()):
+            mod = mod.rstrip(".")
             bad_tok = has_forbidden_top_or_folder(mod)
             if bad_tok:
                 violations.append(f"{path}:{lineno}: forbidden top-level import '{mod}' (matches '{bad_tok}')")
