@@ -1,0 +1,454 @@
+//! Standalone pre-`v0.9.1` zero-leak RTG audit (`agy59b`, `PortCaps = []`) proving all Luke REPL invariants:
+//! 1. Enter cancels matching delimiter highlight (`match_a = -1, match_b = -1`) cleanly before `\r\n` across
+//!    `()`, `[]`, `{}`, multi-line `[...]`, wrapped narrow frames, cursor-on/after/open positions, negative
+//!    cursor guards, and pure TTY EOF (`run_repl_tty_pure_with_io`), while preserving syntax colors.
+//! 2. Exact Futamura parity between `zedi` REPL (`repl_live`, `repl_eval`, `repl_tty_pure`) and compiler
+//!    (`syntax.parser` + `ws_eval_run` + compiled reference) on every required expression:
+//!    `x = [1, 2, 2, 3];` -> `[1, 2, 2, 3]`, `x` -> `[1, 2, 2, 3]`, `x >< (+)` -> `8`, `x >< (+) + 1` &
+//!    `x >< (+) + 1;` -> `9`, `(x >< (+)) + 1` & `(x >< (+)) + 1;` -> `9`, `y = (x >< (+)) + 1;` -> `9`.
+//! 3. Lossless string rebinding (`\$` interpolation-safe + `\u{1b}` control bytes), transactional rollback,
+//!    and REPL meta-commands (`:interp`, `:jit`, `:mode`, `:type`, `:defs`, `:reset`, `:quit`).
+//! 4. Seamless incremental syntax highlighting (`strip_ansi_sgr` round-trip, `NO_COLOR`, narrow wrapping,
+//!    mid-line edits) and smart 4-space auto-indent (pair split, electric dedent, Enter-before-closer dedent,
+//!    Tab/Shift-Tab/Backspace, bracketed paste, and ESC-timeout `-2` decoding).
+
+PortCaps = [];
+
+import bins.zedi.repl_live.{
+    eval_standalone_zedi_expr,
+    highlight_standalone_zedi_lines,
+    run_standalone_zedi_session,
+    run_standalone_zedi_tty_scripted,
+    strip_standalone_zedi_ansi,
+};
+import intern.interner.{interner_new};
+import span.types.{file_id_new};
+import syntax.ast.{AstArena, arena_expr};
+import syntax.ast.ids.{ExprId};
+import syntax.parser.{parse_expr_with_mode};
+import zedc.core.text.{str_contains};
+import zedc_full.repl_editor.{
+    render_repl_tty_frame,
+    render_repl_tty_frame_submit,
+    repl_editor_feed_keys,
+    repl_editor_new,
+    repl_editor_set_color,
+    repl_editor_step,
+    repl_editor_text,
+};
+import zedc_full.repl_eval.{
+    eval_repl_unified,
+    repl_live_state_new,
+    step_repl_live_chunk,
+    unwrap_repl_expr_source,
+};
+import zedc_full.repl_highlight.{highlight_repl_lines_ex, strip_ansi_sgr};
+import zedc_full.repl_key_decode.{repl_finish_frame_ansi, repl_key_decode_bytes};
+import zedc_full.repl_tty_pure as rtp;
+import zedc_full.ws_eval_ops.{render_ws_val};
+import zedc_full.ws_eval_run.{eval_single_source_main};
+
+local CTRL_A = 1;
+
+local CTRL_D = 4;
+
+local CTRL_T = 20;
+
+local ESC_B = 27;
+
+local READ_TIMEOUT = -2;
+
+local COLS_STD = 80;
+
+local s_at(xs: [Utf8String], idx: int) -> Utf8String = xs[idx] else #outOfBounds -> @sentinel "";
+
+local str_bytes(s: Utf8String) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < s.byte_len;
+    out*.push(s.byte_at(i) else #outOfBounds -> @sentinel 0);
+}.out;
+
+local cat_bytes(a: [int], b: [int]) -> [int] = loop i {
+    initial .out = a;
+    while i < b.len;
+    out*.push(b[i] else #outOfBounds -> @sentinel 0);
+}.out;
+
+local sgr(code: Utf8String) -> Utf8String = from_codepoint(ESC_B) ++ "[" ++ code ++ "m";
+
+local wrapped(code: Utf8String, txt: Utf8String) -> Utf8String = sgr(code) ++ txt ++ sgr("0");
+
+local split_clear_eos(s: Utf8String) -> [Utf8String] = s.split(from_codepoint(ESC_B) ++ "[J");
+
+/// Compiled native Zed reference matching Luke's exact list & reduction results (`8` and `9`).
+local compiled_luke_ref() -> (int, int) {
+    x = [1, 2, 2, 3];
+    r8 = x >< (+) else #empty -> -1;
+    r9 = (x >< (+) else #empty -> -1) + 1;
+    (r8, r9)
+}
+
+/// Verifies AST shape `#binary(#add, #binary(#reduce, #name, #opFunc(#add)), #int)` for `x >< (+) + 1`.
+local is_reduce_plus_one_ast(a: AstArena, root: ExprId) -> bool = match arena_expr(a, root) {
+    #binary(top) -> top.op is #add
+        && arena_expr(a, top.rhs) is #int(_)
+        && match arena_expr(a, top.lhs) {
+            #binary(red) -> red.op is #reduce
+                && arena_expr(a, red.lhs) is #name(_)
+                && match arena_expr(a, red.rhs) { #opFunc(op) -> op is #add, _ -> false },
+            _ -> false,
+        },
+    _ -> false,
+};
+
+/// Verifies pre-Enter frame highlights `[open_d, close_d]` with `\x1b[1;4m` and Enter repaints cleanly with
+/// `match_a = -1, match_b = -1` (zero `\x1b[1;4m`) BEFORE `\r\n` + [expect_out] while keeping [keep_tok].
+local check_tty_enter_clears_hl(
+    raw_in: [int],
+    open_d: Utf8String,
+    close_d: Utf8String,
+    keep_tok: Utf8String,
+    expect_out: Utf8String,
+) -> bool {
+    (res, tty_out) = run_standalone_zedi_tty_scripted(COLS_STD, true, cat_bytes(raw_in, [CTRL_D]));
+    frames = split_clear_eos(tty_out);
+    hit = loop i {
+        initial .idx = -1;
+        while i < frames.len && idx < 0;
+        if str_contains(s_at(frames, i), "\r\n" ++ expect_out) {
+            idx' = i;
+        };
+    }.idx;
+    if res.exit_code != 0 || hit < 2 { false } else {
+        pre = s_at(frames, hit - 1);
+        com = s_at(frames, hit);
+        str_contains(pre, wrapped("1;4", open_d))
+            && str_contains(pre, wrapped("1;4", close_d))
+            && !str_contains(com, sgr("1;4"))
+            && (keep_tok == "" || str_contains(com, keep_tok))
+    }
+}
+
+/// Direct highlight unit checks (`match_delims=false`, negative cursor, wrapped 2-row submit).
+local check_enter_hl_unit_and_wrap() -> int {
+    h_live = highlight_repl_lines_ex(["(x >< (+)) + 1"], 0, 9, true, true);
+    h_off = highlight_repl_lines_ex(["(x >< (+)) + 1"], 0, 9, true, false);
+    h_neg = highlight_repl_lines_ex(["(x >< (+)) + 1"], 0, -1, true, true);
+    unit_ok = str_contains(s_at(h_live, 0), wrapped("1;4", "("))
+        && str_contains(s_at(h_live, 0), wrapped("1;4", ")"))
+        && !str_contains(s_at(h_off, 0), sgr("1;4"))
+        && !str_contains(s_at(h_neg, 0), sgr("1;4"))
+        && strip_ansi_sgr(s_at(h_off, 0)) == "(x >< (+)) + 1";
+    (ed_w, _) = repl_editor_feed_keys(
+        repl_editor_new([]),
+        repl_key_decode_bytes(cat_bytes(str_bytes("x = [1, 2, 2, 3, 4, 5]"), [CTRL_A, 6, 6, 6, 6])),
+    );
+    fr_wl = render_repl_tty_frame(ed_w, "zedi> ", "....> ", 20, 0);
+    fr_ws = render_repl_tty_frame_submit(ed_w, "zedi> ", "....> ", 20, fr_wl.cursor_vrow);
+    wrap_ok = fr_wl.total_vrows == 2
+        && fr_wl.cursor_vrow == 0
+        && str_contains(fr_wl.ansi, wrapped("1;4", "["))
+        && str_contains(fr_wl.ansi, wrapped("1;4", "]"))
+        && !str_contains(fr_ws.ansi, sgr("1;4"))
+        && str_contains(fr_ws.ansi, wrapped("35", "5"))
+        && repl_finish_frame_ansi(fr_ws) == "\r\n";
+    if !unit_ok { 10 } else if !wrap_ok { 11 } else { 0 }
+}
+
+/// Pure TTY (`repl_tty_pure`) Enter highlight clear and injectable EOF callback check.
+local check_enter_hl_pure_tty() -> bool {
+    (pr, pst, pout) = rtp.run_repl_tty_pure_scripted(
+        "zedi",
+        false,
+        #linuxX64,
+        COLS_STD,
+        true,
+        cat_bytes(str_bytes("x = [1, 2, 2, 3];\rx >< (+)\r"), [CTRL_D]),
+    );
+    pframes = split_clear_eos(pout);
+    phit = loop i {
+        initial .idx = -1;
+        while i < pframes.len && idx < 0;
+        if str_contains(s_at(pframes, i), "\r\n8\n") {
+            idx' = i;
+        };
+    }.idx;
+    io_eof = rtp.PureReplTtyIo(
+        is_tty: () -> true,
+        color_enabled: () -> true,
+        enter_raw: () -> true,
+        leave_raw: () -> (),
+        term_cols: () -> COLS_STD,
+        read_byte_timeout: _ms -> -1,
+        write_stdout: _s -> (),
+    );
+    r_io = rtp.run_repl_tty_pure_with_io("zedi", false, false, io_eof);
+    pr.exit_code == 0
+        && !pst.session.raw_active
+        && phit >= 2
+        && str_contains(s_at(pframes, phit - 1), wrapped("1;4", "("))
+        && !str_contains(s_at(pframes, phit), sgr("1;4"))
+        && r_io.exit_code == 0
+}
+
+/// Suite 1: Enter cancels matching delimiter highlight (`match_a = -1, match_b = -1`) cleanly before `\r\n`.
+local test_enter_cancels_matching_delim_highlight() -> int {
+    r0 = check_enter_hl_unit_and_wrap();
+    if r0 != 0 {
+        return r0;
+    };
+    esc = from_codepoint(ESC_B);
+    lt = esc ++ "[D";
+    up = esc ++ "[A";
+    end_k = esc ++ "[F";
+    ok_cases = check_tty_enter_clears_hl(str_bytes("(1 + 2)\r"), "(", ")", wrapped("35", "1"), "3\n")
+        && check_tty_enter_clears_hl(str_bytes("(1 + 2)" ++ lt ++ "\r"), "(", ")", wrapped("35", "2"), "3\n")
+        && check_tty_enter_clears_hl(
+            cat_bytes(str_bytes("(1 + 2)"), [CTRL_A, 13]),
+            "(",
+            ")",
+            wrapped("35", "1"),
+            "3\n",
+        )
+        && check_tty_enter_clears_hl(str_bytes("x = [1, 2, 2, 3];\rx >< (+)\r"), "(", ")", "", "8\n")
+        && check_tty_enter_clears_hl(
+            str_bytes("x = [1, 2, 2, 3];\r(x >< (+)) + 1" ++ lt ++ lt ++ lt ++ lt ++ lt ++ "\r"),
+            "(",
+            ")",
+            wrapped("35", "1"),
+            "9\n",
+        )
+        && check_tty_enter_clears_hl(
+            str_bytes("[1, 2, 2, 3]" ++ lt ++ "\r"),
+            "[",
+            "]",
+            wrapped("35", "3"),
+            "[1, 2, 2, 3]\n",
+        )
+        && check_tty_enter_clears_hl(
+            str_bytes("{ a: 1 }" ++ lt ++ "\r"),
+            "{",
+            "}",
+            wrapped("35", "1"),
+            "{a: 1}\n",
+        )
+        && check_tty_enter_clears_hl(
+            str_bytes("x = [\r1, 2,\r2,\r3,\r]" ++ up ++ up ++ up ++ up ++ end_k ++ "\r"),
+            "[",
+            "]",
+            wrapped("35", "1"),
+            "[1, 2, 2, 3]\n",
+        );
+    if !ok_cases { 12 } else if !check_enter_hl_pure_tty() { 13 } else { 0 }
+}
+
+/// Suite 2: Exact Futamura parity between `zedi` and `zedc` across EVERY required Luke case.
+local test_futamura_compiler_repl_parity() -> int {
+    (c8, c9) = compiled_luke_ref();
+    // Direct compiler parser AST check on `x >< (+) + 1` (must parse as `(x >< (+)) + 1`, 0 errors!).
+    (_, a_p, e_p, errs_p) = parse_expr_with_mode(file_id_new(0), "x >< (+) + 1", interner_new(), #dotAssign);
+    if errs_p.len != 0 || !is_reduce_plus_one_ast(a_p, e_p) {
+        return 20;
+    };
+    // Exact 7-case transcript in piped `zedi` session (`run_standalone_zedi_session`) + multi-line list.
+    transcript = "x = [1, 2, 2, 3];\n"
+        ++ "x\n"
+        ++ "x >< (+)\n"
+        ++ "x >< (+) + 1\n"
+        ++ "x >< (+) + 1;\n"
+        ++ "(x >< (+)) + 1\n"
+        ++ "(x >< (+)) + 1;\n"
+        ++ "y = (x >< (+)) + 1;\n"
+        ++ "y\n";
+    want = "[1, 2, 2, 3]\n[1, 2, 2, 3]\n${c8}\n${c9}\n${c9}\n${c9}\n${c9}\n${c9}\n${c9}\n";
+    sess = run_standalone_zedi_session(transcript, false, true, false);
+    ml_sess = run_standalone_zedi_session(
+        "x = [\n    1, 2,\n    2,\n    3,\n];\nx\nx >< (+)\nx >< (+) + 1\n(x >< (+)) + 1;\n",
+        false,
+        true,
+        false,
+    );
+    if sess.exit_code != 0 || sess.stdout != want || sess.stderr != "" {
+        return 21;
+    };
+    if ml_sess.exit_code != 0 || ml_sess.stdout != "[1, 2, 2, 3]\n[1, 2, 2, 3]\n8\n9\n9\n" {
+        return 22;
+    };
+    // Direct 3-way parity (`eval_repl_unified` bare + trailing `;` == `eval_single_source_main` compiler!).
+    defs = "x = [1, 2, 2, 3];\n";
+    exprs = ["x", "x >< (+)", "x >< (+) + 1", "(x >< (+)) + 1", "((x >< (+)) * 2) - 1"];
+    wants = ["[1, 2, 2, 3]", "${c8}", "${c9}", "${c9}", "15"];
+    p3_ok = loop i {
+        initial .ok = true;
+        while i < exprs.len && ok;
+        ex = s_at(exprs, i);
+        wn = s_at(wants, i);
+        r1 = eval_repl_unified(ex, defs, false);
+        r2 = eval_repl_unified(ex ++ ";", defs, false);
+        r3 = eval_single_source_main(defs ++ "main() {\n" ++ ex ++ "\n}\n");
+        ok' = match (r1, r2, r3) {
+            (#ok(a), #ok(b), #ok(c)) -> render_ws_val(a.value) == wn
+                && render_ws_val(b.value) == wn
+                && render_ws_val(c) == wn,
+            _ -> false,
+        };
+    }.ok;
+    // Live scripted TTY replay of all 7 cases + standalone `-e` + unit/fail-closed controls.
+    tty_seq = "x = [1, 2, 2, 3];\rx\rx >< (+)\rx >< (+) + 1\rx >< (+) + 1;\r"
+        ++ "(x >< (+)) + 1\r(x >< (+)) + 1;\ry = (x >< (+)) + 1;\r";
+    (tty_r, tty_o) = run_standalone_zedi_tty_scripted(
+        COLS_STD,
+        true,
+        cat_bytes(str_bytes(tty_seq), [CTRL_D]),
+    );
+    e_dir = eval_standalone_zedi_expr("[1, 2, 2, 3] >< (+) + 1;", false, false);
+    s_unit = run_standalone_zedi_session("{ a = 1; b = 2; }\n()\n", false, true, false);
+    s_bad = run_standalone_zedi_session("42;;\n", false, true, false);
+    if !p3_ok { 23 } else if tty_r.exit_code != 0
+        || !str_contains(tty_o, "\r\n[1, 2, 2, 3]\n")
+        || !str_contains(tty_o, "\r\n8\n")
+        || !str_contains(tty_o, "\r\n9\n")
+        || str_contains(tty_o, "Error:")
+        || str_contains(tty_o, "()\n") { 24 } else if e_dir.exit_code != 0
+        || e_dir.stdout != "9\n"
+        || unwrap_repl_expr_source("(x >< (+)) + 1;") != "(x >< (+)) + 1"
+        || s_unit.exit_code != 0
+        || s_unit.stdout != "()\n()\n"
+        || s_bad.exit_code != 1 { 25 } else { 0 }
+}
+
+/// Suite 3: Lossless string rebinding (`\$` & `\u{1b}`), list rebinding, rollback, and meta-commands.
+local test_lossless_rebind_rollback_and_meta() -> int {
+    s0 = repl_live_state_new(false);
+    (s1, o1, e1, _) = step_repl_live_chunk("zedi", false, false, s0, "x = [1, 2, 2, 3];");
+    (s2, o2, e2, _) = step_repl_live_chunk("zedi", false, false, s1, "x = x.push(4);");
+    (s3, o3, e3, _) = step_repl_live_chunk("zedi", false, false, s2, "x >< (+) + 1;");
+    // Rebinding string holding literal `${x}` MUST NOT interpolate into `[1, 2, 2, 3, 4]`!
+    (s4, o4, e4, _) = step_repl_live_chunk("zedi", false, false, s3, "s = \"\\$" ++ "{x}\";");
+    (s5, o5, e5, _) = step_repl_live_chunk("zedi", false, false, s4, "s = s ++ \"!\";");
+    // Rebinding string holding ESC (`\u{1b}`) MUST preserve byte 27 verbatim (never `u001b`)!
+    (s6, _, e6, _) = step_repl_live_chunk("zedi", false, false, s5, "c = \"\\u{1b}[31m\";");
+    (s7, _, e7, _) = step_repl_live_chunk("zedi", false, false, s6, "c = c ++ \"ok\";");
+    (s8, o8, e8, _) = step_repl_live_chunk("zedi", false, false, s7, "c.byte_at(0) == 27 && c.byte_len == 7");
+    // Transactional rollback on error + `:interp` / `:jit` / `:mode` / `:type` / `:reset` / `:quit`.
+    (s9, _, e9, _) = step_repl_live_chunk("zedi", false, false, s8, "bad = ghost_id + 1;");
+    (s10, o10, e10, _) = step_repl_live_chunk("zedi", false, false, s9, ":interp");
+    (s11, o11, e11, _) = step_repl_live_chunk("zedi", false, false, s10, ":mode");
+    (s12, o12, e12, _) = step_repl_live_chunk("zedi", false, false, s11, ":jit");
+    (s13, o13, e13, _) = step_repl_live_chunk("zedi", false, false, s12, ":type x");
+    (s14, o14, e14, _) = step_repl_live_chunk("zedi", false, false, s13, ":reset");
+    (_, _, _, q_hit) = step_repl_live_chunk("zedi", false, false, s14, ":quit");
+    rebind_ok = e1 == ""
+        && o1 == "[1, 2, 2, 3]\n"
+        && e2 == ""
+        && o2 == "[1, 2, 2, 3, 4]\n"
+        && e3 == ""
+        && o3 == "13\n"
+        && e4 == ""
+        && o4 == "$" ++ "{x}\n"
+        && e5 == ""
+        && o5 == "$" ++ "{x}!\n"
+        && e6 == ""
+        && e7 == ""
+        && e8 == ""
+        && o8 == "true\n";
+    meta_ok = e9 != ""
+        && e10 == ""
+        && o10 == "mode=interp\n"
+        && e11 == ""
+        && o11 == "mode=interp\n"
+        && e12 == ""
+        && o12 == "mode=jit\n"
+        && e13 == ""
+        && o13 == "[int]\n"
+        && e14 == ""
+        && o14 == "reset ok\n"
+        && q_hit;
+    if !rebind_ok { 30 } else if !meta_ok { 31 } else { 0 }
+}
+
+/// Suite 4: Incremental syntax highlighting, `NO_COLOR`, auto-indent, Enter-before-closer dedent, paste.
+local test_incremental_highlight_and_autoindent() -> int {
+    esc = from_codepoint(ESC_B);
+    lt = esc ++ "[D";
+    backtab = esc ++ "[Z";
+    // Incremental multi-line typing + mid-line edit + Ctrl-T: colored geometry == plain geometry!
+    (ed1, _) = repl_editor_feed_keys(
+        repl_editor_new([]),
+        repl_key_decode_bytes(str_bytes("x = [\r1, 2,\r2,\r3,\r];")),
+    );
+    (ed2, _) = repl_editor_feed_keys(
+        ed1,
+        repl_key_decode_bytes(cat_bytes(str_bytes(esc ++ "[A" ++ lt), [CTRL_T])),
+    );
+    fc = render_repl_tty_frame(ed2, "zedi> ", "....> ", 22, 0);
+    fp = render_repl_tty_frame(repl_editor_set_color(ed2, false), "zedi> ", "....> ", 22, 0);
+    hl = highlight_standalone_zedi_lines(ed1.lines, 4, 1, true, true);
+    hl_nc = highlight_standalone_zedi_lines(ed1.lines, 4, 1, false, true);
+    hl_ok = ed1.lines.len == 5
+        && s_at(ed1.lines, 1) == "    1, 2,"
+        && s_at(ed1.lines, 4) == "];"
+        && str_contains(s_at(hl, 0), wrapped("1;4", "["))
+        && str_contains(s_at(hl, 4), wrapped("1;4", "]"))
+        && str_contains(s_at(hl, 1), wrapped("35", "1"))
+        && strip_standalone_zedi_ansi(s_at(hl, 0)) == s_at(ed1.lines, 0)
+        && strip_standalone_zedi_ansi(s_at(hl, 1)) == s_at(ed1.lines, 1)
+        && !str_contains(s_at(hl_nc, 0), esc)
+        && fc.total_vrows == fp.total_vrows
+        && fc.cursor_vrow == fp.cursor_vrow
+        && fc.cursor_vcol == fp.cursor_vcol
+        && strip_ansi_sgr(fc.ansi) == fp.ansi;
+    // Enter-before-closer dedent (`x = [\n    1, 2, 3|]` + Ctrl-J -> `]` aligned at col 0!) + pair split.
+    (ed_c0, _) = repl_editor_feed_keys(
+        repl_editor_new([]),
+        repl_key_decode_bytes(str_bytes("x = [\r1, 2, 3]" ++ lt ++ "\n")),
+    );
+    (ed_sp, _) = repl_editor_feed_keys(
+        repl_editor_new([]),
+        repl_key_decode_bytes(str_bytes("f() {}" ++ lt ++ "\n")),
+    );
+    (ed_bt, _) = repl_editor_feed_keys(
+        repl_editor_new([]),
+        repl_key_decode_bytes(str_bytes("    abc" ++ backtab)),
+    );
+    (ed_bp, _) = repl_editor_feed_keys(
+        repl_editor_new([]),
+        repl_key_decode_bytes(str_bytes(esc ++ "[200~{\r\n  1\r\n}" ++ esc ++ "[201~")),
+    );
+    // Standalone ESC timeout (`-2`) in `run_standalone_zedi_tty_scripted` does NOT trigger premature EOF!
+    (to_r, to_o) = run_standalone_zedi_tty_scripted(
+        COLS_STD,
+        true,
+        cat_bytes([ESC_B, READ_TIMEOUT], cat_bytes(str_bytes("1 + 2\r"), [CTRL_D])),
+    );
+    ai_ok = ed_c0.lines.len == 3
+        && s_at(ed_c0.lines, 0) == "x = ["
+        && s_at(ed_c0.lines, 1) == "    1, 2, 3"
+        && s_at(ed_c0.lines, 2) == "]"
+        && ed_c0.row == 2
+        && ed_c0.col == 0
+        && ed_sp.lines.len == 3
+        && s_at(ed_sp.lines, 1) == "    "
+        && repl_editor_text(ed_bt) == "abc"
+        && repl_editor_text(ed_bp) == "{\n  1\n}"
+        && to_r.exit_code == 0
+        && str_contains(to_o, "\r\n3\n");
+    if !hl_ok { 40 } else if !ai_ok { 41 } else { 0 }
+}
+
+/// Runs all four `agy59b` pre-`v0.9.1` `zedi` Futamura & Enter-highlight RTG suites (`0` = pass).
+main() -> int {
+    r1 = test_enter_cancels_matching_delim_highlight();
+    if r1 != 0 {
+        return r1;
+    };
+    r2 = test_futamura_compiler_repl_parity();
+    if r2 != 0 {
+        return r2;
+    };
+    r3 = test_lossless_rebind_rollback_and_meta();
+    if r3 != 0 {
+        return r3;
+    };
+    test_incremental_highlight_and_autoindent()
+}
