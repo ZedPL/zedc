@@ -1100,7 +1100,7 @@ class ZedToolchain:
                 return self.rt_shim_arg
             out_o = self.work_dir / "rt_shim.o"
             rc, out, err, _ = run_subprocess(
-                [self.cc_bin, "-O2", "-g0", "-fno-strict-aliasing", "-c", str(self.rt_shim_arg), "-o", str(out_o)],
+                [self.cc_bin, "-O2", "-g0", "-ffp-contract=off", "-fno-strict-aliasing", "-c", str(self.rt_shim_arg), "-o", str(out_o)],
                 timeout=self.timeout,
             )
             if rc != 0:
@@ -1126,7 +1126,7 @@ class ZedToolchain:
             raise RuntimeError(f"Cannot locate rt_shim.o or rt_shim.c (checked {rt_shim_c})")
         out_o = self.work_dir / "rt_shim.o"
         rc, out, err, _ = run_subprocess(
-            [self.cc_bin, "-O2", "-g0", "-fno-strict-aliasing", "-c", str(rt_shim_c), "-o", str(out_o)],
+            [self.cc_bin, "-O2", "-g0", "-ffp-contract=off", "-fno-strict-aliasing", "-c", str(rt_shim_c), "-o", str(out_o)],
             timeout=self.timeout,
         )
         if rc != 0:
@@ -1140,7 +1140,7 @@ class ZedToolchain:
             return main_o
         main_c.write_text(MAIN_SHIM_SOURCE, encoding="utf-8")
         rc, out, err, _ = run_subprocess(
-            [self.cc_bin, "-O2", "-g0", "-fno-strict-aliasing", "-c", str(main_c), "-o", str(main_o)],
+            [self.cc_bin, "-O2", "-g0", "-ffp-contract=off", "-fno-strict-aliasing", "-c", str(main_c), "-o", str(main_o)],
             timeout=self.timeout,
         )
         if rc != 0:
