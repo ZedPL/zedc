@@ -54,7 +54,7 @@ Global switches apply across `run` / `build` (or top-level invocation) and may b
 | **Core build, run & check** | [`run`](#31-zedc-run), [`build`](#32-zedc-build), [`check`](#33-zedc-check), [`fmt`](#34-zedc-fmt), [`pin`](#35-zedc-pin) |
 | **Testing, benchmarking & replay** | [`test`](#41-zedc-test), [`bench`](#42-zedc-bench), [`trace`](#43-zedc-trace), [`replay`](#44-zedc-replay), [`cover`](#45-zedc-cover), [`live-debug`](#46-zedc-live-debug), [`sim`](#47-zedc-sim), [`profile`](#48-zedc-profile) |
 | **Inspection, proofs & auditing** | [`mem`](#51-zedc-mem), [`size`](#52-zedc-size), [`inspect`](#53-zedc-inspect), [`targets`](#54-zedc-targets--zedc-cross---list-backends), [`ports`](#55-zedc-ports), [`proof`](#56-zedc-proof), [`kernel-gate`](#510-zedc-kernel-gate-cache-and-opt-audit), [`cache`](#510-zedc-kernel-gate-cache-and-opt-audit), [`opt-audit`](#510-zedc-kernel-gate-cache-and-opt-audit), [`abi`](#57-zedc-abi), [`check-exe`](#58-zedc-check-exe), [`info`](#59-zedc-info) |
-| **Agent, semantic & refactoring** | [`dev`](#61-zedc-dev), [`view`](#62-zedc-view), [`query`](#63-zedc-query), [`edit`](#64-zedc-edit), [`rewrite`](#65-zedc-rewrite), [`diff`](#66-zedc-diff), [`merge-driver`](#67-zedc-merge-driver), [`explain`](#68-zedc-explain), [`spec`](#69-zedc-spec), [`context`](#610-zedc-context), [`skill`](#611-zedc-skill), [`skills`](#612-zedc-skills) |
+| **Agent, semantic & refactoring** | [`dev`](#61-zedc-dev), [`view`](#62-zedc-view), [`query`](#63-zedc-query), [`edit`](#64-zedc-edit), [`rewrite`](#65-zedc-rewrite), [`merge-driver`](#67-zedc-merge-driver), [`explain`](#68-zedc-explain), [`spec`](#69-zedc-spec), [`context`](#610-zedc-context), [`skill`](#611-zedc-skill), [`skills`](#612-zedc-skills) |
 | **Docs, protocols & interactive** | [`doc`](#71-zedc-doc), [`mcp`](#72-zedc-mcp), [`lsp`](#73-zedc-lsp), [`kernel`](#74-zedc-kernel), [`repl`](#75-zedc-repl) |
 
 ---
@@ -608,24 +608,6 @@ zedc rewrite <PATTERN_OR_FILE> [<FILE>] [OPTIONS]
 | `--work-limit <N>` | `100000000` (`DEFAULT_WORK_LIMIT`, `u64`) | Explicit partial-evaluation work bound `W`. |
 | `--mem-limit <BYTES>` | `67108864` (`64 MiB`, `DEFAULT_MEM_LIMIT_BYTES`, `usize`) | Explicit partial-evaluation memory bound `M` in bytes. |
 | `--json` | flag | Emit deterministic JSON (`zedc.rewrite.v1`). |
-
-### 6.6 `zedc diff`
-
-Alpha-invariant semantic diff comparing declarations, types, capability escalation, ABI compatibility, and breaking impact.
-
-```text
-zedc diff <OLD> [<NEW>] [--impact] [--dry-run] [--compat] [--json] [--dot-assign]
-```
-
-| Switch | Values / Default | Description |
-| --- | --- | --- |
-| `<OLD>` | path or `old..new` (required) | Base `.zed` file path, or `old..new` range pair. |
-| `<NEW>` | optional path | Revised `.zed` file path (omit when passing `old..new`). |
-| `--impact` | flag | Emit topological breaking-change impact worklist with `RepairSafety` tags. |
-| `--dry-run` | flag | Emit a deterministic external effect plan preview for `<NEW>`. |
-| `--compat` | flag | Classify exported API/ABI changes as `Compatible` vs `Breaking` (exit non-zero if breaking). |
-| `--json` | flag | Emit deterministic JSON. |
-| `--dot-assign` | flag | Explicit `SyntaxMode::DotAssign` marker. |
 
 ### 6.7 `zedc merge-driver`
 
