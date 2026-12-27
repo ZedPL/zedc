@@ -269,6 +269,17 @@ Z14_GAP_REDEFS: tuple[tuple[str, str], ...] = (
 Z15_BYTES_REDEFS: tuple[tuple[str, str], ...] = (
     ("s1_bytes_empty", "s1_rtk_bytes_empty"),
     ("s1_bytes_single", "s1_rtk_bytes_single"),
+    ("s1_bytes_from_words", "s1_rtk_bytes_from_words"),
+    ("s1_any_len", "s1_rtk_any_len"),
+    ("s1_rat_gcd", "s1_rtk_rat_gcd"),
+    ("s1_rat_new", "s1_rtk_rat_new"),
+    ("s1_rat_neg", "s1_rtk_rat_neg"),
+    ("s1_rat_add", "s1_rtk_rat_add"),
+    ("s1_rat_sub", "s1_rtk_rat_sub"),
+    ("s1_rat_mul", "s1_rtk_rat_mul"),
+    ("s1_rat_div", "s1_rtk_rat_div"),
+    ("s1_rat_cmp", "s1_rtk_rat_cmp"),
+    ("s1_rat_to_f64", "s1_rtk_rat_to_f64"),
 )
 
 AUTO_DISCOVER_SKIP_SUFFIXES: tuple[str, ...] = (
