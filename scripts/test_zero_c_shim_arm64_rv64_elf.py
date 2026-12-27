@@ -30,6 +30,7 @@ import platform
 import re
 import shutil
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -257,10 +258,15 @@ def verify_static_elf64(elf_path: Path, machine_token: str, expected_banner: str
 
     syms_out = run_cmd(["readelf", "-sW", str(elf_path)]).stdout
     defined_syms: set[str] = set()
+    sym_vas: dict[int, str] = {}
     for line in syms_out.splitlines():
         parts = line.split()
-        if len(parts) >= 8 and parts[6] != "UND" and parts[0].endswith(":"):
+        if len(parts) >= 8 and parts[6] != "UND" and parts[0].endswith(":") and parts[0] != "Num:":
             defined_syms.add(parts[7])
+            try:
+                sym_vas[int(parts[1], 16)] = parts[7]
+            except ValueError:
+                pass
     missing = [s for s in REQUIRED_ELF_SYMBOLS if s not in defined_syms]
     if missing:
         raise RuntimeError(f"{elf_path.name} missing required symbols: {missing}")
@@ -273,6 +279,64 @@ def verify_static_elf64(elf_path: Path, machine_token: str, expected_banner: str
     raw = elf_path.read_bytes()
     if expected_banner.encode("utf-8") not in raw:
         raise RuntimeError(f"{elf_path.name} missing expected .rodata banner")
+
+    verify_call_targets(elf_path, raw, machine_token, sym_vas)
+
+
+def verify_call_targets(
+    elf_path: Path,
+    raw: bytes,
+    machine_token: str,
+    sym_vas: dict[int, str],
+) -> None:
+    """Verifies every `.text` direct call (`jal ra` on RISC-V, `bl` on AArch64) targets a defined symbol."""
+    secs_out = run_cmd(["readelf", "-SW", str(elf_path)]).stdout
+    text_va = text_off = text_sz = -1
+    for line in secs_out.splitlines():
+        m = re.search(r"\.text\s+\S+\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)", line)
+        if m:
+            text_va = int(m.group(1), 16)
+            text_off = int(m.group(2), 16)
+            text_sz = int(m.group(3), 16)
+            break
+    if text_va < 0 or text_off < 0 or text_sz <= 0:
+        raise RuntimeError(f"{elf_path.name}: failed to locate .text section in readelf -SW")
+
+    call_count = 0
+    bad_calls: list[str] = []
+    for rel in range(0, text_sz - 3, 4):
+        insn = struct.unpack_from("<I", raw, text_off + rel)[0]
+        pc = text_va + rel
+        if machine_token == "RISC-V":
+            if (insn & 0x7F) == 0x6F and ((insn >> 7) & 0x1F) == 1:
+                imm = (
+                    (((insn >> 31) & 1) << 20)
+                    | (((insn >> 21) & 0x3FF) << 1)
+                    | (((insn >> 20) & 1) << 11)
+                    | (((insn >> 12) & 0xFF) << 12)
+                )
+                if imm & (1 << 20):
+                    imm -= 1 << 21
+                target = pc + imm
+                call_count += 1
+                if target not in sym_vas:
+                    bad_calls.append(f"0x{pc:x} -> 0x{target:x}")
+        elif machine_token == "AArch64":
+            if (insn & 0xFC000000) == 0x94000000:
+                imm26 = insn & 0x03FFFFFF
+                if imm26 & (1 << 25):
+                    imm26 -= 1 << 26
+                target = pc + imm26 * 4
+                call_count += 1
+                if target not in sym_vas:
+                    bad_calls.append(f"0x{pc:x} -> 0x{target:x}")
+    if call_count < 8:
+        raise RuntimeError(f"{elf_path.name}: expected >=8 direct calls in .text, found {call_count}")
+    if bad_calls:
+        raise RuntimeError(
+            f"{elf_path.name}: misaligned direct call target(s) not matching any ELF symbol "
+            f"(B29/E448 regression): {', '.join(bad_calls)}"
+        )
 
 
 def detect_runner(arch: str) -> list[str] | None:
@@ -376,8 +440,18 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Stage Z15 ARM64 & RV64 zero-C-shim static ELF64 proof")
     ap.add_argument("--compiler", default="/working_dir/stage2_latest", help="Path to stage2 compiler")
     ap.add_argument("--cc", default="cc", help="Host C compiler for emitter dumper / RTG link")
-    ap.add_argument("--require-qemu", action="store_true", help="Fail if qemu-aarch64/qemu-riscv64 missing")
+    ap.add_argument(
+        "--require-qemu",
+        action="store_true",
+        help="Fail if qemu-aarch64/qemu-riscv64 missing (default behavior; kept for compatibility)",
+    )
+    ap.add_argument(
+        "--allow-missing-qemu",
+        action="store_true",
+        help="Opt out of the default --require-qemu failure when qemu-user is absent on host",
+    )
     args = ap.parse_args()
+    require_qemu = True if args.require_qemu else (not args.allow_missing_qemu)
 
     repo_root = Path(__file__).resolve().parent.parent
     compiler = Path(args.compiler)
@@ -440,8 +514,8 @@ def main() -> int:
         verify_static_elf64(rv64_42, "RISC-V", RV64_EXPECTED_BANNER)
         print("[3/5] readelf -h/-l/-d/-s audit PASS (0 NEEDED, 0 PT_INTERP, 0 forbidden symbols)")
 
-        s_arm64 = execute_arch_live("aarch64", arm64_0, arm64_42, ARM64_EXPECTED_BANNER, args.require_qemu)
-        s_rv64 = execute_arch_live("riscv64", rv64_0, rv64_42, RV64_EXPECTED_BANNER, args.require_qemu)
+        s_arm64 = execute_arch_live("aarch64", arm64_0, arm64_42, ARM64_EXPECTED_BANNER, require_qemu)
+        s_rv64 = execute_arch_live("riscv64", rv64_0, rv64_42, RV64_EXPECTED_BANNER, require_qemu)
         print(f"[4/5] {s_arm64}")
         print(f"      {s_rv64}")
 
