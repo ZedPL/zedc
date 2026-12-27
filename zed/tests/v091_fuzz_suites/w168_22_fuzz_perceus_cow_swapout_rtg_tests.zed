@@ -1,0 +1,480 @@
+//! Pre-`v0.9.1` concolic fuzzer + native RTG suite (`w168_22`, `PortCaps = []`) for Perceus CoW and nested
+//! auto swap-out (`RC == 1` preservation): `cs[c]*.method(...)`, aliased structs/arrays/maps, early returns,
+//! exceptions/failures (`#outOfBounds`, `#notFound`, `#divByZero`, `#badVal`), ZIR swap-out lowering + linear
+//! RC simulation, and `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`.
+
+PortCaps = [];
+
+import check.swapout.auto_swapout_plan.{
+    SwapOutPlan,
+    swapout_classify_builtin_method,
+    swapout_effect_from_outcome,
+    swapout_elem_is_rc,
+};
+import intern.interner.{sym_id};
+import zir.memory_plan.{StaticCard};
+import zir.rc.outcome_disjoint.{outcome_summary_from_parts};
+import zir.rc_swapout_lower.{
+    SwapSimHeap,
+    SwapSimMode,
+    ZIR_SWAPOUT_SENTINEL,
+    ZirSwapOutLowerReq,
+    ZirSwapOutLowered,
+    sim_exec_zir_swapout,
+    swap_sim_alloc,
+    swap_sim_drop,
+    swap_sim_dup,
+    swap_sim_heap_new,
+    swap_sim_live_objects,
+    swap_sim_payload,
+    swap_sim_slot,
+    zir_lower_auto_swapout,
+    zir_verify_swapout_lowered,
+};
+
+local type Str = Utf8String;
+
+/// Heap-bearing element struct for `cs[c]*.method(...)` swap-out and CoW isolation tests.
+struct Bucket { xs: [int], mp: Map(int, int), tag: Str, ver: int }
+
+/// Nested container pairing two [Bucket] records, a 2D int grid, and a shared map.
+struct Cluster { a: Bucket, b: Bucket, grid: [[int]], lut: Map(int, int), epoch: int }
+
+/// Multi-variant failure union carrying heap payloads across error-propagation boundaries.
+type OpOutcome = #ok(Bucket) | #badVal(Str) | #badVec([int]) | #outOfBounds | #notFound | #divByZero;
+
+local lcg(s: int) -> int = (s * 1103515245 + 12345) mod 2147483647;
+
+local umod(a: int, m: int) -> int = if m <= 0 then 0 else (if a < 0 then -a else a) mod m;
+
+local ga(xs: [int], i: int, d: int) -> int = if i >= 0 && i < xs.len {
+    xs[i] else #outOfBounds -> @sentinel d
+} else { d };
+
+local sa(xs: [int], i: int, v: int) -> [int] = if i >= 0 && i < xs.len {
+    xs.set(i, v) else #outOfBounds -> @sentinel xs
+} else { xs };
+
+local mg(m: Map(int, int), k: int, d: int) -> int = m[k] else #notFound -> @sentinel d;
+
+local sum_vec(xs: [int]) -> int = loop i {
+    initial .acc = 0;
+    while i < xs.len;
+    acc' = acc + ga(xs, i, 0);
+}.acc;
+
+local map_cs(m: Map(int, int), n: int) -> int = loop i {
+    initial .acc = 0;
+    while i < n;
+    acc' = acc + mg(m, i, 0) * (i + 1);
+}.acc;
+
+local mk_bucket(seed: int, n: int, tag: Str) -> Bucket {
+    st = loop i {
+        initial .a: [int] = [];
+        initial .m: Map(int, int) = Map();
+        while i < n;
+        a' = a.push(seed + i * 3);
+        m' = m.set(i, seed + i * 5 + 1);
+    };
+    Bucket(xs: st.a, mp: st.m, tag:, ver: seed)
+}
+
+local bucket_cs(b: Bucket) -> int = sum_vec(b.xs) * 17
+    + b.xs.len * 13
+    + b.tag.len * 7
+    + map_cs(b.mp, 8) * 3
+    + b.ver;
+
+local mk_cluster(seed: int) -> Cluster = Cluster(
+    a: mk_bucket(seed, 4, "ca"),
+    b: mk_bucket(seed + 11, 4, "cb"),
+    grid: [[seed, seed + 1], [seed + 2, seed + 3]],
+    lut: Map().set(0, seed + 100).set(1, seed + 200),
+    epoch: seed,
+);
+
+local cluster_cs(c: Cluster) -> int {
+    r0 = c.grid[0] else #outOfBounds -> @sentinel [];
+    r1 = c.grid[1] else #outOfBounds -> @sentinel [];
+    bucket_cs(c.a) * 19 + bucket_cs(c.b) * 23 + (sum_vec(r0) + sum_vec(r1)) * 5 + map_cs(c.lut, 4) + c.epoch
+}
+
+/// In-place `*.bump` method for `cs[c]*.bump(...)` swap-out `RC == 1` preservation.
+Bucket.bump(k: int, v: int) -> Bucket = this with {
+    xs = this.xs.push(v),
+    mp = this.mp.set(k, v),
+    ver = this.ver + 1,
+};
+
+/// Tuple-returning `*.bump_ret` method verifying `(Self, Ret)` unpack and write-back.
+Bucket.bump_ret(k: int, v: int) -> (Bucket, int) {
+    nb = this with { xs = this.xs.push(v), mp = this.mp.set(k, v), ver = this.ver + 1 };
+    (nb, nb.ver + nb.xs.len)
+}
+
+/// Cross-bucket `*.merge` method exercising sibling-aliased and self-aliased arguments.
+Bucket.merge(other: Bucket) -> Bucket = this with {
+    xs = this.xs.push(other.ver),
+    mp = this.mp.set(umod(other.ver, 8), other.xs.len + other.ver),
+    ver = this.ver + other.ver,
+};
+
+/// Nested map + array mutator verifying compound inner-field updates under `cs[c]*.scale_map`.
+Bucket.scale_map(k: int, factor: int) -> Bucket {
+    nv = mg(this.mp, k, 1) * factor + 3;
+    this with { xs = sa(this.xs, 0, nv), mp = this.mp.set(k, nv), ver = this.ver + 2 }
+}
+
+local run_seeds(init_s: int, n: int, modulus: int, body: int -> bool) -> bool = loop i {
+    initial .s = init_s;
+    initial .ok = true;
+    while i < n && ok;
+    s1 = lcg(s);
+    ok' = body(umod(s1, modulus) + 1);
+    s' = s1;
+}.ok;
+
+/// Suite 1: Concolic unique `RC == 1` nested `cs[c]*.method(...)` across `[Bucket]`, `[[int]]`, `[Map]`.
+local run_suite1_unique_swapout(seed: int) -> bool {
+    n = [1, 2, 3, 5, 8][umod(seed, 5)] else #outOfBounds -> @sentinel 3;
+    init_cs = for j in 0..<n { mk_bucket(seed + j * 4, 3, "u") };
+    st = loop i {
+        initial .cs = init_cs;
+        initial .rows: [[int]] = [[seed], [seed + 1], [seed + 2]];
+        initial .marr: [Map(int, int)] = [Map().set(0, seed), Map().set(0, seed + 1)];
+        initial .ret_sum = 0;
+        initial .ver_delta = 0;
+        while i < 18;
+        c = if i == 0 { 0 } else if i == 1 { n - 1 } else { umod(seed + i * 7, n) };
+        op = umod(seed + i, 3);
+        if op == 0 {
+            cs[c]*.bump(umod(i, 6), seed + i * 5);
+            (ret_sum', ver_delta') = (ret_sum, ver_delta + 1);
+        } else if op == 1 {
+            rv = cs[c]*.bump_ret(umod(i, 6), seed + i * 3);
+            (ret_sum', ver_delta') = (ret_sum + rv, ver_delta + 1);
+        } else {
+            cs[c]*.scale_map(umod(i, 4), 2);
+            (ret_sum', ver_delta') = (ret_sum, ver_delta + 2);
+        };
+        rows[umod(i, 3)]*.push(seed + i);
+        marr[umod(i, 2)]*.set(i, seed + i * 11);
+    };
+    v_chk = loop j {
+        initial .v0 = 0;
+        initial .v1 = 0;
+        while j < n;
+        b = st.cs[j] else #outOfBounds -> @sentinel mk_bucket(0, 1, "e");
+        (v0', v1') = (v0 + seed + j * 4, v1 + b.ver);
+    };
+    r0 = st.rows[0] else #outOfBounds -> @sentinel [];
+    m0 = st.marr[0] else #outOfBounds -> @sentinel Map();
+    v_chk.v1 == v_chk.v0 + st.ver_delta && st.ret_sum >= 0 && r0.len == 7 && mg(m0, 16, -1) == seed + 16 * 11
+}
+
+/// Suite 2: Aliased structs, arrays, maps, closure-pinned snapshots, and self/sibling arg aliasing.
+local run_suite2_aliased_cow(seed: int) -> bool {
+    cs0 = [mk_bucket(seed, 3, "a0"), mk_bucket(seed + 5, 3, "a1"), mk_bucket(seed + 9, 3, "a2")];
+    b0_orig = cs0[0] else #outOfBounds -> @sentinel mk_bucket(0, 1, "e");
+    b1_orig = cs0[1] else #outOfBounds -> @sentinel mk_bucket(0, 1, "e");
+    snap0_cs = bucket_cs(b0_orig) + bucket_cs(b1_orig);
+    pin_fn: int -> int = (idx: int) -> bucket_cs(
+        cs0[umod(idx, 3)] else #outOfBounds -> @sentinel mk_bucket(0, 1, "e"),
+    );
+    st = loop i {
+        initial .cs = cs0;
+        initial .snaps: [[Bucket]] = [];
+        while i < 12;
+        snaps' = if umod(i, 3) == 0 then snaps.push(cs) else snaps;
+        c = umod(i, 3);
+        src_i = if umod(i, 2) == 0 then c else umod(c + 1, 3);
+        arg_b = cs[src_i] else #outOfBounds -> @sentinel mk_bucket(0, 1, "e");
+        cs[c]*.merge(arg_b);
+    };
+    shared_b = mk_bucket(seed + 20, 4, "dag");
+    shared_cs = bucket_cs(shared_b);
+    c0 = mk_cluster(seed) with { a = shared_b, b = shared_b };
+    c0_cs = cluster_cs(c0);
+    c1 = c0 with {
+        a = c0.a with { xs = c0.a.xs.push(999), mp = c0.a.mp.set(0, 777), ver = c0.a.ver + 5 },
+        lut = c0.lut.set(0, seed + 555).remove(1),
+        epoch = c0.epoch + 1,
+    };
+    s0 = st.snaps[0] else #outOfBounds -> @sentinel [];
+    s0_b0 = s0[0] else #outOfBounds -> @sentinel mk_bucket(0, 1, "e");
+    end_b0 = st.cs[0] else #outOfBounds -> @sentinel mk_bucket(0, 1, "e");
+    pin_fn(0) + pin_fn(1) == snap0_cs
+        && bucket_cs(s0_b0) == bucket_cs(b0_orig)
+        && end_b0.ver > b0_orig.ver
+        && bucket_cs(shared_b) == shared_cs
+        && cluster_cs(c0) == c0_cs
+        && mg(c1.lut, 0, -1) == seed + 555
+        && mg(c1.lut, 1, -1) == -1
+        && mg(c0.lut, 1, -1) == seed + 200
+}
+
+/// Suite 3 helper: Early returns before, inside, and after `cs[c]*.method(...)` with live aliases.
+local early_swapout_kernel(seed: int, cut: int) -> (int, Str) {
+    cl = mk_cluster(seed);
+    alias_cl = cl;
+    cap_fn: int -> int = (z: int) -> cluster_cs(alias_cl) + z;
+    if cut == 0 {
+        return (cap_fn(1), "cut_pre");
+    };
+    st = loop i {
+        initial .cs: [Bucket] = [mk_bucket(seed + 1, 3, "e0"), mk_bucket(seed + 2, 3, "e1")];
+        initial .tot = 0;
+        while i < 8;
+        c = umod(i, 2);
+        if i == cut && umod(cut, 2) == 1 {
+            return (tot + cap_fn(i) + cs.len, "cut_mid_pre");
+        };
+        rv = cs[c]*.bump_ret(umod(i, 5), seed + i * 7);
+        if i == cut {
+            b_cur = cs[c] else #outOfBounds -> @sentinel mk_bucket(0, 1, "e");
+            return (rv + bucket_cs(b_cur) + cap_fn(i), "cut_mid_post");
+        };
+        sib = cs[umod(c + 1, 2)] else #outOfBounds -> @sentinel mk_bucket(0, 1, "e");
+        cs[c]*.merge(sib);
+        tot' = tot + rv;
+    };
+    b0 = st.cs[0] else #outOfBounds -> @sentinel mk_bucket(0, 1, "e");
+    if cut == 9 {
+        return (bucket_cs(b0) + st.tot, "cut_post");
+    };
+    (bucket_cs(b0) + cap_fn(3) + st.tot, "done")
+}
+
+local run_suite3_early_returns() -> bool = loop i {
+    initial .s = 9007;
+    initial .ok = true;
+    while i < 36 && ok;
+    s1 = lcg(s);
+    cut = umod(i, 12);
+    (val, lbl) = early_swapout_kernel(umod(s1, 61) + 1, cut);
+    want = if cut == 0 { "cut_pre" } else if cut < 8 && umod(cut, 2) == 1 { "cut_mid_pre" } else if cut < 8 {
+        "cut_mid_post"
+    } else if cut == 9 { "cut_post" } else { "done" };
+    ok' = lbl == want && val != 0;
+    s' = s1;
+}.ok;
+
+/// Suite 4A helper: Direct `#outOfBounds` propagation from `cs[bad_idx]*.bump(...)` with live state.
+local oob_swapout_kernel(seed: int, bad_idx: int) -> int | #outOfBounds {
+    cl = mk_cluster(seed);
+    alias_cl = cl;
+    st = loop i {
+        initial .cs: [Bucket] = [mk_bucket(seed, 3, "o0"), mk_bucket(seed + 1, 3, "o1")];
+        while i < 4;
+        idx = if i == 2 then bad_idx else umod(i, 2);
+        cs[idx]*.bump(i, seed + i * 9);
+    };
+    b0 = st.cs[0];
+    b0.ver + alias_cl.epoch
+}
+
+/// Suite 4B helper: Fallible pipeline interleaving `cs[c]*.bump(...)` with failure atoms & recovery.
+local fallible_swapout_pipe(seed: int, mode: int) -> OpOutcome {
+    cl = mk_cluster(seed + 3);
+    st = loop i {
+        initial .cs: [Bucket] = [mk_bucket(seed, 3, "f0"), mk_bucket(seed + 2, 3, "f1")];
+        initial .acc = 0;
+        while i < 6;
+        cs[umod(i, 2)]*.bump(umod(i, 5), seed + i * 4);
+        if i == 3 && mode == 0 {
+            return #badVal("pipe_fail");
+        };
+        if i == 3 && mode == 1 {
+            return #badVec([seed, cl.epoch, acc]);
+        };
+        if i == 3 && mode == 2 {
+            _ = cl.grid[99];
+        };
+        if i == 3 && mode == 3 {
+            _ = cl.lut[999];
+        };
+        if i == 3 && mode == 4 {
+            _ = seed div 0;
+        };
+        rec = (cl.lut[umod(i, 4)] else #notFound -> @sentinel 7)
+            + (seed div umod(i, 3) else #divByZero -> @sentinel 11);
+        acc' = acc + rec;
+    };
+    b0 = st.cs[0] else #outOfBounds -> @sentinel mk_bucket(0, 1, "e");
+    #ok(b0 with { ver = b0.ver + st.acc })
+}
+
+local run_suite4_exceptions_and_failures() -> bool = loop i {
+    initial .s = 77713;
+    initial .ok = true;
+    while i < 42 && ok;
+    s1 = lcg(s);
+    seed = umod(s1, 59) + 1;
+    bad_idx = [-1, 2, 9, 0][umod(i, 4)] else #outOfBounds -> @sentinel 0;
+    oob_res = oob_swapout_kernel(seed, bad_idx) else #outOfBounds -> -999;
+    oob_ok = if bad_idx == 0 then oob_res == seed + 2 + seed else oob_res == -999;
+    mode = umod(i, 6);
+    pipe_ok = match fallible_swapout_pipe(seed, mode) {
+        #badVal(msg) -> mode == 0 && msg == "pipe_fail",
+        #badVec(v) -> mode == 1 && v.len == 3 && ga(v, 0, -1) == seed,
+        #outOfBounds -> mode == 2,
+        #notFound -> mode == 3,
+        #divByZero -> mode == 4,
+        #ok(bx) -> mode == 5 && bx.xs.len == 6 && bx.ver > seed,
+    };
+    ok' = oob_ok && pipe_ok;
+    s' = s1;
+}.ok;
+
+local mk_zir_req(card: StaticCard, elig: bool, nr: bool, ur: bool, er: bool) -> ZirSwapOutLowerReq {
+    a_oob = sym_id(1);
+    plan = SwapOutPlan(
+        eligible: elig,
+        root_name: "cs",
+        method_name: "bump",
+        index_depth: 1,
+        has_field_proj: false,
+        needs_restore_on_err: nr,
+        reject_reason: if elig then #none else #aliasedArg,
+    );
+    ZirSwapOutLowerReq(
+        region: 0,
+        node: 1,
+        outer_val: 10,
+        idx_val: 11,
+        elem_val: 12,
+        elem_out_val: 13,
+        taken_flag_val: 14,
+        arg_vals: [15],
+        outer_card: card,
+        plan:,
+        outcome: outcome_summary_from_parts(if nr then [a_oob] else [], ur),
+        covered_atoms: [a_oob],
+        untouched_atoms: if ur then [] else [a_oob],
+        may_early_return: er,
+    )
+}
+
+local alloc_sim_outer(h0: SwapSimHeap, n: int, base: int) -> (SwapSimHeap, int) {
+    st = loop i {
+        initial .h = h0;
+        initial .sl: [int] = [];
+        while i < n;
+        (h1, eid) = swap_sim_alloc(h, false, [], base + i * 10);
+        (h', sl') = (h1, sl.push(eid));
+    };
+    swap_sim_alloc(st.h, true, st.sl, base)
+}
+
+local check_sim_case(lo: ZirSwapOutLowered, wf: bool, n: int, ix: int, md: SwapSimMode, sh: bool) -> bool {
+    (h0, oid) = alloc_sim_outer(swap_sim_heap_new(), n, 100);
+    eid0 = swap_sim_slot(h0, oid, ix);
+    u_ok = match sim_exec_zir_swapout(if sh then swap_sim_dup(h0, eid0) else h0, lo, oid, ix, 7, md) {
+        #outOfBounds -> false,
+        r -> {
+            h_end = if md == #simUnwindDrop && r.used_fast_swapout then r.heap else swap_sim_drop(
+                r.heap,
+                r.outer_out_id,
+            );
+            h_clean = if sh then swap_sim_drop(h_end, eid0) else h_end;
+            rc_ok = !r.used_fast_swapout
+                || r.slot_during_method == ZIR_SWAPOUT_SENTINEL
+                    && r.elem_rc_during_method == (if sh then 2 else 1);
+            cow_ok = !(r.used_fast_swapout && !sh && md == #simNormal) || r.heap.cow_copies == 0;
+            rest_ok = !(md == #simMethodErr || md == #simEarlyReturn) || r.restored_original;
+            r.used_fast_swapout == wf
+                && !r.sentinel_observed_after
+                && rc_ok
+                && cow_ok
+                && rest_ok
+                && swap_sim_live_objects(h_clean) == 0
+        },
+    };
+    (ha0, aid) = alloc_sim_outer(swap_sim_heap_new(), n, 200);
+    a_ok = match sim_exec_zir_swapout(swap_sim_dup(ha0, aid), lo, aid, ix, 7, #simNormal) {
+        #outOfBounds -> false,
+        ra -> ra.used_cow_fallback
+            && swap_sim_payload(ra.heap, swap_sim_slot(ra.heap, ra.outer_out_id, ix)) == 200 + ix * 10 + 7
+            && swap_sim_live_objects(swap_sim_drop(swap_sim_drop(ra.heap, aid), ra.outer_out_id)) == 0,
+    };
+    u_ok && a_ok
+}
+
+/// Suite 5: Concolic fuzz of `auto_swapout_plan` & `zir_lower_auto_swapout` + linear RC simulator.
+local run_suite5_zir_swapout_concolic() -> bool {
+    el_ok = swapout_elem_is_rc(#array)
+        && swapout_elem_is_rc(#boxedStruct)
+        && swapout_elem_is_rc(#map)
+        && !swapout_elem_is_rc(#scalar)
+        && !swapout_elem_is_rc(#unboxedStruct)
+        && swapout_classify_builtin_method("push") is #infallible
+        && swapout_classify_builtin_method("set") is #fallibleRestitutable(_)
+        && swapout_classify_builtin_method("bump") is #userMethod
+        && swapout_effect_from_outcome(["outOfBounds"], false, ["outOfBounds"]) is #fallibleRestitutable(_)
+        && swapout_effect_from_outcome(["bad"], false, ["outOfBounds"]) is #fallibleOpaque;
+    sim_ok = loop tr {
+        initial .s = 314159;
+        initial .ok = true;
+        while tr < 40 && ok;
+        s1 = lcg(s);
+        card: StaticCard = [#unique, #dynamic, #knownShared, #borrowed, #scalar][umod(s1, 5)]
+            else #outOfBounds -> #unique;
+        (elig, nr, ur, er) = (
+            umod(s1 div 5, 4) != 0,
+            umod(s1 div 17, 2) == 1,
+            umod(s1 div 31, 4) == 0,
+            umod(s1 div 47, 2) == 1,
+        );
+        lo = zir_lower_auto_swapout(mk_zir_req(card, elig, nr, ur, er));
+        want = elig && (!nr || !ur) && (card == #unique || card == #dynamic);
+        n = 1 + umod(s1 div 53, 5);
+        md: SwapSimMode = [#simNormal, #simMethodErr, #simEarlyReturn, #simUnwindDrop][umod(tr, 4)]
+            else #outOfBounds -> #simNormal;
+        ok' = zir_verify_swapout_lowered(lo)
+            && lo.uses_swapout == want
+            && lo.elided_rc_check == (want && card == #unique)
+            && check_sim_case(lo, want, n, umod(s1 div 71, n), md, umod(tr div 4, 2) == 1);
+        s' = s1;
+    }.ok;
+    el_ok && sim_ok
+}
+
+local measure_swapout_alloc(n: int, shared: bool) -> int {
+    b0 = heap_alloc_bytes() else #pmuUnavailable -> @sentinel 0;
+    st = loop i {
+        initial .cs: [Bucket] = [mk_bucket(1, 4, "p0"), mk_bucket(2, 4, "p1")];
+        initial .keep: [Bucket] = [];
+        while i < n;
+        keep' = if shared then cs else keep;
+        cs[umod(i, 2)]*.bump(umod(i, 8), i);
+    };
+    b1 = heap_alloc_bytes() else #pmuUnavailable -> @sentinel 0;
+    b_end = st.cs[0] else #outOfBounds -> @sentinel mk_bucket(0, 1, "e");
+    if b_end.ver == 1 + n div 2 then b1 - b0 else -1
+}
+
+/// Suite 6: Verifies exact `heap_live_objects()` zero-leak delta and RC==1 vs aliased CoW bytes.
+local run_suite6_live_zero_and_rc1_bytes() -> bool {
+    l0 = heap_live_objects() else #pmuUnavailable -> @sentinel -1;
+    r_ok = run_suite1_unique_swapout(17)
+        && run_suite2_aliased_cow(23)
+        && run_suite3_early_returns()
+        && run_suite4_exceptions_and_failures()
+        && run_suite5_zir_swapout_concolic();
+    l1 = heap_live_objects() else #pmuUnavailable -> @sentinel -1;
+    a_uniq = measure_swapout_alloc(128, false);
+    a_cow = measure_swapout_alloc(128, true);
+    r_ok && l0 >= 0 && l1 == l0 && a_uniq >= 0 && a_cow >= 0 && (a_cow == 0 || a_uniq <= a_cow)
+}
+
+/// Runs all 6 Perceus CoW & nested auto swap-out concolic fuzz suites (`0` on full pass).
+main() -> int {
+    r1 = if run_seeds(16801, 32, 97, (sd: int) -> run_suite1_unique_swapout(sd)) then 0 else 1;
+    r2 = if run_seeds(16802, 32, 113, (sd: int) -> run_suite2_aliased_cow(sd)) then 0 else 2;
+    r3 = if run_suite3_early_returns() then 0 else 4;
+    r4 = if run_suite4_exceptions_and_failures() then 0 else 8;
+    r5 = if run_suite5_zir_swapout_concolic() then 0 else 16;
+    r6 = if run_suite6_live_zero_and_rc1_bytes() then 0 else 32;
+    r1 + r2 + r3 + r4 + r5 + r6
+}
