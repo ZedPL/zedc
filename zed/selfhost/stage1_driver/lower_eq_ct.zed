@@ -1,0 +1,230 @@
+//! Constant-time field-wise bitwise XOR/OR structural equality lowering (`S80`, `PortCaps = []`) for
+//! `@cryptosafe` structs, records, and tuples in `zed/selfhost/stage1_driver/`.
+//!
+//! Eliminates variable-time `s1_val_eq` calls and early-exit branches inside `@cryptosafe` by comparing every
+//! scalar leaf field via `IR_XOR`, folding all differences unconditionally with `IR_OR`, and finishing with a
+//! single branchless `IR_CMP(acc, 0, CC_E | CC_NE)`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC_E, CC_NE};
+import ir.{IR_CMP, IR_OR, IR_XOR, TY_I64};
+import stage1_driver.ir_build.{IrBuilder, irb_const_i64, irb_emit, irb_load_i64};
+import stage1_driver.lower_box.{box_val_to_word_env, lookup_struct_layout};
+import stage1_driver.lower_builtins_ext.{vreg_is_secret};
+import stage1_driver.lower_frames.{Emit, LowerVal};
+import stage1_driver.lower_union.{s1_struct_is_1field_word};
+import stage1_driver.rc_lower.{emit_rt_eq_em};
+import stage1_driver.rc_meta.{RC_LAYOUT};
+import stage1_driver.record_canon.{record_field_index};
+import stage1_driver.s1_types.{S1Type, s1_expand_alias, s1_type_describe};
+import stage1_driver.types.{CompileErr, ModuleEnv, err_check, err_crypto};
+
+local MAX_CT_EQ_DEPTH = 8;
+
+/// Unpacked composite slot bundle (`names` empty for tuples).
+local struct CtSlots { b: IrBuilder, names: [Utf8String], words: [int], types: [S1Type], is_tuple: bool }
+
+local load_ptr_words(b0: IrBuilder, ptr: int, n: int) -> (IrBuilder, [int]) {
+    wb = RC_LAYOUT[#wordBytes];
+    st = loop k {
+        initial .b = b0;
+        initial .ws: [int] = [];
+        while k < n;
+        (b1, w) = irb_load_i64(b, ptr, k * wb);
+        (b', ws') = (b1, ws.push(w));
+    };
+    (st.b, st.ws)
+}
+
+local unpack_word_composite(me: ModuleEnv, b0: IrBuilder, w: int, ty: S1Type) -> CtSlots
+    | #notCtComposite = match s1_expand_alias(me.aliases, ty) {
+    #struct(sn) -> {
+        sl = lookup_struct_layout(me, sn);
+        if sl.name == "" { #notCtComposite } else if sl.fields.len == 0 {
+            CtSlots(b: b0, names: [], words: [], types: [], is_tuple: false)
+        } else if s1_struct_is_1field_word(sl) {
+            CtSlots(b: b0, names: sl.fields, words: [w], types: sl.field_types, is_tuple: false)
+        } else {
+            (b1, ws) = load_ptr_words(b0, w, sl.fields.len);
+            CtSlots(b: b1, names: sl.fields, words: ws, types: sl.field_types, is_tuple: false)
+        }
+    },
+    #record(fns, ftys) -> {
+        (b1, ws) = load_ptr_words(b0, w, fns.len);
+        CtSlots(b: b1, names: fns, words: ws, types: ftys, is_tuple: false)
+    },
+    #tuple(ts) -> {
+        (b1, ws) = load_ptr_words(b0, w, ts.len);
+        CtSlots(b: b1, names: [], words: ws, types: ts, is_tuple: true)
+    },
+    _ -> #notCtComposite,
+};
+
+local unpack_lower_composite(me: ModuleEnv, b0: IrBuilder, lv: LowerVal) -> CtSlots
+    | #notCtComposite = match lv {
+    #agg(ag) -> {
+        t = s1_expand_alias(me.aliases, ag.ty);
+        if t is #struct(_) || t is #record(_, _) || t is #tuple(_) {
+            CtSlots(
+                b: b0,
+                names: ag.slot_names,
+                words: ag.slots,
+                types: ag.slot_types,
+                is_tuple: t is #tuple(_),
+            )
+        } else { #notCtComposite }
+    },
+    #boxed(p, ty) -> match s1_expand_alias(me.aliases, ty) {
+        #struct(sn) -> {
+            sl = lookup_struct_layout(me, sn);
+            if sl.name == "" { #notCtComposite } else if sl.fields.len == 0 {
+                CtSlots(b: b0, names: [], words: [], types: [], is_tuple: false)
+            } else {
+                (b1, ws) = load_ptr_words(b0, p, sl.fields.len);
+                CtSlots(b: b1, names: sl.fields, words: ws, types: sl.field_types, is_tuple: false)
+            }
+        },
+        #record(fns, ftys) -> {
+            (b1, ws) = load_ptr_words(b0, p, fns.len);
+            CtSlots(b: b1, names: fns, words: ws, types: ftys, is_tuple: false)
+        },
+        #tuple(ts) -> {
+            (b1, ws) = load_ptr_words(b0, p, ts.len);
+            CtSlots(b: b1, names: [], words: ws, types: ts, is_tuple: true)
+        },
+        _ -> #notCtComposite,
+    },
+    _ -> #notCtComposite,
+};
+
+local ct_or_acc(b: IrBuilder, acc: int, acc_sec: int, d: int, d_sec: int) -> (IrBuilder, int, int) = if d
+    < 0 { (b, acc, acc_sec) } else if acc < 0 { (b, d, d_sec) } else {
+    ns = if acc_sec != 0 || d_sec != 0 then 1 else 0;
+    (b1, na) = irb_emit(b, IR_OR, TY_I64, acc, d, 0, 0, ns);
+    (b1, na, ns)
+};
+
+local emit_ct_slots_diff(me: ModuleEnv, ls: CtSlots, rs: CtSlots, depth: int) -> (IrBuilder, int, int)
+    | CompileErr {
+    if ls.words.len != rs.words.len {
+        err_check("type mismatch in constant-time struct/record equality")
+    } else if ls.words.len == 0 { (rs.b, -1, 0) } else {
+        by_name = !ls.is_tuple
+            && !rs.is_tuple
+            && ls.names.len == ls.words.len
+            && rs.names.len == rs.words.len;
+        st = loop k {
+            initial .b = rs.b;
+            initial .acc = -1;
+            initial .sec = 0;
+            initial .err: CompileErr | #none = #none;
+            while k < ls.words.len && err is #none;
+            ri = if by_name then record_field_index(rs.names, ls.names[k]) else k;
+            if ri < 0 || ri >= rs.words.len {
+                err' = err_check("type mismatch in constant-time struct/record equality");
+            } else {
+                lw = gi(ls.words, k, 0);
+                rw = gi(rs.words, ri, 0);
+                lt = if k < ls.types.len then ls.types[k] else #any;
+                rt = if ri < rs.types.len then rs.types[ri] else #any;
+                match emit_ct_word_diff(me, b, lw, rw, lt, rt, depth - 1) {
+                    #err(e) -> {
+                        err' = #err(e);
+                    },
+                    (b1, d, ds) -> {
+                        (b', acc', sec') = ct_or_acc(b1, acc, sec, d, ds);
+                    },
+                };
+            };
+        };
+        match st.err { #err(e) -> #err(e), #none -> (st.b, st.acc, st.sec) }
+    }
+}
+
+local emit_ct_word_diff(
+    me: ModuleEnv,
+    b0: IrBuilder,
+    lw: int,
+    rw: int,
+    lty: S1Type,
+    rty: S1Type,
+    depth: int,
+) -> (IrBuilder, int, int) | CompileErr {
+    if depth <= 0 {
+        err_crypto("E_CRYPTOSAFE_VIOLATION: struct equality nesting depth exceeded in @cryptosafe")
+    } else {
+        (lt, rt) = (s1_expand_alias(me.aliases, lty), s1_expand_alias(me.aliases, rty));
+        if lt is #unit && rt is #unit { (b0, -1, 0) } else if lt is #int && rt is #int {
+            sec = if vreg_is_secret(b0, lw) || vreg_is_secret(b0, rw) then 1 else 0;
+            (b1, d) = irb_emit(b0, IR_XOR, TY_I64, lw, rw, 0, 0, sec);
+            (b1, d, sec)
+        } else if lt is #bool && rt is #bool {
+            sl = if vreg_is_secret(b0, lw) then 1 else 0;
+            sr = if vreg_is_secret(b0, rw) then 1 else 0;
+            sec = if sl != 0 || sr != 0 then 1 else 0;
+            (b1, z) = irb_const_i64(b0, 0);
+            (b2, bl) = irb_emit(b1, IR_CMP, TY_I64, lw, z, CC_NE, 0, sl);
+            (b3, br) = irb_emit(b2, IR_CMP, TY_I64, rw, z, CC_NE, 0, sr);
+            (b4, d) = irb_emit(b3, IR_XOR, TY_I64, bl, br, 0, 0, sec);
+            (b4, d, sec)
+        } else {
+            match unpack_word_composite(me, b0, lw, lt) {
+                #notCtComposite -> err_crypto(
+                    "E_CRYPTOSAFE_VIOLATION: non-constant-time structural equality on `"
+                        ++ s1_type_describe(lt)
+                        ++ "` field in @cryptosafe",
+                ),
+                ls -> match unpack_word_composite(me, ls.b, rw, rt) {
+                    #notCtComposite -> err_crypto(
+                        "E_CRYPTOSAFE_VIOLATION: non-constant-time structural equality on `"
+                            ++ s1_type_describe(rt)
+                            ++ "` field in @cryptosafe",
+                    ),
+                    rs -> emit_ct_slots_diff(me, ls, rs, depth),
+                },
+            }
+        }
+    }
+}
+
+/// Lowers `@cryptosafe` struct/record/tuple `==`/`!=` via constant-time field-wise `IR_XOR`/`IR_OR`
+/// accumulation (zero early-exit branches, zero `s1_val_eq`), returning `#notCtComposite` outside
+/// `@cryptosafe` or for non-struct/record/tuple operands.
+try_emit_ct_composite_eq(me: ModuleEnv, em: Emit, l: LowerVal, r: LowerVal, ne: bool) -> (Emit, int)
+    | #notCtComposite
+    | CompileErr = if !em.b.cryptosafe { #notCtComposite } else {
+    match unpack_lower_composite(me, em.b, l) {
+        #notCtComposite -> #notCtComposite,
+        ls -> match unpack_lower_composite(me, ls.b, r) {
+            #notCtComposite -> #notCtComposite,
+            rs -> match emit_ct_slots_diff(me, ls, rs, MAX_CT_EQ_DEPTH) {
+                #err(e) -> #err(e),
+                (b1, acc, sec) -> if acc < 0 {
+                    (b2, out) = irb_const_i64(b1, if ne then 0 else 1);
+                    (Emit(b: b2, exts: em.exts), out)
+                } else {
+                    (b2, z) = irb_const_i64(b1, 0);
+                    (b3, out) = irb_emit(b2, IR_CMP, TY_I64, acc, z, if ne then CC_NE else CC_E, 0, sec);
+                    (Emit(b: b3, exts: em.exts), out)
+                },
+            },
+        },
+    }
+};
+
+/// Emits guarded composite `==`/`!=`, routing `@cryptosafe` structs/records/tuples through constant-time
+/// `try_emit_ct_composite_eq` and falling back to `s1_val_eq` otherwise.
+emit_guarded_composite_eq(me: ModuleEnv, em0: Emit, l0: LowerVal, r0: LowerVal, is_ne: bool) -> (Emit, int)
+    | CompileErr = match try_emit_ct_composite_eq(me, em0, l0, r0, is_ne) {
+    #err(e) -> #err(e),
+    (e1, out) -> (e1, out),
+    #notCtComposite -> match box_val_to_word_env(me, em0, l0) {
+        #err(e) -> #err(e),
+        (e1, wl) -> match box_val_to_word_env(me, e1, r0) {
+            #err(e) -> #err(e),
+            (e2, wr) -> emit_rt_eq_em(me.fns.len, e2, "s1_val_eq", wl, wr, is_ne),
+        },
+    },
+};
