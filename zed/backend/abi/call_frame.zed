@@ -9,6 +9,7 @@ import abi.consts.{A64_ARCH, A64_GPR, A64_VEC, ABI_GEOM, CODEC, NO_REG, X64_GPR,
 import inst_arm64.{ARM_OP, ArmInst, arm64_encode_and_verify, emit_win_arm64_chkstk};
 import inst_x64.{emit_win64_chkstk, x64_encode_and_verify};
 import inst_x64_dec.{X64Inst, X64_OP};
+import seh_arm64.{arm64_needs_top_save};
 import seh_cfi.{
     CfiData,
     SehUnwindData,
@@ -16,7 +17,7 @@ import seh_cfi.{
     emit_win64_seh,
     emit_win_arm64_seh_ex,
     verify_seh_unwind,
-    verify_seh_unwind_with_prologue,
+    verify_seh_unwind_with_frame,
 };
 import spec.{ABI_PROFILE, AbiSpec, ISA_KIND, abi_chkstk_arg_value, abi_effective_red_zone, abi_needs_chkstk};
 import util.{align_up, gi};
@@ -254,108 +255,143 @@ local synth_x64_frame(
 
 // --- 3. AArch64 & Wasm32 Frame Synthesis ---
 
-/// Synthesizes AArch64 prologue instructions (`stp x29, x30`, `mov x29, sp`, optional `__chkstk`, callee
-/// saves).
-local build_arm64_prologue(
-    saved_gprs: [int],
-    saved_vecs: [int],
+/// Computed AArch64 frame layout parameters shared by prologue and epilogue builders.
+local struct Arm64Layout {
     frame_bytes: int,
+    save_area: int,
     ob: int,
     needs_chk: bool,
+    top_save: bool,
     chk_arg: int,
     cryptosafe: bool,
-) -> [ArmInst] {
-    p0 = build_arm64_alloc(frame_bytes, ob, needs_chk, chk_arg);
-    p1 = if needs_chk then p0 else p0.push(ai(ARM_OP[#addImm], A64_GPR[#fp], A64_GPR[#sp], 0, 0, ob, 0));
-    p2 = push_arm_if(p1, cryptosafe, ai(ARM_OP[#msrDit], 0, 0, 0, 0, 1, 0));
-    gpr_base = if needs_chk then ob else ob + ABI_GEOM[#stackAlignBytes];
-    p3 = loop k {
-        initial .ins = p2;
-        while k * 2 < saved_gprs.len;
-        r0 = gi(saved_gprs, k * 2, A64_GPR[#x19]);
-        off = gpr_base + k * ABI_GEOM[#stackAlignBytes];
-        if k * 2 + 1 < saved_gprs.len {
-            r1 = gi(saved_gprs, k * 2 + 1, A64_GPR[#x20]);
-            ins*.push(ai(ARM_OP[#stpOff], r0, A64_GPR[#sp], 0, r1, off, 0));
+}
+
+/// Appends pair/single GPR or FP stores (forward) or restores (reverse) at `[sp, #base]`.
+local push_arm64_reg_ops(ins0: [ArmInst], regs: [int], base: int, is_vec: bool, is_store: bool) -> [ArmInst] {
+    sa = ABI_GEOM[#stackAlignBytes];
+    steps = (regs.len + 1) div 2;
+    d0 = if is_vec then A64_VEC[#v8] else A64_GPR[#x19];
+    d1 = if is_vec then A64_VEC[#v9] else A64_GPR[#x20];
+    op_p = if is_vec { if is_store then ARM_OP[#stpDOff] else ARM_OP[#ldpDOff] } else if is_store {
+        ARM_OP[#stpOff]
+    } else { ARM_OP[#ldpOff] };
+    op_s = if is_vec { if is_store then ARM_OP[#strDOff] else ARM_OP[#ldrDOff] } else if is_store {
+        ARM_OP[#strOff]
+    } else { ARM_OP[#ldrOff] };
+    loop i {
+        initial .ins = ins0;
+        while i < steps;
+        k = if is_store then i else steps - 1 - i;
+        r0 = gi(regs, k * 2, d0);
+        off = base + k * sa;
+        if k * 2 + 1 < regs.len {
+            ins*.push(ai(op_p, r0, A64_GPR[#sp], 0, gi(regs, k * 2 + 1, d1), off, 0));
         } else {
-            ins*.push(ai(ARM_OP[#strOff], r0, A64_GPR[#sp], 0, 0, off, 0));
-        };
-    }.ins;
-    fp_base = gpr_base + align_up(saved_gprs.len * ABI_GEOM[#wordBytes], ABI_GEOM[#stackAlignBytes]);
-    loop k {
-        initial .ins = p3;
-        while k * 2 < saved_vecs.len;
-        v0 = gi(saved_vecs, k * 2, A64_VEC[#v8]);
-        off = fp_base + k * ABI_GEOM[#stackAlignBytes];
-        if k * 2 + 1 < saved_vecs.len {
-            v1 = gi(saved_vecs, k * 2 + 1, A64_VEC[#v9]);
-            ins*.push(ai(ARM_OP[#stpDOff], v0, A64_GPR[#sp], 0, v1, off, 0));
-        } else {
-            ins*.push(ai(ARM_OP[#strDOff], v0, A64_GPR[#sp], 0, 0, off, 0));
+            ins*.push(ai(op_s, r0, A64_GPR[#sp], 0, 0, off, 0));
         };
     }.ins
 }
 
-/// Synthesizes AArch64 epilogue instructions (callee restores, `@cryptosafe` wipes, stack release, `ret`).
-local build_arm64_epilogue(
+/// Appends callee-saved GPR and FP stores (forward) or FP and GPR restores (reverse) at `[sp, #gpr_base]`.
+local push_arm64_callees(
+    ins0: [ArmInst],
     saved_gprs: [int],
     saved_vecs: [int],
-    frame_bytes: int,
-    ob: int,
-    needs_chk: bool,
-    cryptosafe: bool,
+    gpr_base: int,
+    is_store: bool,
 ) -> [ArmInst] {
-    gpr_base = if needs_chk then ob else ob + ABI_GEOM[#stackAlignBytes];
     fp_base = gpr_base + align_up(saved_gprs.len * ABI_GEOM[#wordBytes], ABI_GEOM[#stackAlignBytes]);
-    fp_steps = (saved_vecs.len + 1) div 2;
-    gpr_steps = (saved_gprs.len + 1) div 2;
-    e0 = loop i {
-        initial .ins: [ArmInst] = [];
-        while i < fp_steps;
-        k = fp_steps - 1 - i;
-        v0 = gi(saved_vecs, k * 2, A64_VEC[#v8]);
-        off = fp_base + k * ABI_GEOM[#stackAlignBytes];
-        if k * 2 + 1 < saved_vecs.len {
-            v1 = gi(saved_vecs, k * 2 + 1, A64_VEC[#v9]);
-            ins*.push(ai(ARM_OP[#ldpDOff], v0, A64_GPR[#sp], 0, v1, off, 0));
-        } else {
-            ins*.push(ai(ARM_OP[#ldrDOff], v0, A64_GPR[#sp], 0, 0, off, 0));
-        };
-    }.ins;
-    e1 = loop i {
-        initial .ins = e0;
-        while i < gpr_steps;
-        k = gpr_steps - 1 - i;
-        r0 = gi(saved_gprs, k * 2, A64_GPR[#x19]);
-        off = gpr_base + k * ABI_GEOM[#stackAlignBytes];
-        if k * 2 + 1 < saved_gprs.len {
-            r1 = gi(saved_gprs, k * 2 + 1, A64_GPR[#x20]);
-            ins*.push(ai(ARM_OP[#ldpOff], r0, A64_GPR[#sp], 0, r1, off, 0));
-        } else {
-            ins*.push(ai(ARM_OP[#ldrOff], r0, A64_GPR[#sp], 0, 0, off, 0));
-        };
-    }.ins;
-    e2a = push_arm_if(
-        e1,
+    if is_store {
+        p1 = push_arm64_reg_ops(ins0, saved_gprs, gpr_base, false, true);
+        push_arm64_reg_ops(p1, saved_vecs, fp_base, true, true)
+    } else {
+        e1 = push_arm64_reg_ops(ins0, saved_vecs, fp_base, true, false);
+        push_arm64_reg_ops(e1, saved_gprs, gpr_base, false, false)
+    }
+}
+
+/// Appends `__chkstk` probe + `sub sp, sp, x15, uxtx #4` for top-save frames.
+local push_arm64_chkstk_tail(ins0: [ArmInst], chk_arg: int) -> [ArmInst] {
+    lo16 = bitAnd(chk_arg, CODEC[#u16Mask]);
+    hi16 = bitAnd(chk_arg div CODEC[#u16Div], CODEC[#u16Mask]);
+    m1 = push_arm_if(
+        ins0.push(ai(ARM_OP[#movz], A64_GPR[#x15], 0, 0, 0, lo16, 0)),
+        hi16 > 0,
+        ai(ARM_OP[#movk], A64_GPR[#x15], 0, 0, 0, hi16, 16),
+    );
+    m1
+        .push(ai(ARM_OP[#bl], 0, 0, 0, 0, 0, 0))
+        .push(ai(ARM_OP[#subExtSp], A64_GPR[#sp], A64_GPR[#sp], A64_GPR[#x15], 0, 0, 4))
+}
+
+/// Appends `@cryptosafe` epilogue scratch wipe (`eor ip0, ip0, ip0; msr DIT, #0`) when [cryptosafe] is true.
+local push_arm64_cs_wipe(ins: [ArmInst], cryptosafe: bool) -> [ArmInst] {
+    e1 = push_arm_if(
+        ins,
         cryptosafe,
         ai(ARM_OP[#eorRr], A64_GPR[#ip0], A64_GPR[#ip0], A64_GPR[#ip0], 0, 0, 0),
     );
-    e2 = push_arm_if(e2a, cryptosafe, ai(ARM_OP[#msrDit], 0, 0, 0, 0, 0, 0));
-    ret_i = ai(ARM_OP[#ret], 0, A64_GPR[#lr], 0, 0, 0, 0);
-    if needs_chk {
-        sa = ABI_GEOM[#stackAlignBytes];
-        rem = if frame_bytes >= sa then frame_bytes - sa else 0;
-        push_arm_sp_adj(e2, false, rem)
-            .push(ai(ARM_OP[#ldpPost], A64_GPR[#fp], A64_GPR[#sp], 0, A64_GPR[#lr], sa, 0))
-            .push(ret_i)
-    } else if ob == 0 && frame_bytes <= A64_ARCH[#stpMaxOff] {
-        e2.push(ai(ARM_OP[#ldpPost], A64_GPR[#fp], A64_GPR[#sp], 0, A64_GPR[#lr], frame_bytes, 0)).push(ret_i)
+    push_arm_if(e1, cryptosafe, ai(ARM_OP[#msrDit], 0, 0, 0, 0, 0, 0))
+}
+
+/// Synthesizes AArch64 prologue instructions, placing callee saves at the top when `lay.top_save` is true.
+local build_arm64_prologue(saved_gprs: [int], saved_vecs: [int], lay: Arm64Layout) -> [ArmInst] {
+    sa = ABI_GEOM[#stackAlignBytes];
+    if lay.top_save {
+        rem = if lay.frame_bytes >= lay.save_area then lay.frame_bytes - lay.save_area else 0;
+        p0 = [
+            ai(ARM_OP[#stpPre], A64_GPR[#fp], A64_GPR[#sp], 0, A64_GPR[#lr], -lay.save_area, 0),
+            ai(ARM_OP[#addImm], A64_GPR[#fp], A64_GPR[#sp], 0, 0, 0, 0),
+        ];
+        p1 = push_arm64_callees(p0, saved_gprs, saved_vecs, sa, true);
+        p2 = push_arm_if(p1, lay.cryptosafe, ai(ARM_OP[#msrDit], 0, 0, 0, 0, 1, 0));
+        if lay.needs_chk { push_arm64_chkstk_tail(p2, lay.chk_arg) } else { push_arm_sp_adj(p2, true, rem) }
     } else {
-        push_arm_sp_adj(
-            e2.push(ai(ARM_OP[#ldpOff], A64_GPR[#fp], A64_GPR[#sp], 0, A64_GPR[#lr], ob, 0)),
+        p0 = build_arm64_alloc(lay.frame_bytes, lay.ob, lay.needs_chk, lay.chk_arg);
+        p1 = if lay.needs_chk then p0 else p0.push(
+            ai(ARM_OP[#addImm], A64_GPR[#fp], A64_GPR[#sp], 0, 0, lay.ob, 0),
+        );
+        p2 = push_arm_if(p1, lay.cryptosafe, ai(ARM_OP[#msrDit], 0, 0, 0, 0, 1, 0));
+        push_arm64_callees(p2, saved_gprs, saved_vecs, if lay.needs_chk then lay.ob else lay.ob + sa, true)
+    }
+}
+
+/// Synthesizes AArch64 epilogue instructions (callee restores, `@cryptosafe` wipes, stack release, `ret`).
+local build_arm64_epilogue(saved_gprs: [int], saved_vecs: [int], lay: Arm64Layout) -> [ArmInst] {
+    sa = ABI_GEOM[#stackAlignBytes];
+    ret_i = ai(ARM_OP[#ret], 0, A64_GPR[#lr], 0, 0, 0, 0);
+    if lay.top_save {
+        rem = if lay.frame_bytes >= lay.save_area then lay.frame_bytes - lay.save_area else 0;
+        e1 = push_arm_sp_adj(push_arm64_cs_wipe([], lay.cryptosafe), false, rem);
+        e2 = push_arm64_callees(e1, saved_gprs, saved_vecs, sa, false);
+        e2
+            .push(ai(ARM_OP[#ldpPost], A64_GPR[#fp], A64_GPR[#sp], 0, A64_GPR[#lr], lay.save_area, 0))
+            .push(ret_i)
+    } else {
+        e1 = push_arm64_callees(
+            [],
+            saved_gprs,
+            saved_vecs,
+            if lay.needs_chk then lay.ob else lay.ob + sa,
             false,
-            frame_bytes,
-        ).push(ret_i)
+        );
+        e2 = push_arm64_cs_wipe(e1, lay.cryptosafe);
+        if lay.needs_chk {
+            rem = if lay.frame_bytes >= sa then lay.frame_bytes - sa else 0;
+            push_arm_sp_adj(e2, false, rem)
+                .push(ai(ARM_OP[#ldpPost], A64_GPR[#fp], A64_GPR[#sp], 0, A64_GPR[#lr], sa, 0))
+                .push(ret_i)
+        } else if lay.ob == 0 && lay.frame_bytes <= A64_ARCH[#stpMaxOff] {
+            e2
+                .push(ai(ARM_OP[#ldpPost], A64_GPR[#fp], A64_GPR[#sp], 0, A64_GPR[#lr], lay.frame_bytes, 0))
+                .push(ret_i)
+        } else {
+            push_arm_sp_adj(
+                e2.push(ai(ARM_OP[#ldpOff], A64_GPR[#fp], A64_GPR[#sp], 0, A64_GPR[#lr], lay.ob, 0)),
+                false,
+                lay.frame_bytes,
+            ).push(ret_i)
+        }
     }
 }
 
@@ -368,26 +404,31 @@ local synth_arm64_frame(
     out_arg_bytes: int,
     cryptosafe: bool,
 ) -> SynthesizedFrame {
-    ob = align_up(out_arg_bytes, ABI_GEOM[#stackAlignBytes]);
-    save_area = ABI_GEOM[#stackAlignBytes]
-        + align_up(saved_gprs.len * ABI_GEOM[#wordBytes], ABI_GEOM[#stackAlignBytes])
-        + align_up(saved_vecs.len * ABI_GEOM[#wordBytes], ABI_GEOM[#stackAlignBytes]);
-    frame_bytes = align_up(ob + save_area + local_bytes, ABI_GEOM[#stackAlignBytes]);
-    needs_chk = abi_needs_chkstk(spec, frame_bytes);
     sa = ABI_GEOM[#stackAlignBytes];
-    chk_rem = if frame_bytes >= sa then frame_bytes - sa else 0;
-    chk_arg = if needs_chk then abi_chkstk_arg_value(spec, chk_rem) else 0;
-    p_all = build_arm64_prologue(saved_gprs, saved_vecs, frame_bytes, ob, needs_chk, chk_arg, cryptosafe);
-    e_all = build_arm64_epilogue(saved_gprs, saved_vecs, frame_bytes, ob, needs_chk, cryptosafe);
+    ob = align_up(out_arg_bytes, sa);
+    save_area = sa
+        + align_up(saved_gprs.len * ABI_GEOM[#wordBytes], sa)
+        + align_up(saved_vecs.len * ABI_GEOM[#wordBytes], sa);
+    frame_bytes = align_up(ob + save_area + local_bytes, sa);
+    needs_chk = abi_needs_chkstk(spec, frame_bytes);
+    top_save = arm64_needs_top_save(ob, saved_gprs.len, saved_vecs.len, needs_chk);
+    chk_sub = if top_save then save_area else sa;
+    chk_rem = if frame_bytes >= chk_sub then frame_bytes - chk_sub else 0;
+    d = spec.chkstk_scale_div;
+    chk_arg = if needs_chk { if d > 1 then chk_rem div d else chk_rem } else { 0 };
+    lay = Arm64Layout(frame_bytes:, save_area:, ob:, needs_chk:, top_save:, chk_arg:, cryptosafe:);
+    p_all = build_arm64_prologue(saved_gprs, saved_vecs, lay);
+    e_all = build_arm64_epilogue(saved_gprs, saved_vecs, lay);
     (p_bytes, p_ok) = arm64_encode_and_verify(p_all);
     (e_bytes, e_ok) = arm64_encode_and_verify(e_all);
     (c_bytes, c_cnt, c_ok) = if needs_chk then emit_win_arm64_chkstk() else ([], 0, true);
-    clen = p_bytes.len + e_bytes.len;
+    rva = ABI_GEOM[#defaultBeginRva];
+    xrva = ABI_GEOM[#defaultXdataRva];
     seh = if spec.profile_id == ABI_PROFILE[#windowsArm64] {
         emit_win_arm64_seh_ex(
-            ABI_GEOM[#defaultBeginRva],
-            clen,
-            ABI_GEOM[#defaultXdataRva],
+            rva,
+            p_bytes.len + e_bytes.len,
+            xrva,
             frame_bytes,
             ob,
             saved_gprs.len,
@@ -396,6 +437,7 @@ local synth_arm64_frame(
             cryptosafe,
         )
     } else { no_seh() };
+    seh_ok = verify_seh_unwind_with_frame(spec, seh, p_bytes, e_bytes, rva, xrva);
     SynthesizedFrame(
         frame_bytes:,
         shadow_bytes: 0,
@@ -406,7 +448,7 @@ local synth_arm64_frame(
         epilogue_bytes: e_bytes,
         chkstk_bytes: c_bytes,
         inst_count: p_all.len + e_all.len + c_cnt,
-        roundtrip_ok: p_ok && e_ok && c_ok && verify_seh_unwind_with_prologue(spec, seh, p_bytes, clen),
+        roundtrip_ok: p_ok && e_ok && c_ok && seh_ok,
         seh:,
         cfi: emit_dwarf_cfi_data(spec, saved_gprs, saved_vecs, frame_bytes),
     )
