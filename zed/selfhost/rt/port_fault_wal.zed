@@ -3,6 +3,8 @@
 //!
 //! Mirrors: crates/zed-rt/src/port_fault_wal.rs
 
+import hash.blake3.{blake3_hash};
+
 /// Grouped integer constants for `port_fault_wal`.
 local WAL_CFG = {
     #u64Mask -> 18446744073709551615,
@@ -26,6 +28,7 @@ local WAL_CFG = {
     #walFlagCommit -> 1,
     #walOffFlags -> 4,
     #walOffStrength -> 5,
+    #walOffSeq -> 6,
     #walOffTxId -> 14,
     #walOffKeyLen -> 22,
     #walOffPayloadLen -> 26,
@@ -268,11 +271,46 @@ local slice_bytes(data: [int], start: int, end_idx: int) -> [int] = loop i {
 /// - [bytes]: Raw WAL byte image (may contain a torn or CRC-corrupt tail).
 ///
 /// ## Returns
-/// [WalRecovery] summary with committed transactions and deduplicated idempotent entries.
+/// [WalRecovery] summary with committed transactions and deduplicated idempotent entries. Encodes a 256-bit
+/// BLAKE3 digest of [key] into a canonical hex string for collision-free deduplication.
+local wal_key_digest_hex(key: [int]) -> Utf8String {
+    dig = blake3_hash(key);
+    parts = loop i {
+        initial .xs: [Utf8String] = [];
+        while i < dig.len;
+        b = bitAnd(dig[i], WAL_CFG[#byteMask]);
+        hi = shr(b, 4);
+        lo = bitAnd(b, 15);
+        c1 = from_codepoint(if hi < 10 then 48 + hi else 87 + hi);
+        c2 = from_codepoint(if lo < 10 then 48 + lo else 87 + lo);
+        xs*.push(c1 ++ c2);
+    }.xs;
+    parts.concat("")
+}
+
+/// Returns `true` iff [full] starts with every byte of [prefix].
+local has_bytes_prefix(full: [int], prefix: [int]) -> bool = if full.len() < prefix.len() { false } else {
+    loop i {
+        initial .eq = true;
+        while i < prefix.len() && eq;
+        if byte_at_or_zero(full, i) != byte_at_or_zero(prefix, i) {
+            eq' = false;
+        };
+    }.eq
+};
+
+/// Returns the count of committed `#transactional` records in [rec].
+wal_recovery_committed_record_count(rec: WalRecovery) -> int = rec.committed_tx_count;
+
+/// Returns the count of rolled-back `#transactional` records in [rec].
+wal_recovery_rolled_back_record_count(rec: WalRecovery) -> int = rec.rolled_back_tx_count;
+
 recover_wal_bytes(bytes: [int]) -> WalRecovery {
     lp = loop step {
         initial .off = 0;
         initial .done = false;
+        initial .has_prev_seq = false;
+        initial .prev_seq = 0;
         initial .tx_pending = {};
         initial .committed_tx = 0;
         initial .idem_seen = {};
@@ -298,12 +336,16 @@ recover_wal_bytes(bytes: [int]) -> WalRecovery {
         valid_tag = stag == WAL_STRENGTH_TAG[#transactional]
             || stag == WAL_STRENGTH_TAG[#idempotent]
             || stag == WAL_STRENGTH_TAG[#raw];
-        ok = crc_ok && valid_tag;
+        seq = read_le_bytes(bytes, off + WAL_CFG[#walOffSeq], WAL_CFG[#u64Bytes]);
+        seq_ok = !has_prev_seq || seq > prev_seq;
+        ok = crc_ok && valid_tag && seq_ok;
         is_commit = bitAnd(byte_at_or_zero(bytes, off + WAL_CFG[#walOffFlags]), WAL_CFG[#walFlagCommit]) != 0;
         tx_id = read_le_bytes(bytes, off + WAL_CFG[#walOffTxId], WAL_CFG[#u64Bytes]);
-        key_hash = wal_crc32(
-            slice_bytes(bytes, off + WAL_CFG[#walHeaderBytes], off + WAL_CFG[#walHeaderBytes] + klen),
-        );
+        key_hash = if ok && stag == WAL_STRENGTH_TAG[#idempotent] {
+            wal_key_digest_hex(
+                slice_bytes(bytes, off + WAL_CFG[#walHeaderBytes], off + WAL_CFG[#walHeaderBytes] + klen),
+            )
+        } else { "" };
         prev_tx = tx_pending[tx_id] else #notFound -> @sentinel 0;
         next_tx_map = if ok && stag == WAL_STRENGTH_TAG[#transactional] {
             if is_commit then tx_pending.set(tx_id, 0) else tx_pending.set(tx_id, prev_tx + 1)
@@ -321,6 +363,8 @@ recover_wal_bytes(bytes: [int]) -> WalRecovery {
         next_raw = if ok && stag == WAL_STRENGTH_TAG[#raw] then raw_cnt + 1 else raw_cnt;
         off' = if ok then frame_end else off;
         done' = !ok;
+        has_prev_seq' = if ok then true else has_prev_seq;
+        prev_seq' = if ok then seq else prev_seq;
         tx_pending' = next_tx_map;
         committed_tx' = next_comm;
         idem_seen' = next_idem_map;
@@ -339,22 +383,30 @@ recover_wal_bytes(bytes: [int]) -> WalRecovery {
     )
 }
 
-/// Simulates a deterministic power-loss crash on [vfs] using [seed] and [mask] (`WalVfs::simulate_crash`).
-///
-/// ## Params
-/// - [vfs]: Dual durable-vs-pending [WalVfsFile].
-/// - [seed]: Deterministic SplitMix64 crash seed.
-/// - [mask]: Enabled fault bitmask.
-///
-/// ## Returns
-/// Post-crash [WalVfsFile] with `open_handles == 0` and durable/pending synchronized.
+/// Simulates a deterministic power-loss crash on [vfs] preserving already-durable bytes.
 wal_vfs_simulate_crash(vfs: WalVfsFile, seed: int, mask: int) -> WalVfsFile {
     dirty = vfs.pending != vfs.durable;
-    next_dur = if dirty && fault_mask_contains(mask, #tornWrite) && vfs.pending.len() > 1 {
+    prefix_ok = has_bytes_prefix(vfs.pending, vfs.durable);
+    next_dur = if !dirty { vfs.durable } else if fault_mask_contains(mask, #tornWrite)
+        && vfs.pending.len() > 1 {
         st = splitmix64_step(seed);
-        span = max(1, vfs.pending.len() - 1);
-        cut = 1 + st.value mod span;
-        slice_bytes(vfs.pending, 0, cut)
+        if prefix_ok && vfs.pending.len() > vfs.durable.len() {
+            delta = max(1, vfs.pending.len() - vfs.durable.len());
+            cut = vfs.durable.len() + st.value mod delta;
+            slice_bytes(vfs.pending, 0, cut)
+        } else {
+            span = max(1, vfs.pending.len() - 1);
+            cut = 1 + st.value mod span;
+            slice_bytes(vfs.pending, 0, cut)
+        }
+    } else if fault_mask_contains(mask, #reorderPending)
+        && prefix_ok
+        && vfs.pending.len() > vfs.durable.len() + 1 {
+        st = splitmix64_step(seed);
+        delta = max(1, vfs.pending.len() - vfs.durable.len() - 1);
+        skip = 1 + st.value mod delta;
+        tail = slice_bytes(vfs.pending, vfs.durable.len() + skip, vfs.pending.len());
+        vfs.durable.concat(tail)
     } else { vfs.durable };
     WalVfsFile(durable: next_dur, pending: next_dur, open_handles: 0)
 }
