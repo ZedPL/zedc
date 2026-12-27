@@ -1,0 +1,490 @@
+//! Pure-Zed (`PortCaps = []`) ZABI v1 dynlib loader, platform search-path resolver, ABI handshake, and
+//! singleton lazy-bind GOT/RELRO state machine replacing `s1_dl_*` & `s1_mprotect_ro` in `rt_shim.c`.
+
+PortCaps = [];
+
+ZABI_MAGIC_V1 = 0x5A41424956303031;
+
+ZABI_PERCEUS_RC_LAYOUT_V1 = 1;
+
+PROT_READ = 1;
+
+PROT_RW = 3;
+
+type TargetPlatform = #linuxX64 | #linuxArm64 | #macosArm64 | #macosX64 | #windowsX64 | #wasm32;
+
+type LoaderPhase = #opened | #verified | #sealedRelro | #closed | #faulted;
+
+type GotSealPhase = #rwStartup | #roRelroSealed;
+
+type DlErr = #errWasmUnsupported
+    | #errInvalidPath
+    | #errPathTraversal
+    | #errBinLibForbidden
+    | #errBadHandle
+    | #errInvalidSymbol
+    | #errSymbolNotFound
+    | #errInvalidState
+    | #errBadMagic
+    | #errAbiVersionMismatch
+    | #errPerceusMismatch
+    | #errPlatformMismatch
+    | #errAbiHashMismatch
+    | #errInitFailed
+    | #errUnalignedRegion
+    | #errWxViolation
+    | #errUnresolvedSlot
+    | #errRelroSealed
+    | #errSlotOutOfRange;
+
+struct ZabiDescriptor {
+    magic: int,
+    major: int,
+    minor: int,
+    rc_ver: int,
+    plat: TargetPlatform,
+    hash: int,
+    init_ptr: int,
+    entry_ptr: int,
+}
+
+struct DlHandleRec {
+    hid: int,
+    path: Utf8String,
+    phase: LoaderPhase,
+    refs: int,
+    hash: int,
+    syms: [Utf8String],
+    addrs: [int],
+}
+
+struct DlLoaderState {
+    plat: TargetPlatform,
+    next_id: int,
+    handles: [DlHandleRec],
+    last_err: Utf8String,
+    code: DlErr | #ok,
+}
+
+struct DlRes { st: DlLoaderState, val: int, cached: bool, err: DlErr | #ok }
+
+struct GotSlot { sym: Utf8String, hid: int, addr: int, hash: int, bound: bool }
+
+struct RelroGotTable {
+    base: int,
+    len: int,
+    ps: int,
+    prot: int,
+    phase: GotSealPhase,
+    seals: int,
+    slots: [GotSlot],
+}
+
+local b_at(s: Utf8String, i: int) -> int = s.byte_at(i) else #outOfBounds -> @sentinel 0;
+
+local s_at(xs: [Utf8String], i: int) -> Utf8String = xs[i] else #outOfBounds -> @sentinel "";
+
+local i_at(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> @sentinel 0;
+
+local h_at(xs: [DlHandleRec], i: int) -> DlHandleRec = xs[i]
+    else #outOfBounds -> @sentinel DlHandleRec(
+        hid: 0,
+        path: "",
+        phase: #closed,
+        refs: 0,
+        hash: 0,
+        syms: [],
+        addrs: [],
+    );
+
+local g_at(xs: [GotSlot], i: int) -> GotSlot = xs[i]
+    else #outOfBounds -> @sentinel GotSlot(sym: "", hid: 0, addr: 0, hash: 0, bound: false);
+
+/// Returns the canonical shared-library filename extension for [plat].
+os_dylib_ext(plat: TargetPlatform) -> Utf8String = if plat == #macosArm64 || plat == #macosX64 {
+    ".dylib"
+} else if plat == #windowsX64 { ".dll" } else if plat == #wasm32 { ".wasm" } else { ".so" };
+
+/// Returns `true` iff [s] contains a `..` traversal segment bounded by separators or edges.
+has_dotdot_segment(s: Utf8String) -> bool = ("/" ++ s.replace("\\", "/") ++ "/").contains("/../");
+
+/// Returns `true` iff [path] violates the strict anti-`bin/lib` invariant (case-insensitive, `/` or `\`).
+has_bin_lib_violation(path: Utf8String) -> bool {
+    p = "/"
+        ++ path.replace("\\", "/").replace("B", "b").replace("I", "i").replace("N", "n").replace("L", "l")
+        ++ "/";
+    p.contains("/bin/lib/") || p.contains("/bin/lib64/")
+}
+
+local ok_ascii(s: Utf8String, max_len: int, min_b: int) -> bool = s.byte_len > 0
+    && s.byte_len <= max_len
+    && !loop i {
+        initial .bad = false;
+        while i < s.byte_len && !bad;
+        if b_at(s, i) < min_b || b_at(s, i) == 127 {
+            bad' = true;
+        };
+    }.bad;
+
+/// Returns `true` iff [s] is non-empty, `<= 4096` bytes, and free of NUL/control bytes.
+validate_path_clean(s: Utf8String) -> bool = ok_ascii(s, 4096, 32);
+
+local norm_dir(dir: Utf8String, win: bool) -> Utf8String {
+    b = if win { dir.replace("/", "\\") } else { dir.replace("\\", "/") };
+    if b.byte_len == 0 { "" } else if b_at(b, b.byte_len - 1) == 47 || b_at(b, b.byte_len - 1) == 92 {
+        b
+    } else { b ++ if win { "\\" } else { "/" } }
+}
+
+/// Resolves ordered platform backend search paths for [plat] (never `bin/lib`).
+resolve_platform_search_paths(
+    plat: TargetPlatform,
+    home_dir: Utf8String,
+    zed_lib_dir: Utf8String,
+) -> [Utf8String] | DlErr = if plat == #wasm32 { #errWasmUnsupported } else if zed_lib_dir != ""
+    && !validate_path_clean(zed_lib_dir)
+    || home_dir != "" && !validate_path_clean(home_dir) { #errInvalidPath } else if zed_lib_dir != ""
+    && has_dotdot_segment(zed_lib_dir)
+    || home_dir != "" && has_dotdot_segment(home_dir) { #errPathTraversal } else if zed_lib_dir != ""
+    && has_bin_lib_violation(zed_lib_dir)
+    || home_dir != "" && has_bin_lib_violation(home_dir) { #errBinLibForbidden } else {
+    win = plat == #windowsX64;
+    z = if zed_lib_dir != "" { norm_dir(zed_lib_dir, win) } else { "" };
+    hl = if home_dir != "" { norm_dir(home_dir, false) ++ ".local/lib/zed/backends/" } else {
+        "~/.local/lib/zed/backends/"
+    };
+    cand = if plat == #macosArm64 || plat == #macosX64 {
+        [z, "@executable_path/../lib/zed/backends/", hl, "/usr/local/lib/zed/backends/"]
+    } else if win {
+        [
+            z,
+            "..\\lib\\zed\\backends\\",
+            if home_dir != "" { norm_dir(home_dir, true) ++ ".local\\lib\\zed\\backends\\" } else { "" },
+        ]
+    } else {
+        [
+            z,
+            hl,
+            "/usr/local/lib64/zed/backends/",
+            "/usr/local/lib/zed/backends/",
+            "/usr/lib64/zed/backends/",
+            "/usr/lib/zed/backends/",
+        ]
+    };
+    loop i {
+        initial .out: [Utf8String] = [];
+        while i < cand.len;
+        v = s_at(cand, i);
+        if v != ""
+            && !loop j {
+                initial .dup = false;
+                while j < out.len && !dup;
+                if s_at(out, j) == v {
+                    dup' = true;
+                };
+            }.dup {
+            out' = out.push(v);
+        };
+    }.out
+};
+
+/// Builds fully qualified candidate backend library paths for [stem] on [plat].
+build_backend_candidate_paths(
+    plat: TargetPlatform,
+    stem: Utf8String,
+    home_dir: Utf8String,
+    zed_lib_dir: Utf8String,
+) -> [Utf8String] | DlErr = if !ok_ascii(stem, 256, 33)
+    || stem.contains("/")
+    || stem.contains("\\")
+    || stem.contains(".") { #errInvalidSymbol } else {
+    match resolve_platform_search_paths(plat, home_dir, zed_lib_dir) {
+        (e is DlErr) -> e,
+        (dirs is [Utf8String]) -> {
+            fnm = if plat == #windowsX64 { stem ++ ".dll" } else { "lib" ++ stem ++ os_dylib_ext(plat) };
+            loop i {
+                initial .out: [Utf8String] = [];
+                while i < dirs.len;
+                out' = out.push(s_at(dirs, i) ++ fnm);
+            }.out
+        },
+    }
+};
+
+/// Verifies a ZABI v1 handshake descriptor against host ABI, platform, hash, and `zabi_init` rc.
+verify_zabi_handshake(
+    d: ZabiDescriptor,
+    host_plat: TargetPlatform,
+    want_hash: int,
+    min_minor: int,
+    init_rc: int,
+) -> bool | DlErr = if d.magic != ZABI_MAGIC_V1 { #errBadMagic } else if d.major != 1 || d.minor < min_minor {
+    #errAbiVersionMismatch
+} else if d.rc_ver != ZABI_PERCEUS_RC_LAYOUT_V1 { #errPerceusMismatch } else if d.plat != host_plat {
+    #errPlatformMismatch
+} else if d.hash != want_hash { #errAbiHashMismatch } else if d.init_ptr <= 0 || d.entry_ptr <= 0 {
+    #errInvalidState
+} else if init_rc != 0 { #errInitFailed } else { true };
+
+/// Creates a fresh pure-Zed dynamic library loader state for [plat].
+dl_loader_new(plat: TargetPlatform) -> DlLoaderState = DlLoaderState(
+    plat:,
+    next_id: 1,
+    handles: [],
+    last_err: "",
+    code: #ok,
+);
+
+/// Returns the last error string recorded by [st] (replacing `s1_dl_last_error`).
+dl_last_error(st: DlLoaderState) -> Utf8String = st.last_err;
+
+local find_hid(hs: [DlHandleRec], hid: int) -> int = loop i {
+    initial .idx = -1;
+    while i < hs.len && idx < 0;
+    if h_at(hs, i).hid == hid {
+        idx' = i;
+    };
+}.idx;
+
+local set_h(hs: [DlHandleRec], idx: int, rec: DlHandleRec) -> [DlHandleRec] = loop i {
+    initial .out: [DlHandleRec] = [];
+    while i < hs.len;
+    out' = out.push(if i == idx { rec } else { h_at(hs, i) });
+}.out;
+
+local dl_ok(st: DlLoaderState, val: int, cached: bool) -> DlRes = DlRes(
+    st: st with { last_err = "", code = #ok },
+    val:,
+    cached:,
+    err: #ok,
+);
+
+local dl_err(st: DlLoaderState, err: DlErr, msg: Utf8String) -> DlRes = DlRes(
+    st: st with { last_err = msg, code = err },
+    val: 0,
+    cached: false,
+    err:,
+);
+
+/// Opens [path] with singleton deduplication, replacing `s1_dl_open`.
+dl_open_singleton(st: DlLoaderState, path: Utf8String, syms: [Utf8String], addrs: [int]) -> DlRes = if st.plat
+    == #wasm32 {
+    dl_err(st, #errWasmUnsupported, "dl_open: wasm32 unsupported")
+} else if !validate_path_clean(path) {
+    dl_err(st, #errInvalidPath, "dl_open: invalid path")
+} else if has_bin_lib_violation(path) { dl_err(st, #errBinLibForbidden, "dl_open: bin/lib") } else if syms.len
+    != addrs.len { dl_err(st, #errInvalidState, "dl_open: table mismatch") } else {
+    ex = loop i {
+        initial .idx = -1;
+        while i < st.handles.len && idx < 0;
+        h = h_at(st.handles, i);
+        if h.path == path && h.phase != #closed && h.phase != #faulted {
+            idx' = i;
+        };
+    }.idx;
+    if ex >= 0 {
+        h = h_at(st.handles, ex);
+        dl_ok(st with { handles = set_h(st.handles, ex, h with { refs = h.refs + 1 }) }, h.hid, true)
+    } else {
+        nid = st.next_id;
+        rec = DlHandleRec(hid: nid, path:, phase: #opened, refs: 1, hash: 0, syms:, addrs:);
+        dl_ok(st with { next_id = nid + 1, handles = st.handles.push(rec) }, nid, false)
+    }
+};
+
+/// Verifies ZABI v1 handshake and transitions [hid] `#opened -> #verified`.
+dl_verify_and_init(
+    st: DlLoaderState,
+    hid: int,
+    d: ZabiDescriptor,
+    want_hash: int,
+    min_minor: int,
+    init_rc: int,
+) -> DlRes {
+    idx = find_hid(st.handles, hid);
+    if idx < 0 { dl_err(st, #errBadHandle, "zabi_init: bad handle") } else if h_at(st.handles, idx).phase
+        != #opened { dl_err(st, #errInvalidState, "zabi_init: phase") } else {
+        h = h_at(st.handles, idx);
+        match verify_zabi_handshake(d, st.plat, want_hash, min_minor, init_rc) {
+            (e is DlErr) -> dl_err(
+                st with { handles = set_h(st.handles, idx, h with { phase = #faulted }) },
+                e,
+                "zabi_init: handshake failed",
+            ),
+            _ -> dl_ok(
+                st with { handles = set_h(st.handles, idx, h with { phase = #verified, hash = d.hash }) },
+                d.entry_ptr,
+                false,
+            ),
+        }
+    }
+}
+
+/// Resolves exported symbol [sym] from [hid], replacing `s1_dl_sym`.
+dl_sym(st: DlLoaderState, hid: int, sym: Utf8String) -> DlRes {
+    idx = find_hid(st.handles, hid);
+    if !ok_ascii(sym, 256, 33) { dl_err(st, #errInvalidSymbol, "dl_sym: bad symbol") } else if idx < 0 {
+        dl_err(st, #errBadHandle, "dl_sym: bad handle")
+    } else {
+        h = h_at(st.handles, idx);
+        if h.phase == #closed || h.phase == #faulted {
+            dl_err(st, #errBadHandle, "dl_sym: handle inactive")
+        } else {
+            addr = loop i {
+                initial .a = 0;
+                while i < h.syms.len && a == 0;
+                if s_at(h.syms, i) == sym {
+                    a' = i_at(h.addrs, i);
+                };
+            }.a;
+            if addr <= 0 { dl_err(st, #errSymbolNotFound, "dl_sym: not found: " ++ sym) } else {
+                dl_ok(st, addr, false)
+            }
+        }
+    }
+}
+
+/// Transitions a verified handle [hid] `#verified -> #sealedRelro`.
+dl_mark_sealed(st: DlLoaderState, hid: int) -> DlRes {
+    idx = find_hid(st.handles, hid);
+    if idx < 0 { dl_err(st, #errBadHandle, "dl_seal: bad handle") } else if h_at(st.handles, idx).phase
+        != #verified { dl_err(st, #errInvalidState, "dl_seal: phase") } else {
+        dl_ok(
+            st with { handles = set_h(st.handles, idx, h_at(st.handles, idx) with { phase = #sealedRelro }) },
+            hid,
+            false,
+        )
+    }
+}
+
+/// Validates and accounts for a `zabi_call_backend_v1` dispatch on [hid].
+dl_call_backend_v1(st: DlLoaderState, hid: int, payload_len: int) -> DlRes {
+    idx = find_hid(st.handles, hid);
+    if payload_len < 0 { dl_err(st, #errInvalidPath, "zabi_call: neg len") } else if idx < 0 {
+        dl_err(st, #errBadHandle, "zabi_call: bad handle")
+    } else {
+        h = h_at(st.handles, idx);
+        if h.phase != #verified && h.phase != #sealedRelro {
+            dl_err(st, #errInvalidState, "zabi_call: unverified")
+        } else { dl_ok(st, payload_len, false) }
+    }
+}
+
+/// Decrements singleton refcount and closes [hid] when unpinned, replacing `s1_dl_close`.
+dl_close(st: DlLoaderState, hid: int) -> DlRes {
+    idx = find_hid(st.handles, hid);
+    if idx < 0 { dl_err(st, #errBadHandle, "dl_close: bad handle") } else {
+        h = h_at(st.handles, idx);
+        if h.phase == #closed { dl_err(st, #errBadHandle, "dl_close: already closed") } else if h.phase
+            == #sealedRelro
+            && h.refs <= 1 { dl_err(st, #errRelroSealed, "dl_close: relro pinned") } else {
+            nr = if h.refs > 0 { h.refs - 1 } else { 0 };
+            np = if nr == 0 { #closed } else { h.phase };
+            nh = set_h(st.handles, idx, h with { refs = nr, phase = np });
+            dl_ok(st with { handles = nh }, 0, false)
+        }
+    }
+}
+
+/// Returns `true` iff [val] is non-negative and aligned to valid OS page size [ps] (`4K`/`16K`/`64K`).
+is_page_aligned(val: int, ps: int) -> bool = if ps != 4096 && ps != 16384 && ps != 65536 || val < 0 {
+    false
+} else { (val mod ps else #divByZero -> @sentinel 1) == 0 };
+
+/// Creates a page-aligned RW startup GOT table with [syms], enforcing W^X and non-overlap.
+relro_got_init(
+    base: int,
+    len: int,
+    ps: int,
+    text_base: int,
+    text_len: int,
+    syms: [Utf8String],
+) -> RelroGotTable | DlErr = if base <= 0
+    || len <= 0
+    || !is_page_aligned(base, ps)
+    || !is_page_aligned(len, ps) { #errUnalignedRegion } else if text_len > 0
+    && base < text_base + text_len
+    && text_base < base + len { #errWxViolation } else if syms.len == 0
+    || syms.len > 256
+    || len < syms.len * 8 { #errSlotOutOfRange } else if loop i {
+    initial .h = false;
+    while i < syms.len && !h;
+    s = s_at(syms, i);
+    if !ok_ascii(s, 256, 33)
+        || loop j {
+            initial .d = false;
+            while j < i && !d;
+            if s_at(syms, j) == s {
+                d' = true;
+            };
+        }.d {
+        h' = true;
+    };
+}.h { #errInvalidSymbol } else {
+    RelroGotTable(
+        base:,
+        len:,
+        ps:,
+        prot: PROT_RW,
+        phase: #rwStartup,
+        seals: 0,
+        slots: loop i {
+            initial .out: [GotSlot] = [];
+            while i < syms.len;
+            out' = out.push(GotSlot(sym: s_at(syms, i), hid: 0, addr: 0, hash: 0, bound: false));
+        }.out,
+    )
+};
+
+/// Performs singleton lazy-bind (`call_once`) on GOT slot [slot_idx] while in `#rwStartup`.
+relro_got_lazy_bind(tbl: RelroGotTable, slot_idx: int, hid: int, addr: int, hash: int) -> RelroGotTable
+    | DlErr = if tbl.phase == #roRelroSealed || tbl.prot == PROT_READ { #errRelroSealed } else if slot_idx < 0
+    || slot_idx >= tbl.slots.len { #errSlotOutOfRange } else if hid <= 0 || addr <= 0 {
+    #errInvalidState
+} else {
+    cur = g_at(tbl.slots, slot_idx);
+    if cur.bound {
+        if cur.hid == hid && cur.addr == addr && cur.hash == hash { tbl } else { #errAbiHashMismatch }
+    } else {
+        upd = GotSlot(sym: cur.sym, hid:, addr:, hash:, bound: true);
+        tbl with {
+            slots = loop i {
+                initial .out: [GotSlot] = [];
+                while i < tbl.slots.len;
+                out' = out.push(if i == slot_idx { upd } else { g_at(tbl.slots, i) });
+            }.out,
+        }
+    }
+};
+
+/// Monotonically seals GOT pages `#rwStartup -> #roRelroSealed` (`PROT_READ`), replacing `s1_mprotect_ro`.
+relro_got_seal_ro(tbl: RelroGotTable, plat: TargetPlatform) -> RelroGotTable | DlErr = if plat == #wasm32 {
+    #errWasmUnsupported
+} else if tbl.phase == #roRelroSealed { #errRelroSealed } else if !is_page_aligned(tbl.base, tbl.ps)
+    || !is_page_aligned(tbl.len, tbl.ps) { #errUnalignedRegion } else if tbl.prot == 4 || tbl.prot == 7 {
+    #errWxViolation
+} else if !loop i {
+    initial .ok = true;
+    while i < tbl.slots.len && ok;
+    if !g_at(tbl.slots, i).bound {
+        ok' = false;
+    };
+}.ok { #errUnresolvedSlot } else {
+    tbl with { prot = PROT_READ, phase = #roRelroSealed, seals = tbl.seals + 1 }
+};
+
+/// Rejects any attempt to unseal a RELRO-protected GOT table (monotonic W^X guarantee).
+relro_got_try_unseal(tbl: RelroGotTable) -> DlErr = if tbl.phase == #roRelroSealed { #errRelroSealed } else {
+    #errInvalidState
+};
+
+/// Dispatches direct read-only call target from sealed RELRO GOT [slot_idx] after ABI hash verification.
+relro_got_dispatch(tbl: RelroGotTable, slot_idx: int, expected_hash: int) -> int | DlErr = if tbl.phase
+    != #roRelroSealed { #errInvalidState } else if tbl.prot != PROT_READ { #errWxViolation } else if slot_idx
+    < 0
+    || slot_idx >= tbl.slots.len { #errSlotOutOfRange } else {
+    s = g_at(tbl.slots, slot_idx);
+    if !s.bound || s.addr <= 0 { #errUnresolvedSlot } else if s.hash != expected_hash {
+        #errAbiHashMismatch
+    } else { s.addr }
+};
