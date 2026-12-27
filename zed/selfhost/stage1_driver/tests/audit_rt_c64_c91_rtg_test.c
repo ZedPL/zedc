@@ -542,6 +542,7 @@ static void test_c68_c88(void) {
     {
         int64_t hi = make_bi_2pow_plus(72, 1);
         int64_t rng = s1_interval_from_range(0, hi);
+        s1_int_drop(hi);
         int64_t arr = s1_arr_push_rc(s1_arr_empty(), rng, 1);
         int64_t is = s1_iset_from_arr_ranges(arr);
         AUD_CHECK("C68", s1_coll_contains(is, 9000000000000000000LL) == 1, "[0..=2^72+1].contains(9e18) == true");
@@ -553,6 +554,7 @@ static void test_c68_c88(void) {
     {
         int64_t lo = make_bi_neg_2pow_plus(72, 1);
         int64_t rng = s1_interval_from_range(lo, 5);
+        s1_int_drop(lo);
         int64_t arr = s1_arr_push_rc(s1_arr_empty(), rng, 1);
         int64_t is = s1_iset_from_arr_ranges(arr);
         AUD_CHECK("C68", s1_coll_contains(is, 3) == 1, "[-(2^72+1)..=5].contains(3) == true");
@@ -587,11 +589,12 @@ static void test_c68_c88(void) {
         int64_t u = s1_set_union(a, b);
         int64_t inter = s1_set_intersect(a, b);
         int64_t d = s1_set_diff(a, b);
-        AUD_CHECK("C88", s1_map_len(a) == 22 && s1_any_len(a) == 22, "IntervalSet([0..=10, 20..=30]).len() == 22");
+        AUD_CHECK("C88", s1_iset_len(a) == 22, "IntervalSet([0..=10, 20..=30]).len == 22");
+        AUD_CHECK("C88", s1_map_len(a) == 2 && s1_any_len(a) == 2, "C123: s1_map_len/s1_any_len stay plain counts");
         AUD_CHECK("C88", s1_iset_interval_count(a) == 2, "interval_count == 2");
-        AUD_CHECK("C88", s1_map_len(u) == 31 && s1_iset_interval_count(u) == 1, "union len == 31");
-        AUD_CHECK("C88", s1_map_len(inter) == 12 && s1_iset_interval_count(inter) == 2, "inter len == 12");
-        AUD_CHECK("C88", s1_map_len(d) == 10, "diff len == 10");
+        AUD_CHECK("C88", s1_iset_len(u) == 31 && s1_iset_interval_count(u) == 1, "union len == 31");
+        AUD_CHECK("C88", s1_iset_len(inter) == 12 && s1_iset_interval_count(inter) == 2, "inter len == 12");
+        AUD_CHECK("C88", s1_iset_len(d) == 10, "diff len == 10");
         s1_rc_drop(a_arr); s1_rc_drop(b_arr);
         s1_rc_drop(a); s1_rc_drop(b); s1_rc_drop(u); s1_rc_drop(inter); s1_rc_drop(d);
     }
@@ -1067,13 +1070,38 @@ static void test_s140(void) {
     AUD_CHECK("S140", r2.tag == EMPTY, "(5..=1) >< (+) must return empty tag");
     s1_rc_drop(erng);
 
-    /* Set(10, 20, 30) >< (+) == 60 */
-    int64_t st = s1_map_set_rc(0, 10, 1, 0, 0);
-    st = s1_map_set_rc(st, 20, 1, 0, 0);
-    st = s1_map_set_rc(st, 30, 1, 0, 0);
+    /* Set(10, 20, 30) >< (+) == 60 (tagged with S1_MAP_FLAG_SET=32 + explicit s1_set_reduce) */
+    int64_t st = s1_map_set_rc(0, 10, 1, 0, S1_MAP_FLAG_SET);
+    st = s1_map_set_rc(st, 20, 1, 0, S1_MAP_FLAG_SET);
+    st = s1_map_set_rc(st, 30, 1, 0, S1_MAP_FLAG_SET);
     S1Word r3 = s1_coll_reduce(st, add_clo, EMPTY);
     AUD_CHECK("S140", r3.tag == 0 && r3.val == 60, "Set(10,20,30) >< (+) must be 60, not 3");
+    S1Word r3b = s1_set_reduce(st, add_clo, EMPTY);
+    AUD_CHECK("C115", r3b.tag == 0 && r3b.val == 60, "s1_set_reduce(Set(10,20,30)) == 60");
     s1_rc_drop(st);
+
+    /* C115: Map((6, 1), (8, 1)) >< (+) MUST reduce values (2), NEVER keys (14) */
+    int64_t max_clo = s1_op_closure(5); /* S1_OP_INT_MAX */
+    int64_t mp1 = s1_map_set_rc(0, 6, 1, 0, 0);
+    mp1 = s1_map_set_rc(mp1, 8, 1, 0, 0);
+    S1Word r_c115_add = s1_coll_reduce(mp1, add_clo, EMPTY);
+    S1Word r_c115_add_m = s1_map_reduce(mp1, add_clo, EMPTY);
+    S1Word r_c115_max = s1_coll_reduce(mp1, max_clo, EMPTY);
+    AUD_CHECK("C115", r_c115_add.tag == 0 && r_c115_add.val == 2, "Map((6,1),(8,1)) >< (+) == 2 (not 14)");
+    AUD_CHECK("C115", r_c115_add_m.tag == 0 && r_c115_add_m.val == 2, "s1_map_reduce(Map((6,1),(8,1))) == 2");
+    AUD_CHECK("C115", r_c115_max.tag == 0 && r_c115_max.val == 1, "Map((6,1),(8,1)) >< (max) == 1 (not 8)");
+    s1_rc_drop(mp1);
+    s1_rc_drop(max_clo);
+
+    /* C115: Map(("a1", 1), ("b1", 1)) >< (+) MUST be 2 (never pointer sum) */
+    int64_t ka = make_str("a1"), kb = make_str("b1");
+    int64_t mps = s1_map_set_rc(0, ka, 1, 1, 1);
+    mps = s1_map_set_rc(mps, kb, 1, 1, 1);
+    S1Word r_c115_str = s1_coll_reduce(mps, add_clo, EMPTY);
+    S1Word r_c115_str_m = s1_map_reduce(mps, add_clo, EMPTY);
+    AUD_CHECK("C115", r_c115_str.tag == 0 && r_c115_str.val == 2, "Map((a1,1),(b1,1)) >< (+) == 2");
+    AUD_CHECK("C115", r_c115_str_m.tag == 0 && r_c115_str_m.val == 2, "s1_map_reduce str keys == 2");
+    s1_rc_drop(mps);
 
     /* Map({1: 10, 2: 20}) >< (+) == 30 (must still reduce map values) */
     int64_t mp = s1_map_set_rc(0, 1, 10, 0, 0);
@@ -1390,8 +1418,386 @@ static void test_s142_small_floats(void) {
     AUD_CHECK("S142", s1_exact_live_objects() == live0, "S142 zero leaks");
 }
 
+/* =========================================================================
+ * C115-C118 + C122-C124: Set/Map reduce, typed RC cmp/hash, rodata bounds,
+ * chunk allocator, IntervalSet 2^63+ cardinality, s1_iset_len, tuple reduce
+ * ========================================================================= */
+static int64_t clo_str_concat_owned(int64_t env, int64_t x, int64_t y) {
+    (void)env;
+    int64_t r = s1_str_concat(x, y);
+    s1_rc_drop(x);
+    s1_rc_drop(y);
+    return r;
+}
+
+static int64_t clo_bi_add_owned(int64_t env, int64_t x, int64_t y) {
+    (void)env;
+    int64_t r = s1_int_add_slow(x, y);
+    s1_int_drop(x);
+    s1_int_drop(y);
+    return r;
+}
+
+static int c122_check_single_interval(int64_t lo, int64_t hi, const char *want_dec) {
+    if (g_s1_bigint_active != 0) return 0;
+    int64_t rng = s1_interval_from_range(lo, hi);
+    int64_t arr = s1_arr_push_rc(s1_arr_empty(), rng, 1);
+    int64_t is = s1_iset_from_arr_ranges(arr);
+    int64_t sz = s1_iset_len(is);
+    int64_t dec = s1_int_to_dec(sz);
+    int64_t exp = make_str(want_dec);
+    int ok = (s1_str_eq(dec, exp) == 1);
+    s1_rc_drop(dec);
+    s1_rc_drop(exp);
+    s1_int_drop(sz);
+    s1_rc_drop(arr);
+    s1_rc_drop(is);
+    return ok && s1_exact_live_objects() == 0;
+}
+
+static void c122_child_0_to_max(void) {
+    _exit(c122_check_single_interval(0, INT64_MAX, "9223372036854775808") ? 0 : 2);
+}
+
+static void c122_child_m1_to_max(void) {
+    _exit(c122_check_single_interval(-1, INT64_MAX, "9223372036854775809") ? 0 : 2);
+}
+
+static void c122_child_min_to_maxm1(void) {
+    _exit(c122_check_single_interval(INT64_MIN, INT64_MAX - 1, "18446744073709551615") ? 0 : 2);
+}
+
+static void c122_child_min_to_max(void) {
+    _exit(c122_check_single_interval(INT64_MIN, INT64_MAX, "18446744073709551616") ? 0 : 2);
+}
+
+static void c122_child_two_intervals_overflow(void) {
+    if (g_s1_bigint_active != 0) _exit(10);
+    int64_t arr = s1_arr_empty();
+    arr = s1_arr_push_rc(arr, s1_interval_from_range(-100, -100), 1);
+    arr = s1_arr_push_rc(arr, s1_interval_from_range(0, INT64_MAX - 1), 1);
+    int64_t is = s1_iset_from_arr_ranges(arr);
+    int64_t sz = s1_iset_len(is);
+    int64_t dec = s1_int_to_dec(sz);
+    int64_t exp = make_str("9223372036854775808");
+    int ok = (s1_str_eq(dec, exp) == 1);
+    s1_rc_drop(dec);
+    s1_rc_drop(exp);
+    s1_int_drop(sz);
+    s1_rc_drop(arr);
+    s1_rc_drop(is);
+    _exit((ok && s1_exact_live_objects() == 0) ? 0 : 2);
+}
+
+static void test_c122_cold_bigint_fastpath(void) {
+    /* Must run BEFORE any BigInt is created so g_s1_bigint_active == 0! */
+    AUD_CHECK("C122", g_s1_bigint_active == 0, "C122 cold test starts with g_s1_bigint_active == 0");
+
+    /* Exact boundary that still fits in i64: 0..=INT64_MAX-1 has size INT64_MAX (keeps bigint_active == 0) */
+    {
+        int64_t rng = s1_interval_from_range(0, INT64_MAX - 1);
+        int64_t arr = s1_arr_push_rc(s1_arr_empty(), rng, 1);
+        int64_t is = s1_iset_from_arr_ranges(arr);
+        int64_t sz = s1_iset_len(is);
+        AUD_CHECK("C122", !s1_is_bi(sz) && sz == INT64_MAX && g_s1_bigint_active == 0,
+                  "0..=2^63-2 fits in INT64_MAX without activating BigInt");
+        s1_rc_drop(arr);
+        s1_rc_drop(is);
+    }
+
+    int rc = -1, sig = 0;
+    run_in_child(c122_child_0_to_max, &rc, &sig);
+    AUD_CHECK("C122", sig == 0 && rc == 0, "0..=2^63-1 size == 9223372036854775808 (bigint_active==0)");
+    run_in_child(c122_child_m1_to_max, &rc, &sig);
+    AUD_CHECK("C122", sig == 0 && rc == 0, "-1..=2^63-1 size == 9223372036854775809 (bigint_active==0)");
+    run_in_child(c122_child_min_to_maxm1, &rc, &sig);
+    AUD_CHECK("C122", sig == 0 && rc == 0, "-2^63..=2^63-2 size == 18446744073709551615 (bigint_active==0)");
+    run_in_child(c122_child_min_to_max, &rc, &sig);
+    AUD_CHECK("C122", sig == 0 && rc == 0, "-2^63..=2^63-1 size == 18446744073709551616 (bigint_active==0)");
+    run_in_child(c122_child_two_intervals_overflow, &rc, &sig);
+    AUD_CHECK("C122", sig == 0 && rc == 0, "two intervals summing to 2^63 overflow cleanly to BigInt");
+}
+
+static void c118_chunk_alloc_child(void) {
+    /* Force non-strict mode to exercise the 64 KiB chunk allocator + 512B live bitmap fast path. */
+    g_s1_rt_strict = 0;
+    g_s1_rt_strict_nz = 0u;
+    g_s1_strict_ptr_floor = 0;
+    int64_t live0 = s1_exact_live_objects();
+    int64_t ptrs[2048];
+    for (int i = 0; i < 2048; ++i) {
+        size_t n = (size_t)((i % 256) + 1);
+        S1Str *s = s1_str_alloc((int64_t)n);
+        memset(s->bytes, 'a' + (i % 26), n);
+        s1_str_finalize_ascii(s);
+        ptrs[i] = (int64_t)(uintptr_t)s;
+        if (!s1_is_live_heap_obj(ptrs[i])) _exit(2);
+    }
+    for (int i = 0; i < 2048; i += 2) {
+        s1_rc_drop(ptrs[i]);
+        if (s1_is_live_heap_obj(ptrs[i])) _exit(3);
+    }
+    for (int i = 0; i < 2048; i += 2) {
+        ptrs[i] = make_str("reused_chunk_slot");
+        if (!s1_is_live_heap_obj(ptrs[i])) _exit(4);
+    }
+    for (int i = 0; i < 2048; ++i) {
+        s1_rc_drop(ptrs[i]);
+    }
+    if (s1_exact_live_objects() != live0) _exit(5);
+    _exit(0);
+}
+
+static void test_c115_c118(void) {
+    int64_t live0 = s1_exact_live_objects();
+
+    /* C115: Set vs Map reduce with strings and ints */
+    {
+        const int64_t EMPTY = 777;
+        int64_t cc = s1_box_pair_rc((int64_t)(uintptr_t)clo_str_concat_owned, 0, S1_PAIR_NONE);
+        int64_t st = s1_map_set_rc(0, make_str("aa"), 1, 1, 1u | S1_MAP_FLAG_SET);
+        st = s1_map_set_rc(st, make_str("bb"), 1, 1, 1u | S1_MAP_FLAG_SET);
+        S1Word rs = s1_set_reduce(st, cc, EMPTY);
+        int64_t exp = make_str("aabb");
+        AUD_CHECK("C115", rs.tag == 0 && s1_str_eq(rs.val, exp) == 1, "s1_set_reduce on string set == aabb");
+        if (rs.tag == 0) s1_rc_drop(rs.val);
+        s1_rc_drop(exp);
+        s1_rc_drop(st);
+        s1_rc_drop(cc);
+    }
+
+    /* C116: integer slot holding a live heap pointer's address must not be treated as RC pointer,
+     * and s1_rt_pair / s1_rt_triple must dup BigInt slots. */
+    {
+        int64_t s = make_str("alias_addr_c116");
+        int64_t b1 = s1_box_alloc(2, 0); /* both slots non-RC ints */
+        int64_t b2 = s1_box_alloc(2, 0);
+        int64_t b3 = s1_box_alloc(2, 1); /* slot 0 is RC string */
+        ((int64_t *)(uintptr_t)b1)[0] = s;
+        ((int64_t *)(uintptr_t)b1)[1] = 1;
+        ((int64_t *)(uintptr_t)b2)[0] = s;
+        ((int64_t *)(uintptr_t)b2)[1] = 2;
+        s1_rc_dup(s);
+        ((int64_t *)(uintptr_t)b3)[0] = s;
+        ((int64_t *)(uintptr_t)b3)[1] = 1;
+        AUD_CHECK("C116", s1_val_cmp(b1, b2) < 0 && s1_val_eq(b1, b3) == 0,
+                  "non-RC int slot equal to heap address must compare as scalar, not RC pointer");
+        s1_rc_drop(b1);
+        s1_rc_drop(b2);
+        s1_rc_drop(b3);
+        s1_rc_drop(s);
+
+        int64_t x1 = make_bi_2pow_plus(72, 11);
+        int64_t x2 = make_bi_2pow_plus(72, 22);
+        int64_t x3 = make_bi_2pow_plus(72, 33);
+        int64_t pr = s1_rt_pair(x1, x2);
+        int64_t tr = s1_rt_triple(x1, x2, x3);
+        s1_int_drop(x1);
+        s1_int_drop(x2);
+        s1_int_drop(x3);
+        int64_t junk = make_bi_2pow_plus(72, 999);
+        int64_t e1 = make_bi_2pow_plus(72, 11);
+        int64_t e2 = make_bi_2pow_plus(72, 22);
+        int64_t e3 = make_bi_2pow_plus(72, 33);
+        const int64_t *pw = (const int64_t *)(uintptr_t)pr;
+        const int64_t *tw = (const int64_t *)(uintptr_t)tr;
+        AUD_CHECK("C116",
+                  s1_scalar_cmp(pw[0], e1) == 0 && s1_scalar_cmp(pw[1], e2) == 0
+                      && s1_scalar_cmp(tw[0], e1) == 0 && s1_scalar_cmp(tw[1], e2) == 0
+                      && s1_scalar_cmp(tw[2], e3) == 0,
+                  "s1_rt_pair/s1_rt_triple must retain BigInt elements");
+        s1_int_drop(junk);
+        s1_int_drop(e1);
+        s1_int_drop(e2);
+        s1_int_drop(e3);
+        s1_rc_drop(pr);
+        s1_rc_drop(tr);
+    }
+
+    /* C117: OS-independent immortal rodata string recognition via s1_rodata_register_range */
+    {
+        static const struct {
+            S1RcHdr hdr;
+            int64_t len;
+            uint8_t bytes[8];
+        } ro_str = {
+            { S1_RC_IMMORTAL, ((uint64_t)S1_KIND_STR) },
+            5,
+            { 'r', 'o', '1', '1', '7', 0, 0, 0 }
+        };
+        s1_rodata_register_range(&ro_str, &ro_str + 1);
+        int64_t rp = (int64_t)(uintptr_t)&ro_str.len;
+        AUD_CHECK("C117", s1_is_live_rt_obj(rp) == 1, "registered immortal rodata string recognized");
+        int64_t dyn = make_str("ro117");
+        int64_t t_ro = s1_box_alloc(2, 2);
+        ((int64_t *)(uintptr_t)t_ro)[0] = 1;
+        ((int64_t *)(uintptr_t)t_ro)[1] = rp;
+        int64_t t_dyn = s1_box_alloc(2, 2);
+        ((int64_t *)(uintptr_t)t_dyn)[0] = 1;
+        ((int64_t *)(uintptr_t)t_dyn)[1] = dyn;
+        AUD_CHECK("C117", s1_val_eq(t_ro, t_dyn) == 1, "tuple with rodata string equals tuple with heap string");
+        s1_rc_drop(t_ro);
+        s1_rc_drop(t_dyn);
+    }
+
+    /* C118: chunk allocator + live bitmap in non-strict mode */
+    {
+        int rc = -1, sig = 0;
+        run_in_child(c118_chunk_alloc_child, &rc, &sig);
+        AUD_CHECK("C118", sig == 0 && rc == 0, "64 KiB chunk allocator bitmap live/drop/reuse 0-leak");
+    }
+
+    AUD_CHECK("C115-C118", s1_exact_live_objects() == live0, "C115-C118 zero leaks");
+}
+
+static void test_c123_c124(void) {
+    int64_t live0 = s1_exact_live_objects();
+
+    /* C123: s1_iset_len returns exact BigInt; s1_map_len/s1_any_len stay plain counts (no BigInt leak) */
+    {
+        int64_t emp = s1_iset_empty();
+        AUD_CHECK("C123", s1_iset_len(emp) == 0, "s1_iset_len(empty) == 0");
+
+        int64_t rng = s1_interval_from_range(INT64_MIN, INT64_MAX);
+        int64_t arr = s1_arr_push_rc(s1_arr_empty(), rng, 1);
+        int64_t is = s1_iset_from_arr_ranges(arr);
+        int64_t sz = s1_iset_len(is);
+        int64_t sz_p1 = s1_int_add_slow(sz, 1);
+        int64_t dec = s1_int_to_dec(sz_p1);
+        int64_t exp = make_str("18446744073709551617");
+        AUD_CHECK("C123", s1_is_bi(sz) && s1_str_eq(dec, exp) == 1,
+                  "s1_iset_len([-2^63..=2^63-1]) + 1 == 18446744073709551617");
+        int64_t ml = s1_map_len(is);
+        int64_t al = s1_any_len(is);
+        AUD_CHECK("C123", !s1_is_bi(ml) && ml == 1 && !s1_is_bi(al) && al == 1,
+                  "s1_map_len and s1_any_len return plain count without allocating BigInt");
+        s1_rc_drop(dec);
+        s1_rc_drop(exp);
+        s1_int_drop(sz_p1);
+        s1_int_drop(sz);
+        s1_rc_drop(arr);
+        s1_rc_drop(is);
+    }
+
+    /* C124: s1_coll_reduce on BOX, PAIR, and BOX_BIG tuples never double-frees or drops fields */
+    {
+        const int64_t EMPTY = 777;
+        int64_t cc = s1_box_pair_rc((int64_t)(uintptr_t)clo_str_concat_owned, 0, S1_PAIR_NONE);
+        int64_t ba = s1_box_pair_rc((int64_t)(uintptr_t)clo_bi_add_owned, 0, S1_PAIR_NONE);
+
+        /* 1. 3-tuple BOX of Utf8String */
+        int64_t t3 = s1_box_alloc(3, 7);
+        ((int64_t *)(uintptr_t)t3)[0] = make_str("a1");
+        ((int64_t *)(uintptr_t)t3)[1] = make_str("b1");
+        ((int64_t *)(uintptr_t)t3)[2] = make_str("c1");
+        S1Word r3 = s1_coll_reduce(t3, cc, EMPTY);
+        int64_t e3 = make_str("a1b1c1");
+        int64_t ea = make_str("a1"), eb = make_str("b1"), ec = make_str("c1");
+        const int64_t *p3 = (const int64_t *)(uintptr_t)t3;
+        AUD_CHECK("C124",
+                  r3.tag == 0 && s1_str_eq(r3.val, e3) == 1 && s1_str_eq(p3[0], ea) == 1
+                      && s1_str_eq(p3[1], eb) == 1 && s1_str_eq(p3[2], ec) == 1,
+                  "3-tuple BOX string reduce preserves tuple fields");
+        if (r3.tag == 0) s1_rc_drop(r3.val);
+        s1_rc_drop(e3); s1_rc_drop(ea); s1_rc_drop(eb); s1_rc_drop(ec);
+        s1_rc_drop(t3);
+
+        /* 2. 2-tuple PAIR (S1_PAIR_BOTH_RC) of Utf8String */
+        int64_t pr = s1_box_pair_rc(make_str("p1"), make_str("q1"), (int64_t)S1_PAIR_BOTH_RC);
+        S1Word rp = s1_coll_reduce(pr, cc, EMPTY);
+        int64_t epq = make_str("p1q1"), ep = make_str("p1"), eq = make_str("q1");
+        const int64_t *pp = (const int64_t *)(uintptr_t)pr;
+        AUD_CHECK("C124",
+                  rp.tag == 0 && s1_str_eq(rp.val, epq) == 1 && s1_str_eq(pp[0], ep) == 1
+                      && s1_str_eq(pp[1], eq) == 1,
+                  "2-tuple PAIR string reduce preserves both fields");
+        if (rp.tag == 0) s1_rc_drop(rp.val);
+        s1_rc_drop(epq); s1_rc_drop(ep); s1_rc_drop(eq);
+        s1_rc_drop(pr);
+
+        /* 3. 1-tuple BOX of Utf8String */
+        int64_t t1 = s1_box_alloc(1, 1);
+        ((int64_t *)(uintptr_t)t1)[0] = make_str("solo");
+        S1Word r1 = s1_coll_reduce(t1, cc, EMPTY);
+        int64_t esolo = make_str("solo");
+        AUD_CHECK("C124",
+                  r1.tag == 0 && s1_str_eq(r1.val, esolo) == 1
+                      && s1_str_eq(((const int64_t *)(uintptr_t)t1)[0], esolo) == 1,
+                  "1-tuple BOX string reduce dups element 0");
+        if (r1.tag == 0) s1_rc_drop(r1.val);
+        s1_rc_drop(esolo);
+        s1_rc_drop(t1);
+
+        /* 4. 3-tuple BOX of BigInts */
+        int64_t u3 = s1_box_alloc(3, 0);
+        int64_t s27 = make_str("27000000000000000000");
+        int64_t s45 = make_str("45000000000000000000");
+        int64_t s72 = make_str("72000000000000000001");
+        int64_t v27 = s1_int_from_lit_str(s27);
+        int64_t v45 = s1_int_from_lit_str(s45);
+        int64_t v72 = s1_int_from_lit_str(s72);
+        ((int64_t *)(uintptr_t)u3)[0] = v27;
+        ((int64_t *)(uintptr_t)u3)[1] = v45;
+        ((int64_t *)(uintptr_t)u3)[2] = 1;
+        S1Word ru = s1_coll_reduce(u3, ba, EMPTY);
+        /* Allocate junk BigInts to clobber any prematurely freed slots */
+        int64_t j1 = make_bi_2pow_plus(72, 111);
+        int64_t j2 = make_bi_2pow_plus(72, 222);
+        int64_t c27 = s1_int_from_lit_str(s27);
+        int64_t c45 = s1_int_from_lit_str(s45);
+        const int64_t *pu = (const int64_t *)(uintptr_t)u3;
+        AUD_CHECK("C124",
+                  ru.tag == 0 && s1_scalar_cmp(ru.val, v72) == 0 && s1_scalar_cmp(pu[0], c27) == 0
+                      && s1_scalar_cmp(pu[1], c45) == 0,
+                  "3-tuple BOX BigInt reduce preserves BigInt fields");
+        if (ru.tag == 0) s1_int_drop(ru.val);
+        s1_int_drop(j1); s1_int_drop(j2); s1_int_drop(c27); s1_int_drop(c45); s1_int_drop(v72);
+        s1_rc_drop(s27); s1_rc_drop(s45); s1_rc_drop(s72);
+        s1_rc_drop(u3);
+
+        /* 5. 50-tuple S1_KIND_BOX_BIG of Utf8String */
+        uint64_t bm[1] = { (1ULL << 50) - 1ULL };
+        int64_t big_s = s1_box_alloc_big(50, (int64_t)(uintptr_t)bm);
+        int64_t *pbs = (int64_t *)(uintptr_t)big_s;
+        for (int i = 0; i < 50; ++i) pbs[i] = make_str("x");
+        S1Word rbs = s1_coll_reduce(big_s, cc, EMPTY);
+        int64_t ex = make_str("x");
+        int ok_bs = (rbs.tag == 0 && s1_as_str(rbs.val)->len == 50);
+        for (int i = 0; i < 50; ++i) {
+            if (s1_str_eq(pbs[i], ex) != 1) ok_bs = 0;
+        }
+        AUD_CHECK("C124", ok_bs, "50-tuple BOX_BIG string reduce preserves all 50 RC fields");
+        if (rbs.tag == 0) s1_rc_drop(rbs.val);
+        s1_rc_drop(ex);
+        s1_rc_drop(big_s);
+
+        /* 6. 50-tuple S1_KIND_BOX_BIG of BigInts */
+        int64_t big_b = s1_box_alloc_big(50, 0);
+        int64_t *pbb = (int64_t *)(uintptr_t)big_b;
+        for (int i = 0; i < 50; ++i) pbb[i] = make_bi_2pow_plus(72, i);
+        S1Word rbb = s1_coll_reduce(big_b, ba, EMPTY);
+        int64_t jb = make_bi_2pow_plus(72, 777);
+        int ok_bb = (rbb.tag == 0);
+        for (int i = 0; i < 50; ++i) {
+            int64_t ei = make_bi_2pow_plus(72, i);
+            if (s1_scalar_cmp(pbb[i], ei) != 0) ok_bb = 0;
+            s1_int_drop(ei);
+        }
+        AUD_CHECK("C124", ok_bb, "50-tuple BOX_BIG BigInt reduce preserves all 50 BigInt fields");
+        if (rbb.tag == 0) s1_int_drop(rbb.val);
+        s1_int_drop(jb);
+        s1_rc_drop(big_b);
+
+        s1_rc_drop(cc);
+        s1_rc_drop(ba);
+    }
+
+    AUD_CHECK("C123/C124", s1_exact_live_objects() == live0, "C123/C124 zero leaks");
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "--report") == 0) g_report_only = 1;
+    test_c122_cold_bigint_fastpath();
     test_c64();
     test_c70();
     test_c85();
@@ -1413,6 +1819,8 @@ int main(int argc, char **argv) {
     test_c78_c79();
     test_c83_c84();
     test_s142_small_floats();
+    test_c115_c118();
+    test_c123_c124();
 
     int64_t live = s1_exact_live_objects();
     AUD_CHECK("FINAL", live == 0, "final s1_exact_live_objects() must be 0");
