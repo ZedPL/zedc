@@ -75,7 +75,8 @@
             inherit version;
             src = ./.;
             nativeBuildInputs = [ pkgs.bash pkgs.clang pkgs.coreutils ]
-              ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.lld ];
+              ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.lld ]
+              ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [ pkgs.python3 ];
             dontConfigure = true;
             buildPhase = ''
               runHook preBuild

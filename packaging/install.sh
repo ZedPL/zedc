@@ -178,6 +178,11 @@ main() {
     BACKENDS_DIR="${BACKENDS_DIR%/}"
   done
   [ -n "$BACKENDS_DIR" ] || BACKENDS_DIR="/"
+  case "$BACKENDS_DIR" in
+    bin/lib|bin/lib/*|*/bin/lib|*/bin/lib/*|bin/lib64|bin/lib64/*|*/bin/lib64|*/bin/lib64/*)
+      die "refusing forbidden bin/lib backend directory: ${BACKENDS_DIR}"
+      ;;
+  esac
 
   mkdir -p "$NORM_INSTALL_DIR"
   STAGE_DIR="$(mktemp -d "${NORM_INSTALL_DIR}/.zedpl-stage.XXXXXX")"

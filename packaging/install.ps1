@@ -147,6 +147,10 @@ try {
   } else {
     $DefaultBackendsDir
   }
+  $NormBackendsCheck = ("\" + $BackendsDir.Replace('/', '\').ToLowerInvariant() + "\")
+  if ($NormBackendsCheck.Contains('\bin\lib\') -or $NormBackendsCheck.Contains('\bin\lib64\')) {
+    throw "Refusing forbidden bin\lib backend directory: $BackendsDir"
+  }
 
   New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
   $StageDir = Join-Path $InstallDir (".zedpl-stage-" + [System.Guid]::NewGuid().ToString("N"))
