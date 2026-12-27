@@ -1,0 +1,427 @@
+//! Exit store-back attachment and verified re-emission with cold-call save/reload wrapping for
+//! `x64_hot_loop_spill_opt.zed` (`zed/backend/x64_full/`, `PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, append_ints, fill_ints, fits_i32, gi, patch_i32, si};
+import encode.{encode_inst_into, encode_stream_relaxed};
+import inst.{OP, REG, X64Inst, inst_zero, mk_inst};
+import mop_checks.{decode_with_pcs};
+import x64_pmu_opt_helpers.{MachCfg, x64_mach_build_cfg};
+import x64_sib_peep_core.{SibDecMeta, sib_blk_la, sib_build_dec_meta, sib_solve_live};
+
+/// Exit trampoline stub emitted for shared or critical taken loop exit edges.
+struct HlpExitStub { sb: [X64Inst], tgt: int }
+
+/// Per-block and per-call insertion buffers and rewritten instruction stream for hot-loop promotion.
+struct HlpEmitPlan {
+    ins: [X64Inst],
+    pre_entry: [[X64Inst]],
+    pre_bjmp: [[X64Inst]],
+    ft_sb: [[X64Inst]],
+    ft_ld: [[X64Inst]],
+    pre_call: [[X64Inst]],
+    post_call: [[X64Inst]],
+    stubs: [HlpExitStub],
+    sredir: [int],
+}
+
+local is_br(op: int) -> bool = op == OP[#jmp_rel32] || op == OP[#jcc_rel32];
+
+local gi_x(a: [X64Inst], i: int) -> X64Inst = if i >= 0 && i < a.len then a[i] else inst_zero(OP[#nop]);
+
+local gi_xx(a: [[X64Inst]], i: int) -> [X64Inst] = if i >= 0 && i < a.len then a[i] else [];
+
+local si_xx(a: [[X64Inst]], i: int, v: [X64Inst]) -> [[X64Inst]] = if i >= 0 && i < a.len then a.set(
+    i,
+    v,
+) else a;
+
+/// Appends every element of [src] onto [dst].
+hlp_push_xs(dst: [X64Inst], src: [X64Inst]) -> [X64Inst] = loop i {
+    initial .o = dst;
+    while i < src.len;
+    o*.push(src[i]);
+}.o;
+
+local attach_ded_exits(
+    cfg: MachCfg,
+    preds: [[int]],
+    pe0: [[X64Inst]],
+    in_l: [int],
+    sbs: [X64Inst],
+    ded0: [int],
+    cg0: [int],
+    cx0: [int],
+    cg_m: int,
+    cx_m: int,
+) -> ([[X64Inst]], [int], [int], [int], [int], int) {
+    ex_m = loop u {
+        initial .em = fill_ints(cfg.nb, 0);
+        while u < cfg.nb;
+        if gi(in_l, u, 0) != 0 {
+            (t0, t1) = (gi(cfg.s0, u, -1), gi(cfg.s1, u, -1));
+            e1 = if t0 >= 0 && gi(in_l, t0, 0) == 0 then si(em, t0, 1) else em;
+            em' = if t1 >= 0 && gi(in_l, t1, 0) == 0 then si(e1, t1, 1) else e1;
+        };
+    }.em;
+    ds = loop ex {
+        initial .pe = pe0;
+        initial .ded = ded0;
+        initial .is_d = fill_ints(cfg.nb, 0);
+        initial .cg = cg0;
+        initial .cx = cx0;
+        initial .ec = 0;
+        while ex < cfg.nb;
+        all_in = ex > 0
+            && ex < preds.len
+            && preds[ex].len > 0
+            && loop i {
+                initial .ok = true;
+                while i < preds[ex].len && ok;
+                ok' = gi(in_l, gi(preds[ex], i, -1), 0) != 0;
+            }.ok;
+        if gi(ex_m, ex, 0) != 0 && gi(ded, ex, 0) == 0 && all_in {
+            (pe', ded', is_d') = (
+                si_xx(pe, ex, hlp_push_xs(gi_xx(pe, ex), sbs)),
+                si(ded, ex, 1),
+                si(is_d, ex, 1),
+            );
+            (cg', cx', ec') = (
+                si(cg, ex, bitOr(gi(cg, ex, 0), cg_m)),
+                si(cx, ex, bitOr(gi(cx, ex, 0), cx_m)),
+                ec + sbs.len,
+            );
+        };
+    };
+    (ds.pe, ds.ded, ds.is_d, ds.cg, ds.cx, ds.ec)
+}
+
+/// Attaches RW store-backs [sbs] on every loop exit edge (dedicated, fall-through, or trampoline stub).
+hlp_attach_exit_sbs(
+    cfg: MachCfg,
+    preds: [[int]],
+    bt: [int],
+    ep: HlpEmitPlan,
+    in_l: [int],
+    sbs: [X64Inst],
+    ded0: [int],
+    cg0: [int],
+    cx0: [int],
+    cg_m: int,
+    cx_m: int,
+) -> (HlpEmitPlan, [int], [int], [int], int) {
+    if sbs.len == 0 { (ep, ded0, cg0, cx0, 0) } else {
+        (pe, ded, is_d, cg, cx, ec0) = attach_ded_exits(
+            cfg,
+            preds,
+            ep.pre_entry,
+            in_l,
+            sbs,
+            ded0,
+            cg0,
+            cx0,
+            cg_m,
+            cx_m,
+        );
+        sh = loop u {
+            initial .ft = ep.ft_sb;
+            initial .st = ep.stubs;
+            initial .sr = ep.sredir;
+            initial .ec = ec0;
+            while u < cfg.nb;
+            if gi(in_l, u, 0) != 0 {
+                last = gi(cfg.b_en, u, 1) - 1;
+                (lop, s0) = (gi_x(ep.ins, last).op, gi(cfg.s0, u, -1));
+                do_ft = s0 >= 0 && gi(in_l, s0, 0) == 0 && gi(is_d, s0, 0) == 0 && lop != OP[#jmp_rel32];
+                tb = if is_br(lop) && gi(bt, last, -1) >= 0 then gi(cfg.blk_of, gi(bt, last, 0), -1) else -1;
+                do_tk = tb >= 0 && gi(in_l, tb, 0) == 0 && gi(is_d, tb, 0) == 0;
+                if do_ft {
+                    ft' = si_xx(ft, u, hlp_push_xs(gi_xx(ft, u), sbs));
+                };
+                if do_tk {
+                    psid = gi(sr, last, -1);
+                    if psid >= 0 && psid < st.len {
+                        st' = st.set(psid, st[psid] with { sb = hlp_push_xs(st[psid].sb, sbs) });
+                    } else {
+                        (st', sr') = (
+                            st.push(HlpExitStub(sb: sbs, tgt: gi(bt, last, 0))),
+                            si(sr, last, st.len),
+                        );
+                    };
+                };
+                ec' = ec + (if do_ft then sbs.len else 0) + (if do_tk then sbs.len else 0);
+            };
+        };
+        (ep with { pre_entry = pe, ft_sb = sh.ft, stubs = sh.st, sredir = sh.sr }, ded, cg, cx, sh.ec)
+    }
+}
+
+local enc_xs(buf: [int], xs: [X64Inst]) -> ([int], bool) {
+    r = loop i {
+        initial .b = buf;
+        initial .ok = true;
+        while i < xs.len && ok;
+        match encode_inst_into(b, xs[i]) {
+            #invalidInst -> {
+                ok' = false;
+            },
+            nb -> {
+                b' = nb;
+            },
+        };
+    };
+    (r.b, r.ok)
+}
+
+local emit_blocks(code: [int], m: SibDecMeta, cfg: MachCfg, ep: HlpEmitPlan) -> (
+    [int],
+    [int],
+    [int],
+    [int],
+    bool,
+) {
+    n = ep.ins.len;
+    em = loop b {
+        initial .buf: [int] = [];
+        initial .bo = fill_ints(cfg.nb, 0);
+        initial .io = fill_ints(n + 1, 0);
+        initial .eo = fill_ints(n, 0);
+        initial .ok = true;
+        while b < cfg.nb && ok;
+        bo' = si(bo, b, buf.len);
+        (b0, ok0) = enc_xs(buf, gi_xx(ep.pre_entry, b));
+        (st, en, pbj) = (gi(cfg.b_st, b, 0), gi(cfg.b_en, b, 0), gi_xx(ep.pre_bjmp, b));
+        bk = loop {
+            initial k = st;
+            initial .cb = b0;
+            initial .cio = io;
+            initial .ceo = eo;
+            initial .cok = ok0;
+            while k < en && cok;
+            (cb0, cok0) = if k == en - 1 && pbj.len > 0 then enc_xs(cb, pbj) else (cb, cok);
+            (cb1, cok1) = if cok0 && gi_xx(ep.pre_call, k).len > 0 then enc_xs(
+                cb0,
+                gi_xx(ep.pre_call, k),
+            ) else (cb0, cok0);
+            cio1 = si(cio, k, cb1.len);
+            (cb2, cok2) = if !cok1 { (cb1, false) } else if gi(m.hr, k, 0) != 0 {
+                (p0, p1) = (gi(m.ds.pcs, k, 0), gi(m.ds.next_pcs, k, 0));
+                (append_ints(cb1, for j in p0..<p1 { gi(code, j, 0) }), true)
+            } else {
+                ci = gi_x(ep.ins, k);
+                match encode_inst_into(cb1, if is_br(ci.op) then ci with { disp = 0 } else ci) {
+                    #invalidInst -> (cb1, false),
+                    nb -> (nb, true),
+                }
+            };
+            ceo1 = si(ceo, k, cb2.len);
+            (cb', cok') = if cok2 && gi_xx(ep.post_call, k).len > 0 then enc_xs(
+                cb2,
+                gi_xx(ep.post_call, k),
+            ) else (cb2, cok2);
+            (cio', ceo', k') = (cio1, ceo1, k + 1);
+        };
+        (b2, ok2) = if bk.cok then enc_xs(bk.cb, gi_xx(ep.ft_sb, b)) else (bk.cb, false);
+        (b3, ok3) = if ok2 then enc_xs(b2, gi_xx(ep.ft_ld, b)) else (b2, false);
+        (buf', io', eo', ok') = (b3, bk.cio, bk.ceo, ok3);
+    };
+    (em.buf, em.bo, si(em.io, n, em.buf.len), em.eo, em.ok)
+}
+
+/// Emits promoted blocks, cold-call save/reload wrappers, and exit stubs, patching branches & relocations.
+hlp_emit_plan(code: [int], rels: [int], m: SibDecMeta, cfg: MachCfg, ep: HlpEmitPlan) -> (
+    [int],
+    [int],
+    bool,
+) {
+    n = ep.ins.len;
+    (buf0, bo, io_a, eo, ok0) = emit_blocks(code, m, cfg, ep);
+    jmp0 = mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0);
+    sb = loop s {
+        initial .buf = buf0;
+        initial .so = fill_ints(ep.stubs.len, 0);
+        initial .se = fill_ints(ep.stubs.len, 0);
+        initial .ok = ok0;
+        while s < ep.stubs.len && ok;
+        so' = si(so, s, buf.len);
+        (b1, ok1) = enc_xs(buf, ep.stubs[s].sb);
+        match if ok1 then encode_inst_into(b1, jmp0) else #invalidInst {
+            #invalidInst -> {
+                ok' = false;
+            },
+            b2 -> {
+                (buf', se') = (b2, si(se, s, b2.len));
+            },
+        };
+    };
+    p1 = loop k {
+        initial .buf = sb.buf;
+        initial .ok = sb.ok;
+        while k < n && ok;
+        t = gi(m.bt, k, -1);
+        if t >= 0 {
+            sr = gi(ep.sredir, k, -1);
+            to = if sr >= 0 then gi(sb.so, sr, 0) else if t == n then gi(io_a, n, 0) else gi(
+                bo,
+                gi(cfg.blk_of, t, 0),
+                0,
+            );
+            d = to - gi(eo, k, 0);
+            (buf', ok') = if fits_i32(d) then (patch_i32(buf, gi(eo, k, 0) - 4, d), ok) else (buf, false);
+        };
+    };
+    p2 = loop s {
+        initial .buf = p1.buf;
+        initial .ok = p1.ok;
+        while s < ep.stubs.len && ok;
+        t = ep.stubs[s].tgt;
+        to = if t == n then gi(io_a, n, 0) else gi(bo, gi(cfg.blk_of, t, 0), 0);
+        d = to - gi(sb.se, s, 0);
+        (buf', ok') = if fits_i32(d) then (patch_i32(buf, gi(sb.se, s, 0) - 4, d), ok) else (buf, false);
+    };
+    nrel = for r in 0..<rels.len {
+        fi = gi(m.ri, r, 0);
+        gi(io_a, fi, 0) + (gi(rels, r, 0) - gi(m.ds.pcs, fi, 0))
+    };
+    (p2.buf, nrel, p2.ok)
+}
+
+/// Marks instructions owning exactly one relocation targeting [sym_target] (`g_s1_bigint_active`).
+hlp_build_bi_flags(n: int, ri: [int], rsyms: [int], sym_target: int) -> [int] {
+    st = loop r {
+        initial .cnt = fill_ints(n, 0);
+        initial .bi = fill_ints(n, 0);
+        while r < ri.len;
+        fi = gi(ri, r, -1);
+        if fi >= 0 && fi < n {
+            cnt' = si(cnt, fi, gi(cnt, fi, 0) + 1);
+            if r < rsyms.len && gi(rsyms, r, 0) == sym_target {
+                bi' = si(bi, fi, 1);
+            };
+        };
+    };
+    for i in 0..<n { if gi(st.cnt, i, 0) == 1 && gi(st.bi, i, 0) != 0 then 1 else 0 }
+}
+
+/// Remaps surviving relocation tables after dead-instruction compaction, preserving all 4 parallel arrays.
+hlp_compact_relocs(
+    rels: [int],
+    rkinds: [int],
+    rsyms: [int],
+    radds: [int],
+    ri: [int],
+    kp: [int],
+    no: [int],
+    pcs: [int],
+) -> ([int], [int], [int], [int]) {
+    rk = loop r {
+        initial .ro: [int] = [];
+        initial .rk: [int] = [];
+        initial .rs: [int] = [];
+        initial .ra: [int] = [];
+        while r < rels.len;
+        fi = gi(ri, r, -1);
+        if fi >= 0 && gi(kp, fi, 0) != 0 {
+            ro*.push(gi(no, fi, 0) + (gi(rels, r, 0) - gi(pcs, fi, 0)));
+            if r < rkinds.len {
+                rk*.push(gi(rkinds, r, 0));
+            };
+            if r < rsyms.len {
+                rs*.push(gi(rsyms, r, 0));
+            };
+            if r < radds.len {
+                ra*.push(gi(radds, r, 0));
+            };
+        };
+    };
+    (rk.ro, rk.rk, rk.rs, rk.ra)
+}
+
+local try_lea_zero_pair(c0: X64Inst, c1: X64Inst, ag1: int) -> (bool, X64Inst) {
+    fp0 = c0.dst == REG[#rbp] || c0.dst == REG[#rsp];
+    fp1 = c1.dst == REG[#rbp] || c1.dst == REG[#rsp];
+    d0_ok = c0.dst >= 0 && c0.dst <= 15 && !fp0 && !fp1;
+    d0_dead = d0_ok && bitAnd(ag1, shl(1, c0.dst)) == 0;
+    sd = c0.disp + c1.disp;
+    is_lc = d0_ok
+        && c0.op == EXT_OP[#lea_sib]
+        && c1.op == OP[#lea_mem]
+        && c1.src == c0.dst
+        && (c1.dst == c0.dst || d0_dead)
+        && fits_i32(sd);
+    is_z = c0.op == EXT_OP[#xor32_rr] && c0.dst == c0.src || c0.op == OP[#mov_ri32];
+    is_zc = d0_dead && is_z && c1.op == OP[#mov_rr] && c1.src == c0.dst && c1.dst != c0.dst;
+    if is_lc { (true, c0 with { dst = c1.dst, disp = sd }) } else if is_zc {
+        ni = if c0.op == EXT_OP[#xor32_rr] {
+            mk_inst(EXT_OP[#xor32_rr], c1.dst, c1.dst, 0, 0, 0, 0, 0)
+        } else { c0 with { dst = c1.dst } };
+        (true, ni)
+    } else { (false, c1) }
+}
+
+/// Folds adjacent `lea_sib`+`lea_mem` chains and dead `xor32`/`mov_ri32`+`mov_rr` pairs on [code].
+hlp_lea_chain_zero_fold_stream(code: [int], rels: [int]) -> ([int], [int], bool) = match decode_with_pcs(
+    code,
+) {
+    #decodeError -> (code, rels, false),
+    ds -> {
+        (m, n) = (sib_build_dec_meta(code, rels, ds), ds.insts.len);
+        if !m.ok || n < 2 { (code, rels, false) } else {
+            (fok, kp0) = (!m.esc && m.hf, fill_ints(n, 1));
+            cfg = x64_mach_build_cfg(ds.insts, m.hr, m.it, m.bt);
+            (lo, ok_lv) = sib_solve_live(cfg, ds.insts, kp0, m.hr, fok);
+            if !ok_lv { (code, rels, false) } else {
+                res = loop b {
+                    initial .ins = ds.insts;
+                    initial .kp = kp0;
+                    initial .chg = 0;
+                    while b < cfg.nb;
+                    (bs, be) = (gi(cfg.b_st, b, 0), gi(cfg.b_en, b, 0));
+                    (ag, _) = sib_blk_la(cfg, ins, kp, m.hr, lo, b, fok);
+                    bk = loop {
+                        initial k = bs;
+                        initial .ca = ins;
+                        initial .cp = kp;
+                        initial .cc = chg;
+                        while k >= 0 && k + 1 < be && k + 1 < ca.len;
+                        unp = gi(cp, k, 0) != 0
+                            && gi(cp, k + 1, 0) != 0
+                            && gi(m.hr, k, 0) == 0
+                            && gi(m.hr, k + 1, 0) == 0;
+                        (hit, ni) = if unp then try_lea_zero_pair(
+                            ca[k],
+                            ca[k + 1],
+                            gi(ag, k + 1 - bs, 65535),
+                        ) else (false, ca[k + 1]);
+                        (ca', cp', cc', k') = if hit then (
+                            ca.set(k + 1, ni),
+                            si(cp, k, 0),
+                            cc + 1,
+                            k + 2,
+                        ) else (ca, cp, cc, k + 1);
+                    };
+                    (ins', kp', chg') = (bk.ca, bk.cp, bk.cc);
+                };
+                if res.chg == 0 { (code, rels, false) } else {
+                    (nb, no, eok) = encode_stream_relaxed(
+                        code,
+                        res.ins,
+                        res.kp,
+                        ds.pcs,
+                        ds.next_pcs,
+                        m.hr,
+                        m.bt,
+                    );
+                    if !eok { (code, rels, false) } else {
+                        nrel = for r in 0..<rels.len {
+                            fi = gi(m.ri, r, 0);
+                            gi(no, fi, 0) + (gi(rels, r, 0) - gi(ds.pcs, fi, 0))
+                        };
+                        (nb, nrel, true)
+                    }
+                }
+            }
+        }
+    },
+};

@@ -1,0 +1,495 @@
+//! Cold-call-safe and expanded-pool hot-loop `[rbp - disp]` spill-slot promotion (`zed/backend/x64_full/`,
+//! `PortCaps = []`, zero `lower.zed` dependency).
+//!
+//! Promotes read-only invariant and read-write loop-carried `[rbp - disp]` GPR/XMM spill slots inside
+//! single-backedge natural loops even when guarded cold out-of-line `call_rel32` fallback stubs jump back
+//! into the loop (`s1_arr_get_checked`, `s1_int_*_slow`), using Tier-1 prologue-saved callee GPRs (0 call
+//! overhead) and Tier-2 `r10`/`r11`/`xmm8..xmm15` with save/reload ONLY inside cold `call_rel32` blocks.
+//! Skips `@cryptosafe` verbatim and gates every transformation fail-closed via `verify_machine_code`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, inst_zero};
+import mop_checks.{decode_with_pcs};
+import mop_verify.{VerifyReport, verify_machine_code};
+import x64_hot_loop_spill_ana.{
+    FrameMeta,
+    HLP_K,
+    NatLoop,
+    hlp_analyze_frame,
+    hlp_find_loops,
+    hlp_loops_overlap,
+    hlp_preheader_ok,
+    hlp_reach_preds,
+    hlp_s17_avail_pools,
+    hlp_solve_live_gx,
+};
+import x64_hot_loop_spill_emit.{HlpEmitPlan, hlp_attach_exit_sbs, hlp_emit_plan, hlp_push_xs};
+import x64_pmu_opt_helpers.{MachCfg, x64_mach_build_cfg};
+import x64_sib_peep_core.{sib_build_dec_meta};
+
+/// Per-stream rewrite statistics reported by `x64_hot_loop_promote_spills_stream`.
+struct HotLoopSpillStats {
+    loops_promoted: int,
+    cold_call_loops: int,
+    gpr_promoted: int,
+    xmm_promoted: int,
+    mem_ops_rewritten: int,
+    cold_saves_emitted: int,
+    exit_stores_emitted: int,
+}
+
+/// Output of `x64_hot_loop_promote_spills_stream` with verified bytes, remapped relocs, and metrics.
+struct HotLoopSpillOut { code: [int], reloc_offs: [int], stats: HotLoopSpillStats, changed: bool }
+
+local struct SlotPlan {
+    mp_g: Map(int, int),
+    mp_x: Map(int, int),
+    lds: [X64Inst],
+    sbs: [X64Inst],
+    c_pre: [X64Inst],
+    c_post: [X64Inst],
+    cg_m: int,
+    cx_m: int,
+    gn: int,
+    xn: int,
+    used_s: [int],
+}
+
+/// Returns zero-initialized hot-loop spill-promotion statistics.
+x64_hot_loop_spill_stats_zero() -> HotLoopSpillStats = HotLoopSpillStats(
+    loops_promoted: 0,
+    cold_call_loops: 0,
+    gpr_promoted: 0,
+    xmm_promoted: 0,
+    mem_ops_rewritten: 0,
+    cold_saves_emitted: 0,
+    exit_stores_emitted: 0,
+);
+
+local rb(r: int) -> int = if r >= 0 && r <= 15 then shl(1, r) else 0;
+
+local clr_b(m: int, w: int) -> int = bitAnd(m, bitXor(HLP_K[#all16], w));
+
+local gi_x(a: [X64Inst], i: int) -> X64Inst = if i >= 0 && i < a.len then a[i] else inst_zero(OP[#nop]);
+
+local si_x(a: [X64Inst], i: int, v: X64Inst) -> [X64Inst] = if i >= 0 && i < a.len then a.set(i, v) else a;
+
+local gi_xx(a: [[X64Inst]], i: int) -> [X64Inst] = if i >= 0 && i < a.len then a[i] else [];
+
+local si_xx(a: [[X64Inst]], i: int, v: [X64Inst]) -> [[X64Inst]] = if i >= 0 && i < a.len then a.set(
+    i,
+    v,
+) else a;
+
+local mget(m: Map(int, int), k: int) -> int = m[k] else #notFound -> @sentinel 0;
+
+local pick_first(av: int, ord: [int]) -> int = loop i {
+    initial .h = -1;
+    while i < ord.len && h < 0;
+    r = gi(ord, i, -1);
+    if r >= 0 && bitAnd(av, rb(r)) != 0 {
+        h' = r;
+    };
+}.h;
+
+local scan_slots(cfg: MachCfg, ins: [X64Inst], hr: [int], fm: FrameMeta, lp: NatLoop, clm: Map(int, int)) -> (
+    [int],
+    Map(int, int),
+    Map(int, int),
+    Map(int, int),
+    Map(int, int),
+    Map(int, int),
+) {
+    sc = loop b {
+        initial .sl: [int] = [];
+        initial .sn: Map(int, int) = Map();
+        initial .rg: Map(int, int) = Map();
+        initial .wg: Map(int, int) = Map();
+        initial .rx: Map(int, int) = Map();
+        initial .wx: Map(int, int) = Map();
+        initial .hc: Map(int, int) = Map();
+        while b < cfg.nb;
+        if gi(lp.in_l, b, 0) != 0 {
+            hot_b = gi(lp.call_blk, b, 0) == 0;
+            bk = loop {
+                initial k = gi(cfg.b_st, b, 0);
+                initial .bsl = sl;
+                initial .bsn = sn;
+                initial .brg = rg;
+                initial .bwg = wg;
+                initial .brx = rx;
+                initial .bwx = wx;
+                initial .bhc = hc;
+                while k < gi(cfg.b_en, b, 0);
+                (ci, op) = (gi_x(ins, k), gi_x(ins, k).op);
+                ig_l = op == OP[#load_mem] && ci.src == REG[#rbp];
+                ig_s = (op == OP[#store_mem] || op == OP[#store_zero_mem]) && ci.dst == REG[#rbp];
+                ix_l = op == OP[#movsd_load] && ci.src == REG[#rbp];
+                ix_s = op == OP[#movsd_store] && ci.dst == REG[#rbp];
+                if gi(hr, k, 0) == 0 && (ig_l || ig_s || ix_l || ix_s) {
+                    d = ci.disp;
+                    if !fm.bad_slots.contains(d) && !clm.contains(d) {
+                        if !bsn.contains(d) {
+                            (bsl', bsn') = (bsl.push(d), bsn.set(d, 1));
+                        };
+                        if hot_b {
+                            bhc' = bhc.set(d, mget(bhc, d) + 1);
+                        };
+                        if ig_l {
+                            brg' = brg.set(d, mget(brg, d) + 1);
+                        } else if ig_s {
+                            bwg' = bwg.set(d, mget(bwg, d) + 1);
+                        } else if ix_l {
+                            brx' = brx.set(d, mget(brx, d) + 1);
+                        } else {
+                            bwx' = bwx.set(d, mget(bwx, d) + 1);
+                        };
+                    };
+                };
+                k' = k + 1;
+            };
+            (sl', sn', rg', wg', rx', wx', hc') = (bk.bsl, bk.bsn, bk.brg, bk.bwg, bk.brx, bk.bwx, bk.bhc);
+        };
+    };
+    (sc.sl, sc.rg, sc.wg, sc.rx, sc.wx, sc.hc)
+}
+
+local pick_best_slot(
+    sl: [int],
+    us: [int],
+    rg: Map(int, int),
+    wg: Map(int, int),
+    rx: Map(int, int),
+    wx: Map(int, int),
+    hot_c: Map(int, int),
+    a1: int,
+    a2: int,
+    ax: int,
+    has_call: bool,
+) -> (int, int, int, bool, bool) {
+    t1_ord = [REG[#rbx], REG[#r12], REG[#r13], REG[#r14], REG[#r15]];
+    t2_ord = [
+        REG[#r10],
+        REG[#r11],
+        REG[#rcx],
+        REG[#rdx],
+        REG[#rsi],
+        REG[#rdi],
+        REG[#r8],
+        REG[#r9],
+        REG[#rax],
+    ];
+    x_ord = [8, 9, 10, 11, 12, 13, 14, 15, 6, 7];
+    pk = loop i {
+        initial .bi = -1;
+        initial .bc = 0;
+        initial .br = -1;
+        initial .bx = 0;
+        initial .bt2 = false;
+        initial .brw = false;
+        while i < sl.len;
+        d = gi(sl, i, 0);
+        (crg, cwg, crx, cwx, ch) = (mget(rg, d), mget(wg, d), mget(rx, d), mget(wx, d), mget(hot_c, d));
+        is_g = crg >= 1 && crx == 0 && cwx == 0;
+        is_x = crx >= 1 && crg == 0 && cwg == 0;
+        sc = if ch == 0 && has_call then 0 else if is_g then ch * 2 + crg + cwg else if is_x then ch * 2
+            + crx
+            + cwx else 0;
+        r1 = if is_g then pick_first(a1, t1_ord) else -1;
+        r2 = if is_g && r1 < 0 { pick_first(a2, t2_ord) } else if is_x { pick_first(ax, x_ord) } else { -1 };
+        (r, is_t2) = if r1 >= 0 then (r1, false) else (r2, true);
+        if gi(us, i, 0) == 0 && sc > bc && r >= 0 {
+            (bi', bc', br', bx', bt2', brw') = (
+                i,
+                sc,
+                r,
+                if is_x then 1 else 0,
+                is_t2,
+                if is_x then cwx > 0 else cwg > 0,
+            );
+        };
+    };
+    (pk.bi, pk.br, pk.bx, pk.bt2, pk.brw)
+}
+
+local plan_slots(
+    sl: [int],
+    rg: Map(int, int),
+    wg: Map(int, int),
+    rx: Map(int, int),
+    wx: Map(int, int),
+    hot_c: Map(int, int),
+    t1_g: int,
+    t2_g: int,
+    t2_x: int,
+    has_call: bool,
+) -> SlotPlan {
+    pl = loop s {
+        initial .a1 = t1_g;
+        initial .a2 = t2_g;
+        initial .ax = t2_x;
+        initial .us = fill_ints(sl.len, 0);
+        initial .mpg: Map(int, int) = Map();
+        initial .mpx: Map(int, int) = Map();
+        initial .lds: [X64Inst] = [];
+        initial .sbs: [X64Inst] = [];
+        initial .cpre: [X64Inst] = [];
+        initial .cpst: [X64Inst] = [];
+        initial .gn = 0;
+        initial .xn = 0;
+        initial .usd: [int] = [];
+        while s < HLP_K[#max_slots];
+        (bi, br, bx, bt2, brw) = pick_best_slot(sl, us, rg, wg, rx, wx, hot_c, a1, a2, ax, has_call);
+        if bi >= 0 {
+            d = gi(sl, bi, 0);
+            (us', usd') = (si(us, bi, 1), usd.push(d));
+            ld_i = inst_mem(if bx == 1 then OP[#movsd_load] else OP[#load_mem], br, REG[#rbp], d);
+            st_i = inst_mem(if bx == 1 then OP[#movsd_store] else OP[#store_mem], REG[#rbp], br, d);
+            (lds', sbs') = (lds.push(ld_i), if brw then sbs.push(st_i) else sbs);
+            if has_call && bt2 {
+                cpre' = if brw then cpre.push(st_i) else cpre;
+                cpst' = cpst.push(ld_i);
+            };
+            if bx == 0 {
+                a1' = if !bt2 then clr_b(a1, rb(br)) else a1;
+                a2' = if bt2 then clr_b(a2, rb(br)) else a2;
+                (mpg', gn') = (mpg.set(d, br), gn + 1);
+            } else {
+                (ax', mpx', xn') = (clr_b(ax, rb(br)), mpx.set(d, br), xn + 1);
+            };
+        };
+    };
+    SlotPlan(
+        mp_g: pl.mpg,
+        mp_x: pl.mpx,
+        lds: pl.lds,
+        sbs: pl.sbs,
+        c_pre: pl.cpre,
+        c_post: pl.cpst,
+        cg_m: bitOr(bitXor(t1_g, pl.a1), bitXor(t2_g, pl.a2)),
+        cx_m: bitXor(t2_x, pl.ax),
+        gn: pl.gn,
+        xn: pl.xn,
+        used_s: pl.usd,
+    )
+}
+
+local rewrite_loop_and_calls(cfg: MachCfg, ep: HlpEmitPlan, hr: [int], lp: NatLoop, sp: SlotPlan) -> (
+    HlpEmitPlan,
+    int,
+    int,
+) {
+    rw = loop b {
+        initial .o = ep.ins;
+        initial .cp = ep.pre_call;
+        initial .cs = ep.post_call;
+        initial .mc = 0;
+        initial .cc = 0;
+        while b < cfg.nb;
+        if gi(lp.in_l, b, 0) != 0 {
+            bk = loop {
+                initial k = gi(cfg.b_st, b, 0);
+                initial .ca = o;
+                initial .bcp = cp;
+                initial .bcs = cs;
+                initial .bmc = mc;
+                initial .bcc = cc;
+                while k < gi(cfg.b_en, b, 0);
+                (ci, op) = (gi_x(ca, k), gi_x(ca, k).op);
+                if op == OP[#call_rel32] && (sp.c_pre.len > 0 || sp.c_post.len > 0) {
+                    bcp' = si_xx(bcp, k, hlp_push_xs(gi_xx(bcp, k), sp.c_pre));
+                    bcs' = si_xx(bcs, k, hlp_push_xs(gi_xx(bcs, k), sp.c_post));
+                    bcc' = bcc + sp.c_pre.len + sp.c_post.len;
+                } else if gi(hr, k, 0) == 0 {
+                    if op == OP[#load_mem] && ci.src == REG[#rbp] && sp.mp_g.contains(ci.disp) {
+                        (ca', bmc') = (
+                            si_x(ca, k, inst_rr(OP[#mov_rr], ci.dst, mget(sp.mp_g, ci.disp))),
+                            bmc + 1,
+                        );
+                    } else if op == OP[#store_mem] && ci.dst == REG[#rbp] && sp.mp_g.contains(ci.disp) {
+                        (ca', bmc') = (
+                            si_x(ca, k, inst_rr(OP[#mov_rr], mget(sp.mp_g, ci.disp), ci.src)),
+                            bmc + 1,
+                        );
+                    } else if op == OP[#store_zero_mem] && ci.dst == REG[#rbp] && sp.mp_g.contains(ci.disp) {
+                        (ca', bmc') = (
+                            si_x(ca, k, inst_ri(OP[#mov_ri32], mget(sp.mp_g, ci.disp), 0)),
+                            bmc + 1,
+                        );
+                    } else if op == OP[#movsd_load] && ci.src == REG[#rbp] && sp.mp_x.contains(ci.disp) {
+                        (ca', bmc') = (
+                            si_x(ca, k, inst_rr(OP[#movsd_rr], ci.dst, mget(sp.mp_x, ci.disp))),
+                            bmc + 1,
+                        );
+                    } else if op == OP[#movsd_store] && ci.dst == REG[#rbp] && sp.mp_x.contains(ci.disp) {
+                        (ca', bmc') = (
+                            si_x(ca, k, inst_rr(OP[#movsd_rr], mget(sp.mp_x, ci.disp), ci.src)),
+                            bmc + 1,
+                        );
+                    };
+                };
+                k' = k + 1;
+            };
+            (o', cp', cs', mc', cc') = (bk.ca, bk.bcp, bk.bcs, bk.bmc, bk.bcc);
+        };
+    };
+    (ep with { ins = rw.o, pre_call = rw.cp, post_call = rw.cs }, rw.mc, rw.cc)
+}
+
+local mark_mask(xs: [int], lp: NatLoop, m: int) -> [int] = if m == 0 { xs } else {
+    loop b {
+        initial .a = si(xs, lp.pre, bitOr(gi(xs, lp.pre, 0), m));
+        while b < lp.in_l.len;
+        if gi(lp.in_l, b, 0) != 0 {
+            a' = si(a, b, bitOr(gi(a, b, 0), m));
+        };
+    }.a
+};
+
+local overlap_claimed(lps: [NatLoop], idx: int, lps_s: [[int]]) -> Map(int, int) = loop j {
+    initial .mm: Map(int, int) = Map();
+    while j < idx;
+    if hlp_loops_overlap(lps[idx].in_l, lps[j].in_l) {
+        mm' = loop k {
+            initial .m1 = mm;
+            while k < lps_s[j].len;
+            m1' = m1.set(gi(lps_s[j], k, 0), 1);
+        }.m1;
+    };
+}.mm;
+
+local mk_empty_plan(cfg: MachCfg, ins0: [X64Inst]) -> HlpEmitPlan = HlpEmitPlan(
+    ins: ins0,
+    pre_entry: for _ in 0..<cfg.nb { [] },
+    pre_bjmp: for _ in 0..<cfg.nb { [] },
+    ft_sb: for _ in 0..<cfg.nb { [] },
+    ft_ld: for _ in 0..<cfg.nb { [] },
+    pre_call: for _ in 0..<ins0.len { [] },
+    post_call: for _ in 0..<ins0.len { [] },
+    stubs: [],
+    sredir: fill_ints(ins0.len, -1),
+);
+
+local bump_stats(
+    s: HotLoopSpillStats,
+    lp: NatLoop,
+    sp: SlotPlan,
+    mc: int,
+    cc: int,
+    es_n: int,
+) -> HotLoopSpillStats = HotLoopSpillStats(
+    loops_promoted: s.loops_promoted + 1,
+    cold_call_loops: s.cold_call_loops + (if lp.has_call then 1 else 0),
+    gpr_promoted: s.gpr_promoted + sp.gn,
+    xmm_promoted: s.xmm_promoted + sp.xn,
+    mem_ops_rewritten: s.mem_ops_rewritten + mc,
+    cold_saves_emitted: s.cold_saves_emitted + cc,
+    exit_stores_emitted: s.exit_stores_emitted + es_n,
+);
+
+local run_promote(
+    cfg: MachCfg,
+    ins0: [X64Inst],
+    hr: [int],
+    bt: [int],
+    fm: FrameMeta,
+    preds: [[int]],
+    lps: [NatLoop],
+) -> (HlpEmitPlan, HotLoopSpillStats) {
+    st = loop idx {
+        initial .ep = mk_empty_plan(cfg, ins0);
+        initial .cg = fill_ints(cfg.nb, 0);
+        initial .cx = fill_ints(cfg.nb, 0);
+        initial .ded = fill_ints(cfg.nb, 0);
+        initial .lps_s: [[int]] = for _ in 0..<lps.len { [] };
+        initial .st_s = x64_hot_loop_spill_stats_zero();
+        while idx < lps.len;
+        lp = lps[idx];
+        (pok, ejmp) = hlp_preheader_ok(cfg, ep.ins, hr, fm, lp);
+        if pok {
+            (t1_g, t2_g, t2_x) = hlp_s17_avail_pools(lps, idx, fm, cg, cx);
+            if t1_g != 0 || t2_g != 0 || t2_x != 0 {
+                clm = overlap_claimed(lps, idx, lps_s);
+                (sl, rg, wg, rx, wx, hot_c) = scan_slots(cfg, ep.ins, hr, fm, lp, clm);
+                sp = plan_slots(sl, rg, wg, rx, wx, hot_c, t1_g, t2_g, t2_x, lp.has_call);
+                if sp.lds.len > 0 {
+                    (ep1, mc, cc) = rewrite_loop_and_calls(cfg, ep, hr, lp, sp);
+                    ep2 = if ejmp {
+                        ep1 with {
+                            pre_bjmp = si_xx(
+                                ep1.pre_bjmp,
+                                lp.pre,
+                                hlp_push_xs(gi_xx(ep1.pre_bjmp, lp.pre), sp.lds),
+                            ),
+                        }
+                    } else {
+                        ep1 with {
+                            ft_ld = si_xx(ep1.ft_ld, lp.pre, hlp_push_xs(gi_xx(ep1.ft_ld, lp.pre), sp.lds)),
+                        }
+                    };
+                    (ep', ded', cg', cx', es_n) = hlp_attach_exit_sbs(
+                        cfg,
+                        preds,
+                        bt,
+                        ep2,
+                        lp.in_l,
+                        sp.sbs,
+                        ded,
+                        mark_mask(cg, lp, sp.cg_m),
+                        mark_mask(cx, lp, sp.cx_m),
+                        sp.cg_m,
+                        sp.cx_m,
+                    );
+                    lps_s' = lps_s.set(idx, sp.used_s);
+                    st_s' = bump_stats(st_s, lp, sp, mc, cc, es_n);
+                };
+            };
+        };
+    };
+    (st.ep, st.st_s)
+}
+
+/// Promotes `[rbp - disp]` GPR/XMM spill slots across call-free and cold-call-only natural loops in [code],
+/// verified fail-closed via `verify_machine_code`. Skips `@cryptosafe` streams verbatim.
+x64_hot_loop_promote_spills_stream(
+    code: [int],
+    reloc_offs: [int],
+    host_features: int,
+    cryptosafe: bool,
+) -> HotLoopSpillOut {
+    z = HotLoopSpillOut(code:, reloc_offs:, stats: x64_hot_loop_spill_stats_zero(), changed: false);
+    if cryptosafe || code.len == 0 { z } else {
+        match decode_with_pcs(code) {
+            #decodeError -> z,
+            ds -> {
+                m = sib_build_dec_meta(code, reloc_offs, ds);
+                if !m.ok || m.esc || !m.hf || ds.insts.len < 4 { z } else {
+                    cfg = x64_mach_build_cfg(ds.insts, m.hr, m.it, m.bt);
+                    fm = hlp_analyze_frame(ds.insts, m.hr, cfg);
+                    (ig, ix, cv) = if fm.ok then hlp_solve_live_gx(cfg, ds.insts, m.hr) else ([], [], false);
+                    if !fm.ok || !cv || cfg.nb < 2 { z } else {
+                        (reach, preds) = hlp_reach_preds(cfg);
+                        lps = hlp_find_loops(cfg, ds.insts, m.hr, ig, ix, reach, preds);
+                        (ep, st) = run_promote(cfg, ds.insts, m.hr, m.bt, fm, preds, lps);
+                        if st.loops_promoted == 0 { z } else {
+                            (nc, nr, ok) = hlp_emit_plan(code, reloc_offs, m, cfg, ep);
+                            if !ok
+                                || !(verify_machine_code(
+                                    nc,
+                                    nr,
+                                    host_features,
+                                    false,
+                                    0,
+                                    0,
+                                ) is VerifyReport) { z } else {
+                                HotLoopSpillOut(code: nc, reloc_offs: nr, stats: st, changed: true)
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
