@@ -1862,6 +1862,222 @@ class TestCodemodV091Grammar(unittest.TestCase):
         self.assertEqual(st.dot_reads, 8)
         self.assertEqual(st.dot_writes, 2)
 
+    # --- Group 6: Hardened dry-run audit edge cases (agy59g) ---
+
+    def test_68_nested_primed_tuple_unwrapped_in_if_match_for_block_and_lambda(self) -> None:
+        src = (
+            "f(c: bool, k: int, xs: [int]) -> int = loop i {\n"
+            "    initial .a = 0;\n"
+            "    initial .b = 1;\n"
+            "    initial tmp = 2;\n"
+            "    while i < 5;\n"
+            "    (a', b') = (a + 1, b + 1);\n"
+            "    if c {\n"
+            "        (a', b') = (a + 2, b + 3);\n"
+            "        (x, y) = (1, 2);\n"
+            "        (tmp', z) = (tmp + x + y, 3);\n"
+            "        _ = z;\n"
+            "    } else {\n"
+            "        (a', b') = (a + 4, b + 5);\n"
+            "    };\n"
+            "    match k {\n"
+            "        0 -> {\n"
+            "            (a', b') = (b, a);\n"
+            "        },\n"
+            "        _ -> {},\n"
+            "    };\n"
+            "    for v in xs {\n"
+            "        (a', b') = (a + v, b + v);\n"
+            "    };\n"
+            "    blk = {\n"
+            "        (a', b') = (a + 1, b + 1);\n"
+            "        a\n"
+            "    };\n"
+            "    _ = blk;\n"
+            "}.a;\n"
+        )
+        exp = (
+            "f(c: bool, k: int, xs: [int]) -> int = loop i {\n"
+            "    initial .a = 0;\n"
+            "    initial .b = 1;\n"
+            "    initial tmp = 2;\n"
+            "    while i < 5;\n"
+            "    (.a', .b') = (.a + 1, .b + 1);\n"
+            "    if c {\n"
+            "        .a', .b' = (.a + 2, .b + 3);\n"
+            "        (x, y) = (1, 2);\n"
+            "        (tmp', z) = (tmp + x + y, 3);\n"
+            "        _ = z;\n"
+            "    } else {\n"
+            "        .a', .b' = (.a + 4, .b + 5);\n"
+            "    }\n"
+            "    match k {\n"
+            "        0 -> {\n"
+            "            .a', .b' = (.b, .a);\n"
+            "        },\n"
+            "        _ -> {},\n"
+            "    };\n"
+            "    for v in xs {\n"
+            "        .a', .b' = (.a + v, .b + v);\n"
+            "    }\n"
+            "    blk = {\n"
+            "        .a', .b' = (.a + 1, .b + 1);\n"
+            "        .a\n"
+            "    };\n"
+            "    _ = blk;\n"
+            "}.a;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 2)
+        self.assertEqual(st.nested_tuple_unwrapped, 5)
+        self.assertEqual(st.dot_writes, 12)
+
+    def test_69_nested_primed_tuple_mixed_wild_local_trailing_comma_and_already_dotted(self) -> None:
+        src = (
+            "f(c: bool) -> int = loop i {\n"
+            "    initial .a = 0;\n"
+            "    initial .b = 1;\n"
+            "    while i < 3;\n"
+            "    if c {\n"
+            "        (_, a') = (0, a + 1);\n"
+            "        (a', _) = (a + 1, 0);\n"
+            "        (a', loc) = (a + 1, 2);\n"
+            "        (a', b',) = (a + loc, b + 1);\n"
+            "        (.a', .b') = (.a + 1, .b + 1);\n"
+            "        (a',) = (a + 1,);\n"
+            "        (a', b'): (int, int) = (a + 1, b + 1);\n"
+            "    };\n"
+            "}.a;\n"
+        )
+        exp = (
+            "f(c: bool) -> int = loop i {\n"
+            "    initial .a = 0;\n"
+            "    initial .b = 1;\n"
+            "    while i < 3;\n"
+            "    if c {\n"
+            "        _, .a' = (0, .a + 1);\n"
+            "        .a', _ = (.a + 1, 0);\n"
+            "        .a', loc = (.a + 1, 2);\n"
+            "        .a', .b' = (.a + loc, .b + 1);\n"
+            "        .a', .b' = (.a + 1, .b + 1);\n"
+            "        (.a',) = (.a + 1,);\n"
+            "        (.a', .b'): (int, int) = (.a + 1, .b + 1);\n"
+            "    }\n"
+            "}.a;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 1)
+        self.assertEqual(st.nested_tuple_unwrapped, 5)
+
+    def test_70_nested_primed_tuple_after_nonbound_if_semi_strip_no_spurious_guard(self) -> None:
+        src = (
+            "f(c1: bool, c2: bool) -> int = loop i {\n"
+            "    initial .a = 0;\n"
+            "    initial .b = 1;\n"
+            "    while i < 3;\n"
+            "    if c1 {\n"
+            "        if c2 {\n"
+            "            g();\n"
+            "        };\n"
+            "        (a', b') = (a + 1, b + 2);\n"
+            "    };\n"
+            "}.a;\n"
+        )
+        exp = (
+            "f(c1: bool, c2: bool) -> int = loop i {\n"
+            "    initial .a = 0;\n"
+            "    initial .b = 1;\n"
+            "    while i < 3;\n"
+            "    if c1 {\n"
+            "        if c2 {\n"
+            "            g();\n"
+            "        }\n"
+            "        .a', .b' = (.a + 1, .b + 2);\n"
+            "    }\n"
+            "}.a;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 2)
+        self.assertEqual(st.nested_tuple_unwrapped, 1)
+        self.assertEqual(st.continuation_guards, 0)
+
+    def test_71_annotated_if_for_before_dot_mut_call_inserts_continuation_guard(self) -> None:
+        src = (
+            "f(c: bool, ys: [int]) -> [int] = loop i {\n"
+            "    initial .xs: [int] = [];\n"
+            "    while i < 2;\n"
+            "    @likely if c {\n"
+            "        xs*.push(1);\n"
+            "    };\n"
+            "    xs*.push(2);\n"
+            "    @unroll(4) for k in ys {\n"
+            "        xs*.push(k);\n"
+            "    };\n"
+            "    .xs*.push(3);\n"
+            "    if c {\n"
+            "        xs*.push(4);\n"
+            "    };\n"
+            "    xs*.push(5);\n"
+            "}.xs;\n"
+        )
+        exp = (
+            "f(c: bool, ys: [int]) -> [int] = loop i {\n"
+            "    initial .xs: [int] = [];\n"
+            "    while i < 2;\n"
+            "    @likely if c {\n"
+            "        .xs*.push(1);\n"
+            "    }\n"
+            "    _ = ();\n"
+            "    .xs*.push(2);\n"
+            "    @unroll(4) for k in ys {\n"
+            "        .xs*.push(k);\n"
+            "    }\n"
+            "    _ = ();\n"
+            "    .xs*.push(3);\n"
+            "    if c {\n"
+            "        .xs*.push(4);\n"
+            "    }\n"
+            "    .xs*.push(5);\n"
+            "}.xs;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 3)
+        self.assertEqual(st.continuation_guards, 2)
+        self.assertEqual(st.dot_mut_calls, 5)
+
+    def test_72_break_expr_and_contextual_kw_method_call_unpun(self) -> None:
+        src = (
+            "f(obj: Obj) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 5;\n"
+            "    a = obj.emit(acc:);\n"
+            "    b = obj.test(acc:);\n"
+            "    c = obj.desc(acc:);\n"
+            "    if a + b + c > 10 {\n"
+            "        break acc;\n"
+            "    };\n"
+            "    acc' = acc + 1;\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "f(obj: Obj) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    while i < 5;\n"
+            "    a = obj.emit(acc: .acc);\n"
+            "    b = obj.test(acc: .acc);\n"
+            "    c = obj.desc(acc: .acc);\n"
+            "    if a + b + c > 10 {\n"
+            "        break .acc;\n"
+            "    }\n"
+            "    .acc' = .acc + 1;\n"
+            "}.acc;\n"
+        )
+        st = self.assertTransform(src, exp)
+        self.assertEqual(st.semi_stripped, 1)
+        self.assertEqual(st.dot_unpunned, 3)
+        self.assertEqual(st.dot_reads, 2)
+        self.assertEqual(st.dot_writes, 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

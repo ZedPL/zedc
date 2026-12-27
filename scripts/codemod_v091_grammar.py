@@ -196,6 +196,7 @@ class FileStats:
     initial_dot_fields: int = 0
     continuation_guards: int = 0
     continuation_warnings: int = 0
+    nested_tuple_unwrapped: int = 0
 
     @property
     def edits_total(self) -> int:
@@ -207,6 +208,7 @@ class FileStats:
             + self.dot_writes
             + self.dot_mut_calls
             + self.dot_unpunned
+            + self.nested_tuple_unwrapped
         )
 
     def add(self, other: FileStats) -> None:
@@ -221,6 +223,7 @@ class FileStats:
         self.initial_dot_fields += other.initial_dot_fields
         self.continuation_guards += other.continuation_guards
         self.continuation_warnings += other.continuation_warnings
+        self.nested_tuple_unwrapped += other.nested_tuple_unwrapped
 
 
 def _is_ident_start(ch: str) -> bool:
@@ -512,6 +515,8 @@ class CodemodWalker:
             self.stats.dot_mut_calls += 1
         elif tag == "dot_unpun":
             self.stats.dot_unpunned += 1
+        elif tag == "nested_tuple_unwrap":
+            self.stats.nested_tuple_unwrapped += 1
 
     def _match(self, open_idx: int) -> int:
         return self.dmap.get(open_idx, self.n - 1)
@@ -1218,10 +1223,11 @@ class CodemodWalker:
         hi: int,
         dot_reads: frozenset[str],
         dot_writes: frozenset[str],
+        is_annotated: bool = False,
     ) -> bool:
         """True iff stripping `;` before `tokens[nxt_idx]` would cause the parser to continue the preceding
         non-bound `if`/`for` via `(`, `[`, `-`, or a non-binding leading-`.` expression (including after
-        `.acc` / `.acc'` / `.st.field*.m(...)` dotting)."""
+        `.acc` / `.acc'` / `.st.field*.m(...)` dotting, and annotated `@annot if`/`for` before `.xs*.m(...)`)."""
         if nxt_idx >= hi:
             return False
         nxt = self.tokens[nxt_idx]
@@ -1231,6 +1237,13 @@ class CodemodWalker:
             end_i, _ = self._find_stmt_end_semi(nxt_idx, hi)
             return self._find_binding_eq(nxt_idx, end_i) < 0
         if nxt.kind == "DOT":
+            if (
+                is_annotated
+                and nxt_idx + 2 < hi
+                and self._is_kind(nxt_idx + 1, "IDENT")
+                and self._is_op(nxt_idx + 2, "*.")
+            ):
+                return True
             return not self._looks_like_dot_or_destruct_stmt(nxt_idx, hi)
         if nxt.kind == "IDENT":
             end_i, _ = self._find_stmt_end_semi(nxt_idx, hi)
@@ -1243,7 +1256,7 @@ class CodemodWalker:
             if nxt_idx + 1 < hi and (
                 self._is_kind(nxt_idx + 1, "COLON")
                 or self._is_op(nxt_idx + 1, "->")
-                or self._is_op(nxt_idx + 1, "*.")
+                or (not is_annotated and self._is_op(nxt_idx + 1, "*."))
             ):
                 return False
             if self._looks_like_fn_or_method_head(nxt_idx, hi):
@@ -1257,6 +1270,7 @@ class CodemodWalker:
         hi: int,
         dot_reads: frozenset[str],
         dot_writes: frozenset[str],
+        is_annotated: bool = False,
     ) -> None:
         """Strips forbidden trailing `;` at `semi_idx`, inserting a clean `_ = ();` separator guard whenever
         the next item would otherwise be parsed as an expression continuation (`(`, `[`, `-`, or `.expr`)."""
@@ -1265,7 +1279,7 @@ class CodemodWalker:
         nxt_idx = semi_idx + 1
         while nxt_idx < hi and self._is_kind(nxt_idx, "SEMI"):
             nxt_idx += 1
-        if not self._needs_continuation_guard(nxt_idx, hi, dot_reads, dot_writes):
+        if not self._needs_continuation_guard(nxt_idx, hi, dot_reads, dot_writes, is_annotated=is_annotated):
             return
         nxt = self.tokens[nxt_idx]
         guard_text = "_ = (); "
@@ -1284,6 +1298,7 @@ class CodemodWalker:
         dot_reads: frozenset[str],
         dot_writes: frozenset[str],
         is_nonbound_stmt: bool,
+        is_annotated: bool = False,
     ) -> tuple[bool, int]:
         """Scans an `if` chain starting at `head`.
 
@@ -1301,7 +1316,7 @@ class CodemodWalker:
             self._scan_expr_range(cur + 1, lb, dot_reads, dot_writes)
             rb = self._match(lb)
             # Scan `then` block
-            self._scan_block(lb + 1, rb, dot_reads, dot_writes, is_unit=False)
+            self._scan_block(lb + 1, rb, dot_reads, dot_writes, is_unit=False, nested_in_loop=bool(dot_writes))
             af = rb + 1
             if af < hi and self._is_kw(af, "else"):
                 if af + 1 < hi and self._is_kw(af + 1, "if"):
@@ -1309,12 +1324,12 @@ class CodemodWalker:
                     continue
                 if af + 1 < hi and self._is_kind(af + 1, "LBRACE"):
                     erb = self._match(af + 1)
-                    self._scan_block(af + 2, erb, dot_reads, dot_writes, is_unit=False)
+                    self._scan_block(af + 2, erb, dot_reads, dot_writes, is_unit=False, nested_in_loop=bool(dot_writes))
                     af = erb + 1
                     break
             break
         if is_nonbound_stmt and af < hi and self._is_kind(af, "SEMI"):
-            self._record_semi_strip(af, hi, dot_reads, dot_writes)
+            self._record_semi_strip(af, hi, dot_reads, dot_writes, is_annotated=is_annotated)
             return True, af + 1
         return True, af
 
@@ -1325,6 +1340,7 @@ class CodemodWalker:
         dot_reads: frozenset[str],
         dot_writes: frozenset[str],
         is_nonbound_stmt: bool,
+        is_annotated: bool = False,
     ) -> tuple[bool, int]:
         """Scans `for Generator (, Generator)* [where ...] Block` starting at `head`."""
         parsed = self._parse_for_parts(head, hi)
@@ -1351,10 +1367,10 @@ class CodemodWalker:
 
         if body_lb is not None:
             rb = self._match(body_lb)
-            self._scan_block(body_lb + 1, rb, inner_r, inner_w, is_unit=False)
+            self._scan_block(body_lb + 1, rb, inner_r, inner_w, is_unit=False, nested_in_loop=bool(inner_w))
 
         if is_nonbound_stmt and end_idx < hi and self._is_kind(end_idx, "SEMI"):
-            self._record_semi_strip(end_idx, hi, dot_reads, dot_writes)
+            self._record_semi_strip(end_idx, hi, dot_reads, dot_writes, is_annotated=is_annotated)
             return True, end_idx + 1
         return True, end_idx
 
@@ -1423,7 +1439,7 @@ class CodemodWalker:
                 if self._looks_like_record_display(body_start, rb):
                     self._scan_display(body_start, rb, arm_r, arm_w)
                 else:
-                    self._scan_block(body_start + 1, rb, arm_r, arm_w, is_unit=False)
+                    self._scan_block(body_start + 1, rb, arm_r, arm_w, is_unit=False, nested_in_loop=bool(arm_w))
                 i = rb + 1
                 if i < hi and self._is_kind(i, "COMMA"):
                     i += 1
@@ -1587,7 +1603,7 @@ class CodemodWalker:
                 if self._looks_like_record_display(bstart, rb):
                     self._scan_display(bstart, rb, arm_r, arm_w)
                 else:
-                    self._scan_block(bstart + 1, rb, arm_r, arm_w, is_unit=False)
+                    self._scan_block(bstart + 1, rb, arm_r, arm_w, is_unit=False, nested_in_loop=bool(arm_w))
                 i = rb + 1
             else:
                 bend = self._skip_to_comma_or_end(bstart, hi)
@@ -1647,7 +1663,7 @@ class CodemodWalker:
                     if self._looks_like_record_display(bstart, rb):
                         self._scan_display(bstart, rb, lam_r, lam_w)
                     else:
-                        self._scan_block(bstart + 1, rb, lam_r, lam_w, is_unit=False)
+                        self._scan_block(bstart + 1, rb, lam_r, lam_w, is_unit=False, nested_in_loop=bool(lam_w))
                     i = rb + 1
                 else:
                     bend = self._find_lambda_body_end(bstart, hi)
@@ -1788,6 +1804,7 @@ class CodemodWalker:
                 prev_is_callee = i > lo and (
                     self.tokens[i - 1].kind in ("IDENT", "RPAREN", "RBRACKET", "ATOM")
                     or self._is_kw(i - 1, "this")
+                    or (self.tokens[i - 1].kind == "KW" and self.tokens[i - 1].text in CONTEXTUAL_FIELD_KWS)
                 )
                 if prev_is_callee:
                     self._scan_call_args(i, rp, dot_reads, dot_writes)
@@ -1808,7 +1825,7 @@ class CodemodWalker:
             if k == "LBRACE":
                 rb = self._match(i)
                 if self._looks_like_block_in_expr(i, rb):
-                    self._scan_block(i + 1, rb, dot_reads, dot_writes, is_unit=False)
+                    self._scan_block(i + 1, rb, dot_reads, dot_writes, is_unit=False, nested_in_loop=bool(dot_writes))
                 else:
                     self._scan_display(i, rb, dot_reads, dot_writes)
                 i = rb + 1
@@ -2103,6 +2120,63 @@ class CodemodWalker:
             i = rb + 1
         return i, saw_test
 
+    def _maybe_unwrap_nested_primed_tuple(
+        self,
+        lhs_lo: int,
+        lhs_hi: int,
+        cur_writes: set[str],
+    ) -> None:
+        """Unwraps nested `(a', b') = rhs;` inside inner blocks of a `loop` into comma-separated
+        `.a', .b' = rhs;` so `syntax/parser/dot_destruct_target.zed` accepts nested `.acc'` updates."""
+        i = lhs_lo
+        if self._is_kw(i, "local"):
+            i += 1
+        if i >= lhs_hi or not self._is_kind(i, "LPAREN"):
+            return
+        rp = self._match(i)
+        if rp + 1 != lhs_hi:
+            return
+        j = i + 1
+        n_items = 0
+        has_dot_primed = False
+        trailing_comma = -1
+        expect_item = True
+        while j < rp:
+            if expect_item:
+                if self._is_kind(j, "DOT"):
+                    if j + 1 >= rp or not self._is_kind(j + 1, "IDENT"):
+                        return
+                    if self.tokens[j + 1].primed:
+                        has_dot_primed = True
+                    j += 2
+                elif self._is_kind(j, "IDENT"):
+                    tok = self.tokens[j]
+                    if tok.primed and tok.base in cur_writes:
+                        has_dot_primed = True
+                    j += 1
+                elif self._is_kind(j, "WILD"):
+                    j += 1
+                else:
+                    return
+                n_items += 1
+                expect_item = False
+            else:
+                if not self._is_kind(j, "COMMA"):
+                    return
+                if j + 1 == rp:
+                    trailing_comma = j
+                j += 1
+                expect_item = True
+        if n_items < 2 or not has_dot_primed:
+            return
+        lp_tok = self.tokens[i]
+        rp_tok = self.tokens[rp]
+        self._add_edit(lp_tok.start, lp_tok.end, "", "nested_tuple_unwrap")
+        if trailing_comma >= 0:
+            ctok = self.tokens[trailing_comma]
+            self._add_edit(ctok.start, ctok.end, "", "nested_tuple_unwrap_part")
+        self._add_edit(rp_tok.start, rp_tok.end, "", "nested_tuple_unwrap_part")
+
     def _scan_binding_lhs(
         self,
         lhs_lo: int,
@@ -2111,9 +2185,12 @@ class CodemodWalker:
         cur_writes: set[str],
         rhs_lo: int,
         rhs_hi: int,
+        nested_in_loop: bool = False,
     ) -> None:
         """Scans RHS first (top-down scoping!), then processes LHS targets for `.acc'` and local shadows."""
         self._scan_expr_range(rhs_lo, rhs_hi, frozenset(cur_reads), frozenset(cur_writes))
+        if nested_in_loop:
+            self._maybe_unwrap_nested_primed_tuple(lhs_lo, lhs_hi, cur_writes)
         # Scan LHS targets:
         #   - Indexed def `[idx]` expressions use outer reads
         #   - Primed undotted target `acc'` with `acc in cur_writes` -> insert `.`
@@ -2261,6 +2338,7 @@ class CodemodWalker:
         dot_writes: frozenset[str],
         is_unit: bool,
         outer_for_initial: tuple[frozenset[str], frozenset[str]] | None = None,
+        nested_in_loop: bool = False,
     ) -> None:
         """Scans statement sequence `[lo, hi)` (unit top-level or `{ ... }` block)."""
         cur_reads = set(dot_reads)
@@ -2375,7 +2453,12 @@ class CodemodWalker:
                 end_peek = self._skip_ctrl_chain_only(head, hi)
                 if end_peek is not None and not (end_peek < hi and self._is_expr_continuation_after_ctrl(end_peek, hi)):
                     was_br, nxt = self._scan_braced_if(
-                        head, hi, frozenset(cur_reads), frozenset(cur_writes), is_nonbound_stmt=True
+                        head,
+                        hi,
+                        frozenset(cur_reads),
+                        frozenset(cur_writes),
+                        is_nonbound_stmt=True,
+                        is_annotated=(head > pos),
                     )
                     if was_br:
                         pos = nxt
@@ -2385,7 +2468,12 @@ class CodemodWalker:
                 end_peek = self._skip_for_structure(head, hi)
                 if end_peek is not None and not (end_peek < hi and self._is_expr_continuation_after_ctrl(end_peek, hi)):
                     was_for, nxt = self._scan_for(
-                        head, hi, frozenset(cur_reads), frozenset(cur_writes), is_nonbound_stmt=True
+                        head,
+                        hi,
+                        frozenset(cur_reads),
+                        frozenset(cur_writes),
+                        is_nonbound_stmt=True,
+                        is_annotated=(head > pos),
                     )
                     if was_for:
                         pos = nxt
@@ -2393,7 +2481,7 @@ class CodemodWalker:
             # 7. `while` / `until` / `return` / `emit` / `break` statements
             if tok.kind == "KW" and tok.text in ("while", "until", "return", "emit", "break"):
                 end_i, has_semi = self._find_stmt_end_semi(head, hi)
-                if tok.text != "break":
+                if head + 1 < end_i:
                     self._scan_expr_range(head + 1, end_i, frozenset(cur_reads), frozenset(cur_writes))
                 pos = end_i + 1 if has_semi else end_i
                 continue
@@ -2405,7 +2493,15 @@ class CodemodWalker:
                     # Top-level module constant binding: scan RHS only
                     self._scan_expr_range(eq_idx + 1, end_i, frozenset(), frozenset())
                 else:
-                    self._scan_binding_lhs(head, eq_idx, cur_reads, cur_writes, eq_idx + 1, end_i)
+                    self._scan_binding_lhs(
+                        head,
+                        eq_idx,
+                        cur_reads,
+                        cur_writes,
+                        eq_idx + 1,
+                        end_i,
+                        nested_in_loop=nested_in_loop,
+                    )
             else:
                 self._scan_expr_range(head, end_i, frozenset(cur_reads), frozenset(cur_writes))
             pos = end_i + 1 if has_semi else end_i
@@ -2544,7 +2640,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"dot_writes={total.dot_writes} dot_mut_calls={total.dot_mut_calls} "
             f"dot_unpunned={total.dot_unpunned} initial_dot_fields={total.initial_dot_fields} "
             f"continuation_guards={total.continuation_guards} "
-            f"continuation_warnings={total.continuation_warnings} elapsed_ms={elapsed_ms:.1f}"
+            f"continuation_warnings={total.continuation_warnings} "
+            f"nested_tuple_unwrapped={total.nested_tuple_unwrapped} elapsed_ms={elapsed_ms:.1f}"
         )
 
     if ns.check and total.files_changed > 0:
