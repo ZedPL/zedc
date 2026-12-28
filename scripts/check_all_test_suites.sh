@@ -388,76 +388,77 @@ report_unrun_zed_tests_mains() {
   if [ -n "$UNRUN_MAINS_ALLOWLIST" ] && [ ! -f "$UNRUN_MAINS_ALLOWLIST" ]; then
     die "unrun-mains allowlist file not found: $UNRUN_MAINS_ALLOWLIST"
   fi
-  python3 - "$fail_on_unlisted" "$UNRUN_MAINS_ALLOWLIST" <<'PY'
-import glob
-import os
-import re
-import sys
+  node - "$fail_on_unlisted" "$UNRUN_MAINS_ALLOWLIST" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
 
-fail_on_unlisted = sys.argv[1] == "1"
-allowlist_path = sys.argv[2]
+const failOnUnlisted = process.argv[2] === "1";
+const allowlistPath = process.argv[3] || "";
 
-allowed = set()
-if allowlist_path:
-    with open(allowlist_path, "r", encoding="utf-8") as fh:
-        for raw in fh:
-            line = raw.strip()
-            if line and not line.startswith("#"):
-                allowed.add(line.replace(os.sep, "/"))
+const allowed = new Set();
+if (allowlistPath) {
+  for (const raw of fs.readFileSync(allowlistPath, "utf8").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (line && !line.startsWith("#")) allowed.add(line.split(path.sep).join("/"));
+  }
+}
 
-all_tests = sorted(glob.glob(os.path.join("zed", "tests", "**", "*.zed"), recursive=True))
-all_repo = sorted(glob.glob(os.path.join("zed", "**", "*.zed"), recursive=True))
-test_set = set(p.replace(os.sep, "/") for p in all_tests)
+function walkZed(dir, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) walkZed(full, out);
+    else if (ent.isFile() && ent.name.endsWith(".zed")) out.push(full.split(path.sep).join("/"));
+  }
+  return out;
+}
 
-import_re = re.compile(r'^\s*import\s+([A-Za-z0-9_.]+)', re.M)
-imported_stems = set()
-for path in all_repo:
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        for m in import_re.finditer(fh.read()):
-            for part in m.group(1).split("."):
-                imported_stems.add(part)
+const allTests = walkZed("zed/tests").sort();
+const allRepo = walkZed("zed").sort();
+const testSet = new Set(allTests);
 
-main_re = re.compile(
-    r'^\s*(?:fn\s+)?main\s*\([^)]*\)\s*->\s*(?:int|i64|i32|u64|u32|f64)\b',
-    re.M,
-)
+const importRe = /^[ \t]*import\s+([A-Za-z0-9_.]+)/gm;
+const importedStems = new Set();
+for (const p of allRepo) {
+  const txt = fs.readFileSync(p, "utf8");
+  for (const m of txt.matchAll(importRe)) {
+    for (const part of m[1].split(".")) importedStems.add(part);
+  }
+}
 
-unrun = []
-duplicates = []
-for path in all_tests:
-    norm = path.replace(os.sep, "/")
-    base = os.path.basename(norm)
-    if base.endswith("_rtg_tests.zed"):
-        continue
-    stem = os.path.splitext(base)[0]
-    if stem in imported_stems:
-        continue
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        if main_re.search(fh.read()):
-            unrun.append(norm)
-            twin = os.path.join(os.path.dirname(norm), stem + "_rtg_tests.zed").replace(os.sep, "/")
-            if twin in test_set:
-                duplicates.append((norm, twin))
+const mainRe = /^[ \t]*(?:fn\s+)?main\s*\([^)]*\)\s*->\s*(?:int|i64|i32|u64|u32|f64)\b/m;
+const unrun = [];
+const duplicates = [];
+for (const norm of allTests) {
+  const base = path.posix.basename(norm);
+  if (base.endsWith("_rtg_tests.zed")) continue;
+  const stem = base.slice(0, -4);
+  if (importedStems.has(stem)) continue;
+  if (mainRe.test(fs.readFileSync(norm, "utf8"))) {
+    unrun.push(norm);
+    const twin = path.posix.join(path.posix.dirname(norm), `${stem}_rtg_tests.zed`);
+    if (testSet.has(twin)) duplicates.push([norm, twin]);
+  }
+}
 
-print(f"=== Unrun zed/tests/ files with numeric main() lacking *_rtg_tests.zed ({len(unrun)}) ===")
-for item in unrun:
-    print(f"  UNRUN_MAIN  {item}")
+console.log(`=== Unrun zed/tests/ files with numeric main() lacking *_rtg_tests.zed (${unrun.length}) ===`);
+for (const item of unrun) console.log(`  UNRUN_MAIN  ${item}`);
+for (const [dup, twin] of duplicates) {
+  console.error(`  UNRUN_DUPLICATE_OF_RTG  ${dup} (duplicates ${twin})`);
+}
 
-for dup, twin in duplicates:
-    print(f"  UNRUN_DUPLICATE_OF_RTG  {dup} (duplicates {twin})", file=sys.stderr)
-
-if fail_on_unlisted:
-    unexpected = [item for item in unrun if item not in allowed]
-    if duplicates or unexpected:
-        for item in unexpected:
-            print(f"  UNRUN_MAIN_UNEXPECTED  {item}", file=sys.stderr)
-        print(
-            f"ERROR: --report-unrun-mains found {len(unexpected)} unlisted unrun main(s) "
-            f"and {len(duplicates)} duplicate(s) of *_rtg_tests.zed (T397)",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-PY
+if (failOnUnlisted) {
+  const unexpected = unrun.filter((item) => !allowed.has(item));
+  if (duplicates.length > 0 || unexpected.length > 0) {
+    for (const item of unexpected) console.error(`  UNRUN_MAIN_UNEXPECTED  ${item}`);
+    console.error(
+      `ERROR: --report-unrun-mains found ${unexpected.length} unlisted unrun main(s) ` +
+        `and ${duplicates.length} duplicate(s) of *_rtg_tests.zed (T397)`,
+    );
+    process.exit(1);
+  }
+}
+NODE
 }
 
 run_t224_compiler_probes() {
@@ -623,35 +624,50 @@ discover_suite_files() {
         ;;
       extended)
         [ -d "zed" ] || die "expected root missing: zed"
-        python3 - "$corpus_root" <<'PYEXT'
-import os, re, sys
-corpus_root = sys.argv[1].rstrip("/")
-core_seen = set()
-ext_files = []
-test_name_re = re.compile(r'(?:_test[^/]*\.zed$|^tests\.zed$)')
-for dp, _dn, fn in os.walk("zed"):
-    for f in fn:
-        if not f.endswith(".zed"):
-            continue
-        p = os.path.join(dp, f).replace(os.sep, "/")
-        parts = p.split("/")
-        if len(parts) < 2:
-            continue
-        top = parts[1]
-        in_core = False
-        if top == "tests" or p.startswith(corpus_root + "/"):
-            in_core = True
-        elif top in ("selfhost", "backend", "lib"):
-            if (len(parts) >= 4 and parts[-2] == "tests") or f.endswith("_test.zed") or f.endswith("_tests.zed") or f == "tests.zed":
-                in_core = True
-        if in_core:
-            core_seen.add(p)
-            continue
-        if "/tests/" in p or test_name_re.search(f):
-            ext_files.append(p)
-for p in sorted(set(ext_files) - core_seen):
-    print(p)
-PYEXT
+        node - "$corpus_root" <<'NODEEXT'
+const fs = require("node:fs");
+const path = require("node:path");
+
+const corpusRoot = process.argv[2].replace(/\/+$/, "");
+const coreSeen = new Set();
+const extFiles = [];
+const testNameRe = /(?:_test[^/]*\.zed$|^tests\.zed$)/;
+
+function walk(dir) {
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) {
+      walk(full);
+    } else if (ent.isFile() && ent.name.endsWith(".zed")) {
+      const f = ent.name;
+      const p = full.split(path.sep).join("/");
+      const parts = p.split("/");
+      if (parts.length < 2) continue;
+      const top = parts[1];
+      let inCore = false;
+      if (top === "tests" || p.startsWith(`${corpusRoot}/`)) {
+        inCore = true;
+      } else if (top === "selfhost" || top === "backend" || top === "lib") {
+        if (
+          (parts.length >= 4 && parts[parts.length - 2] === "tests") ||
+          f.endsWith("_test.zed") ||
+          f.endsWith("_tests.zed") ||
+          f === "tests.zed"
+        ) {
+          inCore = true;
+        }
+      }
+      if (inCore) {
+        coreSeen.add(p);
+        continue;
+      }
+      if (p.includes("/tests/") || testNameRe.test(f)) extFiles.push(p);
+    }
+  }
+}
+walk("zed");
+for (const p of [...new Set(extFiles)].filter((x) => !coreSeen.has(x)).sort()) console.log(p);
+NODEEXT
         ;;
       selfhost-rtg)
         [ -d "zed/selfhost" ] || die "expected suite root missing: zed/selfhost"
@@ -898,41 +914,50 @@ run_list_counts() {
 
   # Fail-closed 100% test-file discovery completeness check across ALL of zed/.
   local cov_check
-  cov_check="$(python3 - "$corpus_root" <<'PYCOV'
-import os, re, sys
-corpus_root = sys.argv[1].rstrip("/")
-test_name_re = re.compile(r'(?:_test[^/]*\.zed$|^tests\.zed$)')
-all_pattern = set()
-discovered = set()
-for dp, _dn, fn in os.walk("zed"):
-    for f in fn:
-        if not f.endswith(".zed"):
-            continue
-        p = os.path.join(dp, f).replace(os.sep, "/")
-        parts = p.split("/")
-        top = parts[1] if len(parts) >= 2 else ""
-        is_test_pat = (top == "tests") or ("/tests/" in p) or bool(test_name_re.search(f))
-        if is_test_pat:
-            all_pattern.add(p)
-        in_core = (
-            top == "tests"
-            or p.startswith(corpus_root + "/")
-            or (top in ("selfhost", "backend", "lib") and (
-                (len(parts) >= 4 and parts[-2] == "tests")
-                or f.endswith("_test.zed")
-                or f.endswith("_tests.zed")
-                or f == "tests.zed"
-            ))
-        )
-        in_ext = (not in_core) and ("/tests/" in p or bool(test_name_re.search(f)))
-        if in_core or in_ext:
-            discovered.add(p)
-missed = sorted(all_pattern - discovered)
-if missed:
-    print(f"ERROR: missed {len(missed)} test files: {missed[:10]}", file=sys.stderr)
-    sys.exit(1)
-print(f"DISCOVERY_COVERAGE_CHECK: all_zed_test_pattern_files={len(all_pattern)} discovered_test_files={len(all_pattern - set(missed))} coverage=100%")
-PYCOV
+  cov_check="$(node - "$corpus_root" <<'NODECOV'
+const fs = require("node:fs");
+const path = require("node:path");
+
+const corpusRoot = process.argv[2].replace(/\/+$/, "");
+const testNameRe = /(?:_test[^/]*\.zed$|^tests\.zed$)/;
+const allPattern = new Set();
+const discovered = new Set();
+
+function walk(dir) {
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) {
+      walk(full);
+    } else if (ent.isFile() && ent.name.endsWith(".zed")) {
+      const f = ent.name;
+      const p = full.split(path.sep).join("/");
+      const parts = p.split("/");
+      const top = parts.length >= 2 ? parts[1] : "";
+      const isTestPat = top === "tests" || p.includes("/tests/") || testNameRe.test(f);
+      if (isTestPat) allPattern.add(p);
+      const inCore =
+        top === "tests" ||
+        p.startsWith(`${corpusRoot}/`) ||
+        ((top === "selfhost" || top === "backend" || top === "lib") &&
+          ((parts.length >= 4 && parts[parts.length - 2] === "tests") ||
+            f.endsWith("_test.zed") ||
+            f.endsWith("_tests.zed") ||
+            f === "tests.zed"));
+      const inExt = !inCore && (p.includes("/tests/") || testNameRe.test(f));
+      if (inCore || inExt) discovered.add(p);
+    }
+  }
+}
+walk("zed");
+const missed = [...allPattern].filter((p) => !discovered.has(p)).sort();
+if (missed.length > 0) {
+  console.error(`ERROR: missed ${missed.length} test files: ${JSON.stringify(missed.slice(0, 10))}`);
+  process.exit(1);
+}
+console.log(
+  `DISCOVERY_COVERAGE_CHECK: all_zed_test_pattern_files=${allPattern.size} discovered_test_files=${allPattern.size - missed.length} coverage=100%`,
+);
+NODECOV
 )"
   echo "$cov_check"
   echo "================================================================"
@@ -2770,498 +2795,519 @@ run_check_reachability() {
   if [ -n "$REACHABILITY_ALLOWLIST" ] && [ ! -f "$REACHABILITY_ALLOWLIST" ]; then
     die "reachability allowlist file not found: $REACHABILITY_ALLOWLIST"
   fi
-  python3 - "$sh_root" "$MODE_STRICT_REACHABILITY" "$REACHABILITY_ALLOWLIST" <<'PY'
-import glob
-import os
-import re
-import sys
+  node - "$sh_root" "$MODE_STRICT_REACHABILITY" "$REACHABILITY_ALLOWLIST" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
 
-sh_root, strict_str, allowlist_path = sys.argv[1:4]
-strict = strict_str == "1"
+const [shRoot, strictStr, allowlistPath] = process.argv.slice(2);
+const strict = strictStr === "1";
 
-allowlist = set()
-if allowlist_path:
-    with open(allowlist_path, encoding="utf-8") as af:
-        for raw in af:
-            line = raw.strip()
-            if not line or line.startswith("#"):
-                continue
-            allowlist.add(os.path.normpath(line))
+const allowlist = new Set();
+if (allowlistPath) {
+  for (const raw of fs.readFileSync(allowlistPath, "utf8").split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    allowlist.add(path.normalize(line));
+  }
+}
 
-s1_dir = os.path.join(sh_root, "stage1_driver")
-all_selfhost = sorted(glob.glob(os.path.join(sh_root, "**", "*.zed"), recursive=True))
-s1_files = sorted(glob.glob(os.path.join(s1_dir, "*.zed")))
-if not s1_files:
-    print(f"ERROR: 0 files found in {s1_dir}/", file=sys.stderr)
-    sys.exit(1)
+function walkZed(dir, recursive, out = []) {
+  if (!fs.existsSync(dir)) return out;
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) {
+      if (recursive) walkZed(full, true, out);
+    } else if (ent.isFile() && ent.name.endsWith(".zed")) {
+      out.push(full);
+    }
+  }
+  return out;
+}
 
-mod_map = {}
-for p in all_selfhost:
-    rel = os.path.relpath(p, sh_root)
-    mod = rel[:-4].replace(os.sep, ".")
-    mod_map[mod] = os.path.normpath(p)
+const s1Dir = path.join(shRoot, "stage1_driver");
+const allSelfhost = walkZed(shRoot, true).sort();
+const s1Files = walkZed(s1Dir, false).sort();
+if (s1Files.length === 0) {
+  console.error(`ERROR: 0 files found in ${s1Dir}/`);
+  process.exit(1);
+}
 
-roots = [
-    os.path.normpath(os.path.join(sh_root, "zedc_full", "boot_main.zed")),
-    os.path.normpath(os.path.join(s1_dir, "main.zed")),
-    os.path.normpath(os.path.join(s1_dir, "wasi_main.zed")),
-]
-missing_roots = [r for r in roots if not os.path.isfile(r)]
-if missing_roots:
-    print(f"ERROR: missing compiler entrypoint root(s): {missing_roots}", file=sys.stderr)
-    sys.exit(1)
+const modMap = new Map();
+for (const p of allSelfhost) {
+  const rel = path.relative(shRoot, p);
+  const mod = rel.slice(0, -4).split(path.sep).join(".");
+  modMap.set(mod, path.normalize(p));
+}
 
-seen = set()
-queue = list(roots)
-def _scan_zed_imports(txt: str) -> list[tuple[int, str]]:
-    """Lexical top-level Zed import scanner matching stage1_driver/import_scan.zed (S510)."""
-    n, i, depth, last_sig, line = len(txt), 0, 0, "", 1
-    out: list[tuple[int, str]] = []
-    def skip_line_c(p: int) -> int:
-        p += 2
-        while p < n and txt[p] not in "\n\r":
-            p += 1
-        return p
-    def skip_blk_c(p: int, allow_nl: bool) -> tuple[int, int]:
-        p, nest, nl = p + 2, 1, 0
-        while p < n and nest > 0:
-            if not allow_nl and txt[p] in "\n\r":
-                break
-            if txt[p] == "\n":
-                nl += 1
-            if txt[p:p + 2] == "/*":
-                nest += 1; p += 2
-            elif txt[p:p + 2] == "*/":
-                nest -= 1; p += 2
-            else:
-                p += 1
-        return p, nl
-    def skip_str(p: int) -> tuple[int, int]:
-        t = txt[p:p + 3] == '"""'
-        p += 3 if t else 1
-        stk, top_t, top_d, sld, nl = [], t, 0, (0 if t else 1), 0
-        while p < n:
-            allow_nl = sld == 0
-            c = txt[p]
-            if top_d == 0:
-                if top_t and txt[p:p + 3] == '"""':
-                    p += 3
-                    if not stk: break
-                    top_t, top_d = stk.pop()
-                elif not top_t and c == '"':
-                    p += 1; sld -= 1
-                    if not stk: break
-                    top_t, top_d = stk.pop()
-                elif not allow_nl and c in "\n\r":
-                    break
-                elif c == "\\":
-                    p += 2 if (p + 1 < n and txt[p + 1] not in "\n\r") else 1
-                elif txt[p:p + 2] == "${":
-                    top_d = 1; p += 2
-                else:
-                    if c == "\n": nl += 1
-                    p += 1
-            else:
-                if not allow_nl and c in "\n\r":
-                    break
-                elif c == "{": top_d += 1; p += 1
-                elif c == "}": top_d -= 1; p += 1
-                elif c == '"':
-                    in_t = txt[p:p + 3] == '"""'
-                    stk.append((top_t, top_d))
-                    top_t, top_d, sld = in_t, 0, sld + (0 if in_t else 1)
-                    p += 3 if in_t else 1
-                elif txt[p:p + 2] == "//": p = skip_line_c(p)
-                elif txt[p:p + 2] == "/*":
-                    p, dnl = skip_blk_c(p, allow_nl); nl += dnl
-                else:
-                    if c == "\n": nl += 1
-                    p += 1
-        return p, nl
-    def skip_ws_c(p: int) -> tuple[int, int]:
-        nl = 0
-        while p < n:
-            if txt[p] in " \t\r\n":
-                if txt[p] == "\n": nl += 1
-                p += 1
-            elif txt[p:p + 2] == "//": p = skip_line_c(p)
-            elif txt[p:p + 2] == "/*":
-                p, dnl = skip_blk_c(p, True); nl += dnl
-            else:
-                break
-        return p, nl
-    while i < n:
-        c = txt[i]
-        if txt[i:i + 2] == "//": i = skip_line_c(i)
-        elif txt[i:i + 2] == "/*": i, dnl = skip_blk_c(i, True); line += dnl
-        elif c in " \t\r\n":
-            if c == "\n": line += 1
-            i += 1
-        elif c == '"': i, dnl = skip_str(i); line += dnl; last_sig = '"'
-        elif c in "({[": depth += 1; last_sig = c; i += 1
-        elif c in ")}]": depth = max(0, depth - 1); last_sig = c; i += 1
-        elif (
-            depth == 0
-            and txt[i:i + 6] == "import"
-            and (i == 0 or not (txt[i - 1].isalnum() or txt[i - 1] == "_"))
-            and last_sig not in ("#", ".", "@")
-            and i + 6 < n
-            and (txt[i + 6] in " \t\r\n" or txt[i + 6:i + 8] in ("//", "/*"))
-        ):
-            imp_line = line
-            p, dnl = skip_ws_c(i + 6); line += dnl
-            segs = []
-            while p < n and (txt[p].isalpha() or txt[p] == "_"):
-                s0 = p
-                while p < n and (txt[p].isalnum() or txt[p] == "_"): p += 1
-                segs.append(txt[s0:p])
-                p2, dnl = skip_ws_c(p); line += dnl
-                if p2 < n and txt[p2] == ".":
-                    p3, dnl = skip_ws_c(p2 + 1); line += dnl
-                    if p3 < n and (txt[p3].isalpha() or txt[p3] == "_"):
-                        p = p3
-                        continue
-                    p = p3
-                    break
-                p = p2
-                break
-            if segs:
-                out.append((imp_line, ".".join(segs)))
-            last_sig = txt[p - 1] if p > i else last_sig
-            i = p
-        else:
-            last_sig = c; i += 1
-    return out
-while queue:
-    p = queue.pop(0)
-    if p in seen:
-        continue
-    seen.add(p)
-    pkg_dir = os.path.dirname(os.path.relpath(p, sh_root)).replace(os.sep, ".")
-    with open(p, encoding="utf-8", errors="replace") as fh:
-        txt = fh.read()
-    for _, mod in _scan_zed_imports(txt):
-        parts = mod.split(".")
-        target = None
-        for k in range(len(parts), 0, -1):
-            pref = ".".join(parts[:k])
-            if pref in mod_map:
-                target = mod_map[pref]
-                break
-            if pkg_dir and f"{pkg_dir}.{pref}" in mod_map:
-                target = mod_map[f"{pkg_dir}.{pref}"]
-                break
-        if target and target not in seen:
-            queue.append(target)
+const roots = [
+  path.normalize(path.join(shRoot, "zedc_full", "boot_main.zed")),
+  path.normalize(path.join(s1Dir, "main.zed")),
+  path.normalize(path.join(s1Dir, "wasi_main.zed")),
+];
+const missingRoots = roots.filter((r) => !(fs.existsSync(r) && fs.statSync(r).isFile()));
+if (missingRoots.length > 0) {
+  console.error(`ERROR: missing compiler entrypoint root(s): ${JSON.stringify(missingRoots)}`);
+  process.exit(1);
+}
 
-non_test = [os.path.normpath(p) for p in s1_files if not re.search(r'(?:_test|_tests)\.zed$', p)]
-reachable = [p for p in non_test if p in seen]
-unreachable = [p for p in non_test if p not in seen]
-allowlisted = [p for p in unreachable if (not strict) and (p in allowlist or os.path.basename(p) in allowlist)]
-unlisted = [p for p in unreachable if p not in allowlisted]
+const isAlpha = (c) => (c >= "a" && c <= "z") || (c >= "A" && c <= "Z");
+const isAlnum = (c) => isAlpha(c) || (c >= "0" && c <= "9");
 
-print(
-    f"STAGE1_DRIVER_REACHABILITY: total_non_test={len(non_test)} "
-    f"reachable={len(reachable)} unreachable={len(unreachable)} "
-    f"allowlisted={len(allowlisted)} unlisted_unreachable={len(unlisted)}"
-)
-for u in unlisted:
-    print(f"  UNLISTED_UNREACHABLE: {u}")
+function scanZedImports(txt) {
+  const n = txt.length;
+  let i = 0;
+  let depth = 0;
+  let lastSig = "";
+  let line = 1;
+  const out = [];
 
-if unlisted or (strict and unreachable):
-    sys.exit(1)
-PY
+  const skipLineC = (p) => {
+    p += 2;
+    while (p < n && txt[p] !== "\n" && txt[p] !== "\r") p++;
+    return p;
+  };
+  const skipBlkC = (p, allowNl) => {
+    p += 2;
+    let nest = 1;
+    let nl = 0;
+    while (p < n && nest > 0) {
+      if (!allowNl && (txt[p] === "\n" || txt[p] === "\r")) break;
+      if (txt[p] === "\n") nl++;
+      if (txt.slice(p, p + 2) === "/*") { nest++; p += 2; }
+      else if (txt.slice(p, p + 2) === "*/") { nest--; p += 2; }
+      else p++;
+    }
+    return [p, nl];
+  };
+  const skipStr = (p) => {
+    const t = txt.slice(p, p + 3) === '"""';
+    p += t ? 3 : 1;
+    const stk = [];
+    let topT = t;
+    let topD = 0;
+    let sld = t ? 0 : 1;
+    let nl = 0;
+    while (p < n) {
+      const allowNl = sld === 0;
+      const c = txt[p];
+      if (topD === 0) {
+        if (topT && txt.slice(p, p + 3) === '"""') {
+          p += 3;
+          if (stk.length === 0) break;
+          [topT, topD] = stk.pop();
+        } else if (!topT && c === '"') {
+          p++;
+          sld--;
+          if (stk.length === 0) break;
+          [topT, topD] = stk.pop();
+        } else if (!allowNl && (c === "\n" || c === "\r")) {
+          break;
+        } else if (c === "\\") {
+          p += p + 1 < n && txt[p + 1] !== "\n" && txt[p + 1] !== "\r" ? 2 : 1;
+        } else if (txt.slice(p, p + 2) === "${") {
+          topD = 1;
+          p += 2;
+        } else {
+          if (c === "\n") nl++;
+          p++;
+        }
+      } else {
+        if (!allowNl && (c === "\n" || c === "\r")) break;
+        else if (c === "{") { topD++; p++; }
+        else if (c === "}") { topD--; p++; }
+        else if (c === '"') {
+          const inT = txt.slice(p, p + 3) === '"""';
+          stk.push([topT, topD]);
+          topT = inT;
+          topD = 0;
+          sld += inT ? 0 : 1;
+          p += inT ? 3 : 1;
+        } else if (txt.slice(p, p + 2) === "//") p = skipLineC(p);
+        else if (txt.slice(p, p + 2) === "/*") {
+          const [np, dnl] = skipBlkC(p, allowNl);
+          p = np;
+          nl += dnl;
+        } else {
+          if (c === "\n") nl++;
+          p++;
+        }
+      }
+    }
+    return [p, nl];
+  };
+  const skipWsC = (p) => {
+    let nl = 0;
+    while (p < n) {
+      if (" \t\r\n".includes(txt[p])) {
+        if (txt[p] === "\n") nl++;
+        p++;
+      } else if (txt.slice(p, p + 2) === "//") {
+        p = skipLineC(p);
+      } else if (txt.slice(p, p + 2) === "/*") {
+        const [np, dnl] = skipBlkC(p, true);
+        p = np;
+        nl += dnl;
+      } else break;
+    }
+    return [p, nl];
+  };
+
+  while (i < n) {
+    const c = txt[i];
+    if (txt.slice(i, i + 2) === "//") {
+      i = skipLineC(i);
+    } else if (txt.slice(i, i + 2) === "/*") {
+      const [ni, dnl] = skipBlkC(i, true);
+      i = ni;
+      line += dnl;
+    } else if (" \t\r\n".includes(c)) {
+      if (c === "\n") line++;
+      i++;
+    } else if (c === '"') {
+      const [ni, dnl] = skipStr(i);
+      i = ni;
+      line += dnl;
+      lastSig = '"';
+    } else if ("({[".includes(c)) {
+      depth++;
+      lastSig = c;
+      i++;
+    } else if (")}]".includes(c)) {
+      depth = Math.max(0, depth - 1);
+      lastSig = c;
+      i++;
+    } else if (
+      depth === 0 &&
+      txt.slice(i, i + 6) === "import" &&
+      (i === 0 || !(isAlnum(txt[i - 1]) || txt[i - 1] === "_")) &&
+      lastSig !== "#" && lastSig !== "." && lastSig !== "@" &&
+      i + 6 < n &&
+      (" \t\r\n".includes(txt[i + 6]) || txt.slice(i + 6, i + 8) === "//" || txt.slice(i + 6, i + 8) === "/*")
+    ) {
+      const impLine = line;
+      let [p, dnl] = skipWsC(i + 6);
+      line += dnl;
+      const segs = [];
+      while (p < n && (isAlpha(txt[p]) || txt[p] === "_")) {
+        const s0 = p;
+        while (p < n && (isAlnum(txt[p]) || txt[p] === "_")) p++;
+        segs.push(txt.slice(s0, p));
+        const [p2, dnl2] = skipWsC(p);
+        line += dnl2;
+        if (p2 < n && txt[p2] === ".") {
+          const [p3, dnl3] = skipWsC(p2 + 1);
+          line += dnl3;
+          if (p3 < n && (isAlpha(txt[p3]) || txt[p3] === "_")) {
+            p = p3;
+            continue;
+          }
+          p = p3;
+          break;
+        }
+        p = p2;
+        break;
+      }
+      if (segs.length > 0) out.push([impLine, segs.join(".")]);
+      lastSig = p > i ? txt[p - 1] : lastSig;
+      i = p;
+    } else {
+      lastSig = c;
+      i++;
+    }
+  }
+  return out;
+}
+
+const seen = new Set();
+const queue = [...roots];
+while (queue.length > 0) {
+  const p = queue.shift();
+  if (seen.has(p)) continue;
+  seen.add(p);
+  const relDir = path.dirname(path.relative(shRoot, p));
+  const pkgDir = relDir === "." ? "" : relDir.split(path.sep).join(".");
+  const txt = fs.readFileSync(p, "utf8");
+  for (const [, mod] of scanZedImports(txt)) {
+    const parts = mod.split(".");
+    let target = null;
+    for (let k = parts.length; k > 0; k--) {
+      const pref = parts.slice(0, k).join(".");
+      if (modMap.has(pref)) { target = modMap.get(pref); break; }
+      if (pkgDir && modMap.has(`${pkgDir}.${pref}`)) { target = modMap.get(`${pkgDir}.${pref}`); break; }
+    }
+    if (target && !seen.has(target)) queue.push(target);
+  }
+}
+
+const nonTest = s1Files.map((p) => path.normalize(p)).filter((p) => !/(?:_test|_tests)\.zed$/.test(p));
+const reachable = nonTest.filter((p) => seen.has(p));
+const unreachable = nonTest.filter((p) => !seen.has(p));
+const allowlisted = unreachable.filter((p) => !strict && (allowlist.has(p) || allowlist.has(path.basename(p))));
+const allowSet = new Set(allowlisted);
+const unlisted = unreachable.filter((p) => !allowSet.has(p));
+
+console.log(
+  `STAGE1_DRIVER_REACHABILITY: total_non_test=${nonTest.length} ` +
+    `reachable=${reachable.length} unreachable=${unreachable.length} ` +
+    `allowlisted=${allowlisted.length} unlisted_unreachable=${unlisted.length}`,
+);
+for (const u of unlisted) console.log(`  UNLISTED_UNREACHABLE: ${u}`);
+if (unlisted.length > 0 || (strict && unreachable.length > 0)) process.exit(1);
+NODE
 }
 
 run_check_exit_codes() {
   cd "$REPO_ROOT"
   local scan_dir="${EXIT_CODES_DIR:-zed/lib}"
   [ -d "$scan_dir" ] || die "exit-code audit directory not found: $scan_dir"
-  python3 - "$scan_dir" <<'PY'
-import glob
-import os
-import re
-import sys
+  node - "$scan_dir" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
 
-scan_dir = sys.argv[1]
-files = sorted(set(
-    glob.glob(os.path.join(scan_dir, "**", "tests", "*.zed"), recursive=True)
-    + glob.glob(os.path.join(scan_dir, "**", "*_test.zed"), recursive=True)
-    + glob.glob(os.path.join(scan_dir, "**", "*_tests.zed"), recursive=True)
-    + glob.glob(os.path.join(scan_dir, "**", "tests.zed"), recursive=True)
-    + glob.glob(os.path.join(scan_dir, "**", "*_parity.zed"), recursive=True)
-))
-if not files:
-    print(f"ERROR: 0 test files found under {scan_dir}", file=sys.stderr)
-    sys.exit(1)
+const scanDir = process.argv[2];
+const filesSet = new Set();
+function walk(dir) {
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) {
+      walk(full);
+    } else if (ent.isFile() && ent.name.endsWith(".zed")) {
+      const parentName = path.basename(dir);
+      if (
+        parentName === "tests" ||
+        ent.name.endsWith("_test.zed") ||
+        ent.name.endsWith("_tests.zed") ||
+        ent.name === "tests.zed" ||
+        ent.name.endsWith("_parity.zed")
+      ) {
+        filesSet.add(full);
+      }
+    }
+  }
+}
+walk(scanDir);
+const files = [...filesSet].sort();
+if (files.length === 0) {
+  console.error(`ERROR: 0 test files found under ${scanDir}`);
+  process.exit(1);
+}
 
-nonzero_success = []
-gt_125_fail = []
+const nonzeroSuccess = [];
+const gt125Fail = [];
+const fnHdrRe = /^(?:local\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*\([^)]*\)\s*->\s*([a-zA-Z0-9_\[\] |#]+?)\s*(?=[={])/gm;
+const nextDeclRe = /\n(?=(?:local\s+)?[a-zA-Z_][a-zA-Z0-9_]*\s*\(|\/\/\/|\/\/!|struct\s+|type\s+|const\s+|@)/;
 
-fn_hdr_re = re.compile(
-    r'(?m)^(?:local\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*\([^)]*\)\s*->\s*([a-zA-Z0-9_\[\] |#]+?)\s*(?=[={])'
-)
-next_decl_re = re.compile(
-    r'\n(?=(?:local\s+)?[a-zA-Z_][a-zA-Z0-9_]*\s*\(|///|//!|struct\s+|type\s+|const\s+|@)'
-)
+function extractIntFunctions(txt) {
+  const fns = Object.create(null);
+  const matches = [...txt.matchAll(fnHdrRe)];
+  for (let i = 0; i < matches.length; i++) {
+    const m = matches[i];
+    const name = m[1];
+    const ret = m[2].trim();
+    if (!/^int\b/.test(ret)) continue;
+    const start = m.index;
+    const end = i + 1 < matches.length ? matches[i + 1].index : txt.length;
+    const chunk = txt.slice(start, end);
+    const m2 = nextDeclRe.exec(chunk.slice(1));
+    let body = m2 ? chunk.slice(0, m2.index + 1) : chunk;
+    body = body.slice(m[0].length);
+    let norm = body.replace(/\/\/[^\n]*/g, "");
+    norm = norm.replace(/\s+/g, " ").trim();
+    fns[name] = norm;
+  }
+  return fns;
+}
 
+function findUncomparedCalls(norm, calleeMap, selfName) {
+  const calls = [];
+  const n = norm.length;
+  for (const m of norm.matchAll(/\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/g)) {
+    const name = m[1];
+    if (name === selfName || !(name in calleeMap)) continue;
+    let depth = 0;
+    let pos = m.index + m[0].length - 1;
+    while (pos < n) {
+      const ch = norm[pos];
+      if (ch === "(") depth++;
+      else if (ch === ")") {
+        depth--;
+        if (depth === 0) { pos++; break; }
+      }
+      pos++;
+    }
+    const before = norm.slice(0, m.index).trimEnd();
+    const after = norm.slice(pos).trimStart();
+    if (/(?:==|!=|<=|>=|<|>)\s*$/.test(before) || /^(?:==|!=|<=|>=|<|>)/.test(after)) continue;
+    calls.push([name, m.index, pos, before, after]);
+  }
+  return calls;
+}
 
-def extract_int_functions(txt):
-    fns = {}
-    matches = list(fn_hdr_re.finditer(txt))
-    for i, m in enumerate(matches):
-        name = m.group(1)
-        ret = m.group(2).strip()
-        if not re.match(r'^int\b', ret):
-            continue
-        start = m.start()
-        end = matches[i + 1].start() if i + 1 < len(matches) else len(txt)
-        chunk = txt[start:end]
-        m2 = next_decl_re.search(chunk[1:])
-        body = chunk[:m2.start() + 1] if m2 else chunk
-        # Keep only the part after `-> <ret>`
-        body = body[m.end() - m.start():]
-        norm = re.sub(r'//[^\n]*', '', body)
-        norm = re.sub(r'\s+', ' ', norm).strip()
-        fns[name] = norm
-    return fns
+function splitTopLevelStmts(body) {
+  const s = body.trim();
+  if (s.startsWith("=")) {
+    let expr = s.slice(1).trim();
+    if (expr.endsWith(";")) expr = expr.slice(0, -1).trim();
+    return expr ? [expr] : [];
+  }
+  let inner = s;
+  if (s.startsWith("{")) {
+    let depth = 0;
+    let end = -1;
+    for (let i = 0; i < s.length; i++) {
+      if (s[i] === "{") depth++;
+      else if (s[i] === "}") {
+        depth--;
+        if (depth === 0) { end = i; break; }
+      }
+    }
+    inner = end !== -1 ? s.slice(1, end).trim() : s.slice(1).trim();
+  }
+  const stmts = [];
+  let cur = "";
+  let bDepth = 0, pDepth = 0, sqDepth = 0;
+  let inStr = false, esc = false;
+  for (const ch of inner) {
+    if (inStr) {
+      cur += ch;
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === '"') inStr = false;
+      continue;
+    }
+    if (ch === '"') { inStr = true; cur += ch; }
+    else if (ch === "{") { bDepth++; cur += ch; }
+    else if (ch === "}") { bDepth = Math.max(0, bDepth - 1); cur += ch; }
+    else if (ch === "(") { pDepth++; cur += ch; }
+    else if (ch === ")") { pDepth = Math.max(0, pDepth - 1); cur += ch; }
+    else if (ch === "[") { sqDepth++; cur += ch; }
+    else if (ch === "]") { sqDepth = Math.max(0, sqDepth - 1); cur += ch; }
+    else if (ch === ";" && bDepth === 0 && pDepth === 0 && sqDepth === 0) {
+      const part = cur.trim();
+      if (part) stmts.push(part);
+      cur = "";
+    } else {
+      cur += ch;
+    }
+  }
+  const tail = cur.trim();
+  if (tail) stmts.push(tail);
+  return stmts;
+}
 
+function collectReturnSlice(norm) {
+  const stmts = splitTopLevelStmts(norm);
+  if (stmts.length === 0) return ["", Object.create(null)];
+  const retExpr = stmts[stmts.length - 1];
+  const bindings = Object.create(null);
+  for (let i = 0; i < stmts.length - 1; i++) {
+    const m = stmts[i].match(/^([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(.+)$/);
+    if (m) bindings[m[1]] = m[2].trim();
+  }
+  const used = Object.create(null);
+  const queue = [...retExpr.matchAll(/\b([a-zA-Z_][a-zA-Z0-9_]*)\b/g)].map((m) => m[1]);
+  const seen = new Set();
+  while (queue.length > 0) {
+    const v = queue.shift();
+    if (seen.has(v) || !(v in bindings)) continue;
+    seen.add(v);
+    const rhs = bindings[v];
+    if (/\b(?:true|false)\b/.test(rhs) && !/(?:then|\{|else\s*\{?)\s*[1-9]\d*\s*\}/.test(rhs)) continue;
+    used[v] = rhs;
+    for (const m of rhs.matchAll(/\b([a-zA-Z_][a-zA-Z0-9_]*)\b/g)) {
+      if (!seen.has(m[1])) queue.push(m[1]);
+    }
+  }
+  return [retExpr, used];
+}
 
-def find_uncompared_calls(norm, callee_set, self_name):
-    calls = []
-    n = len(norm)
-    for m in re.finditer(r'\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\(', norm):
-        name = m.group(1)
-        if name == self_name or name not in callee_set:
-            continue
-        # Walk balanced parens
-        depth = 0
-        pos = m.end() - 1
-        while pos < n:
-            ch = norm[pos]
-            if ch == '(':
-                depth += 1
-            elif ch == ')':
-                depth -= 1
-                if depth == 0:
-                    pos += 1
-                    break
-            pos += 1
-        before = norm[:m.start()].rstrip()
-        after = norm[pos:].lstrip()
-        # Ignore calls that are operands of relational/equality comparisons (produce bool, not exit code)
-        if re.search(r'(?:==|!=|<=|>=|<|>)\s*$', before) or re.match(r'^(?:==|!=|<=|>=|<|>)', after):
-            continue
-        calls.append((name, m.start(), pos, before, after))
-    return calls
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
+function analyzeIntFn(fnName, fns, memo, visiting) {
+  if (fnName in memo) return memo[fnName];
+  if (visiting.has(fnName) || !(fnName in fns)) return 0;
+  visiting.add(fnName);
+  const norm = fns[fnName];
+  const [retExpr, usedBindings] = collectReturnSlice(norm);
+  const relevantParts = [...Object.entries(usedBindings).map(([k, v]) => `${k} = ${v}`), retExpr];
+  const relNorm = relevantParts.join(" ; ");
+  let maxCode = 0;
 
-def split_top_level_stmts(body):
-    s = body.strip()
-    if s.startswith("="):
-        expr = s[1:].strip()
-        if expr.endswith(";"):
-            expr = expr[:-1].strip()
-        return [expr] if expr else []
-    if s.startswith("{"):
-        # Extract balanced outer block `{ ... }`
-        depth = 0
-        end = -1
-        for i, ch in enumerate(s):
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-                if depth == 0:
-                    end = i
-                    break
-        inner = s[1:end].strip() if end != -1 else s[1:].strip()
-    else:
-        inner = s
-    stmts = []
-    cur = []
-    b_depth = 0
-    p_depth = 0
-    sq_depth = 0
-    in_str = False
-    esc = False
-    for ch in inner:
-        if in_str:
-            cur.append(ch)
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-            continue
-        if ch == '"':
-            in_str = True
-            cur.append(ch)
-        elif ch == "{":
-            b_depth += 1
-            cur.append(ch)
-        elif ch == "}":
-            b_depth = max(0, b_depth - 1)
-            cur.append(ch)
-        elif ch == "(":
-            p_depth += 1
-            cur.append(ch)
-        elif ch == ")":
-            p_depth = max(0, p_depth - 1)
-            cur.append(ch)
-        elif ch == "[":
-            sq_depth += 1
-            cur.append(ch)
-        elif ch == "]":
-            sq_depth = max(0, sq_depth - 1)
-            cur.append(ch)
-        elif ch == ";" and b_depth == 0 and p_depth == 0 and sq_depth == 0:
-            part = "".join(cur).strip()
-            if part:
-                stmts.append(part)
-            cur = []
-        else:
-            cur.append(ch)
-    tail = "".join(cur).strip()
-    if tail:
-        stmts.append(tail)
-    return stmts
+  const isSum =
+    relNorm.includes("bitOr(") ||
+    /[a-zA-Z]\d+\s*\+\s*[a-zA-Z]\d+/.test(relNorm) ||
+    relNorm.includes("} + if ") ||
+    /\+\s*if\s+/.test(relNorm) ||
+    relNorm.includes("else { r") ||
+    /m\d+\s*\+\s*if /.test(relNorm) ||
+    /\b[a-zA-Z_][a-zA-Z0-9_]*\s*\+\s*[a-zA-Z_][a-zA-Z0-9_]*\b/.test(retExpr);
 
+  if (isSum) {
+    const elseWeights = [...relNorm.matchAll(/else\s*\{?\s*(?:[a-zA-Z0-9_]+\s*\+\s*)?([1-9]\d*)\s*\}?/g)].map((m) => Number(m[1]));
+    const thenWeights = [...relNorm.matchAll(/(?:\{|then)\s*([1-9]\d*)\s*\}?\s*else\s*\{?\s*0\s*\}?/g)].map((m) => Number(m[1]));
+    const weights = [...elseWeights, ...thenWeights];
+    if (weights.length > 0) maxCode = Math.max(maxCode, weights.reduce((a, b) => a + b, 0));
+  }
 
-def collect_return_slice(norm):
-    stmts = split_top_level_stmts(norm)
-    if not stmts:
-        return "", {}
-    ret_expr = stmts[-1]
-    bindings = {}
-    for st in stmts[:-1]:
-        m = re.match(r'^([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*(.+)$', st)
-        if m:
-            bindings[m.group(1)] = m.group(2).strip()
-    # Transitively collect only local bindings referenced by ret_expr (exclude unrelated setup vars).
-    # Only follow bindings that look like integer/code/array accumulators (not boolean conditions).
-    used = {}
-    queue = re.findall(r'\b([a-zA-Z_][a-zA-Z0-9_]*)\b', ret_expr)
-    seen = set()
-    while queue:
-        v = queue.pop(0)
-        if v in seen or v not in bindings:
-            continue
-        seen.add(v)
-        rhs = bindings[v]
-        # Skip boolean predicate variables (e.g. `ok_all = ... && ...`) whose setup isn't an exit code.
-        if re.search(r'\b(?:true|false)\b', rhs) and not re.search(r'(?:then|\{|else\s*\{?)\s*[1-9]\d*\s*\}', rhs):
-            continue
-        used[v] = rhs
-        for dep in re.findall(r'\b([a-zA-Z_][a-zA-Z0-9_]*)\b', rhs):
-            if dep not in seen:
-                queue.append(dep)
-    return ret_expr, used
+  const litTargets = [retExpr];
+  if (retExpr in usedBindings) litTargets.push(usedBindings[retExpr]);
+  for (const lt of litTargets) {
+    const branchLits = [];
+    for (const m of lt.matchAll(/(?:then|\{|else\s*\{?)\s*(\d+)\s*\}|else\s+(\d+)\b|^(\d+)$/g)) {
+      const val = m[1] || m[2] || m[3];
+      if (val) branchLits.push(Number(val));
+    }
+    if (branchLits.length > 0) maxCode = Math.max(maxCode, ...branchLits);
+  }
 
+  const calls = findUncomparedCalls(relNorm, fns, fnName);
+  let summedHelperTotal = 0;
+  let summedHelperCount = 0;
+  for (const [callee, , , before, after] of calls) {
+    const cMax = analyzeIntFn(callee, fns, memo, visiting);
+    maxCode = Math.max(maxCode, cMax);
+    let inPlus = before.endsWith("+") || after.startsWith("+") || before.endsWith("bitOr(");
+    if (!inPlus) {
+      const vm = before.match(/\b([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*$/);
+      if (vm) {
+        const vn = escapeRe(vm[1]);
+        if (new RegExp(`(?:\\b${vn}\\s*\\+|\\+\\s*${vn}\\b|bitOr\\([^)]*\\b${vn}\\b)`).test(relNorm)) {
+          inPlus = true;
+        }
+      }
+    }
+    if (inPlus && cMax > 0) {
+      summedHelperTotal += cMax;
+      summedHelperCount++;
+    }
+  }
+  if (summedHelperCount >= 2) maxCode = Math.max(maxCode, summedHelperTotal);
 
-def analyze_int_fn(fn_name, fns, memo, visiting):
-    if fn_name in memo:
-        return memo[fn_name]
-    if fn_name in visiting or fn_name not in fns:
-        return 0
-    visiting.add(fn_name)
-    norm = fns[fn_name]
-    ret_expr, used_bindings = collect_return_slice(norm)
-    # Relevant source slice: return expression + only the local bindings that feed into it.
-    relevant_parts = [f"{k} = {v}" for k, v in used_bindings.items()] + [ret_expr]
-    rel_norm = " ; ".join(relevant_parts)
-    max_code = 0
+  visiting.delete(fnName);
+  memo[fnName] = maxCode;
+  return maxCode;
+}
 
-    # 1. Check summed / bitmasked failure codes in return slice (both `else { W }` and `if !ok { W } else { 0 }`).
-    is_sum = (
-        ('bitOr(' in rel_norm)
-        or bool(re.search(r'[a-zA-Z]\d+\s*\+\s*[a-zA-Z]\d+', rel_norm))
-        or ('} + if ' in rel_norm)
-        or bool(re.search(r'\+\s*if\s+', rel_norm))
-        or ('else { r' in rel_norm)
-        or bool(re.search(r'm\d+\s*\+\s*if ', rel_norm))
-        or bool(re.search(r'\b[a-zA-Z_][a-zA-Z0-9_]*\s*\+\s*[a-zA-Z_][a-zA-Z0-9_]*\b', ret_expr))
-    )
-    if is_sum:
-        else_weights = [
-            int(x)
-            for x in re.findall(r'else\s*\{?\s*(?:[a-zA-Z0-9_]+\s*\+\s*)?([1-9]\d*)\s*\}?', rel_norm)
-        ]
-        then_weights = [
-            int(x)
-            for x in re.findall(r'(?:\{|then)\s*([1-9]\d*)\s*\}?\s*else\s*\{?\s*0\s*\}?', rel_norm)
-        ]
-        weights = else_weights + then_weights
-        if weights:
-            max_code = max(max_code, sum(weights))
+for (const f of files) {
+  const txt = fs.readFileSync(f, "utf8");
+  const fns = extractIntFunctions(txt);
+  if (!("main" in fns)) continue;
+  const norm = fns.main;
+  if (/(?:then|\{)\s*[1-9]\d*\s*(?:\}\s*)?else\s*\{?\s*0\b/.test(norm) && !norm.includes("!")) {
+    nonzeroSuccess.push(f);
+  }
+  const maxCode = analyzeIntFn("main", fns, Object.create(null), new Set());
+  if (maxCode > 125) gt125Fail.push([f, maxCode]);
+}
 
-    # 2. Check direct branch or constant return literals in ret_expr (and directly returned single-var binding).
-    lit_targets = [ret_expr]
-    if ret_expr in used_bindings:
-        lit_targets.append(used_bindings[ret_expr])
-    for lt in lit_targets:
-        branch_lits = [
-            int(x)
-            for grp in re.findall(
-                r'(?:then|\{|else\s*\{?)\s*(\d+)\s*\}|else\s+(\d+)\b|^(\d+)$',
-                lt,
-            )
-            for x in grp
-            if x
-        ]
-        if branch_lits:
-            max_code = max(max_code, max(branch_lits))
-
-    # 3. Follow same-file `-> int` helper calls referenced by the return slice (B12).
-    calls = find_uncompared_calls(rel_norm, fns, fn_name)
-    summed_helper_total = 0
-    summed_helper_count = 0
-    for callee, _s, _e, before, after in calls:
-        c_max = analyze_int_fn(callee, fns, memo, visiting)
-        max_code = max(max_code, c_max)
-        in_plus = before.endswith('+') or after.startswith('+') or before.endswith('bitOr(')
-        if not in_plus:
-            vm = re.search(r'\b([a-zA-Z_][a-zA-Z0-9_]*)\s*=\s*$', before)
-            if vm:
-                vname = vm.group(1)
-                if re.search(rf'(?:\b{re.escape(vname)}\s*\+|\+\s*{re.escape(vname)}\b|bitOr\([^)]*\b{re.escape(vname)}\b)', rel_norm):
-                    in_plus = True
-        if in_plus and c_max > 0:
-            summed_helper_total += c_max
-            summed_helper_count += 1
-    if summed_helper_count >= 2:
-        max_code = max(max_code, summed_helper_total)
-
-    visiting.remove(fn_name)
-    memo[fn_name] = max_code
-    return max_code
-
-
-for f in files:
-    txt = open(f, encoding="utf-8", errors="replace").read()
-    fns = extract_int_functions(txt)
-    if "main" not in fns:
-        continue
-    norm = fns["main"]
-    if re.search(r'(?:then|\{)\s*[1-9]\d*\s*(?:\}\s*)?else\s*\{?\s*0\b', norm) and '!' not in norm:
-        nonzero_success.append(f)
-
-    max_code = analyze_int_fn("main", fns, {}, set())
-    if max_code > 125:
-        gt_125_fail.append((f, max_code))
-
-print(
-    f"LIB_EXIT_CODE_AUDIT: scanned={len(files)} "
-    f"nonzero_on_success={len(nonzero_success)} fail_code_gt_125={len(gt_125_fail)}"
-)
-for f in nonzero_success:
-    print(f"  NONZERO_ON_SUCCESS: {f}")
-for f, mx in gt_125_fail:
-    print(f"  FAIL_CODE_GT_125 (max={mx}): {f}")
-if nonzero_success or gt_125_fail:
-    sys.exit(1)
-PY
+console.log(
+  `LIB_EXIT_CODE_AUDIT: scanned=${files.length} ` +
+    `nonzero_on_success=${nonzeroSuccess.length} fail_code_gt_125=${gt125Fail.length}`,
+);
+for (const f of nonzeroSuccess) console.log(`  NONZERO_ON_SUCCESS: ${f}`);
+for (const [f, mx] of gt125Fail) console.log(`  FAIL_CODE_GT_125 (max=${mx}): ${f}`);
+if (nonzeroSuccess.length > 0 || gt125Fail.length > 0) process.exit(1);
+NODE
 }
 
 run_self_test() {
@@ -3653,16 +3699,17 @@ EOF
   printf '%s\n' "$sh1_out" | grep -q "CHECK_ONLY_SUMMARY: mode=sharded.*shard=1/3" || die "self-test failed: --shard 1/3 with ZEDC env missing expected summary: $sh1_out"
   ZEDC="$mock_cc" bash "$SCRIPT_DIR/check_all_test_suites.sh" --check-only --shard 2/3 --manifest-json "$sh2_json" --file "$sh_e" --file "$sh_a" --file "$sh_c" --file "$sh_b" --file "$sh_d" >/dev/null
   ZEDC="$mock_cc" bash "$SCRIPT_DIR/check_all_test_suites.sh" --check-only --shard 3/3 --manifest-json "$sh3_json" --file "$sh_e" --file "$sh_a" --file "$sh_c" --file "$sh_b" --file "$sh_d" >/dev/null
-  python3 - "$sh1_json" "$sh2_json" "$sh3_json" <<'PYSH'
-import json, sys
-s1 = json.load(open(sys.argv[1]))["shard"]["selected_files"]
-s2 = json.load(open(sys.argv[2]))["shard"]["selected_files"]
-s3 = json.load(open(sys.argv[3]))["shard"]["selected_files"]
-all_sel = s1 + s2 + s3
-assert len(all_sel) == 5, f"expected 5 total sharded files, got {len(all_sel)}"
-assert len(set(all_sel)) == 5, f"shards overlapped: {s1}, {s2}, {s3}"
-assert all_sel == sorted(all_sel), f"shards not canonically ordered: {all_sel}"
-PYSH
+  node - "$sh1_json" "$sh2_json" "$sh3_json" <<'NODESH'
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const s1 = JSON.parse(fs.readFileSync(process.argv[2], "utf8")).shard.selected_files;
+const s2 = JSON.parse(fs.readFileSync(process.argv[3], "utf8")).shard.selected_files;
+const s3 = JSON.parse(fs.readFileSync(process.argv[4], "utf8")).shard.selected_files;
+const allSel = [...s1, ...s2, ...s3];
+assert.equal(allSel.length, 5, `expected 5 total sharded files, got ${allSel.length}`);
+assert.equal(new Set(allSel).size, 5, `shards overlapped: ${JSON.stringify(s1)}, ${JSON.stringify(s2)}, ${JSON.stringify(s3)}`);
+assert.deepEqual(allSel, [...allSel].sort(), `shards not canonically ordered: ${JSON.stringify(allSel)}`);
+NODESH
 
   local lc_out=""
   lc_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --list-counts)"
@@ -3673,11 +3720,11 @@ PYSH
   m_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --manifest --suite lib --manifest-json "$m_json")"
   printf '%s\n' "$m_out" | grep -q "MANIFEST_SUMMARY: mode=manifest-only" || die "self-test failed: --manifest missing summary: $m_out"
   [ -s "$m_json" ] || die "self-test failed: --manifest-json did not write non-empty JSON"
-  python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['schema']=='zed.test_suite_manifest.v1' and d['totals']['discovered']>200 and d['totals']['runnable_main']>200" "$m_json"
+  node -e 'const fs=require("node:fs"),assert=require("node:assert/strict");const d=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));assert.ok(d.schema==="zed.test_suite_manifest.v1"&&d.totals.discovered>200&&d.totals.runnable_main>200)' "$m_json"
 
   local rtg_json="$TMP_DIR/rtg_manifest.json"
   bash "$SCRIPT_DIR/check_all_test_suites.sh" --manifest --suite selfhost-rtg,backend-rtg,lib-tests --manifest-json "$rtg_json" >/dev/null
-  python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert d['totals']['discovered']>500 and d['totals']['runnable_main']>500 and (d['totals']['checked_only'] + d['totals']['runnable_test_fns'])>=1" "$rtg_json"
+  node -e 'const fs=require("node:fs"),assert=require("node:assert/strict");const d=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));assert.ok(d.totals.discovered>500&&d.totals.runnable_main>500&&(d.totals.checked_only+d.totals.runnable_test_fns)>=1)' "$rtg_json"
 
   echo "FAIL_CLOSED_SELF_TEST_OK (grep -Fx + empty/missing dir + explicit --compiler/ZEDC + --shard K/N + 100% discovery + --timeout + fail-closed exit-codes/reachability + --run-tests + --run-rtg + --manifest/--skip-manifest/--limit/--rt-shim verified)"
 }

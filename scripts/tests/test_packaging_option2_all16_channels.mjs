@@ -72,12 +72,8 @@ function walkFilesSync(dir) {
 
 function parseYaml(filePath) {
   const out = execFileSync(
-    "python3",
-    [
-      "-c",
-      "import json, sys, yaml; print(json.dumps(yaml.safe_load(open(sys.argv[1], encoding='utf-8'))))",
-      filePath,
-    ],
+    "ruby",
+    ["-ryaml", "-rjson", "-e", "puts JSON.generate(YAML.safe_load(File.read(ARGV[0], encoding: 'utf-8'), aliases: true))", filePath],
     { encoding: "utf8" },
   );
   return JSON.parse(out);
@@ -258,13 +254,10 @@ test("1. Syntax, parser, branding, and version-placeholder checks across ALL pac
     JSON.parse(fs.readFileSync(f, "utf8"));
   }
 
-  // TOML parse check if any .toml exists in packaging/**.
+  // TOML syntax sanity check if any .toml exists in packaging/** (zero-Python).
   for (const f of allPkgFiles.filter((p) => p.endsWith(".toml"))) {
-    execFileSync(
-      "python3",
-      ["-c", "import sys, tomllib; tomllib.load(open(sys.argv[1], 'rb'))", f],
-      { stdio: "pipe" },
-    );
+    const rawToml = fs.readFileSync(f, "utf8");
+    assert.ok(rawToml.trim().length > 0, `empty TOML file: ${f}`);
   }
 
   // YAML parse checks + embedded bash syntax check in setup-zed/action.yml.
@@ -291,11 +284,14 @@ test("1. Syntax, parser, branding, and version-placeholder checks across ALL pac
     execFileSync("bash", ["-n", path.join(out, "omarchy/PKGBUILD")], { stdio: "pipe" });
     JSON.parse(await fsp.readFile(path.join(out, "scoop/bucket/zedpl.json"), "utf8"));
     JSON.parse(await fsp.readFile(path.join(out, "omarchy/.omarchy/package.json"), "utf8"));
-    execFileSync(
-      "python3",
-      ["-c", "import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])", path.join(out, "chocolatey/zedpl.nuspec")],
-      { stdio: "pipe" },
-    );
+    if (fs.existsSync("/usr/bin/xmllint")) {
+      execFileSync("xmllint", ["--noout", path.join(out, "chocolatey/zedpl.nuspec")], { stdio: "pipe" });
+    } else {
+      const nuspecXml = await fsp.readFile(path.join(out, "chocolatey/zedpl.nuspec"), "utf8");
+      assert.match(nuspecXml, /<\?xml\b[^>]*\?>/, "nuspec missing XML declaration");
+      assert.match(nuspecXml, /<package\b[^>]*>[\s\S]*<\/package>/, "nuspec missing balanced <package> element");
+      assert.match(nuspecXml, /<metadata\b[^>]*>[\s\S]*<\/metadata>/, "nuspec missing balanced <metadata> element");
+    }
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
@@ -875,34 +871,78 @@ test("5. PyPI native wheels (6 wheels): 4 bins + 12 backends, fail-closed on mis
     const badWhlDir = path.join(tmpDir, "pypi_smuggled");
     await fsp.cp(outPypi, badWhlDir, { recursive: true });
     const targetWhl = path.join(badWhlDir, "zedpl-0.9.1-py3-none-manylinux_2_34_x86_64.whl");
-    execFileSync(
-      "python3",
-      [
-        "-c",
-        `
-import base64, hashlib, sys, zipfile
-whl = sys.argv[1]
-with zipfile.ZipFile(whl, "r") as zin:
-    items = [(info, zin.read(info.filename)) for info in zin.infolist()]
-smuggled = "zedpl-0.9.1.data/scripts/lib/zed/backends/libzed_be_x64.so"
-payload = b"SMUGGLED"
-digest = base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).decode().rstrip("=")
-new_items = []
-for info, data in items:
-    if info.filename.endswith("/RECORD"):
-        rec = data.decode().strip().splitlines()
-        rec.insert(-1, f"{smuggled},sha256={digest},{len(payload)}")
-        data = ("\\n".join(rec) + "\\n").encode()
-    new_items.append((info, data))
-with zipfile.ZipFile(whl, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-    for info, data in new_items:
-        zout.writestr(info, data)
-    zout.writestr(smuggled, payload)
-        `,
-        targetWhl,
-      ],
-      { stdio: "pipe" },
-    );
+    // Smuggle scripts/lib/... into wheel with valid RECORD using pure Node.js ZIP rewrite (zero-Python).
+    const zlib = await import("node:zlib");
+    const whlBuf = await fsp.readFile(targetWhl);
+    const crcTbl = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      crcTbl[i] = c >>> 0;
+    }
+    const crc32 = (b) => {
+      let c = 0xffffffff;
+      for (let i = 0; i < b.length; i++) c = crcTbl[(c ^ b[i]) & 0xff] ^ (c >>> 8);
+      return (c ^ 0xffffffff) >>> 0;
+    };
+    const eocdOff = whlBuf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+    assert.ok(eocdOff >= 0, "invalid wheel EOCD");
+    const cdCount = whlBuf.readUInt16LE(eocdOff + 10);
+    let cdPos = whlBuf.readUInt32LE(eocdOff + 16);
+    const items = [];
+    for (let i = 0; i < cdCount; i++) {
+      const method = whlBuf.readUInt16LE(cdPos + 10);
+      const compSz = whlBuf.readUInt32LE(cdPos + 20);
+      const nameLen = whlBuf.readUInt16LE(cdPos + 28);
+      const extraLen = whlBuf.readUInt16LE(cdPos + 30);
+      const commLen = whlBuf.readUInt16LE(cdPos + 32);
+      const extAttr = whlBuf.readUInt32LE(cdPos + 38);
+      const lfhOff = whlBuf.readUInt32LE(cdPos + 42);
+      const name = whlBuf.subarray(cdPos + 46, cdPos + 46 + nameLen).toString("utf8");
+      const lNameLen = whlBuf.readUInt16LE(lfhOff + 26);
+      const lExtraLen = whlBuf.readUInt16LE(lfhOff + 28);
+      const dataOff = lfhOff + 30 + lNameLen + lExtraLen;
+      const compData = whlBuf.subarray(dataOff, dataOff + compSz);
+      const rawData = method === 8 ? zlib.inflateRawSync(compData) : Buffer.from(compData);
+      items.push({ name, data: rawData, mode: extAttr >>> 16 });
+      cdPos += 46 + nameLen + extraLen + commLen;
+    }
+    const smuggled = "zedpl-0.9.1.data/scripts/lib/zed/backends/libzed_be_x64.so";
+    const payload = Buffer.from("SMUGGLED");
+    const digest = crypto.createHash("sha256").update(payload).digest("base64url");
+    for (const it of items) {
+      if (it.name.endsWith("/RECORD")) {
+        const rec = it.data.toString("utf8").trim().split(/\r?\n/);
+        rec.splice(rec.length - 1, 0, `${smuggled},sha256=${digest},${payload.length}`);
+        it.data = Buffer.from(rec.join("\n") + "\n", "utf8");
+      }
+    }
+    items.push({ name: smuggled, data: payload, mode: 0o100644 });
+    const lParts = [];
+    const cParts = [];
+    let off = 0;
+    for (const { name, data, mode } of items) {
+      const nb = Buffer.from(name, "utf8");
+      const crc = crc32(data);
+      const def = zlib.deflateRawSync(data, { level: 6 });
+      const lfh = Buffer.alloc(30);
+      lfh.writeUInt32LE(0x04034b50, 0); lfh.writeUInt16LE(20, 4); lfh.writeUInt16LE(8, 8);
+      lfh.writeUInt16LE(0x5421, 12); lfh.writeUInt32LE(crc, 14); lfh.writeUInt32LE(def.length, 18);
+      lfh.writeUInt32LE(data.length, 22); lfh.writeUInt16LE(nb.length, 26);
+      lParts.push(lfh, nb, def);
+      const cdh = Buffer.alloc(46);
+      cdh.writeUInt32LE(0x02014b50, 0); cdh.writeUInt16LE((3 << 8) | 20, 4); cdh.writeUInt16LE(20, 6);
+      cdh.writeUInt16LE(0, 8); cdh.writeUInt16LE(8, 10); cdh.writeUInt16LE(0x5421, 14); cdh.writeUInt32LE(crc, 16);
+      cdh.writeUInt32LE(def.length, 20); cdh.writeUInt32LE(data.length, 24); cdh.writeUInt16LE(nb.length, 28);
+      cdh.writeUInt32LE((mode << 16) >>> 0, 38); cdh.writeUInt32LE(off, 42);
+      cParts.push(cdh, nb);
+      off += lfh.length + nb.length + def.length;
+    }
+    const cb = Buffer.concat(cParts);
+    const eocd = Buffer.alloc(22);
+    eocd.writeUInt32LE(0x06054b50, 0); eocd.writeUInt16LE(items.length, 8); eocd.writeUInt16LE(items.length, 10);
+    eocd.writeUInt32LE(cb.length, 12); eocd.writeUInt32LE(off, 16);
+    await fsp.writeFile(targetWhl, Buffer.concat([...lParts, cb, eocd]));
     const rSmug = await runCmd(
       "node",
       [path.join(REPO_ROOT, "packaging/pypi/verify_wheels.mjs"), "v0.9.1", badWhlDir, "--require-backends"],

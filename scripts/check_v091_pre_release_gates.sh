@@ -33,7 +33,7 @@ Runs all non-network pre-v0.9.1 release invariants and CI packaging-and-scripts 
   5. v0.9.1 Option-2 E2E harness & Genie W1/W2/W3/L2/ZED-014 RTG static/manifest gates
   6. Shell script syntax checks (bash -n / sh -n across packaging/ and scripts/)
   7. Packaging test suites (packaging/tests/test_*.mjs + mise-asdf/test_list_all.sh)
-  8. Script test suites (scripts/tests/test_*.{sh,mjs,py} dynamic glob discovery)
+  8. Script test suites (scripts/tests/test_*.{sh,mjs} dynamic glob discovery)
   9. TextMate grammar verification & byte-identical VS Code extension sync
  10. Offline docs/site test suite (ZED_OFFLINE=1 npm test)
  11. Fail-closed test discovery manifest, exit-code audit, and script self-tests
