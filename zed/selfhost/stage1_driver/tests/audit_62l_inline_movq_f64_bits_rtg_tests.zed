@@ -1,0 +1,445 @@
+//! Lean native RTG (`PortCaps = []`) for `agy62l` (`H-RT-F64-BITS-ABI` + `H-HURWITZ-STANDALONE-F64-BITS`).
+//!
+//! Verifies that direct `IR[#call]` and `IR[#tail_call]` to `s1_f64_to_bits` / `s1_f64_from_bits` inline to
+//! single x86-64 `movq` instructions (`66 48 0f 7e` / `66 48 0f 6e`) via `x64_full` `lower_ops` +
+//! `mop_verify` with ZERO `s1_f64_*` relocations, bit-exact preservation of `+0.0`, `-0.0`, `1.0`, `-Inf`,
+//! `+Inf`, quiet NaN payloads, and subnormals, and fail-closed preservation of ABI function-pointer symbol
+//! addresses, `@cryptosafe`, and `s1_int_to_u64_bits`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{OP, REG, inst_zero};
+import ir.{IR, IrFunc, RegAllocPlan, TY};
+import ir_validate.{ir_validate};
+import isa_tiers.{TIER_BASELINE_MASK};
+import lower_ops.{lower_f64_mem_bitcast_op};
+import mop_checks.{decode_with_pcs};
+import mop_verify.{verify_machine_code};
+import par_copy.{emit1};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_close_block,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_finish,
+    irb_new,
+    irb_open_block,
+    irb_param,
+    irb_patch_br_else,
+    irb_push_call_args,
+};
+import stage1_driver.ir_opt_f64_mem.{optimize_f64_mem_fn, optimize_f64_mem_workspace};
+import stage1_driver.lower_frames.{ExtPool, ext_pool_intern, ext_pool_new};
+
+/// Exact x86-64 `movq` opcode prefix bytes (`66 48 0f 7e` / `66 48 0f 6e`) and IEEE-754 test bit patterns.
+local B62 = {
+    #p66 -> 102,
+    #rex_w -> 72,
+    #esc_0f -> 15,
+    #opc_to_gpr -> 126,
+    #opc_to_xmm -> 110,
+    #pos_zero -> 0,
+    #one -> 4607182418800017408,
+    #neg_one -> -4616189618054758400,
+    #pos_inf -> 9218868437227405312,
+    #neg_inf -> -4503599627370496,
+    #qnan_canon -> 9221120237041090560,
+    #qnan_pay1 -> 9221120237041095220,
+    #qnan_neg_pay -> -2251799813633282,
+    #sub_min -> 1,
+    #sub_nmin -> -9223372036854775807,
+    #sub_max -> 4503599627370495,
+};
+
+local neg_zero_bits() -> int = -9223372036854775807 - 1;
+
+local ok_ir(f: IrFunc) -> bool = ir_validate(f) is [int];
+
+local count_ir_op(f: IrFunc, target: int) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    c' = if gi(f.ops, i, -1) == target then c + 1 else c;
+}.c;
+
+local has_bytes4(code: [int], b0: int, b1: int, b2: int, b3: int) -> bool = loop i {
+    initial .hit = false;
+    while i + 3 < code.len && !hit;
+    hit' = gi(code, i, -1) == b0
+        && gi(code, i + 1, -1) == b1
+        && gi(code, i + 2, -1) == b2
+        && gi(code, i + 3, -1) == b3;
+}.hit;
+
+local count_x64_op(code: [int], target_op: int) -> int = match decode_with_pcs(code) {
+    #decodeError -> -1,
+    ds -> loop k {
+        initial .c = 0;
+        while k < ds.insts.len;
+        c' = if ds.insts[k].op == target_op then c + 1 else c;
+    }.c,
+};
+
+local has_reloc_sym(syms: [int], target_sym: int) -> bool = loop i {
+    initial .hit = false;
+    while i < syms.len && !hit;
+    hit' = gi(syms, i, -99) == target_sym;
+}.hit;
+
+/// Collects every external symbol relocation emitted by `IR[#call]`, `IR[#tail_call]`, and `IR[#sym_addr_*]`.
+local collect_ir_reloc_syms(f: IrFunc) -> [int] = loop i {
+    initial .rs: [int] = [];
+    while i < f.ops.len;
+    op = gi(f.ops, i, -1);
+    if op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call] {
+        rs' = rs.push(gi(f.a0, i, -1));
+    } else if op == IR[#sym_addr_abs64] || op == IR[#sym_addr_pc32] {
+        rs' = rs.push(gi(f.imm, i, -1));
+    };
+}.rs;
+
+/// Builds a SysV AMD64 [RegAllocPlan] (`rdi`/`rsi`/`rdx`/`rcx`/`rax` and `xmm0..xmm7`) and emits real x86-64
+/// machine bytes for `IR[#f64_to_bits]` / `IR[#f64_from_bits]` via `lower_ops.lower_f64_mem_bitcast_op`
+/// followed by `ret`, verified through `mop_verify.verify_machine_code`.
+local emit_and_verify_movq_x64(f: IrFunc) -> (bool, [int], [int]) {
+    n = f.ops.len;
+    gpr_args: [int] = [REG[#rdi], REG[#rsi], REG[#rdx], REG[#rcx]];
+    st = loop i {
+        initial .vreg = fill_ints(n, -1);
+        initial .gp = 0;
+        initial .xp = 0;
+        while i < n;
+        (op, ty) = (gi(f.ops, i, -1), gi(f.types, i, -1));
+        if op == IR[#param] {
+            if ty == TY[#f64] {
+                (vreg', xp') = (si(vreg, i, bitAnd(xp, 7)), xp + 1);
+            } else {
+                (vreg', gp') = (si(vreg, i, gi(gpr_args, bitAnd(gp, 3), REG[#rdi])), gp + 1);
+            };
+        } else if op == IR[#f64_to_bits] {
+            vreg' = si(vreg, i, REG[#rax]);
+        } else if op == IR[#f64_from_bits] {
+            vreg' = si(vreg, i, 0);
+        } else if ty == TY[#f64] {
+            vreg' = si(vreg, i, 0);
+        } else {
+            vreg' = si(vreg, i, REG[#rax]);
+        };
+    };
+    ra = RegAllocPlan(
+        vreg_reg: st.vreg,
+        vreg_spill: fill_ints(n, -1),
+        callee_regs: [],
+        callee_count: 0,
+        spill_slots: 0,
+        max_out_stack: 0,
+        sub_rsp: 0,
+    );
+    em = loop i {
+        initial .buf: [int] = [];
+        while i < n;
+        op = gi(f.ops, i, -1);
+        if op >= IR[#f64_to_bits] && op <= IR[#store_f64] {
+            buf' = lower_f64_mem_bitcast_op(buf, ra, i, op, gi(f.a0, i, 0), gi(f.a1, i, 0), gi(f.imm, i, 0));
+        };
+    }.buf;
+    code = emit1(em, inst_zero(OP[#ret]));
+    rsyms = collect_ir_reloc_syms(f);
+    v_ok = match verify_machine_code(code, [], TIER_BASELINE_MASK, false, 0, 0) {
+        (#decodeError | #isaViolation | #meetsViolation | #ctViolation) -> false,
+        _ -> true,
+    };
+    (v_ok, code, rsyms)
+}
+
+local emit_call(b0: IrBuilder, ty: int, sym: int, args: [int]) -> (IrBuilder, int) {
+    (b1, cs, cl) = irb_push_call_args(b0, args);
+    irb_emit(b1, IR[#call], ty, sym, cs, cl, 0, 0)
+}
+
+local emit_tcall(b0: IrBuilder, sym: int, args: [int]) -> (IrBuilder, int) {
+    (b1, cs, cl) = irb_push_call_args(b0, args);
+    irb_emit(b1, IR[#tail_call], TY[#i64], sym, cs, cl, 0, 0)
+}
+
+local build_direct_to_bits_ir(cs: bool, tail: bool) -> (IrFunc, ExtPool, int) {
+    (ex, sym_to) = ext_pool_intern(ext_pool_new(), 0, "s1_f64_to_bits");
+    (b0, px) = irb_emit(irb_new(cs), IR[#param], TY[#f64], 0, 0, 0, 0, 0);
+    b2 = if tail { emit_tcall(b0, sym_to, [px])[0] } else {
+        (b1, bits) = emit_call(b0, TY[#i64], sym_to, [px]);
+        irb_emit(b1, IR[#ret], TY[#i64], bits, 0, 0, 0, 0)[0]
+    };
+    (irb_finish(irb_close_block(b2)), ex, sym_to)
+}
+
+local build_direct_from_bits_ir(cs: bool, tail: bool) -> (IrFunc, ExtPool, int) {
+    (ex, sym_from) = ext_pool_intern(ext_pool_new(), 0, "s1_f64_from_bits");
+    (b0, pb) = irb_param(irb_new(cs), 0, 0);
+    b2 = if tail { emit_tcall(b0, sym_from, [pb])[0] } else {
+        (b1, fv) = emit_call(b0, TY[#f64], sym_from, [pb]);
+        irb_emit(b1, IR[#ret], TY[#i64], fv, 0, 0, 0, 0)[0]
+    };
+    (irb_finish(irb_close_block(b2)), ex, sym_from)
+}
+
+/// Executes decoded straight-line x86-64 `movq`/`mov`/`movsd`/`ret` machine code on a 16-GPR / 16-XMM
+/// register file, returning `(ok, rax_bits, xmm0_bits)`.
+local exec_movq_x64(code: [int], init_rdi: int, init_xmm0: int) -> (bool, int, int) = match decode_with_pcs(
+    code,
+) {
+    #decodeError -> (false, 0, 0),
+    ds -> {
+        st = loop k {
+            initial .g = si(fill_ints(16, 0), REG[#rdi], init_rdi);
+            initial .x = si(fill_ints(16, 0), 0, init_xmm0);
+            initial .ok = true;
+            initial .done = false;
+            while k < ds.insts.len && ok && !done;
+            ins = ds.insts[k];
+            op = ins.op;
+            if op == OP[#movq_gpr_xmm] {
+                g' = si(g, ins.dst, gi(x, ins.src, 0));
+            } else if op == OP[#movq_xmm_gpr] {
+                x' = si(x, ins.dst, gi(g, ins.src, 0));
+            } else if op == OP[#mov_rr] {
+                g' = si(g, ins.dst, gi(g, ins.src, 0));
+            } else if op == OP[#movsd_rr] {
+                x' = si(x, ins.dst, gi(x, ins.src, 0));
+            } else if op == OP[#ret] {
+                done' = true;
+            } else if op != OP[#nop] {
+                ok' = false;
+            };
+        };
+        (st.ok && st.done, gi(st.g, REG[#rax], 0), gi(st.x, 0, 0))
+    },
+};
+
+/// Test 1: Direct `IR[#call]` to `s1_f64_to_bits` & `s1_f64_from_bits` emits 0 relocs and exact
+/// `66 48 0f 7e c0` (`movq %xmm0, %rax`) / `66 48 0f 6e c7` (`movq %rdi, %xmm0`) bytes passing `mop_verify`.
+local test_direct_call_movq_opcodes_and_zero_relocs() -> bool {
+    (f_to, ex_to, sym_to) = build_direct_to_bits_ir(false, false);
+    (f_fr, ex_fr, sym_fr) = build_direct_from_bits_ir(false, false);
+    (o_to, s_to) = optimize_f64_mem_fn(f_to, ex_to, 0);
+    (o_fr, s_fr) = optimize_f64_mem_fn(f_fr, ex_fr, 0);
+    r0t = collect_ir_reloc_syms(f_to);
+    r0f = collect_ir_reloc_syms(f_fr);
+    (ok1t, c1t, r1t) = emit_and_verify_movq_x64(o_to);
+    (ok1f, c1f, r1f) = emit_and_verify_movq_x64(o_fr);
+    to_ok = ok_ir(o_to)
+        && s_to.to_bits_rewritten == 1
+        && count_ir_op(o_to, IR[#call]) == 0
+        && count_ir_op(o_to, IR[#f64_to_bits]) == 1
+        && has_reloc_sym(r0t, sym_to)
+        && ok1t
+        && r1t.len == 0
+        && c1t.len == 6
+        && count_x64_op(c1t, OP[#movq_gpr_xmm]) == 1
+        && has_bytes4(c1t, B62[#p66], B62[#rex_w], B62[#esc_0f], B62[#opc_to_gpr]);
+    fr_ok = ok_ir(o_fr)
+        && s_fr.from_bits_rewritten == 1
+        && count_ir_op(o_fr, IR[#call]) == 0
+        && count_ir_op(o_fr, IR[#f64_from_bits]) == 1
+        && has_reloc_sym(r0f, sym_fr)
+        && ok1f
+        && r1f.len == 0
+        && c1f.len == 6
+        && count_x64_op(c1f, OP[#movq_xmm_gpr]) == 1
+        && has_bytes4(c1f, B62[#p66], B62[#rex_w], B62[#esc_0f], B62[#opc_to_xmm]);
+    to_ok && fr_ok
+}
+
+/// Test 2: Direct `IR[#tail_call]` (`rt_ad_dual` / `s1_gap_f64_pow` / `s1_tail_ad_core_abi` pattern) emits 0
+/// `s1_f64_*` relocs and exact `66 48 0f 7e` / `66 48 0f 6e` (`movq`) opcodes across multi-block CFGs.
+local test_tail_call_movq_opcodes_and_multiblock() -> bool {
+    (t_to, ex_to, _) = build_direct_to_bits_ir(false, true);
+    (t_fr, ex_fr, _) = build_direct_from_bits_ir(false, true);
+    (ot, st) = optimize_f64_mem_fn(t_to, ex_to, 0);
+    (of, sf) = optimize_f64_mem_fn(t_fr, ex_fr, 0);
+    (okt, ct, rt) = emit_and_verify_movq_x64(ot);
+    (okf, cf, rf) = emit_and_verify_movq_x64(of);
+    // Multi-block `tad_call1_f64` shape: `if fn_ptr == 0 then 0.0 else tail_call s1_f64_from_bits(c1(...))`.
+    (e0, s_to) = ext_pool_intern(ext_pool_new(), 0, "s1_f64_to_bits");
+    (e1, s_fr) = ext_pool_intern(e0, 0, "s1_f64_from_bits");
+    (e2, s_c1) = ext_pool_intern(e1, 0, "s1_tail_clo_call1");
+    (b0, p_fn) = irb_param(irb_new(false), 0, 0);
+    (b1, p_x) = irb_emit(b0, IR[#param], TY[#f64], 0, 0, 0, 0, 0);
+    (b2, br) = irb_emit_br_placeholder(b1, p_fn, 1);
+    (b3, _tb) = irb_open_block(b2);
+    (b4, xb) = emit_call(b3, TY[#i64], s_to, [p_x]);
+    (b5, rv) = emit_call(b4, TY[#i64], s_c1, [p_fn, xb]);
+    (b6, _) = emit_tcall(b5, s_fr, [rv]);
+    (b7, eb) = irb_open_block(irb_close_block(b6));
+    (b8, z0) = irb_emit(b7, IR[#const_f64], TY[#f64], 0, 0, 0, 0, 0);
+    (b9, _) = irb_emit(b8, IR[#ret], TY[#i64], z0, 0, 0, 0, 0);
+    mb_ir = irb_finish(irb_patch_br_else(irb_close_block(b9), br, eb));
+    (omb, smb) = optimize_f64_mem_fn(mb_ir, e2, 0);
+    (okm, cm, rm) = emit_and_verify_movq_x64(omb);
+    t_ok = ok_ir(ot)
+        && st.to_bits_rewritten == 1
+        && count_ir_op(ot, IR[#tail_call]) == 0
+        && okt
+        && rt.len == 0
+        && has_bytes4(ct, B62[#p66], B62[#rex_w], B62[#esc_0f], B62[#opc_to_gpr]);
+    f_ok = ok_ir(of)
+        && sf.from_bits_rewritten == 1
+        && count_ir_op(of, IR[#tail_call]) == 0
+        && okf
+        && rf.len == 0
+        && has_bytes4(cf, B62[#p66], B62[#rex_w], B62[#esc_0f], B62[#opc_to_xmm]);
+    m_ok = ok_ir(mb_ir)
+        && ok_ir(omb)
+        && smb.to_bits_rewritten == 1
+        && smb.from_bits_rewritten == 1
+        && count_ir_op(omb, IR[#tail_call]) == 0
+        && count_ir_op(omb, IR[#call]) == 1
+        && okm
+        && rm.len == 1
+        && !has_reloc_sym(rm, s_to)
+        && !has_reloc_sym(rm, s_fr)
+        && has_reloc_sym(rm, s_c1)
+        && count_x64_op(cm, OP[#movq_gpr_xmm]) == 1
+        && count_x64_op(cm, OP[#movq_xmm_gpr]) == 1;
+    t_ok && f_ok && m_ok
+}
+
+/// Test 3 (`H-HURWITZ-STANDALONE-F64-BITS`): Standalone 8-param `qmul` with 32 `s1_f64_from_bits` + 4
+/// `s1_f64_to_bits` calls and zero workspace callers lowers to 0 calls, 0 relocs, and `mop_verify` PASS.
+local test_hurwitz_qmul_32_from_bits_zero_relocs() -> bool {
+    (e0, s_fr) = ext_pool_intern(ext_pool_new(), 1, "s1_f64_from_bits");
+    (e1, s_to) = ext_pool_intern(e0, 1, "s1_f64_to_bits");
+    p_st = loop k {
+        initial .b = irb_new(false);
+        initial .ps: [int] = [];
+        while k < 8;
+        (b1, pv) = irb_param(b, k, 0);
+        (b', ps') = (b1, ps.push(pv));
+    };
+    r_st = loop k {
+        initial .b = p_st.b;
+        initial .acc = -1;
+        while k < 32;
+        (b1, fv) = emit_call(b, TY[#f64], s_fr, [gi(p_st.ps, bitAnd(k, 7), 0)]);
+        (b2, na) = if acc < 0 then (b1, fv) else irb_emit(b1, IR[#fadd], TY[#f64], acc, fv, 0, 0, 0);
+        (b', acc') = (b2, na);
+    };
+    t_st = loop k {
+        initial .b = r_st.b;
+        initial .sum = -1;
+        while k < 4;
+        (b1, bv) = emit_call(b, TY[#i64], s_to, [r_st.acc]);
+        (b2, ns) = if sum < 0 then (b1, bv) else irb_emit(b1, IR[#add], TY[#i64], sum, bv, 0, 0, 0);
+        (b', sum') = (b2, ns);
+    };
+    (bf, _) = irb_emit(t_st.b, IR[#ret], TY[#i64], t_st.sum, 0, 0, 0, 0);
+    qmul_ir = irb_finish(irb_close_block(bf));
+    (outs, ws) = optimize_f64_mem_workspace([qmul_ir], e1, 1);
+    if outs.len != 1 { false } else {
+        (ok, code, rsyms) = emit_and_verify_movq_x64(outs[0]);
+        ok_ir(outs[0])
+            && ws.from_bits_rewritten == 32
+            && ws.to_bits_rewritten == 4
+            && count_ir_op(outs[0], IR[#call]) == 0
+            && count_ir_op(outs[0], IR[#f64_from_bits]) == 32
+            && count_ir_op(outs[0], IR[#f64_to_bits]) == 4
+            && ok
+            && rsyms.len == 0
+            && count_x64_op(code, OP[#movq_xmm_gpr]) == 32
+            && count_x64_op(code, OP[#movq_gpr_xmm]) == 4
+    }
+}
+
+/// Test 4: Bit-exact preservation of `+0.0`, `-0.0` (`0x8000000000000000`), `1.0`, `-1.0`, `+Inf`, `-Inf`,
+/// canonical quiet NaN, positive/negative quiet NaN payloads, and subnormals through emitted x64 `movq`.
+local test_bit_exact_ieee754_special_patterns() -> bool {
+    (f_to, ex_to, _) = build_direct_to_bits_ir(false, false);
+    (f_fr, ex_fr, _) = build_direct_from_bits_ir(false, false);
+    (ok_t, code_to, r_to) = emit_and_verify_movq_x64(optimize_f64_mem_fn(f_to, ex_to, 0)[0]);
+    (ok_f, code_fr, r_fr) = emit_and_verify_movq_x64(optimize_f64_mem_fn(f_fr, ex_fr, 0)[0]);
+    patterns = [
+        B62[#pos_zero],
+        neg_zero_bits(),
+        B62[#one],
+        B62[#neg_one],
+        B62[#pos_inf],
+        B62[#neg_inf],
+        B62[#qnan_canon],
+        B62[#qnan_pay1],
+        B62[#qnan_neg_pay],
+        B62[#sub_min],
+        B62[#sub_nmin],
+        B62[#sub_max],
+    ];
+    x64_ok = ok_t
+        && ok_f
+        && r_to.len == 0
+        && r_fr.len == 0
+        && loop i {
+            initial .ok = true;
+            while i < patterns.len && ok;
+            bits = gi(patterns, i, 0);
+            (ok1, _a1, x1) = exec_movq_x64(code_fr, bits, 0);
+            (ok2, a2, _x2) = exec_movq_x64(code_to, 0, x1);
+            ok' = ok1 && ok2 && x1 == bits && a2 == bits;
+        }.ok;
+    // Also verify IR round-trip cancellation preserves exact constant bits (`-0.0`, NaN payload, subnormal).
+    (e0, s_fr) = ext_pool_intern(ext_pool_new(), 0, "s1_f64_from_bits");
+    (e1, s_to) = ext_pool_intern(e0, 0, "s1_f64_to_bits");
+    rt_ok = loop i {
+        initial .ok = true;
+        while i < patterns.len && ok;
+        bits = gi(patterns, i, 0);
+        (b0, c0) = irb_const_i64(irb_new(false), bits);
+        (b1, fv) = emit_call(b0, TY[#f64], s_fr, [c0]);
+        (b2, bv) = emit_call(b1, TY[#i64], s_to, [fv]);
+        (b3, _) = irb_emit(b2, IR[#ret], TY[#i64], bv, 0, 0, 0, 0);
+        (opt, st) = optimize_f64_mem_fn(irb_finish(irb_close_block(b3)), e1, 0);
+        (cok, _cd, cr) = emit_and_verify_movq_x64(opt);
+        ok' = ok_ir(opt)
+            && st.roundtrips_cancelled == 1
+            && count_ir_op(opt, IR[#call]) == 0
+            && gi(opt.imm, 0, 123) == bits
+            && cok
+            && cr.len == 0;
+    }.ok;
+    x64_ok && rt_ok
+}
+
+/// Test 5 (Negative Controls): Function-pointer symbol addresses (`IR[#sym_addr_*]`) to `s1_f64_*` ABI
+/// exports stay intact, `@cryptosafe` functions stay skipped verbatim, and `s1_int_to_u64_bits` stays gated.
+local test_neg_fn_ptr_abi_cryptosafe_and_u64_bits() -> bool {
+    (e0, s_to) = ext_pool_intern(ext_pool_new(), 0, "s1_f64_to_bits");
+    (e1, s_fr) = ext_pool_intern(e0, 0, "s1_f64_from_bits");
+    (e2, s_u64) = ext_pool_intern(e1, 0, "s1_int_to_u64_bits");
+    (a0, p0) = irb_param(irb_new(false), 0, 0);
+    (a1, fp_to) = irb_emit(a0, IR[#sym_addr_pc32], TY[#i64], 0, 0, 0, s_to, 0);
+    (a2, fp_fr) = irb_emit(a1, IR[#sym_addr_abs64], TY[#i64], 0, 0, 0, s_fr, 0);
+    (a3, u_raw) = emit_call(a2, TY[#i64], s_u64, [p0]);
+    (a4, s1) = irb_emit(a3, IR[#xor], TY[#i64], fp_to, fp_fr, 0, 0, 0);
+    (a5, s2) = irb_emit(a4, IR[#xor], TY[#i64], s1, u_raw, 0, 0, 0);
+    (a6, _) = irb_emit(a5, IR[#ret], TY[#i64], s2, 0, 0, 0, 0);
+    (opt_a, st_a) = optimize_f64_mem_fn(irb_finish(irb_close_block(a6)), e2, 0);
+    ra = collect_ir_reloc_syms(opt_a);
+    fp_ok = ok_ir(opt_a)
+        && st_a.to_bits_rewritten == 0
+        && st_a.from_bits_rewritten == 0
+        && count_ir_op(opt_a, IR[#call]) == 1
+        && has_reloc_sym(ra, s_to)
+        && has_reloc_sym(ra, s_fr)
+        && has_reloc_sym(ra, s_u64);
+    (cs_to, ex_cs, _) = build_direct_to_bits_ir(true, false);
+    (opt_cs, st_cs) = optimize_f64_mem_fn(cs_to, ex_cs, 0);
+    cs_ok = ok_ir(opt_cs)
+        && st_cs.fns_skipped_cryptosafe == 1
+        && st_cs.to_bits_rewritten == 0
+        && count_ir_op(opt_cs, IR[#call]) == 1;
+    fp_ok && cs_ok
+}
+
+/// Native RTG entrypoint returning `0` iff all 5 `agy62l` suites pass.
+main() -> int = (if test_direct_call_movq_opcodes_and_zero_relocs() then 0 else 1)
+    + (if test_tail_call_movq_opcodes_and_multiblock() then 0 else 2)
+    + (if test_hurwitz_qmul_32_from_bits_zero_relocs() then 0 else 4)
+    + (if test_bit_exact_ieee754_special_patterns() then 0 else 8)
+    + (if test_neg_fn_ptr_abi_cryptosafe_and_u64_bits() then 0 else 16);
