@@ -3946,9 +3946,10 @@ if [ "$EXPLICIT_ZERO_C_SHIM" -eq 1 ]; then
       *) eff_zero_target="$(uname -m)-$(uname -s | tr '[:upper:]' '[:lower:]')" ;;
     esac
   fi
-  if [ "$eff_zero_target" != "x86_64-linux" ]; then
-    die "--zero-c-shim pure-Zed runtime units currently support x86_64-linux only, refusing target: ${eff_zero_target}"
-  fi
+  case "$eff_zero_target" in
+    x86_64-linux|aarch64-linux|riscv64-linux|x86_64-macos|aarch64-macos|x86_64-windows|aarch64-windows) ;;
+    *) die "--zero-c-shim pure-Zed runtime units support native ELF/Mach-O/PE targets only, refusing target: ${eff_zero_target}" ;;
+  esac
 elif [ "$MODE_RUN_TESTS" -eq 1 ] || [ "$MODE_RUN_RTG" -eq 1 ] || [ "$MODE_CHECK_T224_PROBES" -eq 1 ]; then
   # Default cleanly to pure-Zed Zero-C-Shim (libzed_rt_pure.a + zed_start.o) on x86_64-linux
   # unless the caller explicitly opted into legacy/mock C shims (--legacy-c-shim/--rt-shim/--main-shim/--cc).

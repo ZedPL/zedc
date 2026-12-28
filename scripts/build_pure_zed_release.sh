@@ -44,6 +44,8 @@ UNIFIED_PURE_RT_BUILDER="$REPO_ROOT/scripts/build_and_test_unified_libzed_rt_pur
 PURE_RT_GAP_DIR="$REPO_ROOT/zed/prelude/rt_exports_s1_gap"
 PURE_RT_ECS_DIR="$REPO_ROOT/zed/prelude/rt_exports_s1_ecs"
 PURE_RT_TAIL_DIR="$REPO_ROOT/zed/prelude/rt_exports_s1_tail"
+PURE_RT_OS_DIR="$REPO_ROOT/zed/prelude/rt_exports_s1_os"
+CROSS_RT_OBJ_EMITTER="$REPO_ROOT/scripts/emit_cross_target_rt_objs.py"
 DEFAULT_BOOTSTRAP_TAG="v0.9.0"
 
 CANONICAL_BACKEND_DYLIB_STEMS=(
@@ -705,7 +707,7 @@ verify_probe_object_abi() {
   local target_id="${2:-$(detect_host_target_id)}"
   [ -s "$obj_path" ] || return 1
 
-  local magic="" etype=""
+  local magic="" etype="" emach=""
   if command -v od >/dev/null 2>&1; then
     magic="$(od -An -tx1 -N4 "$obj_path" | tr -d ' \t\r\n' | tr '[:upper:]' '[:lower:]')"
   fi
@@ -715,6 +717,12 @@ verify_probe_object_abi() {
         [ "$magic" = "7f454c46" ] || return 1
         etype="$(od -An -tx1 -j16 -N2 "$obj_path" | tr -d ' \t\r\n' | tr '[:upper:]' '[:lower:]')"
         [ "$etype" = "0100" ] || return 1
+        emach="$(od -An -tx1 -j18 -N2 "$obj_path" | tr -d ' \t\r\n' | tr '[:upper:]' '[:lower:]')"
+        case "$target_id" in
+          x86_64-linux)  [ "$emach" = "3e00" ] || return 1 ;;
+          aarch64-linux) [ "$emach" = "b700" ] || return 1 ;;
+          riscv64-linux) [ "$emach" = "f300" ] || return 1 ;;
+        esac
         ;;
       *-macos)
         case "$magic" in
@@ -737,8 +745,14 @@ verify_probe_object_abi() {
     esac
   fi
 
-  if command -v nm >/dev/null 2>&1; then
-    nm -g "$obj_path" 2>/dev/null | awk '
+  local nm_bin=""
+  if command -v llvm-nm >/dev/null 2>&1; then
+    nm_bin="llvm-nm"
+  elif command -v nm >/dev/null 2>&1; then
+    nm_bin="nm"
+  fi
+  if [ -n "$nm_bin" ]; then
+    "$nm_bin" -g "$obj_path" 2>/dev/null | awk '
       NF >= 3 && ($2 == "T" || $2 == "t") && ($3 == "zed_main" || $3 == "_zed_main") { found = 1 }
       END { exit(found ? 0 : 1) }
     ' || return 1
@@ -764,13 +778,19 @@ detect_emit_obj_mode() {
   probe_obj="$probe_dir/probe.o"
   printf 'main() -> int = 0;\n' > "$probe_src"
 
-  local -a emit_args=() build_args=()
+  local -a emit_args=() build_args=() build_tgt_args=() direct_isa_args=()
+  local direct_isa_mode=""
   if [ "$eff_target" = "$host_tgt" ] && [ "$eff_target" = "x86_64-linux" ]; then
     emit_args=(emit-obj "$probe_src" "$probe_obj")
     build_args=(build --emit-obj "$probe_src" -o "$probe_obj")
   else
     emit_args=(emit-obj --target "$eff_target" "$probe_src" "$probe_obj")
     build_args=(build --emit-obj --target "$eff_target" "$probe_src" -o "$probe_obj")
+    build_tgt_args=(build --target "$eff_target" "$probe_src" -o "$probe_obj")
+    case "$eff_target" in
+      aarch64-linux) direct_isa_mode="emit-arm64";   direct_isa_args=(emit-arm64 "$probe_src" "$probe_obj") ;;
+      riscv64-linux) direct_isa_mode="emit-riscv64"; direct_isa_args=(emit-riscv64 "$probe_src" "$probe_obj") ;;
+    esac
   fi
 
   if "$compiler_bin" "${emit_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
@@ -786,6 +806,28 @@ detect_emit_obj_mode() {
     if "$compiler_bin" "${build_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
       if verify_probe_object_abi "$probe_obj" "$eff_target"; then
         mode="build-emit-obj"
+      else
+        abi_mismatch=1
+      fi
+    fi
+  fi
+
+  if [ -z "$mode" ] && [ "${#build_tgt_args[@]}" -gt 0 ]; then
+    rm -f "$probe_obj"
+    if "$compiler_bin" "${build_tgt_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
+      if verify_probe_object_abi "$probe_obj" "$eff_target"; then
+        mode="build-target-obj"
+      else
+        abi_mismatch=1
+      fi
+    fi
+  fi
+
+  if [ -z "$mode" ] && [ -n "$direct_isa_mode" ]; then
+    rm -f "$probe_obj"
+    if "$compiler_bin" "${direct_isa_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
+      if verify_probe_object_abi "$probe_obj" "$eff_target"; then
+        mode="$direct_isa_mode"
       else
         abi_mismatch=1
       fi
@@ -965,39 +1007,209 @@ os.replace(tmp_path, macho_path)
 PY
 }
 
+is_supported_zero_c_shim_target() {
+  case "${1:-}" in
+    x86_64-linux|aarch64-linux|riscv64-linux|x86_64-macos|aarch64-macos|x86_64-windows|aarch64-windows)
+      return 0 ;;
+    *)
+      return 1 ;;
+  esac
+}
+
 verify_zero_c_shim_release_elf() {
   local exe_path="$1"
+  local target_id="${2:-x86_64-linux}"
   [ -s "$exe_path" ] || die "missing linked release binary for Zero-C-Shim audit: ${exe_path}"
-  if command -v readelf >/dev/null 2>&1; then
-    local dyn phdrs
-    dyn="$(readelf -d "$exe_path" 2>&1 || true)"
+  local readelf_bin="" nm_bin=""
+  if command -v llvm-readelf >/dev/null 2>&1; then
+    readelf_bin="llvm-readelf"
+  elif command -v readelf >/dev/null 2>&1; then
+    readelf_bin="readelf"
+  fi
+  if command -v llvm-nm >/dev/null 2>&1; then
+    nm_bin="llvm-nm"
+  elif command -v nm >/dev/null 2>&1; then
+    nm_bin="nm"
+  fi
+  if [ -n "$readelf_bin" ]; then
+    local hdr dyn phdrs
+    hdr="$("$readelf_bin" -h "$exe_path" 2>&1 || true)"
+    case "$target_id" in
+      x86_64-linux)  printf '%s\n' "$hdr" | grep -Eq 'X86-64|AMD x86-64' || die "Zero-C-Shim ELF ${exe_path} wrong machine for ${target_id}" ;;
+      aarch64-linux) printf '%s\n' "$hdr" | grep -Eq 'AArch64' || die "Zero-C-Shim ELF ${exe_path} wrong machine for ${target_id}" ;;
+      riscv64-linux) printf '%s\n' "$hdr" | grep -Eq 'RISC-V' || die "Zero-C-Shim ELF ${exe_path} wrong machine for ${target_id}" ;;
+    esac
+    dyn="$("$readelf_bin" -d "$exe_path" 2>&1 || true)"
     if printf '%s\n' "$dyn" | grep -Fq "NEEDED"; then
       die "Zero-C-Shim release binary ${exe_path} has forbidden dynamic NEEDED dependencies"
     fi
-    phdrs="$(readelf -l "$exe_path" 2>&1 || true)"
+    phdrs="$("$readelf_bin" -l "$exe_path" 2>&1 || true)"
     if printf '%s\n' "$phdrs" | grep -Eq 'INTERP|DYNAMIC'; then
       die "Zero-C-Shim release binary ${exe_path} has forbidden PT_INTERP/PT_DYNAMIC"
     fi
   fi
-  if command -v nm >/dev/null 2>&1; then
+  if [ -n "$nm_bin" ]; then
     local undefs bad_syms
-    undefs="$(nm -u "$exe_path" 2>/dev/null || true)"
+    undefs="$("$nm_bin" -u "$exe_path" 2>/dev/null || true)"
     if [ -n "$undefs" ]; then
       die "Zero-C-Shim release binary ${exe_path} has unresolved undefined symbols"
     fi
-    bad_syms="$(nm "$exe_path" 2>/dev/null | awk '{print $NF}' | grep -E '(^|_)(rt_shim|mcp_tty_bridge|main_shim)($|_)|^__libc_start_main$' || true)"
+    bad_syms="$("$nm_bin" "$exe_path" 2>/dev/null | awk '{print $NF}' | grep -E '(^|_)(rt_shim|mcp_tty_bridge|main_shim)($|_)|^__libc_start_main$' || true)"
     if [ -n "$bad_syms" ]; then
       die "Zero-C-Shim release binary ${exe_path} linked forbidden legacy C-shim/libc symbol(s): ${bad_syms}"
     fi
   fi
 }
 
+verify_zero_c_shim_release_macho() {
+  local exe_path="$1"
+  local target_id="$2"
+  [ -s "$exe_path" ] || die "missing linked macOS Zero-C-Shim binary for audit: ${exe_path}"
+  python3 - "$exe_path" "$target_id" <<'PY'
+import struct, sys
+from pathlib import Path
+
+exe_path, target_id = Path(sys.argv[1]), sys.argv[2]
+raw = exe_path.read_bytes()
+if len(raw) < 32:
+    sys.exit(f"Mach-O 64 binary too small: {exe_path}")
+magic, cputype, _sub, filetype, ncmds, sizeofcmds, _flags, _res = struct.unpack_from("<IIIIIIII", raw, 0)
+if magic != 0xFEEDFACF or filetype != 2:
+    sys.exit(f"{exe_path}: expected Mach-O 64 MH_EXECUTE (magic={magic:#x}, filetype={filetype})")
+want_cpu = 0x01000007 if target_id == "x86_64-macos" else 0x0100000C
+if cputype != want_cpu:
+    sys.exit(f"{exe_path}: cputype mismatch for {target_id} (got {cputype:#x}, want {want_cpu:#x})")
+
+off = 32
+end_cmds = 32 + sizeofcmds
+dylibs = []
+has_main = False
+cs_off = cs_sz = 0
+for _ in range(ncmds):
+    if off + 8 > end_cmds:
+        break
+    cmd, csz = struct.unpack_from("<II", raw, off)
+    if csz < 8 or off + csz > end_cmds:
+        break
+    if cmd == 0x80000028:  # LC_MAIN
+        has_main = True
+    elif cmd == 0x0C and csz >= 24:  # LC_LOAD_DYLIB
+        name_off = struct.unpack_from("<I", raw, off + 8)[0]
+        if name_off < csz:
+            nm = raw[off + name_off : off + csz].split(b"\x00", 1)[0].decode("utf-8", "replace")
+            dylibs.append(nm)
+    elif cmd == 0x1D and csz >= 16:  # LC_CODE_SIGNATURE
+        cs_off, cs_sz = struct.unpack_from("<II", raw, off + 8)
+    off += csz
+
+if not has_main:
+    sys.exit(f"{exe_path}: missing LC_MAIN load command")
+if dylibs != ["/usr/lib/libSystem.B.dylib"]:
+    sys.exit(f"{exe_path}: Zero-C-Shim macOS binary must link ONLY /usr/lib/libSystem.B.dylib (got: {dylibs})")
+if cs_off <= 0 or cs_sz <= 0 or cs_off + cs_sz > len(raw):
+    sys.exit(f"{exe_path}: missing valid LC_CODE_SIGNATURE (Hardened Runtime JIT)")
+sig = raw[cs_off : cs_off + cs_sz]
+if b"com.apple.security.cs.allow-jit" not in sig:
+    sys.exit(f"{exe_path}: LC_CODE_SIGNATURE missing com.apple.security.cs.allow-jit entitlement")
+# Verify CS_ADHOC (0x2) & CS_RUNTIME (0x10000) inside CodeDirectory blob
+cd_pos = sig.find(b"\xfa\xde\x0c\x02")
+if cd_pos < 0 or cd_pos + 16 > len(sig):
+    sys.exit(f"{exe_path}: LC_CODE_SIGNATURE missing CodeDirectory (0xFADE0C02)")
+cs_flags = struct.unpack_from(">I", sig, cd_pos + 12)[0]
+if (cs_flags & 0x00010002) != 0x00010002:
+    sys.exit(f"{exe_path}: CodeDirectory missing CS_ADHOC|CS_RUNTIME flags (got {cs_flags:#x})")
+for bad in (b"rt_shim", b"main_shim", b"mcp_tty_bridge"):
+    if bad in raw:
+        sys.exit(f"{exe_path}: forbidden C-shim marker {bad!r} found in macOS binary")
+PY
+}
+
+verify_zero_c_shim_release_pe() {
+  local exe_path="$1"
+  local target_id="$2"
+  [ -s "$exe_path" ] || die "missing linked Windows Zero-C-Shim PE binary for audit: ${exe_path}"
+  python3 - "$exe_path" "$target_id" <<'PY'
+import struct, sys
+from pathlib import Path
+
+exe_path, target_id = Path(sys.argv[1]), sys.argv[2]
+raw = exe_path.read_bytes()
+if len(raw) < 0x100 or raw[:2] != b"MZ":
+    sys.exit(f"{exe_path}: invalid PE DOS magic")
+pe_off = struct.unpack_from("<I", raw, 0x3C)[0]
+if pe_off + 24 > len(raw) or raw[pe_off : pe_off + 4] != b"PE\x00\x00":
+    sys.exit(f"{exe_path}: missing PE signature")
+machine, nsect, _ts, _sp, _ns, opt_sz, _chars = struct.unpack_from("<HHIIIHH", raw, pe_off + 4)
+want_mach = 0x8664 if target_id == "x86_64-windows" else 0xAA64
+if machine != want_mach:
+    sys.exit(f"{exe_path}: PE machine mismatch for {target_id} (got {machine:#x}, want {want_mach:#x})")
+opt_off = pe_off + 24
+opt_magic = struct.unpack_from("<H", raw, opt_off)[0]
+if opt_magic != 0x020B:
+    sys.exit(f"{exe_path}: expected PE32+ (0x020B), got {opt_magic:#x}")
+imp_rva, imp_sz = struct.unpack_from("<II", raw, opt_off + 112 + 8)
+sect_off = opt_off + opt_sz
+sects = []
+for i in range(nsect):
+    so = sect_off + i * 40
+    vsz, vrva, rsz, rptr = struct.unpack_from("<IIII", raw, so + 8)
+    sects.append((vrva, max(vsz, rsz), rptr))
+
+def rva_to_off(rva: int) -> int:
+    for vrva, span, rptr in sects:
+        if vrva <= rva < vrva + span:
+            return rptr + (rva - vrva)
+    return -1
+
+allowed_dlls = {"kernel32.dll", "ws2_32.dll", "bcrypt.dll"}
+dlls = []
+if imp_rva and imp_sz:
+    ioff = rva_to_off(imp_rva)
+    while ioff >= 0 and ioff + 20 <= len(raw):
+        orig_ft, ts, fwd, name_rva, ft = struct.unpack_from("<IIIII", raw, ioff)
+        if orig_ft == 0 and name_rva == 0 and ft == 0:
+            break
+        noff = rva_to_off(name_rva)
+        if noff >= 0:
+            dll = raw[noff : raw.find(b"\x00", noff)].decode("ascii", "replace").lower()
+            dlls.append(dll)
+        ioff += 20
+
+if not dlls or "kernel32.dll" not in dlls:
+    sys.exit(f"{exe_path}: PE32+ import table missing kernel32.dll (got: {dlls})")
+bad_dlls = [d for d in dlls if d not in allowed_dlls]
+if bad_dlls:
+    sys.exit(f"{exe_path}: PE32+ binary imports forbidden non-Zero-C-Shim DLL(s): {bad_dlls} (allowed: {sorted(allowed_dlls)})")
+for bad in (b"msvcrt", b"ucrtbase", b"vcruntime", b"api-ms-win-crt", b"rt_shim", b"main_shim"):
+    if bad in raw.lower():
+        sys.exit(f"{exe_path}: forbidden CRT/C-shim marker {bad!r} in PE32+ binary")
+PY
+}
+
 is_forbidden_zero_c_shim_token() {
   local raw="${1:-}"
+  local target_id="${2:-}"
   local norm base
   [ -n "$raw" ] || return 0
   norm="$(printf '%s' "$raw" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')"
   base="$(basename "$norm")"
+  # Target-aware OS system library allowlist (ZERO C compiler / ZERO C shims / ZERO CRT):
+  # macOS links directly against Apple's /usr/lib/libSystem.B.dylib;
+  # Windows links directly against kernel32.lib / ws2_32.lib / bcrypt.lib.
+  case "$target_id" in
+    x86_64-macos|aarch64-macos)
+      case "$norm" in
+        -lsystem|*/libsystem.b.dylib|*/libsystem.b.tbd|libsystem.b.dylib|libsystem.b.tbd)
+          return 1 ;;
+      esac
+      ;;
+    x86_64-windows|aarch64-windows)
+      case "$base" in
+        kernel32.lib|ws2_32.lib|bcrypt.lib)
+          return 1 ;;
+      esac
+      ;;
+  esac
   # P84(1): Match linker flags only on tokens starting with '-', and forbidden names on basename only
   # so a valid build directory like `/work/x-libc/` never rejects clean inputs.
   case "$norm" in
@@ -1005,9 +1217,9 @@ is_forbidden_zero_c_shim_token() {
       return 0 ;;
   esac
   case "$base" in
-    *rt_shim*|*mcp_tty_bridge*|*main_shim*|*zed-entry.c*|*libc.so*|*libc.a*|*libcmt*)
+    *rt_shim*|*mcp_tty_bridge*|*main_shim*|*zed-entry.c*|*libc.so*|*libc.a*|*libcmt*|*msvcrt*|*ucrtbase*|*vcruntime*|*api-ms-win-crt*)
       return 0 ;;
-    *.c|*.h|cc|gcc|clang|c++|g++|clang++|tcc|crt0.o|crt1.o|scrt1.o|rcrt1.o|gcrt1.o|crti.o|crtn.o|crtbegin.o|crtend.o|libc.a|libc.so|libc.so.6|libcmt.lib)
+    *.c|*.h|cc|gcc|clang|c++|g++|clang++|tcc|cl.exe|crt0.o|crt1.o|scrt1.o|rcrt1.o|gcrt1.o|crti.o|crtn.o|crtbegin.o|crtend.o|libc.a|libc.so|libc.so.6|libcmt.lib)
       return 0 ;;
   esac
   return 1
@@ -1031,27 +1243,66 @@ assert_not_bin_lib_prefix() {
 
 pick_zero_c_shim_linker() {
   local override="${1:-${ZED_LD:-}}"
+  local target_id="${2:-x86_64-linux}"
   local cand base
   if [ -n "$override" ]; then
-    if is_forbidden_zero_c_shim_token "$override"; then
-      die "--zero-c-shim forbids C compiler / C-shim linker '${override}' (requires ld.lld or ld)"
+    if is_forbidden_zero_c_shim_token "$override" "$target_id"; then
+      die "--zero-c-shim forbids C compiler / C-shim linker '${override}' for ${target_id}"
     fi
     base="$(basename "$(printf '%s' "$override" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')")"
-    case "$base" in
-      ld.lld|ld|ld.bfd|ld.lld-*) ;;
-      *) die "--zero-c-shim requires ld.lld or ld, refusing '${override}'" ;;
+    case "$target_id" in
+      x86_64-macos|aarch64-macos)
+        case "$base" in
+          ld64.lld|ld64.lld-*|ld) ;;
+          *) die "--zero-c-shim for ${target_id} requires ld64.lld or ld, refusing '${override}'" ;;
+        esac
+        ;;
+      x86_64-windows|aarch64-windows)
+        case "$base" in
+          lld-link|lld-link.exe|lld-link-*|link.exe|link) ;;
+          *) die "--zero-c-shim for ${target_id} requires lld-link or link.exe, refusing '${override}'" ;;
+        esac
+        ;;
+      *)
+        case "$base" in
+          ld.lld|ld|ld.bfd|ld.lld-*) ;;
+          *) die "--zero-c-shim requires ld.lld or ld, refusing '${override}'" ;;
+        esac
+        ;;
     esac
     command -v "$override" >/dev/null 2>&1 || die "--zero-c-shim linker not found on PATH: ${override}"
     printf '%s\n' "$override"
     return 0
   fi
-  for cand in ld.lld ld; do
-    if command -v "$cand" >/dev/null 2>&1; then
-      printf '%s\n' "$cand"
-      return 0
-    fi
-  done
-  die "no pure static ELF linker (ld.lld or ld) found on PATH for --zero-c-shim"
+  case "$target_id" in
+    x86_64-macos|aarch64-macos)
+      for cand in ld64.lld ld; do
+        if command -v "$cand" >/dev/null 2>&1; then
+          printf '%s\n' "$cand"
+          return 0
+        fi
+      done
+      die "no pure Mach-O linker (ld64.lld or ld) found on PATH for --zero-c-shim (${target_id})"
+      ;;
+    x86_64-windows|aarch64-windows)
+      for cand in lld-link lld-link.exe link.exe; do
+        if command -v "$cand" >/dev/null 2>&1; then
+          printf '%s\n' "$cand"
+          return 0
+        fi
+      done
+      die "no pure PE32+ linker (lld-link or link.exe) found on PATH for --zero-c-shim (${target_id})"
+      ;;
+    *)
+      for cand in ld.lld ld; do
+        if command -v "$cand" >/dev/null 2>&1; then
+          printf '%s\n' "$cand"
+          return 0
+        fi
+      done
+      die "no pure static ELF linker (ld.lld or ld) found on PATH for --zero-c-shim"
+      ;;
+  esac
 }
 
 pick_pure_rt_compiler() {
@@ -1085,31 +1336,62 @@ pick_pure_rt_compiler() {
 audit_pure_rt_archive_and_start() {
   local archive_a="$1"
   local start_o="$2"
-  if is_forbidden_zero_c_shim_token "$archive_a"; then
+  local target_id="${3:-x86_64-linux}"
+  local tier0_only="${4:-0}"
+  if is_forbidden_zero_c_shim_token "$archive_a" "$target_id"; then
     die "--zero-c-shim forbids C-shim/libc archive path: ${archive_a}"
   fi
-  if is_forbidden_zero_c_shim_token "$start_o"; then
+  if is_forbidden_zero_c_shim_token "$start_o" "$target_id"; then
     die "--zero-c-shim forbids C-shim/CRT startup object path: ${start_o}"
   fi
   [ -s "$archive_a" ] || die "missing or empty pure-Zed runtime archive: ${archive_a}"
   [ -s "$start_o" ] || die "missing or empty pure-Zed startup object: ${start_o}"
   command -v python3 >/dev/null 2>&1 || die "python3 is required to audit pure-Zed runtime archive"
-  python3 - "$archive_a" "$start_o" <<'PY'
-import subprocess, sys
+  python3 - "$archive_a" "$start_o" "$target_id" "$tier0_only" <<'PY'
+import shutil, struct, subprocess, sys
 from pathlib import Path
 
 archive_a = Path(sys.argv[1])
 start_o = Path(sys.argv[2])
+target_id = sys.argv[3]
+tier0_only = sys.argv[4] == "1"
+
+ar_bin = shutil.which("llvm-ar") or shutil.which("ar")
+nm_bin = shutil.which("llvm-nm") or shutil.which("nm")
+readelf_bin = shutil.which("llvm-readelf") or shutil.which("readelf")
+if not ar_bin or not nm_bin:
+    sys.exit("missing ar/llvm-ar or nm/llvm-nm for pure-Zed runtime audit")
 
 FORBIDDEN_SUBSTRS = (
     "rt_shim", "main_shim", "mcp_tty_bridge", "libc", "__libc_start_main",
-    "crt1", "scrt1", "glibc", "dlopen",
+    "crt1", "scrt1", "glibc", "msvcrt", "ucrtbase", "vcruntime", "api-ms-win-crt",
 )
-FORBIDDEN_EXACT = frozenset({
+FORBIDDEN_EXACT_ELF = frozenset({
     "malloc", "calloc", "realloc", "free", "printf", "fprintf",
-    "puts", "fopen", "fclose", "exit", "_exit", "abort", "main",
+    "puts", "fopen", "fclose", "exit", "_exit", "abort", "main", "dlopen",
+})
+FORBIDDEN_EXACT_NON_ELF = frozenset({
+    "malloc", "_malloc", "calloc", "_calloc", "realloc", "_realloc", "free", "_free",
+    "printf", "_printf", "fprintf", "_fprintf", "puts", "_puts", "fopen", "_fopen",
+    "fclose", "_fclose", "abort", "_abort",
 })
 PURE_PREDICATES = frozenset({"rt_kernel_ext_rtke_os_portable_raw__is_libc_crt"})
+MACOS_ALLOWED_LIBSYSTEM = frozenset({
+    "__exit", "_mmap", "_munmap", "_mprotect", "_write", "_read", "_open", "_close",
+    "_ioctl", "_clock_gettime", "_pthread_jit_write_protect_np", "___error", "_fstat",
+    "_stat", "_mkdir", "_unlink", "_rename", "_getcwd", "_fork", "_execve", "_waitpid",
+    "_getpid", "_nanosleep", "_fsync", "_readlink", "_chmod", "_dlopen", "_dlsym",
+    "_dlclose", "_dlerror",
+})
+WIN_ALLOWED_OS_IMPORTS = frozenset({
+    "ExitProcess", "VirtualAlloc", "VirtualFree", "VirtualProtect", "WriteFile", "ReadFile",
+    "GetStdHandle", "CreateFileA", "CloseHandle", "GetCurrentProcessId", "GetLastError",
+    "Sleep", "QueryPerformanceCounter", "QueryPerformanceFrequency", "GetCommandLineW",
+    "LoadLibraryA", "GetProcAddress", "FreeLibrary", "GetConsoleMode", "SetConsoleMode",
+    "GetConsoleScreenBufferInfo", "FlushFileBuffers", "GetCurrentDirectoryA",
+    "CreateDirectoryA", "DeleteFileA", "MoveFileExA", "WSAStartup", "WSACleanup", "socket",
+    "closesocket", "connect", "bind", "listen", "accept", "send", "recv", "BCryptGenRandom",
+})
 
 def run(cmd):
     p = subprocess.run(cmd, text=True, capture_output=True, check=False)
@@ -1119,20 +1401,56 @@ def run(cmd):
 
 if archive_a.read_bytes()[:8] != b"!<arch>\n":
     sys.exit(f"invalid archive magic in {archive_a}")
-members = [l.strip() for l in run(["ar", "t", str(archive_a)]).splitlines() if l.strip()]
+members = [l.strip() for l in run([ar_bin, "t", str(archive_a)]).splitlines() if l.strip()]
 if not members:
     sys.exit(f"empty pure-Zed archive: {archive_a}")
-if "Archive index:" not in run(["nm", "-s", str(archive_a)]):
+armap_out = run([nm_bin, "--print-armap", str(archive_a)])
+if "Archive map" not in armap_out and "Archive index:" not in armap_out:
     sys.exit(f"missing symbol index in {archive_a}")
 
-hdr = run(["readelf", "-h", str(start_o)])
-for tok in ("ELF64", "REL (Relocatable file)"):
-    if tok not in hdr:
-        sys.exit(f"{start_o}: invalid ELF64 relocatable header (missing {tok})")
+start_bytes = start_o.read_bytes()
+is_linux = target_id.endswith("-linux")
+is_macos = target_id.endswith("-macos")
+is_win = target_id.endswith("-windows")
+
+if is_linux:
+    if not readelf_bin:
+        sys.exit("readelf/llvm-readelf required to audit Linux ELF64 startup object")
+    hdr = run([readelf_bin, "-h", str(start_o)])
+    for tok in ("ELF64", "REL (Relocatable file)"):
+        if tok not in hdr:
+            sys.exit(f"{start_o}: invalid ELF64 relocatable header (missing {tok})")
+    if target_id == "aarch64-linux" and "AArch64" not in hdr:
+        sys.exit(f"{start_o}: expected AArch64 ELF64 header")
+    if target_id == "riscv64-linux":
+        if "RISC-V" not in hdr:
+            sys.exit(f"{start_o}: expected RISC-V ELF64 header")
+        eflags = struct.unpack_from("<I", start_bytes, 48)[0]
+        if (eflags & 0x6) != 0x4:
+            sys.exit(f"{start_o}: expected RISC-V double-float ABI e_flags=0x4 (got {eflags:#x})")
+    want_entry = "_start"
+elif is_macos:
+    if len(start_bytes) < 32:
+        sys.exit(f"{start_o}: Mach-O 64 startup object too small")
+    magic, cputype, _sub, ftype = struct.unpack_from("<IIII", start_bytes, 0)
+    want_cpu = 0x01000007 if target_id == "x86_64-macos" else 0x0100000C
+    if magic != 0xFEEDFACF or ftype != 1 or cputype != want_cpu:
+        sys.exit(f"{start_o}: invalid Mach-O 64 MH_OBJECT for {target_id} (magic={magic:#x}, cpu={cputype:#x}, type={ftype})")
+    want_entry = "_main"
+elif is_win:
+    if len(start_bytes) < 20:
+        sys.exit(f"{start_o}: COFF64 startup object too small")
+    mach = struct.unpack_from("<H", start_bytes, 0)[0]
+    want_mach = 0x8664 if target_id == "x86_64-windows" else 0xAA64
+    if mach != want_mach:
+        sys.exit(f"{start_o}: invalid COFF64 machine for {target_id} (got {mach:#x}, want {want_mach:#x})")
+    want_entry = "mainCRTStartup"
+else:
+    sys.exit(f"unsupported target for pure-Zed runtime audit: {target_id}")
 
 owners = {}
 cur = ""
-for line in run(["nm", "-g", "--defined-only", str(archive_a)]).splitlines():
+for line in run([nm_bin, "-g", "--defined-only", str(archive_a)]).splitlines():
     s = line.strip()
     if not s:
         continue
@@ -1140,7 +1458,7 @@ for line in run(["nm", "-g", "--defined-only", str(archive_a)]).splitlines():
         cur = s[:-1]
         continue
     parts = s.split()
-    if len(parts) >= 3 and parts[1] in {"T", "D", "R", "B", "W"}:
+    if len(parts) >= 3 and parts[1] in {"T", "D", "R", "B", "W", "S"}:
         owners.setdefault(parts[2], []).append(cur)
 
 dups = {k: v for k, v in owners.items() if len(v) > 1}
@@ -1148,12 +1466,12 @@ if dups:
     sys.exit(f"duplicate global definitions in {archive_a}: {dups}")
 
 start_defs = set()
-for line in run(["nm", "-g", "--defined-only", str(start_o)]).splitlines():
+for line in run([nm_bin, "-g", "--defined-only", str(start_o)]).splitlines():
     parts = line.split()
-    if len(parts) >= 3 and parts[1] in {"T", "D", "R", "B", "W"}:
+    if len(parts) >= 3 and parts[1] in {"T", "D", "R", "B", "W", "S"}:
         start_defs.add(parts[2])
-if "_start" not in start_defs:
-    sys.exit(f"{start_o}: missing required _start symbol")
+if want_entry not in start_defs:
+    sys.exit(f"{start_o}: missing required {want_entry} symbol")
 
 overlap = sorted(set(owners) & start_defs)
 if overlap:
@@ -1161,31 +1479,49 @@ if overlap:
 
 undefs = set()
 for p in (archive_a, start_o):
-    for line in run(["nm", "-u", str(p)]).splitlines():
+    for line in run([nm_bin, "-u", str(p)]).splitlines():
         parts = line.split()
         if len(parts) == 2 and parts[0] == "U":
             undefs.add(parts[1])
+        elif len(parts) == 1 and parts[0] != "U" and not parts[0].endswith(":"):
+            undefs.add(parts[0])
 
 all_syms = set(owners) | start_defs | undefs
+forb_exact = FORBIDDEN_EXACT_ELF if is_linux else FORBIDDEN_EXACT_NON_ELF
 bad = sorted(
     s for s in all_syms
     if s not in PURE_PREDICATES
-    and (s in FORBIDDEN_EXACT or any(tok in s.lower() for tok in FORBIDDEN_SUBSTRS))
+    and not (is_macos and s in MACOS_ALLOWED_LIBSYSTEM)
+    and (s in forb_exact or any(tok in s.lower() for tok in FORBIDDEN_SUBSTRS))
 )
 if bad:
-    sys.exit(f"forbidden C-shim/libc symbols found in pure-Zed runtime: {bad[:20]}")
+    sys.exit(f"forbidden C-shim/libc/CRT symbols found in pure-Zed runtime ({target_id}): {bad[:20]}")
 
-req = ("s1_init_argv", "s1_verify_live_zero", "g_s1_live_objects", "s1_int_return_main")
+pfx = "_" if is_macos else ""
+if tier0_only:
+    req = (f"{pfx}g_s1_live_objects", f"{pfx}g_s1_bigint_active", f"{pfx}s1_int_return_main", f"{pfx}__rt_syscall6")
+else:
+    req = (f"{pfx}s1_init_argv", f"{pfx}s1_verify_live_zero", f"{pfx}g_s1_live_objects", f"{pfx}s1_int_return_main")
 miss = [r for r in req if r not in owners]
 if miss:
-    sys.exit(f"{archive_a}: missing required pure-Zed runtime symbols: {miss}")
+    sys.exit(f"{archive_a}: missing required pure-Zed runtime symbols ({target_id}): {miss}")
 
-unresolved_internal = sorted((undefs - set(owners) - start_defs) - {"zed_main"})
+allowed_ext = {f"{pfx}zed_main"}
+if is_macos:
+    allowed_ext |= MACOS_ALLOWED_LIBSYSTEM
+elif is_win:
+    allowed_ext |= WIN_ALLOWED_OS_IMPORTS
+if tier0_only:
+    allowed_ext |= {f"{pfx}s1_init_argv", f"{pfx}s1_verify_live_zero"} | {
+        s for s in undefs if s.startswith(f"{pfx}rtu_bi_")
+    }
+
+unresolved_internal = sorted((undefs - set(owners) - start_defs) - allowed_ext)
 if unresolved_internal:
-    sys.exit(f"{archive_a}: unresolved internal runtime symbols: {unresolved_internal[:20]}")
+    sys.exit(f"{archive_a}: unresolved internal runtime symbols ({target_id}): {unresolved_internal[:20]}")
 
 print(
-    f"PURE_RT_AUDIT_OK: members={len(members)} globals={len(owners)} "
+    f"PURE_RT_AUDIT_OK: target={target_id} members={len(members)} globals={len(owners)} "
     f"archive_bytes={archive_a.stat().st_size} start_bytes={start_o.stat().st_size} "
     f"duplicates=0 forbidden_c_shim_syms=0 unresolved_internal=0"
 )
@@ -1195,28 +1531,41 @@ PY
 check_zero_c_shim_precompile_symbols() {
   local archive_a="$1"
   local start_o="$2"
-  shift 2
+  local target_id="x86_64-linux"
+  if [ "${3:-}" = "--target" ]; then
+    target_id="$4"
+    shift 4
+  else
+    shift 2
+  fi
   [ $# -gt 0 ] || return 0
   [ -s "$archive_a" ] || die "missing pure-Zed runtime archive for pre-compile symbol check: ${archive_a}"
   [ -s "$start_o" ] || die "missing pure-Zed startup object for pre-compile symbol check: ${start_o}"
   command -v python3 >/dev/null 2>&1 || die "python3 is required for --zero-c-shim pre-compile symbol audit"
-  python3 - "$REPO_ROOT" "$archive_a" "$start_o" "$@" <<'PY'
-import re, subprocess, sys
+  python3 - "$REPO_ROOT" "$archive_a" "$start_o" "$target_id" "$@" <<'PY'
+import re, shutil, subprocess, sys
 from pathlib import Path
 
 repo_root = Path(sys.argv[1])
 archive_a = Path(sys.argv[2])
 start_o = Path(sys.argv[3])
-entries = [Path(p) for p in sys.argv[4:] if p]
+target_id = sys.argv[4]
+entries = [Path(p) for p in sys.argv[5:] if p]
+nm_bin = shutil.which("llvm-nm") or shutil.which("nm") or "nm"
 
 def nm_defined(path: Path) -> set[str]:
-    p = subprocess.run(["nm", "-g", "--defined-only", str(path)], text=True, capture_output=True, check=False)
+    p = subprocess.run([nm_bin, "-g", "--defined-only", str(path)], text=True, capture_output=True, check=False)
     if p.returncode != 0:
         sys.exit(f"nm failed on {path}: {p.stderr.strip()}")
-    return {
-        parts[2] for line in p.stdout.splitlines()
-        if len(parts := line.split()) >= 3 and parts[1] in {"T", "D", "R", "B", "W"}
-    }
+    out = set()
+    for line in p.stdout.splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and parts[1] in {"T", "D", "R", "B", "W", "S"}:
+            sym = parts[2]
+            out.add(sym)
+            if target_id.endswith("-macos") and sym.startswith("_"):
+                out.add(sym[1:])
+    return out
 
 defined_all = nm_defined(archive_a) | nm_defined(start_o)
 comment_re = re.compile(r"//[^\n]*|/\*.*?\*/", re.S)
@@ -1237,7 +1586,6 @@ failures = []
 for entry in entries:
     if not entry.is_file():
         continue
-    # Infer staged source root if entry lives under <stage>/zed/...
     src_root = repo_root
     ep = entry.resolve()
     for anc in ep.parents:
@@ -1267,7 +1615,7 @@ for entry in entries:
 if failures:
     lines = [
         "P80 pre-compile --zero-c-shim symbol audit FAILED before compilation:",
-        "  --zero-c-shim currently links pure-Zed/zero-libc programs only; the target program(s)",
+        f"  --zero-c-shim ({target_id}) links pure-Zed/zero-libc programs only; the target program(s)",
         "  require @foreign(\"c\", ...) symbols not defined in libzed_rt_pure.a + zed_start.o:",
     ]
     for name, miss in failures:
@@ -1279,36 +1627,69 @@ PY
 check_zero_c_shim_obj_symbols() {
   local archive_a="$1"
   local start_o="$2"
-  shift 2
+  local target_id="x86_64-linux"
+  if [ "${3:-}" = "--target" ]; then
+    target_id="$4"
+    shift 4
+  else
+    shift 2
+  fi
   [ $# -gt 0 ] || return 0
   command -v python3 >/dev/null 2>&1 || die "python3 is required for --zero-c-shim pre-link symbol audit"
-  python3 - "$archive_a" "$start_o" "$@" <<'PY'
-import subprocess, sys
+  python3 - "$archive_a" "$start_o" "$target_id" "$@" <<'PY'
+import shutil, subprocess, sys
 from pathlib import Path
 
 archive_a = Path(sys.argv[1])
 start_o = Path(sys.argv[2])
-user_objs = [Path(p) for p in sys.argv[3:]]
+target_id = sys.argv[3]
+user_objs = [Path(p) for p in sys.argv[4:]]
+nm_bin = shutil.which("llvm-nm") or shutil.which("nm") or "nm"
+
+MACOS_ALLOWED = frozenset({
+    "__exit", "_mmap", "_munmap", "_mprotect", "_write", "_read", "_open", "_close",
+    "_ioctl", "_clock_gettime", "_pthread_jit_write_protect_np", "___error", "_fstat",
+    "_stat", "_mkdir", "_unlink", "_rename", "_getcwd", "_fork", "_execve", "_waitpid",
+    "_getpid", "_nanosleep", "_fsync", "_readlink", "_chmod", "_dlopen", "_dlsym",
+    "_dlclose", "_dlerror",
+})
+WIN_ALLOWED = frozenset({
+    "ExitProcess", "VirtualAlloc", "VirtualFree", "VirtualProtect", "WriteFile", "ReadFile",
+    "GetStdHandle", "CreateFileA", "CloseHandle", "GetCurrentProcessId", "GetLastError",
+    "Sleep", "QueryPerformanceCounter", "QueryPerformanceFrequency", "GetCommandLineW",
+    "LoadLibraryA", "GetProcAddress", "FreeLibrary", "GetConsoleMode", "SetConsoleMode",
+    "GetConsoleScreenBufferInfo", "FlushFileBuffers", "GetCurrentDirectoryA",
+    "CreateDirectoryA", "DeleteFileA", "MoveFileExA", "WSAStartup", "WSACleanup", "socket",
+    "closesocket", "connect", "bind", "listen", "accept", "send", "recv", "BCryptGenRandom",
+})
 
 def nm_defined(path: Path) -> set[str]:
-    p = subprocess.run(["nm", "-g", "--defined-only", str(path)], text=True, capture_output=True, check=False)
+    p = subprocess.run([nm_bin, "-g", "--defined-only", str(path)], text=True, capture_output=True, check=False)
     if p.returncode != 0:
         sys.exit(f"nm failed on {path}: {p.stderr.strip()}")
     return {
         parts[2] for line in p.stdout.splitlines()
-        if len(parts := line.split()) >= 3 and parts[1] in {"T", "D", "R", "B", "W"}
+        if len(parts := line.split()) >= 3 and parts[1] in {"T", "D", "R", "B", "W", "S"}
     }
 
 def nm_undefs(path: Path) -> set[str]:
-    p = subprocess.run(["nm", "-u", str(path)], text=True, capture_output=True, check=False)
+    p = subprocess.run([nm_bin, "-u", str(path)], text=True, capture_output=True, check=False)
     if p.returncode != 0:
         sys.exit(f"nm -u failed on {path}: {p.stderr.strip()}")
-    return {
-        parts[1] for line in p.stdout.splitlines()
-        if len(parts := line.split()) == 2 and parts[0] == "U"
-    }
+    out: set[str] = set()
+    for line in p.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == "U":
+            out.add(parts[1])
+        elif len(parts) == 1 and parts[0] != "U" and not parts[0].endswith(":"):
+            out.add(parts[0])
+    return out
 
 provided = nm_defined(archive_a) | nm_defined(start_o)
+if target_id.endswith("-macos"):
+    provided |= MACOS_ALLOWED
+elif target_id.endswith("-windows"):
+    provided |= WIN_ALLOWED
 needed: set[str] = set()
 for uo in user_objs:
     provided |= nm_defined(uo)
@@ -1324,6 +1705,79 @@ if missing:
 PY
 }
 
+resolve_macos_sdk_path() {
+  if [ -n "${SDKROOT:-}" ] && [ -d "$SDKROOT" ]; then
+    printf '%s\n' "$SDKROOT"
+    return 0
+  fi
+  if command -v xcrun >/dev/null 2>&1; then
+    local p
+    p="$(xcrun --show-sdk-path 2>/dev/null || true)"
+    if [ -n "$p" ] && [ -d "$p" ]; then
+      printf '%s\n' "$p"
+      return 0
+    fi
+  fi
+  local cand
+  for cand in /Library/Developer/CommandLineTools/SDKs/MacOSX.sdk /Applications/Xcode.app/Contents/Developer/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk; do
+    if [ -d "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+format_zero_c_shim_link_cmd() {
+  local ld_bin="$1"
+  local target_id="$2"
+  local start_obj="$3"
+  local pure_archive="$4"
+  local zed_obj="$5"
+  local out_exe="$6"
+  local strip_flag="${7:-1}"
+  local tok
+
+  is_supported_zero_c_shim_target "$target_id" \
+    || die "--zero-c-shim unsupported target '${target_id}' (supported: x86_64-linux, aarch64-linux, riscv64-linux, x86_64-macos, aarch64-macos, x86_64-windows, aarch64-windows)"
+  ld_bin="$(pick_zero_c_shim_linker "$ld_bin" "$target_id")"
+  for tok in "$start_obj" "$pure_archive" "$zed_obj" "$out_exe"; do
+    if is_forbidden_zero_c_shim_token "$tok" "$target_id"; then
+      die "--zero-c-shim link refused forbidden C-shim/libc/CRT argument: ${tok}"
+    fi
+  done
+  case "$target_id" in
+    x86_64-linux)
+      printf '%s -static -nostdlib --build-id=none%s -e _start %s %s --start-group %s --end-group -o %s\n' \
+        "$ld_bin" "$([ "$strip_flag" = "1" ] && printf ' -s')" "$start_obj" "$zed_obj" "$pure_archive" "$out_exe"
+      ;;
+    aarch64-linux)
+      printf '%s -m aarch64linux -static -nostdlib --build-id=none%s -e _start %s %s --start-group %s --end-group -o %s\n' \
+        "$ld_bin" "$([ "$strip_flag" = "1" ] && printf ' -s')" "$start_obj" "$zed_obj" "$pure_archive" "$out_exe"
+      ;;
+    riscv64-linux)
+      printf '%s -m elf64lriscv -static -nostdlib --build-id=none%s -e _start %s %s --start-group %s --end-group -o %s\n' \
+        "$ld_bin" "$([ "$strip_flag" = "1" ] && printf ' -s')" "$start_obj" "$zed_obj" "$pure_archive" "$out_exe"
+      ;;
+    x86_64-macos)
+      printf '%s -arch x86_64 -platform_version macos 12.0 12.0 -e _main %s %s %s -lSystem -o %s # +sign-macos-jit(CS_ADHOC+com.apple.security.cs.allow-jit)\n' \
+        "$ld_bin" "$start_obj" "$zed_obj" "$pure_archive" "$out_exe"
+      ;;
+    aarch64-macos)
+      printf '%s -arch arm64 -platform_version macos 12.0 12.0 -e _main %s %s %s -lSystem -o %s # +sign-macos-jit(CS_ADHOC+com.apple.security.cs.allow-jit)\n' \
+        "$ld_bin" "$start_obj" "$zed_obj" "$pure_archive" "$out_exe"
+      ;;
+    x86_64-windows)
+      printf '%s /machine:x64 /subsystem:console /nodefaultlib /entry:mainCRTStartup %s %s %s kernel32.lib ws2_32.lib bcrypt.lib /out:%s\n' \
+        "$ld_bin" "$start_obj" "$zed_obj" "$pure_archive" "$out_exe"
+      ;;
+    aarch64-windows)
+      printf '%s /machine:arm64 /subsystem:console /nodefaultlib /entry:mainCRTStartup %s %s %s kernel32.lib ws2_32.lib bcrypt.lib /out:%s\n' \
+        "$ld_bin" "$start_obj" "$zed_obj" "$pure_archive" "$out_exe"
+      ;;
+  esac
+}
+
 link_stage_binary_zero_c_shim() {
   local ld_bin="$1"
   local target_id="$2"
@@ -1334,28 +1788,393 @@ link_stage_binary_zero_c_shim() {
   local strip_flag="${7:-1}"
   local tok
 
-  if [ "$target_id" != "x86_64-linux" ]; then
-    die "--zero-c-shim pure-Zed runtime units currently support x86_64-linux only (got: ${target_id})"
-  fi
-  ld_bin="$(pick_zero_c_shim_linker "$ld_bin")"
+  is_supported_zero_c_shim_target "$target_id" \
+    || die "--zero-c-shim unsupported target '${target_id}' (supported: x86_64-linux, aarch64-linux, riscv64-linux, x86_64-macos, aarch64-macos, x86_64-windows, aarch64-windows)"
+  ld_bin="$(pick_zero_c_shim_linker "$ld_bin" "$target_id")"
   for tok in "$start_obj" "$pure_archive" "$zed_obj" "$out_exe"; do
-    if is_forbidden_zero_c_shim_token "$tok"; then
+    if is_forbidden_zero_c_shim_token "$tok" "$target_id"; then
       die "--zero-c-shim link refused forbidden C-shim/libc argument: ${tok}"
     fi
   done
   [ -s "$start_obj" ] || die "missing pure-Zed startup object for --zero-c-shim link: ${start_obj}"
   [ -s "$pure_archive" ] || die "missing pure-Zed runtime archive for --zero-c-shim link: ${pure_archive}"
   [ -s "$zed_obj" ] || die "missing compiled Zed object for --zero-c-shim link: ${zed_obj}"
-  check_zero_c_shim_obj_symbols "$pure_archive" "$start_obj" "$zed_obj"
+  check_zero_c_shim_obj_symbols "$pure_archive" "$start_obj" --target "$target_id" "$zed_obj"
 
-  local -a ld_args=(-static -nostdlib --build-id=none)
-  if [ "$strip_flag" = "1" ]; then
-    ld_args+=(-s)
+  case "$target_id" in
+    x86_64-linux)
+      local -a ld_args=(-static -nostdlib --build-id=none)
+      if [ "$strip_flag" = "1" ]; then
+        ld_args+=(-s)
+      fi
+      ld_args+=(-e _start "$start_obj" "$zed_obj" --start-group "$pure_archive" --end-group -o "$out_exe")
+      "$ld_bin" "${ld_args[@]}"
+      chmod 0755 "$out_exe"
+      verify_zero_c_shim_release_elf "$out_exe" "x86_64-linux"
+      ;;
+    aarch64-linux|riscv64-linux)
+      local emul="aarch64linux"
+      if [ "$target_id" = "riscv64-linux" ]; then emul="elf64lriscv"; fi
+      local -a ld_args=(-m "$emul" -static -nostdlib --build-id=none)
+      if [ "$strip_flag" = "1" ]; then
+        ld_args+=(-s)
+      fi
+      ld_args+=(-e _start "$start_obj" "$zed_obj" --start-group "$pure_archive" --end-group -o "$out_exe")
+      "$ld_bin" "${ld_args[@]}"
+      chmod 0755 "$out_exe"
+      verify_zero_c_shim_release_elf "$out_exe" "$target_id"
+      ;;
+    x86_64-macos|aarch64-macos)
+      local mac_arch="x86_64"
+      if [ "$target_id" = "aarch64-macos" ]; then mac_arch="arm64"; fi
+      local -a ld_args=(-arch "$mac_arch" -platform_version macos 12.0 12.0 -e _main "$start_obj" "$zed_obj" "$pure_archive")
+      local mac_stub_dir="" sdk_path=""
+      if sdk_path="$(resolve_macos_sdk_path 2>/dev/null)"; then
+        ld_args+=(-syslibroot "$sdk_path" -lSystem)
+      elif [ -f /usr/lib/libSystem.B.dylib ]; then
+        ld_args+=(/usr/lib/libSystem.B.dylib)
+      else
+        mac_stub_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_macos_tbd.XXXXXX")"
+        python3 "$CROSS_RT_OBJ_EMITTER" --target "$target_id" --out-dir "$mac_stub_dir" --emit-sys-stubs >/dev/null
+        ld_args+=("${mac_stub_dir}/libSystem.B.tbd")
+      fi
+      ld_args+=(-o "$out_exe")
+      "$ld_bin" "${ld_args[@]}"
+      [ -z "$mac_stub_dir" ] || rm -rf -- "$mac_stub_dir"
+      chmod 0755 "$out_exe"
+      sign_macos_macho_adhoc_entitlements "$out_exe"
+      verify_zero_c_shim_release_macho "$out_exe" "$target_id"
+      ;;
+    x86_64-windows|aarch64-windows)
+      local win_mach="x64"
+      if [ "$target_id" = "aarch64-windows" ]; then win_mach="arm64"; fi
+      local win_stub_dir=""
+      local k32_lib="kernel32.lib" ws2_lib="ws2_32.lib" bcr_lib="bcrypt.lib"
+      local have_sdk_libs=0
+      if [ -n "${LIB:-}" ]; then
+        local _old_ifs="$IFS" _d
+        IFS=';:'
+        for _d in $LIB; do
+          if [ -f "${_d}/kernel32.lib" ] || [ -f "${_d}/Kernel32.Lib" ]; then
+            have_sdk_libs=1
+            break
+          fi
+        done
+        IFS="$_old_ifs"
+      fi
+      if [ "$have_sdk_libs" -eq 0 ]; then
+        win_stub_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_win_implibs.XXXXXX")"
+        python3 "$CROSS_RT_OBJ_EMITTER" --target "$target_id" --out-dir "$win_stub_dir" --emit-sys-stubs >/dev/null
+        local _stem
+        for _stem in kernel32 ws2_32 bcrypt; do
+          "$ld_bin" "/def:${win_stub_dir}/${_stem}.def" "/machine:${win_mach}" "/out:${win_stub_dir}/${_stem}.lib" >/dev/null
+        done
+        k32_lib="${win_stub_dir}/kernel32.lib"
+        ws2_lib="${win_stub_dir}/ws2_32.lib"
+        bcr_lib="${win_stub_dir}/bcrypt.lib"
+      fi
+      "$ld_bin" "/machine:${win_mach}" /subsystem:console /nodefaultlib /entry:mainCRTStartup \
+        "$start_obj" "$zed_obj" "$pure_archive" "$k32_lib" "$ws2_lib" "$bcr_lib" "/out:${out_exe}"
+      [ -z "$win_stub_dir" ] || rm -rf -- "$win_stub_dir"
+      verify_zero_c_shim_release_pe "$out_exe" "$target_id"
+      ;;
+  esac
+}
+
+stage_pure_rt_bundle_cross_target() {
+  local target_id="$1"
+  local compiler_bin="$2"
+  local final_ar="$3"
+  local start_o="$4"
+  local tmp_work="$5"
+  local tier0_only="${6:-0}"
+
+  [ -f "$CROSS_RT_OBJ_EMITTER" ] || die "missing cross-target pure-Zed RT object emitter: ${CROSS_RT_OBJ_EMITTER}"
+  local rt_emit_mode=""
+  if [ "$tier0_only" = "0" ]; then
+    rt_emit_mode="$(detect_emit_obj_mode "$compiler_bin" "$target_id")"
   fi
-  ld_args+=(-e _start "$start_obj" "$zed_obj" --start-group "$pure_archive" --end-group -o "$out_exe")
-  "$ld_bin" "${ld_args[@]}"
-  chmod 0755 "$out_exe"
-  verify_zero_c_shim_release_elf "$out_exe"
+
+  echo "==> Building cross-target pure-Zed runtime archive (${target_id}, tier0_only=${tier0_only}, emit=${rt_emit_mode:-tier0})..." >&2
+  python3 - "$REPO_ROOT" "$compiler_bin" "$final_ar" "$start_o" "$PURE_RT_GAP_DIR" "$PURE_RT_ECS_DIR" "$PURE_RT_TAIL_DIR" "$PURE_RT_OS_DIR" "$tmp_work" "$target_id" "$rt_emit_mode" "$tier0_only" "$CROSS_RT_OBJ_EMITTER" >&2 <<'PY'
+import concurrent.futures, os, re, shutil, subprocess, sys
+from pathlib import Path
+
+repo_root = Path(sys.argv[1])
+compiler = Path(sys.argv[2]) if sys.argv[2] else None
+final_ar = Path(sys.argv[3])
+start_o = Path(sys.argv[4])
+gap_dir = Path(sys.argv[5])
+ecs_dir = Path(sys.argv[6])
+tail_dir = Path(sys.argv[7])
+os_dir = Path(sys.argv[8])
+work_dir = Path(sys.argv[9])
+target_id = sys.argv[10]
+emit_mode = sys.argv[11]
+tier0_only = sys.argv[12] == "1"
+emitter_py = Path(sys.argv[13])
+
+ar_bin = shutil.which("llvm-ar") or shutil.which("ar")
+nm_bin = shutil.which("llvm-nm") or shutil.which("nm")
+objcopy_bin = shutil.which("llvm-objcopy") or shutil.which("objcopy")
+if not ar_bin or not nm_bin:
+    raise RuntimeError("missing llvm-ar/ar or llvm-nm/nm for cross-target pure-Zed runtime staging")
+
+Z20A_UNITS = (
+    (
+        "z13_slab_rc.o",
+        "zed/prelude/rt_exports_s1_abi/s1_abi_slab_rc.zed",
+        False,
+        (
+            ("s1_int_dup", "s1_z13_int_dup"),
+            ("s1_int_drop", "s1_z13_int_drop"),
+            ("s1_int_return_main", "s1_z13_int_return_main"),
+        ),
+        (),
+    ),
+    (
+        "z13_arr_str_math.o",
+        "zed/prelude/rt_exports_s1_abi/s1_abi_arr_str_math.zed",
+        False,
+        (("s1_int_pow", "s1_z13_int_pow"),),
+        (),
+    ),
+    (
+        "z14_coll_map_set.o",
+        "zed/prelude/rt_exports_s1_coll/s1_coll_map_set_abi.zed",
+        True,
+        (("s1_map_get", "s1_rtk_map_get"), ("s1_map_len", "s1_rtk_map_len")),
+        (),
+    ),
+    (
+        "z14_coll_clo_io.o",
+        "zed/prelude/rt_exports_s1_coll/s1_coll_clo_io_abi.zed",
+        True,
+        (),
+        ("sys_retry",),
+    ),
+    (
+        "z18_gap_exports.o",
+        "zed/prelude/rt_exports_s1_full/s1_full_gap_exports.zed",
+        False,
+        (),
+        (),
+    ),
+    (
+        "z15_num_bigint_alg.o",
+        "zed/prelude/rt_exports_s1_num/s1_num_bigint_alg_abi.zed",
+        True,
+        (),
+        ("ba_fl", "ba_ld", "ba_ok", "ba_st"),
+    ),
+    (
+        "z15_num_ad_zset.o",
+        "zed/prelude/rt_exports_s1_num/s1_num_ad_zset_abi.zed",
+        True,
+        (),
+        (),
+    ),
+    (
+        "z15_num_bytes_any.o",
+        "zed/prelude/rt_exports_s1_num/s1_num_bytes_any_abi.zed",
+        True,
+        (
+            ("s1_const_cache_get", "s1_rtk_const_cache_get"),
+            ("s1_const_cache_put", "s1_rtk_const_cache_put"),
+        ),
+        ("ba_fl", "ba_ld", "ba_ok", "ba_st"),
+    ),
+    (
+        "z9_os_tty_replace.o",
+        "zed/prelude/rt_exports_num/rt_exp_os_tty_replace.zed",
+        True,
+        (),
+        ("sys_retry",),
+    ),
+    (
+        "z20a_bigint_abi.o",
+        "zed/prelude/rt_unified_pure/rt_unified_bigint_abi.zed",
+        False,
+        (),
+        (),
+    ),
+    (
+        "z20a_bigint_bit_abi.o",
+        "zed/prelude/rt_unified_pure/rt_unified_bigint_bit_abi.zed",
+        True,
+        (),
+        (),
+    ),
+    (
+        "z20a_gap_abi.o",
+        "zed/prelude/rt_unified_pure/rt_unified_gap_abi.zed",
+        False,
+        (),
+        (),
+    ),
+    (
+        "z20a_math_str_abi.o",
+        "zed/prelude/rt_unified_pure/rt_unified_math_str_abi.zed",
+        False,
+        (),
+        (),
+    ),
+)
+GAP_UNITS = (
+    "s1_gap_fs", "s1_gap_fs_dir", "s1_gap_os_cli", "s1_gap_os_proc",
+    "s1_gap_tty", "s1_gap_f64_core", "s1_gap_f64_trig", "s1_gap_int_math",
+    "s1_gap_str", "s1_gap_str_ops", "s1_gap_arr", "s1_gap_misc",
+)
+ECS_UNITS = (
+    "s1_ecs_v091_abi", "s1_ecs_v091_unboxed", "s1_ecs_v091_aux", "s1_ecs_v091_gen_dense",
+    "s1_ecs_v091_cabi_p1", "s1_ecs_v091_cabi_p2", "s1_ecs_v091_cabi_p34",
+)
+Z14_GAP_REDEFS = (
+    ("s1_argc", "s1_rtk_argc"),
+    ("s1_flush_stdout", "s1_rtk_flush_stdout"),
+    ("s1_clock_now", "s1_rtk_clock_now"),
+    ("s1_io_read_file", "s1_rtk_io_read_file"),
+    ("s1_io_write_file", "s1_rtk_io_write_file"),
+    ("s1_fs_file_exists", "s1_rtk_fs_file_exists"),
+    ("s1_fs_read_file", "s1_rtk_fs_read_file"),
+)
+Z15_BYTES_REDEFS = (
+    ("s1_bytes_empty", "s1_rtk_bytes_empty"),
+    ("s1_bytes_single", "s1_rtk_bytes_single"),
+    ("s1_bytes_from_words", "s1_rtk_bytes_from_words"),
+    ("s1_any_len", "s1_rtk_any_len"),
+    ("s1_rat_gcd", "s1_rtk_rat_gcd"),
+    ("s1_rat_new", "s1_rtk_rat_new"),
+    ("s1_rat_neg", "s1_rtk_rat_neg"),
+    ("s1_rat_add", "s1_rtk_rat_add"),
+    ("s1_rat_sub", "s1_rtk_rat_sub"),
+    ("s1_rat_mul", "s1_rtk_rat_mul"),
+    ("s1_rat_div", "s1_rtk_rat_div"),
+    ("s1_rat_cmp", "s1_rtk_rat_cmp"),
+    ("s1_rat_to_f64", "s1_rtk_rat_to_f64"),
+)
+EXPORT_C_RE = re.compile(r'@export_c\s*\(\s*"([^"]+)"\s*\)\s*(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(', re.S)
+
+def run(cmd, cwd=None):
+    p = subprocess.run(cmd, cwd=str(cwd) if cwd else None, text=True, capture_output=True, check=False)
+    if p.returncode != 0:
+        raise RuntimeError(f"command failed ({' '.join(cmd)}):\n{p.stdout}\n{p.stderr}")
+    return p.stdout
+
+def nm_defined(obj):
+    out = run([nm_bin, "-g", "--defined-only", str(obj)])
+    return {
+        parts[2] for line in out.splitlines()
+        if len(parts := line.split()) >= 3 and parts[1] in {"T", "D", "R", "B", "W", "S"}
+    }
+
+obj_dir = work_dir / "merged_objs"
+obj_dir.mkdir(parents=True, exist_ok=True)
+tier0_dir = work_dir / "tier0_objs"
+run([sys.executable, str(emitter_py), "--target", target_id, "--out-dir", str(tier0_dir)], cwd=repo_root)
+shutil.copy2(tier0_dir / "zed_start.o", start_o)
+prims_o = obj_dir / "z20a_prims.o"
+tramp_o = obj_dir / "z20a_bi_trampolines.o"
+shutil.copy2(tier0_dir / "z20a_prims.o", prims_o)
+shutil.copy2(tier0_dir / "z20a_bi_trampolines.o", tramp_o)
+
+if tier0_only:
+    all_members = [prims_o.name, tramp_o.name]
+    run([ar_bin, "rcs", str(final_ar), *all_members], cwd=obj_dir)
+    print(f"==> Built cross-target Tier-0 pure-Zed archive ({target_id}): members={len(all_members)} ({final_ar.stat().st_size} bytes)")
+    sys.exit(0)
+
+if not objcopy_bin:
+    raise RuntimeError("missing llvm-objcopy/objcopy for cross-target pure-Zed runtime compilation")
+
+pfx = "_" if target_id.endswith("-macos") else ""
+gap_present = [u for u in GAP_UNITS if gap_dir.is_dir() and (gap_dir / f"{u}.zed").is_file()]
+ecs_present = [u for u in ECS_UNITS if ecs_dir.is_dir() and (ecs_dir / f"{u}.zed").is_file()]
+tail_paths = sorted(tail_dir.glob("s1_tail_*_abi.zed")) if tail_dir.is_dir() else []
+has_tail_bytes = any(p.stem == "s1_tail_bytes_abi" for p in tail_paths)
+
+jobs = []
+for oname, zrel, loc_m, redefs, loc_ex in Z20A_UNITS:
+    if oname == "z14_coll_clo_io.o" and gap_present:
+        redefs = (*redefs, *Z14_GAP_REDEFS)
+    elif oname == "z15_num_bytes_any.o" and has_tail_bytes:
+        redefs = (*redefs, *Z15_BYTES_REDEFS)
+    jobs.append((oname, repo_root / zrel, loc_m, redefs, loc_ex))
+
+for u in gap_present:
+    redefs = (("s1_box_pair_taglist", "s1_z20b_box_pair_taglist"),) if u == "s1_gap_misc" else ()
+    jobs.append((f"z20b_{u}.o", gap_dir / f"{u}.zed", False, redefs, ()))
+
+for u in ecs_present:
+    jobs.append((f"z17_{u}.o", ecs_dir / f"{u}.zed", True, (), ()))
+
+for zp in tail_paths:
+    jobs.append((f"z20b2_{zp.stem}.o", zp, True, (), ()))
+
+tty_bridge = os_dir / "s1_os_tty_bridge.zed"
+if tty_bridge.is_file():
+    jobs.append(("z16_tty_bridge.o", tty_bridge, True, (), ()))
+
+def compile_one(spec):
+    oname, zpath, loc_mangled, redefs, loc_exact = spec
+    out_o = obj_dir / oname
+    if emit_mode == "build-emit-obj":
+        run([str(compiler), "build", "--emit-obj", "--target", target_id, str(zpath), "-o", str(out_o)], cwd=repo_root)
+    elif emit_mode == "build-target-obj":
+        run([str(compiler), "build", "--target", target_id, str(zpath), "-o", str(out_o)], cwd=repo_root)
+    elif emit_mode in ("emit-arm64", "emit-riscv64"):
+        run([str(compiler), emit_mode, str(zpath), str(out_o)], cwd=repo_root)
+    else:
+        run([str(compiler), "emit-obj", "--target", target_id, str(zpath), str(out_o)], cwd=repo_root)
+
+    defs = nm_defined(out_o)
+    # Support stage1_driver `zed$entry$<fn>` naming alongside zedc_full direct @export_c naming.
+    entry_pfx = f"{pfx}zed$entry$"
+    entry_syms = [s for s in defs if s.startswith(entry_pfx)]
+    if entry_syms:
+        src_txt = zpath.read_text(encoding="utf-8", errors="ignore")
+        ec_map = {fn: cn for cn, fn in EXPORT_C_RE.findall(src_txt)}
+        oc_ent = [objcopy_bin]
+        for s in sorted(entry_syms):
+            fn = s[len(entry_pfx):]
+            target_sym = f"{pfx}{ec_map.get(fn, fn)}"
+            oc_ent.extend(["--redefine-sym", f"{s}={target_sym}"])
+        if len(oc_ent) > 1:
+            oc_ent.append(str(out_o))
+            run(oc_ent)
+            defs = nm_defined(out_o)
+
+    to_loc = {f"{pfx}{x}" for x in loc_exact} & defs
+    # Always localize `$`-mangled imported module helpers across units so 0 collisions occur
+    to_loc |= {s for s in defs if "$" in s}
+    if loc_mangled:
+        to_loc |= {s for s in defs if "__" in s and not s.startswith(f"{pfx}__rt_")}
+    if to_loc:
+        lf = obj_dir / f"{oname}.localize"
+        lf.write_text("\n".join(sorted(to_loc)) + "\n", encoding="utf-8")
+        run([objcopy_bin, f"--localize-symbols={lf}", str(out_o)])
+        defs = nm_defined(out_o)
+    if redefs:
+        oc = [objcopy_bin]
+        for old, new in redefs:
+            pold, pnew = f"{pfx}{old}", f"{pfx}{new}"
+            if pold in defs:
+                oc.extend(["--redefine-sym", f"{pold}={pnew}"])
+        if len(oc) > 1:
+            oc.append(str(out_o))
+            run(oc)
+    return oname
+
+with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as ex:
+    compiled_members = list(ex.map(compile_one, jobs))
+
+all_members = compiled_members + [prims_o.name, tramp_o.name]
+run([ar_bin, "rcs", str(final_ar), *all_members], cwd=obj_dir)
+print(
+    f"==> Built cross-target unified pure-Zed archive ({target_id}): "
+    f"members={len(all_members)} ({final_ar.stat().st_size} bytes)"
+)
+PY
 }
 
 stage_pure_rt_bundle() {
@@ -1365,8 +2184,12 @@ stage_pure_rt_bundle() {
   local prebuilt_archive="${4:-}"
   local prebuilt_start="${5:-}"
   local dry_run="${6:-0}"
+  local target_id="${7:-x86_64-linux}"
+  local tier0_only="${8:-0}"
   local norm_stage_dir rt_dir tmp_work
 
+  is_supported_zero_c_shim_target "$target_id" \
+    || die "stage-pure-rt unsupported target '${target_id}' (supported: x86_64-linux, aarch64-linux, riscv64-linux, x86_64-macos, aarch64-macos, x86_64-windows, aarch64-windows)"
   assert_not_bin_lib_prefix "$stage_dir"
   norm_stage_dir="$stage_dir"
   while [ "$norm_stage_dir" != "/" ] && [ "${norm_stage_dir%/}" != "$norm_stage_dir" ]; do
@@ -1376,10 +2199,10 @@ stage_pure_rt_bundle() {
   rt_dir="${norm_stage_dir}/lib/zed/rt"
 
   if [ -n "$prebuilt_archive" ] || [ -n "$prebuilt_start" ]; then
-    if [ -n "$prebuilt_archive" ] && is_forbidden_zero_c_shim_token "$prebuilt_archive"; then
+    if [ -n "$prebuilt_archive" ] && is_forbidden_zero_c_shim_token "$prebuilt_archive" "$target_id"; then
       die "--zero-c-shim forbids C-shim/libc archive override: ${prebuilt_archive}"
     fi
-    if [ -n "$prebuilt_start" ] && is_forbidden_zero_c_shim_token "$prebuilt_start"; then
+    if [ -n "$prebuilt_start" ] && is_forbidden_zero_c_shim_token "$prebuilt_start" "$target_id"; then
       die "--zero-c-shim forbids C-shim/CRT startup override: ${prebuilt_start}"
     fi
     if [ -n "$prebuilt_archive" ] && [ -z "$prebuilt_start" ]; then
@@ -1390,27 +2213,29 @@ stage_pure_rt_bundle() {
     [ -s "$prebuilt_archive" ] || die "missing pure-Zed runtime archive: ${prebuilt_archive}"
     [ -s "$prebuilt_start" ] || die "missing pure-Zed startup object: ${prebuilt_start}"
     if [ "$dry_run" = "1" ]; then
-      echo "STAGE_PURE_RT_DRY_RUN_OK: prebuilt archive=${prebuilt_archive} start=${prebuilt_start} dest=${rt_dir}"
+      echo "STAGE_PURE_RT_DRY_RUN_OK: target=${target_id} prebuilt archive=${prebuilt_archive} start=${prebuilt_start} dest=${rt_dir}"
       return 0
     fi
-    audit_pure_rt_archive_and_start "$prebuilt_archive" "$prebuilt_start" >&2
+    audit_pure_rt_archive_and_start "$prebuilt_archive" "$prebuilt_start" "$target_id" "$tier0_only" >&2
     mkdir -p "$rt_dir"
     cp "$prebuilt_archive" "${rt_dir}/libzed_rt_pure.a"
     cp "$prebuilt_start" "${rt_dir}/zed_start.o"
     chmod 0644 "${rt_dir}/libzed_rt_pure.a" "${rt_dir}/zed_start.o"
     [ ! -e "${norm_stage_dir}/bin/lib" ] || die "forbidden bin/lib directory present in ${norm_stage_dir}"
-    echo "==> Staged verified prebuilt pure-Zed runtime bundle: ${rt_dir}/{libzed_rt_pure.a,zed_start.o}" >&2
+    echo "==> Staged verified prebuilt pure-Zed runtime bundle (${target_id}): ${rt_dir}/{libzed_rt_pure.a,zed_start.o}" >&2
     return 0
   fi
 
   [ -f "$UNIFIED_PURE_RT_BUILDER" ] || die "missing unified pure-Zed RT builder: ${UNIFIED_PURE_RT_BUILDER}"
-  local compiler_bin
-  compiler_bin="$(pick_pure_rt_compiler "$compiler_override")"
+  local compiler_bin=""
+  if [ "$tier0_only" = "0" ] || [ -n "$compiler_override" ]; then
+    compiler_bin="$(pick_pure_rt_compiler "$compiler_override")"
+  fi
   if [ -n "$v21_override" ] && { [ ! -f "$v21_override" ] || [ ! -x "$v21_override" ]; }; then
     die "explicit --v21-compiler binary not found or not executable: ${v21_override}"
   fi
   if [ "$dry_run" = "1" ]; then
-    echo "STAGE_PURE_RT_DRY_RUN_OK: compiler=${compiler_bin} dest=${rt_dir} gap=$([ -d "$PURE_RT_GAP_DIR" ] && echo 1 || echo 0) ecs=$([ -d "$PURE_RT_ECS_DIR" ] && echo 1 || echo 0) tail=$([ -d "$PURE_RT_TAIL_DIR" ] && echo 1 || echo 0)"
+    echo "STAGE_PURE_RT_DRY_RUN_OK: target=${target_id} compiler=${compiler_bin:-tier0} dest=${rt_dir} gap=$([ -d "$PURE_RT_GAP_DIR" ] && echo 1 || echo 0) ecs=$([ -d "$PURE_RT_ECS_DIR" ] && echo 1 || echo 0) tail=$([ -d "$PURE_RT_TAIL_DIR" ] && echo 1 || echo 0)"
     return 0
   fi
 
@@ -1419,6 +2244,24 @@ stage_pure_rt_bundle() {
 
   local start_o="${tmp_work}/zed_start.o"
   local final_ar="${tmp_work}/libzed_rt_pure.a"
+
+  if [ "$target_id" != "x86_64-linux" ]; then
+    if ! stage_pure_rt_bundle_cross_target "$target_id" "$compiler_bin" "$final_ar" "$start_o" "$tmp_work" "$tier0_only"; then
+      die "failed to build cross-target pure-Zed libzed_rt_pure.a + zed_start.o (${target_id})"
+    fi
+    audit_pure_rt_archive_and_start "$final_ar" "$start_o" "$target_id" "$tier0_only" >&2
+    mkdir -p "$rt_dir"
+    cp "$final_ar" "${rt_dir}/libzed_rt_pure.a"
+    cp "$start_o" "${rt_dir}/zed_start.o"
+    chmod 0644 "${rt_dir}/libzed_rt_pure.a" "${rt_dir}/zed_start.o"
+    cleanup_wasi_stage "$_CLEANUP_PURE_RT_WORK"
+    _CLEANUP_PURE_RT_WORK=""
+    [ ! -e "${norm_stage_dir}/bin/lib" ] || die "forbidden bin/lib directory present in ${norm_stage_dir}"
+    [ -s "${rt_dir}/libzed_rt_pure.a" ] || die "failed to stage ${rt_dir}/libzed_rt_pure.a"
+    [ -s "${rt_dir}/zed_start.o" ] || die "failed to stage ${rt_dir}/zed_start.o"
+    echo "==> Staged cross-target pure-Zed zero-C-shim runtime bundle (${target_id}): ${rt_dir}/{libzed_rt_pure.a,zed_start.o}" >&2
+    return 0
+  fi
 
   local rt_emit_mode
   rt_emit_mode="$(detect_emit_obj_mode "$compiler_bin" "x86_64-linux")"
@@ -1760,6 +2603,15 @@ emit_boot_obj() {
       else
         emit_args=(build --emit-obj --target "$target_id" "$boot_main_path" -o "$out_obj")
       fi
+      ;;
+    build-target-obj)
+      emit_args=(build --target "$target_id" "$boot_main_path" -o "$out_obj")
+      ;;
+    emit-arm64)
+      emit_args=(emit-arm64 "$boot_main_path" "$out_obj")
+      ;;
+    emit-riscv64)
+      emit_args=(emit-riscv64 "$boot_main_path" "$out_obj")
       ;;
     *)
       die "unknown emit_mode: $emit_mode"
@@ -2517,11 +3369,10 @@ cmd_build_native() {
   fi
   [ "$zero_c_shim" -eq 1 ] || forbid_legacy_c_shim_in_release "build-native"
   assert_not_bin_lib_prefix "$stage_dir"
-  if [ "$target_id" != "x86_64-linux" ]; then
-    die "--zero-c-shim pure-Zed runtime units currently support x86_64-linux only (got: ${target_id})"
-  fi
+  is_supported_zero_c_shim_target "$target_id" \
+    || die "--zero-c-shim pure-Zed runtime units support native ELF/Mach-O/PE targets only (got: ${target_id})"
   if [ -n "$cc_override" ]; then
-    die "--zero-c-shim forbids --cc '${cc_override}' (use --ld ld.lld or --ld ld)"
+    die "--zero-c-shim forbids --cc '${cc_override}' (use --ld ld.lld, ld64.lld, or lld-link)"
   fi
 
   local artifact_name cc_bin="" ld_bin="" build_dir boot_emit_mode host_tgt
@@ -2529,7 +3380,7 @@ cmd_build_native() {
   local fixpoint_obj_sha=""
   host_tgt="$(detect_host_target_id)"
   artifact_name="$(artifact_name_for_target "$target_id")"
-  ld_bin="$(pick_zero_c_shim_linker "$ld_override")"
+  ld_bin="$(pick_zero_c_shim_linker "$ld_override" "$target_id")"
   if [ "$skip_plugins" -eq 0 ] && [ "$allow_c_plugins" -eq 0 ]; then
     die "--zero-c-shim refuses silent C-template compilation of 12 backend plugins via scripts/build_backend_dynlibs.sh (pass --skip-plugins to omit plugins with 0 C compiler invocations, or --allow-c-plugins to explicitly allow C-compiled plugins)"
   fi
@@ -2574,7 +3425,7 @@ cmd_build_native() {
   seed_version="$("$bootstrap_bin" --version 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
 
   local staged_pure_ar="" staged_pure_start=""
-  stage_pure_rt_bundle "$stage_dir" "$bootstrap_bin" "" "$pure_rt_archive" "$pure_start_obj"
+  stage_pure_rt_bundle "$stage_dir" "$bootstrap_bin" "" "$pure_rt_archive" "$pure_start_obj" 0 "$target_id"
   staged_pure_ar="$stage_dir/lib/zed/rt/libzed_rt_pure.a"
   staged_pure_start="$stage_dir/lib/zed/rt/zed_start.o"
 
@@ -2601,7 +3452,7 @@ cmd_build_native() {
     zedc_entry_label="boot_main.zed"
   fi
   echo "==> P80 pre-compile audit: verifying pure-Zed symbol closure against libzed_rt_pure.a + zed_start.o..." >&2
-  check_zero_c_shim_precompile_symbols "$staged_pure_ar" "$staged_pure_start" \
+  check_zero_c_shim_precompile_symbols "$staged_pure_ar" "$staged_pure_start" --target "$target_id" \
     "$zedc_entry_main" "$staged_cross_main" "$staged_zedi_main" "$staged_zedsh_main"
 
   echo "==> Stage 2: compiling ${zedc_entry_label} for ${target_id} via bootstrap zedc (${boot_emit_mode})..."
@@ -3230,9 +4081,9 @@ cmd_test_suite() {
     suite_target="$(infer_target_from_bin_dir "$bin_dir" "$runner")"
   fi
   validate_supported_target "$suite_target"
-  if [ "$zero_c_shim" -eq 1 ] && [ "$suite_target" != "x86_64-linux" ] \
+  if [ "$zero_c_shim" -eq 1 ] && ! is_supported_zero_c_shim_target "$suite_target" \
     && { [ "$zero_c_shim_explicit" -eq 1 ] || [ "$full_suites" -eq 1 ] || [ "$run_rtg" -eq 1 ]; }; then
-    die "--zero-c-shim pure-Zed runtime units currently support x86_64-linux only (got: ${suite_target})"
+    die "--zero-c-shim pure-Zed runtime units support native ELF/Mach-O/PE targets only (got: ${suite_target})"
   fi
   if [ -z "$suite_jobs" ]; then
     suite_jobs="$(detect_cpu_jobs)"
@@ -3423,7 +4274,7 @@ cmd_test_suite() {
     )
     if [ "$zero_c_shim" -eq 1 ]; then
       local suite_ld_bin
-      suite_ld_bin="$(pick_zero_c_shim_linker "$suite_ld")"
+      suite_ld_bin="$(pick_zero_c_shim_linker "$suite_ld" "$suite_target")"
       full_args+=(--zero-c-shim --ld "$suite_ld_bin")
       [ -n "$suite_pure_rt_archive" ] && full_args+=(--pure-rt-archive "$suite_pure_rt_archive")
       [ -n "$suite_pure_start_obj" ] && full_args+=(--pure-start-obj "$suite_pure_start_obj")
@@ -3456,7 +4307,7 @@ cmd_test_suite() {
     )
     if [ "$zero_c_shim" -eq 1 ]; then
       local suite_ld_bin
-      suite_ld_bin="$(pick_zero_c_shim_linker "$suite_ld")"
+      suite_ld_bin="$(pick_zero_c_shim_linker "$suite_ld" "$suite_target")"
       rtg_args+=(--zero-c-shim --ld "$suite_ld_bin")
       [ -n "$suite_pure_rt_archive" ] && rtg_args+=(--pure-rt-archive "$suite_pure_rt_archive")
       [ -n "$suite_pure_start_obj" ] && rtg_args+=(--pure-start-obj "$suite_pure_start_obj")
@@ -3715,7 +4566,7 @@ cmd_stage_wasi_bundle() {
 
 cmd_stage_pure_rt() {
   local stage_dir="" compiler_bin="" v21_compiler="" target_id=""
-  local pure_rt_archive="" pure_start_obj="" dry_run=0
+  local pure_rt_archive="" pure_start_obj="" dry_run=0 tier0_only=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --stage-dir|--out-dir) stage_dir="$2"; shift 2 ;;
@@ -3725,16 +4576,66 @@ cmd_stage_pure_rt() {
       --pure-rt-archive) pure_rt_archive="$2"; shift 2 ;;
       --pure-start-obj) pure_start_obj="$2"; shift 2 ;;
       --dry-run) dry_run=1; shift 1 ;;
+      --tier0-only) tier0_only=1; shift 1 ;;
       *) die "unknown stage-pure-rt argument: $1" ;;
     esac
   done
   [ -n "$stage_dir" ] || die "--stage-dir is required for stage-pure-rt"
   [ -n "$target_id" ] || target_id="$(detect_host_target_id)"
   validate_supported_target "$target_id"
-  if [ "$target_id" != "x86_64-linux" ]; then
-    die "stage-pure-rt pure-Zed runtime units currently support x86_64-linux only (got: ${target_id})"
+  is_supported_zero_c_shim_target "$target_id" \
+    || die "stage-pure-rt pure-Zed runtime units support native ELF/Mach-O/PE targets only (got: ${target_id})"
+  stage_pure_rt_bundle "$stage_dir" "$compiler_bin" "$v21_compiler" "$pure_rt_archive" "$pure_start_obj" "$dry_run" "$target_id" "$tier0_only"
+}
+
+cmd_print_link_cmd() {
+  local target_id="" ld_override="" start_obj="" pure_archive="" zed_obj="" out_exe="" strip_flag=1
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --target) target_id="$2"; shift 2 ;;
+      --ld) ld_override="$2"; shift 2 ;;
+      --start-obj) start_obj="$2"; shift 2 ;;
+      --pure-rt-archive) pure_archive="$2"; shift 2 ;;
+      --obj) zed_obj="$2"; shift 2 ;;
+      --out) out_exe="$2"; shift 2 ;;
+      --no-strip) strip_flag=0; shift 1 ;;
+      --cc) die "--zero-c-shim forbids --cc '${2:-}' on print-link-cmd" ;;
+      *) die "unknown print-link-cmd argument: $1" ;;
+    esac
+  done
+  [ -n "$target_id" ] || target_id="$(detect_host_target_id)"
+  validate_supported_target "$target_id"
+  [ -n "$start_obj" ] || start_obj="lib/zed/rt/zed_start.o"
+  [ -n "$pure_archive" ] || pure_archive="lib/zed/rt/libzed_rt_pure.a"
+  [ -n "$zed_obj" ] || zed_obj="app.o"
+  if [ -z "$out_exe" ]; then
+    if is_windows_target "$target_id"; then out_exe="app.exe"; else out_exe="app"; fi
   fi
-  stage_pure_rt_bundle "$stage_dir" "$compiler_bin" "$v21_compiler" "$pure_rt_archive" "$pure_start_obj" "$dry_run"
+  format_zero_c_shim_link_cmd "$ld_override" "$target_id" "$start_obj" "$pure_archive" "$zed_obj" "$out_exe" "$strip_flag"
+}
+
+cmd_link_zero_c_shim() {
+  local target_id="" ld_override="" start_obj="" pure_archive="" zed_obj="" out_exe="" strip_flag=1
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --target) target_id="$2"; shift 2 ;;
+      --ld) ld_override="$2"; shift 2 ;;
+      --start-obj) start_obj="$2"; shift 2 ;;
+      --pure-rt-archive) pure_archive="$2"; shift 2 ;;
+      --obj) zed_obj="$2"; shift 2 ;;
+      --out) out_exe="$2"; shift 2 ;;
+      --no-strip) strip_flag=0; shift 1 ;;
+      --cc) die "--zero-c-shim forbids --cc '${2:-}' on link-zero-c-shim" ;;
+      *) die "unknown link-zero-c-shim argument: $1" ;;
+    esac
+  done
+  [ -n "$target_id" ] || target_id="$(detect_host_target_id)"
+  validate_supported_target "$target_id"
+  [ -n "$start_obj" ] || die "--start-obj is required for link-zero-c-shim"
+  [ -n "$pure_archive" ] || die "--pure-rt-archive is required for link-zero-c-shim"
+  [ -n "$zed_obj" ] || die "--obj is required for link-zero-c-shim"
+  [ -n "$out_exe" ] || die "--out is required for link-zero-c-shim"
+  link_stage_binary_zero_c_shim "$ld_override" "$target_id" "$start_obj" "$pure_archive" "$zed_obj" "$out_exe" "$strip_flag"
 }
 
 cmd_package_archive() {
@@ -3820,11 +4721,10 @@ cmd_build_stage1() {
   validate_supported_target "$target_id"
   [ -n "$tag_name" ] || tag_name="$(resolve_source_tag)"
   [ "$zero_c_shim" -eq 1 ] || forbid_legacy_c_shim_in_release "build-stage1"
-  if [ "$target_id" != "x86_64-linux" ]; then
-    die "--zero-c-shim pure-Zed runtime units currently support x86_64-linux only (got: ${target_id})"
-  fi
+  is_supported_zero_c_shim_target "$target_id" \
+    || die "--zero-c-shim pure-Zed runtime units support native ELF/Mach-O/PE targets only (got: ${target_id})"
   if [ -n "$cc_override" ]; then
-    die "--zero-c-shim forbids --cc '${cc_override}' on build-stage1 (use --ld ld.lld or --ld ld)"
+    die "--zero-c-shim forbids --cc '${cc_override}' on build-stage1 (use --ld ld.lld, ld64.lld, or lld-link)"
   fi
   local expected_ver expected_commit ext=""
   expected_ver="$(validate_release_tag "$tag_name")"
@@ -3842,7 +4742,7 @@ cmd_build_stage1() {
   local ld_bin build_dir boot_emit_mode host_tgt
   local seed_source="" seed_tag="" seed_sha256="" seed_verified=0 seed_version=""
   host_tgt="$(detect_host_target_id)"
-  ld_bin="$(pick_zero_c_shim_linker "$ld_override")"
+  ld_bin="$(pick_zero_c_shim_linker "$ld_override" "$target_id")"
   build_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_stage1_build.XXXXXX")"
   mkdir -p "$(dirname "$out_bin")"
 
@@ -3883,14 +4783,14 @@ cmd_build_stage1() {
 
   local pure_rt_stage="$build_dir/pure_rt_stage"
   _CLEANUP_SRC_STAGE="$build_dir"
-  stage_pure_rt_bundle "$pure_rt_stage" "$bootstrap_bin" "" "$pure_rt_archive" "$pure_start_obj"
+  stage_pure_rt_bundle "$pure_rt_stage" "$bootstrap_bin" "" "$pure_rt_archive" "$pure_start_obj" 0 "$target_id"
   local staged_pure_ar="$pure_rt_stage/lib/zed/rt/libzed_rt_pure.a"
   local staged_pure_start="$pure_rt_stage/lib/zed/rt/zed_start.o"
 
   local staged_src staged_s1_main
   staged_src="$(stage_versioned_source_tree "$tag_name" "$build_dir" "$expected_commit")"
   staged_s1_main="$staged_src/zed/selfhost/stage1_driver/main.zed"
-  check_zero_c_shim_precompile_symbols "$staged_pure_ar" "$staged_pure_start" "$staged_s1_main"
+  check_zero_c_shim_precompile_symbols "$staged_pure_ar" "$staged_pure_start" --target "$target_id" "$staged_s1_main"
 
   echo "==> Building pure-Zed Zero-C-Shim stage1 (${expected_ver}, commit ${expected_commit}) for ${target_id}..."
   emit_boot_obj "$bootstrap_bin" "$target_id" "$build_dir/stage1.o" 0 "$boot_emit_mode" "$staged_s1_main"
@@ -3985,5 +4885,7 @@ case "$SUBCMD" in
   test-suite) cmd_test_suite "$@" ;;
   build-wasi) cmd_build_wasi "$@" ;;
   sign-macos-jit) sign_macos_macho_adhoc_entitlements "$@" ;;
+  print-link-cmd) cmd_print_link_cmd "$@" ;;
+  link-zero-c-shim) cmd_link_zero_c_shim "$@" ;;
   *) die "unknown subcommand: $SUBCMD" ;;
 esac

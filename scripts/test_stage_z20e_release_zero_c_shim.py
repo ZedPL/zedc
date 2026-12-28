@@ -862,22 +862,22 @@ def gate_4_release_script_controls(
     if leaked_tmps:
         raise RuntimeError(f"P84(2) regression: leaked temp dirs after audit failure: {leaked_tmps}")
 
-    # P84(4): stage-pure-rt refuses aarch64-linux and riscv64-linux targets
+    # P84(4): stage-pure-rt refuses non-native WASI/unknown targets under --zero-c-shim
     assert_fails_closed(
-        "P84(4) stage-pure-rt refuses aarch64-linux",
+        "P84(4) stage-pure-rt refuses wasm32-wasi",
         [
             "bash",
             str(release_sh),
             "stage-pure-rt",
             "--target",
-            "aarch64-linux",
+            "wasm32-wasi",
             "--stage-dir",
             str(neg_stage),
             "--compiler",
             str(compiler),
         ],
         cwd=repo_root,
-        expect_substr="x86_64-linux only",
+        expect_substr="native ELF/Mach-O/PE targets only",
     )
 
     # package-archive --zero-c-shim positive & negative controls
@@ -1285,7 +1285,7 @@ def gate_6_check_all_test_suites_zero_c_shim(
         cwd=repo_root,
         expect_substr="cannot be combined with --check-only",
     )
-    for bad_tgt in ("aarch64-linux", "riscv64-linux"):
+    for bad_tgt in ("wasm32-wasi", "mips64-linux"):
         assert_fails_closed(
             f"P84(4) check_all_test_suites --zero-c-shim refuses {bad_tgt}",
             [
@@ -1301,7 +1301,7 @@ def gate_6_check_all_test_suites_zero_c_shim(
                 str(rtg_pass),
             ],
             cwd=repo_root,
-            expect_substr="x86_64-linux only",
+            expect_substr="native ELF/Mach-O/PE targets only",
         )
     # P84(1): Pure archive inside x-libc/rt_shim_build_dir works in check_all_test_suites.sh
     tricky_ar = work_dir / "x-libc" / "rt_shim_build_dir" / "libzed_rt_pure.a"
