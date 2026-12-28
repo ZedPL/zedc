@@ -29,6 +29,7 @@ const FORBID = new RegExp(
   "u",
 );
 const FORBID_DECIDE = /(?<![\p{L}\p{N}_])decide(?![\p{L}\p{N}_])/gu;
+const FORBID_STOP = /(?<![\p{L}\p{N}_'])stop(?![\p{L}\p{N}_'?!])/gu;
 const FORBID_IMPORT = /(?<![\p{L}\p{N}_])import(?![\p{L}\p{N}_])/gu;
 const FORBID_EVAL = /(?<![\p{L}\p{N}_])(#eval)(?![\p{L}\p{N}_])/u;
 const FORBID_IO = /(?<![\p{L}\p{N}_])(IO)(?![\p{L}\p{N}_])/u;
@@ -125,6 +126,89 @@ function isEvalAllowlisted(filePath) {
   return parent === "lean" && grandParent === "verify";
 }
 
+const STOP_PRE_KW_RE =
+  /(?:^|[^\p{L}\p{N}_'])((?:by|all_goals|any_goals|try|repeat|focus|fail_if_success|solve|first|orelse|then))$/u;
+
+function findStopTactic(cleanText) {
+  FORBID_STOP.lastIndex = 0;
+  const n = cleanText.length;
+  let m;
+  while ((m = FORBID_STOP.exec(cleanText)) !== null) {
+    const start = m.index;
+    const end = start + m[0].length;
+    // Dot projection / dot constructor (`.stop`, `s.stop`) is never a tactic.
+    if (start > 0 && cleanText[start - 1] === ".") continue;
+    // Inspect next non-whitespace token: non-tactic followers exclude binders/fields/exprs.
+    let k = end;
+    while (k < n && /\s/.test(cleanText[k])) k += 1;
+    if (k < n) {
+      const nc = cleanText[k];
+      if (
+        nc === ":" ||
+        nc === "|" ||
+        nc === ")" ||
+        nc === "]" ||
+        nc === "}" ||
+        nc === "," ||
+        nc === ";" ||
+        nc === "+" ||
+        nc === "-" ||
+        nc === "*" ||
+        nc === "/" ||
+        nc === "%" ||
+        nc === "<" ||
+        nc === ">" ||
+        nc === "≠" ||
+        nc === "≤" ||
+        nc === "≥" ||
+        nc === "∧" ||
+        nc === "∨" ||
+        nc === "→" ||
+        nc === "↔" ||
+        nc === "&" ||
+        nc === "!" ||
+        nc === "="
+      ) {
+        continue;
+      }
+    }
+    // Check preceding context on the current line.
+    let lineStart = start;
+    while (lineStart > 0 && cleanText[lineStart - 1] !== "\n") lineStart -= 1;
+    const beforeLine = cleanText.slice(lineStart, start);
+    const trimmedBefore = beforeLine.trimEnd();
+    if (trimmedBefore.length === 0) {
+      return { token: "stop", index: start };
+    }
+    const lastCh = trimmedBefore[trimmedBefore.length - 1];
+    const hasSpaceAfterPrev = trimmedBefore.length < beforeLine.length;
+    if (
+      lastCh === ";" ||
+      lastCh === "{" ||
+      lastCh === "(" ||
+      lastCh === "·" ||
+      (lastCh === "." && hasSpaceAfterPrev) ||
+      trimmedBefore.endsWith("=>") ||
+      trimmedBefore.endsWith("<;>") ||
+      STOP_PRE_KW_RE.test(trimmedBefore)
+    ) {
+      return { token: "stop", index: start };
+    }
+    if (lastCh === "|" && !trimmedBefore.endsWith("||")) {
+      let lineEnd = end;
+      while (lineEnd < n && cleanText[lineEnd] !== "\n") lineEnd += 1;
+      const restLine = cleanText.slice(end, lineEnd);
+      const isPatOrCtor =
+        restLine.includes("=>") ||
+        /^\s*(?:\([^)]*:|\{[^}]*\}\s*:)/.test(restLine);
+      if (!isPatOrCtor) {
+        return { token: "stop", index: start };
+      }
+    }
+  }
+  return null;
+}
+
 function findForbiddenToken(cleanText, filePath) {
   const noGuil = cleanText.replace(/[«»]/g, " ");
   const m = FORBID.exec(noGuil);
@@ -134,6 +218,10 @@ function findForbiddenToken(cleanText, filePath) {
   const md = findDecideNative(noGuil);
   if (md) {
     return md;
+  }
+  const ms = findStopTactic(noGuil);
+  if (ms) {
+    return ms;
   }
   const mi = findForbiddenImport(cleanText, noGuil);
   if (mi) {
@@ -152,21 +240,50 @@ function findForbiddenToken(cleanText, filePath) {
   return null;
 }
 
-const RAW_STR_PREV = /[\p{L}\p{N}_.']/u;
-const CHAR_LIT_PREV = /[\p{L}\p{N}_'»]/u;
+const RAW_STR_PREV = /[\p{L}\p{N}_.'?!]/u;
+const CHAR_LIT_PREV = /[\p{L}\p{N}_'»?!]/u;
 const DECL_NAME_RE = /^[A-Za-z0-9_.']+/;
+
+function isLeanIdRestCodePoint(cp) {
+  return (
+    cp === 0x21 ||
+    cp === 0x27 ||
+    (cp >= 0x30 && cp <= 0x39) ||
+    cp === 0x3f ||
+    (cp >= 0x41 && cp <= 0x5a) ||
+    cp === 0x5f ||
+    (cp >= 0x61 && cp <= 0x7a) ||
+    (cp >= 0xc0 && cp <= 0xd6) ||
+    (cp >= 0xd8 && cp <= 0xf6) ||
+    (cp >= 0xf8 && cp <= 0x17f) ||
+    (cp >= 0x391 && cp <= 0x39f) ||
+    (cp >= 0x3a1 && cp <= 0x3a2) ||
+    (cp >= 0x3a4 && cp <= 0x3a9) ||
+    (cp >= 0x3b1 && cp <= 0x3ba) ||
+    (cp >= 0x3bc && cp <= 0x3fb) ||
+    (cp >= 0x1d62 && cp <= 0x1d6a) ||
+    (cp >= 0x1f00 && cp <= 0x1ffe) ||
+    (cp >= 0x2080 && cp <= 0x2089) ||
+    (cp >= 0x2090 && cp <= 0x209c) ||
+    (cp >= 0x2100 && cp <= 0x214f) ||
+    cp === 0x2c7c ||
+    (cp >= 0x1d49c && cp <= 0x1d59f)
+  );
+}
 
 function prevCodePointMatches(src, i, re) {
   if (i <= 0) return false;
-  const prevCode = src.charCodeAt(i - 1);
-  if (prevCode >= 0xdc00 && prevCode <= 0xdfff && i >= 2) {
+  let cp = src.charCodeAt(i - 1);
+  if (cp >= 0xdc00 && cp <= 0xdfff && i >= 2) {
     const hi = src.charCodeAt(i - 2);
     if (hi >= 0xd800 && hi <= 0xdbff) {
-      const cp = src.codePointAt(i - 2);
-      if (cp !== undefined) return re.test(String.fromCodePoint(cp));
+      const full = src.codePointAt(i - 2);
+      if (full !== undefined) {
+        return isLeanIdRestCodePoint(full) || re.test(String.fromCodePoint(full));
+      }
     }
   }
-  return re.test(src[i - 1]);
+  return isLeanIdRestCodePoint(cp) || re.test(src[i - 1]);
 }
 
 function isRegularFile(p) {
@@ -458,6 +575,19 @@ function stripLeanCommentsAndStrings(src, options = {}) {
         i += 1;
         continue;
       }
+    }
+
+    // Maximal-munch multi-char tokens ending in `-` or `/` must precede `--` / `/-` (L128, L148).
+    if (src.startsWith("<-", i)) {
+      out.push("<-");
+      i += 2;
+      continue;
+    }
+
+    if (src.startsWith("\\/", i)) {
+      out.push("\\/");
+      i += 2;
+      continue;
     }
 
     // Line comment: -- ... \n
