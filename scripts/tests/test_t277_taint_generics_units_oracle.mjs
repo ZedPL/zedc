@@ -14,12 +14,21 @@ import { spawnSync } from "node:child_process";
 
 function parseArgs(argv) {
   let zedc = process.env.ZEDC || process.env.ZEDC_BIN || "";
+  let pureRtArchive = process.env.ZED_RT_PURE_ARCHIVE || "";
+  let pureStartObj = process.env.ZED_START_OBJ || "";
+  let ldBin = process.env.ZED_LD || "ld.lld";
   let rtObj = process.env.ZED_RT_OBJ || "";
   let mainObj = process.env.ZED_MAIN_OBJ || "";
   let selfTest = false;
   for (let i = 0; i < argv.length; i += 1) {
     if ((argv[i] === "--zedc" || argv[i] === "--bin") && i + 1 < argv.length) {
       zedc = argv[++i];
+    } else if (argv[i] === "--pure-rt-archive" && i + 1 < argv.length) {
+      pureRtArchive = argv[++i];
+    } else if (argv[i] === "--pure-start-obj" && i + 1 < argv.length) {
+      pureStartObj = argv[++i];
+    } else if (argv[i] === "--ld" && i + 1 < argv.length) {
+      ldBin = argv[++i];
     } else if (argv[i] === "--rt-obj" && i + 1 < argv.length) {
       rtObj = argv[++i];
     } else if (argv[i] === "--main-obj" && i + 1 < argv.length) {
@@ -27,14 +36,14 @@ function parseArgs(argv) {
     } else if (argv[i] === "--self-test") {
       selfTest = true;
     } else if (argv[i] === "-h" || argv[i] === "--help") {
-      console.log("usage: node test_t277_taint_generics_units_oracle.mjs [--zedc <compiler> [--rt-obj <rt.o> --main-obj <main.o>]] [--self-test]");
+      console.log("usage: node test_t277_taint_generics_units_oracle.mjs [--zedc <compiler> [--pure-rt-archive <a.a> --pure-start-obj <start.o>]] [--self-test]");
       process.exit(0);
     } else {
       console.error(`unknown option: ${argv[i]}`);
       process.exit(2);
     }
   }
-  return { zedc, rtObj, mainObj, selfTest };
+  return { zedc, pureRtArchive, pureStartObj, ldBin, rtObj, mainObj, selfTest };
 }
 
 const MUST_REJECT_CASES = [
@@ -98,7 +107,7 @@ main() -> int {
 }
 `;
 
-function runOracleAgainstCompiler(zedc, rtObj, mainObj, quiet = false) {
+function runOracleAgainstCompiler(zedc, rtObj, mainObj, quiet = false, pureRtArchive = "", pureStartObj = "", ldBin = "ld.lld") {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "t277_oracle_"));
   let failures = 0;
   try {
@@ -126,6 +135,33 @@ function runOracleAgainstCompiler(zedc, rtObj, mainObj, quiet = false) {
         console.error(`FAIL S433_min_m_km: emit-obj failed rc=${rEmit.status} ${rEmit.stderr || rEmit.stdout}`);
       }
       failures += 1;
+    } else if (pureRtArchive && pureStartObj) {
+      const rLink = spawnSync(
+        ldBin,
+        ["-static", "-nostdlib", "--build-id=none", "-e", "_start", pureStartObj, o433, "--start-group", pureRtArchive, "--end-group", "-o", b433],
+        { encoding: "utf8", timeout: 15000 },
+      );
+      if (rLink.status !== 0) {
+        if (!quiet) {
+          console.error(`FAIL S433_min_m_km: pure-Zed link failed rc=${rLink.status} ${rLink.stderr}`);
+        }
+        failures += 1;
+      } else {
+        fs.chmodSync(b433, 0o755);
+        const rRun = spawnSync(b433, [], {
+          encoding: "utf8",
+          timeout: 15000,
+          env: { ...process.env, ZED_S1_VERIFY_LIVE_ZERO: "1", ZED_RT_STRICT: "1" },
+        });
+        if (rRun.status !== 0) {
+          if (!quiet) {
+            console.error(`FAIL S433_min_m_km: min(5 m, 2 km) in km != 0.005 km (rc=${rRun.status})`);
+          }
+          failures += 1;
+        } else if (!quiet) {
+          console.log("PASS S433_min_m_km: exact 0.005 km (pure-Zed static, rc=0)");
+        }
+      }
     } else if (rtObj && mainObj) {
       const rLink = spawnSync("gcc", ["-O2", "-no-pie", o433, rtObj, mainObj, "-lpthread", "-ldl", "-o", b433], {
         encoding: "utf8",
@@ -230,7 +266,7 @@ function isExecutable(p) {
 }
 
 function main() {
-  let { zedc, rtObj, mainObj, selfTest } = parseArgs(process.argv.slice(2));
+  let { zedc, pureRtArchive, pureStartObj, ldBin, rtObj, mainObj, selfTest } = parseArgs(process.argv.slice(2));
   if (selfTest) {
     process.exit(runSelfTest());
   }
@@ -242,7 +278,7 @@ function main() {
       process.exit(runSelfTest());
     }
   }
-  const failures = runOracleAgainstCompiler(zedc, rtObj, mainObj, false);
+  const failures = runOracleAgainstCompiler(zedc, rtObj, mainObj, false, pureRtArchive, pureStartObj, ldBin);
   process.exit(failures === 0 ? 0 : 1);
 }
 

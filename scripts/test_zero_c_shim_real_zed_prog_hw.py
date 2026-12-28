@@ -229,7 +229,7 @@ def run_cmd(
     return proc
 
 
-def check_prerequisites(compiler: Path, v21_compiler: Path, cc_bin: str) -> None:
+def check_prerequisites(compiler: Path, v21_compiler: Path, _cc_bin: str = "") -> None:
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise RuntimeError(
             f"Linux x86_64 host required, got {platform.system()} {platform.machine()}"
@@ -237,7 +237,7 @@ def check_prerequisites(compiler: Path, v21_compiler: Path, cc_bin: str) -> None
     for comp in (compiler, v21_compiler):
         if not comp.is_file() or not os.access(comp, os.X_OK):
             raise RuntimeError(f"executable stage2 compiler not found: {comp}")
-    for tool in ("ar", "ld", "readelf", "nm", "ldd", "objdump", cc_bin):
+    for tool in ("ar", "ld", "readelf", "nm", "ldd", "objdump"):
         if shutil.which(tool) is None:
             raise RuntimeError(f"required host tool missing in PATH: {tool}")
 
@@ -499,74 +499,26 @@ def exec_live_env_i(exe_path: Path, argv_tail: list[str], expected_rc: int) -> N
 
 
 def run_rtg_suite_native(
-    repo_root: Path, compiler: Path, cc_bin: str, prims_o: Path, rtg_dir: Path
+    repo_root: Path, compiler: Path, _cc_bin: str, _prims_o: Path, rtg_dir: Path
 ) -> None:
+    scripts_dir = str(repo_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
     rtg_dir.mkdir(parents=True, exist_ok=True)
     rtg_zed = repo_root / "zed/prelude/rt_exports_s1_abi/s1_abi_rtg_tests.zed"
-    rt_shim_c = repo_root / "zed/selfhost/stage1_driver/rt_shim.c"
-
-    rtg_o = rtg_dir / "s1_abi_rtg_tests.o"
-    rt_shim_o = rtg_dir / "rt_shim.o"
-    main_c = rtg_dir / "z13_rtg_main.c"
-    rtg_bin = rtg_dir / "z13_rtg_bin"
-
-    run_cmd([str(compiler), "emit-obj", str(rtg_zed), str(rtg_o)], cwd=repo_root)
-    run_cmd(
-        [
-            cc_bin,
-            "-O1",
-            "-g0",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fno-strict-aliasing",
-            "-c",
-            str(rt_shim_c),
-            "-o",
-            str(rt_shim_o),
-        ],
-        cwd=repo_root,
+    rt_archive, start_obj = rt_helper.resolve_or_build_pure_rt(
+        repo_root, compiler, rtg_dir / "pure_rt", jobs=4, json_mode=True
     )
-    main_c.write_text(RTG_LEAK_CHECK_MAIN_C, encoding="utf-8")
-    run_cmd(
-        [
-            cc_bin,
-            "-O1",
-            "-no-pie",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            str(main_c),
-            str(rtg_o),
-            str(prims_o),
-            str(rt_shim_o),
-            "-lpthread",
-            "-ldl",
-            "-lm",
-            "-o",
-            str(rtg_bin),
-        ],
-        cwd=repo_root,
+    proc = rt_helper.run_pure_zed_rtg(
+        repo_root, compiler, rtg_zed, rtg_dir, rt_archive, start_obj, tag="z13_rtg"
     )
-    strict_env = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
-    proc = run_cmd([str(rtg_bin)], cwd=repo_root, env=strict_env)
     if "Z13_PRINTLN_OK\n" not in proc.stdout:
         raise RuntimeError(f"s1_println live SYS_write output missing: {proc.stdout!r}")
-    m = re.search(
-        r"Z13_RTG_RESULT rc=(-?\d+) host_live=(-?\d+) pure_live=(-?\d+)", proc.stdout
-    )
-    if not m:
-        raise RuntimeError(f"unexpected RTG output: {proc.stdout!r}")
-    rc_val, host_live, pure_live = int(m.group(1)), int(m.group(2)), int(m.group(3))
-    if rc_val != 0 or host_live != 0 or pure_live != 0:
-        raise RuntimeError(
-            f"s1_abi_rtg_tests failed: rc={rc_val} host_live={host_live} pure_live={pure_live}"
-        )
-    if "leak" in (proc.stdout + proc.stderr).lower():
-        raise RuntimeError(f"leak diagnostic reported:\n{proc.stdout}\n{proc.stderr}")
     print(
         "[8/8] Native RTG suite s1_abi_rtg_tests.zed PASS "
-        "(ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1, rc=0, host_live=0, pure_live=0, s1_println OK)"
+        "(pure-Zed static, ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1, rc=0, live=0, s1_println OK)"
     )
 
 

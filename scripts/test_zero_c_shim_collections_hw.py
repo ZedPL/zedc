@@ -311,14 +311,14 @@ def run_cmd(
     return proc
 
 
-def check_host_tools(compiler: Path, cc_bin: str) -> None:
+def check_host_tools(compiler: Path, _cc_bin: str = "") -> None:
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise RuntimeError(
             f"Linux x86_64 host required, got {platform.system()} {platform.machine()}"
         )
     if not compiler.is_file() or not os.access(compiler, os.X_OK):
         raise RuntimeError(f"executable stage2 compiler not found: {compiler}")
-    for tool in (cc_bin, "ld", "nm", "readelf", "ldd", "objdump", "env"):
+    for tool in ("ld", "nm", "readelf", "ldd", "objdump", "env"):
         if shutil.which(tool) is None:
             raise RuntimeError(f"required host tool missing in PATH: {tool}")
 
@@ -441,41 +441,20 @@ def audit_non_circular_and_style(
 
 
 def run_native_rtg_suite(
-    repo_root: Path, compiler: Path, cc_bin: str, tmp_dir: Path, rt_shim_o: Path
+    repo_root: Path, compiler: Path, _cc_bin: str, tmp_dir: Path, pure_rt: tuple[Path, Path]
 ) -> dict[str, Any]:
+    scripts_dir = str(repo_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
     rtg_zed = repo_root / "zed/prelude/rt_exports_full/rt_exp_full_rtg_tests.zed"
-    rtg_o = tmp_dir / "z7_rtg.o"
-    runner_c = tmp_dir / "z7_rtg_runner.c"
-    rtg_bin = tmp_dir / "z7_rtg_bin"
-
-    run_cmd([str(compiler), "emit-obj", str(rtg_zed), str(rtg_o)], cwd=repo_root)
-    runner_c.write_text(RTG_RUNNER_C, encoding="utf-8")
-    run_cmd(
-        [
-            cc_bin,
-            "-O2",
-            "-no-pie",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            str(runner_c),
-            str(rtg_o),
-            str(rt_shim_o),
-            "-lpthread",
-            "-ldl",
-            "-lm",
-            "-o",
-            str(rtg_bin),
-        ],
-        cwd=repo_root,
+    rt_archive, start_obj = pure_rt
+    rt_helper.run_pure_zed_rtg(
+        repo_root, compiler, rtg_zed, tmp_dir / "z7_rtg", rt_archive, start_obj, tag="z7_rtg"
     )
-    strict_env = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
-    proc = run_cmd([str(rtg_bin)], cwd=repo_root, env=strict_env)
-    m = re.search(r"Z7_RTG_RESULT rc=(-?\d+) live=(-?\d+)", proc.stdout)
-    if not m or int(m.group(1)) != 0 or int(m.group(2)) != 0:
-        raise RuntimeError(f"native RTG suite failed: stdout={proc.stdout!r} stderr={proc.stderr!r}")
-
-    print("[2/5] Native RTG suite PASS: rt_exp_full_rtg_tests (rc=0, live=0, strict=1)")
+    rtg_o = tmp_dir / "z7_rtg" / "z7_rtg.o"
+    print("[2/5] Native RTG suite PASS: rt_exp_full_rtg_tests (pure-Zed static, rc=0, live=0, strict=1)")
     return {"rc": 0, "live_objects": 0, "obj_bytes": rtg_o.stat().st_size}
 
 
@@ -654,42 +633,82 @@ def verify_static_exec_and_run_live(label: str, elf_path: Path) -> dict[str, Any
 
 
 def emit_and_prove_hw_binaries(
-    repo_root: Path, compiler: Path, cc_bin: str, tmp_dir: Path, rt_shim_o: Path
+    repo_root: Path, compiler: Path, _cc_bin: str, tmp_dir: Path, pure_rt: tuple[Path, Path]
 ) -> dict[str, Any]:
+    scripts_dir = str(repo_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
     emit_zed = repo_root / "zed/prelude/rt_exports_full/rt_exp_hw_elf_emit.zed"
     emit_o = tmp_dir / "z7_hw_emit.o"
-    ext_c = tmp_dir / "z7_extractor.c"
+    drv_zed = tmp_dir / "z7_ext_drv.zed"
+    drv_o = tmp_dir / "z7_ext_drv.o"
     ext_bin = tmp_dir / "z7_extractor"
     cutover_elf = tmp_dir / "z7_cutover_hw_proof"
     ld_elf = tmp_dir / "z7_ld_hw_proof"
     obj_dir = tmp_dir / "objs"
     obj_dir.mkdir(parents=True, exist_ok=True)
+    rt_archive, start_obj = pure_rt
 
     run_cmd([str(compiler), "emit-obj", str(emit_zed), str(emit_o)], cwd=repo_root)
-    ext_c.write_text(ELF_EXTRACTOR_C, encoding="utf-8")
-    run_cmd(
-        [
-            cc_bin,
-            "-O2",
-            "-no-pie",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            str(ext_c),
-            str(emit_o),
-            str(rt_shim_o),
-            "-lpthread",
-            "-ldl",
-            "-lm",
-            "-o",
-            str(ext_bin),
-        ],
-        cwd=repo_root,
+    rt_helper.normalize_entry_symbols(
+        emit_o, ("z7_hw_proof_static_elf_bytes", "z7_hw_proof_unit_count", "z7_hw_proof_unit_obj_bytes")
+    )
+    drv_zed.write_text(
+        'PortCaps = [];\n\n'
+        '@foreign("c", "z7_hw_proof_static_elf_bytes")\n'
+        'local emit_static: () -> [int];\n\n'
+        '@foreign("c", "z7_hw_proof_unit_count")\n'
+        'local emit_cnt: () -> int;\n\n'
+        '@foreign("c", "z7_hw_proof_unit_obj_bytes")\n'
+        'local emit_unit: (idx: int) -> [int];\n\n'
+        'local dump_hex(xs: [int]) -> int {\n'
+        '    n = xs.len;\n'
+        '    if n <= 0 { return 4; }\n'
+        '    hex = "0123456789abcdef";\n'
+        '    bad_cnt = loop i {\n'
+        '        initial .bad = 0;\n'
+        '        while i < n;\n'
+        '        v = xs[i] else #outOfBounds -> -1;\n'
+        '        bad\' = if v < 0 || v > 255 { 1 } else {\n'
+        '            _w = writeStdout(hex.slice(shr(v, 4), shr(v, 4) + 1) ++ hex.slice(bitAnd(v, 15), bitAnd(v, 15) + 1));\n'
+        '            bad\n'
+        '        };\n'
+        '    }.bad;\n'
+        '    if bad_cnt != 0 { return 6; }\n'
+        '    _nl = writeStdout("\\n");\n'
+        '    0\n'
+        '}\n\n'
+        'main() -> int {\n'
+        '    r0 = dump_hex(emit_static());\n'
+        '    if r0 != 0 { return r0; }\n'
+        '    nu = emit_cnt();\n'
+        '    if nu != 6 { return 9; }\n'
+        '    bad = loop i {\n'
+        '        initial .e = 0;\n'
+        '        while i < nu;\n'
+        '        rc = dump_hex(emit_unit(i));\n'
+        '        e\' = if e == 0 && rc != 0 { rc } else { e };\n'
+        '    }.e;\n'
+        '    if bad != 0 { return bad; }\n'
+        '    _ok = writeStdout("Z7_ELF_EXTRACT_OK units=6 live=0\\n");\n'
+        '    0\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    run_cmd([str(compiler), "emit-obj", str(drv_zed), str(drv_o)], cwd=repo_root)
+    rt_helper.link_pure_zed_static_elf(
+        [drv_o, emit_o], ext_bin, rt_archive, start_obj, cwd=repo_root, check=True
     )
     strict_env = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
-    res = run_cmd([str(ext_bin), str(cutover_elf), str(obj_dir)], cwd=repo_root, env=strict_env)
-    if "Z7_ELF_EXTRACT_OK units=6 live=0" not in res.stdout:
-        raise RuntimeError(f"unexpected extractor output: {res.stdout!r}")
+    res = run_cmd([str(ext_bin)], cwd=repo_root, env=strict_env)
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    if len(lines) < 8 or "Z7_ELF_EXTRACT_OK units=6 live=0" not in lines[-1]:
+        raise RuntimeError(f"unexpected extractor output: {res.stdout[-300:]!r}")
+    cutover_elf.write_bytes(bytes.fromhex(lines[-8]))
+    for idx in range(6):
+        (obj_dir / f"z7_unit_{idx}.o").write_bytes(bytes.fromhex(lines[-7 + idx]))
 
     cutover_rep = verify_static_exec_and_run_live("cutover_static_elf64", cutover_elf)
     print(
@@ -754,27 +773,17 @@ def main() -> int:
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="z7_hw_proof_"))
     try:
-        rt_shim_c = repo_root / "zed/selfhost/stage1_driver/rt_shim.c"
-        rt_shim_o = tmp_dir / "z7_rt_shim.o"
-        run_cmd(
-            [
-                args.cc,
-                "-O2",
-                "-g0",
-                "-Wall",
-                "-Wextra",
-                "-Werror",
-                "-fno-strict-aliasing",
-                "-c",
-                str(rt_shim_c),
-                "-o",
-                str(rt_shim_o),
-            ],
-            cwd=repo_root,
+        scripts_dir = str(repo_root / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
+        pure_rt = rt_helper.resolve_or_build_pure_rt(
+            repo_root, compiler, tmp_dir / "pure_rt", jobs=4, json_mode=True
         )
-        rtg_rep = run_native_rtg_suite(repo_root, compiler, args.cc, tmp_dir, rt_shim_o)
+        rtg_rep = run_native_rtg_suite(repo_root, compiler, args.cc, tmp_dir, pure_rt)
         obj_rep = audit_compiled_runtime_objs(repo_root, compiler, tmp_dir)
-        hw_rep = emit_and_prove_hw_binaries(repo_root, compiler, args.cc, tmp_dir, rt_shim_o)
+        hw_rep = emit_and_prove_hw_binaries(repo_root, compiler, args.cc, tmp_dir, pure_rt)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 

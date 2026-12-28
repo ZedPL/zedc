@@ -164,14 +164,14 @@ def run_cmd(
     return proc
 
 
-def check_host_tools(compiler: Path, cc_bin: str) -> None:
+def check_host_tools(compiler: Path, _cc_bin: str = "") -> None:
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise RuntimeError(
             f"Linux x86_64 host required, got {platform.system()} {platform.machine()}"
         )
     if not compiler.is_file() or not os.access(compiler, os.X_OK):
         raise RuntimeError(f"executable stage2 compiler not found: {compiler}")
-    for tool in (cc_bin, "readelf", "nm", "ldd", "objdump", "env"):
+    for tool in ("readelf", "nm", "ldd", "objdump", "env"):
         if shutil.which(tool) is None:
             raise RuntimeError(f"required host tool missing in PATH: {tool}")
 
@@ -179,61 +179,33 @@ def check_host_tools(compiler: Path, cc_bin: str) -> None:
 def compile_run_rtg_and_extract_elf(
     repo_root: Path,
     compiler: Path,
-    cc_bin: str,
+    _cc_bin: str,
     tmp_dir: Path,
     proof_elf: Path,
 ) -> None:
+    scripts_dir = str(repo_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
     rtg_zed = repo_root / "zed/selfhost/codegen/rt_cutover/cutover_e2e_rtg_tests.zed"
-    rt_shim_c = repo_root / "zed/selfhost/stage1_driver/rt_shim.c"
-
-    rtg_o = tmp_dir / "cutover_e2e_rtg_tests.o"
-    rt_shim_o = tmp_dir / "rt_shim.o"
-    harness_c = tmp_dir / "cutover_host_harness.c"
-    harness_bin = tmp_dir / "cutover_host_harness"
-
-    run_cmd([str(compiler), "emit-obj", str(rtg_zed), str(rtg_o)], cwd=repo_root)
-    run_cmd(
-        [
-            cc_bin,
-            "-O2",
-            "-g0",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fno-strict-aliasing",
-            "-c",
-            str(rt_shim_c),
-            "-o",
-            str(rt_shim_o),
-        ],
-        cwd=repo_root,
+    rt_archive, start_obj = rt_helper.resolve_or_build_pure_rt(
+        repo_root, compiler, tmp_dir / "pure_rt", jobs=4, json_mode=True
     )
-    harness_c.write_text(HOST_HARNESS_C, encoding="utf-8")
-    run_cmd(
-        [
-            cc_bin,
-            "-O2",
-            "-no-pie",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            str(harness_c),
-            str(rtg_o),
-            str(rt_shim_o),
-            "-lpthread",
-            "-ldl",
-            "-lm",
-            "-o",
-            str(harness_bin),
-        ],
-        cwd=repo_root,
+    emitted = rt_helper.emit_bytes_via_pure_zed(
+        repo_root,
+        compiler,
+        rtg_zed,
+        ("cutover_hw_proof_elf_bytes",),
+        tmp_dir / "z6_extract",
+        rt_archive,
+        start_obj,
+        run_zed_main_first=True,
+        tag="z6_cutover",
     )
-    strict_env = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
-    res = run_cmd([str(harness_bin), str(proof_elf)], cwd=repo_root, env=strict_env)
-    if "RTG_AND_ELF_EXTRACT_OK" not in res.stdout or "live=0" not in res.stdout:
-        raise RuntimeError(f"unexpected host harness output: {res.stdout!r}")
+    proof_elf.write_bytes(emitted[0])
     print(
-        f"[1/4] Native RTG PASS (rc=0, live=0) & emitted static ELF64: "
+        f"[1/4] Native RTG PASS (pure-Zed static, rc=0, live=0) & emitted static ELF64: "
         f"{proof_elf} ({proof_elf.stat().st_size} bytes)"
     )
 

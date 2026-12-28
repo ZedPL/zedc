@@ -231,14 +231,14 @@ def run_cmd(
     return proc
 
 
-def check_prerequisites(compiler: Path, cc_bin: str) -> None:
+def check_prerequisites(compiler: Path, _cc_bin: str = "") -> None:
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise RuntimeError(
             f"Linux x86_64 host required, got {platform.system()} {platform.machine()}"
         )
     if not compiler.is_file() or not os.access(compiler, os.X_OK):
         raise RuntimeError(f"executable stage2 compiler not found: {compiler}")
-    for tool in ("ar", "ld", "objcopy", "readelf", "nm", "ldd", cc_bin):
+    for tool in ("ar", "ld", "objcopy", "readelf", "nm", "ldd"):
         if shutil.which(tool) is None:
             raise RuntimeError(f"required host tool missing in PATH: {tool}")
 
@@ -432,44 +432,40 @@ def build_pure_rt_install_tree(
 
 
 def build_zsle_plan_driver(
-    repo_root: Path, compiler: Path, cc_bin: str, work_dir: Path
+    repo_root: Path, compiler: Path, _cc_bin: str, work_dir: Path
 ) -> Path:
+    scripts_dir = str(repo_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
     zsle_zed = repo_root / "zed/selfhost/zedc/zero_shim_link_exec.zed"
     zsle_o = work_dir / "zsle.o"
-    drv_c = work_dir / "zsle_driver.c"
-    rt_shim_o = work_dir / "rt_shim_host.o"
+    drv_zed = work_dir / "zsle_driver.zed"
+    drv_o = work_dir / "zsle_driver.o"
     drv_bin = work_dir / "zsle_plan_driver"
 
-    run_cmd([str(compiler), "emit-obj", str(zsle_zed), str(zsle_o)], cwd=repo_root)
-    run_cmd(
-        [
-            cc_bin,
-            "-O1",
-            "-g0",
-            "-fno-strict-aliasing",
-            "-c",
-            str(repo_root / "zed/selfhost/stage1_driver/rt_shim.c"),
-            "-o",
-            str(rt_shim_o),
-        ],
-        cwd=repo_root,
+    rt_archive, start_obj = rt_helper.resolve_or_build_pure_rt(
+        repo_root, compiler, work_dir / "pure_rt", jobs=4, json_mode=True
     )
-    drv_c.write_text(ZSLE_DRIVER_C, encoding="utf-8")
-    run_cmd(
-        [
-            cc_bin,
-            "-O1",
-            "-no-pie",
-            str(drv_c),
-            str(zsle_o),
-            str(rt_shim_o),
-            "-lpthread",
-            "-ldl",
-            "-lm",
-            "-o",
-            str(drv_bin),
-        ],
-        cwd=repo_root,
+    run_cmd([str(compiler), "emit-obj", str(zsle_zed), str(zsle_o)], cwd=repo_root)
+    rt_helper.normalize_entry_symbols(zsle_o, ("render_zero_shim_ld_argv_from_args",))
+    drv_zed.write_text(
+        'PortCaps = [];\n\n'
+        '@foreign("c", "s1_argv_get")\n'
+        'local raw_argv_get: () -> [Utf8String];\n\n'
+        '@foreign("c", "render_zero_shim_ld_argv_from_args")\n'
+        'local render_ld_argv: (xs: [Utf8String]) -> Utf8String;\n\n'
+        'main() -> int {\n'
+        '    out = render_ld_argv(raw_argv_get());\n'
+        '    _w = writeStdout(out);\n'
+        '    0\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    run_cmd([str(compiler), "emit-obj", str(drv_zed), str(drv_o)], cwd=repo_root)
+    rt_helper.link_pure_zed_static_elf(
+        [drv_o, zsle_o], drv_bin, rt_archive, start_obj, cwd=repo_root, check=True
     )
     return drv_bin
 
@@ -577,41 +573,31 @@ def exec_live_env_i(exe_path: Path, expected_rc: int, expected_stdout: str) -> N
 
 
 def run_native_rtg_suite(
-    repo_root: Path, compiler: Path, cc_bin: str, work_dir: Path
+    repo_root: Path, compiler: Path, _cc_bin: str, work_dir: Path
 ) -> None:
-    rtg_zed = repo_root / "zed/selfhost/zedc/tests/audit_56c_zero_shim_link_exec_rtg_tests.zed"
-    rtg_o = work_dir / "rtg_56c.o"
-    rt_shim_o = work_dir / "rt_shim_host.o"
-    main_c = work_dir / "rtg_56c_main.c"
-    rtg_bin = work_dir / "rtg_56c_bin"
+    scripts_dir = str(repo_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import pure_zed_rt_link_helper as rt_helper  # noqa: E402
 
-    fast_env = dict(os.environ, ZED_OPT_LEVEL="0")
-    run_cmd([str(compiler), "emit-obj", str(rtg_zed), str(rtg_o)], cwd=repo_root, env=fast_env)
-    main_c.write_text(RTG_MAIN_C, encoding="utf-8")
-    run_cmd(
-        [
-            cc_bin,
-            "-O1",
-            "-no-pie",
-            str(main_c),
-            str(rtg_o),
-            str(rt_shim_o),
-            "-lpthread",
-            "-ldl",
-            "-lm",
-            "-o",
-            str(rtg_bin),
-        ],
-        cwd=repo_root,
+    rtg_zed = repo_root / "zed/selfhost/zedc/tests/audit_56c_zero_shim_link_exec_rtg_tests.zed"
+    rt_archive, start_obj = rt_helper.resolve_or_build_pure_rt(
+        repo_root, compiler, work_dir / "pure_rt", jobs=4, json_mode=True
     )
-    strict_env = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
-    proc = run_cmd([str(rtg_bin)], cwd=repo_root, env=strict_env)
-    m = re.search(r"Z20C_RTG_RESULT rc=(-?\d+) live=(-?\d+)", proc.stdout)
-    if not m or int(m.group(1)) != 0 or int(m.group(2)) != 0:
-        raise RuntimeError(f"audit_56c RTG failed: {proc.stdout!r}\n{proc.stderr!r}")
+    fast_env = dict(os.environ, ZED_OPT_LEVEL="0")
+    rt_helper.run_pure_zed_rtg(
+        repo_root,
+        compiler,
+        rtg_zed,
+        work_dir / "rtg_56c",
+        rt_archive,
+        start_obj,
+        emit_env=fast_env,
+        tag="rtg_56c",
+    )
     print(
         "[7/7] Native RTG suite audit_56c_zero_shim_link_exec_rtg_tests.zed PASS "
-        "(ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1, 5/5 suites, rc=0, live=0)"
+        "(pure-Zed static, ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1, 5/5 suites, rc=0, live=0)"
     )
 
 

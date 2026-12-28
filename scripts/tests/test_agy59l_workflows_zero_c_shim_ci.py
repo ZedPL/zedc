@@ -387,9 +387,10 @@ class TestAgy59lWorkflowsZeroCShimCI(unittest.TestCase):
 
         # 1. pure-zed-bootstrap: Zero-C-Shim 4-bin + 12-plugin build + real executable RTG + fail-closed Q1/Q2/B11
         boot_run = _job_runs(ci_doc, "pure-zed-bootstrap")
+        self.assertNotIn("gcc", boot_run, "ci.yml:pure-zed-bootstrap must not install or invoke gcc")
         for needle in (
             "--zero-c-shim",
-            "--allow-c-plugins",
+            "--pure-zed-plugins",
             "lib/zed/rt/libzed_rt_pure.a",
             "lib/zed/rt/zed_start.o",
             "zed/selfhost/zedc_full/boot_main.zed",

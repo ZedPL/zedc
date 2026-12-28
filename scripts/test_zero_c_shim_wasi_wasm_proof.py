@@ -187,55 +187,47 @@ def audit_c_exports(repo_root: Path, compiler: Path, tmp_dir: Path) -> None:
     )
 
 
-def build_native_shims(repo_root: Path, cc_bin: str, tmp_dir: Path) -> tuple[Path, Path]:
-    rt_shim_o = tmp_dir / "rt_shim.o"
-    main_shim_c = tmp_dir / "main_shim.c"
-    main_shim_o = tmp_dir / "main_shim.o"
-    main_shim_c.write_text(MAIN_SHIM_C, encoding="utf-8")
-    run_cmd(
-        [
-            cc_bin,
-            "-O2",
-            "-ffp-contract=off",
-            "-c",
-            str(repo_root / "zed/selfhost/stage1_driver/rt_shim.c"),
-            "-o",
-            str(rt_shim_o),
-        ],
-        cwd=repo_root,
+def build_native_shims(repo_root: Path, compiler: Path, tmp_dir: Path) -> tuple[Path, Path]:
+    scripts_dir = str(repo_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
+    return rt_helper.resolve_or_build_pure_rt(
+        repo_root, compiler, tmp_dir / "pure_rt", jobs=4, json_mode=True
     )
-    run_cmd([cc_bin, "-O2", "-c", str(main_shim_c), "-o", str(main_shim_o)], cwd=repo_root)
-    return rt_shim_o, main_shim_o
 
 
 def run_native_rtg(
-    repo_root: Path, compiler: Path, cc_bin: str, rt_shim_o: Path, main_shim_o: Path, tmp_dir: Path
+    repo_root: Path, compiler: Path, _cc_bin: str, rt_archive: Path, start_obj: Path, tmp_dir: Path
 ) -> None:
+    scripts_dir = str(repo_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
     rtg_zed = repo_root / "zed/prelude/rt_exports_wasi/rt_exp_wasi_rtg_tests.zed"
-    rtg_o = tmp_dir / "rt_exp_wasi_rtg_tests.o"
-    rtg_bin = tmp_dir / "rt_exp_wasi_rtg_bin"
-    run_cmd([str(compiler), "emit-obj", str(rtg_zed), str(rtg_o)], cwd=repo_root)
-    run_cmd(
-        [cc_bin, "-O2", str(main_shim_o), str(rtg_o), str(rt_shim_o), "-lm", "-lpthread", "-o", str(rtg_bin)],
-        cwd=repo_root,
+    rt_helper.run_pure_zed_rtg(
+        repo_root, compiler, rtg_zed, tmp_dir / "wasi_rtg", rt_archive, start_obj, tag="wasi_rtg"
     )
-    env = dict(os.environ)
-    env["ZED_S1_VERIFY_LIVE_ZERO"] = "1"
-    env["ZED_RT_STRICT"] = "1"
-    run_cmd([str(rtg_bin)], env=env, expect_rc=0)
-    print("[3/6] Standalone native RTG PASS (ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1, rc=0, 0 leaks)")
+    print("[3/6] Standalone native RTG PASS (pure-Zed static, ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1, rc=0, 0 leaks)")
 
 
 def extract_and_validate_wasms(
     repo_root: Path,
     compiler: Path,
-    cc_bin: str,
-    rt_shim_o: Path,
-    main_shim_o: Path,
+    _cc_bin: str,
+    rt_archive: Path,
+    start_obj: Path,
     wasm_validate: str,
     wasm2wat: str,
     tmp_dir: Path,
 ) -> dict[str, Path]:
+    scripts_dir = str(repo_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
     pkg_dir = tmp_dir / "dump_pkg"
     pkg_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(repo_root / "zed/prelude/rt_exports_wasi/zed.manifest", pkg_dir / "zed.manifest")
@@ -245,12 +237,9 @@ def extract_and_validate_wasms(
     )
     dump_zed = pkg_dir / "dump_wasm.zed"
     dump_zed.write_text(DUMP_WASM_ZED, encoding="utf-8")
-    dump_o = tmp_dir / "dump_wasm.o"
     dump_bin = tmp_dir / "dump_wasm_bin"
-    run_cmd([str(compiler), "emit-obj", str(dump_zed), str(dump_o)], cwd=repo_root)
-    run_cmd(
-        [cc_bin, "-O2", str(main_shim_o), str(dump_o), str(rt_shim_o), "-lm", "-lpthread", "-o", str(dump_bin)],
-        cwd=repo_root,
+    rt_helper.emit_and_link_zed_pure(
+        repo_root, compiler, dump_zed, dump_bin, tmp_dir, rt_archive, start_obj
     )
     env = dict(os.environ)
     env["ZED_S1_VERIFY_LIVE_ZERO"] = "1"
@@ -431,14 +420,14 @@ def main() -> int:
     try:
         audit_style_fmt_and_check(repo_root, compiler)
         audit_c_exports(repo_root, compiler, tmp_dir)
-        rt_shim_o, main_shim_o = build_native_shims(repo_root, args.cc, tmp_dir)
-        run_native_rtg(repo_root, compiler, args.cc, rt_shim_o, main_shim_o, tmp_dir)
+        rt_archive, start_obj = build_native_shims(repo_root, compiler, tmp_dir)
+        run_native_rtg(repo_root, compiler, args.cc, rt_archive, start_obj, tmp_dir)
         paths = extract_and_validate_wasms(
             repo_root,
             compiler,
             args.cc,
-            rt_shim_o,
-            main_shim_o,
+            rt_archive,
+            start_obj,
             args.wasm_validate,
             args.wasm2wat,
             tmp_dir,

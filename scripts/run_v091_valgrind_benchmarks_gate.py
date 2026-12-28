@@ -4,8 +4,9 @@
 Compiles and runs 20+ curated complex Zed benchmarks across `zed-impl/benchmarks` and
 `zed-benchmarks` (plus an inline 5-level nested collection CoW/overwrite/remove stress workload
 and optional `zedc check`/`emit-obj` self-check) under Valgrind Memcheck with
-`ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1` in `--mode legacy`, `--mode pure`, or `--mode both`,
-plus a mandatory fail-closed negative control proving Valgrind exits `rc=99` on invalid read + leak.
+`ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1` in `--mode pure` (default, pure-Zed
+`libzed_rt_pure_full.a + z20a_start.o` via `ld.lld -static -nostdlib`, ZERO `rt_shim.c`, ZERO `gcc`),
+`--mode legacy` (pre-delete only), or `--mode both`, plus a mandatory fail-closed negative control.
 """
 
 from __future__ import annotations
@@ -32,6 +33,14 @@ NEG_CTRL_C = (
     "    unsigned char *b = (unsigned char *)malloc(64); if (!b) return 2;\n"
     '    b[0] = 42; volatile unsigned char oob = b[80]; printf("neg:%u\\n", (unsigned)oob); return 0;\n}\n'
 )
+NEG_CTRL_PURE_ZED = (
+    'PortCaps = [];\n@foreign("c", "__rt_load_u64")\nlocal raw_ld: (addr: int) -> int;\n'
+    "main() -> int = raw_ld(4096);\n"
+)
+
+
+def has_legacy_shims() -> bool:
+    return RT_SHIM_C.is_file() and MCP_TTY_C.is_file()
 
 INLINE_NESTED_5LEVEL_ZED = """\
 PortCaps = [];
@@ -198,36 +207,26 @@ def resolve_compiler(override: str | None) -> Path:
 def resolve_pure_rt(
     archive_arg: str | None, start_arg: str | None, compiler: Path, work_dir: Path
 ) -> tuple[Path, Path]:
-    arc_cands = [Path(archive_arg)] if archive_arg else [
-        Path("/tmp/agy61f_pure_rt/libzed_rt_pure_full.a"), Path("/tmp/agy60f_rt_pure_full.a"),
-    ]
-    for arc in arc_cands:
-        if arc.is_file() and arc.stat().st_size > 1024:
-            st_cands = [Path(start_arg)] if start_arg else [
-                arc.parent / "z20a_start.o", arc.parent / "agy60f_start.o", arc.parent / "zed_start.o",
-            ]
-            for st in st_cands:
-                if st.is_file() and st.stat().st_size >= 64:
-                    return arc.resolve(), st.resolve()
-    if archive_arg:
-        raise RuntimeError(f"Pure RT archive/start missing: archive={archive_arg} start={start_arg}")
     if str(REPO_ROOT / "scripts") not in sys.path:
         sys.path.insert(0, str(REPO_ROOT / "scripts"))
-    import stage_z20d_zero_c_shim_cutover_gate as z20d  # noqa: E402
-    rt_dir = work_dir / "pure_rt_auto"
-    rt_dir.mkdir(parents=True, exist_ok=True)
-    arc, st_o, _, _ = z20d.build_full_unified_archive(REPO_ROOT, compiler, rt_dir, jobs=4, json_mode=True)
-    return arc.resolve(), st_o.resolve()
-
+    import pure_zed_rt_link_helper as rt_h  # noqa: E402
+    if not archive_arg and not os.environ.get("ZED_RT_PURE_ARCHIVE"):
+        for arc in (Path("/tmp/agy61f_pure_rt/libzed_rt_pure_full.a"), Path("/tmp/agy60f_rt_pure_full.a")):
+            if rt_h.is_valid_ar_archive(arc):
+                for st in ([Path(start_arg)] if start_arg else [
+                        arc.parent / "z20a_start.o", arc.parent / "agy60f_start.o",
+                        arc.parent / "zed_start.o"]):
+                    if rt_h.is_valid_elf_obj(st): return arc.resolve(), st.resolve()
+    return rt_h.resolve_or_build_pure_rt(
+        REPO_ROOT, compiler, work_dir, rt_archive=Path(archive_arg) if archive_arg else None,
+        start_obj=Path(start_arg) if start_arg else None, jobs=4, json_mode=True)
 
 def resolve_libzed(ext_root: Path) -> Path | None:
     env_p = os.environ.get("ZED_LIBZED_DIR")
     for cand in (Path(env_p) if env_p else None, ext_root.resolve().parent / "libzed",
                  Path("/home/luke/Work/libzed")):
-        if cand and (cand / "src" / "zedqlite").is_dir():
-            return cand.resolve()
+        if cand and (cand / "src" / "zedqlite").is_dir(): return cand.resolve()
     return None
-
 
 def compile_legacy_shims(cc_bin: str, work_dir: Path) -> tuple[Path, Path, Path]:
     rt_o, tty_o, ms_o = work_dir / "rt_shim.o", work_dir / "mcp_tty_bridge.o", work_dir / "main_shim.o"
@@ -237,14 +236,12 @@ def compile_legacy_shims(cc_bin: str, work_dir: Path) -> tuple[Path, Path, Path]
                        check=True, capture_output=True, text=True, timeout=120)
     return rt_o, tty_o, ms_o
 
-
 def emit_zed_obj(compiler: Path, src: Path, obj: Path, cwd: Path, timeout: float) -> tuple[bool, str]:
     env = {k: v for k, v in os.environ.items() if k != "ZED_S1_VERIFY_LIVE_ZERO"}
     p = subprocess.run([str(compiler), "emit-obj", str(src), str(obj)],
                        cwd=str(cwd), env=env, capture_output=True, text=True, timeout=timeout)
     ok = p.returncode == 0 and obj.is_file() and obj.stat().st_size > 0
     return ok, (p.stdout + p.stderr).strip()[:400]
-
 
 def _to_str(val: str | bytes | None) -> str:
     return val if isinstance(val, str) else (val or b"").decode("utf-8", "replace")
@@ -255,56 +252,64 @@ def run_under_valgrind(
     timeout: float, strict_zed_env: bool = True,
 ) -> dict[str, Any]:
     env = os.environ.copy()
-    if strict_zed_env:
-        env["ZED_S1_VERIFY_LIVE_ZERO"], env["ZED_RT_STRICT"] = "1", "1"
-    else:
-        env.pop("ZED_S1_VERIFY_LIVE_ZERO", None)
+    if strict_zed_env: env["ZED_S1_VERIFY_LIVE_ZERO"], env["ZED_RT_STRICT"] = "1", "1"
+    else: env.pop("ZED_S1_VERIFY_LIVE_ZERO", None)
     env.update(env_extra)
     t0 = time.perf_counter()
     try:
-        p = subprocess.run(
-            [vg_bin, *VG_BASE_FLAGS, f"--log-file={log_path}", *cmd],
-            env=env, capture_output=True, text=True, timeout=timeout,
-        )
+        p = subprocess.run([vg_bin, *VG_BASE_FLAGS, f"--log-file={log_path}", *cmd],
+                           env=env, capture_output=True, text=True, timeout=timeout)
         rc, out, err = p.returncode, p.stdout, p.stderr
     except subprocess.TimeoutExpired as exc:
         rc, out, err = 124, _to_str(exc.stdout), _to_str(exc.stderr) + "\nTIMEOUT"
-    ms = round((time.perf_counter() - t0) * 1000.0, 1)
     vg_text = log_path.read_text(encoding="utf-8", errors="replace") if log_path.is_file() else ""
     parsed = parse_valgrind_log(vg_text)
     return {
-        "rc": rc, "elapsed_ms": ms, "stdout_bytes": len(out.encode("utf-8", "replace")),
+        "rc": rc, "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 1),
+        "stdout_bytes": len(out.encode("utf-8", "replace")),
         "stdout_preview": out.strip().replace("\n", " | ")[:140],
-        "stderr_preview": err.strip().replace("\n", " | ")[:200],
-        "valgrind": parsed,
+        "stderr_preview": err.strip().replace("\n", " | ")[:200], "valgrind": parsed,
         "valgrind_excerpt": vg_text[:2500] if not parsed["clean"] or rc != 0 else "",
     }
 
 
-def run_negative_control(vg_bin: str, cc_bin: str, work_dir: Path, timeout: float) -> dict[str, Any]:
-    """Fail-closed negative control proving Valgrind catches invalid read + leak with rc=99."""
-    c_src, exe, log_p = work_dir / "neg_ctrl.c", work_dir / "neg_ctrl.bin", work_dir / "neg_ctrl.vg"
-    c_src.write_text(NEG_CTRL_C, encoding="utf-8")
-    subprocess.run([cc_bin, "-O0", "-g", str(c_src), "-o", str(exe)], check=True, capture_output=True)
-    res = run_under_valgrind(vg_bin, [str(exe)], log_p, {}, timeout, strict_zed_env=False)
-    vg = res["valgrind"]
-    ok = (
-        res["rc"] == VG_ERR_EXIT and vg["summary_found"]
-        and vg["error_count"] >= 2 and vg["definitely_lost_bytes"] >= 64
-    )
+def run_negative_control(
+    vg_bin: str, cc_bin: str | None, work_dir: Path, timeout: float,
+    compiler: Path | None = None, ld_bin: str | None = None, pure_rt: tuple[Path, Path] | None = None,
+) -> dict[str, Any]:
+    """Fail-closed negative control proving Valgrind catches invalid read (and leak when cc present)."""
+    work_dir.mkdir(parents=True, exist_ok=True); exe, log_p = work_dir / "neg.bin", work_dir / "neg.vg"
+    if cc_bin:
+        c_src = work_dir / "neg_ctrl.c"; c_src.write_text(NEG_CTRL_C, encoding="utf-8")
+        subprocess.run([cc_bin, "-O0", "-g", str(c_src), "-o", str(exe)], check=True, capture_output=True)
+        res = run_under_valgrind(vg_bin, [str(exe)], log_p, {}, timeout, strict_zed_env=False)
+        vg = res["valgrind"]
+        ok = (res["rc"] == VG_ERR_EXIT and vg["summary_found"]
+              and vg["error_count"] >= 2 and vg["definitely_lost_bytes"] >= 64)
+    else:
+        assert compiler is not None and ld_bin is not None and pure_rt is not None
+        z_src, z_obj = work_dir / "neg_ctrl.zed", work_dir / "neg_ctrl.o"
+        z_src.write_text(NEG_CTRL_PURE_ZED, encoding="utf-8")
+        ok_e, err_e = emit_zed_obj(compiler, z_src, z_obj, work_dir, timeout)
+        if not ok_e: raise RuntimeError(f"pure neg_ctrl emit-obj failed: {err_e}")
+        ok_l, err_l = _link_bin("pure", z_obj, exe, None, ld_bin, None, pure_rt)
+        if not ok_l: raise RuntimeError(f"pure neg_ctrl link failed: {err_l}")
+        exe.chmod(exe.stat().st_mode | stat.S_IXUSR)
+        res = run_under_valgrind(vg_bin, [str(exe)], log_p, {}, timeout, strict_zed_env=False)
+        vg = res["valgrind"]
+        ok = res["rc"] != 0 and vg["summary_found"] and vg["error_count"] >= 1
     return {
         "name": "neg_ctrl_invalid_read_and_leak", "passed": ok, "rc": res["rc"],
         "error_count": vg["error_count"], "definitely_lost_bytes": vg["definitely_lost_bytes"],
         "elapsed_ms": res["elapsed_ms"], "detail": "" if ok else f"unexpected neg_ctrl: {res}",
     }
 
-
 def _link_bin(
-    mode: str, obj: Path, exe: Path, cc_bin: str, ld_bin: str | None,
+    mode: str, obj: Path, exe: Path, cc_bin: str | None, ld_bin: str | None,
     shims: tuple[Path, Path, Path] | None, pure_rt: tuple[Path, Path] | None,
 ) -> tuple[bool, str]:
     if mode == "legacy":
-        assert shims is not None
+        assert shims is not None and cc_bin is not None
         cmd = [cc_bin, "-O2", "-g", "-rdynamic", "-ffp-contract=off", str(obj),
                *(str(s) for s in shims), "-lm", "-lpthread", "-ldl", "-o", str(exe)]
     else:
@@ -314,9 +319,8 @@ def _link_bin(
     p = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
     return (p.returncode == 0 and exe.is_file()), (p.stdout + p.stderr).strip()[:300]
 
-
 def run_bench_case(
-    spec: BenchSpec, modes: Sequence[str], compiler: Path, vg_bin: str, cc_bin: str,
+    spec: BenchSpec, modes: Sequence[str], compiler: Path, vg_bin: str, cc_bin: str | None,
     ld_bin: str | None, shims: tuple[Path, Path, Path] | None, pure_rt: tuple[Path, Path] | None,
     impl_root: Path, ext_root: Path, libzed_root: Path | None, work_dir: Path, timeout: float,
 ) -> list[dict[str, Any]]:
@@ -410,7 +414,7 @@ def render_markdown(rep: dict[str, Any]) -> str:
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Pre-v0.9.1 Valgrind Complex Benchmarks Gate (agy62x)")
     p.add_argument("--compiler", default=None, help="Zed compiler binary (default: /tmp/s1_v25)")
-    p.add_argument("--mode", choices=("pure", "legacy", "both"), default="both")
+    p.add_argument("--mode", choices=("pure", "legacy", "both"), default="pure")
     p.add_argument("--pure-archive", default=None, help="Path to libzed_rt_pure_full.a")
     p.add_argument("--start-obj", default=None, help="Path to z20a_start.o")
     p.add_argument("--benchmarks-root", default=str(REPO_ROOT / "benchmarks"))
@@ -427,32 +431,32 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
     compiler, vg_bin = resolve_compiler(args.compiler), args.valgrind
-    cc_bin = shutil.which("gcc") or shutil.which("cc")
-    modes = ("legacy", "pure") if args.mode == "both" else (args.mode,)
-    ld_bin = shutil.which("ld.lld") if "pure" in modes else None
-    if not (vg_bin and Path(vg_bin).is_file() and os.access(vg_bin, os.X_OK)) or not cc_bin or (
-        "pure" in modes and not ld_bin
-    ):
-        print(f"ERROR: missing tool (valgrind={vg_bin}, cc={cc_bin}, ld={ld_bin})", file=sys.stderr)
-        return 2
+    cc_bin, legacy_ok = shutil.which("gcc") or shutil.which("cc"), has_legacy_shims()
+    if args.mode == "legacy" and not legacy_ok:
+        print("ERROR: --mode legacy needs legacy C shims; use --mode pure", file=sys.stderr); return 2
+    modes = ("legacy", "pure") if (args.mode == "both" and legacy_ok) else (
+        ("pure",) if args.mode in ("pure", "both") else ("legacy",))
+    ld_bin = (shutil.which("ld.lld") or shutil.which("ld")) if "pure" in modes else None
+    if (not (vg_bin and Path(vg_bin).is_file() and os.access(vg_bin, os.X_OK))
+            or ("legacy" in modes and not cc_bin) or ("pure" in modes and not ld_bin)):
+        print(f"ERROR: missing tool (vg={vg_bin}, cc={cc_bin}, ld={ld_bin})", file=sys.stderr); return 2
     vg_ver = subprocess.run([vg_bin, "--version"], capture_output=True, text=True, check=True).stdout.strip()
     impl_root, ext_root = Path(args.benchmarks_root).resolve(), Path(args.external_benchmarks_root).resolve()
     libzed_root = resolve_libzed(ext_root)
     battery = [b for b in build_benchmark_battery() if args.subset == "full" or b.smoke]
     work_dir = Path(tempfile.mkdtemp(prefix="zed_v091_vg_"))
     try:
-        shims = compile_legacy_shims(cc_bin, work_dir) if "legacy" in modes else None
+        shims = compile_legacy_shims(cc_bin, work_dir) if ("legacy" in modes and cc_bin) else None
         pure_rt = (resolve_pure_rt(args.pure_archive, args.start_obj, compiler, work_dir)
                    if "pure" in modes else None)
-        nc = run_negative_control(vg_bin, cc_bin, work_dir, args.timeout)
+        nc = run_negative_control(vg_bin, cc_bin, work_dir, args.timeout, compiler, ld_bin, pure_rt)
         print(f"[agy62x] neg_ctrl={'PASS' if nc['passed'] else 'FAIL'} "
               f"(rc={nc['rc']} err={nc['error_count']} lost={nc['definitely_lost_bytes']}B)", flush=True)
         results: list[dict[str, Any]] = []
         for spec in battery:
             for row in run_bench_case(spec, modes, compiler, vg_bin, cc_bin, ld_bin, shims, pure_rt,
                                       impl_root, ext_root, libzed_root, work_dir, args.timeout):
-                results.append(row)
-                vg = row.get("valgrind", {})
+                results.append(row); vg = row.get("valgrind", {})
                 st = "SKIP" if row.get("skipped") else ("PASS" if row["passed"] else "FAIL")
                 print(f"  [{st:4s}] {row['bench_id']:25s} {row['mode']:6s} rc={row.get('rc', -1):2d} "
                       f"err={vg.get('error_count', -1)} ms={row.get('elapsed_ms', 0.0):7.1f} | "
@@ -465,25 +469,24 @@ def main(argv: Sequence[str] | None = None) -> int:
             vg, sc_ok = sc["valgrind"], sc["rc"] == 0 and sc["valgrind"]["clean"]
             results.append({
                 "bench_id": "zedc_self_check_5level", "domain": "compiler_self_check", "mode": "compiler",
-                "passed": sc_ok, "rc": sc["rc"], "elapsed_ms": sc["elapsed_ms"],
+                "passed": sc_ok, "rc": sc["rc"], "elapsed_ms": sc["elapsed_ms"], "valgrind": vg,
                 "stdout_bytes": sc["stdout_bytes"], "stdout_preview": sc["stdout_preview"] or "zedc check ok",
-                "valgrind": vg, "error": "" if sc_ok else sc["stderr_preview"],
-                "valgrind_excerpt": sc["valgrind_excerpt"],
+                "error": "" if sc_ok else sc["stderr_preview"], "valgrind_excerpt": sc["valgrind_excerpt"],
             })
         active = [r for r in results if not r.get("skipped")]
         gate_ok = nc["passed"] and len(active) > 0 and all(r["passed"] for r in active)
         report = {
-            "gate_id": "agy62x_v091_valgrind_benchmarks_gate",
+            "gate_id": "agy62x_v091_valgrind_benchmarks_gate", "compiler": str(compiler),
             "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "compiler": str(compiler), "mode": args.mode, "subset": args.subset,
-            "valgrind_version": vg_ver, "gate_passed": gate_ok, "negative_control": nc,
+            "mode": args.mode, "subset": args.subset, "valgrind_version": vg_ver,
+            "gate_passed": gate_ok, "negative_control": nc, "results": results,
             "summary": {
                 "unique_benchmarks": len({r["bench_id"] for r in active}), "runs_total": len(active),
                 "runs_passed": sum(1 for r in active if r["passed"]),
                 "runs_failed": sum(1 for r in active if not r["passed"]),
                 "total_vg_errors": sum(max(0, r.get("valgrind", {}).get("error_count", 0)) for r in active),
                 "total_leaked_bytes": sum(_vg_lost_bytes(r.get("valgrind", {})) for r in active),
-            }, "results": results,
+            },
         }
         for out_arg, text in ((args.report_json, json.dumps(report, indent=2) + "\n"),
                               (args.report_md, render_markdown(report))):
@@ -493,7 +496,4 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0 if gate_ok else 1
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+if __name__ == "__main__": raise SystemExit(main())

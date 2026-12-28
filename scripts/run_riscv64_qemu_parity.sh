@@ -260,10 +260,32 @@ RT_SHIM_C_PATH="zed/selfhost/stage1_driver/rt_shim.c"
 RV64_RT_MODE="none"
 if [ -n "$RV64_RT_ARCHIVE" ] && [ -n "$RV64_START_OBJ" ] && [ -s "$RV64_RT_ARCHIVE" ] && [ -s "$RV64_START_OBJ" ]; then
   RV64_RT_MODE="pure"
-elif [ -n "$RV64_RT_SHIM_OBJ" ] && [ -s "$RV64_RT_SHIM_OBJ" ] && [ "$HAVE_RV64_CC" -eq 1 ]; then
-  RV64_RT_MODE="legacy_obj"
-elif [ "$HAVE_RV64_CC" -eq 1 ] && [ -f "$RT_SHIM_C_PATH" ]; then
-  RV64_RT_MODE="legacy_src"
+elif [ "$USE_PURE_X64_RT" -eq 1 ] && [ -z "$RV64_RT_SHIM_OBJ" ] && [ -f "$BUILD_RELEASE_SCRIPT" ]; then
+  # Auto-stage pure-Zed riscv64-linux libzed_rt_pure.a + zed_start.o (Zero-C-Shim default; works post-delete!)
+  rv64_comp_for_rt="${STAGE1_BIN:-$COMPILER}"
+  if [ -z "$rv64_comp_for_rt" ]; then
+    resolve_compiler
+    rv64_comp_for_rt="${STAGE1_BIN:-$COMPILER}"
+  fi
+  if [ -n "$rv64_comp_for_rt" ] && [ -x "$rv64_comp_for_rt" ]; then
+    if bash "$BUILD_RELEASE_SCRIPT" stage-pure-rt \
+      --target riscv64-linux \
+      --stage-dir "dist/r3_emit_riscv64_parity/pure_rv64_rt_stage" \
+      --compiler "$rv64_comp_for_rt"; then
+      RV64_RT_ARCHIVE="dist/r3_emit_riscv64_parity/pure_rv64_rt_stage/lib/zed/rt/libzed_rt_pure.a"
+      RV64_START_OBJ="dist/r3_emit_riscv64_parity/pure_rv64_rt_stage/lib/zed/rt/zed_start.o"
+      if [ -s "$RV64_RT_ARCHIVE" ] && [ -s "$RV64_START_OBJ" ]; then
+        RV64_RT_MODE="pure"
+      fi
+    fi
+  fi
+fi
+if [ "$RV64_RT_MODE" = "none" ]; then
+  if [ -n "$RV64_RT_SHIM_OBJ" ] && [ -s "$RV64_RT_SHIM_OBJ" ] && [ "$HAVE_RV64_CC" -eq 1 ]; then
+    RV64_RT_MODE="legacy_obj"
+  elif [ "$HAVE_RV64_CC" -eq 1 ] && [ -f "$RT_SHIM_C_PATH" ]; then
+    RV64_RT_MODE="legacy_src"
+  fi
 fi
 
 if [ "$REQUIRE_QEMU" -eq 1 ]; then

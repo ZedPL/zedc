@@ -583,60 +583,54 @@ def audit_k32_object_symbols(repo_root: Path, compiler: Path, obj_path: Path) ->
 
 
 def emit_pe_from_pure_zed(
-    repo_root: Path, compiler: Path, cc_bin: str, machine_const: str, work_dir: Path, out_exe: Path
+    repo_root: Path,
+    compiler: Path,
+    pure_rt: tuple[Path, Path],
+    machine_const: str,
+    work_dir: Path,
+    out_exe: Path,
 ) -> bytes:
+    scripts_dir = str(repo_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
     work_dir.mkdir(parents=True, exist_ok=True)
     pe_src = (repo_root / "zed/prelude/rt_exports_win/rt_exp_win_pe_image.zed").read_text(encoding="utf-8")
     runner_zed = work_dir / f"emit_{machine_const.lower()}.zed"
-    runner_o = work_dir / f"emit_{machine_const.lower()}.o"
-    dumper_c = work_dir / "pe_dumper.c"
-    rt_shim_o = work_dir / "rt_shim.o"
     runner_bin = work_dir / f"emit_{machine_const.lower()}"
     runner_zed.write_text(
         pe_src
-        + '\n@foreign("c", "__z13_pe_emit_byte")\n'
-        + "local pe_emit_byte: (b: int) -> int;\n\n"
+        + '\nlocal dump_pe_hex(bs: [int]) -> int {\n'
+        + '    hex = "0123456789abcdef";\n'
+        + '    _w = loop i {\n'
+        + '        initial .k = 0;\n'
+        + '        while i < bs.len;\n'
+        + '        b = bitAnd(gb(bs, i), 255);\n'
+        + '        _o = writeStdout(hex.slice(shr(b, 4), shr(b, 4) + 1) ++ hex.slice(bitAnd(b, 15), bitAnd(b, 15) + 1));\n'
+        + '        k\' = k + 1;\n'
+        + '    }.k;\n'
+        + '    _nl = writeStdout("\\n");\n'
+        + '    0\n'
+        + '}\n\n'
         + "main() -> int {\n"
         + f"    bs = emit_win_pe32plus_exe({machine_const});\n"
-        + "    _w = loop i {\n"
-        + "        initial .k = 0;\n"
-        + "        while i < bs.len;\n"
-        + "        _b = pe_emit_byte(gb(bs, i));\n"
-        + "        k' = k + 1;\n"
-        + "    }.k;\n"
+        + "    _d = dump_pe_hex(bs);\n"
         + f"    verify_pe32plus_crt_free(bs, {machine_const})\n"
         + "}\n",
         encoding="utf-8",
     )
-    run_cmd([str(compiler), "emit-obj", str(runner_zed), str(runner_o)], cwd=repo_root)
-    if not rt_shim_o.exists():
-        rt_shim_c = repo_root / "zed/selfhost/stage1_driver/rt_shim.c"
-        run_cmd([cc_bin, "-O2", "-ffp-contract=off", "-c", str(rt_shim_c), "-o", str(rt_shim_o)], cwd=repo_root)
-    dumper_c.write_text(
-        "#include <stdint.h>\n"
-        "#include <stdio.h>\n"
-        "static FILE *g_out = NULL;\n"
-        "int64_t __z13_pe_emit_byte(int64_t b) { fputc((int)(b & 0xFF), g_out); return 0; }\n"
-        "extern void s1_init_argv(int, char**);\n"
-        "extern long long zed_main(void);\n"
-        "int main(int c, char **v) {\n"
-        "    if (c < 2) return 2;\n"
-        "    g_out = fopen(v[1], \"wb\");\n"
-        "    if (!g_out) return 3;\n"
-        "    s1_init_argv(c, v);\n"
-        "    int rc = (int)zed_main();\n"
-        "    fclose(g_out);\n"
-        "    return rc;\n"
-        "}\n",
-        encoding="utf-8",
-    )
-    run_cmd(
-        [cc_bin, "-O2", "-no-pie", str(dumper_c), str(runner_o), str(rt_shim_o), "-lpthread", "-ldl", "-lm", "-o", str(runner_bin)],
-        cwd=repo_root,
+    rt_archive, start_obj = pure_rt
+    rt_helper.emit_and_link_zed_pure(
+        repo_root, compiler, runner_zed, runner_bin, work_dir, rt_archive, start_obj
     )
     strict_env = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
-    run_cmd([str(runner_bin), str(out_exe)], cwd=repo_root, env=strict_env)
-    raw = out_exe.read_bytes()
+    proc = run_cmd([str(runner_bin)], cwd=repo_root, env=strict_env)
+    hex_lines = [ln.strip() for ln in proc.stdout.splitlines() if ln.strip()]
+    if not hex_lines:
+        raise RuntimeError(f"empty PE hex output for {machine_const}")
+    raw = bytes.fromhex(hex_lines[-1])
+    out_exe.write_bytes(raw)
     if len(raw) != 4096:
         raise RuntimeError(f"expected 4096 PE bytes from {machine_const}, got {len(raw)}")
     return raw
@@ -827,8 +821,13 @@ def run_negative_controls(x64_bytes: bytes) -> None:
 
 
 def run_native_rtg_suite(
-    repo_root: Path, compiler: Path, cc_bin: str, rtg_dir: Path, rt_shim_o: Path, mock_o: Path
+    repo_root: Path, compiler: Path, cc_bin: str, rtg_dir: Path, rt_archive: Path, mock_o: Path
 ) -> None:
+    scripts_dir = str(repo_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
     rtg_dir.mkdir(parents=True, exist_ok=True)
     rtg_zed = repo_root / "zed/prelude/rt_exports_win/rt_exp_win_rtg_tests.zed"
     rtg_o = rtg_dir / "rt_exp_win_rtg_tests.o"
@@ -837,15 +836,17 @@ def run_native_rtg_suite(
     rtg_bin = rtg_dir / "z13_win_rtg_bin"
 
     run_cmd([str(compiler), "emit-obj", str(rtg_zed), str(rtg_o)], cwd=repo_root)
+    rt_helper.normalize_entry_symbols(rtg_o, ("zed_main",))
     main_c.write_text(
         "extern void s1_init_argv(int,char**);\n"
         "extern long long zed_main(void);\n"
-        "int main(int c,char**v){s1_init_argv(c,v);return (int)zed_main();}\n",
+        "extern long long s1_verify_live_zero(void);\n"
+        "int main(int c,char**v){s1_init_argv(c,v);int rc=(int)zed_main();return rc?rc:(s1_verify_live_zero()?0:86);}\n",
         encoding="utf-8",
     )
     run_cmd([cc_bin, "-O2", "-c", str(main_c), "-o", str(main_o)], cwd=repo_root)
     run_cmd(
-        [cc_bin, "-O2", "-no-pie", str(main_o), str(rtg_o), str(mock_o), str(rt_shim_o), "-lpthread", "-ldl", "-lm", "-o", str(rtg_bin)],
+        [cc_bin, "-O2", "-no-pie", str(main_o), str(rtg_o), str(mock_o), "-Wl,--start-group", str(rt_archive), "-Wl,--end-group", "-lpthread", "-ldl", "-lm", "-o", str(rtg_bin)],
         cwd=repo_root,
     )
     strict_env = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
@@ -906,14 +907,22 @@ def main() -> int:
         k32_o = work_root / "k32.o"
         audit_k32_object_symbols(repo_root, compiler, k32_o)
 
+        scripts_dir = str(repo_root / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
+        pure_rt = rt_helper.resolve_or_build_pure_rt(
+            repo_root, compiler, work_root / "pure_rt", jobs=4, json_mode=True
+        )
         pe_work = work_root / "pe_work"
         x64_exe = work_root / "empty_stub_x64.exe"
         a64_exe = work_root / "empty_stub_arm64.exe"
         x64_bytes = emit_pe_from_pure_zed(
-            repo_root, compiler, args.cc, "WIN_PE_MACHINE_AMD64", pe_work, x64_exe
+            repo_root, compiler, pure_rt, "WIN_PE_MACHINE_AMD64", pe_work, x64_exe
         )
         a64_bytes = emit_pe_from_pure_zed(
-            repo_root, compiler, args.cc, "WIN_PE_MACHINE_ARM64", pe_work, a64_exe
+            repo_root, compiler, pure_rt, "WIN_PE_MACHINE_ARM64", pe_work, a64_exe
         )
         print(
             f"[3/7] Pure-Zed empty-stub PE32+ emission PASS: x86_64 ({len(x64_bytes)}B) + "
@@ -949,7 +958,7 @@ def main() -> int:
         mock_c.write_text(MOCK_KERNEL32_HARNESS_C, encoding="utf-8")
         run_cmd([args.cc, "-O2", "-Wall", "-Wextra", "-Werror", "-c", str(mock_c), "-o", str(mock_o)], cwd=repo_root)
 
-        run_native_rtg_suite(repo_root, compiler, args.cc, work_root / "rtg", pe_work / "rt_shim.o", mock_o)
+        run_native_rtg_suite(repo_root, compiler, args.cc, work_root / "rtg", pure_rt[0], mock_o)
         run_q396_inplace_replacement_gate(repo_root, args.cc, k32_o, mock_o, work_root)
         succeeded = True
     finally:

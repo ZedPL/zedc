@@ -78,7 +78,7 @@ class TestValgrindGateUnit(unittest.TestCase):
     def test_cli_arg_parser_defaults_and_overrides(self) -> None:
         parser = vg_gate.build_arg_parser()
         d = parser.parse_args([])
-        self.assertEqual(d.mode, "both")
+        self.assertEqual(d.mode, "pure")
         self.assertEqual(d.subset, "full")
         self.assertEqual(d.timeout, 120.0)
         self.assertFalse(d.self_check)
@@ -240,7 +240,8 @@ class TestValgrindGateLive(unittest.TestCase):
             nested_runs = [
                 r for r in report["results"] if r["bench_id"] == "inline_nested_5level_cow"
             ]
-            self.assertEqual({r["mode"] for r in nested_runs}, {"legacy", "pure"})
+            expected_modes = {"legacy", "pure"} if vg_gate.has_legacy_shims() else {"pure"}
+            self.assertEqual({r["mode"] for r in nested_runs}, expected_modes)
             for r in report["results"]:
                 self.assertTrue(r["passed"], f"benchmark failed: {r}")
                 self.assertEqual(r["rc"], 0)

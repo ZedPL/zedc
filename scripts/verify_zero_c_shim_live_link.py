@@ -208,14 +208,14 @@ def run_cmd(
     return proc
 
 
-def check_prerequisites(compiler: Path, cc_bin: str) -> None:
+def check_prerequisites(compiler: Path, _cc_bin: str = "") -> None:
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise RuntimeError(
             f"Linux x86_64 host required, got {platform.system()} {platform.machine()}"
         )
     if not compiler.is_file() or not os.access(compiler, os.X_OK):
         raise RuntimeError(f"executable stage2 compiler not found: {compiler}")
-    for tool in (cc_bin, "ar", "nm", "ld", "readelf", "ldd"):
+    for tool in ("ar", "nm", "ld", "readelf", "ldd"):
         if shutil.which(tool) is None:
             raise RuntimeError(f"required host tool missing in PATH: {tool}")
 
@@ -296,64 +296,32 @@ def verify_rt_kernel_archive_symbols(
     )
 
 
-def build_host_rt_shim_obj(repo_root: Path, cc_bin: str, rt_shim_o: Path) -> None:
-    rt_shim_c = repo_root / "zed/selfhost/stage1_driver/rt_shim.c"
-    run_cmd(
-        [
-            cc_bin,
-            "-O1",
-            "-g0",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fno-strict-aliasing",
-            "-c",
-            str(rt_shim_c),
-            "-o",
-            str(rt_shim_o),
-        ],
-        cwd=repo_root,
-    )
-
-
 def verify_pure_zed_builder_archive_and_link(
     repo_root: Path,
     compiler: Path,
-    cc_bin: str,
-    rt_shim_o: Path,
+    rt_archive: Path,
+    start_obj: Path,
     work_dir: Path,
 ) -> None:
+    scripts_dir = str(repo_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
     builder_zed = repo_root / "zed/selfhost/codegen/rt_archive/rt_archive_builder.zed"
-    builder_o = work_dir / "rt_archive_builder.o"
-    driver_c = work_dir / "archive_dump_driver.c"
-    driver_bin = work_dir / "archive_dump_driver"
     pure_a = Path("/tmp/zed_test_builder_emitted.a")
 
-    run_cmd([str(compiler), "emit-obj", str(builder_zed), str(builder_o)], cwd=repo_root)
-    driver_c.write_text(ARCHIVE_DUMP_DRIVER_C, encoding="utf-8")
-    run_cmd(
-        [
-            cc_bin,
-            "-O1",
-            "-no-pie",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            str(driver_c),
-            str(builder_o),
-            str(rt_shim_o),
-            "-lpthread",
-            "-ldl",
-            "-lm",
-            "-o",
-            str(driver_bin),
-        ],
-        cwd=repo_root,
+    emitted = rt_helper.emit_bytes_via_pure_zed(
+        repo_root,
+        compiler,
+        builder_zed,
+        ("emit_sample_pure_zed_archive",),
+        work_dir / "z5_builder",
+        rt_archive,
+        start_obj,
+        tag="z5_archive_builder",
     )
-    strict_env = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
-    emit_res = run_cmd([str(driver_bin), str(pure_a)], cwd=repo_root, env=strict_env)
-    if "PURE_ARCHIVE_EMIT_OK" not in emit_res.stdout or "live=0" not in emit_res.stdout:
-        raise RuntimeError(f"unexpected pure archive emitter output: {emit_res.stdout!r}")
+    pure_a.write_bytes(emitted[0])
 
     if pure_a.read_bytes()[:8] != b"!<arch>\n":
         raise RuntimeError("pure-Zed emitted archive has invalid magic")
@@ -406,49 +374,27 @@ def verify_pure_zed_builder_archive_and_link(
 def run_rt_archive_rtg_tests(
     repo_root: Path,
     compiler: Path,
-    cc_bin: str,
-    rt_shim_o: Path,
+    rt_archive: Path,
+    start_obj: Path,
     work_dir: Path,
 ) -> None:
+    scripts_dir = str(repo_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
     test_zed = repo_root / "zed/selfhost/codegen/rt_archive/rt_archive_rtg_tests.zed"
-    test_o = work_dir / "rt_archive_rtg_tests.o"
-    main_c = work_dir / "main_shim_rtg.c"
-    main_o = work_dir / "main_shim_rtg.o"
-    test_bin = work_dir / "rt_archive_rtg_tests"
-
-    run_cmd([str(compiler), "emit-obj", str(test_zed), str(test_o)], cwd=repo_root)
-    main_c.write_text(RTG_MAIN_SHIM_C, encoding="utf-8")
-    run_cmd(
-        [cc_bin, "-O1", "-g0", "-Wall", "-Wextra", "-Werror", "-c", str(main_c), "-o", str(main_o)],
-        cwd=repo_root,
+    rt_helper.run_pure_zed_rtg(
+        repo_root,
+        compiler,
+        test_zed,
+        work_dir / "z5_rtg",
+        rt_archive,
+        start_obj,
+        tag="z5_rtg",
     )
-    run_cmd(
-        [
-            cc_bin,
-            "-O1",
-            "-no-pie",
-            str(test_o),
-            str(rt_shim_o),
-            str(main_o),
-            "-lpthread",
-            "-ldl",
-            "-lm",
-            "-o",
-            str(test_bin),
-        ],
-        cwd=repo_root,
-    )
-    strict_env = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
-    res = run_cmd([str(test_bin)], cwd=repo_root, env=strict_env, check=False)
-    if res.returncode != 0:
-        raise RuntimeError(
-            f"rt_archive_rtg_tests failed (rc={res.returncode})\n"
-            f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
-        )
-    if "leak" in (res.stdout + res.stderr).lower():
-        raise RuntimeError(f"rt_archive_rtg_tests reported leak diagnostics:\n{res.stdout}\n{res.stderr}")
 
-    print("[4/4] Native RTG test rt_archive_rtg_tests.zed PASS (ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1, rc=0, 0 leaks)")
+    print("[4/4] Native RTG test rt_archive_rtg_tests.zed PASS (pure-Zed static, ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1, rc=0, 0 leaks)")
 
 
 def cleanup_zed_test_temps() -> None:
@@ -492,10 +438,16 @@ def main() -> int:
         work_dir.mkdir(parents=True, exist_ok=True)
         members = compile_and_archive_rt_kernel(repo_root, compiler, obj_dir, archive_path)
         verify_rt_kernel_archive_symbols(archive_path, members)
-        rt_shim_o = work_dir / "rt_shim.o"
-        build_host_rt_shim_obj(repo_root, args.cc, rt_shim_o)
-        verify_pure_zed_builder_archive_and_link(repo_root, compiler, args.cc, rt_shim_o, work_dir)
-        run_rt_archive_rtg_tests(repo_root, compiler, args.cc, rt_shim_o, work_dir)
+        scripts_dir = str(repo_root / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
+        rt_archive, start_obj = rt_helper.resolve_or_build_pure_rt(
+            repo_root, compiler, work_dir / "pure_rt", jobs=4, json_mode=True
+        )
+        verify_pure_zed_builder_archive_and_link(repo_root, compiler, rt_archive, start_obj, work_dir)
+        run_rt_archive_rtg_tests(repo_root, compiler, rt_archive, start_obj, work_dir)
     finally:
         cleanup_zed_test_temps()
 

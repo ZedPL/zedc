@@ -20,18 +20,13 @@ import unittest
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-RT_SHIM_C = REPO_ROOT / "zed/selfhost/stage1_driver/rt_shim.c"
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
 TRACKED_SYMS = ("s1_rc_dup", "s1_rc_drop", "s1_int_drop", "s1_box_alloc")
 RELA_SYM_RE = re.compile(r"^\s*[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+\S+\s+[0-9a-fA-F]+\s+([A-Za-z0-9_.$@]+)")
-
-MAIN_SHIM_C = """\
-extern void s1_init_argv(int, char**);
-extern long long zed_main(void);
-int main(int c, char** v) {
-    s1_init_argv(c, v);
-    return (int)zed_main();
-}
-"""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -288,19 +283,21 @@ def find_working_compiler() -> Path:
         val = os.environ.get(env_key)
         if val:
             candidates.append(Path(val))
-    which_zedc = shutil.which("zedc")
-    if which_zedc:
-        candidates.append(Path(which_zedc))
     for p in (
+        REPO_ROOT / "stage2_latest",
+        Path("/tmp/s1_v25"),
+        Path("/tmp/stage2_latest"),
         Path("/working_dir/stage2_latest"),
         Path("/working_dir/stage2_patched"),
-        REPO_ROOT / "stage2_latest",
     ):
         candidates.append(p)
     wd = Path("/working_dir")
     if wd.is_dir():
         for child in sorted(wd.glob("c_*/stage2_latest")):
             candidates.append(child)
+    which_zedc = shutil.which("zedc")
+    if which_zedc:
+        candidates.append(Path(which_zedc))
 
     seen: set[Path] = set()
     for cand in candidates:
@@ -358,31 +355,19 @@ class TestW17731PerceusRcElisionGate(unittest.TestCase):
     work_dir: Path
     compiler: Path
     readelf_bin: str
-    cc_bin: str
-    rt_shim_o: Path
-    main_shim_o: Path
+    ld_bin: str
+    rt_archive: Path
+    start_obj: Path
 
     @classmethod
     def setUpClass(cls) -> None:
         cls.compiler = find_working_compiler()
         cls.readelf_bin = find_readelf()
-        cc_found = shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")
-        if not cc_found:
-            raise RuntimeError("C compiler (cc/gcc/clang) is required to link runtime shim")
-        cls.cc_bin = cc_found
-        if not RT_SHIM_C.is_file():
-            raise RuntimeError(f"Runtime shim source not found: {RT_SHIM_C}")
-
+        cls.ld_bin = rt_helper.resolve_ld_lld()
         cls._tmp_ctx = tempfile.TemporaryDirectory(prefix="zed_w177_31_rc_gate_")
         cls.work_dir = Path(cls._tmp_ctx.name)
-        cls.rt_shim_o = cls.work_dir / "rt_shim.o"
-        cls.main_shim_o = cls.work_dir / "main_shim.o"
-
-        main_shim_c = cls.work_dir / "main_shim.c"
-        main_shim_c.write_text(MAIN_SHIM_C, encoding="utf-8")
-        run_checked([cls.cc_bin, "-O2", "-ffp-contract=off", "-c", str(RT_SHIM_C), "-o", str(cls.rt_shim_o)])
-        run_checked(
-            [cls.cc_bin, "-O2", "-ffp-contract=off", "-c", str(main_shim_c), "-o", str(cls.main_shim_o)]
+        cls.rt_archive, cls.start_obj = rt_helper.resolve_or_build_pure_rt(
+            REPO_ROOT, cls.compiler, cls.work_dir, jobs=4, json_mode=True
         )
 
     @classmethod
@@ -409,20 +394,13 @@ class TestW17731PerceusRcElisionGate(unittest.TestCase):
 
     def _link_and_run_zero_leak(self, name: str, obj_path: Path) -> None:
         exe_path = self.work_dir / f"{name}.bin"
-        run_checked(
-            [
-                self.cc_bin,
-                "-O2",
-                "-ffp-contract=off",
-                str(obj_path),
-                str(self.rt_shim_o),
-                str(self.main_shim_o),
-                "-lm",
-                "-lpthread",
-                "-ldl",
-                "-o",
-                str(exe_path),
-            ]
+        rt_helper.link_pure_zed_static_elf(
+            [obj_path],
+            exe_path,
+            self.rt_archive,
+            self.start_obj,
+            ld_bin=self.ld_bin,
+            check=True,
         )
         env = os.environ.copy()
         env["ZED_S1_VERIFY_LIVE_ZERO"] = "1"

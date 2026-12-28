@@ -1265,15 +1265,8 @@ class ZedToolchain:
             self.runtime_mode = "compiler_direct_build"
             return
 
-        explicit_pure = self.zero_c_shim or self.rt_archive_arg is not None or self.start_obj_arg is not None
-        rt_shim_c = self.repo_root / "zed" / "selfhost" / "stage1_driver" / "rt_shim.c"
-        env_rt_o = os.environ.get("RT_SHIM_O")
-        has_legacy_rt = (
-            self.rt_shim_arg is not None
-            or rt_shim_c.is_file()
-            or bool(env_rt_o and Path(env_rt_o).is_file())
-        )
-        use_pure_rt = explicit_pure or (not self.legacy_c_shim and not has_legacy_rt)
+        explicit_legacy = self.legacy_c_shim or self.rt_shim_arg is not None
+        use_pure_rt = not explicit_legacy
 
         if use_pure_rt:
             archive, start_obj = self._find_pure_zed_runtime()
@@ -1365,15 +1358,27 @@ class ZedToolchain:
                 if env_arc:
                     candidates.append(Path(env_arc))
             if self.start_obj_arg is not None:
-                candidates.append(self.start_obj_arg.parent / "libzed_rt_pure.a")
+                candidates.extend(
+                    [
+                        self.start_obj_arg.parent / "libzed_rt_pure_full.a",
+                        self.start_obj_arg.parent / "libzed_rt_pure.a",
+                    ]
+                )
             candidates.extend(
                 [
+                    self.compiler.parent.parent / "lib" / "zed" / "rt" / "libzed_rt_pure_full.a",
                     self.compiler.parent.parent / "lib" / "zed" / "rt" / "libzed_rt_pure.a",
+                    self.compiler.parent / "libzed_rt_pure_full.a",
                     self.compiler.parent / "libzed_rt_pure.a",
+                    self.repo_root / "lib" / "zed" / "rt" / "libzed_rt_pure_full.a",
                     self.repo_root / "lib" / "zed" / "rt" / "libzed_rt_pure.a",
+                    self.repo_root / "libzed_rt_pure_full.a",
                     self.repo_root / "libzed_rt_pure.a",
+                    self.repo_root / "build" / "libzed_rt_pure_full.a",
                     self.repo_root / "build" / "libzed_rt_pure.a",
+                    self.repo_root / "target" / "libzed_rt_pure_full.a",
                     self.repo_root / "target" / "libzed_rt_pure.a",
+                    Path("/tmp/libzed_rt_pure_full.a"),
                     Path("/tmp/libzed_rt_pure.a"),
                     Path("/tmp/z16_libzed_rt_pure.a"),
                 ]
@@ -1404,7 +1409,22 @@ class ZedToolchain:
         return archive, start_obj
 
     def _stage_pure_zed_runtime(self) -> Tuple[Optional[Path], Optional[Path]]:
-        """Auto-stage `libzed_rt_pure.a` + `zed_start.o` via `scripts/build_pure_zed_release.sh stage-pure-rt`."""
+        """Auto-stage `libzed_rt_pure_full.a` + `z20a_start.o` (or `stage-pure-rt` fallback)."""
+        scripts_dir = self.repo_root / "scripts"
+        if (scripts_dir / "stage_z20d_zero_c_shim_cutover_gate.py").is_file():
+            try:
+                if str(scripts_dir) not in sys.path:
+                    sys.path.insert(0, str(scripts_dir))
+                import stage_z20d_zero_c_shim_cutover_gate as z20d  # noqa: E402
+                rt_dir = self.work_dir / "pure_rt_z20d"
+                rt_dir.mkdir(parents=True, exist_ok=True)
+                arc, start_o, _, _ = z20d.build_full_unified_archive(
+                    self.repo_root, self.compiler, rt_dir, jobs=4, json_mode=True
+                )
+                if _is_valid_ar_archive(arc) and _is_valid_elf_obj(start_o):
+                    return arc.resolve(), start_o.resolve()
+            except Exception:
+                pass
         stage_script = self.repo_root / "scripts" / "build_pure_zed_release.sh"
         if not stage_script.is_file():
             return None, None

@@ -380,14 +380,14 @@ def run_cmd(
     return proc
 
 
-def check_prerequisites(compiler: Path, cc_bin: str) -> None:
+def check_prerequisites(compiler: Path, _cc_bin: str = "") -> None:
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise RuntimeError(
             f"Linux x86_64 host required, got {platform.system()} {platform.machine()}"
         )
     if not compiler.is_file() or not os.access(compiler, os.X_OK):
         raise RuntimeError(f"executable stage2 compiler not found: {compiler}")
-    for tool in ("ar", "nm", "ld", "objcopy", "readelf", "ldd", "objdump", "env", cc_bin):
+    for tool in ("ar", "nm", "ld", "objcopy", "readelf", "ldd", "objdump", "env"):
         if shutil.which(tool) is None:
             raise RuntimeError(f"required host tool missing in PATH: {tool}")
 
@@ -743,67 +743,24 @@ def gate_exec_live_env_i(targets: list[tuple[str, Path]]) -> None:
 
 
 def gate_native_rtg_suite(
-    repo_root: Path, compiler: Path, cc_bin: str, work_dir: Path
+    repo_root: Path, compiler: Path, _cc_bin: str, work_dir: Path
 ) -> None:
-    rtg_zed = repo_root / "zed/prelude/rt_exports_all/rt_all_rtg_tests.zed"
-    rt_shim_c = repo_root / "zed/selfhost/stage1_driver/rt_shim.c"
-    rtg_o = work_dir / "z12_rtg.o"
-    rt_shim_o = work_dir / "z12_host_rt_shim.o"
-    runner_c = work_dir / "z12_rtg_runner.c"
-    rtg_bin = work_dir / "z12_rtg_bin"
+    scripts_dir = str(repo_root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import pure_zed_rt_link_helper as rt_helper  # noqa: E402
 
-    run_cmd([str(compiler), "emit-obj", str(rtg_zed), str(rtg_o)], cwd=repo_root)
-    run_cmd(
-        [
-            cc_bin,
-            "-O1",
-            "-g0",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            "-fno-strict-aliasing",
-            "-c",
-            str(rt_shim_c),
-            "-o",
-            str(rt_shim_o),
-        ],
-        cwd=repo_root,
+    rtg_zed = repo_root / "zed/prelude/rt_exports_all/rt_all_rtg_tests.zed"
+    rt_archive, start_obj = rt_helper.resolve_or_build_pure_rt(
+        repo_root, compiler, work_dir / "pure_rt", jobs=4, json_mode=True
     )
-    runner_c.write_text(RTG_RUNNER_C, encoding="utf-8")
-    run_cmd(
-        [
-            cc_bin,
-            "-O1",
-            "-no-pie",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            str(runner_c),
-            str(rtg_o),
-            str(rt_shim_o),
-            "-lpthread",
-            "-ldl",
-            "-lm",
-            "-o",
-            str(rtg_bin),
-        ],
-        cwd=repo_root,
+    rt_helper.run_pure_zed_rtg(
+        repo_root, compiler, rtg_zed, work_dir / "z12_rtg", rt_archive, start_obj, tag="z12_rtg"
     )
-    strict_env = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
-    res = run_cmd([str(rtg_bin)], cwd=repo_root, env=strict_env, check=False)
-    if res.returncode != 0:
-        raise RuntimeError(
-            f"rt_all_rtg_tests failed (rc={res.returncode})\n"
-            f"stdout:\n{res.stdout}\nstderr:\n{res.stderr}"
-        )
-    if "Z12_RTG_RESULT rc=0 live=0" not in res.stdout:
-        raise RuntimeError(f"unexpected RTG output: {res.stdout!r}")
-    if "leak" in (res.stdout + res.stderr).lower():
-        raise RuntimeError(f"RTG leak diagnostic detected:\n{res.stdout}\n{res.stderr}")
 
     print(
         "[7/7] Native RTG suite rt_all_rtg_tests.zed PASS "
-        "(ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1, 5/5 suites, rc=0, 0 leaks)"
+        "(pure-Zed static, ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1, 5/5 suites, rc=0, 0 leaks)"
     )
 
 

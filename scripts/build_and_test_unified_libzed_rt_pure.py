@@ -770,12 +770,27 @@ def extract_c_exported_symbols(text: str) -> set[str]:
 def audit_coverage_against_c_shims(
     repo_root: Path, archive_defs: set[str], start_defs: set[str]
 ) -> None:
-    rt_txt = (
-        (repo_root / "zed/selfhost/stage1_driver/rt_shim.c").read_text(encoding="utf-8")
-        + "\n"
-        + (repo_root / "zed/selfhost/stage1_driver/rt_shim_ecs_v091.h").read_text(encoding="utf-8")
-    )
-    mcp_txt = (repo_root / "zed/selfhost/zedc_full/mcp_tty_bridge.c").read_text(encoding="utf-8")
+    if "_start" not in start_defs or "s1_init_argv" not in archive_defs or "s1_int_return_main" not in archive_defs:
+        raise RuntimeError("main_shim.c replacement (_start + s1_init_argv + s1_int_return_main) incomplete")
+    if any(s not in archive_defs for s in REQUIRED_MCP_TTY_SYMS):
+        missing_mcp = [s for s in REQUIRED_MCP_TTY_SYMS if s not in archive_defs]
+        raise RuntimeError(f"MCP TTY pure-Zed coverage incomplete: missing={missing_mcp}")
+
+    rt_c = repo_root / "zed/selfhost/stage1_driver/rt_shim.c"
+    ecs_h = repo_root / "zed/selfhost/stage1_driver/rt_shim_ecs_v091.h"
+    mcp_c = repo_root / "zed/selfhost/zedc_full/mcp_tty_bridge.c"
+    if not (rt_c.is_file() and ecs_h.is_file() and mcp_c.is_file()):
+        pure_s1 = sorted(s for s in archive_defs if s.startswith(("s1_", "g_s1_", "zed_tty_")))
+        print(
+            "[3/9] Pure-Zed symbol coverage audit PASS (post-delete mode: legacy C shims physically absent!):\n"
+            f"      - MCP TTY exports : {len(REQUIRED_MCP_TTY_SYMS)}/{len(REQUIRED_MCP_TTY_SYMS)} (100.0%)\n"
+            "      - CRT-free _start : 1/1 (100.0%) replaced by pure-Zed _start\n"
+            f"      - Pure-Zed exports: {len(pure_s1)} s1_*/g_s1_*/zed_tty_* symbols in libzed_rt_pure.a"
+        )
+        return
+
+    rt_txt = rt_c.read_text(encoding="utf-8") + "\n" + ecs_h.read_text(encoding="utf-8")
+    mcp_txt = mcp_c.read_text(encoding="utf-8")
 
     rt_syms = extract_c_exported_symbols(rt_txt)
     mcp_syms = extract_c_exported_symbols(mcp_txt)

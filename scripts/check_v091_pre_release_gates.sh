@@ -1063,10 +1063,6 @@ for t in "${sh_tests[@]}"; do
         skip_gate "$rel" "live-compiler harness; pass --with-live-e2e to execute"
         continue
       fi
-      if [ ! -f "${REPO_ROOT}/zed/selfhost/stage1_driver/rt_shim.c" ]; then # forbid legacy C-shim post-delete failure
-        skip_gate "$rel" "legacy C shim physically removed; post-cutover zero-C-shim mode"
-        continue
-      fi
       ;;
     test_two_binary_live_dlopen.sh|\
     test_two_binary_release_e2e.sh|\

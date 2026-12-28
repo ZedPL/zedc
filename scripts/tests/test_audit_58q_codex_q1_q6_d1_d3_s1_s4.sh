@@ -5,8 +5,13 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-STAGE2="${ZED_STAGE2_BIN:-/tmp/stage2_latest}"
-RT_SHIM_C="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
+STAGE2="${ZED_STAGE2_BIN:-${ZEDC:-/tmp/s1_v25}}"
+if [ ! -x "$STAGE2" ] && [ -x "/tmp/stage2_latest" ]; then
+  STAGE2="/tmp/stage2_latest"
+fi
+PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
+PURE_START_OBJ="${ZED_START_OBJ:-}"
+LD_BIN="${ZED_LD:-$(command -v ld.lld 2>/dev/null || command -v ld 2>/dev/null || true)}"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zed_audit_58q_XXXXXX")"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -20,22 +25,27 @@ pass() {
 }
 
 [ -x "$STAGE2" ] || fail "stage2 compiler not executable: $STAGE2"
-[ -f "$RT_SHIM_C" ] || fail "rt_shim.c not found: $RT_SHIM_C"
+[ -n "$LD_BIN" ] || fail "no pure static ELF linker (ld.lld or ld) found on PATH"
 
-# Compile rt_shim.o and canonical main_shim.o once into $TMP_DIR for fast native RTG runs.
-# ZED_S1_VERIFY_LIVE_ZERO=1 is enforced fail-closed by rt_shim.c's atexit handler (exits 86 on leak).
-cc -O2 -fno-strict-aliasing -c "$RT_SHIM_C" -o "$TMP_DIR/rt_shim.o"
-cat > "$TMP_DIR/main_shim.c" <<'EOF'
-#include <stdint.h>
-extern void s1_init_argv(int argc, char **argv);
-extern int64_t zed_main(int64_t);
-int main(int argc, char **argv) {
-    s1_init_argv(argc, argv);
-    int64_t rc = zed_main(0);
-    return (rc == 0) ? 0 : ((rc >= 1 && rc <= 123) ? (int)rc : 123);
+# Build/resolve pure-Zed libzed_rt_pure_full.a + z20a_start.o once (ZERO rt_shim.c, ZERO gcc!).
+if [ -z "$PURE_RT_ARCHIVE" ] || [ -z "$PURE_START_OBJ" ] || [ ! -s "$PURE_RT_ARCHIVE" ] || [ ! -s "$PURE_START_OBJ" ]; then
+  mapfile -t _rt_paths < <(python3 "$REPO_ROOT/scripts/pure_zed_rt_link_helper.py" build-rt \
+    --compiler "$STAGE2" --out-dir "$TMP_DIR/pure_rt")
+  PURE_RT_ARCHIVE="${_rt_paths[0]:-}"
+  PURE_START_OBJ="${_rt_paths[1]:-}"
+fi
+[ -s "$PURE_RT_ARCHIVE" ] || fail "missing pure-Zed runtime archive: $PURE_RT_ARCHIVE"
+[ -s "$PURE_START_OBJ" ] || fail "missing pure-Zed startup object: $PURE_START_OBJ"
+
+link_pure_zed_bin() {
+  local obj_in="$1"
+  local bin_out="$2"
+  "$LD_BIN" -static -nostdlib --build-id=none -e _start \
+    "$PURE_START_OBJ" "$obj_in" \
+    --start-group "$PURE_RT_ARCHIVE" --end-group \
+    -o "$bin_out"
+  chmod 0755 "$bin_out"
 }
-EOF
-cc -O2 -c "$TMP_DIR/main_shim.c" -o "$TMP_DIR/main_shim.o"
 
 run_native_zed_noargs() {
   local label="$1"
@@ -44,8 +54,7 @@ run_native_zed_noargs() {
   local out_bin="$TMP_DIR/${label}"
   "$STAGE2" check "$src" >/dev/null || fail "$label: stage2 check failed on $src"
   "$STAGE2" emit-obj "$src" "$out_o" >/dev/null || fail "$label: stage2 emit-obj failed on $src"
-  cc -no-pie "$out_o" "$TMP_DIR/rt_shim.o" "$TMP_DIR/main_shim.o" -lpthread -ldl -lm -o "$out_bin" \
-    || fail "$label: link failed"
+  link_pure_zed_bin "$out_o" "$out_bin" || fail "$label: pure-Zed link failed"
   ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$out_bin" || fail "$label: native run failed (rc=$?)"
 }
 
@@ -95,7 +104,7 @@ sed 's/normalize_fs_path("a\/b\/..\/c\/.\/d") == "a\/c\/d"/normalize_fs_path("a\
 ! cmp -s "$REPO_ROOT/zed/tests/part23_six_target_wasi_release_audit_test.zed" "$MUT_P23" \
   || fail "Q3 scratch mutation did not alter source"
 "$STAGE2" emit-obj "$MUT_P23" "$TMP_DIR/mut_part23.o" >/dev/null
-cc -no-pie "$TMP_DIR/mut_part23.o" "$TMP_DIR/rt_shim.o" "$TMP_DIR/main_shim.o" -lpthread -ldl -lm -o "$TMP_DIR/mut_part23"
+link_pure_zed_bin "$TMP_DIR/mut_part23.o" "$TMP_DIR/mut_part23"
 if ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$TMP_DIR/mut_part23"; then
   fail "Q3 scratch mutation unexpectedly passed"
 fi

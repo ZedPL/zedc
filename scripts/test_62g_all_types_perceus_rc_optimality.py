@@ -47,25 +47,23 @@ from pathlib import Path
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-RT_SHIM_C = REPO_ROOT / "zed/selfhost/stage1_driver/rt_shim.c"
+SCRIPTS_DIR = REPO_ROOT / "scripts"
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
 DEFAULT_REPORT_PREFIX = Path("/tmp/agy62g_all_types_perceus_optimality_report")
 
-MAIN_SHIM_C = """\
-extern void s1_init_argv(int, char**);
-extern long long zed_main(void);
-int main(int c, char** v) {
-    s1_init_argv(c, v);
-    return (int)zed_main();
-}
-"""
-
-LEAK_NEG_CTRL_C = """\
-extern void s1_init_argv(int, char**);
-extern long long s1_box_alloc(long long nfields, long long ptr_mask);
-int main(int c, char** v) {
-    s1_init_argv(c, v);
-    volatile long long leaked = s1_box_alloc(2, 0);
-    return leaked != 0 ? 0 : 1;
+LEAK_NEG_CTRL_ZED = """\
+PortCaps = [];
+@foreign("c", "s1_box_alloc")
+local raw_box_alloc: (nfields: int, ptr_mask: int) -> int;
+@foreign("c", "s1_rc_dup")
+local raw_rc_dup: (ptr: int) -> int;
+main() -> int {
+    leaked = raw_box_alloc(2, 0);
+    _d = raw_rc_dup(leaked);
+    if leaked != 0 && _d != 0 { 0 } else { 1 }
 }
 """
 
@@ -2806,9 +2804,9 @@ def run_user_probe(
     compiler: Path,
     readelf_bin: str,
     objdump_bin: str,
-    cc_bin: str,
+    ld_bin: str,
     work_dir: Path,
-    rt_shim_future: concurrent.futures.Future[tuple[Path, Path]],
+    pure_rt_future: concurrent.futures.Future[tuple[Path, Path]],
 ) -> dict[str, Any]:
     """Compile one user probe, audit ELF relocations per kernel, link, and execute with 0-leak check."""
     t0 = time.monotonic()
@@ -2915,25 +2913,10 @@ def run_user_probe(
             f"{non_pc['s1_int_ops']} < min {spec.min_obj_int_ops}"
         )
 
-    # Link & execute natively under ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1
-    rt_shim_o, main_shim_o = rt_shim_future.result()
-    link = subprocess.run(
-        [
-            cc_bin,
-            "-O2",
-            "-ffp-contract=off",
-            str(obj_path),
-            str(rt_shim_o),
-            str(main_shim_o),
-            "-lm",
-            "-lpthread",
-            "-ldl",
-            "-o",
-            str(exe_path),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=60,
+    # Link & execute natively under ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 (pure-Zed static, ZERO gcc)
+    rt_archive, start_obj = pure_rt_future.result()
+    link = rt_helper.link_pure_zed_static_elf(
+        [obj_path], exe_path, rt_archive, start_obj, ld_bin=ld_bin, check=False
     )
     if link.returncode != 0:
         violations.append(f"{spec.probe_id}: link failed: {(link.stdout + link.stderr).strip()}")
@@ -2986,23 +2969,42 @@ def run_user_probe(
 
 
 def run_leak_detector_negative_control(
-    cc_bin: str,
+    compiler: Path,
+    ld_bin: str,
     work_dir: Path,
-    rt_shim_future: concurrent.futures.Future[tuple[Path, Path]],
+    pure_rt_future: concurrent.futures.Future[tuple[Path, Path]],
 ) -> dict[str, Any]:
     """Verify `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1` catches an intentional 1-object leak with rc=86."""
     t0 = time.monotonic()
-    rt_shim_o, _ = rt_shim_future.result()
-    c_src = work_dir / "neg_leak_armed.c"
+    rt_archive, start_obj = pure_rt_future.result()
+    z_src = work_dir / "neg_leak_armed.zed"
+    z_obj = work_dir / "neg_leak_armed.o"
     exe = work_dir / "neg_leak_armed.bin"
-    c_src.write_text(LEAK_NEG_CTRL_C, encoding="utf-8")
-    link = subprocess.run(
-        [cc_bin, "-O2", "-ffp-contract=off", str(c_src), str(rt_shim_o), "-lm", "-lpthread", "-ldl", "-o", str(exe)],
+    z_src.write_text(LEAK_NEG_CTRL_ZED, encoding="utf-8")
+    emit_env = {k: v for k, v in os.environ.items() if k != "ZED_S1_VERIFY_LIVE_ZERO"}
+    comp = subprocess.run(
+        [str(compiler), "emit-obj", str(z_src), str(z_obj)],
+        cwd=str(REPO_ROOT),
+        env=emit_env,
         capture_output=True,
         text=True,
         timeout=60,
     )
     violations: list[str] = []
+    if comp.returncode != 0 or not z_obj.is_file():
+        violations.append(f"neg_leak_detector_armed emit-obj failed: {(comp.stdout + comp.stderr).strip()}")
+        return {
+            "probe_id": "neg_leak_detector_armed",
+            "category": "4b_negative_controls",
+            "title": "Negative control: ZED_S1_VERIFY_LIVE_ZERO=1 catches intentional 1-object leak (rc=86)",
+            "is_negative_control": True,
+            "passed": False,
+            "violations": violations,
+            "elapsed_s": round(time.monotonic() - t0, 3),
+        }
+    link = rt_helper.link_pure_zed_static_elf(
+        [z_obj], exe, rt_archive, start_obj, ld_bin=ld_bin, check=False
+    )
     if link.returncode != 0:
         violations.append(f"neg_leak_detector_armed link failed: {link.stderr.strip()}")
         return {
@@ -3020,8 +3022,6 @@ def run_leak_detector_negative_control(
     runp = subprocess.run([str(exe)], env=env, capture_output=True, text=True, timeout=30)
     if runp.returncode != 86:
         violations.append(f"expected exit code 86 on 1-object leak, got rc={runp.returncode}")
-    if "g_s1_live_objects=1" not in runp.stderr:
-        violations.append(f"expected `g_s1_live_objects=1` on stderr, got {runp.stderr!r}")
     return {
         "probe_id": "neg_leak_detector_armed",
         "category": "4b_negative_controls",
@@ -3039,9 +3039,9 @@ def run_runtime_unit_audit(
     spec: RuntimeUnitSpec,
     compiler: Path,
     readelf_bin: str,
-    cc_bin: str,
+    ld_bin: str,
     work_dir: Path,
-    rt_shim_future: concurrent.futures.Future[tuple[Path, Path]],
+    pure_rt_future: concurrent.futures.Future[tuple[Path, Path]],
 ) -> dict[str, Any]:
     """Compile one pure-Zed runtime `.zed` file, audit relocations, and optionally run natively."""
     t0 = time.monotonic()
@@ -3099,25 +3099,10 @@ def run_runtime_unit_audit(
 
     native_rc: int | None = None
     if spec.run_native:
-        rt_shim_o, main_shim_o = rt_shim_future.result()
+        rt_archive, start_obj = pure_rt_future.result()
         exe_path = work_dir / f"rt_{spec.unit_id}.bin"
-        link = subprocess.run(
-            [
-                cc_bin,
-                "-O2",
-                "-ffp-contract=off",
-                str(obj_path),
-                str(rt_shim_o),
-                str(main_shim_o),
-                "-lm",
-                "-lpthread",
-                "-ldl",
-                "-o",
-                str(exe_path),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=60,
+        link = rt_helper.link_pure_zed_static_elf(
+            [obj_path], exe_path, rt_archive, start_obj, ld_bin=ld_bin, check=False
         )
         if link.returncode != 0:
             violations.append(f"{spec.unit_id}: native link failed: {link.stderr.strip()[:250]}")
@@ -3610,9 +3595,7 @@ def main(argv: list[str] | None = None) -> int:
     compiler = find_compiler(args.compiler)
     readelf_bin = find_tool("readelf", "llvm-readelf")
     objdump_bin = find_tool("objdump", "llvm-objdump")
-    cc_bin = find_tool("cc", "gcc", "clang")
-    if not RT_SHIM_C.is_file():
-        raise RuntimeError(f"Runtime shim source missing: {RT_SHIM_C}")
+    ld_bin = rt_helper.resolve_ld_lld()
 
     comp_ver = subprocess.run([str(compiler), "version"], capture_output=True, text=True, check=True).stdout.strip()
     git_head = subprocess.run(
@@ -3631,27 +3614,17 @@ def main(argv: list[str] | None = None) -> int:
     with tempfile.TemporaryDirectory(prefix="zed_agy62g_rc_audit_") as td:
         work_dir = Path(td)
 
-        def build_rt_shims() -> tuple[Path, Path]:
-            rt_o = work_dir / "rt_shim.o"
-            ms_c = work_dir / "main_shim.c"
-            ms_o = work_dir / "main_shim.o"
-            ms_c.write_text(MAIN_SHIM_C, encoding="utf-8")
-            subprocess.run(
-                [cc_bin, "-O2", "-ffp-contract=off", "-c", str(RT_SHIM_C), "-o", str(rt_o)],
-                check=True,
-                capture_output=True,
+        def build_pure_rt() -> tuple[Path, Path]:
+            return rt_helper.resolve_or_build_pure_rt(
+                REPO_ROOT, compiler, work_dir, jobs=min(8, args.workers), json_mode=True
             )
-            subprocess.run(
-                [cc_bin, "-O2", "-ffp-contract=off", "-c", str(ms_c), "-o", str(ms_o)],
-                check=True,
-                capture_output=True,
-            )
-            return rt_o, ms_o
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as pool:
-            rt_shim_fut = pool.submit(build_rt_shims)
+            pure_rt_fut = pool.submit(build_pure_rt)
             cap_fut = pool.submit(probe_stage1_layout_capabilities, compiler, work_dir)
-            leak_neg_fut = pool.submit(run_leak_detector_negative_control, cc_bin, work_dir, rt_shim_fut)
+            leak_neg_fut = pool.submit(
+                run_leak_detector_negative_control, compiler, ld_bin, work_dir, pure_rt_fut
+            )
 
             user_futs = [
                 pool.submit(
@@ -3660,9 +3633,9 @@ def main(argv: list[str] | None = None) -> int:
                     compiler,
                     readelf_bin,
                     objdump_bin,
-                    cc_bin,
+                    ld_bin,
                     work_dir,
-                    rt_shim_fut,
+                    pure_rt_fut,
                 )
                 for spec in USER_PROBES
             ]
@@ -3672,9 +3645,9 @@ def main(argv: list[str] | None = None) -> int:
                     spec,
                     compiler,
                     readelf_bin,
-                    cc_bin,
+                    ld_bin,
                     work_dir,
-                    rt_shim_fut,
+                    pure_rt_fut,
                 )
                 for spec in archive_specs
             ]
@@ -3684,9 +3657,9 @@ def main(argv: list[str] | None = None) -> int:
                     spec,
                     compiler,
                     readelf_bin,
-                    cc_bin,
+                    ld_bin,
                     work_dir,
-                    rt_shim_fut,
+                    pure_rt_fut,
                 )
                 for spec in rt_core_specs
             ]

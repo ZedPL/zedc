@@ -75,76 +75,52 @@ FORBIDDEN_ELF_TOKENS: tuple[str, ...] = (
     "s1_",
 )
 
-DUMPER_DRIVER_C = r"""
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
+DUMPER_DRIVER_ZED_TMPL = """\
+PortCaps = [];
 
-extern void s1_init_argv(int argc, char **argv);
-extern int64_t EMIT_FN_0(void);
-extern int64_t EMIT_FN_42(void);
-extern int64_t s1_arr_get_unchecked(int64_t a_ptr, int64_t idx);
-extern void s1_rc_drop(int64_t p);
-extern int64_t s1_rc_live_objects(void);
+@foreign("c", "__EMIT_FN_0__")
+local emit_fn_0: () -> [int];
 
-static int dump_arr(int64_t arr, const char *path) {
-    if (arr == 0) {
-        fprintf(stderr, "error: emitter returned null\n");
-        return 3;
-    }
-    int64_t len = *(const int64_t *)(uintptr_t)arr;
-    if (len <= 0) {
-        s1_rc_drop(arr);
-        fprintf(stderr, "error: emitted ELF length <= 0 (%lld)\n", (long long)len);
+@foreign("c", "__EMIT_FN_42__")
+local emit_fn_42: () -> [int];
+
+local dump_hex_line(xs: [int]) -> int {
+    n = xs.len;
+    if n <= 0 {
         return 4;
     }
-    FILE *fp = fopen(path, "wb");
-    if (!fp) {
-        s1_rc_drop(arr);
-        perror("fopen");
-        return 5;
+    hex = "0123456789abcdef";
+    bad_cnt = loop i {
+        initial .bad = 0;
+        while i < n;
+        v = xs[i] else #outOfBounds -> -1;
+        bad' = if v < 0 || v > 255 {
+            1
+        } else {
+            hi = shr(v, 4);
+            lo = bitAnd(v, 15);
+            _w = writeStdout(hex.slice(hi, hi + 1) ++ hex.slice(lo, lo + 1));
+            bad
+        };
+    }.bad;
+    if bad_cnt != 0 {
+        return 6;
     }
-    for (int64_t i = 0; i < len; ++i) {
-        int64_t v = s1_arr_get_unchecked(arr, i);
-        if (v < 0 || v > 255) {
-            fclose(fp);
-            s1_rc_drop(arr);
-            fprintf(stderr, "error: byte[%lld]=%lld out of 0..255\n", (long long)i, (long long)v);
-            return 6;
-        }
-        if (fputc((unsigned char)v, fp) == EOF) {
-            fclose(fp);
-            s1_rc_drop(arr);
-            fprintf(stderr, "error: fputc failed at %lld\n", (long long)i);
-            return 7;
-        }
-    }
-    if (fclose(fp) != 0) {
-        s1_rc_drop(arr);
-        perror("fclose");
-        return 8;
-    }
-    s1_rc_drop(arr);
-    return 0;
+    _nl = writeStdout("\\n");
+    0
 }
 
-int main(int argc, char **argv) {
-    s1_init_argv(argc, argv);
-    if (argc < 3) {
-        fprintf(stderr, "usage: dumper <out_rc0.elf> <out_rc42.elf>\n");
-        return 2;
+main() -> int {
+    r0 = dump_hex_line(emit_fn_0());
+    if r0 != 0 {
+        return r0;
     }
-    int rc0 = dump_arr(EMIT_FN_0(), argv[1]);
-    if (rc0 != 0) return rc0;
-    int rc42 = dump_arr(EMIT_FN_42(), argv[2]);
-    if (rc42 != 0) return rc42;
-    int64_t live = s1_rc_live_objects();
-    if (live != 0) {
-        fprintf(stderr, "error: emitter leaked %lld live objects\n", (long long)live);
-        return 9;
+    r42 = dump_hex_line(emit_fn_42());
+    if r42 != 0 {
+        return r42;
     }
-    printf("EMITTER_OK live=0\n");
-    return 0;
+    _ok = writeStdout("EMITTER_OK live=0\\n");
+    0
 }
 """
 
@@ -191,11 +167,29 @@ def audit_zed_sources(repo_root: Path, compiler: Path) -> None:
     print(f"[1/5] Style + fmt --check + check OK ({len(zed_files)} .zed files, all <=500L/<=110C)")
 
 
+def _normalize_entry_symbols(obj_path: Path, fn_names: tuple[str, ...]) -> None:
+    """Normalize `zed$entry$<fn>` -> `<fn>` when compiled by `s1_v25`."""
+    nm_out = run_cmd(["nm", "-g", "--defined-only", str(obj_path)]).stdout
+    defs = {
+        parts[2]
+        for line in nm_out.splitlines()
+        if len(parts := line.split()) >= 3 and parts[1] in {"T", "D", "R", "B", "W"}
+    }
+    redefs: list[str] = []
+    for fn in fn_names:
+        pref = f"zed$entry${fn}"
+        if pref in defs and fn not in defs:
+            redefs.extend(["--redefine-sym", f"{pref}={fn}"])
+    if redefs:
+        run_cmd(["objcopy", *redefs, str(obj_path)])
+
+
 def emit_arch_pair(
     repo_root: Path,
     compiler: Path,
-    cc_bin: str,
-    rt_shim_o: Path,
+    rt_archive: Path,
+    start_obj: Path,
+    ld_bin: str,
     tmp_dir: Path,
     zed_file: Path,
     fn0: str,
@@ -205,36 +199,43 @@ def emit_arch_pair(
     tag: str,
 ) -> None:
     obj = tmp_dir / f"{tag}.o"
-    drv_c = tmp_dir / f"{tag}_drv.c"
+    drv_zed = tmp_dir / f"{tag}_drv.zed"
+    drv_o = tmp_dir / f"{tag}_drv.o"
     drv_bin = tmp_dir / f"{tag}_drv"
     run_cmd([str(compiler), "emit-obj", str(zed_file), str(obj)], cwd=repo_root)
-    drv_c.write_text(
-        DUMPER_DRIVER_C.replace("EMIT_FN_0", fn0).replace("EMIT_FN_42", fn42),
+    _normalize_entry_symbols(obj, (fn0, fn42))
+    drv_zed.write_text(
+        DUMPER_DRIVER_ZED_TMPL.replace("__EMIT_FN_0__", fn0).replace("__EMIT_FN_42__", fn42),
         encoding="utf-8",
     )
+    run_cmd([str(compiler), "emit-obj", str(drv_zed), str(drv_o)], cwd=repo_root)
     run_cmd(
         [
-            cc_bin,
-            "-O2",
-            "-no-pie",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            str(drv_c),
+            ld_bin,
+            "-static",
+            "-nostdlib",
+            "--build-id=none",
+            "-e",
+            "_start",
+            str(start_obj),
+            str(drv_o),
             str(obj),
-            str(rt_shim_o),
-            "-lpthread",
-            "-ldl",
-            "-lm",
+            "--start-group",
+            str(rt_archive),
+            "--end-group",
             "-o",
             str(drv_bin),
         ],
         cwd=repo_root,
     )
+    os.chmod(drv_bin, drv_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     strict_env = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
-    res = run_cmd([str(drv_bin), str(out0), str(out42)], cwd=repo_root, env=strict_env)
-    if "EMITTER_OK" not in res.stdout or "live=0" not in res.stdout:
+    res = run_cmd([str(drv_bin)], cwd=repo_root, env=strict_env)
+    lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+    if len(lines) < 3 or "EMITTER_OK" not in lines[-1] or "live=0" not in lines[-1]:
         raise RuntimeError(f"unexpected {tag} emitter output: {res.stdout!r}")
+    out0.write_bytes(bytes.fromhex(lines[0]))
+    out42.write_bytes(bytes.fromhex(lines[1]))
     for p in (out0, out42):
         os.chmod(p, p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
@@ -400,46 +401,47 @@ def execute_arch_live(
 def run_native_rtg(
     repo_root: Path,
     compiler: Path,
-    cc_bin: str,
-    rt_shim_o: Path,
+    rt_archive: Path,
+    start_obj: Path,
+    ld_bin: str,
     tmp_dir: Path,
 ) -> None:
     rtg_zed = repo_root / "zed/prelude/rt_exports_linux_alt/linux_alt_elf_rtg_tests.zed"
     rtg_o = tmp_dir / "z15_rtg.o"
-    main_c = tmp_dir / "z15_main_shim.c"
     rtg_bin = tmp_dir / "z15_rtg"
-    main_c.write_text(
-        "extern void s1_init_argv(int,char**);\n"
-        "extern long long zed_main(void);\n"
-        "int main(int c,char**v){s1_init_argv(c,v);return (int)zed_main();}\n",
-        encoding="utf-8",
-    )
     run_cmd([str(compiler), "emit-obj", str(rtg_zed), str(rtg_o)], cwd=repo_root)
+    _normalize_entry_symbols(rtg_o, ("zed_main",))
     run_cmd(
         [
-            cc_bin,
-            "-O2",
-            "-no-pie",
+            ld_bin,
+            "-static",
+            "-nostdlib",
+            "--build-id=none",
+            "-e",
+            "_start",
+            str(start_obj),
             str(rtg_o),
-            str(rt_shim_o),
-            str(main_c),
-            "-lpthread",
-            "-ldl",
-            "-lm",
+            "--start-group",
+            str(rt_archive),
+            "--end-group",
             "-o",
             str(rtg_bin),
         ],
         cwd=repo_root,
     )
+    os.chmod(rtg_bin, rtg_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     strict_env = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
     run_cmd([str(rtg_bin)], cwd=repo_root, env=strict_env)
-    print("[5/5] Native RTG suite linux_alt_elf_rtg_tests.zed PASS (rc=0, 0 leaks)")
+    print("[5/5] Native RTG suite linux_alt_elf_rtg_tests.zed PASS (pure-Zed static, rc=0, 0 leaks)")
 
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Stage Z15 ARM64 & RV64 zero-C-shim static ELF64 proof")
-    ap.add_argument("--compiler", default="/working_dir/stage2_latest", help="Path to stage2 compiler")
-    ap.add_argument("--cc", default="cc", help="Host C compiler for emitter dumper / RTG link")
+    ap.add_argument("--compiler", default="/tmp/s1_v25", help="Path to stage1/stage2 compiler")
+    ap.add_argument("--cc", default="cc", help="Deprecated compatibility option (unused; pure-Zed Zero-C-Shim link)")
+    ap.add_argument("--pure-rt-archive", default=None, help="Path to libzed_rt_pure_full.a or libzed_rt_pure.a")
+    ap.add_argument("--pure-start-obj", default=None, help="Path to z20a_start.o or zed_start.o")
+    ap.add_argument("--ld", default=None, help="Pure static ELF linker (default: ld.lld or ld)")
     ap.add_argument(
         "--require-qemu",
         action="store_true",
@@ -454,10 +456,16 @@ def main() -> int:
     require_qemu = True if args.require_qemu else (not args.allow_missing_qemu)
 
     repo_root = Path(__file__).resolve().parent.parent
+    scripts_dir = repo_root / "scripts"
+    if str(scripts_dir) not in sys.path:
+        sys.path.insert(0, str(scripts_dir))
+    import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
     compiler = Path(args.compiler)
     if not compiler.is_file() or not os.access(compiler, os.X_OK):
-        raise RuntimeError(f"executable stage2 compiler not found: {compiler}")
-    for tool in (args.cc, "readelf"):
+        raise RuntimeError(f"executable compiler not found: {compiler}")
+    ld_bin = rt_helper.resolve_ld_lld(args.ld)
+    for tool in ("readelf", "nm", "objcopy"):
         if shutil.which(tool) is None:
             raise RuntimeError(f"required host tool missing in PATH: {tool}")
 
@@ -465,11 +473,14 @@ def main() -> int:
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="z15_arm64_rv64_"))
     try:
-        rt_shim_c = repo_root / "zed/selfhost/stage1_driver/rt_shim.c"
-        rt_shim_o = tmp_dir / "rt_shim.o"
-        run_cmd(
-            [args.cc, "-O2", "-ffp-contract=off", "-c", str(rt_shim_c), "-o", str(rt_shim_o)],
-            cwd=repo_root,
+        rt_archive, start_obj = rt_helper.resolve_or_build_pure_rt(
+            repo_root,
+            compiler,
+            tmp_dir,
+            rt_archive=Path(args.pure_rt_archive) if args.pure_rt_archive else None,
+            start_obj=Path(args.pure_start_obj) if args.pure_start_obj else None,
+            jobs=4,
+            json_mode=True,
         )
 
         arm64_0 = tmp_dir / "z15_arm64_probe.elf"
@@ -480,8 +491,9 @@ def main() -> int:
         emit_arch_pair(
             repo_root,
             compiler,
-            args.cc,
-            rt_shim_o,
+            rt_archive,
+            start_obj,
+            ld_bin,
             tmp_dir,
             repo_root / "zed/prelude/rt_exports_linux_alt/arm64_static_elf64_emit.zed",
             "emit_arm64_zero_shim_probe_elf",
@@ -493,8 +505,9 @@ def main() -> int:
         emit_arch_pair(
             repo_root,
             compiler,
-            args.cc,
-            rt_shim_o,
+            rt_archive,
+            start_obj,
+            ld_bin,
             tmp_dir,
             repo_root / "zed/prelude/rt_exports_linux_alt/rv64_static_elf64_emit.zed",
             "emit_rv64_zero_shim_probe_elf",
@@ -504,7 +517,7 @@ def main() -> int:
             "rv64",
         )
         print(
-            f"[2/5] Emitted 4 static ELF64 binaries (live=0): "
+            f"[2/5] Emitted 4 static ELF64 binaries (pure-Zed Zero-C-Shim, live=0): "
             f"arm64={arm64_0.stat().st_size}B, rv64={rv64_0.stat().st_size}B"
         )
 
@@ -519,7 +532,7 @@ def main() -> int:
         print(f"[4/5] {s_arm64}")
         print(f"      {s_rv64}")
 
-        run_native_rtg(repo_root, compiler, args.cc, rt_shim_o, tmp_dir)
+        run_native_rtg(repo_root, compiler, rt_archive, start_obj, ld_bin, tmp_dir)
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
