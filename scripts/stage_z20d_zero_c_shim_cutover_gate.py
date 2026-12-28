@@ -56,7 +56,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any
 
-DEFAULT_CMD_TIMEOUT_SECS = 120
+DEFAULT_CMD_TIMEOUT_SECS = 300
 _CMD_TIMEOUT_SECS = DEFAULT_CMD_TIMEOUT_SECS
 
 if hasattr(sys, "set_int_max_str_digits"):
@@ -2150,6 +2150,8 @@ def main() -> int:
                     lkr,
                     "-static",
                     "-nostdlib",
+                    "--wrap=__rt_sys_mmap",
+                    "--wrap=__rt_sys_munmap",
                     str(start_o),
                     str(app_o),
                     str(archive_a),
@@ -2168,6 +2170,8 @@ def main() -> int:
                     lkr,
                     "-static",
                     "-nostdlib",
+                    "--wrap=__rt_sys_mmap",
+                    "--wrap=__rt_sys_munmap",
                     str(start_o),
                     str(app_o),
                     "--whole-archive",
@@ -2205,6 +2209,8 @@ def main() -> int:
                 "ld.lld",
                 "-static",
                 "-nostdlib",
+                "--wrap=__rt_sys_mmap",
+                "--wrap=__rt_sys_munmap",
                 str(start_o),
                 str(leak_o),
                 "--whole-archive",

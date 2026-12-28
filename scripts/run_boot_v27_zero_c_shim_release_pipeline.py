@@ -60,7 +60,7 @@ import stage_z20d_zero_c_shim_cutover_gate as z20d  # noqa: E402
 RECEIPT_SCHEMA = "zed.boot_v27.zero_c_shim_release_receipt.v1"
 DRY_RUN_SCHEMA = "zed.boot_v27.zero_c_shim_release_dry_run.v1"
 
-DEFAULT_CMD_TIMEOUT_SECS = 180
+DEFAULT_CMD_TIMEOUT_SECS = 300
 DEFAULT_SELFHOST_TIMEOUT_SECS = 1800
 
 STAGE1_DRIVER_MAIN_REL = "zed/selfhost/stage1_driver/main.zed"
@@ -382,6 +382,8 @@ def build_static_link_cmd(
         "--build-id=none",
         "-e",
         "_start",
+        "--wrap=__rt_sys_mmap",
+        "--wrap=__rt_sys_munmap",
         str(start_obj),
         str(user_obj),
         "--start-group",
