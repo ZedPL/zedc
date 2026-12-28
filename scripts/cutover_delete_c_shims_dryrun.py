@@ -127,6 +127,7 @@ DELETION_GATE_PREFIXES: tuple[str, ...] = (
 
 DELETION_GATE_FILES = frozenset(
     {
+        "scripts/check_v091_distribution_channels.py",
         "scripts/cutover_delete_c_shims_dryrun.py",
         "scripts/build_zero_c_shim_cutover.py",
         "scripts/build_and_test_unified_libzed_rt_pure.py",

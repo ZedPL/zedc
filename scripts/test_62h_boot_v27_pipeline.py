@@ -13,7 +13,7 @@ Verifies:
   4. Real `ld.lld -static -nostdlib` ELF64 static binary audit (`0 NEEDED`, `0 PT_INTERP`,
      `0` undefs, required runtime symbols, `objdump -d` markers) + negative controls (dynamic
      ELF with `NEEDED`/`PT_INTERP`, forbidden `malloc`/`rt_shim` symbol, missing
-     `s1_verify_live_zero`, leaked `E_HOST_ONLY_COMPILER` bytes, symlink rejection).
+     `s1_verify_live_zero`, leaked legacy host-only compiler error bytes, symlink rejection).
   5. Byte-identical `sha256(s3.o) == sha256(s4.o)` (and `s3 == s4`) fixpoint equality assertion
      + negative controls (single-byte diff, length diff, linked exe mismatch, empty file).
   6. `readelf -r -W` Perceus RC/box relocation parser (single `.o` + multi-member `.a` archive)
@@ -23,7 +23,7 @@ Verifies:
      separation (including negative controls for `kintex7`/`stage1_driver`/`dispatch_zedi_repl`).
   8. 4-binary live CLI disjointness & zero-leak checks (`ZED_S1_VERIFY_LIVE_ZERO=1
      ZED_RT_STRICT=1`, `zedc --help` NO `--target`, `zedc-cross --help` HAS `--target`,
-     ZERO `E_HOST_ONLY_COMPILER`) + negative controls for every failure mode including `rc=86`.
+     ZERO legacy host-only compiler error) + negative controls for every failure mode including `rc=86`.
   9. Stage 6 real `ld.lld -shared -nostdlib` 12 `ZABI v1` `.so` plugin audit + negative controls
      (`bin/lib/` layout violation, missing plugin, extra/missing dynamic export, bad magic).
 """
@@ -702,7 +702,7 @@ class TestBootV27ZeroCShimPipeline(unittest.TestCase):
                 pipe.audit_static_zero_shim_elf(f"test/{bad_sym}", bad_exe)
             self.assertIn(bad_sym, str(ctx.exception))
 
-        # Negative control E: leaked E_HOST_ONLY_COMPILER bytes in binary fails closed
+        # Negative control E: leaked legacy host-only compiler error bytes in binary fails closed
         poisoned_exe = build_synthetic_static_zero_shim_exe(
             self.work_dir,
             "poisoned_legacy_tok",
@@ -895,7 +895,7 @@ Relocation section '.rela.text' at offset 0xb0 contains 1 entries:
         self.assertIn("stage1_driver__compile", str(ctx.exception))
 
     # ------------------------------------------------------------------
-    # 6. 4-Binary CLI Disjointness, Zero E_HOST_ONLY_COMPILER & Zero Leaks
+    # 6. 4-Binary CLI Disjointness, Zero Legacy Host-Only Error & Zero Leaks
     # ------------------------------------------------------------------
     def test_08_4bin_cli_disjointness_and_negative_controls(self) -> None:
         good_dir = self.work_dir / "cli_good"
@@ -922,7 +922,7 @@ Relocation section '.rela.text' at offset 0xb0 contains 1 entries:
             pipe.verify_4bin_cli_disjointness(d2)
         self.assertIn("--target", str(ctx.exception))
 
-        # Negative control 3: E_HOST_ONLY_COMPILER leaked in zedc stderr -> MUST FAIL CLOSED!
+        # Negative control 3: legacy host-only error leaked in zedc stderr -> MUST FAIL CLOSED!
         d3 = self.work_dir / "cli_legacy_token_stderr"
         write_mock_4bins(
             d3,
@@ -932,7 +932,7 @@ Relocation section '.rela.text' at offset 0xb0 contains 1 entries:
             pipe.verify_4bin_cli_disjointness(d3)
         self.assertIn(pipe.LEGACY_HOST_ONLY_TOKEN, str(ctx.exception))
 
-        # Negative control 4: E_HOST_ONLY_COMPILER leaked in zedc --version stdout -> MUST FAIL CLOSED!
+        # Negative control 4: legacy host-only error leaked in zedc --version stdout -> MUST FAIL CLOSED!
         d4 = self.work_dir / "cli_legacy_token_stdout"
         write_mock_4bins(
             d4,

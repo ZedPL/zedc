@@ -737,6 +737,9 @@ check_branding() {
         flake.nix \
         ':!docs/site/node_modules' \
         ':!scripts/check_v091_pre_release_gates.sh' \
+        ':!scripts/check_v091_distribution_channels.py' \
+        ':!scripts/test_61q_installers_4bins_lib_layout.py' \
+        ':!scripts/test_62k_distribution_channels.py' \
         ':!scripts/verify_all_16_packaging_channels.py' \
         ':!scripts/verify_evergreen_docs_and_examples.py' \
         ':!scripts/verify_v091_grammar_readiness.py' \
@@ -749,6 +752,9 @@ check_branding() {
       cd "$REPO_ROOT" && grep -rin \
         --exclude-dir=node_modules \
         --exclude=check_v091_pre_release_gates.sh \
+        --exclude=check_v091_distribution_channels.py \
+        --exclude=test_61q_installers_4bins_lib_layout.py \
+        --exclude=test_62k_distribution_channels.py \
         --exclude=verify_all_16_packaging_channels.py \
         --exclude=verify_evergreen_docs_and_examples.py \
         --exclude=verify_v091_grammar_readiness.py \

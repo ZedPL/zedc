@@ -357,14 +357,17 @@ assert_no_orphan_rtg_test_files() {
   covered="$({
     if [ -d "zed/selfhost" ]; then find zed/selfhost -type f -name '*_rtg_tests.zed'; fi
     if [ -d "zed/backend" ]; then find zed/backend -type f -name '*_rtg_tests.zed'; fi
-    if [ -d "zed/lib" ]; then find zed/lib -type f -path '*/tests/*_tests.zed'; fi
+    if [ -d "zed/lib" ]; then
+      find zed/lib -type f -path '*/tests/*_tests.zed'
+      find zed/lib -type f -name '*_rtg_tests.zed'
+    fi
     if [ -d "zed" ]; then
       find zed -type f -name '*_rtg_tests.zed' \
         ! -path 'zed/selfhost/*' ! -path 'zed/backend/*' ! -path 'zed/lib/*'
     fi
     if [ -d "benchmarks" ]; then find benchmarks -type f -name '*_rtg_tests.zed'; fi
   } | LC_ALL=C sort -u)"
-  orphans="$(comm -23 <(printf '%s\n' "$all_rtg") <(if [ -n "$covered" ]; then printf '%s\n' "$covered"; fi))"
+  orphans="$(LC_ALL=C comm -23 <(printf '%s\n' "$all_rtg") <(if [ -n "$covered" ]; then printf '%s\n' "$covered"; fi))"
   if [ -n "$orphans" ]; then
     die "orphan '*_rtg_tests.zed' file(s) belong to no --run-rtg suite (move under a tests/ directory):"$'\n'"${orphans}"
   fi
@@ -715,7 +718,7 @@ collect_target_files() {
   if [ "$SUITE_FILTER" = "all" ]; then
     if [ "$action" = "run_rtg" ]; then
       suites=(selfhost-rtg backend-rtg lib-tests)
-      optional_suites=(extended-rtg benchmarks-rtg)
+      optional_suites=(lib-rtg extended-rtg benchmarks-rtg)
     else
       suites=(tests selfhost backend lib corpus)
       optional_suites=(extended benchmarks-rtg)

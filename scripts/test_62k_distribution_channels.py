@@ -222,29 +222,52 @@ class Test62kDistributionChannels(unittest.TestCase):
     def test_09_deploy_docs_firebase_zedc_persistence_diff_clean_and_valid(self) -> None:
         dd = self.report["deploy_docs_firebase_zedc_persistence_check"]
         self.assertFalse(dd["workflow_modified_by_audit"], "audit MUST NEVER modify .github/workflows/")
-        self.assertTrue(dd["needs_luke_approval_fix"])
         self.assertEqual(dd["empirical_verify_evergreen_without_zedc_rc"], 1)
-        diff_txt = dd["proposed_unified_diff"]
-        self.assertIn("a/.github/workflows/deploy-docs-firebase.yml", diff_txt)
-        self.assertIn("ZED_DOCS_ZEDC_BIN", diff_txt)
-        self.assertIn("--zedc", diff_txt)
 
-        # Verify proposed diff applies cleanly in an isolated temp git tree and stays valid YAML + bash -n
-        with tempfile.TemporaryDirectory(prefix="test_62k_diff_apply_") as td:
-            tmp = Path(td)
-            dst_wf = tmp / ".github/workflows/deploy-docs-firebase.yml"
-            dst_wf.parent.mkdir(parents=True)
-            dst_wf.write_text(
-                (REPO_ROOT / ".github/workflows/deploy-docs-firebase.yml").read_text(encoding="utf-8"),
-                encoding="utf-8",
-            )
-            diff_file = tmp / "proposed.patch"
-            diff_file.write_text(diff_txt, encoding="utf-8")
-            ap = audit_mod.run_cmd(["git", "apply", "--unsafe-paths", str(diff_file)], cwd=tmp)
-            self.assertEqual(ap.returncode, 0, f"proposed deploy-docs-firebase.yml diff failed git apply: {ap.stderr}")
+        if dd["needs_luke_approval_fix"]:
+            diff_txt = dd["proposed_unified_diff"]
+            self.assertIn("a/.github/workflows/deploy-docs-firebase.yml", diff_txt)
+            self.assertIn("ZED_DOCS_ZEDC_BIN", diff_txt)
+            self.assertIn("--zedc", diff_txt)
 
+            # Verify proposed diff applies cleanly in an isolated temp git tree and stays valid YAML + bash -n
+            with tempfile.TemporaryDirectory(prefix="test_62k_diff_apply_") as td:
+                tmp = Path(td)
+                dst_wf = tmp / ".github/workflows/deploy-docs-firebase.yml"
+                dst_wf.parent.mkdir(parents=True)
+                dst_wf.write_text(
+                    (REPO_ROOT / ".github/workflows/deploy-docs-firebase.yml").read_text(encoding="utf-8"),
+                    encoding="utf-8",
+                )
+                diff_file = tmp / "proposed.patch"
+                diff_file.write_text(diff_txt, encoding="utf-8")
+                ap = audit_mod.run_cmd(["git", "apply", "--unsafe-paths", str(diff_file)], cwd=tmp)
+                self.assertEqual(ap.returncode, 0, f"proposed deploy-docs-firebase.yml diff failed git apply: {ap.stderr}")
+
+                if yaml is not None:
+                    doc = yaml.safe_load(dst_wf.read_text(encoding="utf-8"))
+                    self.assertIsInstance(doc, dict)
+                    for step in doc["jobs"]["deploy"]["steps"]:
+                        run_src = step.get("run")
+                        if isinstance(run_src, str):
+                            chk = subprocess.run(
+                                ["bash", "-n"],
+                                input=run_src,
+                                text=True,
+                                capture_output=True,
+                                check=False,
+                            )
+                            self.assertEqual(chk.returncode, 0, f"patched step failed bash -n: {chk.stderr}")
+        else:
+            # Already remediated in-repo: verify persistence + --zedc + bash -n directly on the workflow
+            self.assertTrue(dd["ok"])
+            self.assertTrue(dd["persists_zedc_across_steps"])
+            self.assertTrue(dd["passes_zedc_or_allow_missing"])
+            wf_txt = (REPO_ROOT / ".github/workflows/deploy-docs-firebase.yml").read_text(encoding="utf-8")
+            self.assertIn("ZED_DOCS_ZEDC_BIN", wf_txt)
+            self.assertIn("--zedc", wf_txt)
             if yaml is not None:
-                doc = yaml.safe_load(dst_wf.read_text(encoding="utf-8"))
+                doc = yaml.safe_load(wf_txt)
                 self.assertIsInstance(doc, dict)
                 for step in doc["jobs"]["deploy"]["steps"]:
                     run_src = step.get("run")
@@ -256,7 +279,7 @@ class Test62kDistributionChannels(unittest.TestCase):
                             capture_output=True,
                             check=False,
                         )
-                        self.assertEqual(chk.returncode, 0, f"patched step failed bash -n: {chk.stderr}")
+                        self.assertEqual(chk.returncode, 0, f"workflow step failed bash -n: {chk.stderr}")
 
         # Also verify companion proposed diffs (ci.yml and flake.nix) apply cleanly in temp dir
         for key, rel in (

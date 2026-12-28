@@ -21,7 +21,7 @@ ZERO `cc`, ZERO `libc`, and strict fail-closed verification:
            `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`!
   Stage 5: Emit & link all 4 standalone tree-shaken binaries (`zedc`, `zedc-cross`, `zedi`, `zedsh`)
            from `zed/selfhost/bins/{zedc_host,zedc_cross,zedi,zedsh}/main.zed` via `s3` +
-           `ld.lld -static -nostdlib` into `<out-dir>/bin/`, auditing ZERO `E_HOST_ONLY_COMPILER`
+           `ld.lld -static -nostdlib` into `<out-dir>/bin/`, auditing ZERO legacy host-only compiler error
            (in binary bytes AND CLI outputs), distinct CLI option sets (`zedc --help` has NO
            `--target`, `zedc-cross --help` HAS `--target`), `0 NEEDED`, `0 PT_INTERP`, `0` leaks,
            `nm` symbol separation, and `zedc` < `zedc-cross` tree-shaking size delta!

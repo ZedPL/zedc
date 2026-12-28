@@ -14,14 +14,15 @@
 #   scripts/build_pure_zed_release.sh sync-commit --commit <commit> [--cli-targets-file <path>] [--cli-parse-flags-file <path>]
 #   scripts/build_pure_zed_release.sh bootstrap [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out <path>]
 #   scripts/build_pure_zed_release.sh stage-pure-rt --stage-dir <dir> [--compiler <bin>] [--v21-compiler <bin>] [--target <id>] [--pure-rt-archive <path>] [--pure-start-obj <path>] [--dry-run]
-#   scripts/build_pure_zed_release.sh build-native --target <id> --tag <tag> [--zero-c-shim] [--skip-plugins|--allow-c-plugins] [--ld <bin>] [--pure-rt-archive <path>] [--pure-start-obj <path>] [options]
+#   scripts/build_pure_zed_release.sh build-native --target <id> --tag <tag> [--zero-c-shim] [--skip-plugins|--pure-zed-plugins|--allow-c-plugins] [--ld <bin>] [--pure-rt-archive <path>] [--pure-start-obj <path>] [options]
 #     NOTE: Pure-Zed Zero-C-Shim (`--zero-c-shim`) is DEFAULT and mandatory for release builds:
 #           links against libzed_rt_pure.a + zed_start.o via ld.lld/ld -static -nostdlib,
 #           fails closed if any legacy C shim or unresolved @foreign("c") libc import enters
 #           release binaries, and refuses silent C-template compilation of the 12 native
-#           backend plugins unless --skip-plugins (0 C compiler) or --allow-c-plugins is passed.
+#           backend plugins unless --skip-plugins (0 C compiler), --pure-zed-plugins (0 C
+#           compiler on x86_64-linux/wasm32-wasi), or --allow-c-plugins is passed.
 #   scripts/build_pure_zed_release.sh build-stage1 --target <id> --tag <tag> [--zero-c-shim] [--ld <bin>] [--pure-rt-archive <path>] [--pure-start-obj <path>] [options]
-#   scripts/build_pure_zed_release.sh stage-backends --target <id> --stage-dir <dir> [--cc <bin>] [--tag <tag>] [--compiler <bin>] [--zero-c-shim] [--allow-c-plugins]
+#   scripts/build_pure_zed_release.sh stage-backends --target <id> --stage-dir <dir> [--cc <bin>] [--ld <bin>] [--tag <tag>] [--compiler <bin>] [--zero-c-shim] [--pure-zed-plugins|--allow-c-plugins]
 #   scripts/build_pure_zed_release.sh stage-wasi-bundle --tag <tag> --zedc-wasm <path> --cross-wasm <path> [--stage-dir <dir>] [--out-dir <dir>] [--package-archive]
 #   scripts/build_pure_zed_release.sh package-archive --target <id> --tag <tag> --stage-dir <dir> [--out-dir <dir>] [--zero-c-shim] [--skip-plugins]
 #   scripts/build_pure_zed_release.sh test-manifest [--out <path>] [--json]
@@ -2104,7 +2105,7 @@ for oname, zrel, loc_m, redefs, loc_ex in Z20A_UNITS:
 
 for u in gap_present:
     redefs = (("s1_box_pair_taglist", "s1_z20b_box_pair_taglist"),) if u == "s1_gap_misc" else ()
-    jobs.append((f"z20b_{u}.o", gap_dir / f"{u}.zed", False, redefs, ()))
+    jobs.append((f"z20b_{u}.o", gap_dir / f"{u}.zed", True, redefs, ()))
 
 for u in ecs_present:
     jobs.append((f"z17_{u}.o", ecs_dir / f"{u}.zed", True, (), ()))
@@ -2146,8 +2147,8 @@ def compile_one(spec):
             defs = nm_defined(out_o)
 
     to_loc = {f"{pfx}{x}" for x in loc_exact} & defs
-    # Always localize `$`-mangled imported module helpers across units so 0 collisions occur
-    to_loc |= {s for s in defs if "$" in s}
+    # Always localize `$`-mangled imported module helpers and synthetic closures across units so 0 collisions occur
+    to_loc |= {s for s in defs if "$" in s or s.startswith(f"{pfx}__s1_clo_")}
     if loc_mangled:
         to_loc |= {s for s in defs if "__" in s and not s.startswith(f"{pfx}__rt_")}
     if to_loc:
@@ -2483,13 +2484,63 @@ for oname, zrel, loc_m, redefs, loc_ex in Z20A_UNITS:
 
 for u in gap_present:
     redefs = (("s1_box_pair_taglist", "s1_z20b_box_pair_taglist"),) if u == "s1_gap_misc" else ()
-    jobs.append((f"z20b_{u}.o", gap_dir / f"{u}.zed", False, redefs, ()))
+    jobs.append((f"z20b_{u}.o", gap_dir / f"{u}.zed", True, redefs, ()))
 
 for u in ecs_present:
     jobs.append((f"z17_{u}.o", ecs_dir / f"{u}.zed", True, (), ()))
 
 for zp in tail_paths:
     jobs.append((f"z20b2_{zp.stem}.o", zp, True, (), ()))
+
+EXPORT_C_FN_RE = re.compile(
+    r'@export_c\(\s*"([^"]+)"\s*\)\s*'
+    r"(?:@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?\s*)*"
+    r"(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+    re.MULTILINE,
+)
+
+def strip_zed_comments_keep_strings(src: str) -> str:
+    out = []
+    i = 0
+    n = len(src)
+    in_str = False
+    while i < n:
+        ch = src[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(src[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_str = False
+            i += 1
+            continue
+        if ch == '"':
+            in_str = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and src[i + 1] == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and src[i + 1] == "*":
+            depth = 1
+            i += 2
+            while i < n and depth > 0:
+                if src[i] == "/" and i + 1 < n and src[i + 1] == "*":
+                    depth += 1
+                    i += 2
+                elif src[i] == "*" and i + 1 < n and src[i + 1] == "/":
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            out.append(" ")
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
 
 def compile_one(spec):
     oname, zpath, loc_mangled, redefs, loc_exact = spec
@@ -2498,22 +2549,63 @@ def compile_one(spec):
         run([str(compiler), "build", "--emit-obj", str(zpath), "-o", str(out_o)], cwd=repo_root)
     else:
         run([str(compiler), "emit-obj", str(zpath), str(out_o)], cwd=repo_root)
-    to_loc = set(loc_exact)
+
+    defs = nm_defined(out_o)
+    redef_map = {}
+    for old, new in redefs:
+        if old != new:
+            redef_map.setdefault(old, new)
+    loc_exact_set = set(loc_exact)
+
+    entry_redefs = []
+    entry_localize = set()
+    post_entry_defs = set(defs)
+    entry_syms = sorted(s for s in defs if s.startswith("zed$entry$"))
+    if entry_syms:
+        cleaned = strip_zed_comments_keep_strings(zpath.read_text(encoding="utf-8", errors="ignore"))
+        ec_map = {fn: cn for cn, fn in EXPORT_C_FN_RE.findall(cleaned)}
+        claimed = set(defs)
+        for sym in entry_syms:
+            fn = sym[len("zed$entry$"):]
+            if not fn or "$" in fn:
+                entry_localize.add(sym)
+                continue
+            bare = ec_map.get(fn, fn)
+            if bare in defs or fn in defs or fn in loc_exact_set or bare in loc_exact_set:
+                entry_localize.add(sym)
+                continue
+            target = redef_map[bare] if bare in redef_map else (redef_map[fn] if fn in redef_map else bare)
+            if target in claimed:
+                entry_localize.add(sym)
+                continue
+            entry_redefs.append((sym, target))
+            claimed.add(target)
+            post_entry_defs.discard(sym)
+            post_entry_defs.add(target)
+
+    to_loc = (loc_exact_set | entry_localize) & post_entry_defs
+    to_loc |= {s for s in post_entry_defs if "$" in s or s.startswith("__s1_clo_")}
     if loc_mangled:
-        to_loc |= {s for s in nm_defined(out_o) if "__" in s}
+        to_loc |= {s for s in post_entry_defs if "__" in s and not s.startswith("__rt_")}
+
+    if entry_redefs:
+        oc_ent = ["objcopy"]
+        for old, new in entry_redefs:
+            oc_ent.extend(["--redefine-sym", f"{old}={new}"])
+        oc_ent.append(str(out_o))
+        run(oc_ent)
     if to_loc:
         lf = obj_dir / f"{oname}.localize"
         lf.write_text("\n".join(sorted(to_loc)) + "\n", encoding="utf-8")
         run(["objcopy", f"--localize-symbols={lf}", str(out_o)])
-    if redefs:
-        defs = nm_defined(out_o)
+    remaining_globals = post_entry_defs - to_loc
+    bare_redefs = [(old, new) for old, new in redef_map.items() if old in remaining_globals]
+    if bare_redefs:
         oc = ["objcopy"]
-        for old, new in redefs:
-            if old in defs:
-                oc.extend(["--redefine-sym", f"{old}={new}"])
-        if len(oc) > 1:
-            oc.append(str(out_o))
-            run(oc)
+        for old, new in bare_redefs:
+            oc.extend(["--redefine-sym", f"{old}={new}"])
+        oc.append(str(out_o))
+        run(oc)
     return oname
 
 tty_rel = "zed/selfhost/stage1_driver/zero_shim_cli/zero_shim_tty_elf_emit.zed"
@@ -3054,12 +3146,20 @@ stage_backend_dynlibs_bundle() {
   local compiler_bin="${6:-}"
   local zero_c_shim="${7:-0}"
   local allow_c_plugins="${8:-0}"
+  local pure_zed_plugins="${9:-0}"
+  local ld_bin="${10:-}"
   local dylib_ext norm_stage_dir backends_dir stub_dir stem
   if [ "$zero_c_shim" -eq 1 ] && ! is_wasi_target "$target_id"; then
-    if [ "$allow_c_plugins" -ne 1 ]; then
+    if [ "$pure_zed_plugins" -eq 1 ]; then
+      if [ "$target_id" != "x86_64-linux" ]; then
+        die "--pure-zed-plugins currently supports x86_64-linux and wasm32-wasi (got: ${target_id})"
+      fi
+      echo "==> Building 12 pure-Zed ZABI v1 backend/OS plugins (${target_id}, 0 C compiler invocations) via scripts/build_backend_dynlibs.sh --zero-c-shim..." >&2
+    elif [ "$allow_c_plugins" -ne 1 ]; then
       die "--zero-c-shim refuses C-template backend plugin compilation via scripts/build_backend_dynlibs.sh (12 native ZABI v1 plugins still require a C compiler; omit plugins with --skip-plugins or opt in explicitly with --allow-c-plugins)"
+    else
+      echo "==> NOTE (--zero-c-shim --allow-c-plugins): compiling 12 ZABI v1 backend plugins from C template via scripts/build_backend_dynlibs.sh (C compiler still required for plugins)" >&2
     fi
-    echo "==> NOTE (--zero-c-shim --allow-c-plugins): compiling 12 ZABI v1 backend plugins from C template via scripts/build_backend_dynlibs.sh (C compiler still required for plugins)" >&2
   fi
   norm_stage_dir="$stage_dir"
   while [ "$norm_stage_dir" != "/" ] && [ "${norm_stage_dir%/}" != "$norm_stage_dir" ]; do
@@ -3086,7 +3186,12 @@ stage_backend_dynlibs_bundle() {
     if [ "$bd_arch" != "auto" ] && grep -q -- '--arch' "$BUILD_BACKEND_DYNLIBS_SCRIPT"; then
       bd_args+=(--arch "$bd_arch")
     fi
-    if [ -n "$cc_bin" ] && grep -q -- '--cc' "$BUILD_BACKEND_DYNLIBS_SCRIPT"; then
+    if [ "$pure_zed_plugins" -eq 1 ] || { [ "$zero_c_shim" -eq 1 ] && is_wasi_target "$target_id"; }; then
+      bd_args+=(--zero-c-shim)
+      if [ -n "$ld_bin" ] && ! is_wasi_target "$target_id"; then
+        bd_args+=(--ld "$ld_bin")
+      fi
+    elif [ -n "$cc_bin" ] && grep -q -- '--cc' "$BUILD_BACKEND_DYNLIBS_SCRIPT"; then
       bd_args+=(--cc "$cc_bin")
     fi
     if [ -n "$compiler_bin" ] && grep -q -- '--compiler' "$BUILD_BACKEND_DYNLIBS_SCRIPT"; then
@@ -3329,7 +3434,7 @@ cmd_build_native() {
   local target_id="" tag_name="" bootstrap_bin="" bootstrap_tag="" bootstrap_sha256="" cc_override=""
   local out_dir="$REPO_ROOT/dist/out" stage_dir="" run_fixpoint=0 allow_latest=0 package_archive=0
   local zero_c_shim=1 ld_override="" pure_rt_archive="${ZED_RT_PURE_ARCHIVE:-}" pure_start_obj="${ZED_START_OBJ:-}"
-  local skip_plugins=0 allow_c_plugins=0
+  local skip_plugins=0 allow_c_plugins=0 pure_zed_plugins=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --target) target_id="$2"; shift 2 ;;
@@ -3343,6 +3448,7 @@ cmd_build_native() {
       --zero-c-shim) zero_c_shim=1; shift 1 ;;
       --legacy-c-shim|--rt-shim) forbid_legacy_c_shim_in_release "$1" ;;
       --skip-plugins) skip_plugins=1; shift 1 ;;
+      --pure-zed-plugins) pure_zed_plugins=1; shift 1 ;;
       --allow-c-plugins) allow_c_plugins=1; shift 1 ;;
       --pure-rt-archive) pure_rt_archive="$2"; shift 2 ;;
       --pure-start-obj) pure_start_obj="$2"; shift 2 ;;
@@ -3368,6 +3474,9 @@ cmd_build_native() {
   if [ "$skip_plugins" -eq 1 ] && [ "$allow_c_plugins" -eq 1 ]; then
     die "--skip-plugins and --allow-c-plugins cannot be combined"
   fi
+  if [ "$pure_zed_plugins" -eq 1 ] && { [ "$skip_plugins" -eq 1 ] || [ "$allow_c_plugins" -eq 1 ]; }; then
+    die "--pure-zed-plugins cannot be combined with --skip-plugins or --allow-c-plugins"
+  fi
   [ "$zero_c_shim" -eq 1 ] || forbid_legacy_c_shim_in_release "build-native"
   assert_not_bin_lib_prefix "$stage_dir"
   is_supported_zero_c_shim_target "$target_id" \
@@ -3382,8 +3491,8 @@ cmd_build_native() {
   host_tgt="$(detect_host_target_id)"
   artifact_name="$(artifact_name_for_target "$target_id")"
   ld_bin="$(pick_zero_c_shim_linker "$ld_override" "$target_id")"
-  if [ "$skip_plugins" -eq 0 ] && [ "$allow_c_plugins" -eq 0 ]; then
-    die "--zero-c-shim refuses silent C-template compilation of 12 backend plugins via scripts/build_backend_dynlibs.sh (pass --skip-plugins to omit plugins with 0 C compiler invocations, or --allow-c-plugins to explicitly allow C-compiled plugins)"
+  if [ "$skip_plugins" -eq 0 ] && [ "$allow_c_plugins" -eq 0 ] && [ "$pure_zed_plugins" -eq 0 ]; then
+    die "--zero-c-shim refuses silent C-template compilation of 12 backend plugins via scripts/build_backend_dynlibs.sh (pass --skip-plugins to omit plugins with 0 C compiler invocations, --pure-zed-plugins for pure-Zed plugins, or --allow-c-plugins to explicitly allow C-compiled plugins)"
   fi
   build_dir="$REPO_ROOT/dist/pure_zed_build/${target_id}"
   rm -rf "$build_dir"
@@ -3546,9 +3655,11 @@ cmd_build_native() {
   verify_standalone_four_binaries "$stage_dir/bin" "$target_id"
   if [ "$skip_plugins" -eq 1 ]; then
     echo "==> Omitting 12 C-template backend plugins under --zero-c-shim --skip-plugins (0 C compiler invocations)" >&2
+  elif [ "$pure_zed_plugins" -eq 1 ]; then
+    stage_backend_dynlibs_bundle "$stage_dir" "$target_id" "" "$build_dir" "$tag_name" "$final_bin" 1 0 1 "$ld_bin"
   else
     cc_bin="$(pick_c_compiler "" "$target_id")"
-    stage_backend_dynlibs_bundle "$stage_dir" "$target_id" "$cc_bin" "$build_dir" "$tag_name" "$final_bin" 1 "$allow_c_plugins"
+    stage_backend_dynlibs_bundle "$stage_dir" "$target_id" "$cc_bin" "$build_dir" "$tag_name" "$final_bin" 1 "$allow_c_plugins" 0 "$ld_bin"
   fi
   local staged_archive_ver
   staged_archive_ver="$(infer_expected_ver_from_bin_dir "$stage_dir/bin")"
@@ -3700,7 +3811,7 @@ collect_discovered_rtg_files() {
     for spec in \
       "zed/selfhost:name:*_rtg_tests.zed" \
       "zed/backend:name:*_rtg_tests.zed" \
-      "zed/lib:path:*/tests/*_tests.zed"; do
+      "zed/lib:lib_all:*/tests/*_tests.zed"; do
       local root="${spec%%:*}"
       local rest="${spec#*:}"
       local mode="${rest%%:*}"
@@ -3713,6 +3824,12 @@ collect_discovered_rtg_files() {
           printf '%s\n' "$f"
           cnt=$((cnt + 1))
         done < <(find "$root" -type f -name "$pat" | LC_ALL=C sort)
+      elif [ "$mode" = "lib_all" ]; then
+        while IFS= read -r f; do
+          [ -n "$f" ] || continue
+          printf '%s\n' "$f"
+          cnt=$((cnt + 1))
+        done < <(find "$root" -type f \( -path "$pat" -o -name '*_rtg_tests.zed' \) | LC_ALL=C sort -u)
       else
         while IFS= read -r f; do
           [ -n "$f" ] || continue
@@ -4500,17 +4617,19 @@ cmd_build_wasi() {
 }
 
 cmd_stage_backends() {
-  local target_id="" stage_dir="" cc_override="" tag_name="" compiler_bin=""
-  local zero_c_shim=1 allow_c_plugins=0
+  local target_id="" stage_dir="" cc_override="" ld_override="" tag_name="" compiler_bin=""
+  local zero_c_shim=1 allow_c_plugins=0 pure_zed_plugins=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --target) target_id="$2"; shift 2 ;;
       --stage-dir) stage_dir="$2"; shift 2 ;;
       --cc) cc_override="$2"; shift 2 ;;
+      --ld) ld_override="$2"; shift 2 ;;
       --tag) tag_name="$2"; shift 2 ;;
       --compiler) compiler_bin="$2"; shift 2 ;;
       --zero-c-shim) zero_c_shim=1; shift 1 ;;
       --legacy-c-shim|--rt-shim) forbid_legacy_c_shim_in_release "$1" ;;
+      --pure-zed-plugins) pure_zed_plugins=1; shift 1 ;;
       --allow-c-plugins) allow_c_plugins=1; shift 1 ;;
       *) die "unknown stage-backends argument: $1" ;;
     esac
@@ -4518,16 +4637,26 @@ cmd_stage_backends() {
   [ -n "$target_id" ] || target_id="$(detect_host_target_id)"
   validate_supported_target "$target_id"
   [ -n "$stage_dir" ] || die "--stage-dir is required"
-  if [ "$zero_c_shim" -eq 1 ] && ! is_wasi_target "$target_id" && [ "$allow_c_plugins" -ne 1 ]; then
-    die "--zero-c-shim refuses C-template backend plugin compilation via scripts/build_backend_dynlibs.sh (12 native ZABI v1 plugins still require a C compiler; omit plugins or pass --allow-c-plugins to opt in explicitly)"
+  if [ "$pure_zed_plugins" -eq 1 ] && [ "$allow_c_plugins" -eq 1 ]; then
+    die "--pure-zed-plugins and --allow-c-plugins cannot be combined"
   fi
-  local cc_bin="" tmp_build
-  if ! is_wasi_target "$target_id"; then
+  if [ "$zero_c_shim" -eq 1 ] && ! is_wasi_target "$target_id" && [ "$allow_c_plugins" -ne 1 ] && [ "$pure_zed_plugins" -ne 1 ]; then
+    die "--zero-c-shim refuses C-template backend plugin compilation via scripts/build_backend_dynlibs.sh (12 native ZABI v1 plugins still require a C compiler; omit plugins, pass --pure-zed-plugins, or pass --allow-c-plugins to opt in explicitly)"
+  fi
+  local cc_bin="" ld_bin="" tmp_build
+  if [ "$pure_zed_plugins" -eq 1 ]; then
+    if [ -n "$cc_override" ]; then
+      die "--pure-zed-plugins forbids --cc '${cc_override}' (0 C compiler invocations)"
+    fi
+    if ! is_wasi_target "$target_id"; then
+      ld_bin="$(pick_zero_c_shim_linker "$ld_override" "$target_id")"
+    fi
+  elif ! is_wasi_target "$target_id"; then
     cc_bin="$(pick_c_compiler "$cc_override" "$target_id")"
   fi
   tmp_build="$(mktemp -d "${TMPDIR:-/tmp}/zed_stage_backends.XXXXXX")"
   _CLEANUP_SRC_STAGE="$tmp_build"
-  stage_backend_dynlibs_bundle "$stage_dir" "$target_id" "$cc_bin" "$tmp_build" "$tag_name" "$compiler_bin" "$zero_c_shim" "$allow_c_plugins"
+  stage_backend_dynlibs_bundle "$stage_dir" "$target_id" "$cc_bin" "$tmp_build" "$tag_name" "$compiler_bin" "$zero_c_shim" "$allow_c_plugins" "$pure_zed_plugins" "$ld_bin"
   cleanup_wasi_stage "$_CLEANUP_SRC_STAGE"
   _CLEANUP_SRC_STAGE=""
 }
