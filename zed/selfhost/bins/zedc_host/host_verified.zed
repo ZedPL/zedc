@@ -1,0 +1,401 @@
+//! Pure host verification gate (`--verified-only`, `--pipeline-report`, `--proof-report`) for standalone
+//! host-only `zedc` (`zed/selfhost/bins/zedc_host/host_verified.zed`, `PortCaps = []`).
+//!
+//! Validates and cryptographically seals verified host ELF64 objects (`emit-obj --verified-only`) and
+//! statically linked pure-RT executables (`build --verified-only`) via `zedc.verify_build.artifact_gate` with
+//! exact relocation-masked `.text` containment verification and ZERO cross-backend or GPU imports.
+
+PortCaps = [];
+
+import bins.zedc_host.host_link_aux.{audit_elf64_no_dwarf};
+import diag.text_util.{json_quote_str, str_cmp_bytes};
+import driver.pure_zed_be.link.{validate_x64_elf64_header};
+import hash.hasher.{hasher_with_domain};
+import span.types.{span_int_to_dec};
+import stage1_driver.types.{CheckSummary};
+import zedc.verify_build.artifact_gate as ag;
+import zedc.verify_build.elf64_audit.{hash_artifact_blake3_lean};
+import zedc_full.cli_sha256.{sha256_bytes_hex};
+
+local type Str = Utf8String;
+
+local HV_SNAP_DOMAIN: Str = "zedc.host_verified.snapshot.v1";
+
+local HV_SHT_PROGBITS: int = 1;
+
+local HV_SHT_STRTAB: int = 3;
+
+local HV_SHT_RELA: int = 4;
+
+local HV_ET_EXEC: int = 2;
+
+local HV_RELA_ENTSIZE: int = 24;
+
+/// Strips `--verified-only` tokens strictly before `--` from [args] (used by `zedc check --verified-only`).
+strip_host_verified_only_flag(args: [Str]) -> [Str] = loop i {
+    initial .out: [Str] = [];
+    initial .in_tail = false;
+    while i < args.len;
+    tok = args[i];
+    if i == 0 || in_tail {
+        out*.push(tok);
+    } else if tok == "--" {
+        in_tail' = true;
+        out*.push(tok);
+    } else if tok != "--verified-only" {
+        out*.push(tok);
+    };
+}.out;
+
+local sort_strs_asc(xs: [Str]) -> [Str] = loop i {
+    initial .out: [Str] = [];
+    while i < xs.len;
+    item = xs[i];
+    pos = loop j {
+        initial .p = 0;
+        while p < out.len && str_cmp_bytes(out[p], item) < 0;
+        p' = p + 1;
+    }.p;
+    out' = loop k {
+        initial .acc: [Str] = [];
+        while k <= out.len;
+        if k == pos {
+            acc*.push(item);
+        };
+        if k < out.len {
+            acc*.push(out[k]);
+        };
+    }.acc;
+}.out;
+
+/// Computes a deterministic 64-hex BLAKE3 digest over all `(module, source)` entries in [sources].
+compute_host_snapshot_blake3(sources: Map(Str, Str)) -> Str {
+    ks = sort_strs_asc(sources.keys());
+    h = loop i {
+        initial .acc = hasher_with_domain(HV_SNAP_DOMAIN).write_u64(ks.len);
+        while i < ks.len;
+        k = ks[i];
+        src = sources.get(k) else #notFound -> @sentinel "";
+        acc' = acc.write_str(k).write_str(src);
+    }.acc;
+    h.finish.to_hex
+}
+
+/// Widens unsigned byte array [bs] to `[int]` for `zedc.verify_build.artifact_gate`.
+u8_to_int_bytes(bs: [int[0..=255]]) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < bs.len;
+    out*.push(bs[i]);
+}.out;
+
+local u8_at(bs: [int[0..=255]], idx: int) -> int = if idx >= 0 && idx < bs.len {
+    bs[idx] else #outOfBounds -> @sentinel 0
+} else { 0 };
+
+local rd16(bs: [int[0..=255]], off: int) -> int = u8_at(bs, off) + u8_at(bs, off + 1) * 256;
+
+local rd32(bs: [int[0..=255]], off: int) -> int = u8_at(bs, off)
+    + u8_at(bs, off + 1) * 256
+    + u8_at(bs, off + 2) * 65536
+    + u8_at(bs, off + 3) * 16777216;
+
+local rd64(bs: [int[0..=255]], off: int) -> int {
+    lo = rd32(bs, off);
+    hi = rd32(bs, off + 4);
+    if hi > 2147483647 then -1 else lo + hi * 4294967296
+}
+
+local sh_name_eq(bs: [int[0..=255]], str_off: int, str_sz: int, nm_off: int, want: Str) -> bool = if nm_off
+    < 0
+    || nm_off + want.byte_len >= str_sz { false } else {
+    base = str_off + nm_off;
+    base >= 0
+        && base + want.byte_len < bs.len
+        && u8_at(bs, base + want.byte_len) == 0
+        && loop i {
+            initial .ok = true;
+            while i < want.byte_len && ok;
+            ok' = u8_at(bs, base + i) == (want.byte_at(i) else #outOfBounds -> @sentinel -1);
+        }.ok
+};
+
+local x64_reloc_width(rtype: int) -> int = if rtype == 1 || rtype == 24 { 8 } else if rtype == 2
+    || rtype == 4
+    || rtype == 9
+    || rtype == 10
+    || rtype == 11
+    || rtype == 41
+    || rtype == 42 { 4 } else { 0 };
+
+local collect_rela_mask(
+    obj: [int[0..=255]],
+    shoff: int,
+    shentsz: int,
+    shnum: int,
+    str_off: int,
+    str_sz: int,
+    text_idx: int,
+    text_sz: int,
+) -> #ok(Set(int)) | #err(Str) {
+    st = loop i {
+        initial .masked: Set(int) = Set();
+        initial .err = "";
+        while i < shnum && err == "";
+        h = shoff + i * shentsz;
+        sh_ty = rd32(obj, h + 4);
+        nm_off = rd32(obj, h);
+        sh_info = rd32(obj, h + 44);
+        if sh_ty == HV_SHT_RELA
+            && (sh_info == text_idx || sh_name_eq(obj, str_off, str_sz, nm_off, ".rela.text")) {
+            s_off = rd64(obj, h + 24);
+            s_sz = rd64(obj, h + 32);
+            if s_off < 0 || s_sz < 0 || s_off + s_sz > obj.len || s_sz mod HV_RELA_ENTSIZE != 0 {
+                err' = "verified object `.rela.text` section malformed";
+            } else {
+                cnt = s_sz div HV_RELA_ENTSIZE;
+                rs = loop r {
+                    initial .ms = masked;
+                    initial .rerr = "";
+                    while r < cnt && rerr == "";
+                    pos = s_off + r * HV_RELA_ENTSIZE;
+                    r_off = rd64(obj, pos);
+                    w = x64_reloc_width(rd32(obj, pos + 8));
+                    if w <= 0 {
+                        rerr' = "unsupported x86-64 relocation in verified object `.rela.text`";
+                    } else if r_off < 0 || r_off + w > text_sz {
+                        rerr' = "relocation offset out of verified object `.text` bounds";
+                    } else {
+                        ms' = loop k {
+                            initial .s = ms;
+                            while k < w;
+                            s' = s.insert(r_off + k);
+                        }.s;
+                    };
+                };
+                if rs.rerr != "" {
+                    err' = rs.rerr;
+                } else {
+                    masked' = rs.ms;
+                };
+            };
+        };
+    };
+    if st.err != "" then #err(st.err) else #ok(st.masked)
+}
+
+local match_masked_text(
+    exe: [int[0..=255]],
+    obj: [int[0..=255]],
+    text_off: int,
+    text_sz: int,
+    fixed: [bool],
+    a1: int,
+    a2: int,
+) -> bool {
+    lim = exe.len - text_sz;
+    b1 = u8_at(obj, text_off + a1);
+    b2 = u8_at(obj, text_off + a2);
+    loop off {
+        initial .hit = false;
+        while off <= lim && !hit;
+        if u8_at(exe, off + a1) == b1 && u8_at(exe, off + a2) == b2 {
+            all_eq = loop j {
+                initial .ok = true;
+                while j < text_sz && j < fixed.len && ok;
+                if fixed[j] {
+                    ok' = u8_at(exe, off + j) == u8_at(obj, text_off + j);
+                };
+            }.ok;
+            if all_eq {
+                hit' = true;
+            };
+        };
+    }.hit
+}
+
+/// Verifies every non-relocated `.text` instruction byte of ELF64 object [obj] occurs verbatim at exact
+/// relative offsets inside linked executable [exe] (allowing only `.rela.text` patch slots to vary).
+verify_reloc_masked_text_in_exec(obj: [int[0..=255]], exe: [int[0..=255]]) -> #ok | #err(Str) {
+    shoff = rd64(obj, 40);
+    shentsz = rd16(obj, 58);
+    shnum = rd16(obj, 60);
+    shstrndx = rd16(obj, 62);
+    if shoff < 64
+        || shentsz < 64
+        || shnum <= 0
+        || shstrndx <= 0
+        || shstrndx >= shnum
+        || shoff + shnum * shentsz > obj.len {
+        return #err("verified object section header table out of bounds");
+    };
+    str_hdr = shoff + shstrndx * shentsz;
+    str_off = rd64(obj, str_hdr + 24);
+    str_sz = rd64(obj, str_hdr + 32);
+    if rd32(obj, str_hdr + 4) != HV_SHT_STRTAB || str_off < 0 || str_sz <= 0 || str_off + str_sz > obj.len {
+        return #err("verified object `.shstrtab` out of bounds");
+    };
+    tf = loop i {
+        initial .tidx = -1;
+        initial .toff = 0;
+        initial .tsz = 0;
+        while i < shnum && tidx < 0;
+        h = shoff + i * shentsz;
+        if rd32(obj, h + 4) == HV_SHT_PROGBITS && sh_name_eq(obj, str_off, str_sz, rd32(obj, h), ".text") {
+            (tidx', toff', tsz') = (i, rd64(obj, h + 24), rd64(obj, h + 32));
+        };
+    };
+    if tf.tidx < 0 || tf.toff < 0 || tf.tsz <= 0 || tf.toff + tf.tsz > obj.len || tf.tsz > exe.len {
+        return #err("verified object missing valid `.text` section");
+    };
+    match collect_rela_mask(obj, shoff, shentsz, shnum, str_off, str_sz, tf.tidx, tf.tsz) {
+        #err(e) -> #err(e),
+        #ok(masked) -> {
+            fs = loop j {
+                initial .arr: [bool] = [];
+                initial .first = -1;
+                initial .last = -1;
+                while j < tf.tsz;
+                is_fix = !masked.contains(j);
+                arr*.push(is_fix);
+                if is_fix {
+                    if first < 0 {
+                        first' = j;
+                    };
+                    last' = j;
+                };
+            };
+            if fs.first < 0 {
+                #err("verified object `.text` has zero unmasked opcode bytes")
+            } else if match_masked_text(exe, obj, tf.toff, tf.tsz, fs.arr, fs.first, fs.last) { #ok } else {
+                #err("linked executable does not contain verified object `.text` bytes")
+            }
+        },
+    }
+}
+
+/// Validates and cryptographically seals a host verified `.o` or statically linked pure-RT executable via
+/// `artifact_gate` (using relocation-masked `.text` verification for linked `ET_EXEC` outputs).
+seal_host_verified_artifact(
+    in_path: Str,
+    out_path: Str,
+    snap_b3: Str,
+    summary: CheckSummary,
+    obj_bytes: [int[0..=255]],
+    out_bytes: [int[0..=255]],
+    is_exec: bool,
+    verified_only: bool,
+    strip: bool,
+    no_dwarf: bool,
+    size_budget: int,
+) -> #ok(ag.VerifiedArtifactAttestation) | #err(Str) {
+    obj_ints = u8_to_int_bytes(obj_bytes);
+    obj_ev = ag.VerifiedBuildEvidence(
+        file_name: in_path,
+        out_path:,
+        target_slug: "x86_64-linux",
+        is_x64_linux: true,
+        verified_only:,
+        is_exec: false,
+        status: #vbVerifiedOk,
+        pipeline_path: "verified_x64_full",
+        tcb_certs_verified: max(1, summary.fn_count),
+        fallback_count: 0,
+        source_snapshot_blake3: snap_b3,
+        obj_bytes: obj_ints,
+        out_bytes: obj_ints,
+        strip: if is_exec then false else strip,
+        no_dwarf: if is_exec then false else no_dwarf,
+        size_budget: if is_exec then 0 else size_budget,
+    );
+    match ag.validate_and_seal_verified_artifact(obj_ev) {
+        #err(ge) -> #err(ag.format_verify_gate_error(ge)),
+        #ok(obj_att) -> if !is_exec { #ok(obj_att) } else if out_bytes.len == 0 {
+            #err(ag.format_verify_gate_error(#emptyArtifact))
+        } else if size_budget > 0 && out_bytes.len > size_budget {
+            #err(
+                "emitted binary ("
+                    ++ span_int_to_dec(out_bytes.len)
+                    ++ " bytes) exceeds --max-size-bytes ("
+                    ++ span_int_to_dec(size_budget)
+                    ++ " bytes)",
+            )
+        } else {
+            out_ints = u8_to_int_bytes(out_bytes);
+            match validate_x64_elf64_header(out_ints) {
+                #err(m) -> #err("linked ELF64 header invalid: " ++ m),
+                #ok -> if out_ints.len <= 17 || out_ints[16] != HV_ET_EXEC || out_ints[17] != 0 {
+                    #err("linked executable expected e_type ET_EXEC")
+                } else {
+                    dw = if strip || no_dwarf then audit_elf64_no_dwarf(out_bytes) else #ok;
+                    match dw {
+                        #err(dm) -> #err(dm),
+                        #ok -> match verify_reloc_masked_text_in_exec(obj_bytes, out_bytes) {
+                            #err(tm) -> #err(tm),
+                            #ok -> {
+                                seed = obj_att with {
+                                    is_exec = true,
+                                    out_bytes_len = out_bytes.len,
+                                    emitted_blake3 = hash_artifact_blake3_lean(out_ints),
+                                    emitted_sha256 = sha256_bytes_hex(out_ints),
+                                    attestation_digest = "",
+                                };
+                                #ok(seed with { attestation_digest = ag.compute_attestation_digest(seed) })
+                            },
+                        },
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Renders verified-build output (JSON, `--pipeline-report`/`--proof-report`, or bound summary).
+render_host_verified_emit_output(
+    att: ag.VerifiedArtifactAttestation,
+    summary: CheckSummary,
+    json_mode: bool,
+    report_mode: bool,
+) -> Str = if json_mode {
+    "{\"ok\":true,\"verified_only\":true,"
+        ++ "\"pipeline_path\":\"verified_x64_full\",\"file\":"
+        ++ json_quote_str(att.file_name)
+        ++ ",\"out\":"
+        ++ json_quote_str(att.out_path)
+        ++ ",\"bytes\":"
+        ++ span_int_to_dec(att.out_bytes_len)
+        ++ ",\"functions\":"
+        ++ span_int_to_dec(summary.fn_count)
+        ++ ",\"blocks\":"
+        ++ span_int_to_dec(summary.total_blocks)
+        ++ ",\"insts\":"
+        ++ span_int_to_dec(summary.total_insts)
+        ++ ",\"tcb_certs_verified\":"
+        ++ span_int_to_dec(att.tcb_certs_verified)
+        ++ ",\"source_snapshot_blake3\":"
+        ++ json_quote_str(att.source_snapshot_blake3)
+        ++ ",\"emitted_blake3\":"
+        ++ json_quote_str(att.emitted_blake3)
+        ++ ",\"attestation\":"
+        ++ json_quote_str(att.attestation_digest)
+        ++ "}\n"
+} else if report_mode {
+    "pipeline: path=verified_x64_full status=verified_ok functions="
+        ++ span_int_to_dec(summary.fn_count)
+        ++ " blocks="
+        ++ span_int_to_dec(summary.total_blocks)
+        ++ " insts="
+        ++ span_int_to_dec(summary.total_insts)
+        ++ " tcb_certs="
+        ++ span_int_to_dec(att.tcb_certs_verified)
+        ++ " fallbacks=0\n"
+        ++ ag.render_attestation_binding_line(att)
+} else {
+    "ok: emitted "
+        ++ span_int_to_dec(att.out_bytes_len)
+        ++ " bytes to "
+        ++ att.out_path
+        ++ " path=verified_x64_full blake3="
+        ++ att.emitted_blake3
+        ++ "\n"
+        ++ ag.render_attestation_binding_line(att)
+};

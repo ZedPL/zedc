@@ -1,0 +1,454 @@
+//! Pure lean Language Server Protocol (`zedc lsp`) state machine for standalone host-only `zedc`
+//! (`zed/selfhost/bins/zedc_host/host_lsp.zed`, `PortCaps = []`).
+//!
+//! Supports `initialize`, `initialized`, `didOpen`, `didChange`, `didSave`, `didClose`, `hover`,
+//! `definition`, `diagnostic`, `formatting`, `onTypeFormatting`, `documentLink`, `documentSymbol`,
+//! `zed/reflowComment`, `shutdown`, and `exit` with exact UTF-16 positions (zero cross/GPU bloat).
+
+PortCaps = [];
+
+import bins.zedc_host.host_lsp_enc.{
+    encode_host_lsp_definition,
+    encode_host_lsp_doc_links,
+    encode_host_lsp_doc_symbols,
+    encode_host_lsp_hover,
+    encode_host_lsp_init_resp,
+    host_lsp_pull_diags_rpc_json,
+};
+import lsp.doc_links_parse.{extract_doc_comment_before};
+import lsp.doc_links_resolve.{collect_doc_links_in_source, resolve_lsp_symbol_at_pos};
+import lsp.doc_links_types.{format_symbol_hover_md};
+import span.types.{file_id_new};
+import syntax.ast.dot_assign.{SyntaxMode};
+import syntax.format.canon.{format_source_canonical_with_mode};
+import syntax.format.text_util.{join_balanced};
+import zedc.core.json_writer.{jw_begin_field_arr, jw_end_arr, jw_end_obj, jw_finish};
+import zedc.core.text.{parse_uint_dec, str_replace_range};
+import zedc.lsp_framing.{read_lsp_frame_bytes, write_lsp_frame_bytes};
+import zedc.lsp_json.{full_doc_end_position, line_span_at, lsp_pos_to_byte_offset, utf16_col_to_scalar_col};
+import zedc.lsp_json_lex.{
+    JsonDoc,
+    RpcId,
+    json_as_arr,
+    json_as_str,
+    json_as_usize,
+    json_get,
+    json_is_obj,
+    rpc_id_from_node,
+};
+import zedc.lsp_json_parse.{parse_json};
+import zedc.lsp_reflow.{
+    begin_rpc_response,
+    json_rpc_error,
+    json_rpc_null_result,
+    render_on_type_formatting_resp,
+    render_reflow_comment_resp,
+    write_text_edit,
+};
+import zedc.mcp_patch_rpc_types.{decode_file_uri_to_path};
+
+local type Str = Utf8String;
+
+local LSP_ERR_PARSE: int = -32700;
+
+local LSP_ERR_INVALID_REQ: int = -32600;
+
+local LSP_ERR_METHOD: int = -32601;
+
+local LSP_ERR_PARAMS: int = -32602;
+
+local LSP_ERR_INTERNAL: int = -32603;
+
+local LSP_MIN_WIDTH: int = 20;
+
+local LSP_DEF_WIDTH: int = 110;
+
+/// Parsed CLI options for standalone `zedc lsp`.
+struct HostLspCliOpts { once: bool, dot: bool, live: bool, width: int, show_help: bool, err: Str }
+
+/// Stateful host-only `zedc lsp` session tracking open documents and lifecycle flags.
+struct HostLspServer {
+    docs: Map(Str, Str),
+    default_max_width: int,
+    syntax_mode: SyntaxMode,
+    shutdown_requested: bool,
+    exited: bool,
+}
+
+/// Parses `zedc lsp [--once] [--dot-assign] [--legacy] [--live-patch] [--max-width <N>] [-h|--help]`.
+parse_host_lsp_opts(args: [Str]) -> HostLspCliOpts {
+    st = loop {
+        initial .i: int[0..] = 2;
+        initial .once = false;
+        initial .dot = true;
+        initial .live = false;
+        initial .width = LSP_DEF_WIDTH;
+        initial .help = false;
+        initial .err = "";
+        while i < args.len && err == "" && !help;
+        tok = args[i];
+        if tok == "-h" || tok == "--help" {
+            help' = true;
+        } else if tok == "--once" {
+            once' = true;
+            i' = i + 1;
+        } else if tok == "--dot-assign" {
+            dot' = true;
+            i' = i + 1;
+        } else if tok == "--legacy" {
+            dot' = false;
+            i' = i + 1;
+        } else if tok == "--live-patch" {
+            live' = true;
+            i' = i + 1;
+        } else if tok == "--max-width" {
+            if i + 1 >= args.len {
+                err' = "missing integer after `--max-width`";
+            } else {
+                match parse_uint_dec(args[i + 1]) {
+                    #none -> {
+                        err' = "invalid `--max-width`: `" ++ args[i + 1] ++ "`";
+                    },
+                    w -> {
+                        width' = max(w, LSP_MIN_WIDTH);
+                        i' = i + 2;
+                    },
+                };
+            };
+        } else {
+            err' = "unknown `lsp` flag `" ++ tok ++ "`";
+        };
+    };
+    HostLspCliOpts(
+        once: st.once,
+        dot: st.dot,
+        live: st.live,
+        width: st.width,
+        show_help: st.help,
+        err: st.err,
+    )
+}
+
+/// Constructs a fresh [HostLspServer] configured with [max_width] (`>= 20`) and [mode].
+host_lsp_server_new(max_width: int, mode: SyntaxMode) -> HostLspServer = HostLspServer(
+    docs: Map(),
+    default_max_width: max(max_width, LSP_MIN_WIDTH),
+    syntax_mode: mode,
+    shutdown_requested: false,
+    exited: false,
+);
+
+local jget_str(doc: JsonDoc, obj_id: int | #none, key: Str) -> Str | #none = match obj_id {
+    #none -> #none,
+    oid -> match json_get(doc, oid, key) { #none -> #none, v -> json_as_str(doc, v) },
+};
+
+local extract_doc_uri(doc: JsonDoc, params_id: int | #none) -> Str | #none = match params_id {
+    #none -> #none,
+    pid -> match json_get(doc, pid, "textDocument") {
+        #none -> jget_str(doc, pid, "uri"),
+        td -> jget_str(doc, td, "uri"),
+    },
+};
+
+local extract_pos(doc: JsonDoc, pos_id: int | #none) -> (int, int) | #none = match pos_id {
+    #none -> #none,
+    pid -> match json_get(doc, pid, "line") {
+        #none -> #none,
+        lid -> match json_as_usize(doc, lid) {
+            #none -> #none,
+            ln -> match json_get(doc, pid, "character") {
+                #none -> #none,
+                cid -> match json_as_usize(doc, cid) { #none -> #none, ch -> (ln, ch) },
+            },
+        },
+    },
+};
+
+local apply_did_change(srv: HostLspServer, doc: JsonDoc, params_id: int | #none) -> HostLspServer {
+    match extract_doc_uri(doc, params_id) {
+        #none -> srv,
+        uri -> {
+            empty_ids: [int] = [];
+            changes = match params_id {
+                #none -> empty_ids,
+                pid -> match json_get(doc, pid, "contentChanges") {
+                    #none -> empty_ids,
+                    cid -> json_as_arr(doc, cid) else #none -> @sentinel empty_ids,
+                },
+            };
+            cur = srv.docs.get(uri) else #notFound -> @sentinel "";
+            updated = loop i {
+                initial .txt = cur;
+                while i < changes.len;
+                chid = changes[i];
+                txt' = match jget_str(doc, chid, "text") {
+                    #none -> txt,
+                    nt -> match json_get(doc, chid, "range") {
+                        #none -> nt,
+                        rid -> match (
+                            extract_pos(doc, json_get(doc, rid, "start")),
+                            extract_pos(doc, json_get(doc, rid, "end")),
+                        ) {
+                            ((sl, sc), (el, ec)) -> {
+                                sb = lsp_pos_to_byte_offset(txt, sl, sc);
+                                eb = max(lsp_pos_to_byte_offset(txt, el, ec), sb);
+                                str_replace_range(txt, sb, eb, nt)
+                            },
+                            _ -> nt,
+                        },
+                    },
+                };
+            }.txt;
+            srv with { docs = srv.docs.set(uri, updated) }
+        },
+    }
+}
+
+local handle_notif(srv: HostLspServer, method: Str, doc: JsonDoc, params_id: int | #none) -> HostLspServer {
+    if srv.shutdown_requested && method != "exit" { srv } else if method == "exit" {
+        srv with { exited = true }
+    } else if method == "textDocument/didOpen" {
+        td = match params_id { #none -> #none, pid -> json_get(doc, pid, "textDocument") };
+        match (jget_str(doc, td, "uri"), jget_str(doc, td, "text")) {
+            ((u is Str), (t is Str)) -> srv with { docs = srv.docs.set(u, t) },
+            _ -> srv,
+        }
+    } else if method == "textDocument/didChange" { apply_did_change(srv, doc, params_id) } else if method
+        == "textDocument/didSave" {
+        match (extract_doc_uri(doc, params_id), jget_str(doc, params_id, "text")) {
+            ((u is Str), (t is Str)) -> srv with { docs = srv.docs.set(u, t) },
+            _ -> srv,
+        }
+    } else if method == "textDocument/didClose" {
+        match extract_doc_uri(doc, params_id) { #none -> srv, u -> srv with { docs = srv.docs.remove(u) } }
+    } else { srv }
+}
+
+local resolve_doc(
+    srv: HostLspServer,
+    doc: JsonDoc,
+    params_id: int | #none,
+    read_file: Str -> #ok(Str) | #err(Str),
+) -> (HostLspServer, Str | #none, Str | #none) {
+    uri_opt = extract_doc_uri(doc, params_id);
+    match jget_str(doc, params_id, "text") {
+        (t is Str) -> (srv, uri_opt, t),
+        #none -> match uri_opt {
+            #none -> (srv, #none, #none),
+            uri -> match srv.docs.get(uri) {
+                (t is Str) -> (srv, uri, t),
+                #notFound -> match decode_file_uri_to_path(uri) {
+                    #none -> (srv, uri, #none),
+                    p -> match read_file(p) {
+                        #err(_) -> (srv, uri, #none),
+                        #ok(src) -> (srv with { docs = srv.docs.set(uri, src) }, uri, src),
+                    },
+                },
+            },
+        },
+    }
+}
+
+local handle_hover_or_def(
+    srv: HostLspServer,
+    id: RpcId,
+    doc: JsonDoc,
+    params_id: int | #none,
+    want_def: bool,
+    read_file: Str -> #ok(Str) | #err(Str),
+) -> (HostLspServer, Str) {
+    (s1, uri_opt, src_opt) = resolve_doc(srv, doc, params_id, read_file);
+    match (uri_opt, src_opt) {
+        ((uri is Str), (src is Str)) -> {
+            pos_node = match params_id { #none -> #none, pid -> json_get(doc, pid, "position") };
+            match extract_pos(doc, pos_node) {
+                #none -> (s1, json_rpc_error(id, LSP_ERR_PARAMS, "missing position")),
+                (line, u16_col) -> {
+                    sc = match line_span_at(src, line) {
+                        #none -> u16_col,
+                        sp -> utf16_col_to_scalar_col(sp.text, u16_col),
+                    };
+                    all_docs = s1.docs.set(uri, src);
+                    match resolve_lsp_symbol_at_pos(uri, src, all_docs, line, sc, s1.syntax_mode, Map()) {
+                        #none -> (s1, json_rpc_null_result(id)),
+                        (hov, loc) -> {
+                            resp = if want_def {
+                                tsrc: Str | #none = all_docs.get(loc.uri) else #notFound -> #none;
+                                encode_host_lsp_definition(id, loc, tsrc)
+                            } else {
+                                md = if hov.markdown != "" { hov.markdown } else {
+                                    format_symbol_hover_md(
+                                        hov.kind ++ " " ++ hov.name,
+                                        extract_doc_comment_before(src, loc.start_byte),
+                                    )
+                                };
+                                encode_host_lsp_hover(id, hov with { markdown = md })
+                            };
+                            (s1, resp)
+                        },
+                    }
+                },
+            }
+        },
+        _ -> (s1, json_rpc_error(id, LSP_ERR_PARAMS, "unknown document uri")),
+    }
+}
+
+local handle_fmt_or_reflow(
+    srv: HostLspServer,
+    id: RpcId,
+    method: Str,
+    doc: JsonDoc,
+    params_id: int | #none,
+    read_file: Str -> #ok(Str) | #err(Str),
+) -> (HostLspServer, Str) {
+    (s1, uri_opt, src_opt) = resolve_doc(srv, doc, params_id, read_file);
+    _ = uri_opt is Str;
+    match src_opt {
+        #none -> (s1, json_rpc_error(id, LSP_ERR_PARAMS, "unknown document uri")),
+        src -> if method == "textDocument/formatting" {
+            match format_source_canonical_with_mode(file_id_new(0), src, s1.syntax_mode) {
+                (#parseFailed(_) | #reparseFailed(_) | #astMismatch(_) | #commentRelocated(_)) -> (
+                    s1,
+                    json_rpc_error(id, LSP_ERR_INTERNAL, "format failed"),
+                ),
+                out -> {
+                    w0 = jw_begin_field_arr(begin_rpc_response(id), "result");
+                    w1 = if out.formatted != src {
+                        (el, ec) = full_doc_end_position(src);
+                        write_text_edit(w0, 0, el, ec, out.formatted)
+                    } else { w0 };
+                    (s1, jw_finish(jw_end_obj(jw_end_arr(w1))))
+                },
+            }
+        } else {
+            pos_node = match params_id { #none -> #none, pid -> json_get(doc, pid, "position") };
+            match extract_pos(doc, pos_node) {
+                #none -> (s1, json_rpc_error(id, LSP_ERR_PARAMS, "missing position")),
+                (ln, u16) -> {
+                    r = if method == "zed/reflowComment" {
+                        render_reflow_comment_resp(id, src, ln, u16, s1.default_max_width)
+                    } else { render_on_type_formatting_resp(id, src, ln, u16, s1.default_max_width) };
+                    (s1, r)
+                },
+            }
+        },
+    }
+}
+
+local dispatch_req(
+    srv: HostLspServer,
+    id: RpcId,
+    method: Str,
+    doc: JsonDoc,
+    params_id: int | #none,
+    read_file: Str -> #ok(Str) | #err(Str),
+) -> (HostLspServer, Str) = if srv.shutdown_requested {
+    (srv, json_rpc_error(id, LSP_ERR_INVALID_REQ, "server is shutting down"))
+} else if method == "initialize" {
+    (srv, encode_host_lsp_init_resp(id, srv.default_max_width))
+} else if method == "shutdown" {
+    (srv with { shutdown_requested = true }, json_rpc_null_result(id))
+} else if method == "textDocument/hover" {
+    handle_hover_or_def(srv, id, doc, params_id, false, read_file)
+} else if method == "textDocument/definition" {
+    handle_hover_or_def(srv, id, doc, params_id, true, read_file)
+} else if method == "textDocument/diagnostic" {
+    (s1, uri_opt, src_opt) = resolve_doc(srv, doc, params_id, read_file);
+    _ = uri_opt is Str;
+    src = src_opt else #none -> @sentinel "";
+    (s1, host_lsp_pull_diags_rpc_json(id, src, s1.syntax_mode))
+} else if method == "textDocument/formatting"
+    || method == "textDocument/onTypeFormatting"
+    || method == "zed/reflowComment" {
+    handle_fmt_or_reflow(srv, id, method, doc, params_id, read_file)
+} else if method == "textDocument/documentLink" {
+    (s1, uri_opt, src_opt) = resolve_doc(srv, doc, params_id, read_file);
+    match (uri_opt, src_opt) {
+        ((uri is Str), (src is Str)) -> {
+            links = collect_doc_links_in_source(uri, src, s1.docs, s1.syntax_mode);
+            (s1, encode_host_lsp_doc_links(id, links, src))
+        },
+        _ -> (s1, json_rpc_error(id, LSP_ERR_PARAMS, "unknown document uri")),
+    }
+} else if method == "textDocument/documentSymbol" {
+    (s1, uri_opt, src_opt) = resolve_doc(srv, doc, params_id, read_file);
+    _ = uri_opt is Str;
+    match src_opt {
+        #none -> (s1, json_rpc_error(id, LSP_ERR_PARAMS, "unknown document uri")),
+        src -> (s1, encode_host_lsp_doc_symbols(id, src, s1.syntax_mode)),
+    }
+} else { (srv, json_rpc_error(id, LSP_ERR_METHOD, "method not found")) };
+
+/// Processes ONE JSON-RPC 2.0 LSP message on [srv], returning `(next_server, reply_opt)`.
+host_lsp_handle_message(srv: HostLspServer, payload: Str, read_file: Str -> #ok(Str) | #err(Str)) -> (
+    HostLspServer,
+    Str | #none,
+) = match parse_json(payload) {
+    #err(_) -> (srv, json_rpc_error(#rpcNull, LSP_ERR_PARSE, "parse error")),
+    #ok(doc) -> if !json_is_obj(doc, doc.root) {
+        (srv, json_rpc_error(#rpcNull, LSP_ERR_INVALID_REQ, "invalid request"))
+    } else {
+        id_opt = match json_get(doc, doc.root, "id") { #none -> #none, nid -> rpc_id_from_node(doc, nid) };
+        method = jget_str(doc, doc.root, "method") else #none -> @sentinel "";
+        params_id = json_get(doc, doc.root, "params");
+        match id_opt {
+            #none -> (handle_notif(srv, method, doc, params_id), #none),
+            req_id -> {
+                (s2, resp) = dispatch_req(srv, req_id, method, doc, params_id, read_file);
+                (s2, resp)
+            },
+        }
+    },
+};
+
+/// Pure transcript runner for `zedc lsp` over a `Content-Length:` framed string [stream] (for RTG tests).
+host_lsp_serve_transcript(args: [Str], stream: Str, read_file: Str -> #ok(Str) | #err(Str)) -> (
+    int[0..=255],
+    Str,
+    Str,
+) {
+    opts = parse_host_lsp_opts(args);
+    if opts.err != "" { (2, "", "error: " ++ opts.err ++ "\n") } else if opts.show_help {
+        (0, "usage: zedc lsp [--once] [--dot-assign|--legacy] [--live-patch] [--max-width <N>]\n", "")
+    } else {
+        mode: SyntaxMode = if opts.dot then #dotAssign else #legacy;
+        bs = stream.bytes();
+        st = loop {
+            initial .srv = host_lsp_server_new(opts.width, mode);
+            initial .off = 0;
+            initial .frames: [Str] = [];
+            initial .clean = true;
+            initial .done = false;
+            while !done;
+            match read_lsp_frame_bytes(bs, off) {
+                #eof -> {
+                    done' = true;
+                },
+                #err(msg) -> {
+                    frames*.push(write_lsp_frame_bytes(json_rpc_error(#rpcNull, LSP_ERR_PARSE, msg)));
+                    clean' = false;
+                    done' = true;
+                },
+                #ok((body, next_off)) -> {
+                    off' = next_off;
+                    (s2, rep) = host_lsp_handle_message(srv, body, read_file);
+                    srv' = s2;
+                    if rep is Str {
+                        frames*.push(write_lsp_frame_bytes(rep));
+                    };
+                    if s2.exited {
+                        clean' = s2.shutdown_requested;
+                        done' = true;
+                    } else if opts.once {
+                        done' = true;
+                    };
+                },
+            };
+        };
+        if st.clean { (0, join_balanced(st.frames), "") } else {
+            (1, join_balanced(st.frames), "error: malformed LSP JSON-RPC frame\n")
+        }
+    }
+}
