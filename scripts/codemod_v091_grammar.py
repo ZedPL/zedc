@@ -1874,6 +1874,11 @@ class CodemodWalker:
                     if was_br:
                         i = nxt
                         continue
+                    then_idx, saw_then = self._find_head_body_brace(i + 1, hi, stop_on_then=True)
+                    if saw_then and then_idx < hi:
+                        self._scan_expr_range(i + 1, then_idx, dot_reads, dot_writes)
+                        i = then_idx + 1
+                        continue
                     i += 1
                     continue
                 if w == "for":
@@ -1984,6 +1989,22 @@ class CodemodWalker:
                     if i < hi and self._is_kw(i, "not"):
                         i += 1
                     i = self._skip_type_in_expr(i, hi, dot_reads, dot_writes)
+                    continue
+                i += 1
+                continue
+            # Reduce operator `>< (op) [tree|compensated]`: never dot contextual reduce policy words
+            if k == "OP" and tok.text == "><":
+                if i + 1 < hi and self._is_kind(i + 1, "LPAREN"):
+                    rp = self._match(i + 1)
+                    self._scan_expr_range(i + 2, rp, dot_reads, dot_writes)
+                    i = rp + 1
+                    if (
+                        i < hi
+                        and self._is_kind(i, "IDENT")
+                        and not self.tokens[i].primed
+                        and self.tokens[i].text in ("tree", "compensated")
+                    ):
+                        i += 1
                     continue
                 i += 1
                 continue
@@ -2459,13 +2480,15 @@ class CodemodWalker:
                 continue
             if k == "DOT" and i + 1 < hi and self._is_kind(i + 1, "IDENT"):
                 nt = self.tokens[i + 1]
-                if not nt.primed:
+                is_indexed = i + 2 < hi and self._is_kind(i + 2, "LBRACKET")
+                if not nt.primed and not (is_indexed and nt.base in cur_writes):
                     # Dot-exposed non-primed `.x = ...;` inside nested block shadows `x` in cur_reads
                     cur_reads.discard(nt.base)
                 i += 2
                 continue
             if k == "IDENT":
-                if tok.primed:
+                is_indexed = i + 1 < hi and self._is_kind(i + 1, "LBRACKET")
+                if tok.primed or (is_indexed and tok.base in cur_writes):
                     if not group_dotted and tok.base in cur_writes:
                         self._add_edit(tok.start, tok.start, self._dot_prefix_for(i), "dot_write")
                 else:

@@ -13,6 +13,7 @@
   <a href="https://zedpl.org/benchmarks.html">Benchmarks</a> ·
   <a href="design/README.md">Language Spec</a> ·
   <a href="design/ZED_AUTHORING_PROMPT.md">Authoring Prompt</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
   <a href="https://github.com/ZedPL/zedc/releases">Releases</a>
 </p>
 
@@ -356,7 +357,7 @@ For reproducible self-rebuilding, hermetic fixpoint verification, and Wheeler Di
 7. **[Unified Memory Plan](https://github.com/ZedPL/zedc/wiki/Unified-Memory-Plan)** — Unified compile-time Perceus elision, certified reference-count specialization, inter-procedural scalar replacement of aggregates (SROA), scoped bump arenas (`RegionArena`), and allocation-eliding fusion.
 8. **[Motivations and Design Philosophy Behind Zed](https://github.com/ZedPL/zedc/wiki/Motivations-and-Design-Philosophy-Behind-Zed)** — Architectural walkthrough of design goals `G1`–`G10`, three-tier acyclic data-dependency graphs (DDGs), deterministic Perceus resource management, set-theoretic refinement types, effect-oriented programming (EOP) without monads, and static vulnerability-class (CWE/CVE) elimination.
 9. **[Tooling & MCP](https://github.com/ZedPL/zedc/wiki/Tooling-and-MCP)** — Developer tooling, canonical formatter, checked docs, whole-codebase AST search, incremental reverse-propagation dependency-graph (RP-DAG) LSP, and the 20-tool LSP-backed MCP server (`zedc mcp`).
-10. **[Verification & Formal Proofs](https://github.com/ZedPL/zedc/wiki/Verification)** — `940+` top-level Lean 4 (`--trust=0`) modules (`1,120+` `.lean` files total) providing zero-trust formal proofs of compiler pass models, kernel soundness rules, and runtime invariants (not full compiler-source extraction from Lean), paired with compile-time IR validation (`ir_validate`) and machine-code verification (`mop_verify`) checking every compiled function, `zed-verify` certificate replay, 4-way differential parity, and adversarial satisfiability-modulo-theories (SMT) fuzzing.
+10. **[Verification & Formal Proofs](https://github.com/ZedPL/zedc/wiki/Verification)** — `1,080+` top-level Lean 4 (`--trust=0`) modules (`1,260+` `.lean` files total) providing zero-trust formal proofs of compiler pass models, kernel soundness rules, and runtime invariants (not full compiler-source extraction from Lean), paired with compile-time IR validation (`ir_validate`) and machine-code verification (`mop_verify`) checking every compiled function, `zed-verify` certificate replay, 4-way differential parity, and adversarial satisfiability-modulo-theories (SMT) fuzzing.
 11. **[Bootstrapping](https://github.com/ZedPL/zedc/wiki/Bootstrapping)** — Reproducible self-rebuild (6 native targets + `wasm32-wasip1`), zero-SDK cross-compilation, and hermetic Wheeler-DDC fixpoint verification.
 12. **[Fuzzing & Concolic Testing](https://github.com/ZedPL/zedc/wiki/Fuzzing-and-Concolic-Testing)** — Structure-aware compiler and binary-format fuzzing, deterministic fault-injection simulation (VOPR via `zedc sim`), and pure-Zed concolic SMT testing.
 
@@ -365,7 +366,7 @@ For reproducible self-rebuilding, hermetic fixpoint verification, and Wheeler Di
 - **[zedpl.org](https://zedpl.org/)** — Interactive browser playground featuring an **8-lesson simplest-to-most-complex showcase with live symbol hover inspector and `"Show values"` toggle**, plus 26 runnable lessons and 12 visualizers
 - **[zedpl.org/benchmarks.html](https://zedpl.org/benchmarks.html)** — Cross-language performance & scaling results
 - **[`ZedPL/zedc`](https://github.com/ZedPL/zedc)** — Zed self-hosted compiler, native/Wasm/GPU backends & linkers, Lean 4 formal soundness models, and runtime
-- **[`ZedPL/libzed`](https://github.com/ZedPL/libzed)** — 8-domain pure-Zed standard library (`core`, `math`, `algo`, `text`, `sys`, `proto`, `codec`, `vfs`)
+- **[`ZedPL/libzed`](https://github.com/ZedPL/libzed)** — 8-domain pure-Zed standard library (`core`, `math`, `algo`, `text`, `sys`, `proto`, `codec`, `vfs`) including `zedqlite` (direct pure-Zed SQLite 3 port)
 - **[`ZedPL/zed-benchmarks`](https://github.com/ZedPL/zed-benchmarks)** — Reproducible cross-language benchmark suite
 - **[`ZedPL/make-no-mistakes`](https://github.com/ZedPL/make-no-mistakes)** — Language-design defect catalog informing Zed's static guarantees
 
@@ -382,7 +383,7 @@ For reproducible self-rebuilding, hermetic fixpoint verification, and Wheeler Di
 - [`design/`](design/README.md) — complete 7-part language specification, compiler architecture, and authoring prompt ([`design/ZED_AUTHORING_PROMPT.md`](design/ZED_AUTHORING_PROMPT.md))
 - [`docs/`](docs/README.md) — CLI reference ([`docs/CLI_REFERENCE.md`](docs/CLI_REFERENCE.md)), style guide ([`docs/ZED_STYLE_GUIDE.md`](docs/ZED_STYLE_GUIDE.md)), release notes, bootstrapping guide, and the live playground site ([`docs/site/`](docs/site/))
 - [`editors/textmate/`](editors/textmate/README.md) & [`zed/tooling/vscode_ext/`](zed/tooling/vscode_ext/) — official VS Code / Open VSX extension (`zedpl.zed-language-server`) and standalone GitHub-Linguist-compliant TextMate grammar
-- [`verify/lean/`](verify/lean/) — `940+` top-level Lean 4 (`--trust=0`) modules (`1,120+` `.lean` files total; `2,240+` axiom-guarded core theorems in [`verify/lean/ZedVerify.lean`](verify/lean/ZedVerify.lean)) providing zero-trust formal proofs of compiler pass models, kernel soundness rules, certificate replay rules, and runtime invariants (not compiler-source extraction from Lean), paired with compile-time IR validation (`ir_validate`) and machine-code verification (`mop_verify`) checking every compiled function and 4-way differential parity
+- [`verify/lean/`](verify/lean/) — `1,080+` top-level Lean 4 (`--trust=0`) modules (`1,260+` `.lean` files total; `2,240+` axiom-guarded core theorems in [`verify/lean/ZedVerify.lean`](verify/lean/ZedVerify.lean)) providing zero-trust formal proofs of compiler pass models, kernel soundness rules, certificate replay rules, and runtime invariants (not compiler-source extraction from Lean), paired with compile-time IR validation (`ir_validate`) and machine-code verification (`mop_verify`) checking every compiled function and 4-way differential parity
 
 ---
 

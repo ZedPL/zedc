@@ -694,16 +694,25 @@ async function withServer(handler, fn) {
     await fs.mkdir(path.join(tgzRoot, 'platforms'), { recursive: true });
     await fs.mkdir(path.join(tgzRoot, 'cli'), { recursive: true });
 
-    async function makePkgTgz(subDir, fileName, pkgName, ver) {
+    async function makePkgTgz(subDir, fileName, pkgName, ver, extraFields = {}) {
       const stage = path.join(tmpDir, 'pkg_stage', fileName);
       await fs.mkdir(path.join(stage, 'package'), { recursive: true });
-      await fs.writeFile(path.join(stage, 'package/package.json'), JSON.stringify({ name: pkgName, version: ver }) + '\n');
+      await fs.writeFile(
+        path.join(stage, 'package/package.json'),
+        JSON.stringify({ name: pkgName, version: ver, ...extraFields }) + '\n',
+      );
       execFileSync('tar', ['-czf', path.join(tgzRoot, subDir, fileName), '-C', stage, 'package']);
     }
     await makePkgTgz('platforms', 'a-linux-x64.tgz', '@zedpl/cli-linux-x64', '0.9.1');
     await makePkgTgz('platforms', 'b-linux-arm64.tgz', '@zedpl/cli-linux-arm64', '0.9.1');
     await makePkgTgz('platforms', 'c-darwin-x64.tgz', '@zedpl/cli-darwin-x64', '0.9.1');
-    await makePkgTgz('cli', 'cli.tgz', '@zedpl/cli', '0.9.1');
+    await makePkgTgz('cli', 'cli.tgz', '@zedpl/cli', '0.9.1', {
+      optionalDependencies: {
+        '@zedpl/cli-linux-x64': '0.9.1',
+        '@zedpl/cli-linux-arm64': '0.9.1',
+        '@zedpl/cli-darwin-x64': '0.9.1',
+      },
+    });
 
     const mockBin = path.join(tmpDir, 'mock_npm_bin');
     const pubLog = path.join(tmpDir, 'published.log');
