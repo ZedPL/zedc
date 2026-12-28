@@ -1,0 +1,498 @@
+//! Lean standalone native RTG (`PortCaps = []`, `< 1,700` fns) proving `BUG-5` (imported default parameters
+//! with const-map, qualified-map, const-field, and cross-module nested defaults) and Delta-31 HIGHs
+//! `S535`/`S536`/`S537`/`S539` (`@fuel` helper SCCs, loop/closure/fnref callgraph scanning, const-record
+//! inference, forward-ref const refinement, and `E_CONST_CYCLE`) without importing `compiler` or `mod_graph`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import stage1_driver.call_arg_reorder.{plan_call_arg_slots, plan_method_call_arg_slots};
+import stage1_driver.check_consts_ty.{infer_const_val_ty, refine_unit_const_fns};
+import stage1_driver.check_consts_ty_ext.{ConstTyCtx, collect_arena_bind_names, ct_lookup_field_ty};
+import stage1_driver.const_eval.{unwrap_decl_annots};
+import stage1_driver.const_map as cm;
+import stage1_driver.fuel_callgraph_core.{build_fuel_sccs_raw, check_const_cycles_raw};
+import stage1_driver.fuel_callgraph_scan as fcs;
+import stage1_driver.fuel_callgraph_scan.{FuelUnit};
+import stage1_driver.parse_decl.{parse_stage1_module};
+import stage1_driver.parse_f64.{parse_f64_lit_bits};
+import stage1_driver.s1_types.{S1Type, s1_type_describe};
+import stage1_driver.types.{FnSig, ModuleEnv};
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+import syntax.ast.expr_ops.{Param};
+import syntax.ast.ids.{DeclId, ExprId};
+
+local type Ast = AstArena;
+
+local type Sym = StringInterner;
+
+local type Str = Utf8String;
+
+local type IMap = Map(Str, int);
+
+local type SMap = Map(Str, Str);
+
+local empty_env() -> ModuleEnv = ModuleEnv(
+    fns: [],
+    fn_by_name: Map(),
+    fn_overloads: Map(),
+    foreigns: Map(),
+    methods: Map(),
+    structs: [],
+    struct_by_name: Map(),
+    struct_canon: Map(),
+    consts: Map(),
+    str_consts: Map(),
+    f64_consts: Map(),
+    const_fns: Map(),
+    aliases: Map(),
+    alias_canon: Map(),
+    alias_int_ranges: Map(),
+    unit_aliases: Set(),
+    atom_fields: Map(),
+    atom_tag_masks: Map(),
+    lambda_syms: Map(),
+    fnref_syms: Map(),
+);
+
+local mk_sig(idx: int, nm: Str, did: DeclId, ar: int, rt: S1Type) -> FnSig = FnSig(
+    sym_idx: idx,
+    unit_idx: 0,
+    name: nm,
+    export_name: nm,
+    decl_id: did,
+    param_names: [],
+    param_types: [],
+    param_secret: [],
+    ret_type: rt,
+    arity: ar,
+    is_local: false,
+    is_cryptosafe: false,
+    init_sec_gpr: 0,
+    init_sec_xmm: 0,
+    is_foreign: false,
+    foreign_c_name: "",
+    foreign_ret_i32: false,
+    is_method: false,
+);
+
+local bind_name_of(a: Ast, it: Sym, did: DeclId) -> (Str, ExprId) = match arena_decl(a, did) {
+    #bind(db) -> if db.targets.len == 1 {
+        match db.targets[0] { #name(sym) -> (interner_resolve_or_empty(it, sym), db.value), _ -> ("", -1) }
+    } else { ("", -1) },
+    _ -> ("", -1),
+};
+
+local find_bind_expr(a: Ast, it: Sym, decls: [DeclId], nm: Str) -> ExprId = loop i {
+    initial .hit = -1;
+    while i < decls.len && hit < 0;
+    (ud, _) = unwrap_decl_annots(a, it, gi(decls, i, -1));
+    (bn, ve) = bind_name_of(a, it, ud);
+    hit' = if bn == nm then ve else -1;
+}.hit;
+
+local fn_param_def(a: Ast, it: Sym, decls: [DeclId], fnm: Str, pnm: Str) -> ExprId {
+    ps = loop i {
+        initial .out: [Param] = [];
+        initial found = false;
+        while i < decls.len && !found;
+        (ud, _) = unwrap_decl_annots(a, it, gi(decls, i, -1));
+        (out', found') = match arena_decl(a, ud) {
+            #function(fd) -> if interner_resolve_or_empty(it, fd.name) == fnm { (fd.params, true) } else {
+                (out, false)
+            },
+            _ -> (out, false),
+        };
+    }.out;
+    loop k {
+        initial .hit = -1;
+        while k < ps.len && hit < 0;
+        p = ps[k];
+        hit' = if interner_resolve_or_empty(it, p.name) == pnm {
+            match p.default { #none -> -1, e -> e }
+        } else { -1 };
+    }.hit
+}
+
+local res_idx(a: Ast, it: Sym, cs: IMap, ss: SMap, fs: SMap, sh: bool, eid: ExprId) -> Str = match arena_expr(
+    a,
+    eid,
+) {
+    #index(ix) -> cm.resolve_const_map_index_key(a, it, cs, ss, fs, sh, ix.receiver, ix.index),
+    _ -> "",
+};
+
+local res_fld(a: Ast, it: Sym, cs: IMap, ss: SMap, fs: SMap, eid: ExprId) -> Str = match arena_expr(a, eid) {
+    #field(ef) -> {
+        fnm = interner_resolve_or_empty(it, ef.field);
+        cm.resolve_const_field_key(a, it, cs, ss, fs, false, ef.receiver, fnm)
+    },
+    _ -> "",
+};
+
+local fold_f64_map(a: AstArena, it: StringInterner, mname: Str, map_eid: ExprId) -> SMap {
+    ps = cm.display_map_entries(a, map_eid);
+    loop k {
+        initial .fs: SMap = Map();
+        while k < ps.len;
+        (ke, ve) = ps[k];
+        fs' = match cm.extract_const_map_key(a, it, Map(), ke) {
+            #none -> fs,
+            kt -> match cm.eval_f64_const_expr(a, it, fs, ve) {
+                #err(_) -> fs,
+                txt -> fs.set(cm.flat_const_map_key(mname, kt), txt),
+            },
+        };
+    }.fs
+}
+
+local ints_has(xs: [int], v: int) -> bool = loop i {
+    initial .hit = false;
+    while i < xs.len && !hit;
+    hit' = gi(xs, i, -1) == v;
+}.hit;
+
+local sig_ret(fns: [FnSig], idx: int) -> S1Type = match fns[idx] { #outOfBounds -> #any, s -> s.ret_type };
+
+local ret_by(fns: [FnSig], cfns: Map(Str, int), nm: Str) -> S1Type = sig_ret(
+    fns,
+    cfns.get(nm) else #notFound -> -1,
+);
+
+local fn_body_of(a: AstArena, fns: [FnSig], idx: int) -> ExprId = match fns[idx] {
+    #outOfBounds -> -1,
+    s -> match arena_decl(a, s.decl_id) { #function(f) -> f.body, _ -> -1 },
+};
+
+/// BUG-5 Part A: exact `libzed.charting.scene` repro (`style_fill`/`style_stroke`/`bad_fn`), verifying
+/// IEEE-754 folding (`1.0` & `1.5`), default-slot planning, missing-key rejection, and shadowing.
+local test_bug5_scene_imported_map_defaults() -> int {
+    scene = "PortCaps = [];\n"
+        ++ "SCENE_F64 = { #defaultStrokeW -> 1.5, #fullOpacity -> 1.0 };\n"
+        ++ "style_fill(fill: Utf8String, opacity: f64 = SCENE_F64[#fullOpacity]) -> f64 = opacity;\n"
+        ++ "style_stroke(stroke: Utf8String, stroke_width: f64 = SCENE_F64[#defaultStrokeW], "
+        ++ "opacity: f64 = SCENE_F64[#fullOpacity], dash_array: Utf8String = \"\") -> f64 = opacity;\n"
+        ++ "bad_fn(op: f64 = SCENE_F64[#missingKey]) -> f64 = op;\n";
+    match parse_stage1_module(scene) {
+        #err(_) -> 10,
+        (it, a, decls) -> {
+            fs = fold_f64_map(a, it, "SCENE_F64", find_bind_expr(a, it, decls, "SCENE_F64"));
+            k_op = cm.flat_const_map_key("SCENE_F64", "#fullOpacity");
+            k_sw = cm.flat_const_map_key("SCENE_F64", "#defaultStrokeW");
+            b_op = match parse_f64_lit_bits(fs.get(k_op) else #notFound -> "") { #badFloat -> 0, v -> v };
+            b_sw = match parse_f64_lit_bits(fs.get(k_sw) else #notFound -> "") { #badFloat -> 0, v -> v };
+            e_op = fn_param_def(a, it, decls, "style_fill", "opacity");
+            e_sw = fn_param_def(a, it, decls, "style_stroke", "stroke_width");
+            e_bad = fn_param_def(a, it, decls, "bad_fn", "op");
+            plan_ok = match plan_call_arg_slots(
+                ["stroke", "stroke_width", "opacity", "dash_array"],
+                [false, true, true, true],
+                ["", "dash_array"],
+            ) {
+                #err(_) -> false,
+                p -> p.default_count == 2
+                    && p.needs_reorder
+                    && gi(p.slot_from_arg, 1, 0) == -1
+                    && gi(p.slot_from_arg, 2, 0) == -1
+                    && gi(p.slot_from_arg, 3, -1) == 1,
+            };
+            if b_op != 4607182418800017408 || b_sw != 4609434218613702656 { 11 } else if res_idx(
+                a,
+                it,
+                Map(),
+                Map(),
+                fs,
+                false,
+                e_op,
+            )
+                != k_op
+                || res_idx(a, it, Map(), Map(), fs, false, e_sw) != k_sw { 12 } else if res_idx(
+                a,
+                it,
+                Map(),
+                Map(),
+                fs,
+                false,
+                e_bad,
+            )
+                != ""
+                || res_idx(a, it, Map(), Map(), fs, true, e_op) != "" { 13 } else if !plan_ok { 14 } else {
+                0
+            }
+        },
+    }
+}
+
+/// BUG-5 Part B: private `local` const map, qualified `c.CFG_INT[#pad]` & `c.BLK.step`, method default slot,
+/// and fail-closed `E_CALL_MISSING_ARG` for omitted required arguments.
+local test_bug5_nested_local_method_closure_defaults() -> int {
+    src = "PortCaps = [];\n"
+        ++ "BLK = { .step = 3; };\n"
+        ++ "add_base(x: int, p: int = c.CFG_INT[#pad], q: int = PRIV[#k] + c.BLK.step) -> int = x + p + q;\n"
+        ++ "tag_it(s: Utf8String = CFG_STR[#tag], w: f64 = CFG_F64[#neg]) -> int = s.len;\n";
+    match parse_stage1_module(src) {
+        #err(_) -> 20,
+        (it, a, decls) -> {
+            blk_fs = cm.extract_block_exposed_fields(a, it, find_bind_expr(a, it, decls, "BLK"));
+            k_pad = cm.flat_const_map_key("c.CFG_INT", "#pad");
+            k_priv = cm.flat_const_map_key("PRIV", "#k");
+            k_step = cm.flat_const_field_key("c.BLK", "step");
+            k_tag = cm.flat_const_map_key("CFG_STR", "#tag");
+            k_neg = cm.flat_const_map_key("CFG_F64", "#neg");
+            cs = Map().set(k_pad, 8).set(k_priv, 10).set(k_step, 3);
+            ss = Map().set(k_tag, "ok");
+            fs = Map().set(k_neg, "-0.5");
+            e_p = fn_param_def(a, it, decls, "add_base", "p");
+            e_q = fn_param_def(a, it, decls, "add_base", "q");
+            e_s = fn_param_def(a, it, decls, "tag_it", "s");
+            e_w = fn_param_def(a, it, decls, "tag_it", "w");
+            (q_lhs, q_rhs) = match arena_expr(a, e_q) { #binary(b) -> (b.lhs, b.rhs), _ -> (-1, -1) };
+            ok_keys = blk_fs.len == 1
+                && blk_fs[0][0] == "step"
+                && res_idx(a, it, cs, ss, fs, false, e_p) == k_pad
+                && res_idx(a, it, cs, ss, fs, false, q_lhs) == k_priv
+                && res_fld(a, it, cs, ss, fs, q_rhs) == k_step
+                && res_idx(a, it, cs, ss, fs, false, e_s) == k_tag
+                && res_idx(a, it, cs, ss, fs, false, e_w) == k_neg;
+            meth_ok = match plan_method_call_arg_slots(["this", "d"], [false, true], []) {
+                #err(_) -> false,
+                p -> p.default_count == 1
+                    && gi(p.slot_from_arg, 0, -1) == 0
+                    && gi(p.slot_from_arg, 1, 0) == -1,
+            };
+            miss_ok = match plan_call_arg_slots(["a", "b"], [false, false], [""]) {
+                #err(msg) -> msg.contains("E_CALL_MISSING_ARG"),
+                _ -> false,
+            };
+            if !ok_keys { 21 } else if !meth_ok { 22 } else if !miss_ok { 23 } else { 0 }
+        },
+    }
+}
+
+/// Builds a lightweight single-unit `(FuelUnit, [FnSig], fuel_syms, limits)` bundle from parsed decls.
+local build_fuel_bundle(a: AstArena, it: StringInterner, decls: [DeclId], fnames: Set(Str)) -> (
+    FuelUnit,
+    [FnSig],
+    [int],
+    Map(int, int),
+)
+    | #bad = match fcs.collect_unit_fuels_raw(a, it, decls, Map()) {
+    #err(_) -> #bad,
+    u_lims -> {
+        st = loop i {
+            initial .fns: [FnSig] = [];
+            initial .fbn: Map(Str, int) = Map();
+            initial .fsyms: [int] = [];
+            initial .lims: Map(int, int) = Map();
+            while i < decls.len;
+            (ud, _) = unwrap_decl_annots(a, it, gi(decls, i, -1));
+            (fns', fbn', fsyms', lims') = match arena_decl(a, ud) {
+                #function(fd) -> {
+                    nm = interner_resolve_or_empty(it, fd.name);
+                    idx = fns.len;
+                    rt: S1Type = if fnames.contains(nm) { #union([#int, #atom("fuelExhausted")]) } else {
+                        #int
+                    };
+                    lim = u_lims.get(ud) else #notFound -> @sentinel 0;
+                    (
+                        fns.push(mk_sig(idx, nm, ud, fd.params.len, rt)),
+                        fbn.set(nm, idx),
+                        if lim > 0 then fsyms.push(idx) else fsyms,
+                        if lim > 0 then lims.set(idx, lim) else lims,
+                    )
+                },
+                _ -> (fns, fbn, fsyms, lims),
+            };
+        };
+        (
+            FuelUnit(arena: a, it:, scope: empty_env() with { fns = st.fns, fn_by_name = st.fbn }),
+            st.fns,
+            st.fsyms,
+            st.lims,
+        )
+    },
+};
+
+local run_scc(src: Str, fnames: Set(Str)) -> (Map(int, int), [int], Map(int, [int]))
+    | #err(Str) = match parse_stage1_module(src) {
+    #err(_) -> #err("parse"),
+    (it, a, decls) -> match build_fuel_bundle(a, it, decls, fnames) {
+        #bad -> #err("bundle"),
+        (fu, fns, fsyms, lims) -> match build_fuel_sccs_raw([fu], fns, fns.len, fsyms, lims) {
+            #err(e) -> #err(e.msg),
+            scc -> (lims, scc.worker_syms, scc.peers),
+        },
+    },
+};
+
+local check_scc_err(src: Str, fnames: Set(Str), needle: Str) -> bool = match run_scc(src, fnames) {
+    #err(m) -> m.contains(needle),
+    _ -> false,
+};
+
+/// S535: Non-`@fuel` helpers in `@fuel` recursion cycles and `#fuelExhausted` loop helpers get `$fuel`
+/// workers; unbounded helpers, mismatched SCC limits, and invalid `@fuel(0)` fail closed.
+local test_s535_fuel_helper_scc() -> int {
+    src_cyc = "@fuel(4)\nf(n: int) -> int | #fuelExhausted = if n <= 0 then 0 else h(n - 1);\n"
+        ++ "h(n: int) -> int | #fuelExhausted = f(n);\n";
+    ok_cyc = match run_scc(src_cyc, Set().insert("f").insert("h")) {
+        #err(_) -> false,
+        (lims, ws, ps) -> lims.contains(0)
+            && !lims.contains(1)
+            && ints_has(ws, 0)
+            && ints_has(ws, 1)
+            && ints_has(ps.get(1) else #notFound -> [], 0),
+    };
+    src_unb = "@fuel(4)\nf(n: int) -> int | #fuelExhausted = if n <= 0 then 0 else h(n - 1);\n"
+        ++ "h(n: int) -> int = if n <= 0 then 0 else if n == 1 "
+        ++ "then (f(0) else #fuelExhausted -> 0) else h(n - 1);\n";
+    src_hlp = "spin(n: int) -> int | #fuelExhausted = "
+        ++ "loop i { while i < n; initial .s = 0; s' = s + 1; }.s;\n"
+        ++ "@fuel(3)\nrun(n: int) -> int | #fuelExhausted = spin(n);\n";
+    ok_hlp = match run_scc(src_hlp, Set().insert("spin").insert("run")) {
+        #err(_) -> false,
+        (_, ws, ps) -> ints_has(ws, 0) && ints_has(ps.get(1) else #notFound -> [], 0),
+    };
+    src_mm = "@fuel(4)\na(n: int) -> int | #fuelExhausted = b(n);\n"
+        ++ "@fuel(5)\nb(n: int) -> int | #fuelExhausted = a(n);\n";
+    ok_inv = match parse_stage1_module("@fuel(0)\nbad(n: int) -> int | #fuelExhausted = n;\n") {
+        #err(_) -> false,
+        (it, a, decls) -> match fcs.collect_unit_fuels_raw(a, it, decls, Map()) {
+            #err(e) -> e.msg.contains("E_INVALID_FUEL"),
+            _ -> false,
+        },
+    };
+    if !ok_cyc { 30 } else if !check_scc_err(src_unb, Set().insert("f"), "E_FUEL_UNBOUNDED_HELPER") {
+        31
+    } else if !ok_hlp { 32 } else if !check_scc_err(
+        src_mm,
+        Set().insert("a").insert("b"),
+        "E_FUEL_SCC_MISMATCH",
+    ) { 33 } else if !ok_inv { 34 } else { 0 }
+}
+
+/// S536 + S537: Callgraph scanner detects `while` & `until` loops plus closure/fnref recursive edges, and
+/// `s1_ret_has_fuel_exhausted` distinguishes `#fuelExhausted` unions from plain `int`.
+local test_s536_s537_callgraph_loops_and_closures() -> int {
+    src_lp = "@fuel(3)\nf_w(n: int) -> int | #fuelExhausted = "
+        ++ "loop t { while t < n; initial .s = 0; s' = s + 1; }.s;\n"
+        ++ "@fuel(3)\nf_u(n: int) -> int | #fuelExhausted = "
+        ++ "loop t { initial .s = 0; s' = s + 1; until t' >= n; }.s;\n"
+        ++ "apply_f(g: (int) -> int | #fuelExhausted, x: int) -> int | #fuelExhausted = g(x);\n"
+        ++ "@fuel(3)\nf_clo(n: int) -> int | #fuelExhausted = "
+        ++ "if n <= 0 { 0 } else { cb = (k: int) -> f_clo(k - 1); apply_f(cb, n) };\n"
+        ++ "@fuel(3)\nf_ref(n: int) -> int | #fuelExhausted = "
+        ++ "if n <= 0 then 0 else apply_f(f_ref, n - 1);\n";
+    match parse_stage1_module(src_lp) {
+        #err(_) -> 40,
+        (it, a, decls) -> {
+            fset = Set().insert("f_w").insert("f_u").insert("apply_f").insert("f_clo").insert("f_ref");
+            match build_fuel_bundle(a, it, decls, fset) {
+                #bad -> 41,
+                (fu, fns, fsyms, lims) -> {
+                    (_, lp_w) = fcs.collect_direct_callees(a, it, fu.scope, fns.len, fn_body_of(a, fns, 0));
+                    (_, lp_u) = fcs.collect_direct_callees(a, it, fu.scope, fns.len, fn_body_of(a, fns, 1));
+                    (cs_clo, _) = fcs.collect_direct_callees(a, it, fu.scope, fns.len, fn_body_of(a, fns, 3));
+                    (cs_ref, _) = fcs.collect_direct_callees(a, it, fu.scope, fns.len, fn_body_of(a, fns, 4));
+                    scc_ok = match build_fuel_sccs_raw([fu], fns, fns.len, fsyms, lims) {
+                        #err(_) -> false,
+                        scc -> ints_has(scc.peers.get(3) else #notFound -> [], 3)
+                            && ints_has(scc.peers.get(4) else #notFound -> [], 4),
+                    };
+                    ret_ok = fcs.s1_ret_has_fuel_exhausted(Map(), #union([#int, #atom("fuelExhausted")]))
+                        && !fcs.s1_ret_has_fuel_exhausted(Map(), #int);
+                    if !lp_w || !lp_u { 42 } else if !ints_has(cs_clo, 3) || !ints_has(cs_ref, 4) {
+                        43
+                    } else if !scc_ok || !ret_ok { 44 } else { 0 }
+                },
+            }
+        },
+    }
+}
+
+/// Builds synthetic `__const_*` getters for top-level bindings to test `S539` refinement & cycle checks.
+local build_const_unit(a: Ast, it: Sym, decls: [DeclId]) -> (FuelUnit, [FnSig], Map(Str, int)) {
+    st = loop i {
+        initial .fns: [FnSig] = [];
+        initial .cfns: Map(Str, int) = Map();
+        while i < decls.len;
+        (ud, _) = unwrap_decl_annots(a, it, gi(decls, i, -1));
+        (nm, _) = bind_name_of(a, it, ud);
+        (fns', cfns') = if nm != "" {
+            idx = fns.len;
+            (fns.push(mk_sig(idx, "__const_" ++ nm, ud, 0, #any)), cfns.set(nm, idx))
+        } else { (fns, cfns) };
+    };
+    (FuelUnit(arena: a, it:, scope: empty_env() with { fns = st.fns, const_fns = st.cfns }), st.fns, st.cfns)
+}
+
+/// S539: Constant record field inference across `match`, forward-ref consts, tuples, arrays, maps, loops,
+/// `#with`, and local block bindings, plus `E_CONST_CYCLE` fail-closed detection.
+local test_s539_const_rec_and_cycles() -> int {
+    src_ok = "PortCaps = [];\n"
+        ++ "K1 = match 3 { 3 -> ({a: 3, b: 44}), _ -> ({a: 5, b: 45}) };\n"
+        ++ "J = {q: 0, k: K2};\nK2 = {a: 1, b: 2};\nK3 = ({a: 1, b: 2}, 5)[0];\n"
+        ++ "K4 = [{a: 1, b: 2}, {a: 3, b: 44}];\nK5 = {1 -> {a: 3, b: 4}};\n"
+        ++ "K6 = loop i { initial .a = 1; initial .b = 2; while i < 1; };\n"
+        ++ "K7 = K2 with { b = 99 };\nK8 = { tmp = 7; .x = tmp; .y = \"hi\"; };\n";
+    ok_inf = match parse_stage1_module(src_ok) {
+        #err(_) -> 50,
+        (it, a, decls) -> {
+            (fu, fns0, cfns) = build_const_unit(a, it, decls);
+            ctx0 = ConstTyCtx(
+                consts: Map(),
+                str_consts: Map(),
+                f64_consts: Map(),
+                fns: fns0,
+                fn_by_name: Map(),
+                const_fns: cfns,
+                structs: [],
+                struct_by_name: Map(),
+                struct_canon: Map(),
+            );
+            fns1 = refine_unit_const_fns(a, it, ctx0, 0);
+            ctx1 = ctx0 with { fns = fns1 };
+            t_jkb = ct_lookup_field_ty(ctx1, ct_lookup_field_ty(ctx1, ret_by(fns1, cfns, "J"), "k"), "b");
+            k7_eid = find_bind_expr(a, it, decls, "K7");
+            all_rec = s1_type_describe(ret_by(fns1, cfns, "K1")).contains("a: int")
+                && s1_type_describe(ret_by(fns1, cfns, "K3")).contains("b: int")
+                && s1_type_describe(ret_by(fns1, cfns, "K4")).contains("[{")
+                && s1_type_describe(ret_by(fns1, cfns, "K5")).contains("Map(int, {")
+                && s1_type_describe(ret_by(fns1, cfns, "K6")).contains("b: int")
+                && s1_type_describe(infer_const_val_ty(a, it, ctx1, k7_eid)).contains("b: int")
+                && s1_type_describe(ret_by(fns1, cfns, "K8")).contains("x: int");
+            no_cyc = match check_const_cycles_raw([fu], fns1) { #ok -> true, _ -> false };
+            if !collect_arena_bind_names(a, it).contains("K2") || !cm.is_non_scalar_const_expr(a, k7_eid) {
+                51
+            } else if !(t_jkb is #int) || !all_rec { 52 } else if !no_cyc { 53 } else { 0 }
+        },
+    };
+    if ok_inf != 0 { ok_inf } else {
+        match parse_stage1_module("PortCaps = [];\nA = B;\nB = A;\n") {
+            #err(_) -> 54,
+            (it, a, decls) -> {
+                (fu, fns, _) = build_const_unit(a, it, decls);
+                match check_const_cycles_raw([fu], fns) {
+                    #err(e) -> if e.msg.contains("E_CONST_CYCLE") then 0 else 55,
+                    _ -> 56,
+                }
+            },
+        }
+    }
+}
+
+main() -> int {
+    rs = [
+        test_bug5_scene_imported_map_defaults(),
+        test_bug5_nested_local_method_closure_defaults(),
+        test_s535_fuel_helper_scc(),
+        test_s536_s537_callgraph_loops_and_closures(),
+        test_s539_const_rec_and_cycles(),
+    ];
+    loop i {
+        initial .rc = 0;
+        while i < rs.len && rc == 0;
+        rc' = gi(rs, i, 99);
+    }.rc
+}

@@ -1,0 +1,285 @@
+//! Lean `@fuel(n)` wrapper, loop back-edge, checked call, and fnref thunk Low-ZIR emission (`S374`/`S535`/
+//! `S536`/`S537`). Pure module (`PortCaps = []`) with zero `mod_graph` dependency.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC_G};
+import ir.{IR_CALL, IR_CMP, IR_RT_STACK_ALLOCA, IR_SUB, IrFunc, TY_F64, TY_I64};
+import stage1_driver.fuel_callgraph_scan.{s1_ret_has_fuel_exhausted};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_call_word_imm,
+    irb_emit_jmp_placeholder,
+    irb_emit_ret_checked,
+    irb_emit_ret_word_checked,
+    irb_load_i64,
+    irb_new,
+    irb_open_block,
+    irb_param,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+    irb_store_i64,
+};
+import stage1_driver.ir_build_ext.{irb_mark_rc};
+import stage1_driver.lower_box.{
+    box_val_to_word_env,
+    emit_fn_params_box_vals,
+    emit_rt_call,
+    lookup_struct_layout,
+    s1_struct_is_scalarized,
+    unbox_word_to_val,
+};
+import stage1_driver.lower_call_typecheck.{cs_call_imm_for_sig};
+import stage1_driver.lower_frames.{Emit, ExtPool, LoopBodyFrame, LowerRo, LowerSt, LowerVal};
+import stage1_driver.lower_util.{flatten_lower_val};
+import stage1_driver.rc_lower.{emit_mark_tagged_ty, emit_mark_word_ty};
+import stage1_driver.rc_meta.{RC_KIND};
+import stage1_driver.rc_pass_emit.{rc_finish_fn};
+import stage1_driver.rodata.{RodataPool};
+import stage1_driver.s1_types.{atom_tag_id, s1_type_is_tagged, s1_union_merge};
+import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, err_check};
+
+/// Hidden parameter name appended to `@fuel(n)` worker signatures (`TY_I64`, non-RC raw stack slot ptr).
+FUEL_PARAM_NAME = "__s1_fuel_ptr";
+
+/// Builds per-worker SCC maps from `(worker_of, fnref_of)` and peer adjacency [peers_m].
+build_scc_maps(syms: [int], peers_m: Map(int, [int]), wof: Map(int, int), fof: Map(int, int)) -> (
+    Map(int, Map(int, int)),
+    Map(int, Map(int, int)),
+) {
+    st = loop k {
+        initial .sw: Map(int, Map(int, int)) = Map();
+        initial .sf: Map(int, Map(int, int)) = Map();
+        while k < syms.len;
+        fidx = gi(syms, k, -1);
+        ps = peers_m.get(fidx) else #notFound -> [];
+        inner = loop j {
+            initial .mw: Map(int, int) = Map();
+            initial .mf: Map(int, int) = Map();
+            while j < ps.len;
+            p = gi(ps, j, -1);
+            ws_p = wof.get(p) else #notFound -> @sentinel -1;
+            fs_p = fof.get(p) else #notFound -> @sentinel -1;
+            mw' = if ws_p >= 0 then mw.set(p, ws_p) else mw;
+            mf' = if fs_p >= 0 then mf.set(p, fs_p) else mf;
+        };
+        (sw', sf') = (sw.set(fidx, inner.mw), sf.set(fidx, inner.mf));
+    };
+    (st.sw, st.sf)
+}
+
+/// Emits the public wrapper `IrFunc` for `@fuel(fuel_limit)` function [sig], reserving a 16-byte stack slot
+/// (`IR_RT_STACK_ALLOCA`, zero heap allocation, `@noalloc`-safe) initialized to [fuel_limit] and calling
+/// worker [w_sym].
+emit_fuel_wrapper_ir(
+    mod_env: ModuleEnv,
+    sig: FnSig,
+    w_sym: int,
+    fuel_limit: int,
+    exts: ExtPool,
+    rd: RodataPool,
+) -> (IrFunc, ExtPool, RodataPool) {
+    (b0, _env, _wipes, pvals) = emit_fn_params_box_vals(mod_env, sig);
+    flat_p = loop k {
+        initial .acc: [int] = [];
+        while k < pvals.len;
+        acc' = acc ++ flatten_lower_val(pvals[k]);
+    }.acc;
+    (b1, nbytes) = irb_const_i64(b0, 16);
+    (b2, cell) = irb_emit(b1, IR_RT_STACK_ALLOCA, TY_I64, nbytes, 0, 0, 16, 0);
+    (b3, fv) = irb_const_i64(b2, fuel_limit);
+    b4 = irb_store_i64(b3, cell, fv, 0);
+    cargs = flat_p.push(cell);
+    is_pair_struct = match sig.ret_type {
+        #struct(sn) -> {
+            sl = lookup_struct_layout(mod_env, sn);
+            s1_struct_is_scalarized(sl) && sl.fields.len == 2
+        },
+        _ -> false,
+    };
+    b_fin = if s1_type_is_tagged(sig.ret_type) || is_pair_struct {
+        (b5, lo, hi) = irb_emit_call_word_imm(b4, w_sym, cargs, 0);
+        irb_emit_ret_word_checked(b5, lo, hi, [])
+    } else {
+        rty_ir = if sig.ret_type is #f64 then TY_F64 else TY_I64;
+        (b5, ast, aln) = irb_push_call_args(b4, cargs);
+        (b6, rv) = irb_emit(b5, IR_CALL, rty_ir, w_sym, ast, aln, 0, 0);
+        irb_emit_ret_checked(b6, rv, [])
+    };
+    rc_finish_fn(b_fin, mod_env, exts, rd)
+}
+
+/// Emits a fuel-checked call to worker [w_sym] against stack counter [fuel_ptr], returning `#fuelExhausted`
+/// immediately when `*fuel_ptr <= 0`.
+local emit_fuel_checked_call_raw(
+    me: ModuleEnv,
+    is_cs: bool,
+    fuel_ptr: int,
+    em: Emit,
+    sig: FnSig,
+    w_sym: int,
+    flat: [int],
+) -> (Emit, LowerVal) {
+    (b1, rem) = irb_load_i64(em.b, fuel_ptr, 0);
+    (b2, z0) = irb_const_i64(b1, 0);
+    (b3, has_f) = irb_emit(b2, IR_CMP, TY_I64, rem, z0, CC_G, 0, 0);
+    (b4, br_i) = irb_emit_br_placeholder(b3, has_f, b3.block_start.len);
+    (b5, _tb) = irb_open_block(b4);
+    (b6, one) = irb_const_i64(b5, 1);
+    (b7, rem1) = irb_emit(b6, IR_SUB, TY_I64, rem, one, 0, 0, 0);
+    b8 = irb_store_i64(b7, fuel_ptr, rem1, 0);
+    cs_im = cs_call_imm_for_sig(me, is_cs, sig);
+    cargs = flat.push(fuel_ptr);
+    (b_ok, ok_t, ok_p, res_ty) = if s1_type_is_tagged(sig.ret_type) {
+        (bc, lo, hi) = irb_emit_call_word_imm(b8, w_sym, cargs, cs_im);
+        (bc, lo, hi, sig.ret_type)
+    } else {
+        (bc0, ast, aln) = irb_push_call_args(b8, cargs);
+        (bc1, rv) = irb_emit(bc0, IR_CALL, TY_I64, w_sym, ast, aln, cs_im, 0);
+        (bc2, zt) = irb_const_i64(bc1, 0);
+        (bc2, zt, rv, s1_union_merge(sig.ret_type, #atom("fuelExhausted")))
+    };
+    (b9, j_ok) = irb_emit_jmp_placeholder(b_ok);
+    b10 = irb_patch_br_else(b9, br_i, b9.block_start.len);
+    (b11, _eb) = irb_open_block(b10);
+    (b12, ex_t) = irb_const_i64(b11, atom_tag_id("fuelExhausted"));
+    (b13, ex_p) = irb_const_i64(b12, 0);
+    (b14, j_ex) = irb_emit_jmp_placeholder(b13);
+    (b15, jblk) = irb_open_block(b14);
+    (b16, pt) = irb_block_param(b15);
+    (b17, pp) = irb_block_param(b16);
+    b18 = irb_patch_jmp_phi(b17, j_ok, jblk, [pt, pp], [ok_t, ok_p]);
+    b19 = irb_patch_jmp_phi(b18, j_ex, jblk, [pt, pp], [ex_t, ex_p]);
+    b20 = emit_mark_tagged_ty(me, b19, pt, pp, res_ty);
+    (Emit(b: b20, exts: em.exts), #tagged(pt, pp, res_ty))
+}
+
+/// Emits a fuel-checked recursive call to worker [w_sym] inside a `@fuel(n)` SCC.
+emit_fuel_checked_call_ro(ro: LowerRo, em: Emit, sig: FnSig, w_sym: int, flat: [int]) -> (
+    Emit,
+    LowerVal,
+) = emit_fuel_checked_call_raw(ro.mod_env, ro.is_cryptosafe, ro.fuel_ptr_vreg, em, sig, w_sym, flat);
+
+/// Emits a loop back-edge `@fuel(n)` decrement check gated on [iter_flag] (`0` on iter 0, `1` on back-edge),
+/// returning `#fuelExhausted` immediately when `*fuel_ptr <= 0` (`S536`).
+emit_loop_fuel_check_ro(ro: LowerRo, em: Emit, iter_flag: int) -> Emit | CompileErr {
+    if !ro.is_closure
+        && !(ro.ret_type is #any)
+        && !s1_ret_has_fuel_exhausted(ro.mod_env.aliases, ro.ret_type) {
+        err_check("E_FUEL_RET_TYPE: `@fuel` function containing a loop must accept `#fuelExhausted`")
+    } else {
+        fp = ro.fuel_ptr_vreg;
+        (b1, br_skip) = irb_emit_br_placeholder(em.b, iter_flag, em.b.block_start.len);
+        (b2, _) = irb_open_block(b1);
+        (b3, rem) = irb_load_i64(b2, fp, 0);
+        (b4, z0) = irb_const_i64(b3, 0);
+        (b5, has_f) = irb_emit(b4, IR_CMP, TY_I64, rem, z0, CC_G, 0, 0);
+        (b6, br_f) = irb_emit_br_placeholder(b5, has_f, b5.block_start.len);
+        (b7, _) = irb_open_block(b6);
+        (b8, one) = irb_const_i64(b7, 1);
+        (b9, rem1) = irb_emit(b8, IR_SUB, TY_I64, rem, one, 0, 0, 0);
+        b10 = irb_store_i64(b9, fp, rem1, 0);
+        (b11, j_ok) = irb_emit_jmp_placeholder(b10);
+        b12 = irb_patch_br_else(b11, br_f, b11.block_start.len);
+        (b13, _) = irb_open_block(b12);
+        (b14, ex_t) = irb_const_i64(b13, atom_tag_id("fuelExhausted"));
+        (b15, ex_p) = irb_const_i64(b14, 0);
+        (em_ex, b_ret) = if ro.is_closure {
+            (e1, pw) = emit_rt_call(
+                ro.mod_env.fns.len,
+                Emit(b: b15, exts: em.exts),
+                "s1_box_pair",
+                [ex_t, ex_p],
+            );
+            (e1, irb_emit_ret_checked(e1.b, pw, ro.wipe_vregs))
+        } else { (em, irb_emit_ret_word_checked(b15, ex_t, ex_p, ro.wipe_vregs)) };
+        (b16, cont_blk) = irb_open_block(b_ret);
+        b17 = irb_patch_br_else(b16, br_skip, cont_blk);
+        b18 = irb_patch_jmp_phi(b17, j_ok, cont_blk, [], []);
+        Emit(b: b18, exts: em_ex.exts)
+    }
+}
+
+/// Applies optional `@fuel(n)` back-edge check onto [st] at loop body entry (`S536`).
+apply_loop_fuel_st(ro: LowerRo, st: LowerSt, fuel_iter_v: int) -> LowerSt | CompileErr = if fuel_iter_v < 0
+    || ro.fuel_ptr_vreg < 0 { st } else {
+    match emit_loop_fuel_check_ro(ro, Emit(b: st.b, exts: st.exts), fuel_iter_v) {
+        #err(e) -> #err(e),
+        em -> st with { b = em.b, exts = em.exts },
+    }
+};
+
+/// Opens a loop header block from preheader [b0a] with optional `@fuel` `iter_flag` phi (`0` on entry).
+open_loop_fuel_hdr(b0a: IrBuilder, has_fl: bool) -> (IrBuilder, int, int, int) {
+    (b0, f_z0) = if has_fl then irb_const_i64(b0a, 0) else (b0a, -1);
+    (b1, entry_jmp) = irb_emit_jmp_placeholder(b0);
+    (b2, hdr_blk) = irb_open_block(b1);
+    (b2, entry_jmp, hdr_blk, f_z0)
+}
+
+/// Patches loop jump [jmp] to [hdr_blk] appending optional `@fuel` `iter_flag` phi (`init_val` = `0` or `1`).
+patch_loop_fuel_phi(
+    b: IrBuilder,
+    jmp: int,
+    hdr_blk: int,
+    dst0: [int],
+    src0: [int],
+    fuel_iter_v: int,
+    f_val: int,
+) -> IrBuilder = irb_patch_jmp_phi(
+    b,
+    jmp,
+    hdr_blk,
+    if fuel_iter_v >= 0 then dst0.push(fuel_iter_v) else dst0,
+    if fuel_iter_v >= 0 then src0.push(f_val) else src0,
+);
+
+/// Emits a loop back-edge jump to `lbf.hdr_blk` with optional `prev_hdr_vs` and `@fuel` `iter_flag = 1`.
+emit_loop_back_fuel_jmp(b: IrBuilder, lbf: LoopBodyFrame, next_vs: [int]) -> IrBuilder {
+    (b0, f_one) = if lbf.fuel_iter_v >= 0 then irb_const_i64(b, 1) else (b, -1);
+    (b1, bj) = irb_emit_jmp_placeholder(b0);
+    has_p = lbf.prev_hdr_vs.len > 0;
+    bd0 = if has_p then lbf.hdr_vs ++ lbf.prev_hdr_vs else lbf.hdr_vs;
+    bs0 = if has_p then next_vs ++ lbf.hdr_vs else next_vs;
+    patch_loop_fuel_phi(b1, bj, lbf.hdr_blk, bd0, bs0, lbf.fuel_iter_v, f_one)
+}
+
+/// Emits a fueled closure-ABI function-ref thunk `(env_box, args...) -> boxed_word` loading raw `fuel_ptr`
+/// from 1-word RC [env_box] and invoking [w_sym] through a shared fuel decrement check (`S537`).
+emit_fuel_fnref_thunk_ir(me: ModuleEnv, orig_sig: FnSig, w_sym: int, exts: ExtPool, rd: RodataPool) -> (
+    IrFunc,
+    ExtPool,
+    RodataPool,
+)
+    | CompileErr {
+    (b0a, ep) = irb_param(irb_new(false), 0, 0);
+    pts = orig_sig.param_types;
+    ps = loop k {
+        initial .b = irb_mark_rc(b0a, ep, RC_KIND[#ptr]);
+        initial .pws: [int] = [];
+        while k < orig_sig.arity;
+        (bp, pw) = irb_param(b, k + 1, 0);
+        pt = if k < pts.len then pts[k] else #any;
+        (b', pws') = (emit_mark_word_ty(me, bp, pw, pt), pws.push(pw));
+    };
+    (b_fp, fuel_ptr) = irb_load_i64(ps.b, ep, 0);
+    unb = loop k {
+        initial .cur = Emit(b: b_fp, exts:);
+        initial .flat: [int] = [];
+        while k < orig_sig.arity && k < ps.pws.len;
+        pt = if k < pts.len then pts[k] else #any;
+        (cur', lv) = unbox_word_to_val(me, cur, ps.pws[k], pt);
+        flat' = flat ++ flatten_lower_val(lv);
+    };
+    (em2, rv) = emit_fuel_checked_call_raw(me, false, fuel_ptr, unb.cur, orig_sig, w_sym, unb.flat);
+    match box_val_to_word_env(me, em2, rv) {
+        #err(e) -> #err(e),
+        (em3, rw) -> rc_finish_fn(irb_emit_ret_checked(em3.b, rw, []), me, em3.exts, rd),
+    }
+}
