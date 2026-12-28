@@ -24,7 +24,7 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, "../..");
 
 function runSync(cmd, args, opts = {}) {
-  const env = { ...process.env, ...(opts.env || {}) };
+  const env = { ...process.env, LC_ALL: "C", ...(opts.env || {}) };
   delete env.BASH_ENV;
   const res = spawnSync(cmd, args, {
     cwd: opts.cwd || repoRoot,

@@ -238,10 +238,10 @@ subprocess.run(["bash", "-n", check_path], check=True)
 work_root = os.path.join(tmp_dir, "nix_work")
 stage_root = os.path.join(work_root, "dist/stage/zedpl-v0.9.0-x86_64-linux")
 stage_bin = os.path.join(stage_root, "bin")
+stage_rt = os.path.join(stage_root, "lib/zed/rt")
 stage_be = os.path.join(stage_root, "lib/zed/backends")
-stage_share = os.path.join(stage_root, "share/zed")
 out_dir = os.path.join(tmp_dir, "nix_out")
-for d in (stage_bin, stage_be, stage_share, out_dir):
+for d in (stage_bin, stage_rt, stage_be, out_dir):
     os.makedirs(d, exist_ok=True)
 
 for tool in ("zedc", "zedc-cross", "zedi", "zedsh"):
@@ -249,8 +249,8 @@ for tool in ("zedc", "zedc-cross", "zedi", "zedsh"):
     open(p, "w", encoding="utf-8").write(f"#!/usr/bin/env sh\necho '{tool} 0.9.0'\n")
     os.chmod(p, 0o755)
 
-open(os.path.join(stage_root, "lib/zed/rt_shim.o"), "wb").write(b"ELF_RT_SHIM")
-open(os.path.join(stage_share, "rt_shim.c"), "w", encoding="utf-8").write("/* rt_shim.c */\n")
+open(os.path.join(stage_rt, "libzed_rt_pure.a"), "wb").write(b"!<arch>\nMOCK_PURE_RT")
+open(os.path.join(stage_rt, "zed_start.o"), "wb").write(b"\x7fELF_MOCK_START")
 
 stems = [
     "libzed_be_x64", "libzed_be_arm64", "libzed_be_riscv64", "libzed_be_wasm",
@@ -269,6 +269,10 @@ env.pop("BASH_ENV", None)
 subprocess.run(["bash", install_path], cwd=work_root, env=env, check=True)
 subprocess.run(["bash", check_path], cwd=work_root, env=env, check=True)
 
+assert not os.path.exists(os.path.join(out_dir, "bin/lib")), "forbidden bin/lib created"
+for rt_rel in ("lib/zed/rt/libzed_rt_pure.a", "lib/zed/rt/zed_start.o"):
+    rt_path = os.path.join(out_dir, rt_rel)
+    assert os.path.isfile(rt_path) and os.path.getsize(rt_path) > 0, f"missing pure RT {rt_path}"
 for s in stems:
     installed_be = os.path.join(out_dir, "lib/zed/backends", f"{s}.so")
     st = os.stat(installed_be)

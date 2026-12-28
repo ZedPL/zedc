@@ -8,6 +8,7 @@
 #     zed/corpus; sync with scripts/check_all_test_suites.sh; empty tests/ dir & zero-test fail-closed;
 #     --full-suites wiring to check_all_test_suites.sh).
 set -euo pipefail
+export LC_ALL=C
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 UPDATE_SCRIPT="$REPO_ROOT/scripts/update_docs_site_release.sh"

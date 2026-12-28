@@ -22,7 +22,9 @@ VERIFY_MJS="${REPO_ROOT}/editors/textmate/verify_grammar.mjs"
 
 ZEDC_BIN="${ZEDC_BIN:-}"
 if [ -z "${ZEDC_BIN}" ]; then
-  if [ -x "/working_dir/stage2_latest" ]; then
+  if [ -x "/tmp/stage2_latest" ]; then
+    ZEDC_BIN="/tmp/stage2_latest"
+  elif [ -x "/working_dir/stage2_latest" ]; then
     ZEDC_BIN="/working_dir/stage2_latest"
   elif command -v zedc >/dev/null 2>&1; then
     ZEDC_BIN="$(command -v zedc)"
@@ -259,8 +261,18 @@ else
 fi
 
 echo "=== W27: VS Code extension smoke & audit regression suites ==="
-if node "${REPO_ROOT}/zed/tooling/vscode_ext/test/smoke.test.js" && \
-   node "${REPO_ROOT}/zed/tooling/vscode_ext/test/audit_regressions.test.js"; then
+VSCODE_TEST_PATH="${PATH}"
+if _path_zedc="$(command -v zedc 2>/dev/null || true)" && [ -n "${_path_zedc}" ]; then
+  _path_zedc_ver="$("${_path_zedc}" --version 2>/dev/null || true)"
+  case "${_path_zedc_ver}" in
+    *" 0.9.0"*|*" 0.8."*)
+      _stale_dir="$(dirname "${_path_zedc}")"
+      VSCODE_TEST_PATH="$(printf '%s' "${PATH}" | tr ':' '\n' | grep -Fxv "${_stale_dir}" | paste -sd ':' -)"
+      ;;
+  esac
+fi
+if PATH="${VSCODE_TEST_PATH}" node "${REPO_ROOT}/zed/tooling/vscode_ext/test/smoke.test.js" && \
+   PATH="${VSCODE_TEST_PATH}" node "${REPO_ROOT}/zed/tooling/vscode_ext/test/audit_regressions.test.js"; then
   pass "W27: vscode_ext smoke.test.js and audit_regressions.test.js passed"
 else
   fail "W27: vscode_ext test suite failed"

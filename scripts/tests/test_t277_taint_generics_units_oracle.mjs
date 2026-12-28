@@ -16,6 +16,7 @@ function parseArgs(argv) {
   let zedc = process.env.ZEDC || process.env.ZEDC_BIN || "";
   let rtObj = process.env.ZED_RT_OBJ || "";
   let mainObj = process.env.ZED_MAIN_OBJ || "";
+  let selfTest = false;
   for (let i = 0; i < argv.length; i += 1) {
     if ((argv[i] === "--zedc" || argv[i] === "--bin") && i + 1 < argv.length) {
       zedc = argv[++i];
@@ -23,9 +24,17 @@ function parseArgs(argv) {
       rtObj = argv[++i];
     } else if (argv[i] === "--main-obj" && i + 1 < argv.length) {
       mainObj = argv[++i];
+    } else if (argv[i] === "--self-test") {
+      selfTest = true;
+    } else if (argv[i] === "-h" || argv[i] === "--help") {
+      console.log("usage: node test_t277_taint_generics_units_oracle.mjs [--zedc <compiler> [--rt-obj <rt.o> --main-obj <main.o>]] [--self-test]");
+      process.exit(0);
+    } else {
+      console.error(`unknown option: ${argv[i]}`);
+      process.exit(2);
     }
   }
-  return { zedc, rtObj, mainObj };
+  return { zedc, rtObj, mainObj, selfTest };
 }
 
 const MUST_REJECT_CASES = [
@@ -89,12 +98,7 @@ main() -> int {
 }
 `;
 
-function main() {
-  const { zedc, rtObj, mainObj } = parseArgs(process.argv.slice(2));
-  if (!zedc) {
-    console.error("usage: node test_t277_taint_generics_units_oracle.mjs --zedc <compiler> [--rt-obj <rt.o> --main-obj <main.o>]");
-    process.exit(2);
-  }
+function runOracleAgainstCompiler(zedc, rtObj, mainObj, quiet = false) {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "t277_oracle_"));
   let failures = 0;
   try {
@@ -104,9 +108,11 @@ function main() {
       const r = spawnSync(zedc, ["check", p], { encoding: "utf8", timeout: 15000 });
       const out = `${r.stdout || ""}\n${r.stderr || ""}`;
       if (r.status === 0 || !tc.expectRe.test(out)) {
-        console.error(`FAIL ${tc.id}: expected refusal matching ${tc.expectRe}, got rc=${r.status} out=${out.trim()}`);
+        if (!quiet) {
+          console.error(`FAIL ${tc.id}: expected refusal matching ${tc.expectRe}, got rc=${r.status} out=${out.trim()}`);
+        }
         failures += 1;
-      } else {
+      } else if (!quiet) {
         console.log(`PASS ${tc.id}: refused (rc=${r.status})`);
       }
     }
@@ -116,7 +122,9 @@ function main() {
     fs.writeFileSync(p433, S433_MIN_KM_SRC, "utf8");
     const rEmit = spawnSync(zedc, ["emit-obj", p433, o433], { encoding: "utf8", timeout: 15000 });
     if (rEmit.status !== 0) {
-      console.error(`FAIL S433_min_m_km: emit-obj failed rc=${rEmit.status} ${rEmit.stderr || rEmit.stdout}`);
+      if (!quiet) {
+        console.error(`FAIL S433_min_m_km: emit-obj failed rc=${rEmit.status} ${rEmit.stderr || rEmit.stdout}`);
+      }
       failures += 1;
     } else if (rtObj && mainObj) {
       const rLink = spawnSync("gcc", ["-O2", "-no-pie", o433, rtObj, mainObj, "-lpthread", "-ldl", "-o", b433], {
@@ -124,7 +132,9 @@ function main() {
         timeout: 15000,
       });
       if (rLink.status !== 0) {
-        console.error(`FAIL S433_min_m_km: link failed rc=${rLink.status} ${rLink.stderr}`);
+        if (!quiet) {
+          console.error(`FAIL S433_min_m_km: link failed rc=${rLink.status} ${rLink.stderr}`);
+        }
         failures += 1;
       } else {
         const rRun = spawnSync(b433, [], {
@@ -133,18 +143,106 @@ function main() {
           env: { ...process.env, ZED_S1_VERIFY_LIVE_ZERO: "1", ZED_RT_STRICT: "1" },
         });
         if (rRun.status !== 0) {
-          console.error(`FAIL S433_min_m_km: min(5 m, 2 km) in km != 0.005 km (rc=${rRun.status})`);
+          if (!quiet) {
+            console.error(`FAIL S433_min_m_km: min(5 m, 2 km) in km != 0.005 km (rc=${rRun.status})`);
+          }
           failures += 1;
-        } else {
+        } else if (!quiet) {
           console.log("PASS S433_min_m_km: exact 0.005 km (rc=0)");
         }
       }
-    } else {
+    } else if (!quiet) {
       console.log("PASS S433_min_m_km: compiled (pass --rt-obj and --main-obj to run numeric check)");
     }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+  return failures;
+}
+
+function runSelfTest() {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "t277_selftest_"));
+  try {
+    const goodMock = path.join(tmpDir, "mock_zedc_good.sh");
+    fs.writeFileSync(
+      goodMock,
+      `#!/usr/bin/env sh
+set -eu
+cmd="$1"; src="$2"
+if [ "$cmd" = "check" ]; then
+  if grep -q "taint(#secret)" "$src"; then
+    echo "error: E_TAINT_SECRET: secret value escapes" >&2
+    exit 1
+  fi
+  if grep -q "taint(#untrusted)" "$src"; then
+    echo "error: E_TAINT_UNTRUSTED: untrusted value reaches sink" >&2
+    exit 1
+  fi
+  exit 0
+fi
+if [ "$cmd" = "emit-obj" ]; then
+  out="$3"
+  printf 'MOCK_OBJ' > "$out"
+  exit 0
+fi
+exit 2
+`,
+      { mode: 0o755 },
+    );
+    const badMock = path.join(tmpDir, "mock_zedc_permissive.sh");
+    fs.writeFileSync(
+      badMock,
+      `#!/usr/bin/env sh
+set -eu
+if [ "$1" = "emit-obj" ]; then printf 'MOCK_OBJ' > "$3"; fi
+exit 0
+`,
+      { mode: 0o755 },
+    );
+    const goodFails = runOracleAgainstCompiler(goodMock, "", "", true);
+    if (goodFails !== 0) {
+      console.error(`FAIL self-test: conforming mock compiler reported ${goodFails} failure(s)`);
+      return 1;
+    }
+    const badFails = runOracleAgainstCompiler(badMock, "", "", true);
+    if (badFails !== MUST_REJECT_CASES.length) {
+      console.error(
+        `FAIL self-test: permissive mock compiler must fail all ${MUST_REJECT_CASES.length} negative cases (got ${badFails})`,
+      );
+      return 1;
+    }
+    console.log(
+      `PASS T277_SELF_TEST: conforming=6/6, permissive_neg_ctrl_caught=${badFails}/${MUST_REJECT_CASES.length}`,
+    );
+    return 0;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+}
+
+function isExecutable(p) {
+  try {
+    fs.accessSync(p, fs.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function main() {
+  let { zedc, rtObj, mainObj, selfTest } = parseArgs(process.argv.slice(2));
+  if (selfTest) {
+    process.exit(runSelfTest());
+  }
+  if (!zedc) {
+    if (isExecutable("/tmp/s1_v25")) {
+      zedc = "/tmp/s1_v25";
+    } else {
+      // No live v0.9.1 compiler binary available (e.g. packaging-and-scripts CI job): run fail-closed oracle self-test.
+      process.exit(runSelfTest());
+    }
+  }
+  const failures = runOracleAgainstCompiler(zedc, rtObj, mainObj, false);
   process.exit(failures === 0 ? 0 : 1);
 }
 

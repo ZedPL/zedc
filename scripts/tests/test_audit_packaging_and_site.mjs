@@ -318,10 +318,14 @@ test("macOS Hardened Runtime JIT entitlements signed in CI (zero xcode-tools on 
   const installSh = readRepo("packaging/install.sh");
   assert.doesNotMatch(installSh, /\b(codesign|codesign_allocate|xcode-select|xcrun|clang)\b/);
 
-  // build_pure_zed_release.sh must re-sign macOS Mach-O binaries after `strip -x` with ad-hoc Hardened Runtime
-  // JIT entitlements WITHOUT requiring xcode-tools / codesign.
+  // build_pure_zed_release.sh must sign Zero-C-Shim macOS Mach-O binaries with ad-hoc Hardened Runtime
+  // JIT entitlements and verify LC_CODE_SIGNATURE WITHOUT requiring xcode-tools / codesign.
   const buildRel = readRepo("scripts/build_pure_zed_release.sh");
   assert.match(buildRel, /sign_macos_macho_adhoc_entitlements\(\)/);
-  assert.match(buildRel, /strip -x "\$out_exe"\n\s+sign_macos_macho_adhoc_entitlements "\$out_exe"/);
+  assert.match(
+    buildRel,
+    /x86_64-macos\|aarch64-macos\)[\s\S]*?chmod 0755 "\$out_exe"\n\s+sign_macos_macho_adhoc_entitlements "\$out_exe"\n\s+verify_zero_c_shim_release_macho "\$out_exe" "\$target_id"/,
+  );
+  assert.match(buildRel, /sign-macos-jit\)\s+sign_macos_macho_adhoc_entitlements "\$@"\s+;;/);
   assert.doesNotMatch(buildRel, /\bcodesign\b/);
 });
