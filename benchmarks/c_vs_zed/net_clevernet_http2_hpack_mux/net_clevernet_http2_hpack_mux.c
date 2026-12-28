@@ -374,20 +374,20 @@ static int64_t enc_str_field(uint8_t *buf, int64_t pos, const uint8_t *src, int6
     }
     uint8_t tmp[64];
     int64_t tlen = 0;
-    int64_t acc = 0;
+    uint64_t acc = 0;
     int64_t bits = 0;
     for (int64_t i = 0; i < slen; ++i) {
-        int64_t sym = (int64_t)(src[i] & 127);
+        uint64_t sym = (uint64_t)(src[i] & 127);
         acc = (acc << 7) | sym;
         bits += 7;
         while (bits >= 8) {
             bits -= 8;
-            tmp[tlen++] = (uint8_t)((acc >> bits) & 255);
+            tmp[tlen++] = (uint8_t)((acc >> bits) & 255U);
         }
     }
     if (bits > 0) {
         int64_t pad = 8 - bits;
-        int64_t last = ((acc << pad) | ((1LL << pad) - 1)) & 255;
+        uint64_t last = ((acc << pad) | ((1ULL << pad) - 1ULL)) & 255U;
         tmp[tlen++] = (uint8_t)last;
     }
     pos = enc_prefix_int(buf, pos, 128, 7, tlen);
@@ -415,15 +415,15 @@ static int64_t dec_str_field(const uint8_t *buf, int64_t len, int64_t *pos, uint
         return out;
     }
     int64_t out = 0;
-    int64_t acc = 0;
+    uint64_t acc = 0;
     int64_t bits = 0;
     for (int64_t i = 0; i < slen && *pos < len; ++i) {
-        acc = (acc << 8) | (int64_t)buf[*pos];
+        acc = (acc << 8) | (uint64_t)buf[*pos];
         *pos += 1;
         bits += 8;
         while (bits >= 7) {
             bits -= 7;
-            int64_t sym = (acc >> bits) & 127;
+            int64_t sym = (int64_t)((acc >> bits) & 127U);
             if (sym == 127) {
                 bits = 0;
                 break;

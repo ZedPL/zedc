@@ -446,7 +446,7 @@ static int run_rfc8439_selftest(void) {
     static const uint8_t aad[12] = {
         0x50, 0x51, 0x52, 0x53, 0xC0, 0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7
     };
-    static const uint8_t pt[114] =
+    static const uint8_t pt[115] =
         "Ladies and Gentlemen of the class of '99: If I could offer you only one "
         "tip for the future, sunscreen would be it.";
     static const uint8_t exp_ct[114] = {
