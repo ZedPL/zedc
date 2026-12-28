@@ -10,6 +10,21 @@ static int64_t get_spin_bit(int64_t lo, int64_t hi, int64_t r, int64_t c) {
     return (hi >> ((r - 4) * 8 + c)) & 1LL;
 }
 
+static int64_t ising_energy_shifted(int64_t lo, int64_t hi) {
+    int64_t aligned_edges = 0;
+    for (int64_t r = 0; r < 8; r++) {
+        int64_t rd = (r + 1) & 7LL;
+        for (int64_t c = 0; c < 8; c++) {
+            int64_t cr = (c + 1) & 7LL;
+            int64_t s = get_spin_bit(lo, hi, r, c);
+            if (s == get_spin_bit(lo, hi, r, cr)) aligned_edges++;
+            if (s == get_spin_bit(lo, hi, rd, c)) aligned_edges++;
+        }
+    }
+    /* E = 256 - 2*aligned_edges (non-negative shifted Hamiltonian energy in [0, 256]) */
+    return 256LL - 2LL * aligned_edges;
+}
+
 static void *ising_worker(void *arg) {
     int64_t v = (int64_t)(intptr_t)arg;
     int64_t sid = v / 100000000LL;
@@ -59,21 +74,8 @@ static void *ising_worker(void *arg) {
             }
         }
     }
-    /* Compute exact Hamiltonian energy (shifted >= 0) and magnetization */
-    int64_t aligned_edges = 0;
-    int64_t ones = 0;
-    for (int64_t r = 0; r < 8; r++) {
-        int64_t rd = (r + 1) & 7LL;
-        for (int64_t c = 0; c < 8; c++) {
-            int64_t cr = (c + 1) & 7LL;
-            int64_t s = get_spin_bit(lo, hi, r, c);
-            ones += s;
-            if (s == get_spin_bit(lo, hi, r, cr)) aligned_edges++;
-            if (s == get_spin_bit(lo, hi, rd, c)) aligned_edges++;
-        }
-    }
-    /* E = 256 - 2*aligned_edges (non-negative shifted energy), M = 2*ones - 64 */
-    int64_t energy_shifted = 256LL - aligned_edges + ones * 1000LL;
+    /* Compute exact Hamiltonian energy: E = 256 - 2*aligned_edges (shifted >= 0) */
+    int64_t energy_shifted = ising_energy_shifted(lo, hi);
     int64_t lattice_hash = ((lo ^ hi) ^ (rng & 1073741823LL)) & 1073741823LL;
     int64_t packed = ((energy_shifted % 1000000007LL) << 30) | lattice_hash;
     return (void *)(intptr_t)packed;
