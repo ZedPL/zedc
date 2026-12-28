@@ -1,0 +1,470 @@
+//! Unboxed `f64` SSA emitter & exact Cayley-Dickson multiplication lowering (`PortCaps = []`) for
+//! `zed/selfhost/stage1_driver/ir_opt_hurwitz_scalarize.zed`.
+//!
+//! Emits strict IEEE-754 `-ffp-contract=off` `IR[#fadd]`/`IR[#fsub]`/`IR[#fmul]` SSA operations matching
+//! `s1_cd_mul_f64`, `s1_linalg_norm_sq`, `s1_alg_unary`, `s1_alg_binary`, `s1_alg_re_f64`, `s1_alg_im_cf`,
+//! and `s1_alg_eq` bit-for-bit with zero heap allocations and zero Perceus RC calls.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC_E};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_remap_inst};
+
+local I64_MAX = 9223372036854775807;
+
+local neg_zero_bits() -> int = 0 - I64_MAX - 1;
+
+/// Candidate kind tags shared between analysis and emitter (`0..=4`).
+HS_NONE = 0;
+
+HS_CTOR = 1;
+
+HS_UNARY = 2;
+
+HS_BINARY = 3;
+
+HS_PHI = 4;
+
+/// Summary counters returned by [optimize_hurwitz_scalarize_fn] and [optimize_hurwitz_scalarize_workspace].
+struct HurwitzScalarizeStats {
+    boxes_eliminated: int,
+    ops_scalarized: int,
+    projs_scalarized: int,
+    rc_ops_eliminated: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Constructs a [HurwitzScalarizeStats] value.
+hs_mk_st(bx: int, op: int, pr: int, rc: int, sk: int) -> HurwitzScalarizeStats = HurwitzScalarizeStats(
+    boxes_eliminated: bx,
+    ops_scalarized: op,
+    projs_scalarized: pr,
+    rc_ops_eliminated: rc,
+    fns_skipped_cryptosafe: sk,
+);
+
+/// Resolved external symbol IDs for Hurwitz runtime functions (`-1` when absent).
+struct HsAlgSyms {
+    s_box: int,
+    s_box_rc: int,
+    s_zalloc: int,
+    s_un: int,
+    s_bin: int,
+    s_nsq: int,
+    s_re: int,
+    s_im: int,
+    s_eq: int,
+    s_dup: int,
+    s_drp: int,
+    s_f2b: int,
+}
+
+/// Constructor slot ownership and use-count metadata collected in a single `O(N)` scan.
+struct HsCtorInfo {
+    c_dim: [int],
+    c_max_st: [int],
+    c_slots: [int],
+    st_owner: [int],
+    uses: [int],
+    phi_in: [int],
+    n_ctors: int,
+}
+
+/// Closed non-escaping Hurwitz scalarization plan (`kind[v] != HS_NONE` iff scalarized).
+struct HsAlgPlan { kind: [int], dim: [int], subop: [int], n_ctors: int }
+
+local struct EmitSt {
+    out: IrFunc,
+    vm: [int],
+    lanes: [int],
+    pd_old: [int],
+    pd_lane: [int],
+    n_boxes: int,
+    n_ops: int,
+    n_projs: int,
+    n_rc: int,
+}
+
+local carg(f: IrFunc, idx: int, k: int) -> int = gi(f.call_args, gi(f.a1, idx, 0) + k, -1);
+
+local push_op(st: EmitSt, op: int, ty: int, x0: int, x1: int, x2: int, im: int) -> (EmitSt, int) {
+    v = st.out.ops.len;
+    o = st.out with {
+        ops = st.out.ops.push(op),
+        types = st.out.types.push(ty),
+        a0 = st.out.a0.push(x0),
+        a1 = st.out.a1.push(x1),
+        a2 = st.out.a2.push(x2),
+        imm = st.out.imm.push(im),
+        secret = st.out.secret.push(0),
+    };
+    (st with { out = o }, v)
+}
+
+local put_lanes(st: EmitSt, old_v: int, vs: [int]) -> EmitSt {
+    ls = loop k {
+        initial .a = st.lanes;
+        while k < vs.len;
+        a' = si(a, old_v * 8 + k, gi(vs, k, 0));
+    }.a;
+    st with { lanes = ls }
+}
+
+local get_lanes(st: EmitSt, old_v: int, d: int) -> [int] = for k in 0..<d { gi(st.lanes, old_v * 8 + k, 0) };
+
+local emit_word_to_f64(st: EmitSt, f: IrFunc, sy: HsAlgSyms, w: int) -> (EmitSt, int) {
+    wop = gi(f.ops, w, -1);
+    if wop == IR[#f64_to_bits] { (st, gi(st.vm, gi(f.a0, w, 0), 0)) } else if wop == IR[#call]
+        && gi(f.a0, w, -1) == sy.s_f2b
+        && gi(f.a2, w, 0) == 1 {
+        fv = carg(f, w, 0);
+        if fv >= 0 && gi(f.types, fv, -1) == TY[#f64] { (st, gi(st.vm, fv, 0)) } else {
+            push_op(st, IR[#f64_from_bits], TY[#f64], gi(st.vm, w, 0), 0, 0, 0)
+        }
+    } else if wop == IR[#const_i64] { push_op(st, IR[#const_f64], TY[#f64], 0, 0, 0, gi(f.imm, w, 0)) } else {
+        push_op(st, IR[#f64_from_bits], TY[#f64], gi(st.vm, w, 0), 0, 0, 0)
+    }
+}
+
+local emit_fneg(st: EmitSt, nz: int, x: int) -> (EmitSt, int, int) {
+    if gi(st.out.ops, x, -1) == IR[#const_f64] {
+        (s1, r) = push_op(
+            st,
+            IR[#const_f64],
+            TY[#f64],
+            0,
+            0,
+            0,
+            bitXor(gi(st.out.imm, x, 0), neg_zero_bits()),
+        );
+        (s1, nz, r)
+    } else {
+        (s1, nz1) = if nz >= 0 { (st, nz) } else {
+            push_op(st, IR[#const_f64], TY[#f64], 0, 0, 0, neg_zero_bits())
+        };
+        (s2, r) = push_op(s1, IR[#fsub], TY[#f64], nz1, x, 0, 0);
+        (s2, nz1, r)
+    }
+}
+
+/// Exact Cayley-Dickson `dim = 2` (Complex) product matching `s1_cd_mul_f64` (`-ffp-contract=off`).
+local emit_cd2(st0: EmitSt, a0: int, a1: int, b0: int, b1: int) -> (EmitSt, int, int) {
+    (s1, t1) = push_op(st0, IR[#fmul], TY[#f64], a0, b0, 0, 0);
+    (s2, t2) = push_op(s1, IR[#fmul], TY[#f64], b1, a1, 0, 0);
+    (s3, t3) = push_op(s2, IR[#fmul], TY[#f64], b1, a0, 0, 0);
+    (s4, t4) = push_op(s3, IR[#fmul], TY[#f64], a1, b0, 0, 0);
+    (s5, o0) = push_op(s4, IR[#fsub], TY[#f64], t1, t2, 0, 0);
+    (s6, o1) = push_op(s5, IR[#fadd], TY[#f64], t3, t4, 0, 0);
+    (s6, o0, o1)
+}
+
+/// Exact Cayley-Dickson `dim = 4` (Hamilton quaternion) product matching `s1_cd_mul_f64`.
+local emit_cd4(st0: EmitSt, nz0: int, a: [int], b: [int]) -> (EmitSt, int, [int]) {
+    (a0, a1, a2, a3) = (gi(a, 0, 0), gi(a, 1, 0), gi(a, 2, 0), gi(a, 3, 0));
+    (b0, b1, b2, b3) = (gi(b, 0, 0), gi(b, 1, 0), gi(b, 2, 0), gi(b, 3, 0));
+    (s1, nz1, nb1) = emit_fneg(st0, nz0, b1);
+    (s2, nz2, nb3) = emit_fneg(s1, nz1, b3);
+    (s3, t10, t11) = emit_cd2(s2, a0, a1, b0, b1);
+    (s4, t20, t21) = emit_cd2(s3, b2, nb3, a2, a3);
+    (s5, t30, t31) = emit_cd2(s4, b2, b3, a0, a1);
+    (s6, t40, t41) = emit_cd2(s5, a2, a3, b0, nb1);
+    (s7, o0) = push_op(s6, IR[#fsub], TY[#f64], t10, t20, 0, 0);
+    (s8, o1) = push_op(s7, IR[#fsub], TY[#f64], t11, t21, 0, 0);
+    (s9, o2) = push_op(s8, IR[#fadd], TY[#f64], t30, t40, 0, 0);
+    (s10, o3) = push_op(s9, IR[#fadd], TY[#f64], t31, t41, 0, 0);
+    (s10, nz2, [o0, o1, o2, o3])
+}
+
+/// Exact Cayley-Dickson `dim = 8` (Octonion) product matching `s1_cd_mul_f64`.
+local emit_cd8(st0: EmitSt, nz0: int, a: [int], b: [int]) -> (EmitSt, int, [int]) {
+    (a_lo, a_hi) = (a.slice(0, 4), a.slice(4, 8));
+    (b_lo, b_hi) = (b.slice(0, 4), b.slice(4, 8));
+    (s1, nz1, nb1) = emit_fneg(st0, nz0, gi(b, 1, 0));
+    (s2, nz2, nb2) = emit_fneg(s1, nz1, gi(b, 2, 0));
+    (s3, nz3, nb3) = emit_fneg(s2, nz2, gi(b, 3, 0));
+    (s4, nz4, nb5) = emit_fneg(s3, nz3, gi(b, 5, 0));
+    (s5, nz5, nb6) = emit_fneg(s4, nz4, gi(b, 6, 0));
+    (s6, nz6, nb7) = emit_fneg(s5, nz5, gi(b, 7, 0));
+    cb = [gi(b, 0, 0), nb1, nb2, nb3];
+    csh = [gi(b, 4, 0), nb5, nb6, nb7];
+    (s7, nz7, t1) = emit_cd4(s6, nz6, a_lo, b_lo);
+    (s8, nz8, t2) = emit_cd4(s7, nz7, csh, a_hi);
+    (s9, nz9, t3) = emit_cd4(s8, nz8, b_hi, a_lo);
+    (s10, nz10, t4) = emit_cd4(s9, nz9, a_hi, cb);
+    lo = loop k {
+        initial .s = s10;
+        initial .xs: [int] = [];
+        while k < 4;
+        (s', v) = push_op(s, IR[#fsub], TY[#f64], gi(t1, k, 0), gi(t2, k, 0), 0, 0);
+        xs' = xs.push(v);
+    };
+    hi = loop k {
+        initial .s = lo.s;
+        initial .xs = lo.xs;
+        while k < 4;
+        (s', v) = push_op(s, IR[#fadd], TY[#f64], gi(t3, k, 0), gi(t4, k, 0), 0, 0);
+        xs' = xs.push(v);
+    };
+    (hi.s, nz10, hi.xs)
+}
+
+local emit_alg_unary(st0: EmitSt, idx: int, uop: int, a: int, d: int) -> EmitSt {
+    la = get_lanes(st0, a, d);
+    r = loop k {
+        initial .s = st0;
+        initial .nz = -1;
+        initial .out: [int] = [];
+        while k < d;
+        ak = gi(la, k, 0);
+        if uop == 1 && k == 0 {
+            out' = out.push(ak);
+        } else {
+            (s', nz', nv) = emit_fneg(s, nz, ak);
+            out' = out.push(nv);
+        };
+    };
+    put_lanes(r.s with { n_ops = r.s.n_ops + 1 }, idx, r.out)
+}
+
+local emit_alg_binary(
+    st0: EmitSt,
+    f: IrFunc,
+    sy: HsAlgSyms,
+    idx: int,
+    bop: int,
+    a: int,
+    b: int,
+    d: int,
+) -> EmitSt {
+    la = get_lanes(st0, a, d);
+    (s_fin, out) = if bop == 0 || bop == 1 {
+        lb = get_lanes(st0, b, d);
+        fop = if bop == 0 then IR[#fadd] else IR[#fsub];
+        r = loop k {
+            initial .s = st0;
+            initial .xs: [int] = [];
+            while k < d;
+            (s', v) = push_op(s, fop, TY[#f64], gi(la, k, 0), gi(lb, k, 0), 0, 0);
+            xs' = xs.push(v);
+        };
+        (r.s, r.xs)
+    } else if bop == 2 {
+        (s1, sf) = emit_word_to_f64(st0, f, sy, b);
+        r = loop k {
+            initial .s = s1;
+            initial .xs: [int] = [];
+            while k < d;
+            (s', v) = push_op(s, IR[#fmul], TY[#f64], gi(la, k, 0), sf, 0, 0);
+            xs' = xs.push(v);
+        };
+        (r.s, r.xs)
+    } else {
+        lb = get_lanes(st0, b, d);
+        if d == 2 {
+            (s1, o0, o1) = emit_cd2(st0, gi(la, 0, 0), gi(la, 1, 0), gi(lb, 0, 0), gi(lb, 1, 0));
+            (s1, [o0, o1])
+        } else if d == 4 {
+            (s1, _, os) = emit_cd4(st0, -1, la, lb);
+            (s1, os)
+        } else {
+            (s1, _, os) = emit_cd8(st0, -1, la, lb);
+            (s1, os)
+        }
+    };
+    put_lanes(s_fin with { n_ops = s_fin.n_ops + 1 }, idx, out)
+}
+
+local emit_norm_sq(st0: EmitSt, idx: int, a: int, d: int) -> EmitSt {
+    la = get_lanes(st0, a, d);
+    x0 = gi(la, 0, 0);
+    (s1, acc0) = push_op(st0, IR[#fmul], TY[#f64], x0, x0, 0, 0);
+    r = loop k {
+        initial .s = s1;
+        initial .acc = acc0;
+        while k + 1 < d;
+        xk = gi(la, k + 1, 0);
+        (sa, sq) = push_op(s, IR[#fmul], TY[#f64], xk, xk, 0, 0);
+        (s', acc') = push_op(sa, IR[#fadd], TY[#f64], acc, sq, 0, 0);
+    };
+    r.s with { vm = si(r.s.vm, idx, r.acc), n_projs = r.s.n_projs + 1 }
+}
+
+local emit_alg_eq(st0: EmitSt, idx: int, a: int, b: int, d: int) -> EmitSt = if a == b {
+    (s1, one) = push_op(st0, IR[#const_i64], TY[#i64], 0, 0, 0, 1);
+    s1 with { vm = si(s1.vm, idx, one), n_projs = s1.n_projs + 1 }
+} else {
+    (la, lb) = (get_lanes(st0, a, d), get_lanes(st0, b, d));
+    (s1, c0) = push_op(st0, IR[#fcmp], TY[#i64], gi(la, 0, 0), gi(lb, 0, 0), CC_E, 0);
+    r = loop k {
+        initial .s = s1;
+        initial .acc = c0;
+        while k + 1 < d;
+        (sa, ck) = push_op(s, IR[#fcmp], TY[#i64], gi(la, k + 1, 0), gi(lb, k + 1, 0), CC_E, 0);
+        (s', acc') = push_op(sa, IR[#and], TY[#i64], acc, ck, 0, 0);
+    };
+    r.s with { vm = si(r.s.vm, idx, r.acc), n_projs = r.s.n_projs + 1 }
+};
+
+local emit_jmp_inst(st0: EmitSt, f: IrFunc, pl: HsAlgPlan, idx: int) -> EmitSt {
+    (tgt, ps, pln) = (gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+    start = st0.pd_old.len;
+    r = loop c {
+        initial .pdo = st0.pd_old;
+        initial .pdl = st0.pd_lane;
+        initial .srcs = st0.out.phi_srcs;
+        while c < pln;
+        (dst, src) = (gi(f.phi_dsts, ps + c, 0), gi(f.phi_srcs, ps + c, 0));
+        if gi(pl.kind, dst, HS_NONE) == HS_PHI {
+            d = gi(pl.dim, dst, 0);
+            inner = loop k {
+                initial .o = pdo;
+                initial .l = pdl;
+                initial .s = srcs;
+                while k < d;
+                o*.push(dst);
+                l*.push(k);
+                s*.push(gi(st0.lanes, src * 8 + k, 0));
+            };
+            (pdo', pdl', srcs') = (inner.o, inner.l, inner.s);
+        } else {
+            pdo*.push(dst);
+            pdl*.push(-1);
+            srcs*.push(gi(st0.vm, src, 0));
+        };
+    };
+    s1 = st0 with { pd_old = r.pdo, pd_lane = r.pdl, out = st0.out with { phi_srcs = r.srcs } };
+    (s2, jv) = push_op(s1, IR[#jmp], TY[#i64], tgt, start, r.pdo.len - start, 0);
+    s2 with { vm = si(s2.vm, idx, jv) }
+}
+
+local emit_remap_keep(st0: EmitSt, f: IrFunc, idx: int) -> EmitSt {
+    nv = st0.out.ops.len;
+    st0 with {
+        out = ir_remap_inst(f, idx, st0.vm, 0, f.num_blocks, false, st0.out),
+        vm = si(st0.vm, idx, nv),
+    }
+}
+
+local emit_ctor_lanes(
+    st0: EmitSt,
+    f: IrFunc,
+    sy: HsAlgSyms,
+    ci: HsCtorInfo,
+    pl: HsAlgPlan,
+    own: int,
+) -> EmitSt {
+    d = gi(pl.dim, own, 0);
+    r = loop k {
+        initial .s = st0;
+        initial .vs: [int] = [];
+        while k < d;
+        sti = gi(ci.c_slots, own * 8 + k, -1);
+        val = gi(f.a1, sti, 0);
+        (s', fv) = if gi(f.ops, sti, -1) == IR[#store_f64] { (s, gi(s.vm, val, 0)) } else {
+            emit_word_to_f64(s, f, sy, val)
+        };
+        vs' = vs.push(fv);
+    };
+    put_lanes(r.s, own, r.vs)
+}
+
+local emit_call_or_keep(st0: EmitSt, f: IrFunc, sy: HsAlgSyms, pl: HsAlgPlan, idx: int) -> EmitSt {
+    (u0, u2) = (gi(f.a0, idx, -1), gi(f.a2, idx, 0));
+    a0 = if u2 >= 1 then carg(f, idx, 0) else -1;
+    if a0 < 0 || gi(pl.kind, a0, HS_NONE) == HS_NONE { emit_remap_keep(st0, f, idx) } else if u0 == sy.s_re
+        && u2 == 1 {
+        st0 with { vm = si(st0.vm, idx, gi(st0.lanes, a0 * 8, 0)), n_projs = st0.n_projs + 1 }
+    } else if u0 == sy.s_im && u2 == 1 {
+        st0 with { vm = si(st0.vm, idx, gi(st0.lanes, a0 * 8 + 1, 0)), n_projs = st0.n_projs + 1 }
+    } else if u0 == sy.s_nsq && u2 == 1 { emit_norm_sq(st0, idx, a0, gi(pl.dim, a0, 0)) } else if u0
+        == sy.s_eq
+        && u2 == 2
+        && gi(pl.kind, carg(f, idx, 1), HS_NONE) != HS_NONE {
+        emit_alg_eq(st0, idx, a0, carg(f, idx, 1), gi(pl.dim, a0, 0))
+    } else if (u0 == sy.s_dup || u0 == sy.s_drp) && u2 == 1 { st0 with { n_rc = st0.n_rc + 1 } } else {
+        emit_remap_keep(st0, f, idx)
+    }
+}
+
+local emit_inst(st0: EmitSt, f: IrFunc, sy: HsAlgSyms, ci: HsCtorInfo, pl: HsAlgPlan, idx: int) -> EmitSt {
+    ki = gi(pl.kind, idx, HS_NONE);
+    own = gi(ci.st_owner, idx, -1);
+    if ki == HS_CTOR { st0 with { n_boxes = st0.n_boxes + 1 } } else if own >= 0
+        && gi(pl.kind, own, HS_NONE) == HS_CTOR {
+        if idx == gi(ci.c_max_st, own, -1) then emit_ctor_lanes(st0, f, sy, ci, pl, own) else st0
+    } else if ki == HS_PHI {
+        d = gi(pl.dim, idx, 0);
+        r = loop k {
+            initial .s = st0;
+            initial .vs: [int] = [];
+            while k < d;
+            (s', bp) = push_op(s, IR[#block_param], TY[#f64], 0, 0, 0, 0);
+            vs' = vs.push(bp);
+        };
+        put_lanes(r.s, idx, r.vs)
+    } else if ki == HS_UNARY {
+        emit_alg_unary(st0, idx, gi(pl.subop, idx, 0), carg(f, idx, 1), gi(pl.dim, idx, 0))
+    } else if ki == HS_BINARY {
+        emit_alg_binary(
+            st0,
+            f,
+            sy,
+            idx,
+            gi(pl.subop, idx, 0),
+            carg(f, idx, 1),
+            carg(f, idx, 2),
+            gi(pl.dim, idx, 0),
+        )
+    } else {
+        op = gi(f.ops, idx, -1);
+        if op == IR[#call] { emit_call_or_keep(st0, f, sy, pl, idx) } else if op == IR[#jmp] {
+            emit_jmp_inst(st0, f, pl, idx)
+        } else { emit_remap_keep(st0, f, idx) }
+    }
+}
+
+/// Rewrites [f] according to closed non-escaping Hurwitz plan [pl], failing closed on `ir_validate`.
+hs_rewrite_hurwitz(f: IrFunc, sy: HsAlgSyms, ci: HsCtorInfo, pl: HsAlgPlan) -> (
+    IrFunc,
+    HurwitzScalarizeStats,
+) {
+    n = f.ops.len;
+    init = EmitSt(
+        out: ir_empty_like(f),
+        vm: fill_ints(n, -1),
+        lanes: fill_ints(n * 8, -1),
+        pd_old: [],
+        pd_lane: [],
+        n_boxes: 0,
+        n_ops: 0,
+        n_projs: 0,
+        n_rc: 0,
+    );
+    fin = loop b {
+        initial .st = init;
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), st.out.ops.len);
+        s1 = loop k {
+            initial .cur = st;
+            while k < bl;
+            cur' = emit_inst(cur, f, sy, ci, pl, bs + k);
+        }.cur;
+        o1 = s1.out with {
+            num_blocks = s1.out.num_blocks + 1,
+            block_start = s1.out.block_start.push(ns),
+            block_len = s1.out.block_len.push(s1.out.ops.len - ns),
+        };
+        st' = s1 with { out = o1 };
+    }.st;
+    pd = for m in 0..<fin.pd_old.len {
+        (old_v, ln) = (gi(fin.pd_old, m, 0), gi(fin.pd_lane, m, -1));
+        if ln < 0 then gi(fin.vm, old_v, 0) else gi(fin.lanes, old_v * 8 + ln, 0)
+    };
+    cand = fin.out with { phi_dsts = pd };
+    if ir_validate(cand) is [int] {
+        (cand, hs_mk_st(fin.n_boxes, fin.n_ops, fin.n_projs, fin.n_rc, 0))
+    } else { (f, hs_mk_st(0, 0, 0, 0, 0)) }
+}
