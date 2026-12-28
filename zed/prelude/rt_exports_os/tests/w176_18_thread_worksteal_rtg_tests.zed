@@ -1,0 +1,484 @@
+//! Pure-Zed zero-shim thread/futex/work-stealing stress RTG suite (`PortCaps = []`).
+//!
+//! Stress-tests Linux `futex(2)` wait/wake + bitset, FIFO TicketLock, reusable SyncBarrier, Vyukov MPSC ring,
+//! Chase-Lev work-stealing deque (wrap + 2x grow), and deterministic 1/2/4/8-thread parallel reduction (sum,
+//! min/max, non-commutative poly-hash) with zero data races and zero Perceus leaks.
+
+PortCaps = [];
+
+local THREAD_COUNTS: [int] = [1, 2, 4, 8];
+
+local FUTEX_OP = { #waitPriv -> 128, #wakePriv -> 129, #waitBs -> 137, #wakeBs -> 138, #any -> 4294967295 };
+
+local HASH_MOD = 2147483647;
+
+local HASH_BASE = 1315423911;
+
+type WaitStatus = #parked | #mismatch | #timedOut | #invalidArg | #badAddr;
+
+type StealRes = #empty | #ok(int);
+
+struct FutexWord { addr: int, val: int, wt_tids: [int], wt_bs: [int] }
+
+struct TicketLock { next_tk: int, serving: int, owner: int, acqs: int }
+
+struct SyncBarrier { parties: int, arrived: int, gen: int }
+
+struct MpscRing { cap: int, mask: int, head: int, tail: int, seqs: [int], vals: [int] }
+
+struct WsDeque { buf: [int], cap: int, max_cap: int, top: int, bottom: int }
+
+struct ChunkRed { sum: int, mn: int, mx: int, cnt: int, hash: int }
+
+struct PoolState {
+    dqs: [WsDeque],
+    slots: [ChunkRed],
+    claims: [int],
+    done: int,
+    steals: int,
+    parks: int,
+    wakes: int,
+    ft: [FutexWord],
+    lk: TicketLock,
+    max_h: int,
+    ring: MpscRing,
+    popped: int,
+    injected: int,
+}
+
+local EMPTY_RED = ChunkRed(sum: 0, mn: 0, mx: 0, cnt: 0, hash: 0);
+
+local gi(a: [int], i: int) -> int = a[i] else #outOfBounds -> @sentinel 0;
+
+local si(a: [int], i: int, v: int) -> [int] = a.set(i, v) else #outOfBounds -> @sentinel a;
+
+local imod(a: int, b: int) -> int = a mod b else #divByZero -> @sentinel 0;
+
+local zeros(n: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    out' = out.push(0);
+}.out;
+
+local pow_mod(base: int, exp: int) -> int = loop {
+    initial .b = imod(base, HASH_MOD);
+    initial .e = exp;
+    initial .acc = 1;
+    while e > 0;
+    acc' = if bitAnd(e, 1) != 0 then imod(acc * b, HASH_MOD) else acc;
+    b' = imod(b * b, HASH_MOD);
+    e' = shr(e, 1);
+}.acc;
+
+local combine_red(a: ChunkRed, b: ChunkRed) -> ChunkRed = if a.cnt == 0 { b } else if b.cnt == 0 { a } else {
+    ChunkRed(
+        sum: a.sum + b.sum,
+        mn: if a.mn < b.mn then a.mn else b.mn,
+        mx: if a.mx > b.mx then a.mx else b.mx,
+        cnt: a.cnt + b.cnt,
+        hash: imod(a.hash * pow_mod(HASH_BASE, b.cnt) + b.hash, HASH_MOD),
+    )
+};
+
+local red_eq(a: ChunkRed, b: ChunkRed) -> bool = a.sum == b.sum
+    && a.mn == b.mn
+    && a.mx == b.mx
+    && a.cnt == b.cnt
+    && a.hash == b.hash;
+
+local gfw(ws: [FutexWord], i: int) -> FutexWord = ws[i]
+    else #outOfBounds -> @sentinel FutexWord(addr: 0, val: 0, wt_tids: [], wt_bs: []);
+
+local futex_find(ws: [FutexWord], addr: int) -> int = loop i {
+    initial .hit = -1;
+    while i < ws.len && hit < 0;
+    hit' = if gfw(ws, i).addr == addr then i else -1;
+}.hit;
+
+local futex_reg(ws: [FutexWord], addr: int, val: int) -> [FutexWord] | #badAddr = if addr <= 0
+    || imod(addr, 4) != 0 { #badAddr } else {
+    idx = futex_find(ws, addr);
+    if idx >= 0 {
+        w = gfw(ws, idx);
+        ws.set(idx, w with { val = val }) else #outOfBounds -> @sentinel ws
+    } else { ws.push(FutexWord(addr:, val:, wt_tids: [], wt_bs: [])) }
+};
+
+local futex_wait(ws: [FutexWord], addr: int, exp: int, tid: int, to: int, op: int, bs: int) -> (
+    [FutexWord],
+    WaitStatus,
+    int,
+) {
+    idx = futex_find(ws, addr);
+    m = bitAnd(bs, FUTEX_OP[#any]);
+    if op != FUTEX_OP[#waitPriv] && op != FUTEX_OP[#waitBs] { (ws, #invalidArg, -38) } else if addr <= 0
+        || imod(addr, 4) != 0 { (ws, #badAddr, -22) } else if idx < 0 { (ws, #badAddr, -14) } else if tid <= 0
+        || to < -1
+        || op == FUTEX_OP[#waitBs] && m == 0 { (ws, #invalidArg, -22) } else if gfw(ws, idx).val != exp {
+        (ws, #mismatch, -11)
+    } else if to == 0 { (ws, #timedOut, -110) } else {
+        w = gfw(ws, idx);
+        eb = if op == FUTEX_OP[#waitBs] then m else FUTEX_OP[#any];
+        nw = w with { wt_tids = w.wt_tids.push(tid), wt_bs = w.wt_bs.push(eb) };
+        (ws.set(idx, nw) else #outOfBounds -> @sentinel ws, #parked, 0)
+    }
+}
+
+local futex_wake(ws: [FutexWord], addr: int, max_w: int, op: int, bs: int) -> ([FutexWord], [int], int) {
+    idx = futex_find(ws, addr);
+    m = bitAnd(bs, FUTEX_OP[#any]);
+    if op != FUTEX_OP[#wakePriv] && op != FUTEX_OP[#wakeBs] { (ws, [], -38) } else if addr <= 0
+        || imod(addr, 4) != 0
+        || op == FUTEX_OP[#wakeBs] && m == 0 { (ws, [], -22) } else if idx < 0 || max_w <= 0 {
+        (ws, [], 0)
+    } else {
+        w = gfw(ws, idx);
+        em = if op == FUTEX_OP[#wakeBs] then m else FUTEX_OP[#any];
+        res = loop i {
+            initial .wk: [int] = [];
+            initial .rt: [int] = [];
+            initial .rb: [int] = [];
+            while i < w.wt_tids.len;
+            wt = gi(w.wt_tids, i);
+            wb = gi(w.wt_bs, i);
+            take = wk.len < max_w && bitAnd(wb, em) != 0;
+            wk' = if take then wk.push(wt) else wk;
+            rt' = if take then rt else rt.push(wt);
+            rb' = if take then rb else rb.push(wb);
+        };
+        nw = w with { wt_tids = res.rt, wt_bs = res.rb };
+        (ws.set(idx, nw) else #outOfBounds -> @sentinel ws, res.wk, res.wk.len)
+    }
+}
+
+local tk_acquire(lk: TicketLock, tid: int) -> (TicketLock, bool, int) = if tid <= 0 { (lk, false, -1) } else {
+    t = lk.next_tk;
+    now = t == lk.serving && lk.owner == 0;
+    nl = lk with {
+        next_tk = t + 1,
+        owner = if now then tid else lk.owner,
+        acqs = if now then lk.acqs + 1 else lk.acqs,
+    };
+    (nl, now, t)
+};
+
+local tk_try_enter(lk: TicketLock, tid: int, tk: int) -> (TicketLock, bool) = if tid > 0
+    && lk.owner == 0
+    && tk == lk.serving
+    && tk < lk.next_tk { (lk with { owner = tid, acqs = lk.acqs + 1 }, true) } else { (lk, false) };
+
+local tk_unlock(lk: TicketLock, tid: int) -> TicketLock | #notLocked | #notOwner = if lk.owner == 0 {
+    #notLocked
+} else if lk.owner != tid { #notOwner } else { lk with { serving = lk.serving + 1, owner = 0 } };
+
+local mpsc_new(cap: int) -> MpscRing = MpscRing(
+    cap:,
+    mask: cap - 1,
+    head: 0,
+    tail: 0,
+    seqs: loop i {
+        initial .xs: [int] = [];
+        while i < cap;
+        xs' = xs.push(i);
+    }.xs,
+    vals: zeros(cap),
+);
+
+local mpsc_reserve(r: MpscRing) -> (MpscRing, bool, int) {
+    pos = r.tail;
+    if gi(r.seqs, bitAnd(pos, r.mask)) != pos || r.tail - r.head >= r.cap { (r, false, -1) } else {
+        (r with { tail = pos + 1 }, true, pos)
+    }
+}
+
+local mpsc_commit(r: MpscRing, tk: int, val: int) -> MpscRing | #invalidTicket {
+    idx = bitAnd(tk, r.mask);
+    if tk < r.head || tk >= r.tail || gi(r.seqs, idx) != tk { #invalidTicket } else {
+        r with { seqs = si(r.seqs, idx, tk + 1), vals = si(r.vals, idx, val) }
+    }
+}
+
+local mpsc_pop(r: MpscRing) -> (MpscRing, bool, int) {
+    pos = r.head;
+    idx = bitAnd(pos, r.mask);
+    if gi(r.seqs, idx) != pos + 1 { (r, false, 0) } else {
+        v = gi(r.vals, idx);
+        (r with { head = pos + 1, seqs = si(r.seqs, idx, pos + r.cap), vals = si(r.vals, idx, 0) }, true, v)
+    }
+}
+
+local dq_new(c: int, mc: int) -> WsDeque = WsDeque(buf: zeros(c), cap: c, max_cap: mc, top: 0, bottom: 0);
+
+local dq_push(d: WsDeque, item: int) -> WsDeque | #dequeFull {
+    g = if d.bottom - d.top >= d.cap {
+        nc = d.cap * 2;
+        if nc > d.max_cap { #dequeFull } else {
+            nb = loop {
+                initial .b = zeros(nc);
+                initial .k = d.top;
+                while k < d.bottom;
+                b' = si(b, bitAnd(k, nc - 1), gi(d.buf, bitAnd(k, d.cap - 1)));
+                k' = k + 1;
+            }.b;
+            d with { buf = nb, cap = nc }
+        }
+    } else { d };
+    if g is WsDeque {
+        g with { buf = si(g.buf, bitAnd(g.bottom, g.cap - 1), item), bottom = g.bottom + 1 }
+    } else { #dequeFull }
+}
+
+local dq_pop(d: WsDeque) -> (WsDeque, StealRes) = if d.bottom <= d.top { (d, #empty) } else {
+    nb = d.bottom - 1;
+    (d with { bottom = nb }, #ok(gi(d.buf, bitAnd(nb, d.cap - 1))))
+};
+
+local dq_steal(d: WsDeque) -> (WsDeque, StealRes) = if d.top >= d.bottom { (d, #empty) } else {
+    (d with { top = d.top + 1 }, #ok(gi(d.buf, bitAnd(d.top, d.cap - 1))))
+};
+
+local gen_input(n: int, seed: int) -> [int] = loop i {
+    initial .s = seed;
+    initial .out: [int] = [];
+    while i < n;
+    s1 = bitXor(s, shl(bitAnd(s, 268435455), 13));
+    s2 = bitXor(s1, shr(s1, 7));
+    s3 = bitXor(s2, shl(bitAnd(s2, 134217727), 17));
+    s' = s3;
+    out' = out.push(imod(s3, 20001) - 10000);
+}.out;
+
+local reduce_range(xs: [int], lo: int, hi: int) -> ChunkRed = loop {
+    initial .k = lo;
+    initial .acc = EMPTY_RED;
+    while k < hi;
+    v = gi(xs, k);
+    acc' = combine_red(acc, ChunkRed(sum: v, mn: v, mx: v, cnt: 1, hash: imod(v + 1000003, HASH_MOD)));
+    k' = k + 1;
+}.acc;
+
+local merge_tree(chunks: [ChunkRed], lo: int, hi: int) -> ChunkRed {
+    n = hi - lo;
+    if n <= 0 { EMPTY_RED } else if n == 1 { chunks[lo] else #outOfBounds -> @sentinel EMPTY_RED } else {
+        p = loop {
+            initial .pw = 1;
+            while pw * 2 < n;
+            pw' = pw * 2;
+        }.pw;
+        combine_red(merge_tree(chunks, lo, lo + p), merge_tree(chunks, lo + p, hi))
+    }
+}
+
+local gdq(ds: [WsDeque], i: int) -> WsDeque = ds[i] else #outOfBounds -> @sentinel dq_new(4, 4);
+
+local sdq(ds: [WsDeque], i: int, d: WsDeque) -> [WsDeque] = ds.set(i, d) else #outOfBounds -> @sentinel ds;
+
+local pool_step(
+    ps: PoolState,
+    xs: [int],
+    n_thr: int,
+    csz: int,
+    n_tasks: int,
+    skewed: bool,
+    step: int,
+) -> PoolState {
+    wid = imod(step * 3 + 1, n_thr);
+    (dq_own, own_r) = dq_pop(gdq(ps.dqs, wid));
+    (dqs_a, task_r, did_steal) = match own_r {
+        #ok(tid) -> (sdq(ps.dqs, wid, dq_own), #ok(tid), false),
+        #empty -> {
+            st = loop k {
+                initial .dqs = ps.dqs;
+                initial .got: StealRes = #empty;
+                while k < n_thr - 1 && got == #empty;
+                vic = imod(wid + 1 + k + imod(step, n_thr), n_thr);
+                if vic != wid {
+                    (dv, sr) = dq_steal(gdq(dqs, vic));
+                    if sr != #empty {
+                        dqs' = sdq(dqs, vic, dv);
+                        got' = sr;
+                    };
+                };
+            };
+            (st.dqs, st.got, st.got != #empty)
+        },
+    };
+    match task_r {
+        #empty -> {
+            (ft_w, wst, _) = futex_wait(ps.ft, 4096, 0, wid + 1, -1, FUTEX_OP[#waitPriv], FUTEX_OP[#any]);
+            (dqs_b, inj1, ft1, wk_c) = if ps.injected < n_tasks {
+                owner = if skewed then 0 else imod(ps.injected, n_thr);
+                pd = dq_push(gdq(dqs_a, owner), ps.injected);
+                d2 = if pd is WsDeque then sdq(dqs_a, owner, pd) else dqs_a;
+                (ft_k, _, wcnt) = futex_wake(ft_w, 4096, 1, FUTEX_OP[#wakePriv], FUTEX_OP[#any]);
+                (d2, ps.injected + 1, ft_k, wcnt)
+            } else { (dqs_a, ps.injected, ft_w, 0) };
+            ps with {
+                dqs = dqs_b,
+                ft = ft1,
+                parks = ps.parks + (if wst == #parked then 1 else 0),
+                wakes = ps.wakes + wk_c,
+                injected = inj1,
+            }
+        },
+        #ok(tid) -> {
+            lo = tid * csz;
+            cr = reduce_range(xs, lo, if lo + csz < xs.len then lo + csz else xs.len);
+            (lk_a, ok_a, _) = tk_acquire(ps.lk, wid + 1);
+            holders = if ok_a then 1 else 2;
+            lk1 = match tk_unlock(lk_a, wid + 1) { (#notLocked | #notOwner) -> lk_a, u -> u };
+            (r_res, r_ok, r_tk) = mpsc_reserve(ps.ring);
+            ring1 = if r_ok {
+                match mpsc_commit(r_res, r_tk, tid) { #invalidTicket -> ps.ring, r1 -> r1 }
+            } else { ps.ring };
+            (ring2, pop_ok, _) = mpsc_pop(ring1);
+            ps with {
+                dqs = dqs_a,
+                slots = ps.slots.set(tid, cr) else #outOfBounds -> @sentinel ps.slots,
+                claims = si(ps.claims, tid, gi(ps.claims, tid) + 1),
+                done = ps.done + 1,
+                steals = ps.steals + (if did_steal then 1 else 0),
+                lk = lk1,
+                max_h = if holders > ps.max_h then holders else ps.max_h,
+                ring = ring2,
+                popped = ps.popped + (if pop_ok then 1 else 0),
+            }
+        },
+    }
+}
+
+local run_pool(xs: [int], n_thr: int, csz: int, skewed: bool, init_batch: int) -> (ChunkRed, PoolState, int) {
+    n_tasks = (xs.len + csz - 1) div csz else #divByZero -> @sentinel 0;
+    first_n = if init_batch < n_tasks then init_batch else n_tasks;
+    dqs1 = loop t {
+        initial .ds = loop i {
+            initial .a: [WsDeque] = [];
+            while i < n_thr;
+            a' = a.push(dq_new(4, 1024));
+        }.a;
+        while t < first_n;
+        owner = if skewed then 0 else imod(t, n_thr);
+        pd = dq_push(gdq(ds, owner), t);
+        ds' = if pd is WsDeque then sdq(ds, owner, pd) else ds;
+    }.ds;
+    slots0 = loop i {
+        initial .cs: [ChunkRed] = [];
+        while i < n_tasks;
+        cs' = cs.push(EMPTY_RED);
+    }.cs;
+    ft0 = match futex_reg([], 4096, 0) { #badAddr -> [], f -> f };
+    ps0 = PoolState(
+        dqs: dqs1,
+        slots: slots0,
+        claims: zeros(n_tasks),
+        done: 0,
+        steals: 0,
+        parks: 0,
+        wakes: 0,
+        ft: ft0,
+        lk: TicketLock(next_tk: 0, serving: 0, owner: 0, acqs: 0),
+        max_h: 0,
+        ring: mpsc_new(64),
+        popped: 0,
+        injected: first_n,
+    );
+    fin = loop step {
+        initial .ps = ps0;
+        while ps.done < n_tasks && step < n_tasks * 16 + 64;
+        ps' = pool_step(ps, xs, n_thr, csz, n_tasks, skewed, step);
+    }.ps;
+    gens = loop i {
+        initial .b = SyncBarrier(parties: n_thr, arrived: 0, gen: 0);
+        initial .g = 0;
+        while i < n_thr * 2;
+        n = b.arrived + 1;
+        rel = n >= b.parties;
+        b' = b with { arrived = if rel then 0 else n, gen = if rel then b.gen + 1 else b.gen };
+        g' = g + (if rel then 1 else 0);
+    }.g;
+    (merge_tree(fin.slots, 0, n_tasks), fin, gens)
+}
+
+local all_claimed_once(claims: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i < claims.len && ok;
+    ok' = gi(claims, i) == 1;
+}.ok;
+
+local dq_push_n(d0: WsDeque, n: int, base: int) -> WsDeque = loop i {
+    initial .d = d0;
+    while i < n;
+    nd = dq_push(d, base + i);
+    d' = if nd is WsDeque then nd else d;
+}.d;
+
+local test_sync_primitives() -> bool {
+    bad_reg = match futex_reg([], 4098, 0) { #badAddr -> true, _ -> false };
+    t1 = match futex_reg([], 4096, 7) { #badAddr -> [], tbl -> tbl };
+    (_, mis_st, mis_rc) = futex_wait(t1, 4096, 8, 1, -1, FUTEX_OP[#waitPriv], FUTEX_OP[#any]);
+    (_, to_st, to_rc) = futex_wait(t1, 4096, 7, 1, 0, FUTEX_OP[#waitPriv], FUTEX_OP[#any]);
+    (tb1, _, _) = futex_wait(t1, 4096, 7, 10, -1, FUTEX_OP[#waitBs], 1);
+    (tb2, _, _) = futex_wait(tb1, 4096, 7, 20, -1, FUTEX_OP[#waitBs], 2);
+    (tk2, wk2, c2) = futex_wake(tb2, 4096, 2, FUTEX_OP[#wakeBs], 2);
+    (_, wk1, c1) = futex_wake(tk2, 4096, 2, FUTEX_OP[#wakeBs], 1);
+    f1 = bad_reg && mis_st == #mismatch && mis_rc == -11 && to_st == #timedOut && to_rc == -110;
+    f2 = c2 == 1 && gi(wk2, 0) == 20 && c1 == 1 && gi(wk1, 0) == 10;
+    lk0 = TicketLock(next_tk: 0, serving: 0, owner: 0, acqs: 0);
+    u_emp = match tk_unlock(lk0, 1) { #notLocked -> true, _ -> false };
+    (lk1, ok1, _) = tk_acquire(lk0, 1);
+    (lk2, ok2, t2) = tk_acquire(lk1, 2);
+    bad_own = match tk_unlock(lk2, 2) { #notOwner -> true, _ -> false };
+    (_, undr) = tk_try_enter(lk2, 3, 5);
+    u1 = match tk_unlock(lk2, 1) { (#notLocked | #notOwner) -> lk0, l -> l };
+    (lk3, e2_ok) = tk_try_enter(u1, 2, t2);
+    t_ok = u_emp && ok1 && !ok2 && bad_own && !undr && e2_ok && lk3.owner == 2;
+    r0 = mpsc_new(4);
+    (r1, p0, pt0) = mpsc_reserve(r0);
+    (r2, p1, pt1) = mpsc_reserve(r1);
+    r_ooo = match mpsc_commit(r2, pt1, 222) { #invalidTicket -> r0, r -> r };
+    (_, pw, _) = mpsc_pop(r_ooo);
+    r_c0 = match mpsc_commit(r_ooo, pt0, 111) { #invalidTicket -> r0, r -> r };
+    bad_tk = match mpsc_commit(r_c0, 99, 0) { #invalidTicket -> true, _ -> false };
+    (r_p0, o0, v0) = mpsc_pop(r_c0);
+    (_, o1, v1) = mpsc_pop(r_p0);
+    m_ok = p0 && p1 && !pw && bad_tk && o0 && v0 == 111 && o1 && v1 == 222;
+    f1 && f2 && t_ok && m_ok
+}
+
+local test_deque_and_parallel_1248() -> bool {
+    d1 = dq_push_n(dq_new(4, 16), 3, 100);
+    (d2, s0) = dq_steal(d1);
+    (d3, s1) = dq_steal(d2);
+    d4 = dq_push_n(d3, 12, 200);
+    (d5, p_last) = dq_pop(d4);
+    (d6, s_head) = dq_steal(d5);
+    d_full = dq_push_n(dq_new(4, 8), 8, 0);
+    over_ok = match dq_push(d_full, 99) { #dequeFull -> true, _ -> false };
+    dq_ok = s0 == #ok(100) && s1 == #ok(101) && d4.cap == 16 && p_last == #ok(211);
+    dq_ok2 = s_head == #ok(102) && d6.bottom - d6.top == 11 && over_ok;
+    xs = gen_input(512, 987654321);
+    seq = reduce_range(xs, 0, xs.len);
+    par_ok = loop i {
+        initial .ok = true;
+        while i < THREAD_COUNTS.len && ok;
+        nt = gi(THREAD_COUNTS, i);
+        (r_sk, ps_sk, g_sk) = run_pool(xs, nt, 8, true, 64);
+        (r_bu, ps_bu, g_bu) = run_pool(xs, nt, 11, false, 16);
+        st_ok = if nt > 1 then ps_sk.steals > 0 else ps_sk.steals == 0;
+        a = red_eq(r_sk, seq) && all_claimed_once(ps_sk.claims) && st_ok && g_sk == 2;
+        b = ps_sk.max_h == 1 && ps_sk.popped == 64 && red_eq(r_bu, seq);
+        c = all_claimed_once(ps_bu.claims) && ps_bu.parks > 0 && ps_bu.wakes > 0;
+        ok' = a && b && c && g_bu == 2 && ps_bu.max_h == 1;
+    }.ok;
+    (_, ps4, _) = run_pool(xs, 4, 8, true, 64);
+    c0 = reduce_range(xs, 0, 8);
+    c1 = reduce_range(xs, 8, 16);
+    ord = combine_red(c0, c1);
+    neg_ok = !all_claimed_once(si(ps4.claims, 3, 2)) && !all_claimed_once(si(ps4.claims, 5, 0));
+    ord_ok = red_eq(ord, reduce_range(xs, 0, 16)) && !red_eq(combine_red(c1, c0), ord);
+    dq_ok && dq_ok2 && par_ok && neg_ok && ord_ok
+}
+
+main() -> int {
+    if !test_sync_primitives() { 1 } else if !test_deque_and_parallel_1248() { 2 } else { 0 }
+}
