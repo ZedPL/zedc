@@ -11,7 +11,7 @@
   between the inline x64 fast paths emitted by `zed/backend/x64_full/x64_cold_stubs.zed`
   (`fast_emit_rc_dup_inline`, `fast_emit_rc_drop_inline`, `lower_call_fast`) and the
   full C runtime Perceus reference-counting operations in
-  `zed/selfhost/stage1_driver/rt_shim.c` (`s1_rc_dup`, `s1_rc_drop`):
+  `retired C99 rt_shim.c` (`s1_rc_dup`, `s1_rc_drop`):
 
     Part 1 — 64-Bit Machine Words (`BitVec 64`), Perceus Header Constants & x64 RFLAGS
       - `RC_IMMORTAL` (`UINT64_MAX = 0xFFFFFFFFFFFFFFFF = -1`), `RC_UNIQUE`, `RC_STEP`,
@@ -532,7 +532,7 @@ def perceusDropZero (fuel : Nat) : DropZeroFn :=
         freedAddrs := p :: st.freedAddrs }
       perceusDropList fuel obj.children st1
 
-/-- Full runtime `s1_rc_dup(p)` matching `zed/selfhost/stage1_driver/rt_shim.c:831-836`. -/
+/-- Full runtime `s1_rc_dup(p)` matching `retired C99 rt_shim.c:831-836`. -/
 def rtRcDup (st : RtState) (p : BitVec 64) : RtState :=
   if p == 0 then
     st
@@ -546,7 +546,7 @@ def rtRcDup (st : RtState) (p : BitVec 64) : RtState :=
       else
         { stAud with heap := heapSet stAud.heap p (some { obj with rc := obj.rc + 1 }) }
 
-/-- Full runtime `s1_rc_drop(p)` matching `zed/selfhost/stage1_driver/rt_shim.c:1334-1344`. -/
+/-- Full runtime `s1_rc_drop(p)` matching `retired C99 rt_shim.c:1334-1344`. -/
 def rtRcDrop (dropZero : DropZeroFn) (st : RtState) (p : BitVec 64) : RtState :=
   if p == 0 then
     st

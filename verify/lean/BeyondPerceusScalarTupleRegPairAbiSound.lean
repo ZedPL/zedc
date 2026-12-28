@@ -64,7 +64,7 @@ def word0Kind : PairRcPolicy → WordKind
   | _       => .scalar
 
 /-- Per-word RC kind of word 1 (`rdx` / `S1Word.val`) under a `PairRcPolicy`,
-    matching `s1_pair_w1_is_rc` in `zed/selfhost/stage1_driver/rt_shim.c`. -/
+    matching `s1_pair_w1_is_rc` in `retired C99 rt_shim.c`. -/
 def word1Kind (pol : PairRcPolicy) (w0 : Int) : WordKind :=
   match pol with
   | .none        => .scalar

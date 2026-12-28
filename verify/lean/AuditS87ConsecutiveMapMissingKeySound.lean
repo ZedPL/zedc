@@ -7,7 +7,7 @@
   Grounded in:
     - zed/selfhost/stage1_driver/lower_display.zed (`finish_display_lit` -> `s1_map_mark_display(mp, 0)`)
     - zed/selfhost/stage1_driver/lower_surface.zed (`lower_map_index` -> `s1_map_index_get`, static `V | #notFound`)
-    - zed/selfhost/stage1_driver/rt_shim.c (`S1MapNode`, `s1_map_mark_display`, `s1_map_find_node`,
+    - retired C99 rt_shim.c (`S1MapNode`, `s1_map_mark_display`, `s1_map_find_node`,
       `s1_map_get`, `s1_map_index_get`)
     - zed/selfhost/stage1_driver/tests/audit_claude_s87_c56_c54_c57_codex_t12_rt_rtg_tests.zed (`test_s87_ir_and_runtime`)
 

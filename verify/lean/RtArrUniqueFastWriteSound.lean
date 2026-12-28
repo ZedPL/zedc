@@ -5,7 +5,7 @@
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler)
   Module: verify/lean/RtArrUniqueFastWriteSound.lean
   Mirrors:
-    - zed/selfhost/stage1_driver/rt_shim.c
+    - retired C99 rt_shim.c
         (`S1RcHdr`, `S1Arr`, `S1_KIND_ARR`, `S1_ARR_AUX_FLAT`, `S1_ARR_AUX_SHARED_COW`,
          `S1_ARR_META_FLAT`, `S1_RC_IMMORTAL`, `s1_is_unique`, `s1_arr_is_flat`,
          `s1_arr_elem_rc`, `s1_arr_flat_to_trie`, `s1_arr_at`, `s1_arr_get_checked`,

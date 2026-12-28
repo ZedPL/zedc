@@ -6,7 +6,7 @@
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler)
   Module: verify/lean/TaggedUnionRegUnboxSound.lean
   Mirrors:
-    - zed/selfhost/stage1_driver/rt_shim.c                  (`S1_KIND_PAIR`, `S1_PAIR_*`,
+    - retired C99 rt_shim.c                  (`S1_KIND_PAIR`, `S1_PAIR_*`,
                                                              `s1_box_pair_rc`, `s1_rc_drop`,
                                                              `s1_rc_drop_tagged`, `s1_tagged_is_rc`)
     - zed/selfhost/stage1_driver/rc_meta.zed                (`s1_tagged_rc_info`,

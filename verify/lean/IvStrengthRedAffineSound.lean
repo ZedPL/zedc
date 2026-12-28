@@ -10,7 +10,7 @@
         (`SK[#mul, #aff, #add_iv, #shl, #ptr_shl, #max_iv=2, #sh3=3]`,
          `RP[#max_phi=10, #max_li=12, #max_tot=14]`,
          `find_basic_ivs`, `collect_cands`, `emit_pre`, `rewrite_loop`)
-    - zed/selfhost/stage1_driver/rt_shim.c
+    - retired C99 rt_shim.c
         (`S1Arr`, `S1RcHdr`, `S1_RC_IMMORTAL`, flat 8-byte word array layout)
 
   Complete zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),

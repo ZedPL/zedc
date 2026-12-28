@@ -5,7 +5,7 @@
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler)
   Module: verify/lean/SlabFreelistSmallArrFastPathSound.lean
   Mirrors:
-    - zed/selfhost/stage1_driver/rt_shim.c:
+    - retired C99 rt_shim.c:
         * Node & buffer slab freelists (`S1_NODE_SLAB_CLASSES = 34`, `S1_NODE_SLAB_CAP = 1024`,
           `S1_BUF_SLAB_CLASSES = 12`, `S1_BUF_SLAB_MAX_CAP = 8192`, `g_s1_node_hot`,
           `g_s1_node_slab`, `g_s1_buf_hot`, `g_s1_buf_slab`, `s1_buf_slab_cap_ok`,

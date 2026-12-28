@@ -3,7 +3,7 @@
   (`w40_lean_stage1c34flaggedrangematchsound`).
 
   Mirrors:
-    - `zed/selfhost/stage1_driver/rt_shim.c`:
+    - `retired C99 rt_shim.c`:
       `S1_RANGE_OPEN_LO` (`1LL`), `S1_RANGE_OPEN_HI` (`2LL`),
       `S1_RANGE_TBL_FLAGGED` (`1ULL << 62`),
       `s1_bi_fits_i64`, `s1_int_in_ranges_flagged_impl`,
@@ -165,7 +165,7 @@ theorem limbsVal_ge_two_pow_64_of_len_ge_3 :
 theorem limb_base_sq_gt_two_pow_63 : LIMB_BASE * LIMB_BASE > TWO_POW_63_NAT := by
   decide
 
-/-- Model of heap-allocated `S1BigInt` from `zed/selfhost/stage1_driver/rt_shim.c`.
+/-- Model of heap-allocated `S1BigInt` from `retired C99 rt_shim.c`.
     `sign ∈ {-1, 0, 1}`; `limbs` is little-endian base `2^32`. -/
 structure S1BigInt where
   sign  : Int
@@ -621,7 +621,7 @@ theorem lowerAstRange_mem (ar : AstIntRange) (z : Int) :
     PART 4: FLAGGED `.rodata` TABLE BIT-LEVEL ENCODING (`rt_shim.c`)
     ============================================================================ -/
 
-/-- Exact 64-bit flag constants from `zed/selfhost/stage1_driver/rt_shim.c` lines 14781–14783. -/
+/-- Exact 64-bit flag constants from `retired C99 rt_shim.c` lines 14781–14783. -/
 def S1_RANGE_OPEN_LO : BitVec 64 := 1#64
 def S1_RANGE_OPEN_HI : BitVec 64 := 2#64
 def S1_RANGE_TBL_FLAGGED : BitVec 64 := 1#64 <<< 62

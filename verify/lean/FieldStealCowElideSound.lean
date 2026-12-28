@@ -553,7 +553,7 @@ info: 'ZedVerify.FieldStealCowElideSound.wellFormed_unique_child_of_unique_box' 
     ============================================================================ -/
 
 /-- Exact runtime semantics of ZedC's `s1_box_take_field(box_ptr, fpos)`
-    (`zed/selfhost/stage1_driver/rt_shim.c:975-1008`):
+    (`retired C99 rt_shim.c:975-1008`):
     - Requires `dstSlot` to be an empty target register (`slotGet env dstSlot = none`)
       distinct from `boxSlot` (`dstSlot ≠ boxSlot`), and `fpos` to hold an RC child
       pointer `some fp` inside boxed container `bp`.

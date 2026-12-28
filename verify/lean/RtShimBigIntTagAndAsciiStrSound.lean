@@ -3,7 +3,7 @@
   Slot Classification, C7 ASCII-Only O(1) String Indexing/Slicing Equivalence,
   and T12 Overflow-Safe Window Boundary Arithmetic.
 
-  Standalone zero-trust Lean 4 proofs mirroring `zed/selfhost/stage1_driver/rt_shim.c`
+  Standalone zero-trust Lean 4 proofs mirroring `retired C99 rt_shim.c`
   audit fixes C1, C2, C7, and T12.
 -/
 

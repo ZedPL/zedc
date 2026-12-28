@@ -20,7 +20,7 @@
     - `zed/selfhost/zedc_full/ws_eval_step.zed`
       (`EvalArgVal`, `EvState`, `invoke_func_decl`, `invoke_callable_val`,
        `invoke_user_call`, `invoke_resolved_call`)
-    - `zed/selfhost/stage1_driver/rt_shim.c`
+    - `retired C99 rt_shim.c`
       (`s1_map_set_impl`, `s1_map_remove`, `s1_map_keys_rec`, `s1_map_vals_rec`,
        `s1_f64_floor`, `s1_f64_ceil`, `s1_f64_round`, `s1_f64_bits_round_i64`)
     - `zed/selfhost/stage1_driver/lower_num_fast.zed`

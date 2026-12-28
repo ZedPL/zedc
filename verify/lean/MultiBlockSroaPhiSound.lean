@@ -19,7 +19,7 @@
          `rewrite_phi_sroa`, `sroa_run_phi_step`)
     - zed/selfhost/stage1_driver/ir_opt_sroa_rc.zed
         (`sroa_is_non_bi`, `find_slot_dups`, `check_slot_steal`,
-         `verify_drops`, `compute_eff_im`, `sroa_finish_rc`)
+         `sroa_verify_drops`, `compute_eff_im`, `sroa_finish_rc`)
     - zed/selfhost/opt/loop_record_sroa.zed
         (`plan_gamma_record_sroa`, `plan_theta_scalar_struct_sroa`)
 

@@ -4,7 +4,7 @@
   with Exact Tag-Conditioned Perceus RC Drop Preservation
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler)
   Mirrors:
-    - zed/selfhost/stage1_driver/rt_shim.c                  (`S1_KIND_PAIR`, `S1_PAIR_*`, `s1_box_pair_rc`,
+    - retired C99 rt_shim.c                  (`S1_KIND_PAIR`, `S1_PAIR_*`, `s1_box_pair_rc`,
                                                              `s1_box_pair_taglist`, `s1_rc_drop_tagged`,
                                                              `s1_rc_drop_taglist`, `s1_tagged_is_rc`)
     - zed/selfhost/stage1_driver/rc_meta.zed                (`RC_KIND`, `RC_ENC`, `s1_tagged_rc_info`,

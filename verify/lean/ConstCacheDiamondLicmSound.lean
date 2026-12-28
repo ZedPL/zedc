@@ -14,7 +14,7 @@
     - `zed/selfhost/stage1_driver/lower_ret.zed`
         (`is_cacheable_const_getter`, `emit_const_cache_prologue`,
          `emit_cached_const_return_em`)
-    - `zed/selfhost/stage1_driver/rt_shim.c`
+    - `retired C99 rt_shim.c`
         (`S1_RC_IMMORTAL`, `s1_const_is_immortal_leaf`, `s1_const_cache_get`,
          `s1_const_cache_put`, `s1_rc_dup`, `s1_rc_drop`)
 

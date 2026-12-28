@@ -18,7 +18,7 @@
         (`peel_f64_bits_src`)
     - zed/selfhost/stage1_driver/lower_loop_fast.zed
         (counted induction loops with unboxed `#int`/`#f64` accumulators)
-    - zed/selfhost/stage1_driver/rt_shim.c
+    - retired C99 rt_shim.c
         (`S1Arr`, `S1_KIND_ARR`, `S1_ARR_AUX_FLAT`, `S1_ARR_META_FLAT = 16384`,
          `S1_ARR_AUX_SHARED_COW`, `s1_arr_get_checked`, `s1_arr_set_checked_rc`)
 

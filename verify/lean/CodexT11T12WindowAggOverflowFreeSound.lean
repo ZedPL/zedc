@@ -3,7 +3,7 @@
   & O(B log B) Permutation-Invariant Bucket Aggregation
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler)
   Module: verify/lean/CodexT11T12WindowAggOverflowFreeSound.lean
-  Source Reference: zed/selfhost/stage1_driver/rt_shim.c
+  Source Reference: retired C99 rt_shim.c
     (`s1_win_floor_rem_u64`, `s1_win_clamp_i64`, `s1_win_bounds_clipped`,
      `s1_arr_window_late`, `s1_arr_sliding_window_step`,
      `s1_window_bucket_add_rc`, `s1_win_buckets_sort`, `s1_window_buckets_finish`)

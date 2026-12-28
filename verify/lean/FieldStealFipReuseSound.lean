@@ -6,7 +6,7 @@
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler)
   Module: verify/lean/FieldStealFipReuseSound.lean
   Mirrors:
-    - zed/selfhost/stage1_driver/rt_shim.c (`s1_box_take_field`, `s1_rc_dup`,
+    - retired C99 rt_shim.c (`s1_box_take_field`, `s1_rc_dup`,
       `s1_rc_drop`, `S1_KIND_BOX`, `S1_KIND_BOX_BIG`, `S1_KIND_PAIR`)
     - zed/selfhost/stage1_driver/ir_opt_field_steal.zed (`optimize_field_steal_fn`)
     - zed/selfhost/stage1_driver/ir_opt_fip_reuse.zed (`optimize_fip_reuse_fn`,

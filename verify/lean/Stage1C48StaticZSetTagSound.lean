@@ -1222,7 +1222,7 @@ def heapRcOf (h : Heap) (a : Nat) : Option Nat :=
   | none => none
 
 /-- Legacy pointer-sniffing table `g_zset_tab` and `s1_zset_is_tracked(int64_t p)`
-    matching `zed/selfhost/stage1_driver/rt_shim.c:1016`. -/
+    matching `retired C99 rt_shim.c:1016`. -/
 def s1ZSetIsTracked (tab : List Nat) (w : Int) : Bool :=
   match w with
   | Int.ofNat n => tab.any (fun a => a == n)

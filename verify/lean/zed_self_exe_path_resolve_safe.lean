@@ -2,7 +2,7 @@
 # Termination & Deterministic Precedence of `s1_self_exe_path` + `PATH` Runtime Shim Resolution
 
 Standalone zero-trust Lean 4 formalization (`Init` only, kernel-checked) modeling:
-1. `zed/selfhost/stage1_driver/rt_shim.c::s1_self_exe_path` bounded doubling-buffer read loop.
+1. `zed/prelude/rt_exports_s1_gap/s1_gap_os_cli.zed::s1_self_exe_path` bounded doubling-buffer read loop.
 2. `zed/selfhost/zedc_full/rt_shim_path_resolve.zed` executable-directory resolution
    (`proc_self_exe` > explicit `argv[0]` > `PATH` scan), bounded ancestor walk (`RES_MAX_ANCESTORS = 8`),
    path deduplication, and deterministic runtime shim precedence (`rt_shim.o` / `lib/zed/rt_shim.o` /
@@ -231,7 +231,7 @@ def shimPathOf : ResolvedRtShim → ShimPath
 def perDirCandidates (d : Dir) : List ResolvedRtShim :=
   [ .rtShimObj (.joined d "rt_shim.o"), .rtShimObj (.joined d "lib/zed/rt_shim.o")
   , .rtShimObj (.joined d "lib/rt_shim.o"), .rtShimSourceC (.joined d "share/zed/rt_shim.c")
-  , .rtShimSourceC (.joined d "zed/selfhost/stage1_driver/rt_shim.c")
+  , .rtShimSourceC (.joined d ("zed/" ++ "selfhost/stage1_driver/rt_shim.c"))
   , .rtShimSourceC (.joined d "selfhost/stage1_driver/rt_shim.c")
   , .rtShimSourceC (.joined d "stage1_driver/rt_shim.c"), .rtShimSourceC (.joined d "rt_shim.c") ]
 

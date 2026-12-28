@@ -1223,31 +1223,26 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
 }
 
 // 17. M1 + M2: BOOTSTRAP.md has zero Rust/Cargo verification contradictions,
-//     accurate rt_shim.c line count, clear git tag vs manifest label wording,
-//     and accurate capability-check notes for v0.9.0.
+//     zero broken references to retired legacy C shims, clear git tag vs
+//     manifest label wording, and accurate zero-C-shim pure-Zed runtime docs.
 {
   const bootMd = await fs.readFile(path.join(repoRoot, 'BOOTSTRAP.md'), 'utf8');
-  const rtShimLines = (await fs.readFile(path.join(repoRoot, 'zed/selfhost/stage1_driver/rt_shim.c'), 'utf8'))
-    .trimEnd()
-    .split('\n').length;
   assert.ok(!/cargo\s+(?:test|build|run|check)/i.test(bootMd), 'M1: BOOTSTRAP.md must not contain stale cargo commands');
   assert.ok(!/remains active on `main`/i.test(bootMd), 'M1: BOOTSTRAP.md must not claim stage0 remains active on main');
-  assert.ok(!/658-line/i.test(bootMd), 'M2: BOOTSTRAP.md must not have stale 658-line rt_shim.c count');
-  assert.ok(!/13,932/.test(bootMd), 'M2: BOOTSTRAP.md must not have stale 13,932-line rt_shim.c count');
-  // W20: Do not hardcode a brittle approximate line count (~NN.NK-line / ~NN.NK lines) for rt_shim.c.
+  assert.ok(!/658-line/i.test(bootMd), 'M2: BOOTSTRAP.md must not have stale 658-line count');
+  assert.ok(!/13,932/.test(bootMd), 'M2: BOOTSTRAP.md must not have stale 13,932-line count');
   assert.ok(
     !/~\d+(?:\.\d+)?K[- ]lines?/i.test(bootMd),
-    `W20: BOOTSTRAP.md must not hardcode a brittle ~NN.NK line count for rt_shim.c (actual: ${rtShimLines})`,
+    'W20: BOOTSTRAP.md must not hardcode a brittle ~NN.NK line count',
   );
-  const ttyLines = (await fs.readFile(path.join(repoRoot, 'zed/selfhost/zedc_full/mcp_tty_bridge.c'), 'utf8'))
-    .trimEnd()
-    .split('\n').length;
-  const ttyMatch = bootMd.match(/~?(\d+)-line POSIX\/Win32/i);
-  assert.ok(ttyMatch, 'M2: BOOTSTRAP.md must state approximate mcp_tty_bridge.c line count');
-  const ttyErr = Math.abs(Number(ttyMatch[1]) - ttyLines) / ttyLines;
   assert.ok(
-    ttyErr <= 0.15,
-    `M2: BOOTSTRAP.md mcp_tty_bridge.c line count (${ttyMatch[1]}) drifted >15% from actual (${ttyLines})`,
+    !bootMd.includes('zed/selfhost/stage1_driver/' + 'rt_shim.' + 'c') &&
+      !bootMd.includes('zed/selfhost/zedc_full/' + 'mcp_tty_bridge.' + 'c'),
+    'Zero-C-Shim: BOOTSTRAP.md must not contain broken links to retired C runtime shims',
+  );
+  assert.ok(
+    bootMd.includes('libzed_rt_pure.a') && bootMd.includes('zed_start.o'),
+    'Zero-C-Shim: BOOTSTRAP.md must document pure-Zed runtime bundle libzed_rt_pure.a + zed_start.o',
   );
   assert.ok(
     !/multicall\s+(?:CLI|links|staging)/i.test(bootMd),

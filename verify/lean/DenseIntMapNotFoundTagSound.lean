@@ -6,7 +6,7 @@
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler & runtime)
   Module: verify/lean/DenseIntMapNotFoundTagSound.lean
   Mirrors:
-    - zed/selfhost/stage1_driver/rt_shim.c (`s1_map_get`, `s1_map_index_get`,
+    - retired C99 rt_shim.c (`s1_map_get`, `s1_map_index_get`,
         `s1_map_mark_display`, `s1_map_invert`, `S1_MAP_FLAG_DISPLAY`)
     - zed/selfhost/stage1_driver/lower_surface.zed (`lower_map_index`)
     - zed/selfhost/stage1_driver/lower_rt_coll.zed (`s1_map_invert` lowering)
@@ -52,7 +52,7 @@ def TagEnv.WellFormed (env : TagEnv) : Prop :=
   env.nfTag ≠ 0 ∧ env.oobTag ≠ 0 ∧ env.nfTag ≠ env.oobTag
 
 /-- Runtime 2-word tagged value matching `S1Word { int64_t tag; int64_t val; }`
-    in `zed/selfhost/stage1_driver/rt_shim.c`. -/
+    in `retired C99 rt_shim.c`. -/
 structure S1Word where
   tag : TagId
   payload : Payload

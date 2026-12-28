@@ -5,7 +5,7 @@
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler)
   Module: verify/lean/ConstArrRodataImmortalSound.lean
   Mirrors:
-    - zed/selfhost/stage1_driver/rt_shim.c
+    - retired C99 rt_shim.c
         (`S1_RC_IMMORTAL`, `S1_KIND_ARR`, `S1_ARR_AUX_FLAT`, `S1_ARR_META_FLAT`,
          `S1RcHdr`, `S1Arr`, `s1_rc_dup`, `s1_rc_drop`, `s1_arr_push_rc`)
     - verify/lean/ImmortalRcInlineGuardSound.lean

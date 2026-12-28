@@ -5,7 +5,7 @@
 
   Formally models and machine-checks:
   1. CLAUDE_AUDIT S47 — Mixed `[range, int]` union array decoding in `s1_iset_from_arr`
-     (`zed/selfhost/stage1_driver/rt_shim.c`):
+     (`retired C99 rt_shim.c`):
      - Distinguishes direct range pairs (`S1_KIND_PAIR`, `aux = S1_PAIR_NONE`),
        tagged union wrappers (`S1_KIND_PAIR`, `aux != S1_PAIR_NONE`) carrying either
        a heap range `(lo, hi)` or a scalar `n` (decoded as singleton `n..=n`),

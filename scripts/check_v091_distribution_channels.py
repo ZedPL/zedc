@@ -2231,6 +2231,16 @@ def audit_all_16_channels(
             e16.append(f"missing {rel}")
     if "publish_docs_playground:" not in rel_txt or "scripts/update_docs_site_release.sh" not in rel_txt:
         e16.append("release.yml missing publish_docs_playground wiring")
+    dd_wf_txt = read_text(repo_root / ".github/workflows/deploy-docs-firebase.yml")
+    f16: list[dict[str, Any]] = []
+    if re.search(r"python3\s+scripts/verify_evergreen_docs_and_examples\.py[ \t]*$", dd_wf_txt, re.M):
+        f16.append(
+            {
+                "severity": "HIGH",
+                "id": "DEPLOY_DOCS_ZEDC_PERSISTENCE",
+                "message": "deploy-docs-firebase.yml deletes extracted bin/zedc before Verify evergreen docs step (exact diff reported)",
+            }
+        )
     channels.append(
         ChannelAudit(
             channel_id="ch16_zedpl_org_docs_playground",
@@ -2245,13 +2255,7 @@ def audit_all_16_channels(
             zero_legacy_c_shims_ok=True,
             details=["release.yml validates zedc.wasm + zedc-cross.wasm, atomically updates playground & API docs, opens P6 sync PR"],
             invariant_errors=e16,
-            readiness_findings=[
-                {
-                    "severity": "HIGH",
-                    "id": "DEPLOY_DOCS_ZEDC_PERSISTENCE",
-                    "message": "deploy-docs-firebase.yml deletes extracted bin/zedc before Verify evergreen docs step (exact diff reported)",
-                }
-            ],
+            readiness_findings=f16,
         )
     )
 
@@ -2444,15 +2448,27 @@ def run_full_audit(
     warnings: list[dict[str, Any]] = []
     sc_findings = workflows["workflows"].get("publish-single-channel.yml", {}).get("readiness_findings", [])
     if sc_findings:
-        warnings.append(
-            {
-                "id": "WARNING-1",
-                "severity": "MEDIUM",
-                "title": "publish-single-channel.yml missing --require-pure-rt --require-cross --require-backends parity with release.yml",
-                "file": ".github/workflows/publish-single-channel.yml",
-                "details": sc_findings,
-            }
-        )
+        sc_ids = {f["id"] for f in sc_findings}
+        if "SINGLE_CHANNEL_MISSING_REQUIRE_FLAGS" in sc_ids:
+            warnings.append(
+                {
+                    "id": "WARNING-1",
+                    "severity": "MEDIUM",
+                    "title": "publish-single-channel.yml missing --require-pure-rt --require-cross --require-backends parity with release.yml",
+                    "file": ".github/workflows/publish-single-channel.yml",
+                    "details": sc_findings,
+                }
+            )
+        else:
+            warnings.append(
+                {
+                    "id": "WARNING-1",
+                    "severity": "LOW",
+                    "title": "publish-single-channel.yml workflow_dispatch default release_tag is still v0.9.0 (update post-publish)",
+                    "file": ".github/workflows/publish-single-channel.yml",
+                    "details": sc_findings,
+                }
+            )
     if legacy_shims["docs_site_files_to_update_before_git_rm"]:
         warnings.append(
             {

@@ -5,7 +5,7 @@
 
   Formally models and machine-checks:
   1. CLAUDE_AUDIT C49 — Box-header `S1_PAIR_W1_RC` bit discrimination in
-     `s1_val_eq` / `s1_val_hash` / `s1_val_cmp` (`zed/selfhost/stage1_driver/rt_shim.c`):
+     `s1_val_eq` / `s1_val_hash` / `s1_val_cmp` (`retired C99 rt_shim.c`):
      - Models the legacy pointer sniffer `s1_is_heap_ptr(w)` (`0x10000 <= w < 2^47`
        and `w % 8 == 0`) and proves a parametric family of over `1.75 * 10^13`
        64-bit scalar integers `8 * k` (`k >= 8192`, including `65536`, `100000`)

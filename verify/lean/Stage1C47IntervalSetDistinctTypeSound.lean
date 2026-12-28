@@ -7,7 +7,7 @@
   Mirrors:
     - `zed/selfhost/stage1_driver/s1_types.zed` (`S1Type` with dedicated `#iset`)
     - `zed/selfhost/stage1_driver/lower_builtins_ext.zed` (`lower_set_alg_checked`)
-    - `zed/selfhost/stage1_driver/rt_shim.c` (`S1_AUX_ISET`, `s1_val_eq`, `s1_map_set_rc`)
+    - `retired C99 rt_shim.c` (`S1_AUX_ISET`, `s1_val_eq`, `s1_map_set_rc`)
     - `zed/selfhost/stage1_driver/tests/audit_rt_shim_c1_c11_c12_c13_c33_c37_rtg_tests.zed`
     - `zed/selfhost/stage1_driver/tests/audit_c32_c36_c41_c42_c45_s10_rtg_tests.zed`
 

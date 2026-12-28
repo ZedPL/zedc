@@ -12,7 +12,7 @@
          `sroa_analyze_box`)
     - zed/selfhost/stage1_driver/ir_opt_fip_reuse.zed
         (`sroa_bfs_avoid_mask`, `sroa_can_reach_exit_avoid`)
-    - zed/selfhost/stage1_driver/rt_shim.c
+    - retired C99 rt_shim.c
         (`S1_KIND_BOX`, `s1_box_alloc`, `s1_box_pair`,
          `s1_rc_dup`, `s1_rc_drop`, `s1_int_dup`, `s1_int_drop`)
 

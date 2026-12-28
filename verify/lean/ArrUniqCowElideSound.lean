@@ -5,7 +5,7 @@
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler)
   Module: verify/lean/ArrUniqCowElideSound.lean
   Mirrors:
-    - zed/selfhost/stage1_driver/rt_shim.c (`S1Arr`, `S1_RC_IMMORTAL`, `S1_KIND_ARR`,
+    - retired C99 rt_shim.c (`S1Arr`, `S1_RC_IMMORTAL`, `S1_KIND_ARR`,
       `S1_ARR_AUX_FLAT`, `S1_ARR_AUX_SHARED_COW`, `s1_const_cache_get`, `s1_const_cache_put`)
     - zed/selfhost/stage1_driver/ir_opt_licm_arr.zed (`optimize_arr_licm_func`, `inv`)
     - zed/selfhost/stage1_driver/ir_opt_licm_arr_dom.zed (`hoist_flat_chains`, `match_flat_chain`)

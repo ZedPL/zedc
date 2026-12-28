@@ -3,7 +3,7 @@
   Stage 1 C1 — 40-Bit BigInt Handle Prefix Disjointness & Literal/Constant-Fold Sanitization
 
   Mirrors:
-    - `zed/selfhost/stage1_driver/rt_shim.c`
+    - `retired C99 rt_shim.c`
       (`S1_BI_TAG_MASK = 0xFFFFFFFFFF000000ULL`, `S1_BI_TAG_VAL = 0x5A45444249000000ULL`,
        `S1_BI_SLOT_MAX = 0x00FFFFFFu`, `S1_BI_MAGIC = 0x5A424901u`,
        `s1_bi_pack_handle`, `s1_val_has_bi_tag`, `s1_bi_lookup`, `s1_bi_box_i64`,

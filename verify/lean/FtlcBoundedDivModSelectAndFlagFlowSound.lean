@@ -66,7 +66,7 @@
     - `zed/selfhost/stage1_driver/ir_opt_bigint_elim.zed`
     - `zed/selfhost/stage1_driver/ir_opt_v11_cmov_ifconv_and_div.zed`
     - `zed/selfhost/stage1_driver/ir_opt_montgomery_ntt_sr.zed`
-    - `zed/selfhost/stage1_driver/rt_shim.c` (`g_s1_bigint_active`)
+    - `retired C99 rt_shim.c` (`g_s1_bigint_active`)
 
   Zero external dependencies (pure Lean 4 `Init` only; zero Mathlib imports).
   Zero trust assumptions: zero `sorry`, zero `admit`, zero `axiom`, zero

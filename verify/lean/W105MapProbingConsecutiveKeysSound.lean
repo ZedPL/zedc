@@ -4,7 +4,7 @@
   (`verify/lean/W105MapProbingConsecutiveKeysSound.lean`)
 
 Models Zed's runtime Map representation (`struct S1MapNode { int32_t size, height;
-int64_t key, val; struct S1MapNode *left, *right; }` in `zed/selfhost/stage1_driver/rt_shim.c`),
+int64_t key, val; struct S1MapNode *left, *right; }` in `retired C99 rt_shim.c`),
 proving:
 1. AVL rotations (`rotR`, `rotL`, `balance`) and `insert` preserve `IsBST` and `MetaOk`.
 2. `lookup` on any `IsBST` tree agrees with an association-list reference model (`listLookup`).

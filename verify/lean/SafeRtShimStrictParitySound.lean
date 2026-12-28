@@ -6,7 +6,7 @@
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler & C99 runtime shim)
   Module: verify/lean/SafeRtShimStrictParitySound.lean
   Mirrors:
-    - `zed/selfhost/stage1_driver/rt_shim.c`
+    - `retired C99 rt_shim.c`
         (`S1RcHdr`, `S1StrictHdr`, `S1Slab`, `S1Arr`, `S1_NODE_SLAB_CLASSES`,
          `s1_sync_fast_floors`, `s1_node_slab_cls`,
          `s1_buf_slab_cap_ok`, `s1_buf_slab_bi_unchecked`, `s1_flat_buf_alloc`,

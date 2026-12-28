@@ -51,7 +51,7 @@ namespace ZedVerify.WithStrOptSound
 /-- Heap object identifier. -/
 abbrev ObjId := Nat
 
-/-- Runtime word stored in a box slot, matching `zed/selfhost/stage1_driver/rt_shim.c`:
+/-- Runtime word stored in a box slot, matching `retired C99 rt_shim.c`:
     - `fixnum n`: unboxed scalar (small int, `f64` bits, bool, or zero-init word `0`) —
       neither an RC heap pointer nor a heap-allocated BigInt.
     - `rcPtr id`: reference-counted heap object pointer (governed by `rcMask` bit = 1).

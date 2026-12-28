@@ -15,7 +15,7 @@
         (`FLAT_ARR_ABI`, `arr_elem_is_fast_scalar`)
     - `zed/selfhost/stage1_driver/lower_loop_fast.zed`
         (counted induction loop detection & `@cryptosafe` gate)
-    - `zed/selfhost/stage1_driver/rt_shim.c`
+    - `retired C99 rt_shim.c`
         (`S1Arr` flat layout, `s1_arr_empty`, `s1_arr_push_rc`,
          `s1_heap_alloc`, `s1_arr_from_words_rc`, `s1_arr_next_cap`,
          `s1_rc_dup`, `s1_rc_drop`)

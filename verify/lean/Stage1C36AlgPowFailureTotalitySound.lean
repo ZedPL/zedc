@@ -10,7 +10,7 @@
   (`is_known_nonneg_i64`, `emit_int_alg_pow_checked`, `lower_hurwitz_builtin`,
   `propagate_wild_atoms`), `zed/selfhost/stage1_driver/lower_num_alg_check.zed`
   (`check_hurwitz_op` for `alg_pow`), and
-  `zed/selfhost/stage1_driver/rt_shim.c` (`s1_alg_binary`, `op == 3: alg_pow`):
+  `retired C99 rt_shim.c` (`s1_alg_binary`, `op == 3: alg_pow`):
 
   1. Hurwitz division-algebra model (`ComplexInt`, `QuatInt`, `OctInt`, plus
      float counterparts) with exact Cayley-Dickson integer multiplication and

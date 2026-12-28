@@ -755,7 +755,7 @@ theorem rcDropAddr_gt1_preserves_balanced (h : Heap) (roots : List WordVal)
     ============================================================================ -/
 
 /-- Exact operational semantics of `s1_box_set(src_ptr, nwords, fpos, val_w)`
-    mirroring `zed/selfhost/stage1_driver/rt_shim.c:1932-2024`.
+    mirroring `retired C99 rt_shim.c:1932-2024`.
     Ownership: `srcPtr` OWNED, `val` OWNED; returns `(h', outPtr)` with `outPtr` OWNED. -/
 def execBoxSet (h : Heap) (srcPtr : WordVal) (nwords fpos : Nat) (val : WordVal) :
     Heap × WordVal :=
@@ -1526,7 +1526,7 @@ theorem agg_materialize_single_alloc (h : Heap) (rcMask : List Bool)
     ============================================================================ -/
 
 /-- Exact operational semantics of `s1_box_take_field(box_ptr, fpos)`
-    mirroring `zed/selfhost/stage1_driver/rt_shim.c:1895-1928`.
+    mirroring `retired C99 rt_shim.c:1895-1928`.
     - When `isRc && rc == 1`: steals ownership by writing `wNull` into slot `fpos`
       with **0 rcDups**!
     - Otherwise (shared `rc > 1`, or scalar slot): leaves slot intact and dups if `isRc`. -/

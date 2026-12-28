@@ -3,7 +3,7 @@
   C28 / C31 / S31 Tracked Z-Set RC Ownership, Abelian Group Laws, and Issue #14 DBSP Stream Preservation
 
   Mirrors:
-    - `zed/selfhost/stage1_driver/rt_shim.c`
+    - `retired C99 rt_shim.c`
       (`s1_arr_from_words_rc_slow`, `s1_rc_drop_iter`, `s1_rc_drop_zero_fast` leaf guard,
        `s1_box_slot_is_rc`, `s1_zset_unpack_kv`, `s1_zset_insert`,
        -- note: former g_zset_tab, s1_zset_track, s1_zset_is_tracked, s1_zset_untrack, s1_zset_rehash, s1_zset_make_kv were removed/refactored

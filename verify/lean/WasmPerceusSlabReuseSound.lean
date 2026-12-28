@@ -6,7 +6,7 @@
   Mirrors:
     - zed/backend/wasm_full/ump_elide.zed (Wasm32 Perceus RC header & unique reuse lowering)
     - zed/backend/wasm_full/wasm_opt_bump_hoist.zed (Wasm32 linear-memory bump allocation)
-    - zed/selfhost/stage1_driver/rt_shim.c (size-classed slab free-list allocator)
+    - retired C99 rt_shim.c (size-classed slab free-list allocator)
 
   Complete zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),
   kernel-checked formal proofs (zero `sorry`, zero `admit`, zero custom `axiom`,

@@ -62,7 +62,7 @@
     - `zed/selfhost/stage1_driver/static_units_algebra.zed`
     - `zed/selfhost/stage1_driver/lower_num_alg_check.zed`
     - `zed/selfhost/stage1_driver/lower_num_alg.zed`
-    - `zed/selfhost/stage1_driver/rt_shim.c` (`op == 3: alg_pow`)
+    - `retired C99 rt_shim.c` (`op == 3: alg_pow`)
     - `zed/selfhost/stage1_driver/tests/audit_c32_c36_c41_c42_c45_s10_rtg_tests.zed`
     - `zed/selfhost/stage1_driver/tests/audit_c35_c36_recursive_ser_and_alg_pow_rtg_tests.zed`
 

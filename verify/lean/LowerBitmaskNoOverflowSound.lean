@@ -14,7 +14,7 @@
       `strip_and_mark_dead_ext`)
     - zed/selfhost/stage1_driver/ir_opt_bigint_elim_mod64.zed (`is_safe_mask_val`,
       `is_mod64_op`, `bi_compute_mod64_safe`)
-    - zed/selfhost/stage1_driver/rt_shim.c (`g_s1_bigint_active`, `s1_int_dup`,
+    - retired C99 rt_shim.c (`g_s1_bigint_active`, `s1_int_dup`,
       `s1_int_drop`, `s1_int_add_slow`, `s1_int_sub_slow`, `s1_int_mul_slow`,
       `s1_int_neg_slow`, `s1_int_bitand`, `s1_int_bitor`, `s1_int_bitxor`,
       `s1_int_shl`, `s1_int_shr`)

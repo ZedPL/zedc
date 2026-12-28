@@ -8,7 +8,7 @@
   - `zed/selfhost/stage1_driver/ir_opt_sroa_rc.zed`
   - `zed/selfhost/stage1_driver/ir_opt_field_steal.zed`
   - `zed/selfhost/stage1_driver/ir_opt_field_steal_helpers.zed`
-  - `zed/selfhost/stage1_driver/rt_shim.c` (`s1_box_take_field`)
+  - `retired C99 rt_shim.c` (`s1_box_take_field`)
 
   Formally proves:
   1. Perceus RC Heap & Exact RC-Balance Invariant (`RcBalanced`, `rcImbalance`, `HeapLiveEq`):

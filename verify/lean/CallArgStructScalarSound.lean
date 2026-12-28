@@ -6,7 +6,7 @@
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler)
   Module: verify/lean/CallArgStructScalarSound.lean
   Mirrors:
-    - zed/selfhost/stage1_driver/rt_shim.c (`S1_KIND_BOX`, `s1_box_alloc`, `s1_drop_push_child`,
+    - retired C99 rt_shim.c (`S1_KIND_BOX`, `s1_box_alloc`, `s1_drop_push_child`,
       `s1_rc_drop`, `s1_strict_audit_ptr`)
     - zed/selfhost/stage1_driver/rc_lower.zed (`emit_alloc_words_rc`, `s1_box_mask48`)
     - zed/selfhost/stage1_driver/rc_pass_live.zed (`upgrade_box_alloc_mask`, `box_alloc_upgrade_target`)
@@ -935,7 +935,7 @@ def noScalarFault : DropOutcome → Bool
   | .scalarFault _ => false
   | _              => true
 
-/-- Exact operational model of `s1_drop_push_child` in `zed/selfhost/stage1_driver/rt_shim.c`:
+/-- Exact operational model of `s1_drop_push_child` in `retired C99 rt_shim.c`:
     - `vNull` (`child_i64 == 0`) returns immediately.
     - Non-heap scalars (`vInt`, `vF64`, `vBool`, `vUnit`) immediately trigger `.scalarFault`
       (mirroring `s1_strict_audit_ptr(child_i64, "s1_drop_push_child")` / wild dereference).

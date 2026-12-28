@@ -6,7 +6,7 @@
 
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler & C99 runtime shim)
   Module: verify/lean/RtShimV5UnifiedSlabCacheSound.lean
-  Mirrors `zed/selfhost/stage1_driver/rt_shim.c`:
+  Mirrors `retired C99 rt_shim.c`:
     - `S1_NODE_SLAB_CLASSES`, `S1_NODE_SLAB_CAP`, `S1_BUF_SLAB_RAW_MIN`,
       `S1_BUF_SLAB_RAW_LEN`, `S1_BUF_SLAB_MAX_CAP`, `g_s1_buf_slab_caps`
     - `g_s1_node_hot`, `g_s1_node_slab`, `g_s1_farr_hot`, `g_s1_farr_slab`
@@ -81,7 +81,7 @@ def ObjKind.toNat : ObjKind → Nat
   | .pair     => 6
   | .boxBig   => 7
 
-/-- Exact constants mirrored from `zed/selfhost/stage1_driver/rt_shim.c`. -/
+/-- Exact constants mirrored from `retired C99 rt_shim.c`. -/
 def S1_NODE_SLAB_CLASSES : Nat := 34
 def S1_NODE_SLAB_CAP     : Nat := 1024
 def S1_BUF_SLAB_RAW_MIN  : Nat := 2

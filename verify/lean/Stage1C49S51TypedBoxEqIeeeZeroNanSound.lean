@@ -2,7 +2,7 @@
   C49/S51 Header-Guided Box Equality & IEEE-754 -0.0 == +0.0 / NaN != NaN Soundness
   (`verify/lean/Stage1C49S51TypedBoxEqIeeeZeroNanSound.lean`).
   Formally models and machine-checks the Stage 1 runtime equality semantics from
-  `zed/selfhost/stage1_driver/rt_shim.c` and `zed/selfhost/stage1_driver/lower_iset_ctor.zed`:
+  `retired C99 rt_shim.c` and `zed/selfhost/stage1_driver/lower_iset_ctor.zed`:
   1. IEEE-754 binary64 bit triples `(sign, exp, frac)` with 64-bit pack/unpack roundtrip,
      `-0.0 == +0.0`, `NaN != NaN`, symmetry, non-NaN reflexivity, and transitivity.
   2. Perceus `S1RcHdr.meta` bit-packing (`kind : 3`, `aux : 12`, `hi48 : 48`),

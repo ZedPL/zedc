@@ -35,7 +35,7 @@ def ZABI_V1_MAGIC : Nat := 0x5A45445254435458
 def ZABI_V1_VERSION : Nat := 1
 def ZABI_V1_RC_LAYOUT : Nat := 1
 
-/-- Mirrors `ZedRtContextV1` in `zed/selfhost/stage1_driver/rt_shim.c`. -/
+/-- Mirrors `ZedRtContextV1` in `retired C99 rt_shim.c`. -/
 structure ZedRtContextV1 where
   magic           : Nat
   version         : Nat

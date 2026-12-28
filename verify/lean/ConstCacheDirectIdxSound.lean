@@ -5,7 +5,7 @@
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler)
   Module: verify/lean/ConstCacheDirectIdxSound.lean
   Mirrors:
-    - zed/selfhost/stage1_driver/rt_shim.c
+    - retired C99 rt_shim.c
         (`S1_CONST_IMM_CAP`, `S1_RC_IMMORTAL`, `S1_MAP_FLAG_CONST_CACHED`,
          `g_const_cache`, `g_const_cache_imm`, `g_const_immortal`,
          `s1_const_is_immortal_leaf`, `s1_const_cache_get`, `s1_const_cache_get_slow`,

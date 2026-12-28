@@ -2,7 +2,7 @@
 # Zero-Trust Lean 4.36.0 Formal Soundness Proof: Zed Runtime `S1MapNode` AVL Tree Lookup
 Repository: ZedPL/zedc | Module: verify/lean/W101_MapRobinHoodLookup.lean
 Models `struct S1MapNode { int32_t size, height; int64_t key, val; S1MapNode *left, *right; }`
-from `zed/selfhost/stage1_driver/rt_shim.c` (`s1_m_balance_owned`, `s1_map_set_impl`,
+from `retired C99 rt_shim.c` (`s1_m_balance_owned`, `s1_map_set_impl`,
 `s1_map_find_node`, `s1_map_get`). Proves AVL rotations, `size`/`height` invariants, BST
 preservation under `insert`, exact equivalence between tree `lookup` and specification lookup,
 and the missing-key `#notFound` safety theorem.

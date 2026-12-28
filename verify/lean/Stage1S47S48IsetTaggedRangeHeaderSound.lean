@@ -1,7 +1,7 @@
 /-
   Wave 57b — Stage 1 S47/S48 IntervalSet `S1_PAIR_HI_RANGE` Disambiguation &
   Canonical Coalescing Soundness (`w57b_lean_s47_s48_iset_hdr`).
-  Formally models and machine-checks against `zed/selfhost/stage1_driver/rt_shim.c`:
+  Formally models and machine-checks against `retired C99 rt_shim.c`:
   1. `S1RcHdr` 64-bit metadata packing (`s1_meta_pack`, `s1_hdr_kind`, `s1_hdr_aux`,
      `s1_hdr_hi48`) and exact header-driven disambiguation between direct ranges
      (`S1_PAIR_NONE` + `S1_PAIR_HI_RANGE`), union-wrapped ranges (`S1_PAIR_W1_RC` /

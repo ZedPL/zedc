@@ -11,7 +11,7 @@
   `zed/selfhost/stage1_driver/lower_serialize_text.zed`,
   `zed/selfhost/stage1_driver/lower_num_alg.zed`,
   `zed/selfhost/stage1_driver/lower_num_alg_check.zed`, and
-  `zed/selfhost/stage1_driver/rt_shim.c` (`op == 3: alg_pow`):
+  `retired C99 rt_shim.c` (`op == 3: alg_pow`):
 
   Part I (C35 — Per-Type Recursive Serializer):
   1. Static `S1Type` universe with nominal recursive structs, Hurwitz algebras,

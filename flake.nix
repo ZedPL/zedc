@@ -94,6 +94,8 @@
                 --bootstrap-sha256 "$bootstrap_sha256" \
                 --stage-dir "$PWD/dist/stage/zedpl-${releaseTag}-${targetId}" \
                 --out-dir "$PWD/dist/out" \
+                --zero-c-shim \
+                --allow-c-plugins \
                 --fixpoint
               runHook postBuild
             '';

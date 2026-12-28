@@ -16,7 +16,7 @@
   2. Per-directory 8-slot runtime-shim candidate layout matching
      `zed/selfhost/zedc_full/stage1_build_link_aux.zed`:
      prebuilt `.o` (`rt_shim.o`, `lib/zed/rt_shim.o`, `lib/rt_shim.o`) strictly
-     precedes C99 source fallback (`zed/selfhost/stage1_driver/rt_shim.c`,
+     precedes C99 source fallback (`retired C99 rt_shim.c`,
      `selfhost/stage1_driver/rt_shim.c`, `stage1_driver/rt_shim.c`,
      `share/zed/rt_shim.c`, `rt_shim.c`) within every directory, with a hard
      `O(1)` upper bound of `3 * 8 * AUX_MAX_ANCESTORS = 192` probes.

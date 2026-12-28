@@ -4,7 +4,7 @@
 
   Mirrors:
     - `zed/selfhost/stage1_driver/ir_opt_v11_unique_field_arr_steal.zed`
-    - `zed/selfhost/stage1_driver/rt_shim.c` (`s1_box_take_field`, `s1_box_set`)
+    - `retired C99 rt_shim.c` (`s1_box_take_field`, `s1_box_set`)
   Standalone (zero imports beyond Lean 4 `Init`), zero-trust checked with:
     lean --trust=0 -DwarningAsError=true verify/lean/V22UniqueFieldArrStealSound.lean
 -/

@@ -6,7 +6,7 @@
   Repository: ZedPL/zedc (pure-Zed self-hosted compiler)
   Module: verify/lean/ImmortalRcInlineGuardSound.lean
   Mirrors:
-    - zed/selfhost/stage1_driver/rt_shim.c
+    - retired C99 rt_shim.c
         (`S1_RC_IMMORTAL`, `S1_STRICT_MAGIC`, `S1_STRICT_TOMBSTONE`,
          `S1_STRICT_EXIT_CODE`, `g_s1_rt_strict_nz`, `g_s1_slow_flags`,
          `s1_strict_audit_ptr`, `s1_rc_dup`, `s1_rc_dup_slow_mode`,
@@ -229,7 +229,7 @@ theorem valid_rc_drop_three_way_partition {rc : BitVec 64} (hv : ValidRcWord rc)
     exact ⟨rfl, (dropColdBranch_true_iff rc).mp hcb⟩
 
 /-- Runtime slow-mode flag register mirroring `g_s1_rt_strict_nz` and `g_s1_slow_flags`
-    in `zed/selfhost/stage1_driver/rt_shim.c` (lines 238–246, 1010, 1678). -/
+    in `retired C99 rt_shim.c` (lines 238–246, 1010, 1678). -/
 structure SlowFlags where
   strictBit         : Bool
   verifyLiveZeroBit : Bool

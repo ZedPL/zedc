@@ -6,7 +6,7 @@
   Module: verify/lean/LoopF64MemLicmSound.lean
   Mirrors:
     - `zed/selfhost/stage1_driver/ir_opt_f64_mem.zed`
-        (`compute_raw`, `compute_safe`, `rw_calls`, `cancel_rt`, `fuse_mem`,
+        (`compute_raw`, `rw_calls`, `cancel_rt`, `fuse_mem`,
          `init_ip`, `prop_ip_fn`, `prop_ip`, `opt_fn_ip`, `optimize_f64_mem_fn`,
          `optimize_f64_mem_workspace`)
     - `zed/selfhost/stage1_driver/ir_opt_mem_licm_helpers.zed`
@@ -24,7 +24,7 @@
         subnormals, `±∞`, signaling NaN (`sNaN`), quiet NaN (`qNaN`), and arbitrary NaN payloads
       - Exact bitcast bijections (`f64ToBits`, `f64FromBits`) and roundtrip theorems
       - Tagged vs. raw value model (`Val`, `isRawVal`, `s1IntToU64Bits`, `s1F64FromBits`,
-        `s1F64ToBits`) matching `compute_raw` and `compute_safe`
+        `s1F64ToBits`) matching `compute_raw` (with `s1_f64_to_bits`/`s1_f64_from_bits` inlined to `movq`)
       - Zero-value-aliasing multi-region flat `f64` array heap (`MemRegion`, `MemState`,
         `MemWf`, `ZeroAliasDisjoint`) with non-overlapping region bounds and 8-byte element stride
 

@@ -12,7 +12,7 @@
         (exact-key MapSet/MapRemove query forwarding, `#notFound`-safe folding)
     - zed/selfhost/opt/const_map_lower.zed
         (bounded integer-keyed map lowering, `@cryptosafe` non-interference gate)
-    - zed/selfhost/stage1_driver/rt_shim.c
+    - retired C99 rt_shim.c
         (`s1_arr_get_checked`, `s1_arr_set_checked`, `s1_map_len`, immutable COW semantics)
 
   Standalone pure-core Lean 4.36.0 (`Init` only, zero external libraries),

@@ -17,13 +17,13 @@ WASM_DIR="$SCRIPT_DIR"
 ENTRY_ZED="$WASM_DIR/playground_main.zed"
 E2E_TEST="$REPO_ROOT/docs/site/runtime/test_playground_wasm_e2e.mjs"
 BRIDGE_JS="$REPO_ROOT/docs/site/runtime/playground_wasm.js"
-RT_SHIM_C="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
+RELEASE_SH="$REPO_ROOT/scripts/build_pure_zed_release.sh"
 
 ZEDC="${ZEDC:-/tmp/stage2_latest}"
 CC_BIN="${CC:-cc}"
 OUT_WASM="$WASM_DIR/zed_playground.wasm"
 PG_OBJ="${ZED_PG_MAIN_OBJ:-}"
-RT_SHIM_OBJ="${ZED_RT_SHIM_OBJ:-}"
+PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-${ZED_RT_SHIM_OBJ:-}}"
 PURE_ABI_OUT=""
 SKIP_E2E=0
 CHECK_ONLY=0
@@ -41,7 +41,8 @@ Options:
   --zedc <path>               Compiler binary to invoke (default: $ZEDC or /tmp/stage2_latest)
   --out <path>                Output .wasm path (default: docs/site/wasm/zed_playground.wasm)
   --playground-obj <path>     Optional precompiled playground_main.o (skips emit-obj)
-  --rt-shim-obj <path>        Optional precompiled rt_shim.o (skips compiling rt_shim.c)
+  --pure-rt-archive <path>    Optional prebuilt pure-Zed libzed_rt_pure.a (skips stage-pure-rt)
+  --rt-shim-obj <path>        Compat alias for --pure-rt-archive
   --emit-pure-abi-wasm <path> Optional path to also save the pure-Zed linear-mem ABI .wasm
   --cc <path>                 C compiler for linking bootstrap emit harness (default: $CC or cc)
   --check-only                Only run fmt --check and check across docs/site/wasm/*.zed
@@ -72,9 +73,9 @@ while [ "$#" -gt 0 ]; do
       PG_OBJ="$2"
       shift 2
       ;;
-    --rt-shim-obj)
-      [ "$#" -ge 2 ] || die "--rt-shim-obj requires a file path"
-      RT_SHIM_OBJ="$2"
+    --pure-rt-archive|--rt-shim-obj)
+      [ "$#" -ge 2 ] || die "$1 requires a file path"
+      PURE_RT_ARCHIVE="$2"
       shift 2
       ;;
     --emit-pure-abi-wasm)
@@ -154,7 +155,7 @@ elif rm -f "$STAGED_WASM" \
 else
   echo "==> Direct wasm32-standalone unavailable on bootstrap $ZEDC; compiling $ENTRY_ZED via emit-obj -> wasm_linear_mem_abi"
   command -v "$CC_BIN" >/dev/null 2>&1 || die "C compiler not found: $CC_BIN"
-  [ -f "$RT_SHIM_C" ] || die "missing runtime shim: $RT_SHIM_C"
+  [ -f "$RELEASE_SH" ] || die "missing pure-Zed release script: $RELEASE_SH"
 
   if [ -n "$PG_OBJ" ]; then
     [ -f "$PG_OBJ" ] || die "precompiled --playground-obj not found: $PG_OBJ"
@@ -165,13 +166,15 @@ else
     "$ZEDC" emit-obj "$ENTRY_ZED" "$USE_PG_OBJ"
   fi
 
-  if [ -n "$RT_SHIM_OBJ" ]; then
-    [ -f "$RT_SHIM_OBJ" ] || die "precompiled --rt-shim-obj not found: $RT_SHIM_OBJ"
-    USE_RT_OBJ="$RT_SHIM_OBJ"
+  if [ -n "$PURE_RT_ARCHIVE" ]; then
+    [ -f "$PURE_RT_ARCHIVE" ] || die "prebuilt pure-Zed runtime archive/object not found: $PURE_RT_ARCHIVE"
+    USE_RT_LIB="$PURE_RT_ARCHIVE"
   else
-    USE_RT_OBJ="$STAGE_DIR/rt_shim.o"
-    echo "==> Compiling runtime shim $RT_SHIM_C -> $USE_RT_OBJ"
-    "$CC_BIN" -O2 -c "$RT_SHIM_C" -o "$USE_RT_OBJ"
+    PURE_RT_STAGE="$STAGE_DIR/pure_rt_stage"
+    echo "==> Staging pure-Zed runtime archive via $RELEASE_SH stage-pure-rt"
+    bash "$RELEASE_SH" stage-pure-rt --compiler "$ZEDC" --stage-dir "$PURE_RT_STAGE"
+    USE_RT_LIB="$PURE_RT_STAGE/lib/zed/rt/libzed_rt_pure.a"
+    [ -s "$USE_RT_LIB" ] || die "stage-pure-rt did not produce $USE_RT_LIB"
   fi
 
   PG_HARNESS_C="$STAGE_DIR/emit_playground_harness.c"
@@ -230,7 +233,7 @@ int main(int argc, char **argv) {
 EOF
 
   PG_HARNESS_BIN="$STAGE_DIR/emit_playground_harness"
-  "$CC_BIN" -O2 "$PG_HARNESS_C" "$USE_PG_OBJ" "$USE_RT_OBJ" -lm -ldl -lpthread -o "$PG_HARNESS_BIN"
+  "$CC_BIN" -O2 -no-pie "$PG_HARNESS_C" "$USE_PG_OBJ" -Wl,--start-group "$USE_RT_LIB" -Wl,--end-group -lm -ldl -lpthread -o "$PG_HARNESS_BIN"
   ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$PG_HARNESS_BIN" "$PURE_ABI_WASM"
   [ -s "$PURE_ABI_WASM" ] || die "failed to emit pure-Zed playground linear-memory ABI WASM"
   echo "==> Emitted pure-Zed playground_main.zed linear-mem ABI WASM ($(wc -c < "$PURE_ABI_WASM" | tr -d ' ') bytes)"

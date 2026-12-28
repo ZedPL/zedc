@@ -1,6 +1,6 @@
 # Installing Zed (`zedpl`)
 
-All official **`zedpl`** releases publish signed binaries across **16 automated distribution channels** (see [`docs/RELEASE_DISTRIBUTION_SETUP.md`](docs/RELEASE_DISTRIBUTION_SETUP.md)) for **`zedc`** (compiler, verifier, formatter, test/benchmark runner, Language Server (LSP) & Model Context Protocol (MCP) server), **`zedi`** (*"Jedi"* — standalone interpreter, JIT script runner & REPL), and **`zedsh`** (interactive & scripting shell) targeting **6 native OS × CPU-architecture pairs** (`{linux, macos, windows} × {x86_64, aarch64}`) plus portable **`wasm32-wasip1`** (`zedc-wasm32-wasi.wasm`), backed by `SHA256SUMS.txt` and SLSA (Supply-chain Levels for Software Artifacts) build provenance. Every installed `zedc` binary delivers **fast zero-LLVM native builds** and **out-of-the-box zero-Xcode / zero-Windows-SDK cross-compilation** across all OS/architecture targets.
+All official **`zedpl`** releases publish signed binaries across **16 automated distribution channels** (see [`docs/RELEASE_DISTRIBUTION_SETUP.md`](docs/RELEASE_DISTRIBUTION_SETUP.md)) for all **4 standalone binaries** — **`zedc`** (host-only compiler, verifier, formatter, test/benchmark runner, Language Server (LSP) & Model Context Protocol (MCP) server), **`zedc-cross`** (modular cross-target compiler backed by orthogonal `ZABI v1` `lib/zed/backends/` plugins), **`zedi`** (*"Jedi"* — standalone interpreter, JIT script runner & REPL), and **`zedsh`** (interactive & scripting shell) — alongside the bundled pure-Zed zero-C-shim runtime (`lib/zed/rt/libzed_rt_pure.a` + `lib/zed/rt/zed_start.o`) targeting **6 native OS × CPU-architecture pairs** (`{linux, macos, windows} × {x86_64, aarch64}`) plus portable **`wasm32-wasip1`** (`zedc-wasm32-wasi.wasm`, `zedc-cross-wasm32-wasi.wasm`), backed by `SHA256SUMS.txt` and SLSA (Supply-chain Levels for Software Artifacts) build provenance. Every installed toolchain delivers **fast zero-LLVM native builds** and **out-of-the-box zero-Xcode / zero-Windows-SDK cross-compilation** via `zedc-cross` across all OS/architecture targets.
 
 ---
 
@@ -10,13 +10,13 @@ All official **`zedpl`** releases publish signed binaries across **16 automated 
   ```bash
   curl -fsSL https://zedpl.org/install.sh | sh
   ```
-  Installs `zedc`, `zedi`, and `zedsh` into `~/.local/bin` (override with `ZED_INSTALL_DIR=/usr/local/bin` or pin a specific release tag with `ZED_VERSION=<tag>`).
+  Installs `zedc`, `zedc-cross`, `zedi`, and `zedsh` into `~/.local/bin` and the pure-Zed runtime + `ZABI v1` backend plugins into sibling `~/.local/lib/zed/{rt,backends}` (override with `ZED_INSTALL_DIR=/usr/local/bin` or pin a specific release tag with `ZED_VERSION=<tag>`).
 
 - **Windows (`x86_64` & `ARM64`, Authenticode-signed via Azure Artifact Signing):**
   ```powershell
   irm https://zedpl.org/install.ps1 | iex
   ```
-  Installs `zedc.exe`, `zedi.exe`, and `zedsh.exe` into `%LOCALAPPDATA%\Programs\zedpl\bin` and adds it to your User `PATH`.
+  Installs `zedc.exe`, `zedc-cross.exe`, `zedi.exe`, and `zedsh.exe` into `%LOCALAPPDATA%\Programs\zedpl\bin` (with sibling `lib\zed\{rt,backends}`) and adds `bin` to your User `PATH`.
 
 ---
 
@@ -111,8 +111,8 @@ All official **`zedpl`** releases publish signed binaries across **16 automated 
 ## Verify Your Installation
 
 ```bash
-zedc --version && zedi --version && zedsh --version
-zedc targets
+zedc --version && zedc-cross --version && zedi --version && zedsh --version
+zedc-cross targets
 ```
 
 ### Verify Checksums & SLSA Build Provenance

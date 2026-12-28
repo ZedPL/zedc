@@ -24,7 +24,7 @@ DRIVER_MEM_ZED="$REPO_ROOT/zed/selfhost/zedc_full/wasm_compiler_driver_mem.zed"
 DRIVER_AUX_ZED="$REPO_ROOT/zed/selfhost/zedc_full/wasm_compiler_driver_aux.zed"
 DRIVER_ZED="$REPO_ROOT/zed/selfhost/zedc_full/wasm_compiler_driver.zed"
 TEST_ZED="$REPO_ROOT/zed/selfhost/zedc_full/tests/wasm_selfhost_compiler_rtg_tests.zed"
-RT_SHIM_C="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
+RELEASE_SH="$REPO_ROOT/scripts/build_pure_zed_release.sh"
 
 SELFHOST_MODS=(
   "$SCRIPT_DIR/zedc_wasm_lex.zed"
@@ -42,7 +42,7 @@ ZEDC="${ZEDC:-/tmp/stage2_latest}"
 CC_BIN="${CC:-cc}"
 OUT_DIR="${OUT_DIR:-$SCRIPT_DIR/dist/zedc-wasm}"
 DRIVER_OBJ="${ZED_WASM_DRIVER_OBJ:-}"
-RT_SHIM_OBJ="${ZED_RT_SHIM_OBJ:-}"
+PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-${ZED_RT_SHIM_OBJ:-}}"
 CHECK_ONLY=0
 SKIP_E2E=0
 
@@ -60,9 +60,10 @@ Node.js `WebAssembly.instantiate`, and `wasmtime`.
 Options:
   --zedc <path>        Compiler binary for fmt/check/emit-obj (default: $ZEDC or /tmp/stage2_latest)
   --out-dir <dir>      Output bundle directory (default: docs/site/wasm/dist/zedc-wasm)
-  --driver-obj <path>  Optional precompiled wasm_compiler_driver.o (skips emit-obj)
-  --rt-shim-obj <path> Optional precompiled rt_shim.o (skips compiling rt_shim.c)
-  --cc <path>          C compiler for linking the bootstrap emitter (default: $CC or cc)
+  --driver-obj <path>      Optional precompiled wasm_compiler_driver.o (skips emit-obj)
+  --pure-rt-archive <path> Optional prebuilt pure-Zed libzed_rt_pure.a (skips stage-pure-rt)
+  --rt-shim-obj <path>     Compat alias for --pure-rt-archive
+  --cc <path>              C compiler for linking the bootstrap emitter (default: $CC or cc)
   --check-only         Only run fmt --check and check on driver + selfhost + RTG test files
   --skip-e2e           Skip live Node.js / wasmtime WebAssembly verification
   -h, --help           Show this help message and exit
@@ -91,9 +92,9 @@ while [ "$#" -gt 0 ]; do
       DRIVER_OBJ="$2"
       shift 2
       ;;
-    --rt-shim-obj)
-      [ "$#" -ge 2 ] || die "--rt-shim-obj requires a file path"
-      RT_SHIM_OBJ="$2"
+    --pure-rt-archive|--rt-shim-obj)
+      [ "$#" -ge 2 ] || die "$1 requires a file path"
+      PURE_RT_ARCHIVE="$2"
       shift 2
       ;;
     --cc)
@@ -120,7 +121,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 [ -x "$ZEDC" ] || die "compiler binary not found or not executable: $ZEDC"
-for req in "$DRIVER_MEM_ZED" "$DRIVER_AUX_ZED" "$DRIVER_ZED" "$TEST_ZED" "$RT_SHIM_C" "${SELFHOST_MODS[@]}"; do
+for req in "$DRIVER_MEM_ZED" "$DRIVER_AUX_ZED" "$DRIVER_ZED" "$TEST_ZED" "$RELEASE_SH" "${SELFHOST_MODS[@]}"; do
   [ -f "$req" ] || die "missing required source: $req"
 done
 
@@ -162,13 +163,15 @@ else
   "$ZEDC" emit-obj "$DRIVER_ZED" "$USE_DRIVER_OBJ"
 fi
 
-if [ -n "$RT_SHIM_OBJ" ]; then
-  [ -f "$RT_SHIM_OBJ" ] || die "precompiled --rt-shim-obj not found: $RT_SHIM_OBJ"
-  USE_RT_OBJ="$RT_SHIM_OBJ"
+if [ -n "$PURE_RT_ARCHIVE" ]; then
+  [ -f "$PURE_RT_ARCHIVE" ] || die "prebuilt pure-Zed runtime archive/object not found: $PURE_RT_ARCHIVE"
+  USE_RT_LIB="$PURE_RT_ARCHIVE"
 else
-  USE_RT_OBJ="$STAGE_DIR/rt_shim.o"
-  echo "==> Compiling runtime shim $RT_SHIM_C -> $USE_RT_OBJ"
-  "$CC_BIN" -O2 -c "$RT_SHIM_C" -o "$USE_RT_OBJ"
+  PURE_RT_STAGE="$STAGE_DIR/pure_rt_stage"
+  echo "==> Staging pure-Zed runtime archive via $RELEASE_SH stage-pure-rt"
+  bash "$RELEASE_SH" stage-pure-rt --compiler "$ZEDC" --stage-dir "$PURE_RT_STAGE"
+  USE_RT_LIB="$PURE_RT_STAGE/lib/zed/rt/libzed_rt_pure.a"
+  [ -s "$USE_RT_LIB" ] || die "stage-pure-rt did not produce $USE_RT_LIB"
 fi
 
 HARNESS_C="$STAGE_DIR/emit_wasm_harness.c"
@@ -285,7 +288,7 @@ EOF
 
 HARNESS_BIN="$STAGE_DIR/emit_wasm_harness"
 echo "==> Linking self-hosted WASM emitter harness -> $HARNESS_BIN"
-"$CC_BIN" -O2 "$HARNESS_C" "$USE_DRIVER_OBJ" "$USE_RT_OBJ" -lm -ldl -lpthread -o "$HARNESS_BIN"
+"$CC_BIN" -O2 -no-pie "$HARNESS_C" "$USE_DRIVER_OBJ" -Wl,--start-group "$USE_RT_LIB" -Wl,--end-group -lm -ldl -lpthread -o "$HARNESS_BIN"
 
 emit_zed_to_wasm() {
   local kind="$1"

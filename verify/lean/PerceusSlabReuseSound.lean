@@ -5,7 +5,7 @@
   Module: verify/lean/PerceusSlabReuseSound.lean
 
   Complete zero-trust, zero-import formal proofs modeling the exact Perceus
-  runtime heap in `zed/selfhost/stage1_driver/rt_shim.c`:
+  runtime heap in `retired C99 rt_shim.c`:
     - Size-class node freelists (`g_s1_node_slab[cls]`, classes 1..32, cap 1024)
     - Size-class flat buffer freelists (`g_s1_buf_slab[bi]`, caps 4..512, limits 256/64)
     - Live object counter (`g_s1_live_objects`)
@@ -59,7 +59,7 @@ namespace ZedVerify.PerceusSlabReuseSound
     Part 1: Runtime Heap, Size-Class Slabs, Refcount & Zero-UAF Invariants
     ============================================================================ -/
 
-/-- Exact slab constants from `zed/selfhost/stage1_driver/rt_shim.c`. -/
+/-- Exact slab constants from `retired C99 rt_shim.c`. -/
 def nodeSlabClasses : Nat := 33
 def nodeSlabCap : Nat := 1024
 def bufSlabClasses : Nat := 8
@@ -2258,7 +2258,7 @@ def pairWordStep (st : HeapState) (slots : List (Option Nat)) (idx : Nat)
     | none => (st, none)
   else (st, none)
 
-/-- Exact model of `s1_rc_drop_slow(p)` in `zed/selfhost/stage1_driver/rt_shim.c`:
+/-- Exact model of `s1_rc_drop_slow(p)` in `retired C99 rt_shim.c`:
     includes `ZED_RT_STRICT` / bigint bypass, box 0-dead / 1-dead tail-restart /
     1-dead slab-full `h0->meta` restoration / 2-dead `h0->meta` restoration,
     pair 0-dead / 1-dead tail-restart / 1-dead slab-full (including aliased

@@ -16,7 +16,7 @@
         (`emit_phi_edge`, `plan_phi_vreg_map`, `emit_jmp_rewired`,
          `rewrite_phi_sroa`, `sroa_run_phi_step`)
     - zed/selfhost/stage1_driver/ir_opt_sroa_rc.zed
-        (`sroa_is_non_bi`, `check_slot_steal`, `verify_drops`, `sroa_finish_rc`)
+        (`sroa_is_non_bi`, `check_slot_steal`, `sroa_verify_drops`, `sroa_finish_rc`)
     - zed/selfhost/opt/loop_record_sroa.zed
         (`SroaRepr`, `sroa_repr_conflict`, `plan_direct_record_sroa`,
          `plan_gamma_record_sroa`)

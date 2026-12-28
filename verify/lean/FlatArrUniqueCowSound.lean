@@ -1,6 +1,6 @@
 /-
   Zero-Trust Lean 4.36.0 Formal Soundness Proofs:
-  Flat-Array Perceus COW Invariants (`zed/selfhost/stage1_driver/rt_shim.c`)
+  Flat-Array Perceus COW Invariants (`retired C99 rt_shim.c`)
   - Unique `rc == 1` in-place `set`/`push` observational purity
   - Shared `rc > 1` flat cloning and `len > 512` two-step hysteresis trie promotion
   - Exact element RC count conservation under all unique, clone, and promotion paths

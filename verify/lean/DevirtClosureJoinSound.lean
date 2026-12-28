@@ -11,7 +11,7 @@
       `is_clobber_for_base`, `devirt_run`)
     - zed/selfhost/stage1_driver/lower_closure.zed (`s1_box_pair`, `emit_closure_params_box`,
       slot-0 code pointer + slot-1 captured environment layout)
-    - zed/selfhost/stage1_driver/rt_shim.c (`S1_KIND_PAIR`, `S1_PAIR_NONE`, `S1_PAIR_W0_RC`,
+    - retired C99 rt_shim.c (`S1_KIND_PAIR`, `S1_PAIR_NONE`, `S1_PAIR_W0_RC`,
       `S1_PAIR_W1_RC`, `S1_PAIR_BOTH_RC`, `s1_box_pair`, `s1_box_pair_rc`, `s1_rc_dup`, `s1_rc_drop`)
 
   Complete zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),

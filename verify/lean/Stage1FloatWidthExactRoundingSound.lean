@@ -16,7 +16,7 @@
        `F64 → F32 → BF16` double-rounding divergence.
 
   Mirrors:
-    - `zed/selfhost/stage1_driver/rt_shim.c` (`s1_lowfloat_params`, `s1_f64_to_lowfloat`)
+    - `retired C99 rt_shim.c` (`s1_lowfloat_params`, `s1_f64_to_lowfloat`)
     - `zed/selfhost/stage1_driver/lower_num_alg.zed`
     - `zed/selfhost/stage1_driver/lower_builtins_rt.zed`
 

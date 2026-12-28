@@ -2458,9 +2458,10 @@ def emit_packed_elf64(zed_rel: str, fn_name: str, exact_len: int, runner_zed: Pa
     src = (repo_root / zed_rel).read_text(encoding="utf-8")
     runner_zed.write_text(src + f"\nmain() -> int = {fn_name}();\n", encoding="utf-8")
     out = run([str(compiler), "run", str(runner_zed)], cwd=repo_root).strip()
-    if not out.startswith("ok: main() => "):
+    m_res = re.search(r"ok:\s*(?:main\(\)\s*=>\s*|run\s+result=)(-?\d+)", out)
+    if not m_res:
         raise RuntimeError(f"unexpected pure-Zed emitter output for {zed_rel}: {out!r}")
-    packed_val = int(out.split("=>", 1)[1].strip())
+    packed_val = int(m_res.group(1))
     raw = packed_val.to_bytes((packed_val.bit_length() + 7) // 8, "little")
     if len(raw) < exact_len + 1 or raw[-1] != 1:
         raise RuntimeError(f"{zed_rel}: bad MSB sentinel or short output ({len(raw)} < {exact_len + 1})")

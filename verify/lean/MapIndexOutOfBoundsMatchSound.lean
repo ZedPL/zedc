@@ -9,7 +9,7 @@
     - zed/selfhost/stage1_driver/lower_surface.zed (`lower_map_index` -> `s1_map_index_get`, static `V | #notFound`)
     - zed/selfhost/stage1_driver/lower_rt.zed (`lower_map_method` -- Map.get -> static V | #notFound)
     - zed/selfhost/stage1_driver/lower_display.zed (contiguous literal-int display maps marked with aux bit 4)
-    - zed/selfhost/stage1_driver/rt_shim.c (`s1_map_get`, `s1_map_index_get` aux & 4u -> oob_tag vs nf_tag)
+    - retired C99 rt_shim.c (`s1_map_get`, `s1_map_index_get` aux & 4u -> oob_tag vs nf_tag)
     - zed/selfhost/stage1_driver/lower_match.zed (`step_match_arm`, static atom-tag classification)
     - zed/selfhost/stage1_driver/lower_pat.zed & lower_match_util.zed (`#outOfBounds`/`#notFound` handling)
 
@@ -264,7 +264,7 @@ theorem mem_s1UnionMembers_merge_left_plain (fuel : Nat) (env : AliasEnv)
     ============================================================================ -/
 
 /-- Two-word runtime tagged value mirroring `typedef struct { int64_t tag; int64_t val; } S1Word;`
-    in `zed/selfhost/stage1_driver/rt_shim.c`. -/
+    in `retired C99 rt_shim.c`. -/
 structure S1Word where
   tag     : TagId
   payload : Nat
