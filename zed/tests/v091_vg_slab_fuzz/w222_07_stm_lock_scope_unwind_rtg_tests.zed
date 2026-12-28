@@ -1,0 +1,478 @@
+//! Pre-v0.9.1 Valgrind-slab & Perceus RC unwind fuzz suite (`w222_07`, `PortCaps = []`) exercising STM atomic
+//! retry/rollback, `with lock` critical-section contention/deadlock/abort unwind, and structured concurrency
+//! with scope cancellation (`&&&`/`|||` short-circuit + cascading child-scope abort), verifying exact oracle
+//! invariants and `0` leaked heap objects on every retry/abort path.
+
+PortCaps = [];
+
+local LCG_A = 1103515245;
+
+local LCG_C = 12345;
+
+local LCG_M = 2147483647;
+
+local I64_MAX = 9223372036854775807;
+
+local STM_MAX_RETRIES = 5;
+
+local SUITE_ROUNDS = 48;
+
+local FUZZ_ROUNDS = 144;
+
+/// Heap-heavy STM cell holding a version, `BigInt`-promoted balance, tag string, and history vector.
+struct StmCell { id: int, ver: int, bal: int, tag: Utf8String, hist: [int] }
+
+/// Transactional memory store with versioned cells, journal strings, and `BigInt` checksum.
+struct StmStore { epoch: int, cells: [StmCell], journal: [Utf8String], checksum: int }
+
+/// Result of a single speculative STM attempt (commit, retry, conflict, or hard abort).
+type StmAttempt = #committed(StmStore)
+    | #stmRetry(int, Utf8String, [int])
+    | #stmConflict(int, StmCell)
+    | #stmAbort(Utf8String, [Utf8String]);
+
+/// Aggregate outcome of an atomic STM transaction after bounded retries.
+struct StmOut { st: StmStore, ok: int, ret: int, ab: int, committed: bool }
+
+/// Lock state carrying optional owner id, nesting depth, and heap-allocated guard payload.
+type LockState = #unlocked | #held(int, int, Utf8String, [int]) | #poisoned(Utf8String);
+
+/// Lock table with two ordered locks, shared heap ledger, and acquire/release/rollback counters.
+struct LockTable {
+    a_st: LockState,
+    b_st: LockState,
+    ledger: [int],
+    notes: [Utf8String],
+    big_sum: int,
+    acq: int,
+    rel: int,
+    rb: int,
+}
+
+/// Result returned by a closure executing inside a `with lock` critical section.
+type LockRes = #lockOk([int], Utf8String, int)
+    | #lockBusy(int, Utf8String)
+    | #lockAbort(Utf8String, [int], int)
+    | #deadlock(int, int, [Utf8String]);
+
+/// Child task inside a structured concurrency scope with heap buffers and `BigInt` accumulator.
+struct ScopeTask { tid: int, label: Utf8String, buf: [int], acc: int }
+
+/// Lifecycle state of a structured concurrency scope.
+type ScopeState = #active | #cancelled(int, Utf8String) | #done(int);
+
+/// Structured concurrency scope holding live tasks, trace strings, and completion/cancel counts.
+struct ConcScope { sid: int, st: ScopeState, tasks: [ScopeTask], trace: [Utf8String], done: int, can: int }
+
+/// Outcome of a bounded-fuel recursive scope evaluation step.
+type ScopeRes = #scopeOk(ConcScope, int) | #scopeCan(ConcScope, Utf8String, [int]) | #fuelExhausted;
+
+/// Deterministic Park-Miller LCG step.
+local lcg(s: int) -> int {
+    raw = s * LCG_A + LCG_C;
+    if raw < 0 { 0 - raw } else { raw } mod LCG_M else #divByZero -> @sentinel 1
+}
+
+/// Non-negative modulo helper with explicit `#divByZero` sentinel.
+local pmod(n: int, d: int) -> int = if n < 0 { 0 - n } else { n } mod d else #divByZero -> @sentinel 0;
+
+/// Heap-promoted `BigInt` exceeding `2^63 - 1` to stress multi-limb RC drops on unwind.
+local big_val(k: int) -> int = (I64_MAX + 4099 + k * 131) * 3 + k * 97 + 17;
+
+/// Builds a heap-allocated tag string whose size varies across Valgrind slab size classes.
+local mk_tag(pfx: Utf8String, k: int) -> Utf8String {
+    sz = pmod(k, 4);
+    suf = match sz { 0 -> "0", 1 -> "1", 2 -> "2", _ -> "3" };
+    if sz == 0 { pfx ++ "_s0_" ++ suf } else if sz == 1 { pfx ++ "_med_slab_32B_" ++ suf } else if sz == 2 {
+        pfx ++ "_wide_slab_64B_unwind_check_" ++ suf
+    } else { pfx ++ "_xl_slab_128B_retry_rollback_cancel_guard_" ++ suf }
+}
+
+/// Builds a fresh integer vector of length `3..=10` for slab/RC churn.
+local mk_vec(k: int) -> [int] = loop i {
+    initial .acc = [];
+    while i < 3 + pmod(k, 8);
+    acc' = acc.push(k * 7 + i * 13 + 1);
+}.acc;
+
+/// Initializes a 4-cell STM store with heap strings, vectors, and `BigInt` balances.
+local mk_stm_store(seed: int) -> StmStore {
+    cells = loop i {
+        initial .acc = [];
+        while i < 4;
+        c = StmCell(
+            id: i,
+            ver: 1,
+            bal: big_val(seed + i),
+            tag: mk_tag("cell", seed + i),
+            hist: mk_vec(seed + i),
+        );
+        acc' = acc.push(c);
+    }.acc;
+    StmStore(epoch: 1, cells:, journal: [mk_tag("init", seed)], checksum: big_val(seed + 99))
+}
+
+/// Replaces cell at [idx] in [cells] functionally, triggering CoW when shared with a snapshot.
+local replace_cell(cells: [StmCell], idx: int, upd: StmCell) -> [StmCell] = loop i {
+    initial .acc = [];
+    while i < cells.len;
+    cur = cells[i] else #outOfBounds -> @sentinel upd;
+    acc' = acc.push(if i == idx { upd } else { cur });
+}.acc;
+
+/// Inner fallible STM debit helper that allocates scratch heap data before returning `#stmRetry`.
+local stm_debit(cell: StmCell, amt: int, ep: int, att: int, force_retry: bool) -> StmCell | #stmRetry {
+    st = mk_tag("debit_tmp", ep + att);
+    sh = cell.hist.push(amt).push(att);
+    if force_retry { #stmRetry } else {
+        cell with { ver = cell.ver + 1, bal = cell.bal - amt, tag = st, hist = sh }
+    }
+}
+
+/// Speculative STM mutation allocating heap drafts before possibly unwinding on retry/conflict/abort.
+local stm_step(snap: StmStore, src_i: int, dst_i: int, amt: int, att: int, mode: int) -> StmAttempt {
+    fb = StmCell(id: 0, ver: 0, bal: 0, tag: "fb", hist: []);
+    src = snap.cells[src_i] else #outOfBounds -> @sentinel fb;
+    dst = snap.cells[dst_i] else #outOfBounds -> @sentinel fb;
+    dj = snap.journal.push(mk_tag("tx_log", snap.epoch * 11 + att));
+    match stm_debit(src, amt, snap.epoch, att, mode == 1 && att < 2) {
+        #stmRetry -> #stmRetry(att + 1, mk_tag("retry_guard", att + amt), mk_vec(att + 5)),
+        dsrc -> {
+            ddst = dst with {
+                ver = dst.ver + 1,
+                bal = dst.bal + amt,
+                tag = mk_tag("tx_dst", snap.epoch + att + 3),
+                hist = dst.hist.push(0 - amt).push(snap.epoch),
+            };
+            c2 = replace_cell(replace_cell(snap.cells, src_i, dsrc), dst_i, ddst);
+            if mode == 2 && att < 3 { #stmConflict(snap.epoch + att, dsrc) } else if mode == 3 {
+                #stmAbort(mk_tag("hard_abort", snap.epoch + att), dj)
+            } else {
+                chk = snap.checksum + big_val(att + 1) - big_val(att);
+                #committed(StmStore(epoch: snap.epoch + 1, cells: c2, journal: dj, checksum: chk))
+            }
+        },
+    }
+}
+
+/// Runs an STM transaction with snapshot rollback and bounded retries; drops failed drafts cleanly.
+local stm_exec(snap: StmStore, src_i: int, dst_i: int, amt: int, mode: int) -> StmOut {
+    res = loop att {
+        initial .done = false;
+        initial .ok = false;
+        initial .st = snap;
+        initial .ret = 0;
+        initial .ab = 0;
+        while !done && att < STM_MAX_RETRIES;
+        (done', ok', st', ret', ab') = match stm_step(snap, src_i, dst_i, amt, att, mode) {
+            #committed(nxt) -> (true, true, nxt, ret, ab),
+            (#stmRetry(_, _, _) | #stmConflict(_, _)) -> (false, false, snap, ret + 1, ab),
+            #stmAbort(_, _) -> (true, false, snap, ret, ab + 1),
+        };
+    };
+    ab = if !res.ok && res.ab == 0 { 1 } else { res.ab };
+    StmOut(st: res.st, ok: if res.ok { 1 } else { 0 }, ret: res.ret, ab:, committed: res.ok)
+}
+
+/// Sums balances across all cells in [st] to verify conservation under STM retries and rollbacks.
+local stm_sum(st: StmStore) -> int = loop i {
+    initial .acc = 0;
+    while i < st.cells.len;
+    c = st.cells[i] else #outOfBounds -> @sentinel StmCell(id: 0, ver: 0, bal: 0, tag: "", hist: []);
+    acc' = acc + c.bal;
+}.acc;
+
+/// Suite 1: STM atomic retry/rollback across commit, retry-then-commit, conflict-then-commit, and abort.
+local suite_stm_retry_rollback() -> bool {
+    st0 = mk_stm_store(7);
+    s0 = stm_sum(st0);
+    r = loop k {
+        initial .st = st0;
+        initial .ok = 0;
+        initial .ret = 0;
+        initial .ab = 0;
+        while k < SUITE_ROUNDS;
+        o = stm_exec(st, pmod(k, 4), pmod(k + 1, 4), 100 + k * 3, pmod(k, 4));
+        st' = o.st;
+        ok' = ok + o.ok;
+        ret' = ret + o.ret;
+        ab' = ab + o.ab;
+    };
+    stm_sum(r.st) == s0
+        && r.ok == 36
+        && r.ret == 60
+        && r.ab == 12
+        && r.st.epoch == 37
+        && r.st.journal.len == 37
+}
+
+/// Initializes a clean two-lock table for `with lock` unwind tests.
+local mk_lock_table(seed: int) -> LockTable = LockTable(
+    a_st: #unlocked,
+    b_st: #unlocked,
+    ledger: mk_vec(seed),
+    notes: [mk_tag("lock_init", seed)],
+    big_sum: big_val(seed),
+    acq: 0,
+    rel: 0,
+    rb: 0,
+);
+
+/// Executes a closure inside a `with lock` critical section, guaranteeing lock release on abort/unwind.
+local with_lock_a(tbl: LockTable, owner: int, body: LockTable -> LockRes) -> (
+    LockTable,
+    bool,
+) = match tbl.a_st {
+    (#held(_, _, _, _) | #poisoned(_)) -> (tbl with { rb = tbl.rb + 1 }, false),
+    #unlocked -> {
+        lk = tbl with {
+            a_st = #held(owner, 1, mk_tag("lockA", owner), mk_vec(owner + 2)),
+            acq = tbl.acq + 1,
+        };
+        match body(lk) {
+            #lockOk(nl, note, d) -> (
+                lk with {
+                    a_st = #unlocked,
+                    ledger = nl,
+                    notes = lk.notes.push(note),
+                    big_sum = lk.big_sum + d,
+                    rel = lk.rel + 1,
+                },
+                true,
+            ),
+            (#lockBusy(_, _) | #lockAbort(_, _, _) | #deadlock(_, _, _)) -> (
+                lk with { a_st = #unlocked, rel = lk.rel + 1, rb = lk.rb + 1 },
+                false,
+            ),
+        }
+    },
+};
+
+/// Nested 2-lock critical section exercising lock-order deadlock abort and heap guard unwind.
+local with_two_locks(tbl: LockTable, owner: int, order_ok: bool, fault: int) -> (
+    LockTable,
+    bool,
+) = with_lock_a(
+    tbl,
+    owner,
+    lk_a -> {
+        sbuf = mk_vec(owner + 11);
+        snote = mk_tag("nested_cs", owner);
+        if !order_ok { #deadlock(owner, 2, [snote, mk_tag("cycle_b_a", owner)]) } else {
+            lk_b = lk_a with { b_st = #held(owner, 2, mk_tag("lockB", owner), sbuf) };
+            if fault == 1 { #lockBusy(owner, mk_tag("busy_b", owner)) } else if fault == 2 {
+                #lockAbort(mk_tag("abort_in", owner), lk_b.ledger.push(owner), big_val(owner))
+            } else { #lockOk(lk_b.ledger.push(owner * 5), snote, owner + 1) }
+        }
+    },
+);
+
+/// Suite 2: `with lock` contention, mid-critical-section aborts, and lock-order deadlock unwinds.
+local suite_with_lock_unwind() -> bool {
+    r = loop k {
+        initial .tbl = mk_lock_table(13);
+        initial .ok = 0;
+        initial .fail = 0;
+        while k < SUITE_ROUNDS;
+        m = pmod(k, 4);
+        flt = if m == 1 { 1 } else if m == 2 { 2 } else { 0 };
+        (nt, got_ok) = with_two_locks(tbl, k + 1, m != 3, flt);
+        tbl' = nt;
+        ok' = ok + if got_ok { 1 } else { 0 };
+        fail' = fail + if got_ok { 0 } else { 1 };
+    };
+    af = match r.tbl.a_st { #unlocked -> true, _ -> false };
+    bf = match r.tbl.b_st { #unlocked -> true, _ -> false };
+    af
+        && bf
+        && r.ok == 12
+        && r.fail == 36
+        && r.tbl.acq == SUITE_ROUNDS
+        && r.tbl.rel == SUITE_ROUNDS
+        && r.tbl.rb == 36
+}
+
+/// Heap-allocating predicate used as a sibling operand in cancellable `&&&` / `|||` expressions.
+local alloc_pred(n: int, par: int) -> bool {
+    v = mk_vec(n);
+    tag = mk_tag("par_pred", n);
+    b = big_val(n);
+    s = loop i {
+        initial .acc = 0;
+        while i < v.len;
+        acc' = acc + (v[i] else #outOfBounds -> @sentinel 0);
+    }.acc;
+    pmod(s + tag.len + pmod(b, 7), 2) == par
+}
+
+/// Creates a structured concurrency scope populated with heap-heavy child tasks.
+local mk_scope(sid: int, n: int) -> ConcScope {
+    ts = loop i {
+        initial .acc = [];
+        while i < n;
+        t = ScopeTask(
+            tid: sid * 16 + i,
+            label: mk_tag("task", sid * 16 + i),
+            buf: mk_vec(sid + i),
+            acc: big_val(sid + i),
+        );
+        acc' = acc.push(t);
+    }.acc;
+    ConcScope(sid:, st: #active, tasks: ts, trace: [mk_tag("open", sid)], done: 0, can: 0)
+}
+
+/// Cancels all remaining live tasks in [sc], dropping task heap buffers and recording cancellation.
+local cancel_scope(sc: ConcScope, reason: Utf8String) -> ConcScope {
+    rem = sc.tasks.len;
+    sc with { st = #cancelled(rem, reason), tasks = [], trace = sc.trace.push(reason), can = sc.can + rem }
+}
+
+/// Bounded-fuel recursive structured scope tree that cancels siblings on child failure or fuel limit.
+local eval_scope(depth: int, fuel: int, sid: int, fail_at: int) -> ScopeRes {
+    sc = mk_scope(sid, 4);
+    if fuel <= 0 { #fuelExhausted } else if depth <= 0 {
+        if sid == fail_at {
+            #scopeCan(cancel_scope(sc, mk_tag("leaf_can", sid)), mk_tag("leaf_ab", sid), mk_vec(sid + 3))
+        } else {
+            d = sc with {
+                st = #done(sc.tasks.len),
+                tasks = [],
+                trace = sc.trace.push(mk_tag("ok", sid)),
+                done = sc.tasks.len,
+            };
+            #scopeOk(d, d.done)
+        }
+    } else {
+        match eval_scope(depth - 1, fuel - 1, sid * 2 + 1, fail_at) {
+            #fuelExhausted -> #fuelExhausted,
+            #scopeCan(cs, rs, scr) -> {
+                c = cancel_scope(sc, rs);
+                #scopeCan(c with { can = c.can + cs.can }, rs, scr)
+            },
+            #scopeOk(ls, ln) -> match eval_scope(depth - 1, fuel - 1, sid * 2 + 2, fail_at) {
+                #fuelExhausted -> #fuelExhausted,
+                #scopeCan(rs_sc, rr, rscr) -> {
+                    c = cancel_scope(sc, rr);
+                    #scopeCan(c with { done = ln, can = c.can + rs_sc.can }, rr, rscr)
+                },
+                #scopeOk(rs_sc, rn) -> {
+                    tot = ls.done + rs_sc.done + sc.tasks.len;
+                    d = sc with {
+                        st = #done(ln + rn + sc.tasks.len),
+                        tasks = [],
+                        trace = sc.trace.push(mk_tag("join", sid)),
+                        done = tot,
+                    };
+                    #scopeOk(d, d.done)
+                },
+            },
+        }
+    }
+}
+
+/// Suite 3: `&&&`/`|||` short-circuit cancellation + recursive structured scope cancellation unwind.
+local suite_scope_cancel_unwind() -> bool {
+    par_ok = loop k {
+        initial .ok = true;
+        while k < SUITE_ROUNDS;
+        c1 = false &&& alloc_pred(k + 10, 0);
+        c2 = alloc_pred(k + 11, 1) &&& false;
+        c3 = true ||| alloc_pred(k + 12, 0);
+        c4 = alloc_pred(k + 13, 1) ||| true;
+        ok' = ok
+            && !c1
+            && !c2
+            && c3
+            && c4
+            && (alloc_pred(k, 0) ||| alloc_pred(k, 1))
+            && !(alloc_pred(k, 0) &&& alloc_pred(k, 1));
+    }.ok;
+    ok_g = match eval_scope(2, 12, 1, 999) { #scopeOk(sc, n) -> n == 28 && sc.tasks.len == 0, _ -> false };
+    can_g = match eval_scope(2, 12, 1, 9) {
+        #scopeCan(sc, _, _) -> sc.tasks.len == 0 && sc.can == 12 && sc.done == 12,
+        _ -> false,
+    };
+    fuel_g = match eval_scope(3, 1, 1, 999) { #fuelExhausted -> true, _ -> false };
+    par_ok && ok_g && can_g && fuel_g
+}
+
+/// Suite 4: Composed STM retry/rollback inside `with lock` inside a cancellable structured scope.
+local suite_composed_stm_lock_scope() -> bool {
+    r = loop k {
+        initial .st = mk_stm_store(42);
+        initial .lt = mk_lock_table(42);
+        initial .ok = 0;
+        initial .can = 0;
+        while k < 32;
+        sc = mk_scope(k + 1, 3);
+        m = pmod(k, 4);
+        o = stm_exec(st, pmod(k, 4), pmod(k + 2, 4), 25 + k, m);
+        (nlt, lok) = with_two_locks(lt, k + 1, m != 3, if o.committed { 0 } else { 2 });
+        fsc = if o.committed && lok { sc with { st = #done(3), tasks = [], done = 3 } } else {
+            cancel_scope(sc, mk_tag("comp", k))
+        };
+        st' = o.st;
+        lt' = nlt;
+        ok' = ok + if fsc.done == 3 { 1 } else { 0 };
+        can' = can + if fsc.can == 3 { 1 } else { 0 };
+    };
+    r.ok == 24 && r.can == 8 && r.lt.acq == 32 && r.lt.rel == 32
+}
+
+/// Suite 5: Deterministic PRNG high-churn slab & unwind fuzz storm across all 3 concurrency idioms.
+local suite_prng_slab_unwind_fuzz() -> bool {
+    r = loop k {
+        initial .st = mk_stm_store(101);
+        initial .lt = mk_lock_table(101);
+        initial .seed = 1337;
+        initial .cm = 0;
+        initial .rt = 0;
+        initial .ab = 0;
+        initial .lok = 0;
+        initial .lrb = 0;
+        initial .sok = 0;
+        initial .scan = 0;
+        initial .dig = 0;
+        while k < FUZZ_ROUNDS;
+        s1 = lcg(seed);
+        s2 = lcg(s1);
+        s3 = lcg(s2);
+        o = stm_exec(st, pmod(s1, 4), pmod(s2, 4), 10 + pmod(s3, 50), pmod(s1, 4));
+        lm = pmod(s2, 4);
+        lflt = if lm == 1 { 1 } else if lm == 2 { 2 } else { 0 };
+        (nlt, got_l) = with_two_locks(lt, k + 1, lm != 3, lflt);
+        (g_sok, g_scan) = match eval_scope(2, 10, 1, if pmod(s3, 3) == 0 { 9 } else { 999 }) {
+            #scopeOk(_, _) -> (1, 0),
+            (#scopeCan(_, _, _) | #fuelExhausted) -> (0, 1),
+        };
+        hit = pmod(s3, 2) == 0 &&& alloc_pred(k + 3, 0) ||| true;
+        st' = o.st;
+        lt' = nlt;
+        seed' = s3;
+        cm' = cm + o.ok;
+        rt' = rt + o.ret;
+        ab' = ab + o.ab;
+        lok' = lok + if got_l { 1 } else { 0 };
+        lrb' = lrb + if got_l { 0 } else { 1 };
+        sok' = sok + g_sok;
+        scan' = scan + g_scan;
+        dig' = dig + if hit { 1 } else { 0 } + o.ok + if got_l { 2 } else { 0 } + g_sok;
+    };
+    r.cm + r.ab == FUZZ_ROUNDS
+        && r.lok + r.lrb == FUZZ_ROUNDS
+        && r.sok + r.scan == FUZZ_ROUNDS
+        && r.rt > 0
+        && r.ab > 0
+        && r.lrb > 0
+        && r.scan > 0
+        && r.lt.acq == FUZZ_ROUNDS
+        && r.lt.rel == FUZZ_ROUNDS
+        && r.dig > FUZZ_ROUNDS
+}
+
+/// Entrypoint returning `0` iff all 5 STM/lock/scope unwind suites pass with `0` RC/Valgrind leaks.
+main() -> int = if !suite_stm_retry_rollback() { 1 } else if !suite_with_lock_unwind() {
+    2
+} else if !suite_scope_cancel_unwind() { 3 } else if !suite_composed_stm_lock_scope() {
+    4
+} else if !suite_prng_slab_unwind_fuzz() { 5 } else { 0 };
