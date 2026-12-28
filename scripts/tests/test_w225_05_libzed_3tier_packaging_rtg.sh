@@ -275,6 +275,88 @@ fi
 pass "negative control: rejected missing zir/ tier"
 
 # ---------------------------------------------------------------------------
+# 6B. Zero-Source Mode, Checker/Docstring Completeness, Source-Map & Embedded Meta
+# ---------------------------------------------------------------------------
+ZS_STAGE="${TMP_DIR}/stage_zero_source"
+mkdir -p "${ZS_STAGE}/bin"
+printf 'LIBZED_SO_WITH_ZMET_HEADER\n' >"${TMP_DIR}/libzed_embedded.so"
+mv "${TMP_DIR}/libzed_embedded.so" "${TMP_DIR}/libzed.so"
+"$HELPER" stage \
+  --zero-source \
+  --stage-root "$ZS_STAGE" \
+  --doc-src-dir "$IN_SRC" \
+  --zir-dir "$IN_ZIR" \
+  --lib-file "${TMP_DIR}/libzed.so" \
+  --version "0.9.1" \
+  --target "x86_64-linux-zs" \
+  --base-epoch "$BASE_EPOCH" \
+  --step "$STEP" >/dev/null
+ZS_LZ="${ZS_STAGE}/lib/libzed"
+[ ! -e "${ZS_LZ}/src" ] || fail "zero-source stage must not ship src/"
+"$HELPER" verify --libzed-dir "$ZS_LZ" --stage-root "$ZS_STAGE" --zero-source --require-embedded-meta >/dev/null
+pass "zero-source stage + verify + --require-embedded-meta passed with harvested docs and no src/"
+
+if "$HELPER" stage --zero-source --stage-root "${TMP_DIR}/zs_bad_src" \
+  --src-dir "$IN_SRC" --zir-dir "$IN_ZIR" --lib-file "${TMP_DIR}/libzed.so" >/dev/null 2>&1; then
+  fail "stage failed to reject --src-dir in --zero-source mode"
+fi
+mkdir -p "${ZS_LZ}/src"
+if "$HELPER" verify --libzed-dir "$ZS_LZ" --zero-source >/dev/null 2>&1; then
+  fail "verify failed to reject unexpected src/ in zero-source mode"
+fi
+rm -rf "${ZS_LZ}/src"
+"$HELPER" stamp --libzed-dir "$ZS_LZ" --zero-source --base-epoch "$BASE_EPOCH" --step "$STEP" >/dev/null
+pass "negative controls: rejected --src-dir and unexpected src/ in zero-source mode; stamp repaired"
+
+# Checker & docstring completeness negative controls on full-3tier .zed_meta
+DOC_LZ="${TMP_DIR}/stage_so/lib/libzed"
+cp "${DOC_LZ}/.zed_meta" "${TMP_DIR}/saved_full_meta"
+
+sed 's/^doc_module=.*/doc_module=TODO: fill/' "${TMP_DIR}/saved_full_meta" >"${DOC_LZ}/.zed_meta"
+touch_epoch "$T2" "${DOC_LZ}/.zed_meta"
+if "$HELPER" verify --libzed-dir "$DOC_LZ" >/dev/null 2>&1; then
+  fail "verify failed to reject placeholder doc_module"
+fi
+
+awk '
+  /^doc_sym=/ && !done { print; print; done=1; next }
+  { print }
+' "${TMP_DIR}/saved_full_meta" >"${DOC_LZ}/.zed_meta"
+touch_epoch "$T2" "${DOC_LZ}/.zed_meta"
+if "$HELPER" verify --libzed-dir "$DOC_LZ" >/dev/null 2>&1; then
+  fail "verify failed to reject duplicate doc_sym"
+fi
+
+sed 's/| non_blocking |/| bogus_blocking |/' "${TMP_DIR}/saved_full_meta" >"${DOC_LZ}/.zed_meta"
+touch_epoch "$T2" "${DOC_LZ}/.zed_meta"
+if "$HELPER" verify --libzed-dir "$DOC_LZ" >/dev/null 2>&1; then
+  fail "verify failed to reject invalid blocking lattice in sig_sym"
+fi
+
+sed 's/^src_map=.*/src_map=std.core.add | std\/missing.zed | 1/' "${TMP_DIR}/saved_full_meta" >"${DOC_LZ}/.zed_meta"
+touch_epoch "$T2" "${DOC_LZ}/.zed_meta"
+if "$HELPER" verify --libzed-dir "$DOC_LZ" >/dev/null 2>&1; then
+  fail "verify failed to reject broken src_map target in full-3tier mode"
+fi
+
+sed "s/^mtime_src_epoch=.*/mtime_src_epoch=${T2}/" "${TMP_DIR}/saved_full_meta" >"${DOC_LZ}/.zed_meta"
+touch_epoch "$T2" "${DOC_LZ}/.zed_meta"
+if "$HELPER" verify --libzed-dir "$DOC_LZ" >/dev/null 2>&1; then
+  fail "verify failed to reject inverted recorded mtime_src_epoch in .zed_meta"
+fi
+
+cp "${TMP_DIR}/saved_full_meta" "${DOC_LZ}/.zed_meta"
+touch_epoch "$T2" "${DOC_LZ}/.zed_meta"
+"$HELPER" verify --libzed-dir "$DOC_LZ" >/dev/null
+pass "negative controls: rejected placeholder doc, duplicate doc_sym, bad sig_sym, broken src_map, and inverted meta mtime"
+
+# Embedded-meta negative control (binary lacking .zed_meta / ZMET / ZEDM)
+if "$HELPER" verify --libzed-dir "$DOC_LZ" --require-embedded-meta >/dev/null 2>&1; then
+  fail "verify --require-embedded-meta failed to reject Tier 3 binary without .zed_meta marker"
+fi
+pass "negative control: --require-embedded-meta rejected binary lacking embedded .zed_meta"
+
+# ---------------------------------------------------------------------------
 # 7. Documentation Coverage & Leak Scan
 # ---------------------------------------------------------------------------
 for token in \
