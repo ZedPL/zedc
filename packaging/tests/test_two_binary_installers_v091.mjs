@@ -568,12 +568,25 @@ const CANONICAL_BACKEND_STEMS = [
       await fsp.mkdir(path.join(top, "bin"), { recursive: true });
       await fsp.mkdir(path.join(top, "lib/zed/rt"), { recursive: true });
       await fsp.mkdir(path.join(top, "lib/zed/backends"), { recursive: true });
+      await fsp.mkdir(path.join(top, "lib/libzed/src/core"), { recursive: true });
+      await fsp.mkdir(path.join(top, "lib/libzed/zir/core"), { recursive: true });
       await fsp.writeFile(path.join(top, "bin/zedc"), "BIN_ZEDC", { mode: 0o755 });
       await fsp.writeFile(path.join(top, "bin/zedc-cross"), "BIN_CROSS", { mode: 0o755 });
       await fsp.writeFile(path.join(top, "bin/zedi"), "BIN_ZEDI", { mode: 0o755 });
       await fsp.writeFile(path.join(top, "bin/zedsh"), "BIN_ZEDSH", { mode: 0o755 });
       await fsp.writeFile(path.join(top, "lib/zed/rt/libzed_rt_pure.a"), "!<arch>\n");
       await fsp.writeFile(path.join(top, "lib/zed/rt/zed_start.o"), "START_OBJ");
+      await fsp.writeFile(path.join(top, "lib/libzed/src/core/id.zed"), "pub fn id(x: i64) -> i64 { return x; }\n");
+      await fsp.writeFile(path.join(top, "lib/libzed/zir/core/id.zir"), "ZIR1 core/id\n");
+      await fsp.writeFile(path.join(top, "lib/libzed/libzed.so"), "ZMET\x00\x01SO", { mode: 0o755 });
+      await fsp.writeFile(
+        path.join(top, "lib/libzed/.zed_meta"),
+        "schema_version=libzed.meta/v1\nprofile=full-3tier\ntier3_lib=libzed.so\nmtime_src_epoch=1767225480\nmtime_zir_epoch=1767225540\nmtime_lib_epoch=1767225600\nmtime_meta_epoch=1767225600\n",
+      );
+      await fsp.utimes(path.join(top, "lib/libzed/src/core/id.zed"), 1767225480, 1767225480);
+      await fsp.utimes(path.join(top, "lib/libzed/zir/core/id.zir"), 1767225540, 1767225540);
+      await fsp.utimes(path.join(top, "lib/libzed/libzed.so"), 1767225600, 1767225600);
+      await fsp.utimes(path.join(top, "lib/libzed/.zed_meta"), 1767225600, 1767225600);
       for (const stem of CANONICAL_BACKEND_STEMS) {
         await fsp.writeFile(path.join(top, `lib/zed/backends/${stem}.so`), `PKG_${stem}`, { mode: 0o755 });
       }

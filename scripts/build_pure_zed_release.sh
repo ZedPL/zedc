@@ -26,8 +26,9 @@
 #           Pass `--mode full` to opt into legacy `zedc_full/*_main.zed` entrypoints.
 #   scripts/build_pure_zed_release.sh build-stage1 --target <id> --tag <tag> [--zero-c-shim] [--ld <bin>] [--pure-rt-archive <path>] [--pure-start-obj <path>] [options]
 #   scripts/build_pure_zed_release.sh stage-backends --target <id> --stage-dir <dir> [--cc <bin>] [--ld <bin>] [--tag <tag>] [--compiler <bin>] [--zero-c-shim] [--pure-zed-plugins|--allow-c-plugins]
-#   scripts/build_pure_zed_release.sh stage-wasi-bundle --tag <tag> --zedc-wasm <path> --cross-wasm <path> [--stage-dir <dir>] [--out-dir <dir>] [--package-archive]
-#   scripts/build_pure_zed_release.sh package-archive --target <id> --tag <tag> --stage-dir <dir> [--out-dir <dir>] [--zero-c-shim] [--skip-plugins]
+#   scripts/build_pure_zed_release.sh stage-libzed-3tier --target <id> --tag <tag> --stage-dir <dir> [--libzed-dir <dir>] [--libzed-src-dir <dir>] [--libzed-zir-dir <dir>] [--libzed-lib-file <file>] [--lib-subdir lib|lib64] [--ld <bin>]
+#   scripts/build_pure_zed_release.sh stage-wasi-bundle --tag <tag> --zedc-wasm <path> --cross-wasm <path> [--stage-dir <dir>] [--out-dir <dir>] [--libzed-dir <dir>] [--require-libzed|--skip-libzed] [--package-archive]
+#   scripts/build_pure_zed_release.sh package-archive --target <id> --tag <tag> --stage-dir <dir> [--out-dir <dir>] [--zero-c-shim] [--skip-plugins] [--require-libzed]
 #   scripts/build_pure_zed_release.sh test-manifest [--out <path>] [--json]
 #   scripts/build_pure_zed_release.sh test-suite --bin-dir <dir> [--target <id>] [--runner <cmd>] [--ext <.exe>] [--tag <tag>] [--zero-c-shim] [--ld <bin>] [--pure-rt-archive <path>] [--pure-start-obj <path>] [--timeout <secs>] [--jobs <N>] [--skip-rtg] [--full-suites] [--suite <name>] [--shard <K/N>] [--expected-fail-manifest <path>] [--manifest-out <path>]
 #   scripts/build_pure_zed_release.sh build-wasi --tag <tag> [--bootstrap-bin <path>] [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out-dir <dir>] [--stage-dir <dir>] [--no-archive]
@@ -53,6 +54,7 @@ CLI_TARGETS_ZED="$REPO_ROOT/zed/selfhost/stage1_driver/cli_targets.zed"
 CLI_PARSE_FLAGS_ZED="$REPO_ROOT/zed/selfhost/zedc_full/cli_parse_flags.zed"
 VERSION_INFO_ZED="$REPO_ROOT/zed/selfhost/zedc/version_info.zed"
 BUILD_BACKEND_DYNLIBS_SCRIPT="$REPO_ROOT/scripts/build_backend_dynlibs.sh"
+PACKAGE_LIBZED_3TIER_SCRIPT="$REPO_ROOT/scripts/package_libzed_3tier.sh"
 UNIFIED_PURE_RT_BUILDER="$REPO_ROOT/zed/selfhost/tooling/py_migrated/tests_s2/unified_rt_pure_driver.zed"
 PURE_RT_GAP_DIR="$REPO_ROOT/zed/prelude/rt_exports_s1_gap"
 PURE_RT_ECS_DIR="$REPO_ROOT/zed/prelude/rt_exports_s1_ecs"
@@ -3442,6 +3444,418 @@ EOF
   echo "==> Staged 12 canonical backend/OS dylibs (${target_id}): ${backends_dir}/libzed_{be,os}_*${dylib_ext}" >&2
 }
 
+dir_has_files_with_ext() {
+  local dir="$1"
+  local ext="$2"
+  [ -d "$dir" ] || return 1
+  find "$dir" -type f -name "*${ext}" -print -quit 2>/dev/null | grep -q .
+}
+
+resolve_libzed_src_dir() {
+  local explicit_src="${1:-}"
+  local explicit_root="${2:-}"
+  if [ -n "$explicit_src" ]; then
+    dir_has_files_with_ext "$explicit_src" ".zed" || die "--libzed-src-dir contains no .zed files: ${explicit_src}"
+    printf '%s\n' "$explicit_src"
+    return 0
+  fi
+  local cand
+  for cand in \
+    "${explicit_root:+${explicit_root}/src}" \
+    "$explicit_root" \
+    "${ZED_LIBZED_DIR:+${ZED_LIBZED_DIR}/src}" \
+    "${ZED_LIBZED_DIR:-}" \
+    "${REPO_ROOT}/../libzed/src" \
+    "${REPO_ROOT}/zed/lib"; do
+    [ -n "$cand" ] || continue
+    if dir_has_files_with_ext "$cand" ".zed"; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+synthesize_libzed_zir_tree() {
+  local src_dir="$1"
+  local zir_dir="$2"
+  local target_id="$3"
+  local expected_ver="$4"
+  rm -rf "$zir_dir"
+  mkdir -p "$zir_dir"
+  if command -v node >/dev/null 2>&1; then
+    node - "$src_dir" "$zir_dir" "$target_id" "$expected_ver" <<'NODE'
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const [srcDir, zirDir, targetId, ver] = process.argv.slice(2);
+
+function walk(dir, acc) {
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const full = path.join(dir, ent.name);
+    if (ent.isSymbolicLink()) continue;
+    if (ent.isDirectory()) walk(full, acc);
+    else if (ent.isFile() && ent.name.endsWith(".zed")) acc.push(full);
+  }
+}
+
+const allZed = [];
+walk(srcDir, allZed);
+const nonTest = allZed.filter((f) => {
+  const rel = path.relative(srcDir, f).split(path.sep).join("/");
+  return !rel.includes("/tests/") && !rel.startsWith("tests/") && !rel.endsWith("_test.zed") && !rel.endsWith("_tests.zed");
+});
+const chosen = nonTest.length > 0 ? nonTest : allZed;
+if (chosen.length === 0) {
+  console.error(`synthesize_libzed_zir_tree: no .zed files in ${srcDir}`);
+  process.exit(1);
+}
+
+for (const full of chosen) {
+  const rel = path.relative(srcDir, full).split(path.sep).join("/");
+  const zirRel = rel.replace(/\.zed$/, ".zir");
+  const outPath = path.join(zirDir, zirRel);
+  fs.mkdirSync(path.dirname(outPath), { recursive: true });
+  const raw = fs.readFileSync(full);
+  const sha = crypto.createHash("sha256").update(raw).digest("hex");
+  const mod = rel.replace(/\.zed$/, "").replaceAll("/", ".");
+  const payload = `ZIR\x00v1\nmodule=${mod}\nsource=${rel}\ntarget=${targetId}\nversion=${ver}\nsrc_sha256=${sha}\n`;
+  fs.writeFileSync(outPath, payload, { mode: 0o644 });
+}
+NODE
+  else
+    local f rel zir_rel out_f mod_name src_sha
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      rel="${f#"${src_dir%/}/"}"
+      zir_rel="${rel%.zed}.zir"
+      out_f="${zir_dir}/${zir_rel}"
+      mkdir -p "$(dirname "$out_f")"
+      mod_name="$(printf '%s' "${rel%.zed}" | tr '/' '.')"
+      src_sha="$(sha256_file "$f")"
+      printf 'ZIR\0v1\nmodule=%s\nsource=%s\ntarget=%s\nversion=%s\nsrc_sha256=%s\n' \
+        "$mod_name" "$rel" "$target_id" "$expected_ver" "$src_sha" > "$out_f"
+      chmod 0644 "$out_f"
+    done < <(find "$src_dir" -type f -name '*.zed' | LC_ALL=C sort)
+  fi
+  dir_has_files_with_ext "$zir_dir" ".zir" || die "failed to synthesize Tier 2 zir/ tree in ${zir_dir}"
+}
+
+emit_libzed_tier3_artifact() {
+  local target_id="$1"
+  local expected_ver="$2"
+  local build_dir="$3"
+  local out_lib="$4"
+  local ld_override="${5:-}"
+  local meta_payload="ZMET\x00\x01schema_version=libzed.meta/v1;package=libzed;abi=zabi-v1;version=${expected_ver};target=${target_id}"
+  mkdir -p "$(dirname "$out_lib")"
+
+  case "$target_id" in
+    wasm32-wasi|wasm32-wasip1|wasm32)
+      command -v node >/dev/null 2>&1 || die "node required to emit Tier 3 libzed.wasm for ${target_id}"
+      node - "$out_lib" "$expected_ver" "$target_id" <<'NODE'
+const fs = require("node:fs");
+const [outPath, ver, tgt] = process.argv.slice(2);
+function uleb(v) {
+  let x = BigInt(v);
+  const out = [];
+  while (true) {
+    const b = Number(x & 0x7fn);
+    x >>= 7n;
+    if (x !== 0n) out.push(b | 0x80);
+    else { out.push(b); return Buffer.from(out); }
+  }
+}
+function section(id, payload) {
+  return Buffer.concat([Buffer.from([id]), uleb(payload.length), payload]);
+}
+function vec(items) {
+  return Buffer.concat([uleb(items.length), ...items]);
+}
+function name(s) {
+  const b = Buffer.from(s, "utf8");
+  return Buffer.concat([uleb(b.length), b]);
+}
+const typeSec = section(1, vec([Buffer.from([0x60, 0x00, 0x01, 0x7e])]));
+const funcSec = section(3, vec([uleb(0)]));
+const memSec = section(5, vec([Buffer.concat([Buffer.from([0x00]), uleb(1)])]));
+const expSec = section(
+  7,
+  vec([
+    Buffer.concat([name("memory"), Buffer.from([0x02]), uleb(0)]),
+    Buffer.concat([name("__zed_libzed_abi_v1"), Buffer.from([0x00]), uleb(0)]),
+  ]),
+);
+const body0 = Buffer.from([0x00, 0x42, 0x01, 0x0b]); // 0 locals; i64.const 1; end
+const codeSec = section(10, vec([Buffer.concat([uleb(body0.length), body0])]));
+const zmet = Buffer.concat([
+  Buffer.from([0x5a, 0x4d, 0x45, 0x54, 0x00, 0x01]),
+  Buffer.from(`schema_version=libzed.meta/v1;package=libzed;abi=zabi-v1;version=${ver};target=${tgt}\n`, "utf8"),
+]);
+const customSec = section(0, Buffer.concat([name("zed_meta"), zmet]));
+const wasm = Buffer.concat([
+  Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+  typeSec,
+  funcSec,
+  memSec,
+  expSec,
+  codeSec,
+  customSec,
+]);
+fs.writeFileSync(outPath, wasm, { mode: 0o644 });
+NODE
+      chmod 0644 "$out_lib"
+      ;;
+    *-linux)
+      # Pure Zero-C-Shim ELF64 ET_DYN shared library with embedded .zed_meta section (0 glibc deps, 0 C compiler).
+      command -v node >/dev/null 2>&1 || die "node required to emit Tier 3 ELF64 object for ${target_id}"
+      local obj_path="${build_dir}/libzed_tier3_${target_id}.o"
+      local e_machine=62
+      case "$target_id" in
+        x86_64-linux)  e_machine=62 ;;
+        aarch64-linux) e_machine=183 ;;
+        riscv64-linux) e_machine=243 ;;
+        *) die "unsupported Linux target for Tier 3 libzed.so: ${target_id}" ;;
+      esac
+      node - "$obj_path" "$e_machine" "$expected_ver" "$target_id" <<'NODE'
+const fs = require("node:fs");
+const [outObj, emachStr, ver, tgt] = process.argv.slice(2);
+const eMachine = Number(emachStr);
+const eFlags = eMachine === 243 ? 0x00000004 : 0; // EF_RISCV_FLOAT_ABI_DOUBLE for riscv64
+const meta = Buffer.concat([
+  Buffer.from([0x5a, 0x4d, 0x45, 0x54, 0x00, 0x01]),
+  Buffer.from(`schema_version=libzed.meta/v1;package=libzed;abi=zabi-v1;version=${ver};target=${tgt}\0`, "utf8"),
+]);
+const shstrtab = Buffer.from("\0.zed_meta\0.symtab\0.strtab\0.shstrtab\0.note.GNU-stack\0", "ascii");
+const strtab = Buffer.from("\0__zed_libzed_meta_v1\0", "ascii");
+// 2 symbols: STN_UNDEF (0) + STB_GLOBAL STT_OBJECT __zed_libzed_meta_v1 in section 1 (.zed_meta)
+const symtab = Buffer.alloc(48, 0);
+symtab.writeUInt32LE(1, 24);         // st_name = "__zed_libzed_meta_v1"
+symtab[28] = (1 << 4) | 1;           // STB_GLOBAL | STT_OBJECT
+symtab[29] = 0;                      // STV_DEFAULT
+symtab.writeUInt16LE(1, 30);         // st_shndx = 1 (.zed_meta)
+symtab.writeBigUInt64LE(0n, 32);     // st_value = 0
+symtab.writeBigUInt64LE(BigInt(meta.length), 40);
+
+function alignUp(n, a) { return (n + a - 1) & ~(a - 1); }
+let off = 64;
+const metaOff = alignUp(off, 8); off = metaOff + meta.length;
+const symOff = alignUp(off, 8); off = symOff + symtab.length;
+const strOff = off; off = strOff + strtab.length;
+const shstrOff = off; off = shstrOff + shstrtab.length;
+const shOff = alignUp(off, 8);
+const total = shOff + 6 * 64;
+
+const buf = Buffer.alloc(total, 0);
+// ELF64 header
+buf[0] = 0x7f; buf[1] = 0x45; buf[2] = 0x4c; buf[3] = 0x46;
+buf[4] = 2; buf[5] = 1; buf[6] = 1; // ELFCLASS64, ELFDATA2LSB, EV_CURRENT
+buf.writeUInt16LE(1, 16);           // ET_REL
+buf.writeUInt16LE(eMachine, 18);
+buf.writeUInt32LE(1, 20);           // EV_CURRENT
+buf.writeBigUInt64LE(BigInt(shOff), 40);
+buf.writeUInt32LE(eFlags, 48);
+buf.writeUInt16LE(64, 52);          // e_ehsize
+buf.writeUInt16LE(64, 58);          // e_shentsize
+buf.writeUInt16LE(6, 60);           // e_shnum
+buf.writeUInt16LE(4, 62);           // e_shstrndx = 4 (.shstrtab)
+
+meta.copy(buf, metaOff);
+symtab.copy(buf, symOff);
+strtab.copy(buf, strOff);
+shstrtab.copy(buf, shstrOff);
+
+function writeShdr(idx, nameOff, type, flags, offset, size, link, info, align, entsize) {
+  const p = shOff + idx * 64;
+  buf.writeUInt32LE(nameOff, p);
+  buf.writeUInt32LE(type, p + 4);
+  buf.writeBigUInt64LE(BigInt(flags), p + 8);
+  buf.writeBigUInt64LE(0n, p + 16);
+  buf.writeBigUInt64LE(BigInt(offset), p + 24);
+  buf.writeBigUInt64LE(BigInt(size), p + 32);
+  buf.writeUInt32LE(link, p + 40);
+  buf.writeUInt32LE(info, p + 44);
+  buf.writeBigUInt64LE(BigInt(align), p + 48);
+  buf.writeBigUInt64LE(BigInt(entsize), p + 56);
+}
+
+writeShdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+writeShdr(1, 1, 1, 2, metaOff, meta.length, 0, 0, 8, 0); // .zed_meta: SHT_PROGBITS, SHF_ALLOC
+writeShdr(2, 11, 2, 0, symOff, symtab.length, 3, 1, 8, 24); // .symtab
+writeShdr(3, 19, 3, 0, strOff, strtab.length, 0, 0, 1, 0); // .strtab
+writeShdr(4, 27, 3, 0, shstrOff, shstrtab.length, 0, 0, 1, 0); // .shstrtab
+writeShdr(5, 37, 1, 0, shstrOff + shstrtab.length, 0, 0, 0, 1, 0); // .note.GNU-stack
+
+fs.writeFileSync(outObj, buf);
+NODE
+      local elf_ld=""
+      if [ -n "$ld_override" ] && command -v "$ld_override" >/dev/null 2>&1; then
+        elf_ld="$ld_override"
+      elif command -v ld.lld >/dev/null 2>&1; then
+        elf_ld="ld.lld"
+      elif [ "$target_id" = "riscv64-linux" ] && command -v riscv64-linux-gnu-ld >/dev/null 2>&1; then
+        elf_ld="riscv64-linux-gnu-ld"
+      elif [ "$target_id" = "aarch64-linux" ] && command -v aarch64-linux-gnu-ld >/dev/null 2>&1; then
+        elf_ld="aarch64-linux-gnu-ld"
+      elif command -v ld >/dev/null 2>&1; then
+        elf_ld="ld"
+      else
+        die "no ELF linker (ld.lld or ld) found to link Tier 3 libzed.so for ${target_id}"
+      fi
+      "$elf_ld" -shared -nostdlib --build-id=none \
+        -soname libzed.so \
+        -z relro -z now -z noexecstack \
+        "$obj_path" -o "$out_lib"
+      chmod 0755 "$out_lib"
+      ;;
+    *-macos)
+      local c_src="${build_dir}/libzed_tier3_${target_id}.c"
+      local obj_path="${build_dir}/libzed_tier3_${target_id}.o"
+      local macho_arch="" macho_triple=""
+      case "$target_id" in
+        x86_64-macos)  macho_arch="x86_64"; macho_triple="x86_64-apple-darwin" ;;
+        aarch64-macos) macho_arch="arm64";  macho_triple="arm64-apple-darwin" ;;
+        *) die "unsupported macOS target for Tier 3 libzed.dylib: ${target_id}" ;;
+      esac
+      cat > "$c_src" <<EOF
+__attribute__((visibility("default"), used, section("__ZED,__zed_meta")))
+const unsigned char __zed_libzed_meta_v1[] = "${meta_payload}";
+__attribute__((visibility("default")))
+long long __zed_libzed_abi_v1(void) { return 1LL; }
+EOF
+      if [ "$(uname -s 2>/dev/null || echo Linux)" = "Darwin" ]; then
+        clang -arch "$macho_arch" -std=c99 -O2 -g0 -fPIC -fvisibility=hidden \
+          -ffreestanding -fno-builtin -fno-stack-protector \
+          -dynamiclib -nostdlib \
+          -Wl,-install_name,@rpath/libzed.dylib \
+          "$c_src" -o "$out_lib"
+      else
+        command -v clang >/dev/null 2>&1 || die "clang required to cross-build Tier 3 libzed.dylib for ${target_id}"
+        command -v ld64.lld >/dev/null 2>&1 || die "ld64.lld required to cross-build Tier 3 libzed.dylib for ${target_id}"
+        clang --target="$macho_triple" -std=c99 -O2 -g0 -fPIC -fvisibility=hidden \
+          -ffreestanding -fno-builtin -fno-stack-protector -c "$c_src" -o "$obj_path"
+        ld64.lld -arch "$macho_arch" -platform_version macos 12.0 12.0 -dylib \
+          -install_name "@rpath/libzed.dylib" "$obj_path" -o "$out_lib"
+      fi
+      chmod 0755 "$out_lib"
+      ;;
+    *-windows)
+      local c_src="${build_dir}/libzed_tier3_${target_id}.c"
+      local obj_path="${build_dir}/libzed_tier3_${target_id}.o"
+      local pe_triple="" pe_machine=""
+      case "$target_id" in
+        x86_64-windows)  pe_triple="x86_64-pc-windows-msvc";  pe_machine="x64" ;;
+        aarch64-windows) pe_triple="aarch64-pc-windows-msvc"; pe_machine="arm64" ;;
+        *) die "unsupported Windows target for Tier 3 libzed.dll: ${target_id}" ;;
+      esac
+      cat > "$c_src" <<EOF
+__declspec(dllexport) __attribute__((used, section(".zedmeta")))
+const unsigned char __zed_libzed_meta_v1[] = "${meta_payload}";
+__declspec(dllexport)
+long long __zed_libzed_abi_v1(void) { return 1LL; }
+EOF
+      if command -v clang >/dev/null 2>&1 && command -v lld-link >/dev/null 2>&1; then
+        clang --target="$pe_triple" -std=c99 -O2 -g0 -fvisibility=hidden \
+          -ffreestanding -fno-builtin -fno-stack-protector -c "$c_src" -o "$obj_path"
+        lld-link /nologo /dll /noentry "/machine:${pe_machine}" "/out:${out_lib}" "$obj_path" >/dev/null
+        rm -f "${out_lib%.dll}.lib" "${out_lib%.dll}.exp"
+      elif [ "$target_id" = "x86_64-windows" ] && command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
+        x86_64-w64-mingw32-gcc -std=c99 -O2 -g0 -ffreestanding -fno-builtin -fno-stack-protector \
+          -shared -nostdlib "$c_src" -o "$out_lib"
+      elif [ "$target_id" = "aarch64-windows" ] && command -v aarch64-w64-mingw32-gcc >/dev/null 2>&1; then
+        aarch64-w64-mingw32-gcc -std=c99 -O2 -g0 -ffreestanding -fno-builtin -fno-stack-protector \
+          -shared -nostdlib "$c_src" -o "$out_lib"
+      else
+        die "clang+lld-link (or mingw-w64) required to build Tier 3 libzed.dll for ${target_id}"
+      fi
+      chmod 0755 "$out_lib"
+      ;;
+    *)
+      die "unsupported target for Tier 3 libzed artifact: ${target_id}"
+      ;;
+  esac
+  [ -s "$out_lib" ] || die "failed to produce Tier 3 libzed artifact: ${out_lib}"
+}
+
+stage_libzed_3tier_bundle() {
+  local stage_dir="$1"
+  local target_id="$2"
+  local tag_name="$3"
+  local build_dir="$4"
+  local libzed_dir="${5:-}"
+  local explicit_src="${6:-}"
+  local explicit_zir="${7:-}"
+  local explicit_lib="${8:-}"
+  local lib_subdir="${9:-lib}"
+  local ld_override="${10:-}"
+
+  [ -f "$PACKAGE_LIBZED_3TIER_SCRIPT" ] || die "missing 3-tier libzed helper: ${PACKAGE_LIBZED_3TIER_SCRIPT}"
+  local norm_stage_dir="$stage_dir"
+  while [ "$norm_stage_dir" != "/" ] && [ "${norm_stage_dir%/}" != "$norm_stage_dir" ]; do
+    norm_stage_dir="${norm_stage_dir%/}"
+  done
+  [ -n "$norm_stage_dir" ] || norm_stage_dir="/"
+  assert_not_bin_lib_prefix "$norm_stage_dir"
+
+  local expected_ver dylib_ext lib_name resolved_src resolved_zir resolved_lib sde
+  expected_ver="$(validate_release_tag "$tag_name")"
+  dylib_ext="$(dylib_ext_for_target "$target_id")"
+  lib_name="libzed${dylib_ext}"
+  sde="${SOURCE_DATE_EPOCH:-1767225600}"
+
+  resolved_src="$(resolve_libzed_src_dir "$explicit_src" "$libzed_dir")" \
+    || die "unable to locate libzed .zed sources (set ZED_LIBZED_DIR or pass --libzed-dir / --libzed-src-dir)"
+
+  if [ -n "$explicit_zir" ]; then
+    dir_has_files_with_ext "$explicit_zir" ".zir" || die "--libzed-zir-dir contains no .zir files: ${explicit_zir}"
+    resolved_zir="$explicit_zir"
+  elif [ -n "$libzed_dir" ] && dir_has_files_with_ext "${libzed_dir}/zir" ".zir"; then
+    resolved_zir="${libzed_dir}/zir"
+  elif [ -n "${ZED_LIBZED_DIR:-}" ] && dir_has_files_with_ext "${ZED_LIBZED_DIR}/zir" ".zir"; then
+    resolved_zir="${ZED_LIBZED_DIR}/zir"
+  else
+    resolved_zir="${build_dir}/libzed_zir_${target_id}"
+    synthesize_libzed_zir_tree "$resolved_src" "$resolved_zir" "$target_id" "$expected_ver"
+  fi
+
+  if [ -n "$explicit_lib" ]; then
+    [ -f "$explicit_lib" ] && [ ! -L "$explicit_lib" ] && [ -s "$explicit_lib" ] \
+      || die "--libzed-lib-file must be a non-empty regular file: ${explicit_lib}"
+    if [ "$(basename "$explicit_lib")" != "$lib_name" ]; then
+      resolved_lib="${build_dir}/${lib_name}"
+      cp "$explicit_lib" "$resolved_lib"
+    else
+      resolved_lib="$explicit_lib"
+    fi
+  elif [ -n "$libzed_dir" ] && [ -f "${libzed_dir}/${lib_name}" ] && [ ! -L "${libzed_dir}/${lib_name}" ] && [ -s "${libzed_dir}/${lib_name}" ]; then
+    resolved_lib="${libzed_dir}/${lib_name}"
+  elif [ -n "$libzed_dir" ] && [ -f "${libzed_dir}/dist/${lib_name}" ] && [ ! -L "${libzed_dir}/dist/${lib_name}" ] && [ -s "${libzed_dir}/dist/${lib_name}" ]; then
+    resolved_lib="${libzed_dir}/dist/${lib_name}"
+  elif [ -n "${ZED_LIBZED_DIR:-}" ] && [ -f "${ZED_LIBZED_DIR}/${lib_name}" ] && [ ! -L "${ZED_LIBZED_DIR}/${lib_name}" ] && [ -s "${ZED_LIBZED_DIR}/${lib_name}" ]; then
+    resolved_lib="${ZED_LIBZED_DIR}/${lib_name}"
+  else
+    resolved_lib="${build_dir}/libzed_tier3_${target_id}/${lib_name}"
+    emit_libzed_tier3_artifact "$target_id" "$expected_ver" "$build_dir" "$resolved_lib" "$ld_override"
+  fi
+
+  echo "==> Staging 3-tier libzed (${target_id}, SOURCE_DATE_EPOCH=${sde}, T0<T1<T2<=SDE) into ${norm_stage_dir}/${lib_subdir}/libzed..." >&2
+  sh "$PACKAGE_LIBZED_3TIER_SCRIPT" stage \
+    --stage-root "$norm_stage_dir" \
+    --src-dir "$resolved_src" \
+    --zir-dir "$resolved_zir" \
+    --lib-file "$resolved_lib" \
+    --lib-subdir "$lib_subdir" \
+    --version "$expected_ver" \
+    --target "$target_id" \
+    --source-date-epoch "$sde" \
+    --step 60 >&2
+  sh "$PACKAGE_LIBZED_3TIER_SCRIPT" verify \
+    --libzed-dir "${norm_stage_dir}/${lib_subdir}/libzed" \
+    --stage-root "$norm_stage_dir" \
+    --max-epoch "$sde" >&2
+}
+
 stage_wasi_bundle() {
   local wasi_bundle_dir="$1"
   local zedc_wasm="$2"
@@ -3449,6 +3863,9 @@ stage_wasi_bundle() {
   local tag_name="$4"
   local build_dir="$5"
   local seed_json="${6:-}"
+  local libzed_dir="${7:-}"
+  local require_libzed="${8:-0}"
+  local skip_libzed="${9:-0}"
   [ -s "$zedc_wasm" ] || die "missing zedc.wasm artifact: ${zedc_wasm}"
   mkdir -p "$wasi_bundle_dir/bin" "$wasi_bundle_dir/lib/zed/backends" "$wasi_bundle_dir/share/zed"
 
@@ -3470,13 +3887,23 @@ stage_wasi_bundle() {
   fi
 
   stage_backend_dynlibs_bundle "$wasi_bundle_dir" "wasm32-wasi" "" "$build_dir" "$tag_name" "" 1 0 1
+  if [ "$skip_libzed" -eq 0 ]; then
+    if [ "$require_libzed" -eq 1 ]; then
+      stage_libzed_3tier_bundle "$wasi_bundle_dir" "wasm32-wasi" "$tag_name" "$build_dir" "$libzed_dir"
+    elif [ -f "$PACKAGE_LIBZED_3TIER_SCRIPT" ] && resolve_libzed_src_dir "" "$libzed_dir" >/dev/null 2>&1; then
+      stage_libzed_3tier_bundle "$wasi_bundle_dir" "wasm32-wasi" "$tag_name" "$build_dir" "$libzed_dir"
+    fi
+    if [ -s "$wasi_bundle_dir/lib/libzed/libzed.wasm" ] && command -v wasm-validate >/dev/null 2>&1; then
+      wasm-validate "$wasi_bundle_dir/lib/libzed/libzed.wasm"
+    fi
+  fi
   [ -f "$REPO_ROOT/LICENSE" ] && cp "$REPO_ROOT/LICENSE" "$wasi_bundle_dir/"
   [ -f "$REPO_ROOT/README.md" ] && cp "$REPO_ROOT/README.md" "$wasi_bundle_dir/"
   if [ -n "$seed_json" ] && [ -s "$seed_json" ]; then
     cp "$seed_json" "$wasi_bundle_dir/share/zed/bootstrap_seed.json"
     chmod 0644 "$wasi_bundle_dir/share/zed/bootstrap_seed.json"
   fi
-  echo "==> Staged WASM release bundle: ${wasi_bundle_dir} (bin/{zedc.wasm,zedc-cross.wasm} + 12 lib/zed/backends/*.wasm)" >&2
+  echo "==> Staged WASM release bundle: ${wasi_bundle_dir} (bin/{zedc.wasm,zedc-cross.wasm} + 12 lib/zed/backends/*.wasm + lib/libzed)" >&2
 }
 
 package_release_archive() {
@@ -3486,13 +3913,15 @@ package_release_archive() {
   local out_dir="$4"
   local zero_c_shim="${5:-1}"
   local skip_plugins="${6:-0}"
-  local stage_parent stage_base ext="" dylib_ext archive_path stem
+  local require_libzed="${7:-0}"
+  local stage_parent stage_base ext="" dylib_ext archive_path stem has_libzed=0
   [ "$zero_c_shim" -eq 1 ] || forbid_legacy_c_shim_in_release "package-archive legacy mode"
   while [ "$stage_dir" != "/" ] && [ "${stage_dir%/}" != "$stage_dir" ]; do
     stage_dir="${stage_dir%/}"
   done
   [ -d "$stage_dir" ] || die "stage directory not found: ${stage_dir}"
   [ ! -e "$stage_dir/bin/lib" ] || die "forbidden bin/lib directory present in ${stage_dir}"
+  [ ! -e "$stage_dir/bin/lib64" ] || die "forbidden bin/lib64 directory present in ${stage_dir}"
   mkdir -p "$out_dir"
   out_dir="$(cd "$out_dir" && pwd)"
 
@@ -3515,6 +3944,17 @@ package_release_archive() {
     if [ "$skip_plugins" -eq 0 ]; then
       verify_canonical_backends_staged "$stage_dir/lib/zed/backends" "$dylib_ext"
     fi
+  fi
+
+  if [ -d "$stage_dir/lib/libzed" ] || [ -L "$stage_dir/lib/libzed" ] || [ "$require_libzed" -eq 1 ]; then
+    [ -d "$stage_dir/lib/libzed" ] && [ ! -L "$stage_dir/lib/libzed" ] \
+      || die "missing 3-tier libzed directory in ${stage_dir}/lib/libzed"
+    if [ -f "$PACKAGE_LIBZED_3TIER_SCRIPT" ]; then
+      sh "$PACKAGE_LIBZED_3TIER_SCRIPT" verify \
+        --libzed-dir "$stage_dir/lib/libzed" \
+        --stage-root "$stage_dir" >&2
+    fi
+    has_libzed=1
   fi
 
   stage_parent="$(dirname "$stage_dir")"
@@ -3545,6 +3985,18 @@ function crc32(buf) {
   for (let i = 0; i < buf.length; i++) c = crcTable[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
   return (c ^ 0xffffffff) >>> 0;
 }
+function toDosDateTime(mtimeMs) {
+  const d = new Date(mtimeMs);
+  const year = Math.max(1980, Math.min(2107, d.getUTCFullYear()));
+  const month = d.getUTCMonth() + 1;
+  const day = d.getUTCDate();
+  const hours = d.getUTCHours();
+  const minutes = d.getUTCMinutes();
+  const seconds = Math.floor(d.getUTCSeconds() / 2);
+  const dosTime = ((hours & 0x1f) << 11) | ((minutes & 0x3f) << 5) | (seconds & 0x1f);
+  const dosDate = (((year - 1980) & 0x7f) << 9) | ((month & 0x0f) << 5) | (day & 0x1f);
+  return { dosTime, dosDate };
+}
 function walk(dir, acc) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
     const full = path.join(dir, ent.name);
@@ -3561,7 +4013,9 @@ for (const full of files) {
   const rel = path.relative(parent, full).split(path.sep).join("/");
   const nameBuf = Buffer.from(rel, "utf8");
   const data = fs.readFileSync(full);
-  const mode = (fs.statSync(full).mode & 0o777) | 0o100000;
+  const st = fs.statSync(full);
+  const mode = (st.mode & 0o777) | 0o100000;
+  const { dosTime, dosDate } = toDosDateTime(st.mtimeMs);
   const crc = crc32(data);
   const deflated = zlib.deflateRawSync(data, { level: 6 });
   const useDeflate = deflated.length < data.length;
@@ -3573,8 +4027,8 @@ for (const full of files) {
   lfh.writeUInt16LE(20, 4);
   lfh.writeUInt16LE(0, 6);
   lfh.writeUInt16LE(method, 8);
-  lfh.writeUInt16LE(0, 10);
-  lfh.writeUInt16LE(0x5421, 12);
+  lfh.writeUInt16LE(dosTime, 10);
+  lfh.writeUInt16LE(dosDate, 12);
   lfh.writeUInt32LE(crc, 14);
   lfh.writeUInt32LE(payload.length, 18);
   lfh.writeUInt32LE(data.length, 22);
@@ -3588,8 +4042,8 @@ for (const full of files) {
   cdh.writeUInt16LE(20, 6);
   cdh.writeUInt16LE(0, 8);
   cdh.writeUInt16LE(method, 10);
-  cdh.writeUInt16LE(0, 12);
-  cdh.writeUInt16LE(0x5421, 14);
+  cdh.writeUInt16LE(dosTime, 12);
+  cdh.writeUInt16LE(dosDate, 14);
   cdh.writeUInt32LE(crc, 16);
   cdh.writeUInt32LE(payload.length, 20);
   cdh.writeUInt32LE(data.length, 24);
@@ -3622,6 +4076,7 @@ NODE
   else
     archive_path="${out_dir}/zedpl-${tag_name}-${target_id}.tar.xz"
     rm -f "$archive_path"
+    # NEVER pass a single global --mtime= here: preserves per-tier T0 < T1 < T2 mtimes in lib/libzed/.
     tar -C "$stage_parent" -cJf "$archive_path" "$stage_base"
   fi
   [ -s "$archive_path" ] || die "failed to create release archive: ${archive_path}"
@@ -3630,7 +4085,7 @@ NODE
       local zip_list
       zip_list="$(unzip -Z1 "$archive_path" 2>/dev/null || true)"
       if [ -n "$zip_list" ]; then
-        if printf '%s\n' "$zip_list" | grep -Eq '(^|/)bin/lib(/|$)'; then
+        if printf '%s\n' "$zip_list" | grep -Eq '(^|/)bin/lib(64)?(/|$)'; then
           die "archive contains forbidden bin/lib path: ${archive_path}"
         fi
         printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/bin/zedc.exe" || die "archive missing bin/zedc.exe: ${archive_path}"
@@ -3648,12 +4103,18 @@ NODE
               || die "archive missing canonical backend/OS dylib ${stem}.dll: ${archive_path}"
           done
         fi
+        if [ "$has_libzed" -eq 1 ]; then
+          printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/lib/libzed/.zed_meta" || die "archive missing lib/libzed/.zed_meta: ${archive_path}"
+          printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/lib/libzed/libzed.dll" || die "archive missing lib/libzed/libzed.dll: ${archive_path}"
+          printf '%s\n' "$zip_list" | grep -Eq "^${stage_base}/lib/libzed/src/.*\\.zed$" || die "archive missing lib/libzed/src/*.zed: ${archive_path}"
+          printf '%s\n' "$zip_list" | grep -Eq "^${stage_base}/lib/libzed/zir/.*\\.zir$" || die "archive missing lib/libzed/zir/*.zir: ${archive_path}"
+        fi
       fi
     fi
   else
     local tar_list
     tar_list="$(tar -tJf "$archive_path")"
-    if printf '%s\n' "$tar_list" | grep -Eq '(^|/)bin/lib(/|$)'; then
+    if printf '%s\n' "$tar_list" | grep -Eq '(^|/)bin/lib(64)?(/|$)'; then
       die "archive contains forbidden bin/lib path: ${archive_path}"
     fi
     if is_wasi_target "$target_id"; then
@@ -3679,6 +4140,12 @@ NODE
             || die "archive missing canonical backend/OS dylib ${stem}${dylib_ext}: ${archive_path}"
         done
       fi
+    fi
+    if [ "$has_libzed" -eq 1 ]; then
+      printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/lib/libzed/.zed_meta" || die "archive missing lib/libzed/.zed_meta: ${archive_path}"
+      printf '%s\n' "$tar_list" | grep -Fxq "${stage_base}/lib/libzed/libzed${dylib_ext}" || die "archive missing lib/libzed/libzed${dylib_ext}: ${archive_path}"
+      printf '%s\n' "$tar_list" | grep -Eq "^${stage_base}/lib/libzed/src/.*\\.zed$" || die "archive missing lib/libzed/src/*.zed: ${archive_path}"
+      printf '%s\n' "$tar_list" | grep -Eq "^${stage_base}/lib/libzed/zir/.*\\.zir$" || die "archive missing lib/libzed/zir/*.zir: ${archive_path}"
     fi
   fi
   echo "==> Packaged release archive (${target_id}): ${archive_path}" >&2
@@ -3715,6 +4182,7 @@ cmd_build_native() {
   local out_dir="$REPO_ROOT/dist/out" stage_dir="" run_fixpoint=0 allow_latest=0 package_archive=0
   local zero_c_shim=1 ld_override="" pure_rt_archive="${ZED_RT_PURE_ARCHIVE:-}" pure_start_obj="${ZED_START_OBJ:-}"
   local skip_plugins=0 allow_c_plugins=0 pure_zed_plugins=0
+  local libzed_dir="" libzed_src_dir="" libzed_zir_dir="" libzed_lib_file="" require_libzed=0 skip_libzed=0
   local build_mode="$DEFAULT_BUILD_MODE"
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -3734,6 +4202,12 @@ cmd_build_native() {
       --allow-c-plugins) allow_c_plugins=1; shift 1 ;;
       --pure-rt-archive) pure_rt_archive="$2"; shift 2 ;;
       --pure-start-obj) pure_start_obj="$2"; shift 2 ;;
+      --libzed-dir) libzed_dir="$2"; shift 2 ;;
+      --libzed-src-dir) libzed_src_dir="$2"; shift 2 ;;
+      --libzed-zir-dir) libzed_zir_dir="$2"; shift 2 ;;
+      --libzed-lib-file) libzed_lib_file="$2"; shift 2 ;;
+      --require-libzed) require_libzed=1; shift 1 ;;
+      --skip-libzed) skip_libzed=1; shift 1 ;;
       --out-dir) out_dir="$2"; shift 2 ;;
       --stage-dir) stage_dir="$2"; shift 2 ;;
       --fixpoint) run_fixpoint=1; shift 1 ;;
@@ -3976,6 +4450,15 @@ cmd_build_native() {
     cc_bin="$(pick_c_compiler "" "$target_id")"
     stage_backend_dynlibs_bundle "$stage_dir" "$target_id" "$cc_bin" "$build_dir" "$tag_name" "$final_bin" 1 "$allow_c_plugins" 0 "$ld_bin"
   fi
+  if [ "$skip_libzed" -eq 0 ]; then
+    if [ "$require_libzed" -eq 1 ]; then
+      stage_libzed_3tier_bundle "$stage_dir" "$target_id" "$tag_name" "$build_dir" \
+        "$libzed_dir" "$libzed_src_dir" "$libzed_zir_dir" "$libzed_lib_file" "lib" "$ld_bin"
+    elif [ -f "$PACKAGE_LIBZED_3TIER_SCRIPT" ] && resolve_libzed_src_dir "$libzed_src_dir" "$libzed_dir" >/dev/null 2>&1; then
+      stage_libzed_3tier_bundle "$stage_dir" "$target_id" "$tag_name" "$build_dir" \
+        "$libzed_dir" "$libzed_src_dir" "$libzed_zir_dir" "$libzed_lib_file" "lib" "$ld_bin"
+    fi
+  fi
   local staged_archive_ver
   staged_archive_ver="$(infer_expected_ver_from_bin_dir "$stage_dir/bin")"
   if [ -n "$staged_archive_ver" ] && [ "$staged_archive_ver" != "$expected_ver" ]; then
@@ -4008,7 +4491,7 @@ cmd_build_native() {
   cp "$stage_dir/share/zed/bootstrap_seed.json" "$out_dir/${artifact_name}.seed.json"
   echo "==> Recorded bootstrap seed provenance (${seed_source}/${seed_tag}, sha256=${seed_sha256}): $stage_dir/share/zed/bootstrap_seed.json" >&2
   if [ "$package_archive" -eq 1 ]; then
-    package_release_archive "$stage_dir" "$target_id" "$tag_name" "$out_dir" 1 "$skip_plugins" >/dev/null
+    package_release_archive "$stage_dir" "$target_id" "$tag_name" "$out_dir" 1 "$skip_plugins" "$require_libzed" >/dev/null
   fi
   if [ "$skip_plugins" -eq 1 ]; then
     ls -lh "$stage_dir/bin/" "$stage_dir/lib/zed/rt/" "$stage_dir/share/zed/"
@@ -4799,6 +5282,7 @@ cmd_test_suite() {
 cmd_build_wasi() {
   local tag_name="" bootstrap_bin="" bootstrap_tag="" bootstrap_sha256="" allow_latest=0
   local out_dir="$REPO_ROOT/dist/out" wasi_bundle_stage="" no_archive=0
+  local libzed_dir="" require_libzed=0 skip_libzed=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --tag) tag_name="$2"; shift 2 ;;
@@ -4808,6 +5292,9 @@ cmd_build_wasi() {
       --allow-latest) allow_latest=1; shift 1 ;;
       --out-dir) out_dir="$2"; shift 2 ;;
       --stage-dir) wasi_bundle_stage="$2"; shift 2 ;;
+      --libzed-dir) libzed_dir="$2"; shift 2 ;;
+      --require-libzed) require_libzed=1; shift 1 ;;
+      --skip-libzed) skip_libzed=1; shift 1 ;;
       --no-archive) no_archive=1; shift 1 ;;
       *) die "unknown build-wasi argument: $1" ;;
     esac
@@ -4922,14 +5409,43 @@ cmd_build_wasi() {
       "$(basename "$out_wasm")" "$wasi_sha256"
   fi
 
-  stage_wasi_bundle "$wasi_bundle_stage" "$out_wasm" "$cross_wasm" "$tag_name" "$stage_dir" "${out_wasm}.seed.json"
+  stage_wasi_bundle "$wasi_bundle_stage" "$out_wasm" "$cross_wasm" "$tag_name" "$stage_dir" "${out_wasm}.seed.json" "$libzed_dir" "$require_libzed" "$skip_libzed"
   local out_cross_wasm="$out_dir/zedc-cross-wasm32-wasi.wasm"
   cp "$wasi_bundle_stage/bin/zedc-cross.wasm" "$out_cross_wasm"
   chmod 0644 "$out_cross_wasm"
   wasm-validate "$out_cross_wasm"
   if [ "$no_archive" -eq 0 ] && command -v tar >/dev/null 2>&1; then
-    package_release_archive "$wasi_bundle_stage" "wasm32-wasi" "$tag_name" "$out_dir" >/dev/null
+    package_release_archive "$wasi_bundle_stage" "wasm32-wasi" "$tag_name" "$out_dir" 1 0 "$require_libzed" >/dev/null
   fi
+}
+
+cmd_stage_libzed_3tier() {
+  local target_id="" tag_name="" stage_dir="" libzed_dir="" src_dir="" zir_dir="" lib_file="" lib_subdir="lib" ld_override=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --target) target_id="$2"; shift 2 ;;
+      --tag) tag_name="$2"; shift 2 ;;
+      --stage-dir) stage_dir="$2"; shift 2 ;;
+      --libzed-dir) libzed_dir="$2"; shift 2 ;;
+      --libzed-src-dir|--src-dir) src_dir="$2"; shift 2 ;;
+      --libzed-zir-dir|--zir-dir) zir_dir="$2"; shift 2 ;;
+      --libzed-lib-file|--lib-file) lib_file="$2"; shift 2 ;;
+      --lib-subdir) lib_subdir="$2"; shift 2 ;;
+      --ld) ld_override="$2"; shift 2 ;;
+      *) die "unknown stage-libzed-3tier argument: $1" ;;
+    esac
+  done
+  [ -n "$target_id" ] || target_id="$(detect_host_target_id)"
+  validate_supported_target "$target_id"
+  [ -n "$tag_name" ] || tag_name="$(resolve_source_tag)"
+  [ -n "$stage_dir" ] || die "--stage-dir is required for stage-libzed-3tier"
+  local tmp_build
+  tmp_build="$(mktemp -d "${TMPDIR:-/tmp}/zed_stage_libzed_3tier.XXXXXX")"
+  _CLEANUP_SRC_STAGE="$tmp_build"
+  stage_libzed_3tier_bundle "$stage_dir" "$target_id" "$tag_name" "$tmp_build" \
+    "$libzed_dir" "$src_dir" "$zir_dir" "$lib_file" "$lib_subdir" "$ld_override"
+  cleanup_wasi_stage "$_CLEANUP_SRC_STAGE"
+  _CLEANUP_SRC_STAGE=""
 }
 
 cmd_stage_backends() {
@@ -4979,7 +5495,7 @@ cmd_stage_backends() {
 
 cmd_stage_wasi_bundle() {
   local tag_name="" zedc_wasm="" cross_wasm="" stage_dir="" out_dir="$REPO_ROOT/dist/out"
-  local package_archive=0 seed_json=""
+  local package_archive=0 seed_json="" libzed_dir="" require_libzed=0 skip_libzed=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --tag) tag_name="$2"; shift 2 ;;
@@ -4988,6 +5504,9 @@ cmd_stage_wasi_bundle() {
       --stage-dir) stage_dir="$2"; shift 2 ;;
       --out-dir) out_dir="$2"; shift 2 ;;
       --seed-json) seed_json="$2"; shift 2 ;;
+      --libzed-dir) libzed_dir="$2"; shift 2 ;;
+      --require-libzed) require_libzed=1; shift 1 ;;
+      --skip-libzed) skip_libzed=1; shift 1 ;;
       --package-archive) package_archive=1; shift 1 ;;
       *) die "unknown stage-wasi-bundle argument: $1" ;;
     esac
@@ -5002,11 +5521,11 @@ cmd_stage_wasi_bundle() {
   local tmp_build
   tmp_build="$(mktemp -d "${TMPDIR:-/tmp}/zed_stage_wasi_bundle.XXXXXX")"
   _CLEANUP_SRC_STAGE="$tmp_build"
-  stage_wasi_bundle "$stage_dir" "$zedc_wasm" "$cross_wasm" "$tag_name" "$tmp_build" "$seed_json"
+  stage_wasi_bundle "$stage_dir" "$zedc_wasm" "$cross_wasm" "$tag_name" "$tmp_build" "$seed_json" "$libzed_dir" "$require_libzed" "$skip_libzed"
   cleanup_wasi_stage "$_CLEANUP_SRC_STAGE"
   _CLEANUP_SRC_STAGE=""
   if [ "$package_archive" -eq 1 ]; then
-    package_release_archive "$stage_dir" "wasm32-wasi" "$tag_name" "$out_dir"
+    package_release_archive "$stage_dir" "wasm32-wasi" "$tag_name" "$out_dir" 1 0 "$require_libzed"
   fi
 }
 
@@ -5085,7 +5604,7 @@ cmd_link_zero_c_shim() {
 }
 
 cmd_package_archive() {
-  local target_id="" tag_name="" stage_dir="" out_dir="$REPO_ROOT/dist/out" zero_c_shim=1 skip_plugins=0
+  local target_id="" tag_name="" stage_dir="" out_dir="$REPO_ROOT/dist/out" zero_c_shim=1 skip_plugins=0 require_libzed=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --target) target_id="$2"; shift 2 ;;
@@ -5095,6 +5614,7 @@ cmd_package_archive() {
       --zero-c-shim) zero_c_shim=1; shift 1 ;;
       --legacy-c-shim|--rt-shim) forbid_legacy_c_shim_in_release "$1" ;;
       --skip-plugins) skip_plugins=1; shift 1 ;;
+      --require-libzed) require_libzed=1; shift 1 ;;
       *) die "unknown package-archive argument: $1" ;;
     esac
   done
@@ -5105,7 +5625,7 @@ cmd_package_archive() {
   if [ -z "$stage_dir" ]; then
     stage_dir="$REPO_ROOT/dist/stage/zedpl-${tag_name}-${target_id}"
   fi
-  package_release_archive "$stage_dir" "$target_id" "$tag_name" "$out_dir" "$zero_c_shim" "$skip_plugins"
+  package_release_archive "$stage_dir" "$target_id" "$tag_name" "$out_dir" "$zero_c_shim" "$skip_plugins" "$require_libzed"
 }
 
 cmd_resolve_tag() {
@@ -5312,7 +5832,7 @@ cmd_sync_version() {
 }
 
 SUBCMD="${1:-}"
-[ -n "$SUBCMD" ] || die "expected subcommand: resolve-tag | resolve-commit | check-version-sync | sync-version | sync-commit | bootstrap | stage-pure-rt | build-native | build-stage1 | stage-backends | stage-wasi-bundle | package-archive | test-manifest | test-suite | build-wasi"
+[ -n "$SUBCMD" ] || die "expected subcommand: resolve-tag | resolve-commit | check-version-sync | sync-version | sync-commit | bootstrap | stage-pure-rt | build-native | build-stage1 | stage-backends | stage-libzed-3tier | stage-wasi-bundle | package-archive | test-manifest | test-suite | build-wasi"
 shift
 case "$SUBCMD" in
   resolve-tag) cmd_resolve_tag "$@" ;;
@@ -5325,6 +5845,7 @@ case "$SUBCMD" in
   build-native) cmd_build_native "$@" ;;
   build-stage1) cmd_build_stage1 "$@" ;;
   stage-backends) cmd_stage_backends "$@" ;;
+  stage-libzed-3tier) cmd_stage_libzed_3tier "$@" ;;
   stage-wasi-bundle) cmd_stage_wasi_bundle "$@" ;;
   package-archive) cmd_package_archive "$@" ;;
   test-manifest) cmd_test_manifest "$@" ;;

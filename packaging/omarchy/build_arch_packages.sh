@@ -5,12 +5,13 @@
 # Installs all four genuinely separate standalone binaries (`zedc` host-only
 # static compiler, `zedc-cross` cross-target compiler, `zedi` interpreter/JIT/REPL,
 # and `zedsh` shell) plus the pure-Zed runtime (`usr/lib/zed/rt/libzed_rt_pure.a`,
-# `usr/lib/zed/rt/zed_start.o`) and orthogonal backend dynlibs (`usr/lib/zed/backends/libzed_*`).
+# `usr/lib/zed/rt/zed_start.o`), orthogonal backend dynlibs (`usr/lib/zed/backends/libzed_*`),
+# and 3-tier libzed (`usr/lib/libzed/{src/,zir/,libzed.so,.zed_meta}`).
 #
 # Usage:
 #   packaging/omarchy/build_arch_packages.sh --tag <tag> --bundle-dir <dir> --out-dir <dir> \
 #     [--license <path>] [--mode docker|local] [--arch-image <ref>] [--arch-archive-date <YYYY/MM/DD>] \
-#     [--require-repo-add] [--require-pure-rt] [--require-cross] [--require-backends]
+#     [--require-repo-add] [--require-pure-rt] [--require-cross] [--require-backends] [--require-libzed]
 #
 # Environment:
 #   ARCH_IMAGE_REF     Pinned Arch Linux container image reference with a full @sha256:<64-hex>
@@ -33,6 +34,7 @@ REQUIRE_REPO_ADD=0
 REQUIRE_PURE_RT="${ZED_REQUIRE_PURE_RT:-0}"
 REQUIRE_CROSS="${ZED_REQUIRE_CROSS:-0}"
 REQUIRE_BACKENDS="${ZED_REQUIRE_BACKENDS:-0}"
+REQUIRE_LIBZED="${ZED_REQUIRE_LIBZED:-0}"
 # P7: Pinned official library/archlinux base image (2026-12-20 OCI index digest)
 ARCH_IMAGE_REF="${ARCH_IMAGE_REF:-archlinux:base-20261220.0.641360@sha256:ff915a70e9b20e35d4bd0b596df4d5955ad252c3df03b9fcc8f71890ea5ae334}"
 # P7: Dated Arch Linux Archive snapshot matching the pinned base image date
@@ -52,6 +54,7 @@ while [ $# -gt 0 ]; do
     --require-rt-shim) shift 1 ;; # deprecated compat flag (no-op after Zero-C-Shim cutover)
     --require-cross) REQUIRE_CROSS=1; shift 1 ;;
     --require-backends) REQUIRE_BACKENDS=1; shift 1 ;;
+    --require-libzed) REQUIRE_LIBZED=1; shift 1 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -99,6 +102,8 @@ if [ "$MODE" = "docker" ]; then
     -e "ZED_REQUIRE_PURE_RT=${REQUIRE_PURE_RT}" \
     -e "ZED_REQUIRE_CROSS=${REQUIRE_CROSS}" \
     -e "ZED_REQUIRE_BACKENDS=${REQUIRE_BACKENDS}" \
+    -e "ZED_REQUIRE_LIBZED=${REQUIRE_LIBZED}" \
+    -e "SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-1767225600}" \
     -v "${BUNDLE_ABS}:/work/bundle:ro" \
     -v "${LICENSE_ABS}:/work/LICENSE:ro" \
     -v "${SCRIPT_ABS}:/work/build_arch_packages.sh:ro" \
@@ -219,6 +224,84 @@ build_pkg() {
       [ -s "${pkgroot}/usr/lib/zed/backends/${stem}.so" ] \
         || die "missing canonical backend dynlib for ${arch}: ${src}/lib/zed/backends/${stem}.so"
     done
+  fi
+  local has_libzed=0
+  local lz_src="${src}/lib/libzed"
+  local lz_dst="${pkgroot}/usr/lib/libzed"
+  if [ -e "$lz_src" ] || [ -L "$lz_src" ] || [ "$REQUIRE_LIBZED" = "1" ]; then
+    [ -d "$lz_src" ] && [ ! -L "$lz_src" ] \
+      || die "missing or symlinked 3-tier libzed directory for ${arch}: ${lz_src}"
+    [ -z "$(find "$lz_src" -type l 2>/dev/null | head -n 1)" ] \
+      || die "symlink forbidden inside 3-tier libzed tree for ${arch}: ${lz_src}"
+    mkdir -p "${pkgroot}/usr/lib"
+    cp -a "$lz_src" "$lz_dst"
+    [ -f "${lz_dst}/.zed_meta" ] && [ -s "${lz_dst}/.zed_meta" ] \
+      || die "missing or empty 3-tier libzed .zed_meta for ${arch}: ${lz_dst}/.zed_meta"
+    [ -f "${lz_dst}/libzed.so" ] && [ -s "${lz_dst}/libzed.so" ] \
+      || die "missing or empty 3-tier libzed library for ${arch}: ${lz_dst}/libzed.so"
+    [ -d "${lz_dst}/src" ] && [ -d "${lz_dst}/zir" ] \
+      || die "missing 3-tier libzed src/ or zir/ directory for ${arch}: ${lz_dst}"
+    local lz_schema lz_t3 lz_prof
+    lz_schema="$(awk -F= '$1=="schema_version"{sub(/\r$/,"",$2); print $2; exit}' "${lz_dst}/.zed_meta")"
+    lz_t3="$(awk -F= '$1=="tier3_lib"{sub(/\r$/,"",$2); print $2; exit}' "${lz_dst}/.zed_meta")"
+    lz_prof="$(awk -F= '$1=="profile"{sub(/\r$/,"",$2); print $2; exit}' "${lz_dst}/.zed_meta")"
+    [ "$lz_schema" = "libzed.meta/v1" ] && [ "$lz_t3" = "libzed.so" ] \
+      || die "invalid .zed_meta headers for ${arch} (schema=${lz_schema}, tier3_lib=${lz_t3})"
+    local lz_t2="${SOURCE_DATE_EPOCH:-1767225600}"
+    local lz_t1=$((lz_t2 - 60))
+    local lz_t0=$((lz_t2 - 120))
+    awk -v t0="$lz_t0" -v t1="$lz_t1" -v t2="$lz_t2" '
+      /^mtime_src_epoch=/  { print "mtime_src_epoch=" t0; next }
+      /^mtime_zir_epoch=/  { print "mtime_zir_epoch=" t1; next }
+      /^mtime_lib_epoch=/  { print "mtime_lib_epoch=" t2; next }
+      /^mtime_meta_epoch=/ { print "mtime_meta_epoch=" t2; next }
+      { print }
+    ' "${lz_dst}/.zed_meta" > "${lz_dst}/.zed_meta.tmp"
+    mv -f "${lz_dst}/.zed_meta.tmp" "${lz_dst}/.zed_meta"
+    chmod 0644 "${lz_dst}/.zed_meta"
+    chmod 0755 "${lz_dst}/libzed.so"
+    find "${lz_dst}/src" -type f -exec touch -d "@${lz_t0}" {} +
+    find "${lz_dst}/zir" -type f -exec touch -d "@${lz_t1}" {} +
+    touch -d "@${lz_t2}" "${lz_dst}/libzed.so" "${lz_dst}/.zed_meta"
+    [ -z "$(find "$lz_dst" -type l 2>/dev/null | head -n 1)" ] \
+      || die "symlink forbidden inside staged 3-tier libzed tree for ${arch}: ${lz_dst}"
+    local lz_src_cnt=0 lz_max_src=0 lz_zir_cnt=0 lz_min_zir=0 lz_max_zir=0 lz_f lz_m
+    while IFS= read -r -d '' lz_f; do
+      [ -s "$lz_f" ] || die "empty Tier-1 .zed file for ${arch}: ${lz_f}"
+      lz_m="$(stat -c '%Y' "$lz_f")"
+      if [ "$lz_src_cnt" -eq 0 ] || [ "$lz_m" -gt "$lz_max_src" ]; then
+        lz_max_src="$lz_m"
+      fi
+      lz_src_cnt=$((lz_src_cnt + 1))
+    done < <(find "${lz_dst}/src" -type f -name '*.zed' -print0)
+    while IFS= read -r -d '' lz_f; do
+      [ -s "$lz_f" ] || die "empty Tier-2 .zir file for ${arch}: ${lz_f}"
+      lz_m="$(stat -c '%Y' "$lz_f")"
+      if [ "$lz_zir_cnt" -eq 0 ] || [ "$lz_m" -lt "$lz_min_zir" ]; then
+        lz_min_zir="$lz_m"
+      fi
+      if [ "$lz_zir_cnt" -eq 0 ] || [ "$lz_m" -gt "$lz_max_zir" ]; then
+        lz_max_zir="$lz_m"
+      fi
+      lz_zir_cnt=$((lz_zir_cnt + 1))
+    done < <(find "${lz_dst}/zir" -type f -name '*.zir' -print0)
+    if [ "$lz_prof" != "zero-source" ] && [ "$lz_src_cnt" -eq 0 ]; then
+      die "3-tier libzed src/ has no .zed files for ${arch}: ${lz_dst}/src"
+    fi
+    [ "$lz_zir_cnt" -gt 0 ] || die "3-tier libzed zir/ has no .zir files for ${arch}: ${lz_dst}/zir"
+    local lz_lib_m lz_meta_m
+    lz_lib_m="$(stat -c '%Y' "${lz_dst}/libzed.so")"
+    lz_meta_m="$(stat -c '%Y' "${lz_dst}/.zed_meta")"
+    if [ "$lz_src_cnt" -gt 0 ] && [ "$lz_max_src" -ge "$lz_min_zir" ]; then
+      die "3-tier libzed monotonic mtime violation for ${arch}: max(src)=${lz_max_src} >= min(zir)=${lz_min_zir}"
+    fi
+    if [ "$lz_min_zir" -gt "$lz_max_zir" ] || [ "$lz_max_zir" -ge "$lz_lib_m" ] || [ "$lz_max_zir" -ge "$lz_meta_m" ]; then
+      die "3-tier libzed monotonic mtime violation for ${arch}: max(zir)=${lz_max_zir}, lib=${lz_lib_m}, meta=${lz_meta_m}"
+    fi
+    if [ "$lz_lib_m" -gt "$lz_t2" ] || [ "$lz_meta_m" -gt "$lz_t2" ]; then
+      die "3-tier libzed mtime exceeds SOURCE_DATE_EPOCH=${lz_t2} for ${arch}"
+    fi
+    has_libzed=1
   fi
   [ ! -e "${pkgroot}/usr/bin/lib" ] && [ ! -L "${pkgroot}/usr/bin/lib" ] || die "forbidden usr/bin/lib created in pkgroot for ${arch}"
   [ ! -e "${pkgroot}/usr/bin/lib64" ] && [ ! -L "${pkgroot}/usr/bin/lib64" ] || die "forbidden usr/bin/lib64 created in pkgroot for ${arch}"
@@ -351,6 +434,15 @@ NODE
     || die "unexpected metadata header order in ${tmp_pkg}: ${top3}"
   if printf '%s\n' "$pkg_list" | grep -Eq '^(\./|/)'; then
     die "archive contains forbidden leading './' or '/' entry in ${tmp_pkg}"
+  fi
+  if printf '%s\n' "$pkg_list" | grep -Eq '^usr/bin/lib(64)?(/|$)'; then
+    die "archive contains forbidden usr/bin/lib or usr/bin/lib64 entry in ${tmp_pkg}"
+  fi
+  if [ "$has_libzed" -eq 1 ]; then
+    printf '%s\n' "$pkg_list" | grep -Fxq 'usr/lib/libzed/.zed_meta' \
+      || die "archive missing usr/lib/libzed/.zed_meta in ${tmp_pkg}"
+    printf '%s\n' "$pkg_list" | grep -Fxq 'usr/lib/libzed/libzed.so' \
+      || die "archive missing usr/lib/libzed/libzed.so in ${tmp_pkg}"
   fi
 
   mv -f "$tmp_pkg" "$pkgfile"

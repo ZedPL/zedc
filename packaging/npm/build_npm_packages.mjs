@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Builds @zedpl/cli + 6 platform optionalDependency packages (@zedpl/cli-{linux,darwin,win32}-{x64,arm64})
 // exposing zedc, zedc-cross, zedi, and zedsh native binaries plus lib/zed/backends/libzed_* dynlibs
-// with zero runtime npm dependencies.
+// and 3-tier lib/libzed/{src,zir,libzed.{so,dylib,dll},.zed_meta} with zero runtime npm dependencies.
 import fs from "node:fs";
 import path from "node:path";
 
@@ -9,6 +9,7 @@ const rawArgs = process.argv.slice(2);
 let requirePureRt = process.env.ZED_REQUIRE_PURE_RT === "1";
 let requireCross = process.env.ZED_REQUIRE_CROSS === "1";
 let requireBackends = process.env.ZED_REQUIRE_BACKENDS === "1";
+let requireLibzed = process.env.ZED_REQUIRE_LIBZED === "1";
 const positional = [];
 for (const a of rawArgs) {
   if (a === "--require-pure-rt") requirePureRt = true;
@@ -16,15 +17,21 @@ for (const a of rawArgs) {
     // Deprecated compatibility flag accepted as no-op after Zero-C-Shim cutover.
   } else if (a === "--require-cross") requireCross = true;
   else if (a === "--require-backends") requireBackends = true;
+  else if (a === "--require-libzed") requireLibzed = true;
   else positional.push(a);
 }
 const [versionArg, binariesRoot, outDir] = positional;
 if (!versionArg || !binariesRoot || !outDir) {
   console.error(
-    "Usage: node packaging/npm/build_npm_packages.mjs <VERSION> <BINARIES_ROOT> <OUT_DIR> [--require-pure-rt] [--require-cross] [--require-backends]",
+    "Usage: node packaging/npm/build_npm_packages.mjs <VERSION> <BINARIES_ROOT> <OUT_DIR> [--require-pure-rt] [--require-cross] [--require-backends] [--require-libzed]",
   );
   process.exit(2);
 }
+
+const rawSde = process.env.SOURCE_DATE_EPOCH;
+const epochT2 = rawSde && /^\d+$/.test(rawSde) ? Number(rawSde) : 1767225600;
+const epochT1 = epochT2 - 60;
+const epochT0 = epochT2 - 120;
 
 const CANONICAL_BACKEND_STEMS = [
   "libzed_be_x64",
@@ -78,6 +85,92 @@ function pathEntryExists(filePath) {
   } catch (_) {
     return false;
   }
+}
+
+function copyTreeNoSymlinks(srcDir, dstDir, label) {
+  const rootSt = fs.lstatSync(srcDir);
+  if (rootSt.isSymbolicLink() || !rootSt.isDirectory()) {
+    console.error(`build_npm_packages: ERROR: ${label} must be a non-symlink directory: ${srcDir}`);
+    process.exit(1);
+  }
+  fs.mkdirSync(dstDir, { recursive: true });
+  for (const name of fs.readdirSync(srcDir).sort()) {
+    const s = path.join(srcDir, name);
+    const d = path.join(dstDir, name);
+    const st = fs.lstatSync(s);
+    if (st.isSymbolicLink()) {
+      console.error(`build_npm_packages: ERROR: symlink forbidden inside ${label}: ${s}`);
+      process.exit(1);
+    }
+    if (st.isDirectory()) {
+      copyTreeNoSymlinks(s, d, label);
+    } else if (st.isFile()) {
+      fs.copyFileSync(s, d);
+      fs.chmodSync(d, 0o644);
+    }
+  }
+}
+
+function listFilesRecursive(dir, suffix) {
+  const out = [];
+  if (!fs.existsSync(dir)) return out;
+  const walk = (cur) => {
+    for (const name of fs.readdirSync(cur).sort()) {
+      const full = path.join(cur, name);
+      const st = fs.lstatSync(full);
+      if (st.isDirectory()) walk(full);
+      else if (st.isFile() && (!suffix || name.endsWith(suffix))) out.push(full);
+    }
+  };
+  walk(dir);
+  return out;
+}
+
+function makeLibzedStampScriptSource() {
+  return `#!/usr/bin/env node
+"use strict";
+// Restores strict monotonic mtime invariant T0(src) < T1(zir) < T2(libzed.*,.zed_meta)
+// after npm install (npm pack/install resets tar mtimes).
+const fs = require("node:fs");
+const path = require("node:path");
+
+const root = path.resolve(__dirname, "..", "lib", "libzed");
+const metaPath = path.join(root, ".zed_meta");
+if (!fs.existsSync(metaPath)) process.exit(0);
+
+const metaRaw = fs.readFileSync(metaPath, "utf8");
+const kv = Object.create(null);
+for (const rawLine of metaRaw.split(/\\r?\\n/)) {
+  const eq = rawLine.indexOf("=");
+  if (eq > 0 && !(rawLine.slice(0, eq) in kv)) {
+    kv[rawLine.slice(0, eq)] = rawLine.slice(eq + 1);
+  }
+}
+
+const t2 = /^\\d+$/.test(kv.mtime_lib_epoch || "") ? Number(kv.mtime_lib_epoch) : 1767225600;
+const t1 = /^\\d+$/.test(kv.mtime_zir_epoch || "") ? Number(kv.mtime_zir_epoch) : t2 - 60;
+const t0 = /^\\d+$/.test(kv.mtime_src_epoch || "") ? Number(kv.mtime_src_epoch) : t2 - 120;
+const libName = kv.tier3_lib || "";
+
+function walkStamp(dir, epoch) {
+  if (!fs.existsSync(dir)) return;
+  for (const name of fs.readdirSync(dir)) {
+    const full = path.join(dir, name);
+    const st = fs.lstatSync(full);
+    if (st.isSymbolicLink()) continue;
+    if (st.isDirectory()) walkStamp(full, epoch);
+    else if (st.isFile()) fs.utimesSync(full, epoch, epoch);
+  }
+}
+
+walkStamp(path.join(root, "src"), t0);
+walkStamp(path.join(root, "zir"), t1);
+if (libName) {
+  const libPath = path.join(root, libName);
+  if (fs.existsSync(libPath)) fs.utimesSync(libPath, t2, t2);
+}
+fs.utimesSync(metaPath, t2, t2);
+`;
 }
 
 for (const p of PLATFORMS) {
@@ -200,6 +293,82 @@ for (const p of PLATFORMS) {
       }
     }
   }
+  const libzedSrcDir = path.join(binariesRoot, p.dir, "lib", "libzed");
+  const hasLibzed = pathEntryExists(libzedSrcDir);
+  if (requireLibzed && !hasLibzed) {
+    console.error(`build_npm_packages: ERROR: missing 3-tier lib/libzed for ${p.pkg}: ${libzedSrcDir}`);
+    process.exit(1);
+  }
+  if (hasLibzed) {
+    const libzedDstDir = path.join(pkgDir, "lib", "libzed");
+    copyTreeNoSymlinks(libzedSrcDir, libzedDstDir, `lib/libzed for ${p.pkg}`);
+    const expectedLibName = `libzed${p.dylibExt}`;
+    const metaPath = path.join(libzedDstDir, ".zed_meta");
+    const libPath = path.join(libzedDstDir, expectedLibName);
+    assertStandaloneRegularFile(metaPath, `lib/libzed/.zed_meta for ${p.pkg}`);
+    assertStandaloneRegularFile(libPath, `lib/libzed/${expectedLibName} for ${p.pkg}`);
+    if (!fs.existsSync(path.join(libzedDstDir, "src")) || !fs.existsSync(path.join(libzedDstDir, "zir"))) {
+      console.error(`build_npm_packages: ERROR: missing src/ or zir/ under lib/libzed for ${p.pkg}`);
+      process.exit(1);
+    }
+    let metaRaw = fs.readFileSync(metaPath, "utf8");
+    if (
+      !/^schema_version=libzed\.meta\/v1\r?$/m.test(metaRaw) ||
+      !new RegExp(`^tier3_lib=${expectedLibName.replace(/\./g, "\\.")}\\r?$`, "m").test(metaRaw)
+    ) {
+      console.error(`build_npm_packages: ERROR: invalid .zed_meta headers for ${p.pkg}: ${metaPath}`);
+      process.exit(1);
+    }
+    const zeroSource = /^profile=zero-source\r?$/m.test(metaRaw);
+    const srcFiles = listFilesRecursive(path.join(libzedDstDir, "src"), ".zed");
+    const zirFiles = listFilesRecursive(path.join(libzedDstDir, "zir"), ".zir");
+    if (!zeroSource && srcFiles.length === 0) {
+      console.error(`build_npm_packages: ERROR: lib/libzed/src has no .zed files for ${p.pkg}`);
+      process.exit(1);
+    }
+    if (zirFiles.length === 0) {
+      console.error(`build_npm_packages: ERROR: lib/libzed/zir has no .zir files for ${p.pkg}`);
+      process.exit(1);
+    }
+    metaRaw = metaRaw
+      .replace(/^mtime_src_epoch=.*$/m, `mtime_src_epoch=${epochT0}`)
+      .replace(/^mtime_zir_epoch=.*$/m, `mtime_zir_epoch=${epochT1}`)
+      .replace(/^mtime_lib_epoch=.*$/m, `mtime_lib_epoch=${epochT2}`)
+      .replace(/^mtime_meta_epoch=.*$/m, `mtime_meta_epoch=${epochT2}`);
+    fs.writeFileSync(metaPath, metaRaw, "utf8");
+    fs.chmodSync(metaPath, 0o644);
+    fs.chmodSync(libPath, p.ext ? 0o644 : 0o755);
+    for (const f of srcFiles) {
+      if (fs.statSync(f).size <= 0) {
+        console.error(`build_npm_packages: ERROR: empty Tier-1 .zed file for ${p.pkg}: ${f}`);
+        process.exit(1);
+      }
+      fs.utimesSync(f, epochT0, epochT0);
+    }
+    for (const f of zirFiles) {
+      if (fs.statSync(f).size <= 0) {
+        console.error(`build_npm_packages: ERROR: empty Tier-2 .zir file for ${p.pkg}: ${f}`);
+        process.exit(1);
+      }
+      fs.utimesSync(f, epochT1, epochT1);
+    }
+    fs.utimesSync(libPath, epochT2, epochT2);
+    fs.utimesSync(metaPath, epochT2, epochT2);
+    const maxSrc = srcFiles.length > 0 ? Math.max(...srcFiles.map((f) => Math.floor(fs.statSync(f).mtimeMs / 1000))) : null;
+    const zirEpochs = zirFiles.map((f) => Math.floor(fs.statSync(f).mtimeMs / 1000));
+    const minZir = Math.min(...zirEpochs);
+    const maxZir = Math.max(...zirEpochs);
+    const libM = Math.floor(fs.statSync(libPath).mtimeMs / 1000);
+    const metaM = Math.floor(fs.statSync(metaPath).mtimeMs / 1000);
+    if ((maxSrc !== null && maxSrc >= minZir) || minZir > maxZir || maxZir >= libM || maxZir >= metaM || libM > epochT2 || metaM > epochT2) {
+      console.error(`build_npm_packages: ERROR: 3-tier libzed monotonic mtime violation for ${p.pkg}`);
+      process.exit(1);
+    }
+    const scriptsDir = path.join(pkgDir, "scripts");
+    fs.mkdirSync(scriptsDir, { recursive: true });
+    fs.writeFileSync(path.join(scriptsDir, "stamp_libzed.cjs"), makeLibzedStampScriptSource(), { mode: 0o644 });
+  }
+
   for (const badSub of ["lib", "lib64"]) {
     if (pathEntryExists(path.join(pkgDir, "bin", badSub))) {
       console.error(`build_npm_packages: ERROR: forbidden bin/${badSub} created in ${pkgDir}`);
@@ -210,13 +379,14 @@ for (const p of PLATFORMS) {
   const manifest = {
     name: p.pkg,
     version,
-    description: `Native ZedPL binaries (zedc, zedc-cross, zedi, zedsh) and backend dynlibs for ${p.os}-${p.cpu}`,
+    description: `Native ZedPL binaries (zedc, zedc-cross, zedi, zedsh), backend dynlibs, and 3-tier libzed for ${p.os}-${p.cpu}`,
     license: "MIT",
     homepage: "https://zedpl.org/",
     repository: { type: "git", url: "git+https://github.com/ZedPL/zedc.git" },
     os: [p.os],
     cpu: [p.cpu],
-    files: ["bin/", "lib/"],
+    files: hasLibzed ? ["bin/", "lib/", "scripts/"] : ["bin/", "lib/"],
+    ...(hasLibzed ? { scripts: { postinstall: "node scripts/stamp_libzed.cjs" } } : {}),
     publishConfig: { access: "public" },
   };
   fs.writeFileSync(path.join(pkgDir, "package.json"), JSON.stringify(manifest, null, 2) + "\n");

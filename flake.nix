@@ -77,6 +77,7 @@
             nativeBuildInputs = [ pkgs.bash pkgs.clang pkgs.coreutils pkgs.nodejs_24 ]
               ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.lld ];
             dontConfigure = true;
+            dontStrip = true;
             buildPhase = ''
               runHook preBuild
               bootstrap_bin="$TMPDIR/zedc-bootstrap-${targetId}"
@@ -95,6 +96,7 @@
                 --out-dir "$PWD/dist/out" \
                 --zero-c-shim \
                 --allow-c-plugins \
+                --require-libzed \
                 --fixpoint
               runHook postBuild
             '';
@@ -131,6 +133,46 @@
                 cp "$be" "$out/lib/zed/backends/$stem$dylib_ext"
                 chmod 0755 "$out/lib/zed/backends/$stem$dylib_ext"
               done
+              lz_src="$stage_root/lib/libzed"
+              lz_dst="$out/lib/libzed"
+              lz_lib_name="libzed$dylib_ext"
+              test -d "$lz_src" && test ! -L "$lz_src"
+              test -z "$(find "$lz_src" -type l 2>/dev/null | head -n 1)"
+              cp -a "$lz_src" "$lz_dst"
+              test -s "$lz_dst/.zed_meta" && test -s "$lz_dst/$lz_lib_name"
+              test -d "$lz_dst/src" && test -d "$lz_dst/zir"
+              grep -Fxq 'schema_version=libzed.meta/v1' "$lz_dst/.zed_meta"
+              grep -Fxq "tier3_lib=$lz_lib_name" "$lz_dst/.zed_meta"
+              lz_t2="''${SOURCE_DATE_EPOCH:-1767225600}"
+              lz_t1=$((lz_t2 - 60))
+              lz_t0=$((lz_t2 - 120))
+              awk -v t0="$lz_t0" -v t1="$lz_t1" -v t2="$lz_t2" '
+                /^mtime_src_epoch=/  { print "mtime_src_epoch=" t0; next }
+                /^mtime_zir_epoch=/  { print "mtime_zir_epoch=" t1; next }
+                /^mtime_lib_epoch=/  { print "mtime_lib_epoch=" t2; next }
+                /^mtime_meta_epoch=/ { print "mtime_meta_epoch=" t2; next }
+                { print }
+              ' "$lz_dst/.zed_meta" > "$lz_dst/.zed_meta.tmp"
+              mv -f "$lz_dst/.zed_meta.tmp" "$lz_dst/.zed_meta"
+              chmod 0644 "$lz_dst/.zed_meta"
+              chmod 0755 "$lz_dst/$lz_lib_name"
+              find "$lz_dst/src" -type f -exec touch -d "@$lz_t0" {} +
+              find "$lz_dst/zir" -type f -exec touch -d "@$lz_t1" {} +
+              touch -d "@$lz_t2" "$lz_dst/$lz_lib_name" "$lz_dst/.zed_meta"
+              lz_max_src="$(find "$lz_dst/src" -type f -name '*.zed' -exec stat -c '%Y' {} + | sort -n | tail -n 1)"
+              lz_min_zir="$(find "$lz_dst/zir" -type f -name '*.zir' -exec stat -c '%Y' {} + | sort -n | head -n 1)"
+              lz_max_zir="$(find "$lz_dst/zir" -type f -name '*.zir' -exec stat -c '%Y' {} + | sort -n | tail -n 1)"
+              lz_lib_m="$(stat -c '%Y' "$lz_dst/$lz_lib_name")"
+              lz_meta_m="$(stat -c '%Y' "$lz_dst/.zed_meta")"
+              test -n "$lz_min_zir" && test -n "$lz_max_zir"
+              if [ -n "$lz_max_src" ] && [ "$lz_max_src" -ge "$lz_min_zir" ]; then
+                echo "flake installPhase: 3-tier libzed monotonic mtime violation (src >= zir)" >&2
+                exit 1
+              fi
+              if [ "$lz_min_zir" -gt "$lz_max_zir" ] || [ "$lz_max_zir" -ge "$lz_lib_m" ] || [ "$lz_max_zir" -ge "$lz_meta_m" ]; then
+                echo "flake installPhase: 3-tier libzed monotonic mtime violation (zir >= lib/meta)" >&2
+                exit 1
+              fi
               runHook postInstall
             '';
             doInstallCheck = true;
@@ -138,6 +180,7 @@
               runHook preInstallCheck
               out_bin="$out/bin"
               test ! -e "$out_bin/lib"
+              test ! -e "$out_bin/lib64"
               for tool in zedc zedc-cross zedi zedsh; do
                 test -x "$out_bin/$tool" && test ! -L "$out_bin/$tool"
                 ver_out="$("$out_bin/$tool" --version)"
@@ -158,6 +201,39 @@
                 libzed_os_linux libzed_os_macos libzed_os_windows libzed_os_wasi; do
                 test -s "$out/lib/zed/backends/$stem$dylib_ext"
               done
+              lz_dir="$out/lib/libzed"
+              lz_lib_name="libzed$dylib_ext"
+              test -d "$lz_dir" && test ! -L "$lz_dir"
+              test -z "$(find "$lz_dir" -type l 2>/dev/null | head -n 1)"
+              test -s "$lz_dir/.zed_meta"
+              test -s "$lz_dir/$lz_lib_name"
+              test -d "$lz_dir/src" && test -d "$lz_dir/zir"
+              grep -Fxq 'schema_version=libzed.meta/v1' "$lz_dir/.zed_meta"
+              grep -Fxq "tier3_lib=$lz_lib_name" "$lz_dir/.zed_meta"
+              lz_lib_m="$(stat -c '%Y' "$lz_dir/$lz_lib_name")"
+              lz_meta_m="$(stat -c '%Y' "$lz_dir/.zed_meta")"
+              if [ "$lz_lib_m" -le 1 ] && [ "$lz_meta_m" -le 1 ]; then
+                # Nix store post-install canonicalization clamps store mtimes to epoch 1;
+                # verify deterministic monotonic epoch receipts recorded in .zed_meta.
+                m_src="$(awk -F= '$1=="mtime_src_epoch"{print $2; exit}' "$lz_dir/.zed_meta")"
+                m_zir="$(awk -F= '$1=="mtime_zir_epoch"{print $2; exit}' "$lz_dir/.zed_meta")"
+                m_lib="$(awk -F= '$1=="mtime_lib_epoch"{print $2; exit}' "$lz_dir/.zed_meta")"
+                m_meta="$(awk -F= '$1=="mtime_meta_epoch"{print $2; exit}' "$lz_dir/.zed_meta")"
+                test "$m_src" -lt "$m_zir" && test "$m_zir" -lt "$m_lib" && test "$m_zir" -lt "$m_meta"
+              else
+                lz_max_src="$(find "$lz_dir/src" -type f -name '*.zed' -exec stat -c '%Y' {} + | sort -n | tail -n 1)"
+                lz_min_zir="$(find "$lz_dir/zir" -type f -name '*.zir' -exec stat -c '%Y' {} + | sort -n | head -n 1)"
+                lz_max_zir="$(find "$lz_dir/zir" -type f -name '*.zir' -exec stat -c '%Y' {} + | sort -n | tail -n 1)"
+                test -n "$lz_min_zir" && test -n "$lz_max_zir"
+                if [ -n "$lz_max_src" ] && [ "$lz_max_src" -ge "$lz_min_zir" ]; then
+                  echo "flake installCheckPhase: 3-tier libzed monotonic mtime violation (src >= zir)" >&2
+                  exit 1
+                fi
+                if [ "$lz_min_zir" -gt "$lz_max_zir" ] || [ "$lz_max_zir" -ge "$lz_lib_m" ] || [ "$lz_max_zir" -ge "$lz_meta_m" ]; then
+                  echo "flake installCheckPhase: 3-tier libzed monotonic mtime violation (zir >= lib/meta)" >&2
+                  exit 1
+                fi
+              fi
               runHook postInstallCheck
             '';
             meta = with pkgs.lib; {

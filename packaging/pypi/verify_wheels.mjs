@@ -5,7 +5,7 @@
 // and that no required non-weak GLIBC_X.Y symbol version exceeds the declared manylinux_<major>_<minor> wheel tag.
 //
 // Usage:
-//   node packaging/pypi/verify_wheels.mjs <VERSION> <WHEELS_DIR> [--require-elf] [--require-pure-rt] [--require-cross] [--require-backends]
+//   node packaging/pypi/verify_wheels.mjs <VERSION> <WHEELS_DIR> [--require-elf] [--require-pure-rt] [--require-cross] [--require-backends] [--require-libzed]
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -18,6 +18,7 @@ let requireElf = false;
 let requirePureRt = process.env.ZED_REQUIRE_PURE_RT === "1";
 let requireCross = process.env.ZED_REQUIRE_CROSS === "1";
 let requireBackends = process.env.ZED_REQUIRE_BACKENDS === "1";
+let requireLibzed = process.env.ZED_REQUIRE_LIBZED === "1";
 const positional = [];
 for (const a of args) {
   if (a === "--require-elf") requireElf = true;
@@ -26,13 +27,14 @@ for (const a of args) {
     // Deprecated compatibility flag accepted as no-op after Zero-C-Shim cutover.
   } else if (a === "--require-cross") requireCross = true;
   else if (a === "--require-backends") requireBackends = true;
+  else if (a === "--require-libzed") requireLibzed = true;
   else positional.push(a);
 }
 
 const [versionArg, wheelsDir] = positional;
 if (!versionArg || !wheelsDir) {
   console.error(
-    "Usage: node packaging/pypi/verify_wheels.mjs <VERSION> <WHEELS_DIR> [--require-elf] [--require-pure-rt] [--require-cross] [--require-backends]",
+    "Usage: node packaging/pypi/verify_wheels.mjs <VERSION> <WHEELS_DIR> [--require-elf] [--require-pure-rt] [--require-cross] [--require-backends] [--require-libzed]",
   );
   process.exit(2);
 }
@@ -82,6 +84,16 @@ function fail(msg) {
   process.exit(1);
 }
 
+function fromDosDateTime(dosTime, dosDate) {
+  const year = 1980 + ((dosDate >>> 9) & 0x7f);
+  const month = (dosDate >>> 5) & 0x0f;
+  const day = dosDate & 0x1f;
+  const hours = (dosTime >>> 11) & 0x1f;
+  const mins = (dosTime >>> 5) & 0x3f;
+  const secs = (dosTime & 0x1f) * 2;
+  return Math.floor(Date.UTC(year, month - 1, day, hours, mins, secs) / 1000);
+}
+
 function parseZip(buf, whlName) {
   // Locate End of Central Directory record (0x06054b50) scanning backwards.
   let eocdOffset = -1;
@@ -104,6 +116,8 @@ function parseZip(buf, whlName) {
       fail(`${whlName}: corrupt central directory header at offset ${off}`);
     }
     const method = buf.readUInt16LE(off + 10);
+    const dosTime = buf.readUInt16LE(off + 12);
+    const dosDate = buf.readUInt16LE(off + 14);
     const expectedCrc = buf.readUInt32LE(off + 16);
     const compSize = buf.readUInt32LE(off + 20);
     const uncompSize = buf.readUInt32LE(off + 24);
@@ -133,7 +147,12 @@ function parseZip(buf, whlName) {
     if (crc32(data) !== expectedCrc) {
       fail(`${whlName}: CRC-32 mismatch for ${name}`);
     }
-    entries.set(name, { name, data, mode: (extAttrs >>> 16) & 0xffff });
+    entries.set(name, {
+      name,
+      data,
+      mode: (extAttrs >>> 16) & 0xffff,
+      mtimeSec: fromDosDateTime(dosTime, dosDate),
+    });
   }
   return entries;
 }
@@ -351,6 +370,73 @@ try {
         const expectedFile = `${stem}${spec.dylibExt}`;
         if (!foundBackendNames.has(expectedFile)) {
           fail(`${whlName}: missing canonical packaged backend dynlib ${dataRoot}/lib/zed/backends/${expectedFile}`);
+        }
+      }
+    }
+
+    const libzedPrefix = `${dataRoot}/lib/libzed/`;
+    const libzedEntries = [...entries.values()].filter((e) => e.name.startsWith(libzedPrefix));
+    if (requireLibzed && libzedEntries.length === 0) {
+      fail(`${whlName}: missing packaged 3-tier libzed tree under ${libzedPrefix}`);
+    }
+    if (libzedEntries.length > 0) {
+      const expectedLibName = `libzed${spec.dylibExt}`;
+      const metaEnt = entries.get(`${libzedPrefix}.zed_meta`);
+      const libEnt = entries.get(`${libzedPrefix}${expectedLibName}`);
+      if (!metaEnt || metaEnt.data.length === 0) {
+        fail(`${whlName}: missing or empty packaged ${libzedPrefix}.zed_meta`);
+      }
+      if (!libEnt || libEnt.data.length === 0) {
+        fail(`${whlName}: missing or empty packaged ${libzedPrefix}${expectedLibName}`);
+      }
+      if (!spec.ext && (libEnt.mode & 0o111) !== 0o111) {
+        fail(`${whlName}: ${libEnt.name} lacks executable bits (mode 0o${libEnt.mode.toString(8)})`);
+      }
+      if (spec.linuxArch) {
+        const ver = checkElfGlibc(whlName, libEnt.name, libEnt.data, spec, tmpDir);
+        if (ver && (!maxGlibc || cmpVer(ver, maxGlibc) > 0)) maxGlibc = ver;
+      }
+      const metaTextLz = metaEnt.data.toString("utf8");
+      if (
+        !/^schema_version=libzed\.meta\/v1\r?$/m.test(metaTextLz) ||
+        !new RegExp(`^tier3_lib=${expectedLibName.replace(/\./g, "\\.")}\\r?$`, "m").test(metaTextLz)
+      ) {
+        fail(`${whlName}: invalid .zed_meta headers in ${metaEnt.name}`);
+      }
+      const zeroSource = /^profile=zero-source\r?$/m.test(metaTextLz);
+      const srcZed = libzedEntries.filter(
+        (e) => e.name.startsWith(`${libzedPrefix}src/`) && e.name.endsWith(".zed"),
+      );
+      const zirZir = libzedEntries.filter(
+        (e) => e.name.startsWith(`${libzedPrefix}zir/`) && e.name.endsWith(".zir"),
+      );
+      if (!zeroSource && srcZed.length === 0) {
+        fail(`${whlName}: packaged 3-tier libzed missing Tier-1 src/*.zed entries`);
+      }
+      if (zirZir.length === 0) {
+        fail(`${whlName}: packaged 3-tier libzed missing Tier-2 zir/*.zir entries`);
+      }
+      for (const e of srcZed) {
+        if (e.data.length === 0) fail(`${whlName}: empty Tier-1 .zed entry: ${e.name}`);
+      }
+      for (const e of zirZir) {
+        if (e.data.length === 0) fail(`${whlName}: empty Tier-2 .zir entry: ${e.name}`);
+      }
+      const maxSrc = srcZed.length > 0 ? Math.max(...srcZed.map((e) => e.mtimeSec)) : null;
+      const minZir = Math.min(...zirZir.map((e) => e.mtimeSec));
+      const maxZir = Math.max(...zirZir.map((e) => e.mtimeSec));
+      if (maxSrc !== null && maxSrc >= minZir) {
+        fail(`${whlName}: 3-tier libzed ZIP mtime violation: max(src)=${maxSrc} >= min(zir)=${minZir}`);
+      }
+      if (minZir > maxZir || maxZir >= libEnt.mtimeSec || maxZir >= metaEnt.mtimeSec) {
+        fail(
+          `${whlName}: 3-tier libzed ZIP mtime violation: max(zir)=${maxZir}, lib=${libEnt.mtimeSec}, meta=${metaEnt.mtimeSec}`,
+        );
+      }
+      if (process.env.SOURCE_DATE_EPOCH && /^\d+$/.test(process.env.SOURCE_DATE_EPOCH)) {
+        const maxEpoch = Number(process.env.SOURCE_DATE_EPOCH);
+        if (libEnt.mtimeSec > maxEpoch || metaEnt.mtimeSec > maxEpoch) {
+          fail(`${whlName}: 3-tier libzed ZIP mtime exceeds SOURCE_DATE_EPOCH=${maxEpoch}`);
         }
       }
     }

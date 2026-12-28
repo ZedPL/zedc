@@ -562,6 +562,18 @@ check_install_sh_prefix_normalization() {
   printf 'MOCK_PURE_START_OBJ' > "${stage_root}/lib/zed/rt/zed_start.o"
   printf 'MOCK_BE' > "${stage_root}/lib/zed/backends/libzed_be_x64${dylib_ext}"
   printf 'MOCK_OS' > "${stage_root}/lib/zed/backends/libzed_os_linux${dylib_ext}"
+  mkdir -p "${sandbox}/lz_src/core" "${sandbox}/lz_zir/core"
+  printf 'pub fn identity(x: i64) -> i64 { return x; }\n' > "${sandbox}/lz_src/core/id.zed"
+  printf 'ZIR1 core/id\n' > "${sandbox}/lz_zir/core/id.zir"
+  printf 'MOCK_LIBZED_TIER3_ZMET\000\001' > "${sandbox}/libzed${dylib_ext}"
+  sh "${REPO_ROOT}/scripts/package_libzed_3tier.sh" stage \
+    --src-dir "${sandbox}/lz_src" \
+    --zir-dir "${sandbox}/lz_zir" \
+    --lib-file "${sandbox}/libzed${dylib_ext}" \
+    --stage-root "${stage_root}" \
+    --target "$target" \
+    --version "0.9.1" \
+    --source-date-epoch "1767225600" >/dev/null
   tar -C "${sandbox}/pkg" -cJf "${sandbox}/srv/${archive_name}" "zedpl-v0.9.1-${target}"
   local sha
   if command -v sha256sum >/dev/null 2>&1; then
@@ -584,6 +596,7 @@ check_install_sh_prefix_normalization() {
     ZED_DOWNLOAD_BASE_URL="file://${sandbox}/srv" \
     ZED_REQUIRE_CROSS=1 \
     ZED_REQUIRE_BACKENDS=1 \
+    ZED_REQUIRE_LIBZED=1 \
       sh "$inst_sh" >/dev/null
     [ -x "${expected_prefix}/bin/zedc" ] || { echo "missing installed ${expected_prefix}/bin/zedc" >&2; return 1; }
     [ ! -e "${expected_prefix}/bin/lib" ] || { echo "FORBIDDEN bin/lib directory created under ${expected_prefix}/bin/lib" >&2; return 1; }
@@ -592,8 +605,12 @@ check_install_sh_prefix_normalization() {
       [ -s "${expected_prefix}/lib/zed/backends/libzed_be_x64${dylib_ext}" ] || { echo "missing installed backend in ${expected_prefix}/lib/zed/backends" >&2; return 1; }
       [ -s "${expected_prefix}/lib/zed/backends/libzed_os_linux${dylib_ext}" ] || { echo "missing installed OS dylib in ${expected_prefix}/lib/zed/backends" >&2; return 1; }
     fi
+    sh "${REPO_ROOT}/scripts/package_libzed_3tier.sh" verify \
+      --libzed-dir "${expected_prefix}/lib/libzed" \
+      --stage-root "${expected_prefix}" \
+      --max-epoch "1767225600" >/dev/null || { echo "3-tier libzed verification failed in ${expected_prefix}/lib/libzed" >&2; return 1; }
   done
-  echo "verified packaging/install.sh non-bin/lib prefix normalization (~/.local/bin -> ~/.local/lib/zed, custom/bin/ -> custom/lib/zed)"
+  echo "verified packaging/install.sh non-bin/lib prefix normalization + 3-tier libzed (~/.local/bin -> ~/.local/lib/{zed,libzed}, custom/bin/ -> custom/lib/{zed,libzed})"
 }
 
 check_release_workflow_yaml() {
@@ -645,6 +662,11 @@ required_tokens = [
   ".local/lib/zed/backends",
   "/usr/lib64/zed/backends",
   "/usr/lib/zed/backends",
+  "package_libzed_3tier.sh",
+  "lib/libzed",
+  ".zed_meta",
+  "SOURCE_DATE_EPOCH",
+  "--require-libzed",
   "bin/lib",
 ]
 required_tokens.each do |tok|

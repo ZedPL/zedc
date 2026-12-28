@@ -4,7 +4,7 @@
 #
 # Usage:
 #   packaging/npm/pack_and_smoke_test_npm.sh <tag> <extracted_binaries_dir> <out_npm_dir> <out_tarballs_dir> \
-#     [--require-pure-rt] [--require-cross] [--require-backends]
+#     [--require-pure-rt] [--require-cross] [--require-backends] [--require-libzed]
 set -euo pipefail
 
 die() {
@@ -15,6 +15,7 @@ die() {
 REQUIRE_PURE_RT="${ZED_REQUIRE_PURE_RT:-0}"
 REQUIRE_CROSS="${ZED_REQUIRE_CROSS:-0}"
 REQUIRE_BACKENDS="${ZED_REQUIRE_BACKENDS:-0}"
+REQUIRE_LIBZED="${ZED_REQUIRE_LIBZED:-0}"
 POSITIONAL=()
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -22,11 +23,12 @@ while [ $# -gt 0 ]; do
     --require-rt-shim) shift ;; # deprecated compat flag (no-op after Zero-C-Shim cutover)
     --require-cross) REQUIRE_CROSS=1; shift ;;
     --require-backends) REQUIRE_BACKENDS=1; shift ;;
+    --require-libzed) REQUIRE_LIBZED=1; shift ;;
     *) POSITIONAL+=("$1"); shift ;;
   esac
 done
 
-[ "${#POSITIONAL[@]}" -eq 4 ] || die "Usage: $0 <tag> <extracted_binaries_dir> <out_npm_dir> <out_tarballs_dir> [--require-pure-rt] [--require-cross] [--require-backends]"
+[ "${#POSITIONAL[@]}" -eq 4 ] || die "Usage: $0 <tag> <extracted_binaries_dir> <out_npm_dir> <out_tarballs_dir> [--require-pure-rt] [--require-cross] [--require-backends] [--require-libzed]"
 
 TAG_NAME="${POSITIONAL[0]}"
 BINARIES_ROOT="${POSITIONAL[1]}"
@@ -44,6 +46,9 @@ if [ "$REQUIRE_CROSS" = "1" ]; then
 fi
 if [ "$REQUIRE_BACKENDS" = "1" ]; then
   BUILD_ARGS+=(--require-backends)
+fi
+if [ "$REQUIRE_LIBZED" = "1" ]; then
+  BUILD_ARGS+=(--require-libzed)
 fi
 node "$REPO_ROOT/packaging/npm/build_npm_packages.mjs" "${BUILD_ARGS[@]}"
 
@@ -146,6 +151,20 @@ if [ "$REQUIRE_BACKENDS" = "1" ] || [ "${#HOST_BACKENDS[@]}" -gt 0 ]; then
   fi
 fi
 
+CHECK_LIBZED=0
+if [ "$REQUIRE_LIBZED" = "1" ] || [ -d "${HOST_BIN_DIR}/lib/libzed" ]; then
+  CHECK_LIBZED=1
+  if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "package/lib/libzed/\\.zed_meta$"; then
+    die "expected package/lib/libzed/.zed_meta in ${HOST_TGZ}"
+  fi
+  if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "^-rwxr-xr-x .*package/lib/libzed/libzed\\${HOST_DYLIB_EXT}$"; then
+    die "expected 0755 package/lib/libzed/libzed${HOST_DYLIB_EXT} in ${HOST_TGZ}"
+  fi
+  if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "package/scripts/stamp_libzed\\.cjs$"; then
+    die "expected package/scripts/stamp_libzed.cjs in ${HOST_TGZ}"
+  fi
+fi
+
 SMOKE_DIR="$(mktemp -d)"
 trap 'exit 129' HUP
 trap 'exit 130' INT
@@ -187,5 +206,12 @@ if [ "$CHECK_BACKENDS" -eq 1 ]; then
         || die "installed npm package missing canonical backend dynlib: ${stem}${HOST_DYLIB_EXT}"
     done
   fi
+fi
+if [ "$CHECK_LIBZED" -eq 1 ]; then
+  sh "${REPO_ROOT}/scripts/package_libzed_3tier.sh" verify \
+    --libzed-dir "${HOST_PKG_DIR}/lib/libzed" \
+    --stage-root "${HOST_PKG_DIR}" \
+    --max-epoch "${SOURCE_DATE_EPOCH:-1767225600}" \
+    || die "installed npm package failed 3-tier libzed verification in ${HOST_PKG_DIR}/lib/libzed"
 fi
 echo "==> Packed and smoke-tested npm tarballs for ${TAG_NAME} (${NPM_OS}-${NPM_ARCH})" >&2

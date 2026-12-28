@@ -97,6 +97,8 @@ async function withServer(handler, fn) {
     await fsp.mkdir(path.join(outDir, "bin"), { recursive: true });
     await fsp.mkdir(path.join(outDir, "lib/zed/rt"), { recursive: true });
     await fsp.mkdir(path.join(outDir, "lib/zed/backends"), { recursive: true });
+    await fsp.mkdir(path.join(outDir, "lib/libzed/src/core"), { recursive: true });
+    await fsp.mkdir(path.join(outDir, "lib/libzed/zir/core"), { recursive: true });
     for (const tool of ["zedc", "zedc-cross", "zedi", "zedsh"]) {
       await fsp.writeFile(path.join(outDir, "bin", tool), `#!/usr/bin/env sh\necho "${tool} 0.9.0"\n`, { mode: 0o755 });
     }
@@ -109,6 +111,17 @@ async function withServer(handler, fn) {
     ]) {
       await fsp.writeFile(path.join(outDir, "lib/zed/backends", `${stem}.so`), "ELF", { mode: 0o755 });
     }
+    await fsp.writeFile(path.join(outDir, "lib/libzed/src/core/id.zed"), "pub fn id(x: i64) -> i64 { return x; }\n");
+    await fsp.writeFile(path.join(outDir, "lib/libzed/zir/core/id.zir"), "ZIR1 core/id\n");
+    await fsp.writeFile(path.join(outDir, "lib/libzed/libzed.so"), "ZMET\x00\x01SO", { mode: 0o755 });
+    await fsp.writeFile(
+      path.join(outDir, "lib/libzed/.zed_meta"),
+      "schema_version=libzed.meta/v1\nprofile=full-3tier\ntier3_lib=libzed.so\nmtime_src_epoch=1767225480\nmtime_zir_epoch=1767225540\nmtime_lib_epoch=1767225600\nmtime_meta_epoch=1767225600\n",
+    );
+    await fsp.utimes(path.join(outDir, "lib/libzed/src/core/id.zed"), 1767225480, 1767225480);
+    await fsp.utimes(path.join(outDir, "lib/libzed/zir/core/id.zir"), 1767225540, 1767225540);
+    await fsp.utimes(path.join(outDir, "lib/libzed/libzed.so"), 1767225600, 1767225600);
+    await fsp.utimes(path.join(outDir, "lib/libzed/.zed_meta"), 1767225600, 1767225600);
 
     const rPass = await runCmd("bash", ["-euo", "pipefail", "-c", checkBody], {
       env: { ...process.env, out: outDir },

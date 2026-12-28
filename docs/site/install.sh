@@ -2,7 +2,8 @@
 # ZedPL Universal Installer for Linux and macOS (https://zedpl.org/install.sh)
 # Installs zedc (host-only static compiler/LSP/MCP), zedc-cross (cross-target driver),
 # zedi (interpreter/JIT/REPL), zedsh (shell), pure-Zed runtime (lib/zed/rt/libzed_rt_pure.a,
-# lib/zed/rt/zed_start.o), and orthogonal backend dynlibs (lib/zed/backends/libzed_*)
+# lib/zed/rt/zed_start.o), orthogonal backend dynlibs (lib/zed/backends/libzed_*),
+# and 3-tier libzed standard library (lib/libzed/{src/,zir/,libzed.{so,dylib},.zed_meta})
 # with mandatory SHA-256 verification against SHA256SUMS.txt and pre-switch
 # verification of all binaries before moving staged artifacts into place.
 set -eu
@@ -70,6 +71,120 @@ fetch_file() {
   esac
 }
 
+file_mtime_epoch() {
+  _f="$1"
+  if _e="$(stat -c '%Y' "$_f" 2>/dev/null)" && [ -n "$_e" ]; then
+    printf '%s' "$_e"
+  elif _e="$(stat -f '%m' "$_f" 2>/dev/null)" && [ -n "$_e" ]; then
+    printf '%s' "$_e"
+  else
+    say "ERROR: unable to read mtime for ${_f}"
+    return 1
+  fi
+}
+
+verify_libzed_3tier_tree() {
+  _lz_root="$1"
+  _lz_lib_name="$2"
+  [ -d "$_lz_root" ] && [ ! -L "$_lz_root" ] || {
+    say "ERROR: 3-tier libzed directory missing or symlinked: ${_lz_root}"
+    return 1
+  }
+  _lz_syms="$(find "$_lz_root" -type l 2>/dev/null | head -n 1 || true)"
+  if [ -n "$_lz_syms" ]; then
+    say "ERROR: symlink forbidden inside 3-tier libzed tree: ${_lz_syms}"
+    return 1
+  fi
+  _lz_meta="${_lz_root}/.zed_meta"
+  _lz_lib="${_lz_root}/${_lz_lib_name}"
+  [ -f "$_lz_meta" ] && [ -s "$_lz_meta" ] || {
+    say "ERROR: 3-tier libzed .zed_meta missing or empty: ${_lz_meta}"
+    return 1
+  }
+  [ -f "$_lz_lib" ] && [ -s "$_lz_lib" ] || {
+    say "ERROR: 3-tier libzed library missing or empty: ${_lz_lib}"
+    return 1
+  }
+  [ -d "${_lz_root}/src" ] || {
+    say "ERROR: 3-tier libzed src/ missing: ${_lz_root}/src"
+    return 1
+  }
+  [ -d "${_lz_root}/zir" ] || {
+    say "ERROR: 3-tier libzed zir/ missing: ${_lz_root}/zir"
+    return 1
+  }
+
+  _lz_schema="$(awk -F= '$1=="schema_version"{sub(/\r$/,"",$2); print $2; exit}' "$_lz_meta")"
+  _lz_t3="$(awk -F= '$1=="tier3_lib"{sub(/\r$/,"",$2); print $2; exit}' "$_lz_meta")"
+  _lz_prof="$(awk -F= '$1=="profile"{sub(/\r$/,"",$2); print $2; exit}' "$_lz_meta")"
+  [ "$_lz_schema" = "libzed.meta/v1" ] || {
+    say "ERROR: invalid .zed_meta schema_version '${_lz_schema}' in ${_lz_meta}"
+    return 1
+  }
+  [ "$_lz_t3" = "$_lz_lib_name" ] || {
+    say "ERROR: .zed_meta tier3_lib '${_lz_t3}' does not match expected '${_lz_lib_name}'"
+    return 1
+  }
+
+  _lz_list="${ZED_TMPDIR}/.libzed_files.$$"
+  find "${_lz_root}/src" -type f -name '*.zed' > "$_lz_list"
+  _lz_src_cnt=0
+  _lz_max_src=0
+  while IFS= read -r _lz_f; do
+    [ -n "$_lz_f" ] || continue
+    [ -s "$_lz_f" ] || { rm -f "$_lz_list"; say "ERROR: empty Tier-1 .zed file: ${_lz_f}"; return 1; }
+    _lz_m="$(file_mtime_epoch "$_lz_f")" || { rm -f "$_lz_list"; return 1; }
+    if [ "$_lz_src_cnt" -eq 0 ] || [ "$_lz_m" -gt "$_lz_max_src" ]; then
+      _lz_max_src="$_lz_m"
+    fi
+    _lz_src_cnt=$((_lz_src_cnt + 1))
+  done < "$_lz_list"
+
+  find "${_lz_root}/zir" -type f -name '*.zir' > "$_lz_list"
+  _lz_zir_cnt=0
+  _lz_min_zir=0
+  _lz_max_zir=0
+  while IFS= read -r _lz_f; do
+    [ -n "$_lz_f" ] || continue
+    [ -s "$_lz_f" ] || { rm -f "$_lz_list"; say "ERROR: empty Tier-2 .zir file: ${_lz_f}"; return 1; }
+    _lz_m="$(file_mtime_epoch "$_lz_f")" || { rm -f "$_lz_list"; return 1; }
+    if [ "$_lz_zir_cnt" -eq 0 ] || [ "$_lz_m" -lt "$_lz_min_zir" ]; then
+      _lz_min_zir="$_lz_m"
+    fi
+    if [ "$_lz_zir_cnt" -eq 0 ] || [ "$_lz_m" -gt "$_lz_max_zir" ]; then
+      _lz_max_zir="$_lz_m"
+    fi
+    _lz_zir_cnt=$((_lz_zir_cnt + 1))
+  done < "$_lz_list"
+  rm -f "$_lz_list"
+
+  if [ "$_lz_prof" != "zero-source" ] && [ "$_lz_src_cnt" -eq 0 ]; then
+    say "ERROR: 3-tier libzed src/ has no .zed files in ${_lz_root}"
+    return 1
+  fi
+  if [ "$_lz_zir_cnt" -eq 0 ]; then
+    say "ERROR: 3-tier libzed zir/ has no .zir files in ${_lz_root}"
+    return 1
+  fi
+
+  _lz_lib_m="$(file_mtime_epoch "$_lz_lib")" || return 1
+  _lz_meta_m="$(file_mtime_epoch "$_lz_meta")" || return 1
+
+  if [ "$_lz_src_cnt" -gt 0 ] && [ "$_lz_max_src" -ge "$_lz_min_zir" ]; then
+    say "ERROR: 3-tier libzed monotonic mtime violation: max(src)=${_lz_max_src} >= min(zir)=${_lz_min_zir}"
+    return 1
+  fi
+  if [ "$_lz_min_zir" -gt "$_lz_max_zir" ] || [ "$_lz_max_zir" -ge "$_lz_lib_m" ]; then
+    say "ERROR: 3-tier libzed monotonic mtime violation: max(zir)=${_lz_max_zir} >= mtime(${_lz_lib_name})=${_lz_lib_m}"
+    return 1
+  fi
+  if [ "$_lz_max_zir" -ge "$_lz_meta_m" ]; then
+    say "ERROR: 3-tier libzed monotonic mtime violation: max(zir)=${_lz_max_zir} >= mtime(.zed_meta)=${_lz_meta_m}"
+    return 1
+  fi
+  return 0
+}
+
 ZED_TMPDIR=""
 STAGE_DIR=""
 BACKUP_DIR=""
@@ -108,6 +223,14 @@ rollback_update() {
       rm -f "${BACKENDS_DIR}/${_rb_be}" 2>/dev/null || true
     fi
   done
+  if [ "${MOVED_LIBZED:-0}" -eq 1 ]; then
+    rm -rf "$LIBZED_DIR" 2>/dev/null || true
+    if [ -e "${BACKUP_DIR}/libzed" ] || [ -L "${BACKUP_DIR}/libzed" ]; then
+      mv -f "${BACKUP_DIR}/libzed" "$LIBZED_DIR" 2>/dev/null \
+        || cp -a "${BACKUP_DIR}/libzed" "$LIBZED_DIR" 2>/dev/null \
+        || cp -Rp "${BACKUP_DIR}/libzed" "$LIBZED_DIR" 2>/dev/null || true
+    fi
+  fi
 }
 
 main() {
@@ -123,10 +246,11 @@ main() {
   ARCH="$(uname -m)"
 
   case "$OS" in
-    Linux)  OS_TAG="linux" ;;
-    Darwin) OS_TAG="macos" ;;
+    Linux)  OS_TAG="linux"; DYLIB_EXT="so" ;;
+    Darwin) OS_TAG="macos"; DYLIB_EXT="dylib" ;;
     *)      die "unsupported OS: $OS (use https://zedpl.org/install.ps1 on Windows)" ;;
   esac
+  LIBZED_LIB_NAME="libzed.${DYLIB_EXT}"
 
   case "$ARCH" in
     x86_64|amd64)   ARCH_TAG="x86_64" ;;
@@ -143,6 +267,7 @@ main() {
   MOVED_PURE_RT_ARCHIVE=0
   MOVED_PURE_START_OBJ=0
   MOVED_BACKENDS=""
+  MOVED_LIBZED=0
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
@@ -207,6 +332,7 @@ main() {
   SRC_PURE_RT_ARCHIVE="${SRC_ROOT}/lib/zed/rt/libzed_rt_pure.a"
   SRC_PURE_START_OBJ="${SRC_ROOT}/lib/zed/rt/zed_start.o"
   SRC_BACKENDS_DIR="${SRC_ROOT}/lib/zed/backends"
+  SRC_LIBZED_DIR="${SRC_ROOT}/lib/libzed"
 
   for _bad_sub in lib lib64 Lib Lib64 LIB LIB64; do
     if [ -e "${SRC_BIN_DIR}/${_bad_sub}" ] || [ -L "${SRC_BIN_DIR}/${_bad_sub}" ]; then
@@ -252,6 +378,13 @@ main() {
     die "expected backend dynlibs missing from archive: lib/zed/backends/libzed_*"
   fi
 
+  HAS_LIBZED=0
+  if [ -e "$SRC_LIBZED_DIR" ] || [ -L "$SRC_LIBZED_DIR" ] || [ "${ZED_REQUIRE_LIBZED:-0}" = "1" ]; then
+    verify_libzed_3tier_tree "$SRC_LIBZED_DIR" "$LIBZED_LIB_NAME" \
+      || die "3-tier libzed verification failed in archive: ${SRC_LIBZED_DIR}"
+    HAS_LIBZED=1
+  fi
+
   # Normalize INSTALL_DIR (repeated slashes, /./ segments, trailing slashes) so ~/.local/bin/
   # and ~/.local/bin/. resolve cleanly to ~/.local/bin and PREFIX_DIR to ~/.local (NEVER bin/lib).
   NORM_INSTALL_DIR="$(normalize_path_lexical "$INSTALL_DIR")"
@@ -270,16 +403,20 @@ main() {
     /)
       RT_PURE_DIR="/lib/zed/rt"
       DEFAULT_BACKENDS_DIR="/lib/zed/backends"
+      DEFAULT_LIBZED_DIR="/lib/libzed"
       ;;
     *)
       RT_PURE_DIR="${PREFIX_DIR}/lib/zed/rt"
       DEFAULT_BACKENDS_DIR="${PREFIX_DIR}/lib/zed/backends"
+      DEFAULT_LIBZED_DIR="${PREFIX_DIR}/lib/libzed"
       ;;
   esac
 
   BACKENDS_DIR="$(normalize_path_lexical "${ZED_LIB_DIR:-$DEFAULT_BACKENDS_DIR}")"
+  LIBZED_DIR="$(normalize_path_lexical "${ZED_LIBZED_DIR:-$DEFAULT_LIBZED_DIR}")"
   assert_no_forbidden_bin_lib "pure-Zed runtime directory" "$RT_PURE_DIR"
   assert_no_forbidden_bin_lib "backend directory" "$BACKENDS_DIR"
+  assert_no_forbidden_bin_lib "libzed directory" "$LIBZED_DIR"
 
   mkdir -p "$NORM_INSTALL_DIR"
   STAGE_DIR="$(mktemp -d "${NORM_INSTALL_DIR}/.zedpl-stage.XXXXXX")"
@@ -308,6 +445,12 @@ main() {
         install -m 0755 "$be_file" "${STAGE_DIR}/backends/$(basename "$be_file")"
       fi
     done
+  fi
+  if [ "$HAS_LIBZED" -eq 1 ]; then
+    (cp -a "$SRC_LIBZED_DIR" "${STAGE_DIR}/libzed" 2>/dev/null || cp -Rp "$SRC_LIBZED_DIR" "${STAGE_DIR}/libzed") \
+      || die "failed to stage 3-tier libzed from ${SRC_LIBZED_DIR}"
+    verify_libzed_3tier_tree "${STAGE_DIR}/libzed" "$LIBZED_LIB_NAME" \
+      || die "staged 3-tier libzed failed timestamp/layout verification; active installation untouched"
   fi
 
   for bin in $INSTALL_BINS; do
@@ -356,6 +499,10 @@ main() {
       fi
     done
   fi
+  if [ "$HAS_LIBZED" -eq 1 ] && { [ -e "$LIBZED_DIR" ] || [ -L "$LIBZED_DIR" ]; }; then
+    (cp -a "$LIBZED_DIR" "${BACKUP_DIR}/libzed" 2>/dev/null || cp -Rp "$LIBZED_DIR" "${BACKUP_DIR}/libzed") \
+      || die "failed to back up existing 3-tier libzed before swap; active installation untouched"
+  fi
 
   for bin in $INSTALL_BINS; do
     DST="${NORM_INSTALL_DIR}/${bin}"
@@ -399,6 +546,28 @@ main() {
     done
     rmdir "${STAGE_DIR}/backends" 2>/dev/null || true
   fi
+  if [ "$HAS_LIBZED" -eq 1 ]; then
+    LIBZED_PARENT="$(dirname "$LIBZED_DIR")"
+    if ! mkdir -p "$LIBZED_PARENT"; then
+      rollback_update
+      die "failed to create libzed parent directory ${LIBZED_PARENT}; rolled back previous installation"
+    fi
+    MOVED_LIBZED=1
+    if [ -e "$LIBZED_DIR" ] || [ -L "$LIBZED_DIR" ]; then
+      if ! rm -rf "$LIBZED_DIR"; then
+        rollback_update
+        die "failed to replace existing libzed directory ${LIBZED_DIR}; rolled back previous installation"
+      fi
+    fi
+    if ! mv "${STAGE_DIR}/libzed" "$LIBZED_DIR"; then
+      rollback_update
+      die "failed to install 3-tier libzed into ${LIBZED_DIR}; rolled back previous installation"
+    fi
+    if ! verify_libzed_3tier_tree "$LIBZED_DIR" "$LIBZED_LIB_NAME"; then
+      rollback_update
+      die "post-install 3-tier libzed verification failed in ${LIBZED_DIR}; rolled back previous installation"
+    fi
+  fi
   rm -rf "$BACKUP_DIR"
   BACKUP_DIR=""
   rmdir "$STAGE_DIR" 2>/dev/null || true
@@ -411,6 +580,9 @@ main() {
   fi
   if [ "$HAS_BACKENDS" -eq 1 ]; then
     say "Installed backend dynlibs to ${BACKENDS_DIR}"
+  fi
+  if [ "$HAS_LIBZED" -eq 1 ]; then
+    say "Installed 3-tier libzed to ${LIBZED_DIR}"
   fi
   IN_PATH=0
   OLD_IFS="$IFS"

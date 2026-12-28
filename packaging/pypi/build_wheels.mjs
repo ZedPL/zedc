@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 // Zero-dependency PEP 427 native binary wheel builder for PyPI (`uv tool install zedpl` / `pipx install zedpl`).
 // Produces 6 platform wheels shipping zedc, zedc-cross, zedi, and zedsh native executables in
-// zedpl.data/scripts/ plus the pure-Zed runtime in zedpl.data/data/lib/zed/rt/{libzed_rt_pure.a,zed_start.o}
-// and orthogonal backend dynlibs in zedpl.data/data/lib/zed/backends/libzed_*.
+// zedpl.data/scripts/, pure-Zed runtime in zedpl.data/data/lib/zed/rt/{libzed_rt_pure.a,zed_start.o},
+// orthogonal backend dynlibs in zedpl.data/data/lib/zed/backends/libzed_*, and 3-tier libzed in
+// zedpl.data/data/lib/libzed/{src,zir,libzed.{so,dylib,dll},.zed_meta} with monotonic ZIP mtimes.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -12,6 +13,7 @@ const rawArgs = process.argv.slice(2);
 let requirePureRt = process.env.ZED_REQUIRE_PURE_RT === "1";
 let requireCross = process.env.ZED_REQUIRE_CROSS === "1";
 let requireBackends = process.env.ZED_REQUIRE_BACKENDS === "1";
+let requireLibzed = process.env.ZED_REQUIRE_LIBZED === "1";
 const positional = [];
 for (const a of rawArgs) {
   if (a === "--require-pure-rt") requirePureRt = true;
@@ -19,15 +21,21 @@ for (const a of rawArgs) {
     // Deprecated compatibility flag accepted as no-op after Zero-C-Shim cutover.
   } else if (a === "--require-cross") requireCross = true;
   else if (a === "--require-backends") requireBackends = true;
+  else if (a === "--require-libzed") requireLibzed = true;
   else positional.push(a);
 }
 const [versionArg, binariesRoot, outDir] = positional;
 if (!versionArg || !binariesRoot || !outDir) {
   console.error(
-    "Usage: node packaging/pypi/build_wheels.mjs <VERSION> <BINARIES_ROOT> <OUT_DIR> [--require-pure-rt] [--require-cross] [--require-backends]",
+    "Usage: node packaging/pypi/build_wheels.mjs <VERSION> <BINARIES_ROOT> <OUT_DIR> [--require-pure-rt] [--require-cross] [--require-backends] [--require-libzed]",
   );
   process.exit(2);
 }
+
+const rawSde = process.env.SOURCE_DATE_EPOCH;
+const epochT2 = rawSde && /^\d+$/.test(rawSde) ? Number(rawSde) : 1767225600;
+const epochT1 = epochT2 - 60;
+const epochT0 = epochT2 - 120;
 
 const CANONICAL_BACKEND_STEMS = [
   "libzed_be_x64",
@@ -70,26 +78,41 @@ function sha256B64Url(buf) {
   return crypto.createHash("sha256").update(buf).digest("base64url");
 }
 
+function toDosDateTime(epochSec) {
+  const clamped = Math.max(315532800, Math.floor(Number.isFinite(epochSec) ? epochSec : epochT2));
+  const d = new Date(clamped * 1000);
+  const year = Math.min(2107, Math.max(1980, d.getUTCFullYear()));
+  const month = d.getUTCMonth() + 1;
+  const day = d.getUTCDate();
+  const hours = d.getUTCHours();
+  const mins = d.getUTCMinutes();
+  const secs = Math.floor(d.getUTCSeconds() / 2);
+  const dosTime = ((hours & 0x1f) << 11) | ((mins & 0x3f) << 5) | (secs & 0x1f);
+  const dosDate = (((year - 1980) & 0x7f) << 9) | ((month & 0x0f) << 5) | (day & 0x1f);
+  return { dosTime, dosDate };
+}
+
 function makeZip(entries) {
   const localParts = [];
   const centralParts = [];
   let offset = 0;
 
-  for (const { name, data, mode } of entries) {
+  for (const { name, data, mode, mtimeSec } of entries) {
     const nameBuf = Buffer.from(name, "utf8");
     const crc = crc32(data);
     const deflated = zlib.deflateRawSync(data, { level: 9 });
     const useDeflate = deflated.length < data.length;
     const method = useDeflate ? 8 : 0;
     const payload = useDeflate ? deflated : data;
+    const { dosTime, dosDate } = toDosDateTime(mtimeSec ?? epochT2);
 
     const lfh = Buffer.alloc(30);
     lfh.writeUInt32LE(0x04034b50, 0);
     lfh.writeUInt16LE(20, 4);
     lfh.writeUInt16LE(0, 6);
     lfh.writeUInt16LE(method, 8);
-    lfh.writeUInt16LE(0, 10);
-    lfh.writeUInt16LE(0x5421, 12);
+    lfh.writeUInt16LE(dosTime, 10);
+    lfh.writeUInt16LE(dosDate, 12);
     lfh.writeUInt32LE(crc, 14);
     lfh.writeUInt32LE(payload.length, 18);
     lfh.writeUInt32LE(data.length, 22);
@@ -103,8 +126,8 @@ function makeZip(entries) {
     cdh.writeUInt16LE(20, 6);
     cdh.writeUInt16LE(0, 8);
     cdh.writeUInt16LE(method, 10);
-    cdh.writeUInt16LE(0, 12);
-    cdh.writeUInt16LE(0x5421, 14);
+    cdh.writeUInt16LE(dosTime, 12);
+    cdh.writeUInt16LE(dosDate, 14);
     cdh.writeUInt32LE(crc, 16);
     cdh.writeUInt32LE(payload.length, 20);
     cdh.writeUInt32LE(data.length, 24);
@@ -180,6 +203,28 @@ function readStandaloneRegularFile(filePath, label) {
     process.exit(1);
   }
   return fs.readFileSync(filePath);
+}
+
+function collectFilesNoSymlinks(rootDir, label) {
+  const out = [];
+  const walk = (cur, relPrefix) => {
+    for (const name of fs.readdirSync(cur).sort()) {
+      const full = path.join(cur, name);
+      const rel = relPrefix ? `${relPrefix}/${name}` : name;
+      const st = fs.lstatSync(full);
+      if (st.isSymbolicLink()) {
+        console.error(`build_wheels: ERROR: symlink forbidden inside ${label}: ${full}`);
+        process.exit(1);
+      }
+      if (st.isDirectory()) {
+        walk(full, rel);
+      } else if (st.isFile()) {
+        out.push({ full, rel, size: st.size });
+      }
+    }
+  };
+  walk(rootDir, "");
+  return out;
 }
 
 for (const w of WHEELS) {
@@ -313,6 +358,99 @@ for (const w of WHEELS) {
         process.exit(1);
       }
     }
+  }
+
+  const libzedSrcDir = path.join(binariesRoot, w.dir, "lib", "libzed");
+  let hasLibzed = false;
+  try {
+    const lzSt = fs.lstatSync(libzedSrcDir);
+    if (lzSt.isSymbolicLink() || !lzSt.isDirectory()) {
+      console.error(`build_wheels: ERROR: lib/libzed must be a non-symlink directory for ${w.dir}: ${libzedSrcDir}`);
+      process.exit(1);
+    }
+    hasLibzed = true;
+  } catch (_) {
+    hasLibzed = false;
+  }
+  if (requireLibzed && !hasLibzed) {
+    console.error(`build_wheels: ERROR: missing 3-tier lib/libzed for ${w.dir}: ${libzedSrcDir}`);
+    process.exit(1);
+  }
+  if (hasLibzed) {
+    // Reject any symlink anywhere inside lib/libzed before packing.
+    collectFilesNoSymlinks(libzedSrcDir, `lib/libzed for ${w.dir}`);
+    const expectedLibName = `libzed${w.dylibExt}`;
+    const metaPath = path.join(libzedSrcDir, ".zed_meta");
+    const libPath = path.join(libzedSrcDir, expectedLibName);
+    const metaRawInit = readStandaloneRegularFile(metaPath, `lib/libzed/.zed_meta for ${w.dir}`).toString("utf8");
+    const libData = readStandaloneRegularFile(libPath, `lib/libzed/${expectedLibName} for ${w.dir}`);
+    if (
+      !/^schema_version=libzed\.meta\/v1\r?$/m.test(metaRawInit) ||
+      !new RegExp(`^tier3_lib=${expectedLibName.replace(/\./g, "\\.")}\\r?$`, "m").test(metaRawInit)
+    ) {
+      console.error(`build_wheels: ERROR: invalid .zed_meta headers for ${w.dir}: ${metaPath}`);
+      process.exit(1);
+    }
+    const zeroSource = /^profile=zero-source\r?$/m.test(metaRawInit);
+    const srcDir = path.join(libzedSrcDir, "src");
+    const zirDir = path.join(libzedSrcDir, "zir");
+    if (!fs.existsSync(srcDir) || !fs.statSync(srcDir).isDirectory() || !fs.existsSync(zirDir) || !fs.statSync(zirDir).isDirectory()) {
+      console.error(`build_wheels: ERROR: missing src/ or zir/ under lib/libzed for ${w.dir}`);
+      process.exit(1);
+    }
+    const srcFiles = collectFilesNoSymlinks(srcDir, `lib/libzed/src for ${w.dir}`);
+    const zirFiles = collectFilesNoSymlinks(zirDir, `lib/libzed/zir for ${w.dir}`);
+    const srcZed = srcFiles.filter((f) => f.rel.endsWith(".zed"));
+    const zirZir = zirFiles.filter((f) => f.rel.endsWith(".zir"));
+    if (!zeroSource && srcZed.length === 0) {
+      console.error(`build_wheels: ERROR: lib/libzed/src has no .zed files for ${w.dir}`);
+      process.exit(1);
+    }
+    if (zirZir.length === 0) {
+      console.error(`build_wheels: ERROR: lib/libzed/zir has no .zir files for ${w.dir}`);
+      process.exit(1);
+    }
+    for (const f of srcFiles) {
+      if (f.rel.endsWith(".zed") && f.size <= 0) {
+        console.error(`build_wheels: ERROR: empty Tier-1 .zed file for ${w.dir}: ${f.full}`);
+        process.exit(1);
+      }
+      entries.push({
+        name: `${dataRoot}/lib/libzed/src/${f.rel}`,
+        data: fs.readFileSync(f.full),
+        mode: 0o100644,
+        mtimeSec: epochT0,
+      });
+    }
+    for (const f of zirFiles) {
+      if (f.rel.endsWith(".zir") && f.size <= 0) {
+        console.error(`build_wheels: ERROR: empty Tier-2 .zir file for ${w.dir}: ${f.full}`);
+        process.exit(1);
+      }
+      entries.push({
+        name: `${dataRoot}/lib/libzed/zir/${f.rel}`,
+        data: fs.readFileSync(f.full),
+        mode: 0o100644,
+        mtimeSec: epochT1,
+      });
+    }
+    const metaUpdated = metaRawInit
+      .replace(/^mtime_src_epoch=.*$/m, `mtime_src_epoch=${epochT0}`)
+      .replace(/^mtime_zir_epoch=.*$/m, `mtime_zir_epoch=${epochT1}`)
+      .replace(/^mtime_lib_epoch=.*$/m, `mtime_lib_epoch=${epochT2}`)
+      .replace(/^mtime_meta_epoch=.*$/m, `mtime_meta_epoch=${epochT2}`);
+    entries.push({
+      name: `${dataRoot}/lib/libzed/${expectedLibName}`,
+      data: libData,
+      mode: w.ext ? 0o100644 : 0o100755,
+      mtimeSec: epochT2,
+    });
+    entries.push({
+      name: `${dataRoot}/lib/libzed/.zed_meta`,
+      data: Buffer.from(metaUpdated, "utf8"),
+      mode: 0o100644,
+      mtimeSec: epochT2,
+    });
   }
 
   const recordLines = entries.map((e) => `${e.name},sha256=${sha256B64Url(e.data)},${e.data.length}`);

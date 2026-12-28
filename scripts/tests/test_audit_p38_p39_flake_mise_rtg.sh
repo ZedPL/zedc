@@ -240,8 +240,10 @@ const stageRoot = path.join(workRoot, "dist/stage/zedpl-v0.9.0-x86_64-linux");
 const stageBin = path.join(stageRoot, "bin");
 const stageRt = path.join(stageRoot, "lib/zed/rt");
 const stageBe = path.join(stageRoot, "lib/zed/backends");
+const stageLzSrc = path.join(stageRoot, "lib/libzed/src/core");
+const stageLzZir = path.join(stageRoot, "lib/libzed/zir/core");
 const outDir = path.join(tmpDir, "nix_out");
-for (const d of [stageBin, stageRt, stageBe, outDir]) {
+for (const d of [stageBin, stageRt, stageBe, stageLzSrc, stageLzZir, outDir]) {
   fs.mkdirSync(d, { recursive: true });
 }
 
@@ -251,6 +253,17 @@ for (const tool of ["zedc", "zedc-cross", "zedi", "zedsh"]) {
 }
 fs.writeFileSync(path.join(stageRt, "libzed_rt_pure.a"), Buffer.from("!<arch>\nMOCK_PURE_RT"));
 fs.writeFileSync(path.join(stageRt, "zed_start.o"), Buffer.from("\x7fELF_MOCK_START"));
+fs.writeFileSync(path.join(stageLzSrc, "id.zed"), "pub fn id(x: i64) -> i64 { return x; }\n");
+fs.writeFileSync(path.join(stageLzZir, "id.zir"), "ZIR1 core/id\n");
+fs.writeFileSync(path.join(stageRoot, "lib/libzed/libzed.so"), Buffer.from("ZMET\x00\x01SO"), { mode: 0o755 });
+fs.writeFileSync(
+  path.join(stageRoot, "lib/libzed/.zed_meta"),
+  "schema_version=libzed.meta/v1\nprofile=full-3tier\ntier3_lib=libzed.so\nmtime_src_epoch=1767225480\nmtime_zir_epoch=1767225540\nmtime_lib_epoch=1767225600\nmtime_meta_epoch=1767225600\n",
+);
+fs.utimesSync(path.join(stageLzSrc, "id.zed"), 1767225480, 1767225480);
+fs.utimesSync(path.join(stageLzZir, "id.zir"), 1767225540, 1767225540);
+fs.utimesSync(path.join(stageRoot, "lib/libzed/libzed.so"), 1767225600, 1767225600);
+fs.utimesSync(path.join(stageRoot, "lib/libzed/.zed_meta"), 1767225600, 1767225600);
 
 const stems = [
   "libzed_be_x64", "libzed_be_arm64", "libzed_be_riscv64", "libzed_be_wasm",

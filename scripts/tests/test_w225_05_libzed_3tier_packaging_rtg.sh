@@ -357,6 +357,33 @@ fi
 pass "negative control: --require-embedded-meta rejected binary lacking embedded .zed_meta"
 
 # ---------------------------------------------------------------------------
+# 6C. Deterministic SOURCE_DATE_EPOCH Clamping-Safe Stamping (T0 < T1 < T2 <= SDE)
+# ---------------------------------------------------------------------------
+SDE_STAGE="${TMP_DIR}/stage_sde_clamp"
+mkdir -p "${SDE_STAGE}/bin"
+SDE_EPOCH=1767300000
+SDE_T2="$SDE_EPOCH"
+SDE_T1=$((SDE_EPOCH - 60))
+SDE_T0=$((SDE_EPOCH - 120))
+SOURCE_DATE_EPOCH="$SDE_EPOCH" "$HELPER" stage \
+  --stage-root "$SDE_STAGE" \
+  --src-dir "$IN_SRC" \
+  --zir-dir "$IN_ZIR" \
+  --lib-file "${TMP_DIR}/libzed.so" \
+  --version "0.9.1" \
+  --target "x86_64-linux" >/dev/null
+SDE_LZ="${SDE_STAGE}/lib/libzed"
+[ "$(get_mtime "${SDE_LZ}/src/std/core.zed")" = "$SDE_T0" ] || fail "SDE src mtime != SDE-120"
+[ "$(get_mtime "${SDE_LZ}/zir/std/core.zir")" = "$SDE_T1" ] || fail "SDE zir mtime != SDE-60"
+[ "$(get_mtime "${SDE_LZ}/libzed.so")" = "$SDE_T2" ] || fail "SDE lib mtime != SDE"
+[ "$(get_mtime "${SDE_LZ}/.zed_meta")" = "$SDE_T2" ] || fail "SDE meta mtime != SDE"
+"$HELPER" verify --libzed-dir "$SDE_LZ" --stage-root "$SDE_STAGE" --require-embedded-meta --max-epoch "$SDE_EPOCH" >/dev/null
+if "$HELPER" verify --libzed-dir "$SDE_LZ" --max-epoch "$((SDE_EPOCH - 1))" >/dev/null 2>&1; then
+  fail "verify --max-epoch failed to reject mtime > max_epoch"
+fi
+pass "SOURCE_DATE_EPOCH clamping-safe stamping (T0=SDE-120 < T1=SDE-60 < T2=SDE) & --max-epoch negative control passed"
+
+# ---------------------------------------------------------------------------
 # 7. Documentation Coverage & Leak Scan
 # ---------------------------------------------------------------------------
 for token in \

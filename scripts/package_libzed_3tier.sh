@@ -17,7 +17,7 @@
 #   NEVER stages or accepts bin/lib, bin/lib64, '..' path traversal, symlinks, or legacy branding.
 set -eu
 
-DEFAULT_BASE_EPOCH="${SOURCE_DATE_EPOCH:-1767225600}"
+DEFAULT_SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1767225600}"
 DEFAULT_STEP=60
 SCHEMA_VERSION="libzed.meta/v1"
 ABI_VERSION="zabi-v1"
@@ -34,15 +34,24 @@ Usage:
   package_libzed_3tier.sh stage --stage-root <dir> [--src-dir <dir>] [--doc-src-dir <dir>]
       --zir-dir <dir> --lib-file <file>
       [--lib-subdir lib|lib64] [--meta-file <file>] [--mode full-3tier|zero-source] [--zero-source]
-      [--version <ver>] [--target <triple>] [--base-epoch <epoch>] [--step <seconds>]
+      [--version <ver>] [--target <triple>]
+      [--source-date-epoch <epoch> | --base-epoch <epoch>] [--step <seconds>]
 
   package_libzed_3tier.sh stamp --libzed-dir <dir> [--mode full-3tier|zero-source] [--zero-source]
-      [--base-epoch <epoch>] [--step <seconds>]
+      [--source-date-epoch <epoch> | --base-epoch <epoch>] [--step <seconds>]
 
   package_libzed_3tier.sh verify --libzed-dir <dir> [--stage-root <dir>]
       [--mode full-3tier|zero-source] [--zero-source] [--require-embedded-meta]
+      [--max-epoch <epoch>]
 
   package_libzed_3tier.sh --self-test
+
+Epoch modes:
+  Default / --source-date-epoch <SDE> (defaults to \${SOURCE_DATE_EPOCH:-1767225600}):
+    T2 = SDE, T1 = SDE - step (default 60), T0 = SDE - 2*step (default 120)
+    Guarantees T0 < T1 < T2 <= SOURCE_DATE_EPOCH (Arch makepkg clamping-safe).
+  Explicit --base-epoch <BASE>:
+    T0 = BASE, T1 = BASE + step, T2 = BASE + 2*step.
 EOF
 }
 
@@ -227,7 +236,8 @@ emit_meta_symbol_lines() {
 
   if [ -s "$tmp_list" ]; then
     prefix_norm="$(printf '%s' "$doc_src_dir" | sed -e 's#/*$##')/"
-    xargs awk -v pfx="$prefix_norm" -v emit_map="$( [ "$mode" = "full-3tier" ] && printf 1 || printf 0 )" \
+    awk -v list_file="$tmp_list" -v pfx="$prefix_norm" \
+      -v emit_map="$( [ "$mode" = "full-3tier" ] && printf 1 || printf 0 )" \
       -v brand="$LEGACY_BRAND" '
       function trim(s) {
         sub(/^[ \t\r\n]+/, "", s)
@@ -249,81 +259,89 @@ emit_meta_symbol_lines() {
         if (t == "") t = "clean"
         return t
       }
-      FNR == 1 {
-        doc = ""; taint = ""; blk = ""; cur_mod = ""
-        rel = FILENAME
-        if (substr(rel, 1, length(pfx)) == pfx) rel = substr(rel, length(pfx) + 1)
-        cur_mod = rel
-        sub(/\.zed$/, "", cur_mod)
-        gsub(/\//, ".", cur_mod)
-      }
-      /^module[ \t]+/ {
-        m = trim(substr($0, 7))
-        if (m != "" && index(m, " ") == 0) cur_mod = m
-        next
-      }
-      /^\/\/!/ {
-        s = trim(substr($0, 4))
-        if (mdoc == "" && !is_placeholder(s) && !has_brand(s)) mdoc = s
-        next
-      }
-      /^\/\/\// {
-        s = trim(substr($0, 4))
-        if (s != "") doc = (doc == "" ? s : doc " " s)
-        next
-      }
-      /^@taint\(/ {
-        t = $0
-        sub(/^@taint\("?/, "", t)
-        sub(/"?\).*/, "", t)
-        taint = clean_taint(t)
-        next
-      }
-      /^@blocking/ { blk = "blocking"; next }
-      /^@mayBlock/ || /^@may_block/ { blk = "may_block"; next }
-      /^@nonBlocking/ || /^@non_blocking/ { blk = "non_blocking"; next }
-      /^@/ { next }
-      /^[a-zA-Z_][a-zA-Z0-9_]*\([^)]*\)[ \t]*->/ {
-        if ($0 ~ /^local[ \t]/ || $0 ~ /^import[ \t]/ || $0 ~ /^main\(/) {
-          doc = ""; taint = ""; blk = ""; next
-        }
-        fn = $0
-        sub(/\(.*/, "", fn)
-        sig = $0
-        sub(/[ \t]*[{=].*/, "", sig)
-        sig = trim(sig)
-        if (index(sig, "->") == 0) { doc = ""; taint = ""; blk = ""; next }
-        sym = (cur_mod != "" ? cur_mod "." fn : fn)
-        tval = (taint != "" ? taint : "clean")
-        bval = (blk != "" ? blk : "non_blocking")
-        if (!(sym in seen_all)) {
-          seen_all[sym] = 1
-          if (doc != "" && !is_placeholder(doc) && !has_brand(doc)) {
-            ndoc++
-            d_sym[ndoc] = sym
-            d_doc[ndoc] = doc
-            d_taint[ndoc] = tval
-            d_blk[ndoc] = bval
-            d_sig[ndoc] = sig
-            d_rel[ndoc] = rel
-            d_ln[ndoc] = FNR
-          } else {
-            nfb++
-            fb_sym[nfb] = sym
-            fb_doc[nfb] = "Exported libzed function " fn " from " rel "."
-            fb_taint[nfb] = tval
-            fb_blk[nfb] = bval
-            fb_sig[nfb] = sig
-            fb_rel[nfb] = rel
-            fb_ln[nfb] = FNR
+      BEGIN {
+        mdoc = ""; ndoc = 0; nfb = 0
+        while ((getline fname < list_file) > 0) {
+          if (fname == "") continue
+          doc = ""; taint = ""; blk = ""; cur_mod = ""
+          rel = fname
+          if (substr(rel, 1, length(pfx)) == pfx) rel = substr(rel, length(pfx) + 1)
+          cur_mod = rel
+          sub(/\.zed$/, "", cur_mod)
+          gsub(/\//, ".", cur_mod)
+          ln = 0
+          while ((getline line < fname) > 0) {
+            ln++
+            if (line ~ /^module[ \t]+/) {
+              m = trim(substr(line, 7))
+              if (m != "" && index(m, " ") == 0) cur_mod = m
+              continue
+            }
+            if (line ~ /^\/\/!/) {
+              s = trim(substr(line, 4))
+              if (mdoc == "" && !is_placeholder(s) && !has_brand(s)) mdoc = s
+              continue
+            }
+            if (line ~ /^\/\/\//) {
+              s = trim(substr(line, 4))
+              if (s != "") doc = (doc == "" ? s : doc " " s)
+              continue
+            }
+            if (line ~ /^@taint\(/) {
+              t = line
+              sub(/^@taint\("?/, "", t)
+              sub(/"?\).*/, "", t)
+              taint = clean_taint(t)
+              continue
+            }
+            if (line ~ /^@blocking/) { blk = "blocking"; continue }
+            if (line ~ /^@mayBlock/ || line ~ /^@may_block/) { blk = "may_block"; continue }
+            if (line ~ /^@nonBlocking/ || line ~ /^@non_blocking/) { blk = "non_blocking"; continue }
+            if (line ~ /^@/) { continue }
+            if (line ~ /^[a-zA-Z_][a-zA-Z0-9_]*\([^)]*\)[ \t]*->/) {
+              if (line ~ /^local[ \t]/ || line ~ /^import[ \t]/ || line ~ /^main\(/) {
+                doc = ""; taint = ""; blk = ""; continue
+              }
+              fn = line
+              sub(/\(.*/, "", fn)
+              sig = line
+              sub(/[ \t]*[{=].*/, "", sig)
+              sig = trim(sig)
+              if (index(sig, "->") == 0) { doc = ""; taint = ""; blk = ""; continue }
+              sym = (cur_mod != "" ? cur_mod "." fn : fn)
+              tval = (taint != "" ? taint : "clean")
+              bval = (blk != "" ? blk : "non_blocking")
+              if (!(sym in seen_all)) {
+                seen_all[sym] = 1
+                if (doc != "" && !is_placeholder(doc) && !has_brand(doc)) {
+                  ndoc++
+                  d_sym[ndoc] = sym
+                  d_doc[ndoc] = doc
+                  d_taint[ndoc] = tval
+                  d_blk[ndoc] = bval
+                  d_sig[ndoc] = sig
+                  d_rel[ndoc] = rel
+                  d_ln[ndoc] = ln
+                } else {
+                  nfb++
+                  fb_sym[nfb] = sym
+                  fb_doc[nfb] = "Exported libzed function " fn " from " rel "."
+                  fb_taint[nfb] = tval
+                  fb_blk[nfb] = bval
+                  fb_sig[nfb] = sig
+                  fb_rel[nfb] = rel
+                  fb_ln[nfb] = ln
+                }
+              }
+              doc = ""; taint = ""; blk = ""
+              continue
+            }
+            if (line ~ /^[ \t]*$/) { continue }
+            doc = ""; taint = ""; blk = ""
           }
+          close(fname)
         }
-        doc = ""; taint = ""; blk = ""
-        next
-      }
-      /^[ \t]*$/ { next }
-      { doc = ""; taint = ""; blk = "" }
-      END {
+        close(list_file)
         if (mdoc == "") mdoc = "Deterministic pure-Zed standard library package (libzed)."
         print "doc_module=" mdoc
         if (ndoc > 0) {
@@ -346,7 +364,7 @@ emit_meta_symbol_lines() {
           print "sig_sym=libzed.entry | clean | non_blocking | entry() -> int"
         }
       }
-    ' <"$tmp_list" >"$out_file"
+    ' </dev/null >"$out_file"
     rm -f "$tmp_list"
     return 0
   fi
@@ -698,7 +716,10 @@ verify_embedded_meta() {
 cmd_stamp() {
   libzed_dir=""
   mode=""
-  base_epoch="$DEFAULT_BASE_EPOCH"
+  base_epoch=""
+  has_base_epoch=0
+  sde_epoch=""
+  has_sde_epoch=0
   step="$DEFAULT_STEP"
 
   while [ $# -gt 0 ]; do
@@ -720,6 +741,13 @@ cmd_stamp() {
       --base-epoch)
         [ $# -ge 2 ] || die "--base-epoch requires a value"
         base_epoch="$2"
+        has_base_epoch=1
+        shift 2
+        ;;
+      --source-date-epoch|--max-epoch)
+        [ $# -ge 2 ] || die "$1 requires a value"
+        sde_epoch="$2"
+        has_sde_epoch=1
         shift 2
         ;;
       --step)
@@ -735,9 +763,25 @@ cmd_stamp() {
 
   [ -n "$libzed_dir" ] || die "stamp requires --libzed-dir <dir>"
   validate_safe_path "$libzed_dir" "libzed-dir"
-  is_uint "$base_epoch" || die "--base-epoch must be a non-negative integer: ${base_epoch}"
+  if [ "$has_base_epoch" -eq 1 ] && [ "$has_sde_epoch" -eq 1 ]; then
+    die "cannot combine --base-epoch with --source-date-epoch/--max-epoch"
+  fi
   is_uint "$step" || die "--step must be a positive integer: ${step}"
   [ "$step" -gt 0 ] || die "--step must be > 0"
+  if [ "$has_base_epoch" -eq 1 ]; then
+    is_uint "$base_epoch" || die "--base-epoch must be a non-negative integer: ${base_epoch}"
+    t0="$base_epoch"
+    t1=$((base_epoch + step))
+    t2=$((base_epoch + step + step))
+  else
+    [ "$has_sde_epoch" -eq 1 ] || sde_epoch="${SOURCE_DATE_EPOCH:-$DEFAULT_SOURCE_DATE_EPOCH}"
+    is_uint "$sde_epoch" || die "SOURCE_DATE_EPOCH/--source-date-epoch must be a non-negative integer: ${sde_epoch}"
+    min_sde=$((step + step + 1))
+    [ "$sde_epoch" -ge "$min_sde" ] || die "SOURCE_DATE_EPOCH (${sde_epoch}) must be >= 2*step+1 (${min_sde})"
+    t2="$sde_epoch"
+    t1=$((t2 - step))
+    t0=$((t2 - step - step))
+  fi
   [ -d "$libzed_dir" ] || die "libzed directory does not exist: ${libzed_dir}"
 
   meta_file="${libzed_dir}/.zed_meta"
@@ -757,10 +801,6 @@ cmd_stamp() {
 
   lib_name="$(detect_single_lib_file "$libzed_dir")" || exit 1
 
-  t0="$base_epoch"
-  t1=$((base_epoch + step))
-  t2=$((base_epoch + step + step))
-
   if [ "$mode" = "zero-source" ]; then
     update_meta_epochs_if_present "$meta_file" "0" "$t1" "$t2"
   else
@@ -772,7 +812,11 @@ cmd_stamp() {
   touch_epoch "$t2" "$meta_file"
   touch_epoch "$t2" "$libzed_dir"
 
-  cmd_verify --libzed-dir "$libzed_dir" --mode "$mode"
+  if [ "$has_base_epoch" -eq 1 ]; then
+    cmd_verify --libzed-dir "$libzed_dir" --mode "$mode"
+  else
+    cmd_verify --libzed-dir "$libzed_dir" --mode "$mode" --max-epoch "$t2"
+  fi
 }
 
 cmd_verify() {
@@ -780,6 +824,7 @@ cmd_verify() {
   stage_root=""
   req_mode=""
   require_embedded=0
+  max_epoch=""
 
   while [ $# -gt 0 ]; do
     case "$1" in
@@ -806,6 +851,11 @@ cmd_verify() {
         require_embedded=1
         shift
         ;;
+      --max-epoch|--source-date-epoch)
+        [ $# -ge 2 ] || die "$1 requires a value"
+        max_epoch="$2"
+        shift 2
+        ;;
       *)
         die "unknown option for verify: $1"
         ;;
@@ -814,6 +864,9 @@ cmd_verify() {
 
   [ -n "$libzed_dir" ] || die "verify requires --libzed-dir <dir>"
   validate_safe_path "$libzed_dir" "libzed-dir"
+  if [ -n "$max_epoch" ]; then
+    is_uint "$max_epoch" || die "--max-epoch must be a non-negative integer: ${max_epoch}"
+  fi
   if [ -n "$stage_root" ]; then
     validate_safe_path "$stage_root" "stage-root"
     check_no_bin_lib_under_root "$stage_root"
@@ -902,6 +955,20 @@ cmd_verify() {
   if [ "$max_zir_mtime" -ge "$meta_mtime" ]; then
     die "monotonic mtime violation: max(zir)=${max_zir_mtime} >= mtime(.zed_meta)=${meta_mtime} (require zir < .zed_meta)"
   fi
+  if [ -n "$max_epoch" ]; then
+    if [ "$mode" = "full-3tier" ] && [ "$max_src_mtime" -gt "$max_epoch" ]; then
+      die "SOURCE_DATE_EPOCH clamping violation: max(src)=${max_src_mtime} > max_epoch=${max_epoch}"
+    fi
+    if [ "$max_zir_mtime" -gt "$max_epoch" ]; then
+      die "SOURCE_DATE_EPOCH clamping violation: max(zir)=${max_zir_mtime} > max_epoch=${max_epoch}"
+    fi
+    if [ "$lib_mtime" -gt "$max_epoch" ]; then
+      die "SOURCE_DATE_EPOCH clamping violation: mtime(${lib_name})=${lib_mtime} > max_epoch=${max_epoch}"
+    fi
+    if [ "$meta_mtime" -gt "$max_epoch" ]; then
+      die "SOURCE_DATE_EPOCH clamping violation: mtime(.zed_meta)=${meta_mtime} > max_epoch=${max_epoch}"
+    fi
+  fi
 
   if [ "$mode" = "zero-source" ]; then
     printf 'OK: libzed zero-source verified (%s): zir=%d (min=%s,max=%s) < %s (%s), .zed_meta (%s) [%s]\n' \
@@ -925,7 +992,10 @@ cmd_stage() {
   mode="full-3tier"
   version="0.9.1"
   target="unknown"
-  base_epoch="$DEFAULT_BASE_EPOCH"
+  base_epoch=""
+  has_base_epoch=0
+  sde_epoch=""
+  has_sde_epoch=0
   step="$DEFAULT_STEP"
 
   while [ $# -gt 0 ]; do
@@ -987,6 +1057,13 @@ cmd_stage() {
       --base-epoch)
         [ $# -ge 2 ] || die "--base-epoch requires a value"
         base_epoch="$2"
+        has_base_epoch=1
+        shift 2
+        ;;
+      --source-date-epoch|--max-epoch)
+        [ $# -ge 2 ] || die "$1 requires a value"
+        sde_epoch="$2"
+        has_sde_epoch=1
         shift 2
         ;;
       --step)
@@ -1027,9 +1104,25 @@ cmd_stage() {
     validate_safe_path "$doc_src_dir" "doc-src-dir"
     [ -d "$doc_src_dir" ] || die "--doc-src-dir does not exist: ${doc_src_dir}"
   fi
-  is_uint "$base_epoch" || die "--base-epoch must be a non-negative integer: ${base_epoch}"
+  if [ "$has_base_epoch" -eq 1 ] && [ "$has_sde_epoch" -eq 1 ]; then
+    die "cannot combine --base-epoch with --source-date-epoch/--max-epoch"
+  fi
   is_uint "$step" || die "--step must be a positive integer: ${step}"
   [ "$step" -gt 0 ] || die "--step must be > 0"
+  if [ "$has_base_epoch" -eq 1 ]; then
+    is_uint "$base_epoch" || die "--base-epoch must be a non-negative integer: ${base_epoch}"
+    t0="$base_epoch"
+    t1=$((base_epoch + step))
+    t2=$((base_epoch + step + step))
+  else
+    [ "$has_sde_epoch" -eq 1 ] || sde_epoch="${SOURCE_DATE_EPOCH:-$DEFAULT_SOURCE_DATE_EPOCH}"
+    is_uint "$sde_epoch" || die "SOURCE_DATE_EPOCH/--source-date-epoch must be a non-negative integer: ${sde_epoch}"
+    min_sde=$((step + step + 1))
+    [ "$sde_epoch" -ge "$min_sde" ] || die "SOURCE_DATE_EPOCH (${sde_epoch}) must be >= 2*step+1 (${min_sde})"
+    t2="$sde_epoch"
+    t1=$((t2 - step))
+    t0=$((t2 - step - step))
+  fi
 
   [ -d "$zir_dir" ] || die "--zir-dir does not exist: ${zir_dir}"
   [ -f "$lib_file" ] && [ ! -L "$lib_file" ] && [ -s "$lib_file" ] \
@@ -1064,10 +1157,6 @@ cmd_stage() {
   fi
   zir_count="$(find "${dest_dir}/zir" -type f -name '*.zir' | wc -l | tr -d ' ')"
 
-  t0="$base_epoch"
-  t1=$((base_epoch + step))
-  t2=$((base_epoch + step + step))
-
   if [ -n "$meta_file" ]; then
     [ -f "$meta_file" ] && [ ! -L "$meta_file" ] && [ -s "$meta_file" ] \
       || die "--meta-file must be a non-empty regular file: ${meta_file}"
@@ -1096,7 +1185,11 @@ cmd_stage() {
   touch_epoch "$t2" "${dest_dir}/.zed_meta"
   touch_epoch "$t2" "$dest_dir"
 
-  cmd_verify --libzed-dir "$dest_dir" --stage-root "$stage_root" --mode "$mode"
+  if [ "$has_base_epoch" -eq 1 ]; then
+    cmd_verify --libzed-dir "$dest_dir" --stage-root "$stage_root" --mode "$mode"
+  else
+    cmd_verify --libzed-dir "$dest_dir" --stage-root "$stage_root" --mode "$mode" --max-epoch "$t2"
+  fi
 }
 
 cmd_self_test() {
@@ -1179,7 +1272,29 @@ EOF
     die "self-test failed: forbidden bin/lib under stage-root was not rejected"
   fi
 
-  printf 'PASS: package_libzed_3tier.sh self-test passed (so, dylib, dll, wasm, zero-source + negative controls)\n'
+  # Deterministic SOURCE_DATE_EPOCH clamping-safe stamping: T0=SDE-120 < T1=SDE-60 < T2=SDE
+  sde_stage="${tmp_root}/stage_sde"
+  mkdir -p "${sde_stage}/bin"
+  SOURCE_DATE_EPOCH=1767225600 cmd_stage \
+    --stage-root "$sde_stage" \
+    --src-dir "${tmp_root}/in_src" \
+    --zir-dir "${tmp_root}/in_zir" \
+    --lib-file "${tmp_root}/libzed.so" \
+    --version "0.9.1" \
+    --target "self-test-sde" >/dev/null
+  sde_src_m="$(get_mtime "${sde_stage}/lib/libzed/src/std/core.zed")"
+  sde_zir_m="$(get_mtime "${sde_stage}/lib/libzed/zir/std/core.zir")"
+  sde_lib_m="$(get_mtime "${sde_stage}/lib/libzed/libzed.so")"
+  sde_meta_m="$(get_mtime "${sde_stage}/lib/libzed/.zed_meta")"
+  [ "$sde_src_m" -eq 1767225480 ] || die "self-test SDE src mtime mismatch: ${sde_src_m}"
+  [ "$sde_zir_m" -eq 1767225540 ] || die "self-test SDE zir mtime mismatch: ${sde_zir_m}"
+  [ "$sde_lib_m" -eq 1767225600 ] || die "self-test SDE lib mtime mismatch: ${sde_lib_m}"
+  [ "$sde_meta_m" -eq 1767225600 ] || die "self-test SDE meta mtime mismatch: ${sde_meta_m}"
+  if ( cmd_verify --libzed-dir "${sde_stage}/lib/libzed" --max-epoch 1767225599 ) >/dev/null 2>&1; then
+    die "self-test failed: --max-epoch did not reject mtime > max-epoch"
+  fi
+
+  printf 'PASS: package_libzed_3tier.sh self-test passed (so, dylib, dll, wasm, zero-source, SDE clamping + negative controls)\n'
 }
 
 if [ $# -lt 1 ]; then

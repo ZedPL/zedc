@@ -1,8 +1,9 @@
 # ZedPL Universal Installer for Windows (https://zedpl.org/install.ps1)
 # Installs zedc.exe, zedc-cross.exe, zedi.exe, and zedsh.exe plus pure-Zed runtime
-# (lib\zed\rt\libzed_rt_pure.a, lib\zed\rt\zed_start.o) and orthogonal backend dynlibs
-# (lib\zed\backends\libzed_*) with mandatory SHA-256 verification,
-# preflight check of all binaries, exit-code verification on --version before swap,
+# (lib\zed\rt\libzed_rt_pure.a, lib\zed\rt\zed_start.o), orthogonal backend dynlibs
+# (lib\zed\backends\libzed_*), and 3-tier libzed (lib\libzed\{src,zir,libzed.dll,.zed_meta})
+# with mandatory SHA-256 verification, preflight check of all binaries, exit-code
+# verification on --version before swap, monotonic libzed timestamp preservation,
 # rollback-safe activation, and exact normalized User PATH entry matching.
 $ErrorActionPreference = "Stop"
 
@@ -39,6 +40,115 @@ function Normalize-PathEntry {
     $Cleaned = $Cleaned.TrimEnd('\')
   }
   return $Cleaned
+}
+
+function Copy-TreePreserveUtc {
+  param(
+    [Parameter(Mandatory=$true)][string]$SourceDir,
+    [Parameter(Mandatory=$true)][string]$DestDir
+  )
+  New-Item -ItemType Directory -Path $DestDir -Force | Out-Null
+  $RootFull = [System.IO.Path]::GetFullPath($SourceDir).TrimEnd('\')
+  $Dirs = @(Get-ChildItem -LiteralPath $RootFull -Recurse -Directory -Force | Sort-Object FullName)
+  foreach ($D in $Dirs) {
+    if ($D.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+      throw "Symlink/reparse point forbidden inside 3-tier libzed tree: $($D.FullName)"
+    }
+    $Rel = $D.FullName.Substring($RootFull.Length).TrimStart('\')
+    New-Item -ItemType Directory -Path (Join-Path $DestDir $Rel) -Force | Out-Null
+  }
+  $Files = @(Get-ChildItem -LiteralPath $RootFull -Recurse -File -Force | Sort-Object FullName)
+  foreach ($F in $Files) {
+    if ($F.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+      throw "Symlink/reparse point forbidden inside 3-tier libzed tree: $($F.FullName)"
+    }
+    $Rel = $F.FullName.Substring($RootFull.Length).TrimStart('\')
+    $DstFile = Join-Path $DestDir $Rel
+    [System.IO.File]::Copy($F.FullName, $DstFile, $true)
+    [System.IO.File]::SetLastWriteTimeUtc($DstFile, $F.LastWriteTimeUtc)
+  }
+}
+
+function Test-Libzed3TierTree {
+  param([Parameter(Mandatory=$true)][string]$RootDir)
+  if (-not (Test-Path -LiteralPath $RootDir -PathType Container)) {
+    throw "3-tier libzed directory missing: $RootDir"
+  }
+  $RootItem = Get-Item -LiteralPath $RootDir -Force
+  if ($RootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+    throw "3-tier libzed directory must not be a symlink/reparse point: $RootDir"
+  }
+  $AllEntries = @(Get-ChildItem -LiteralPath $RootDir -Recurse -Force)
+  foreach ($Entry in $AllEntries) {
+    if ($Entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+      throw "Symlink/reparse point forbidden inside 3-tier libzed tree: $($Entry.FullName)"
+    }
+  }
+  $MetaPath = Join-Path $RootDir ".zed_meta"
+  $LibPath = Join-Path $RootDir "libzed.dll"
+  $SrcDir = Join-Path $RootDir "src"
+  $ZirDir = Join-Path $RootDir "zir"
+  if (-not (Test-Path -LiteralPath $MetaPath -PathType Leaf) -or ((Get-Item -LiteralPath $MetaPath -Force).Length -le 0)) {
+    throw "3-tier libzed .zed_meta missing or empty: $MetaPath"
+  }
+  if (-not (Test-Path -LiteralPath $LibPath -PathType Leaf) -or ((Get-Item -LiteralPath $LibPath -Force).Length -le 0)) {
+    throw "3-tier libzed library missing or empty: $LibPath"
+  }
+  if (-not (Test-Path -LiteralPath $SrcDir -PathType Container)) {
+    throw "3-tier libzed src directory missing: $SrcDir"
+  }
+  if (-not (Test-Path -LiteralPath $ZirDir -PathType Container)) {
+    throw "3-tier libzed zir directory missing: $ZirDir"
+  }
+  $MetaMap = @{}
+  foreach ($Line in @(Get-Content -LiteralPath $MetaPath)) {
+    $Trimmed = $Line.TrimEnd("`r")
+    $EqIdx = $Trimmed.IndexOf('=')
+    if ($EqIdx -gt 0) {
+      $K = $Trimmed.Substring(0, $EqIdx)
+      $V = $Trimmed.Substring($EqIdx + 1)
+      if (-not $MetaMap.ContainsKey($K)) { $MetaMap[$K] = $V }
+    }
+  }
+  if ($MetaMap["schema_version"] -ne "libzed.meta/v1") {
+    throw "Invalid .zed_meta schema_version '$($MetaMap['schema_version'])' in $MetaPath"
+  }
+  if ($MetaMap["tier3_lib"] -ne "libzed.dll") {
+    throw "Invalid .zed_meta tier3_lib '$($MetaMap['tier3_lib'])' in $MetaPath (expected libzed.dll)"
+  }
+  $SrcFiles = @(Get-ChildItem -LiteralPath $SrcDir -Recurse -File -Filter "*.zed" -Force)
+  $ZirFiles = @(Get-ChildItem -LiteralPath $ZirDir -Recurse -File -Filter "*.zir" -Force)
+  if (($MetaMap["profile"] -ne "zero-source") -and ($SrcFiles.Count -eq 0)) {
+    throw "3-tier libzed src directory has no .zed files: $SrcDir"
+  }
+  if ($ZirFiles.Count -eq 0) {
+    throw "3-tier libzed zir directory has no .zir files: $ZirDir"
+  }
+  [int64]$MaxSrc = [int64]::MinValue
+  foreach ($F in $SrcFiles) {
+    if ($F.Length -le 0) { throw "Empty Tier-1 .zed file: $($F.FullName)" }
+    [int64]$Epoch = [DateTimeOffset]::new($F.LastWriteTimeUtc).ToUnixTimeSeconds()
+    if ($Epoch -gt $MaxSrc) { $MaxSrc = $Epoch }
+  }
+  [int64]$MinZir = [int64]::MaxValue
+  [int64]$MaxZir = [int64]::MinValue
+  foreach ($F in $ZirFiles) {
+    if ($F.Length -le 0) { throw "Empty Tier-2 .zir file: $($F.FullName)" }
+    [int64]$Epoch = [DateTimeOffset]::new($F.LastWriteTimeUtc).ToUnixTimeSeconds()
+    if ($Epoch -lt $MinZir) { $MinZir = $Epoch }
+    if ($Epoch -gt $MaxZir) { $MaxZir = $Epoch }
+  }
+  [int64]$LibEpoch = [DateTimeOffset]::new((Get-Item -LiteralPath $LibPath -Force).LastWriteTimeUtc).ToUnixTimeSeconds()
+  [int64]$MetaEpoch = [DateTimeOffset]::new((Get-Item -LiteralPath $MetaPath -Force).LastWriteTimeUtc).ToUnixTimeSeconds()
+  if (($SrcFiles.Count -gt 0) -and ($MaxSrc -ge $MinZir)) {
+    throw "3-tier libzed monotonic mtime violation: max(src)=$MaxSrc >= min(zir)=$MinZir"
+  }
+  if (($MinZir -gt $MaxZir) -or ($MaxZir -ge $LibEpoch)) {
+    throw "3-tier libzed monotonic mtime violation: max(zir)=$MaxZir >= mtime(libzed.dll)=$LibEpoch"
+  }
+  if ($MaxZir -ge $MetaEpoch) {
+    throw "3-tier libzed monotonic mtime violation: max(zir)=$MaxZir >= mtime(.zed_meta)=$MetaEpoch"
+  }
 }
 
 $Repo = "ZedPL/zedc"
@@ -106,6 +216,7 @@ try {
   $SrcPureRtArchive = Join-Path $SrcRoot "lib\zed\rt\libzed_rt_pure.a"
   $SrcPureStartObj = Join-Path $SrcRoot "lib\zed\rt\zed_start.o"
   $SrcBackendsDir = Join-Path $SrcRoot "lib\zed\backends"
+  $SrcLibzedDir = Join-Path $SrcRoot "lib\libzed"
 
   if ((Test-Path -Path (Join-Path $SrcBinDir "lib")) -or (Test-Path -Path (Join-Path $SrcBinDir "lib64"))) {
     throw "Forbidden bin\lib directory present in archive: $(Join-Path $SrcBinDir 'lib')"
@@ -147,6 +258,14 @@ try {
     }
   }
 
+  $HasLibzed = Test-Path -LiteralPath $SrcLibzedDir -PathType Container
+  if (($env:ZED_REQUIRE_LIBZED -eq "1") -and (-not $HasLibzed)) {
+    throw "Expected 3-tier libzed directory missing from archive: lib\libzed"
+  }
+  if ($HasLibzed) {
+    Test-Libzed3TierTree -RootDir $SrcLibzedDir
+  }
+
   # Normalize slashes/dot segments (e.g. \bin\., \bin///) and strip leaf '\bin' so backend
   # dynlibs land in <prefix>\lib\zed\backends\ and NEVER in <prefix>\bin\lib\...
   $TrimmedInstallDir = Normalize-PathEntry $InstallDir
@@ -162,10 +281,16 @@ try {
   }
   $RtPureDir = Normalize-PathEntry (Join-Path $PrefixDir "lib\zed\rt")
   $DefaultBackendsDir = Normalize-PathEntry (Join-Path $PrefixDir "lib\zed\backends")
+  $DefaultLibzedDir = Normalize-PathEntry (Join-Path $PrefixDir "lib\libzed")
   $BackendsDir = if ($env:ZED_LIB_DIR) {
     Normalize-PathEntry $env:ZED_LIB_DIR
   } else {
     $DefaultBackendsDir
+  }
+  $LibzedDir = if ($env:ZED_LIBZED_DIR) {
+    Normalize-PathEntry $env:ZED_LIBZED_DIR
+  } else {
+    $DefaultLibzedDir
   }
   $NormBackendsCheck = ("\" + $BackendsDir.Replace('/', '\').ToLowerInvariant() + "\")
   if ($NormBackendsCheck.Contains('\bin\lib\') -or $NormBackendsCheck.Contains('\bin\lib64\')) {
@@ -186,12 +311,21 @@ try {
   if ($CheckBackendsDir -match '(?i)(^|\\)bin\\lib(64)?(\\|$)') {
     throw "Refusing forbidden bin\lib backend directory: $BackendsDir"
   }
+  $CheckLibzedDir = Normalize-PathEntry $LibzedDir
+  if ($CheckLibzedDir -match '(^|\\)\.\.(\\|$)') {
+    throw "Refusing path traversal in libzed directory: $LibzedDir"
+  }
+  if ($CheckLibzedDir -match '(?i)(^|\\)bin\\lib(64)?(\\|$)') {
+    throw "Refusing forbidden bin\lib libzed directory: $LibzedDir"
+  }
 
   New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
   $StageDir = Join-Path $InstallDir (".zedpl-stage-" + [System.Guid]::NewGuid().ToString("N"))
   $BackupDir = Join-Path $StageDir "backup"
   $StageBackendsDir = Join-Path $StageDir "backends"
   $BackupBackendsDir = Join-Path $BackupDir "backends"
+  $StageLibzedDir = Join-Path $StageDir "libzed"
+  $BackupLibzedDir = Join-Path $BackupDir "libzed"
   New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
   New-Item -ItemType Directory -Path $BackupDir -Force | Out-Null
 
@@ -210,6 +344,10 @@ try {
       Copy-Item -Path $BeFile.FullName -Destination (Join-Path $StageBackendsDir $BeFile.Name) -Force
     }
   }
+  if ($HasLibzed) {
+    Copy-TreePreserveUtc -SourceDir $SrcLibzedDir -DestDir $StageLibzedDir
+    Test-Libzed3TierTree -RootDir $StageLibzedDir
+  }
 
   # Verify --version exit code on every staged binary before swapping into $InstallDir.
   $ZedcVerOut = $null
@@ -226,10 +364,11 @@ try {
     }
   }
 
-  # Rollback-safe swap: back up existing binaries, pure-Zed runtime, and backend dynlibs first.
+  # Rollback-safe swap: back up existing binaries, pure-Zed runtime, backend dynlibs, and 3-tier libzed first.
   $BackedUp = @()
   $BackedUpRt = @()
   $BackedUpBackends = @()
+  $BackedUpLibzed = $false
   $RtSwaps = @()
   if ($HasPureRtArchive) {
     $RtSwaps += @{ Name = "libzed_rt_pure.a"; Dir = $RtPureDir; Dest = (Join-Path $RtPureDir "libzed_rt_pure.a") }
@@ -263,6 +402,17 @@ try {
         }
       }
     }
+    if ($HasLibzed) {
+      $LibzedParent = Split-Path -Path $LibzedDir -Parent
+      if ($LibzedParent) {
+        New-Item -ItemType Directory -Path $LibzedParent -Force | Out-Null
+      }
+      if (Test-Path -LiteralPath $LibzedDir) {
+        Copy-TreePreserveUtc -SourceDir $LibzedDir -DestDir $BackupLibzedDir
+        Remove-Item -LiteralPath $LibzedDir -Recurse -Force
+        $BackedUpLibzed = $true
+      }
+    }
     foreach ($Bin in $Bins) {
       Move-Item -Path (Join-Path $StageDir $Bin) -Destination (Join-Path $InstallDir $Bin) -Force
     }
@@ -271,6 +421,10 @@ try {
     }
     foreach ($BeFile in $BackendFiles) {
       Move-Item -Path (Join-Path $StageBackendsDir $BeFile.Name) -Destination (Join-Path $BackendsDir $BeFile.Name) -Force
+    }
+    if ($HasLibzed) {
+      Copy-TreePreserveUtc -SourceDir $StageLibzedDir -DestDir $LibzedDir
+      Test-Libzed3TierTree -RootDir $LibzedDir
     }
   } catch {
     foreach ($Bin in $Bins) {
@@ -290,6 +444,9 @@ try {
         Remove-Item -Path $BeDest -Force -ErrorAction SilentlyContinue
       }
     }
+    if ($HasLibzed -and (Test-Path -LiteralPath $LibzedDir)) {
+      Remove-Item -LiteralPath $LibzedDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
     foreach ($Bin in $BackedUp) {
       $BackupPath = Join-Path $BackupDir $Bin
       if (Test-Path -Path $BackupPath -PathType Leaf) {
@@ -307,6 +464,9 @@ try {
       if (Test-Path -Path $BackupPath -PathType Leaf) {
         Move-Item -Path $BackupPath -Destination (Join-Path $BackendsDir $BeName) -Force -ErrorAction SilentlyContinue
       }
+    }
+    if ($BackedUpLibzed -and (Test-Path -LiteralPath $BackupLibzedDir)) {
+      Copy-TreePreserveUtc -SourceDir $BackupLibzedDir -DestDir $LibzedDir
     }
     throw
   }
@@ -380,6 +540,9 @@ try {
   }
   if ($BackendFiles.Count -gt 0) {
     Write-Host "Installed backend dynlibs to $BackendsDir"
+  }
+  if ($HasLibzed) {
+    Write-Host "Installed 3-tier libzed to $LibzedDir"
   }
   if ($ZedcVerOut) { Write-Host $ZedcVerOut }
 } finally {
