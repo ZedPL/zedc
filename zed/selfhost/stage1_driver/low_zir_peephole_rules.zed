@@ -1,0 +1,452 @@
+//! Final Low-ZIR Peephole Rules: Algebraic/Bitwise Identities, Strength Reduction, Redundant Narrow/Mask
+//! Elision, Constant Comparison Folding, Copy-Propagation & Pure DCE (`PortCaps = []`).
+//!
+//! Strictly sound: skips `@cryptosafe` functions and `secret != 0` instructions verbatim, never folds `f64`
+//! ops with integer identities (preserving IEEE-754 NaN / `-0.0`), never strength-reduces signed `div`/`mod`
+//! without proven non-negativity, and never drops `IR_INT_CHECKED` overflow guards on unbounded values.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import lower_bigint.{IR_INT_CHECKED};
+import stage1_driver.ir_build.{irb_finish, irb_new};
+import stage1_driver.ir_opt_sccp_eval.{sccp_eval_cmp16};
+
+/// Symbolic bounds and bitmasks for final Low-ZIR peephole rules.
+local PK = {
+    #none -> -1,
+    #i62_max -> 4611686018427387903,
+    #i64_max -> 9223372036854775807,
+    #bi_hi -> 387709157961,
+    #u8_mask -> 255,
+    #u16_mask -> 65535,
+    #u32_mask -> 4294967295,
+    #pop_mask -> 127,
+    #max_shift -> 62,
+};
+
+local RO_RT_TBL = "|s1_arr_len|s1_arr_get|s1_arr_get_unchecked|s1_arr_get_checked|s1_arr_at|s1_arr_eq|"
+    ++ "s1_arr_contains|s1_arr_sum_i64|s1_farr_get|s1_box_get|s1_box_get_rc_word|s1_map_len|s1_map_get|"
+    ++ "s1_map_index_get|s1_map_contains|s1_set_len|s1_str_len|s1_str_byte_len|s1_str_char_len|"
+    ++ "s1_str_byte_at|s1_str_byte_at_unchecked|s1_str_eq|s1_str_cmp|s1_bytes_len|s1_bytes_get|"
+    ++ "s1_f64_to_bits|s1_f64_from_bits|";
+
+/// Counters returned by [peep_run_algebraic_pass].
+struct PeepAlgCounts { alg: int, sr: int, narrow: int, cmp: int }
+
+/// Resolves external runtime symbol name for [sym] (`sym >= fc`), or `""` when workspace-local.
+peep_ext_name(exts: [Utf8String], fc: int, sym: int) -> Utf8String {
+    idx = sym - fc;
+    if idx >= 0 && idx < exts.len then exts[idx] else ""
+}
+
+/// Returns `true` iff [nm] is a strictly read-only, non-mutating runtime helper.
+peep_is_ro_runtime(nm: Utf8String) -> bool = nm != "" && RO_RT_TBL.contains("|" ++ nm ++ "|");
+
+/// Returns `true` iff vreg [v] is a statically immortal non-heap constant (`const_*`, `rodata_*`, `sym_*`).
+peep_is_immortal_const(f: IrFunc, v: int) -> bool = if v < 0 || v >= f.ops.len { false } else {
+    op = gi(f.ops, v, PK[#none]);
+    op == IR[#const_i64]
+        || op == IR[#const_f64]
+        || op == IR[#rodata_addr]
+        || op == IR[#rodata_f64]
+        || op == IR[#sym_addr_abs64]
+        || op == IR[#sym_addr_pc32]
+};
+
+/// Returns `true` iff [x] fits strictly inside inline `i62` bounds (guaranteed non-BigInt).
+peep_in_i62(x: int) -> bool = x >= 0 - PK[#i62_max] && x <= PK[#i62_max] && shr(x, 24) != PK[#bi_hi];
+
+local bump_slice(u: [int], arr: [int], s: int, l: int, n: int) -> [int] = loop k {
+    initial .c = u;
+    while k < l;
+    v = gi(arr, s + k, PK[#none]);
+    c' = if v >= 0 && v < n then si(c, v, gi(c, v, 0) + 1) else c;
+}.c;
+
+/// Counts total SSA uses of every vreg across [f].
+peep_count_uses(f: IrFunc) -> [int] = loop i {
+    initial .u = fill_ints(f.ops.len, 0);
+    while i < f.ops.len;
+    n = f.ops.len;
+    (op, a0, a1, a2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    u1 = if ir_uses_a0(op) && a0 >= 0 && a0 < n then si(u, a0, gi(u, a0, 0) + 1) else u;
+    u2 = if ir_uses_a1(op) && a1 >= 0 && a1 < n then si(u1, a1, gi(u1, a1, 0) + 1) else u1;
+    u3 = if ir_uses_a2(op) && a2 >= 0 && a2 < n then si(u2, a2, gi(u2, a2, 0) + 1) else u2;
+    u4 = if ir_uses_call_args(op) then bump_slice(u3, f.call_args, a1, a2, n) else u3;
+    u' = if op == IR[#jmp] then bump_slice(u4, f.phi_srcs, a1, a2, n) else u4;
+}.u;
+
+local map_slice(dst: [int], src: [int], vm: [int], s: int, l: int) -> [int] = loop c {
+    initial .o = dst;
+    while c < l;
+    o*.push(gi(vm, gi(src, s + c, 0), 0));
+}.o;
+
+local push_remapped(f: IrFunc, vm: [int], acc: IrFunc, idx: int) -> IrFunc {
+    (op, u0, u1, u2) = (gi(f.ops, idx, 0), gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+    (is_ca, is_j) = (ir_uses_call_args(op), op == IR[#jmp]);
+    a1v = if is_ca then acc.call_args.len else if is_j then acc.phi_dsts.len else if ir_uses_a1(op) then gi(
+        vm,
+        u1,
+        u1,
+    ) else u1;
+    acc with {
+        ops = acc.ops.push(op),
+        types = acc.types.push(gi(f.types, idx, 0)),
+        a0 = acc.a0.push(if ir_uses_a0(op) then gi(vm, u0, u0) else u0),
+        a1 = acc.a1.push(a1v),
+        a2 = acc.a2.push(if is_ca || is_j then u2 else if ir_uses_a2(op) then gi(vm, u2, u2) else u2),
+        imm = acc.imm.push(gi(f.imm, idx, 0)),
+        secret = acc.secret.push(gi(f.secret, idx, 0)),
+        call_args = if is_ca then map_slice(acc.call_args, f.call_args, vm, u1, u2) else acc.call_args,
+        phi_dsts = if is_j then map_slice(acc.phi_dsts, f.phi_dsts, vm, u1, u2) else acc.phi_dsts,
+        phi_srcs = if is_j then map_slice(acc.phi_srcs, f.phi_srcs, vm, u1, u2) else acc.phi_srcs,
+    }
+}
+
+/// Compacts [f] by deleting `dead[i] != 0` instructions and remapping aliased vregs (`alias[i] >= 0`).
+peep_compact_ir(f: IrFunc, dead: [int], alias: [int]) -> IrFunc {
+    n = f.ops.len;
+    vmap = loop i {
+        initial .m = fill_ints(n, PK[#none]);
+        initial cur = 0;
+        while i < n;
+        a = gi(alias, i, PK[#none]);
+        (m', cur') = if gi(dead, i, 0) == 0 then (si(m, i, cur), cur + 1) else (
+            if a >= 0 && a < i then si(m, i, gi(m, a, PK[#none])) else m,
+            cur,
+        );
+    }.m;
+    empty = irb_finish(irb_new(f.cryptosafe)) with {
+        num_blocks = 0,
+        block_start = [],
+        block_len = [],
+        host_features = f.host_features,
+    };
+    loop b {
+        initial .acc = empty;
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        acc2 = loop k {
+            initial .a = acc;
+            while k < bl;
+            a' = if gi(dead, bs + k, 0) == 0 then push_remapped(f, vmap, a, bs + k) else a;
+        }.a;
+        nl = acc2.ops.len - ns;
+        acc' = if nl > 0 then acc2 with {
+            num_blocks = acc2.num_blocks + 1,
+            block_start = acc2.block_start.push(ns),
+            block_len = acc2.block_len.push(nl),
+        } else acc2;
+    }.acc
+}
+
+/// Returns `true` iff instruction [i] is strictly side-effect-free and trap-free for DCE.
+peep_is_pure_dce(op: int, im: int, sec: int) -> bool = sec == 0
+    && (op == IR[#const_i64]
+        || op == IR[#const_f64]
+        || im == 0
+            && (op >= IR[#add] && op <= IR[#mul]
+                || op >= IR[#and] && op <= IR[#tzcnt]
+                || op == IR[#f64_to_bits]
+                || op == IR[#f64_from_bits])
+        || op == IR[#rodata_addr]
+        || op == IR[#rodata_f64]
+        || op == IR[#sym_addr_abs64]
+        || op == IR[#sym_addr_pc32]);
+
+/// Eliminates dead pure instructions in a bounded fixpoint, returning `(out_fn, removed_count)`.
+peep_run_pure_dce(f0: IrFunc) -> (IrFunc, int) {
+    r = loop it {
+        initial .cur = f0;
+        initial .tot = 0;
+        initial .go = true;
+        while it < 4 && go;
+        (uses, cn) = (peep_count_uses(cur), cur.ops.len);
+        d = loop i {
+            initial .dd = fill_ints(cn, 0);
+            initial .cnt = 0;
+            while i < cn;
+            ok = gi(uses, i, 1) == 0
+                && peep_is_pure_dce(gi(cur.ops, i, 0), gi(cur.imm, i, 0), gi(cur.secret, i, 0));
+            if ok {
+                (dd', cnt') = (si(dd, i, 1), cnt + 1);
+            };
+        };
+        (cur', tot', go') = if d.cnt > 0 then (
+            peep_compact_ir(cur, d.dd, fill_ints(cn, PK[#none])),
+            tot + d.cnt,
+            true,
+        ) else (cur, tot, false);
+    };
+    (r.cur, r.tot)
+}
+
+local pow2_shift(v: int) -> int = if v < 2 || bitAnd(v, v - 1) != 0 { PK[#none] } else {
+    loop {
+        initial .x = v;
+        initial .s = 0;
+        while s < PK[#max_shift] && x > 1;
+        (x', s') = (shr(x, 1), s + 1);
+    }.s
+};
+
+local u_shr64(x: int, s: int) -> int {
+    k = bitAnd(s, 63);
+    if k == 0 { x } else if x >= 0 { shr(x, k) } else { shr(bitAnd(shr(x, 1), PK[#i64_max]), k - 1) }
+}
+
+/// Conservative non-negative upper bitmask for vreg [v] (`>= 0` if proven non-negative, else `-1`).
+local known_nonneg_mask(ops: [int], a0: [int], a1: [int], imm: [int], ic: [int], cv: [int], v: int) -> int {
+    op = gi(ops, v, PK[#none]);
+    if op == IR[#const_i64] {
+        c = gi(imm, v, PK[#none]);
+        if c >= 0 then c else PK[#none]
+    } else if op == IR[#cmp] || op == IR[#fcmp] { 1 } else if op == IR[#rt_load_u8] {
+        PK[#u8_mask]
+    } else if op == IR[#rt_load_u16] { PK[#u16_mask] } else if op == IR[#rt_load_u32] {
+        PK[#u32_mask]
+    } else if op == IR[#popcnt] || op == IR[#lzcnt] || op == IR[#tzcnt] { PK[#pop_mask] } else if op
+        == IR[#and]
+        && gi(imm, v, 0) == 0 {
+        (u0, u1) = (gi(a0, v, -1), gi(a1, v, -1));
+        if gi(ic, u1, 0) != 0 && gi(cv, u1, -1) >= 0 { gi(cv, u1, -1) } else if gi(ic, u0, 0) != 0
+            && gi(cv, u0, -1) >= 0 { gi(cv, u0, -1) } else { PK[#none] }
+    } else if op == IR[#shr] && gi(imm, v, 0) == 0 {
+        u1 = gi(a1, v, -1);
+        if gi(ic, u1, 0) != 0 {
+            sh = bitAnd(gi(cv, u1, 0), 63);
+            if sh >= 1 then u_shr64(PK[#i64_max], sh - 1) else PK[#none]
+        } else { PK[#none] }
+    } else { PK[#none] }
+}
+
+local res_al(al: [int], u: int) -> int = if gi(al, u, PK[#none]) >= 0 then gi(al, u, u) else u;
+
+local try_double_xor_or_neg(
+    ops: [int],
+    a0: [int],
+    a1: [int],
+    imm: [int],
+    ic: [int],
+    cv: [int],
+    al: [int],
+    op: int,
+    r0: int,
+    r1: int,
+    k0: bool,
+    k1: bool,
+    v0: int,
+    v1: int,
+) -> (int, int, int) = if op == IR[#neg] && gi(ops, r0, -1) == IR[#neg] && gi(imm, r0, 0) == 0 {
+    (2, res_al(al, gi(a0, r0, -1)), 1)
+} else if op == IR[#xor] && (k0 || k1) {
+    (inner, kv) = if k1 then (r0, v1) else (r1, v0);
+    if gi(ops, inner, -1) == IR[#xor] && gi(imm, inner, 0) == 0 {
+        (ia0, ia1) = (res_al(al, gi(a0, inner, -1)), res_al(al, gi(a1, inner, -1)));
+        if gi(ic, ia1, 0) != 0 && gi(cv, ia1, 0) == kv { (2, ia0, 1) } else if gi(ic, ia0, 0) != 0
+            && gi(cv, ia0, 0) == kv { (2, ia1, 1) } else { (0, 0, 0) }
+    } else { (0, 0, 0) }
+} else { (0, 0, 0) };
+
+local try_and_narrow(
+    ops: [int],
+    a0: [int],
+    a1: [int],
+    imm: [int],
+    ic: [int],
+    cv: [int],
+    rx: int,
+    mask: int,
+) -> (int, int, int) {
+    km = known_nonneg_mask(ops, a0, a1, imm, ic, cv, rx);
+    if km >= 0 && bitAnd(km, mask) == km { (2, rx, 3) } else { (0, 0, 0) }
+}
+
+local try_pow2_sr(
+    f: IrFunc,
+    ops: [int],
+    a0: [int],
+    a1: [int],
+    imm: [int],
+    ic: [int],
+    cv: [int],
+    uses: [int],
+    al: [int],
+    op: int,
+    r0: int,
+    r1: int,
+    u0: int,
+    u1: int,
+    k0: bool,
+    k1: bool,
+    v0: int,
+    v1: int,
+) -> (int, int, int) {
+    if op == IR[#mul] && (k0 || k1) {
+        (rx, uc, c) = if k1 then (r0, u1, v1) else (r1, u0, v0);
+        if c == 0 { (1, 0, 1) } else if c == 1 { (2, rx, 1) } else {
+            sh = pow2_shift(c);
+            ok = sh >= 1 && gi(al, uc, -1) < 0 && gi(f.ops, uc, -1) == IR[#const_i64] && gi(uses, uc, 2) == 1;
+            if ok then (4, rx, uc * 64 + sh) else (0, 0, 0)
+        }
+    } else if (op == IR[#div] || op == IR[#mod]) && k1 && v1 >= 2 {
+        sh = pow2_shift(v1);
+        km = known_nonneg_mask(ops, a0, a1, imm, ic, cv, r0);
+        ok = sh >= 1
+            && km >= 0
+            && gi(al, u1, -1) < 0
+            && gi(f.ops, u1, -1) == IR[#const_i64]
+            && gi(uses, u1, 2) == 1;
+        if !ok { (0, 0, 0) } else if op == IR[#div] { (5, r0, u1 * 64 + sh) } else { (6, r0, u1) }
+    } else { (0, 0, 0) }
+}
+
+local eval_const_bin(op: int, v0: int, v1: int, u2: int, im: int) -> (bool, int) {
+    if op == IR[#cmp] && (im == 0 || im == IR_INT_CHECKED && peep_in_i62(v0) && peep_in_i62(v1)) {
+        (true, sccp_eval_cmp16(u2, v0, v1))
+    } else if im != 0 { (false, 0) } else if op == IR[#add] && peep_in_i62(v0) && peep_in_i62(v1) {
+        rv = v0 + v1;
+        if peep_in_i62(rv) then (true, rv) else (false, 0)
+    } else if op == IR[#sub] && peep_in_i62(v0) && peep_in_i62(v1) {
+        rv = v0 - v1;
+        if peep_in_i62(rv) then (true, rv) else (false, 0)
+    } else if op == IR[#and] { (true, bitAnd(v0, v1)) } else if op == IR[#or] {
+        (true, bitOr(v0, v1))
+    } else if op == IR[#xor] { (true, bitXor(v0, v1)) } else { (false, 0) }
+}
+
+local eval_ident_and_self(op: int, r0: int, r1: int, u2: int, k0: bool, k1: bool, v0: int, v1: int) -> (
+    int,
+    int,
+    int,
+) {
+    comm_z = op == IR[#add] || op == IR[#or] || op == IR[#xor];
+    if op == IR[#and] && (k0 && v0 == 0 || k1 && v1 == 0) { (1, 0, 1) } else if op == IR[#and]
+        && (k0 && v0 == -1 || k1 && v1 == -1) { (2, if k1 then r0 else r1, 1) } else if op == IR[#or]
+        && (k0 && v0 == -1 || k1 && v1 == -1) { (1, -1, 1) } else if k1
+        && v1 == 0
+        && (comm_z || op == IR[#sub] || op >= IR[#shl] && op <= IR[#shr]) { (2, r0, 1) } else if k0
+        && v0 == 0
+        && comm_z { (2, r1, 1) } else if k1 && v1 == 1 && op == IR[#div] { (2, r0, 1) } else if ir_uses_a0(op)
+        && ir_uses_a1(op)
+        && r0 == r1 {
+        if op == IR[#and] || op == IR[#or] { (2, r0, 1) } else if op == IR[#xor] || op == IR[#sub] {
+            (1, 0, 1)
+        } else if op == IR[#cmp] { (1, sccp_eval_cmp16(u2, 0, 0), 4) } else { (0, 0, 0) }
+    } else { (0, 0, 0) }
+}
+
+/// Evaluates one instruction [i] for algebraic/bitwise/SR/narrow/cmp rules. Returns `(kind, val, meta)`:
+/// `0`=none, `1`=const, `2`=alias, `4`=shl, `5`=shr, `6`=and.
+local eval_peep_inst(
+    f: IrFunc,
+    ops: [int],
+    a0: [int],
+    a1: [int],
+    imm: [int],
+    uses: [int],
+    ic: [int],
+    cv: [int],
+    al: [int],
+    i: int,
+) -> (int, int, int) {
+    (op, ty, im, sc) = (gi(f.ops, i, -1), gi(f.types, i, -1), gi(f.imm, i, 0), gi(f.secret, i, 0));
+    if sc != 0 || ty != TY[#i64] {
+        return (0, 0, 0);
+    };
+    (u0, u1, u2) = (gi(f.a0, i, 0), gi(f.a1, i, 0), gi(f.a2, i, 0));
+    (r0, r1, r2) = (
+        if ir_uses_a0(op) then res_al(al, u0) else u0,
+        if ir_uses_a1(op) then res_al(al, u1) else u1,
+        if ir_uses_a2(op) then res_al(al, u2) else u2,
+    );
+    (k0, k1) = (ir_uses_a0(op) && gi(ic, r0, 0) != 0, ir_uses_a1(op) && gi(ic, r1, 0) != 0);
+    (v0, v1) = (gi(cv, r0, 0), gi(cv, r1, 0));
+    if op == IR[#select] && (k0 || r1 == r2) {
+        return (2, if k0 then if v0 != 0 then r1 else r2 else r1, 1);
+    };
+    if k0 && k1 {
+        (ok, rv) = eval_const_bin(op, v0, v1, u2, im);
+        if ok {
+            return (1, rv, if op == IR[#cmp] then 4 else 1);
+        };
+    };
+    if im != 0 {
+        return (0, 0, 0);
+    };
+    dbl = try_double_xor_or_neg(ops, a0, a1, imm, ic, cv, al, op, r0, r1, k0, k1, v0, v1);
+    if dbl[0] != 0 {
+        return dbl;
+    };
+    sr = try_pow2_sr(f, ops, a0, a1, imm, ic, cv, uses, al, op, r0, r1, u0, u1, k0, k1, v0, v1);
+    if sr[0] != 0 {
+        return sr;
+    };
+    if op == IR[#and] && (k0 || k1) {
+        nr = try_and_narrow(ops, a0, a1, imm, ic, cv, if k1 then r0 else r1, if k1 then v1 else v0);
+        if nr[0] != 0 {
+            return nr;
+        };
+    };
+    eval_ident_and_self(op, r0, r1, u2, k0, k1, v0, v1)
+}
+
+/// Runs algebraic/bitwise identities, pow2 strength reduction, redundant narrow-mask elision, and const cmp.
+peep_run_algebraic_pass(f0: IrFunc) -> (IrFunc, PeepAlgCounts) {
+    (n, uses) = (f0.ops.len, peep_count_uses(f0));
+    st = loop i {
+        initial .ops = f0.ops;
+        initial .a0 = f0.a0;
+        initial .a1 = f0.a1;
+        initial .a2 = f0.a2;
+        initial .imm = f0.imm;
+        initial .ic = fill_ints(n, 0);
+        initial .cv = fill_ints(n, 0);
+        initial .dead = fill_ints(n, 0);
+        initial .al = fill_ints(n, PK[#none]);
+        initial .ca = 0;
+        initial .cs = 0;
+        initial .cn = 0;
+        initial .cc = 0;
+        while i < n;
+        if gi(ops, i, -1) == IR[#const_i64] && gi(f0.secret, i, 0) == 0 {
+            (ic', cv') = (si(ic, i, 1), si(cv, i, gi(imm, i, 0)));
+        } else {
+            (fk, fv, fm) = eval_peep_inst(f0, ops, a0, a1, imm, uses, ic, cv, al, i);
+            if fk == 1 {
+                (ops', a0', a1', a2', imm') = (
+                    si(ops, i, IR[#const_i64]),
+                    si(a0, i, 0),
+                    si(a1, i, 0),
+                    si(a2, i, 0),
+                    si(imm, i, fv),
+                );
+                (ic', cv') = (si(ic, i, 1), si(cv, i, fv));
+                (ca', cc') = (ca + (if fm == 1 then 1 else 0), cc + (if fm == 4 then 1 else 0));
+            } else if fk == 2 {
+                (dead', al') = (si(dead, i, 1), si(al, i, fv));
+                if gi(ic, fv, 0) != 0 {
+                    (ic', cv') = (si(ic, i, 1), si(cv, i, gi(cv, fv, 0)));
+                };
+                (ca', cn') = (ca + (if fm == 1 then 1 else 0), cn + (if fm == 3 then 1 else 0));
+            } else if fk == 4 || fk == 5 {
+                (cu, sh) = (shr(fm, 6), bitAnd(fm, 63));
+                nop = if fk == 4 then IR[#shl] else IR[#shr];
+                (ops', a0', a1') = (si(ops, i, nop), si(a0, i, fv), si(a1, i, cu));
+                (imm', cv', cs') = (si(imm, cu, sh), si(cv, cu, sh), cs + 1);
+            } else if fk == 6 {
+                nv = gi(imm, fm, 1) - 1;
+                (ops', a0', a1') = (si(ops, i, IR[#and]), si(a0, i, fv), si(a1, i, fm));
+                (imm', cv', cs') = (si(imm, fm, nv), si(cv, fm, nv), cs + 1);
+            };
+        };
+    };
+    tot = st.ca + st.cs + st.cn + st.cc;
+    f1 = if tot > 0 then f0 with { ops = st.ops, a0 = st.a0, a1 = st.a1, a2 = st.a2, imm = st.imm } else f0;
+    f2 = if tot > 0 then peep_compact_ir(f1, st.dead, st.al) else f0;
+    (f2, PeepAlgCounts(alg: st.ca, sr: st.cs, narrow: st.cn, cmp: st.cc))
+}

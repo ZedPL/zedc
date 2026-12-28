@@ -1,0 +1,452 @@
+//! Final Low-ZIR Memory, Compare/Branch/CFG & Perceus Local RC Peephole Rules (`PortCaps = []`).
+//!
+//! 1. Intra-block memory peepholes: load-after-store forwarding (`store p, v; load p -> v`) and dead
+//!    immediate overwrite (`store p, v1; store p, v2 -> store p, v2`), strictly invalidated on aliasing
+//!    accesses, non-read-only calls, or `wipe`.
+//! 2. Compare/branch & CFG cleanup: `br_if const -> jmp`, `br_if c, L, L -> jmp L`, negated-branch flip
+//!    (`cmp(x, 0, #e)` / `xor(bool, 1)` -> swapped targets), empty-jump trampoline threading, unreachable
+//!    block pruning, and pure diamond -> branchless `IR[#select]`.
+//! 3. Perceus local RC peephole cancellation: `retain(x); release(x)` on identical SSA value with strictly
+//!    pure intervening ops, plus `release`/`retain` elision on statically immortal non-heap constants.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, fits_i32, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_is_term};
+import lower_bigint.{IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import stage1_driver.ir_opt_v12_branchless_cmov_select.{run_ir_opt_v12_branchless_cmov_select_with_stats};
+import stage1_driver.low_zir_peephole_rules.{
+    peep_compact_ir,
+    peep_count_uses,
+    peep_ext_name,
+    peep_in_i62,
+    peep_is_immortal_const,
+    peep_is_ro_runtime,
+};
+
+local CK = { #none -> -1, #word_bytes -> 8, #max_slots -> 64, #max_chain -> 16 };
+
+local struct MemSlot { base: int, off: int, val: int, is_f64: bool }
+
+local struct PendStore { idx: int, base: int, off: int }
+
+/// Counters returned by [peep_run_mem_pass].
+struct PeepMemCounts { forwarded: int, dead_stores: int }
+
+/// Counters returned by [peep_run_cfg_pass].
+struct PeepCfgCounts { cfg_edits: int, diamonds: int }
+
+/// Counters returned by [peep_run_rc_pass].
+struct PeepRcCounts { pairs: int, immortal: int }
+
+local same_base_disjoint(b1: int, o1: int, b2: int, o2: int) -> bool = fits_i32(o1)
+    && fits_i32(o2)
+    && b1 == b2
+    && (o1 + CK[#word_bytes] <= o2 || o2 + CK[#word_bytes] <= o1);
+
+local find_slot(slots: [MemSlot], base: int, off: int, is_f: bool) -> int = loop k {
+    initial .hit = CK[#none];
+    while k < slots.len && hit < 0;
+    s = slots[k];
+    hit' = if s.base == base && s.off == off && s.is_f64 == is_f then s.val else hit;
+}.hit;
+
+local filter_slots_write(slots: [MemSlot], base: int, off: int) -> [MemSlot] = loop k {
+    initial .out: [MemSlot] = [];
+    while k < slots.len;
+    s = slots[k];
+    out' = if same_base_disjoint(s.base, s.off, base, off) then out.push(s) else out;
+}.out;
+
+local is_mem_write_barrier(op: int) -> bool = op == IR[#wipe]
+    || op == IR[#call_word]
+    || op == IR[#call_indirect]
+    || op >= IR[#rt_store_u8] && op <= IR[#rt_memset];
+
+/// Intra-block load-after-store forwarding (`store p, v; load p -> v`).
+local run_load_forward(f: IrFunc, fc: int, exts: [Utf8String]) -> (IrFunc, int) {
+    n = f.ops.len;
+    res = loop b {
+        initial .dead = fill_ints(n, 0);
+        initial .al = fill_ints(n, CK[#none]);
+        initial .cnt = 0;
+        while b < f.num_blocks;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        bk = loop k {
+            initial .d = dead;
+            initial .a = al;
+            initial .c = cnt;
+            initial .slots: [MemSlot] = [];
+            while k < bl;
+            i = bs + k;
+            (op, u0, u1, im, sc) = (
+                gi(f.ops, i, CK[#none]),
+                gi(f.a0, i, CK[#none]),
+                gi(f.a1, i, CK[#none]),
+                gi(f.imm, i, 0),
+                gi(f.secret, i, 0),
+            );
+            if op == IR[#load_i64] || op == IR[#load_f64] {
+                is_f = op == IR[#load_f64];
+                if sc == 0 && fits_i32(im) && gi(f.secret, u0, 0) == 0 {
+                    fv = find_slot(slots, u0, im, is_f);
+                    ok_f = fv >= 0
+                        && fv < i
+                        && gi(f.secret, fv, 0) == 0
+                        && (gi(f.types, fv, 0) == TY[#f64]) == is_f;
+                    if ok_f {
+                        (d', a', c') = (si(d, i, 1), si(a, i, fv), c + 1);
+                    } else if slots.len < CK[#max_slots] {
+                        slots' = slots.push(MemSlot(base: u0, off: im, val: i, is_f64: is_f));
+                    };
+                };
+            } else if op == IR[#store_i64] || op == IR[#store_f64] {
+                is_f = op == IR[#store_f64];
+                s1 = filter_slots_write(slots, u0, im);
+                ok_s = sc == 0 && fits_i32(im) && gi(f.secret, u0, 0) == 0 && gi(f.secret, u1, 0) == 0;
+                slots' = if ok_s && s1.len < CK[#max_slots] {
+                    s1.push(MemSlot(base: u0, off: im, val: u1, is_f64: is_f))
+                } else { s1 };
+            } else if op == IR[#call] {
+                if !peep_is_ro_runtime(peep_ext_name(exts, fc, u0)) {
+                    slots' = [];
+                };
+            } else if is_mem_write_barrier(op) {
+                slots' = [];
+            };
+        };
+        (dead', al', cnt') = (bk.d, bk.a, bk.c);
+    };
+    if res.cnt > 0 then (peep_compact_ir(f, res.dead, res.al), res.cnt) else (f, 0)
+}
+
+local pop_exact_store(ps: [PendStore], base: int, off: int) -> (int, [PendStore]) {
+    r = loop k {
+        initial .hit = CK[#none];
+        initial .out: [PendStore] = [];
+        while k < ps.len;
+        p = ps[k];
+        if hit < 0 && p.base == base && p.off == off {
+            hit' = p.idx;
+        } else {
+            out' = out.push(p);
+        };
+    };
+    (r.hit, r.out)
+}
+
+local filter_pend_read(ps: [PendStore], base: int, off: int) -> [PendStore] = loop k {
+    initial .out: [PendStore] = [];
+    while k < ps.len;
+    p = ps[k];
+    out' = if same_base_disjoint(p.base, p.off, base, off) then out.push(p) else out;
+}.out;
+
+/// Intra-block dead immediate overwrite elimination (`store p, v1; store p, v2 -> store p, v2`).
+local run_dead_overwrite(f: IrFunc) -> (IrFunc, int) {
+    n = f.ops.len;
+    res = loop b {
+        initial .dead = fill_ints(n, 0);
+        initial .cnt = 0;
+        while b < f.num_blocks;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        bk = loop k {
+            initial .d = dead;
+            initial .c = cnt;
+            initial .ps: [PendStore] = [];
+            while k < bl;
+            i = bs + k;
+            (op, u0, im, sc) = (
+                gi(f.ops, i, CK[#none]),
+                gi(f.a0, i, CK[#none]),
+                gi(f.imm, i, 0),
+                gi(f.secret, i, 0),
+            );
+            if op == IR[#store_i64] || op == IR[#store_f64] {
+                if sc == 0 && fits_i32(im) && gi(f.secret, u0, 0) == 0 {
+                    (prev, p1) = pop_exact_store(ps, u0, im);
+                    if prev >= 0 && gi(f.secret, prev, 0) == 0 {
+                        (d', c') = (si(d, prev, 1), c + 1);
+                    };
+                    ps' = if p1.len < CK[#max_slots] { p1.push(PendStore(idx: i, base: u0, off: im)) } else {
+                        p1
+                    };
+                } else {
+                    ps' = [];
+                };
+            } else if op == IR[#load_i64] || op == IR[#load_f64] {
+                ps' = filter_pend_read(ps, u0, im);
+            } else if ir_is_call(op) || op == IR[#wipe] || op >= IR[#rt_load_u8] && op <= IR[#rt_memset] {
+                ps' = [];
+            };
+        };
+        (dead', cnt') = (bk.d, bk.c);
+    };
+    if res.cnt > 0 then (peep_compact_ir(f, res.dead, fill_ints(n, CK[#none])), res.cnt) else (f, 0)
+}
+
+/// Runs intra-block load-after-store forwarding followed by dead immediate overwrite elimination.
+peep_run_mem_pass(f0: IrFunc, fc: int, exts: [Utf8String]) -> (IrFunc, PeepMemCounts) {
+    (f1, nf) = run_load_forward(f0, fc, exts);
+    (f2, nd) = run_dead_overwrite(f1);
+    (f2, PeepMemCounts(forwarded: nf, dead_stores: nd))
+}
+
+local bp_counts(f: IrFunc) -> [int] = loop b {
+    initial .out: [int] = [];
+    while b < f.num_blocks;
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    cnt = if b == 0 { 0 } else {
+        loop k {
+            initial .c = 0;
+            initial .go = true;
+            while k < bl && go;
+            if gi(f.ops, bs + k, -1) == IR[#block_param] {
+                c' = c + 1;
+            } else {
+                go' = false;
+            };
+        }.c
+    };
+    out*.push(cnt);
+}.out;
+
+local build_trampolines(f: IrFunc, bps: [int]) -> [int] = loop b {
+    initial .tr = fill_ints(f.num_blocks, CK[#none]);
+    while b < f.num_blocks;
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    if b > 0 && bl == 1 && gi(bps, b, 1) == 0 && gi(f.ops, bs, -1) == IR[#jmp] && gi(f.a2, bs, 1) == 0 {
+        tgt = gi(f.a0, bs, CK[#none]);
+        if tgt >= 0 && tgt < f.num_blocks && tgt != b && gi(bps, tgt, 1) == 0 {
+            tr' = si(tr, b, tgt);
+        };
+    };
+}.tr;
+
+local resolve_tramp(tr: [int], t0: int) -> int = loop s {
+    initial .cur = t0;
+    while s < CK[#max_chain] && gi(tr, cur, CK[#none]) >= 0;
+    cur' = gi(tr, cur, cur);
+}.cur;
+
+local is_zero_c64(f: IrFunc, v: int) -> bool = v >= 0
+    && v < f.ops.len
+    && gi(f.ops, v, -1) == IR[#const_i64]
+    && gi(f.secret, v, 0) == 0
+    && gi(f.imm, v, 1) == 0;
+
+local is_one_c64(f: IrFunc, v: int) -> bool = v >= 0
+    && v < f.ops.len
+    && gi(f.ops, v, -1) == IR[#const_i64]
+    && gi(f.secret, v, 0) == 0
+    && gi(f.imm, v, 0) == 1;
+
+local is_bool_op(f: IrFunc, v: int) -> bool = v >= 0
+    && v < f.ops.len
+    && gi(f.secret, v, 0) == 0
+    && (gi(f.ops, v, -1) == IR[#cmp] || gi(f.ops, v, -1) == IR[#fcmp]);
+
+/// Returns inner condition vreg if [c] is `cmp(x, 0, #e)` or `xor(bool_x, 1)`, else `-1`.
+local unwrap_neg_cond(f: IrFunc, c: int) -> int {
+    if c < 0 || c >= f.ops.len || gi(f.secret, c, 0) != 0 || gi(f.imm, c, 0) != 0 {
+        return CK[#none];
+    };
+    (op, u0, u1, u2) = (gi(f.ops, c, -1), gi(f.a0, c, -1), gi(f.a1, c, -1), gi(f.a2, c, -1));
+    if op == IR[#cmp] && u2 == CC[#e] {
+        if is_zero_c64(f, u1) && gi(f.secret, u0, 0) == 0 { u0 } else if is_zero_c64(f, u0)
+            && gi(f.secret, u1, 0) == 0 { u1 } else { CK[#none] }
+    } else if op == IR[#xor] {
+        if is_one_c64(f, u1) && is_bool_op(f, u0) { u0 } else if is_one_c64(f, u0) && is_bool_op(f, u1) {
+            u1
+        } else { CK[#none] }
+    } else { CK[#none] }
+}
+
+local visit_blk(vis: [int], q: [int], t: int, nb: int) -> ([int], [int]) = if t >= 0
+    && t < nb
+    && gi(vis, t, 1) == 0 then (si(vis, t, 1), q.push(t)) else (vis, q);
+
+local prune_unreachable(f: IrFunc) -> (IrFunc, int) {
+    nb = f.num_blocks;
+    reach = loop {
+        initial .vis = si(fill_ints(nb, 0), 0, 1);
+        initial .q = [0];
+        initial head = 0;
+        while head < q.len;
+        (b, head') = (gi(q, head, 0), head + 1);
+        ti = gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1;
+        op = gi(f.ops, ti, 0);
+        t0 = if op == IR[#jmp] then gi(f.a0, ti, -1) else if op == IR[#br_if] then gi(f.a1, ti, -1) else -1;
+        (v1, q1) = visit_blk(vis, q, t0, nb);
+        (vis', q') = visit_blk(v1, q1, if op == IR[#br_if] then gi(f.a2, ti, -1) else -1, nb);
+    }.vis;
+    bm = loop b {
+        initial .m = fill_ints(nb, CK[#none]);
+        initial .cnt = 0;
+        while b < nb;
+        (m', cnt') = if gi(reach, b, 0) != 0 then (si(m, b, cnt), cnt + 1) else (m, cnt);
+    };
+    if bm.cnt == nb { (f, 0) } else {
+        st = loop b {
+            initial .d = fill_ints(f.ops.len, 0);
+            initial .r0 = f.a0;
+            initial .r1 = f.a1;
+            initial .r2 = f.a2;
+            while b < nb;
+            (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+            ti = bs + bl - 1;
+            op = gi(f.ops, ti, 0);
+            if gi(reach, b, 0) == 0 {
+                d' = loop k {
+                    initial .dd = d;
+                    while k < bl;
+                    dd' = si(dd, bs + k, 1);
+                }.dd;
+            } else if op == IR[#jmp] {
+                r0' = si(r0, ti, gi(bm.m, gi(f.a0, ti, 0), 0));
+            } else if op == IR[#br_if] {
+                (r1', r2') = (
+                    si(r1, ti, gi(bm.m, gi(f.a1, ti, 0), 0)),
+                    si(r2, ti, gi(bm.m, gi(f.a2, ti, 0), 0)),
+                );
+            };
+        };
+        out = peep_compact_ir(
+            f with { a0 = st.r0, a1 = st.r1, a2 = st.r2 },
+            st.d,
+            fill_ints(f.ops.len, CK[#none]),
+        );
+        (out, nb - bm.cnt)
+    }
+}
+
+/// Runs compare/branch/trampoline/unreachable cleanup plus pure diamond -> `IR[#select]`.
+peep_run_cfg_pass(f0: IrFunc, exts: [Utf8String]) -> (IrFunc, PeepCfgCounts) {
+    (bps, tr) = (bp_counts(f0), build_trampolines(f0, bp_counts(f0)));
+    st = loop b {
+        initial .ops = f0.ops;
+        initial .a0 = f0.a0;
+        initial .a1 = f0.a1;
+        initial .a2 = f0.a2;
+        initial .edits = 0;
+        while b < f0.num_blocks;
+        (bs, bl) = (gi(f0.block_start, b, 0), gi(f0.block_len, b, 0));
+        if bl > 0 {
+            ti = bs + bl - 1;
+            (op, u0, u1, u2) = (gi(ops, ti, -1), gi(a0, ti, -1), gi(a1, ti, -1), gi(a2, ti, -1));
+            if op == IR[#br_if] && gi(f0.secret, ti, 0) == 0 {
+                is_c = u0 >= 0 && gi(ops, u0, -1) == IR[#const_i64] && gi(f0.secret, u0, 0) == 0;
+                if is_c || u1 == u2 {
+                    tgt = if u1 == u2 then u1 else if gi(f0.imm, u0, 0) != 0 then u1 else u2;
+                    ops' = si(ops, ti, IR[#jmp]);
+                    (a0', a1', a2', edits') = (
+                        si(a0, ti, tgt),
+                        si(a1, ti, f0.phi_dsts.len),
+                        si(a2, ti, 0),
+                        edits + 1,
+                    );
+                } else {
+                    inner = unwrap_neg_cond(f0, u0);
+                    (t1, t2) = if inner >= 0 then (u2, u1) else (u1, u2);
+                    (nt1, nt2) = (resolve_tramp(tr, t1), resolve_tramp(tr, t2));
+                    nc = if inner >= 0 then inner else u0;
+                    if inner >= 0 || nt1 != u1 || nt2 != u2 {
+                        (a0', a1', a2', edits') = (
+                            si(a0, ti, nc),
+                            si(a1, ti, nt1),
+                            si(a2, ti, nt2),
+                            edits + 1,
+                        );
+                    };
+                };
+            } else if op == IR[#jmp] && u2 == 0 {
+                nt = resolve_tramp(tr, u0);
+                if nt != u0 && gi(bps, nt, 1) == 0 {
+                    (a0', edits') = (si(a0, ti, nt), edits + 1);
+                };
+            };
+        };
+    };
+    f1 = if st.edits > 0 then f0 with { ops = st.ops, a0 = st.a0, a1 = st.a1, a2 = st.a2 } else f0;
+    (f2, pr) = prune_unreachable(f1);
+    (f3, dm) = run_ir_opt_v12_branchless_cmov_select_with_stats(f2, exts);
+    (f3, PeepCfgCounts(cfg_edits: st.edits + pr, diamonds: dm.diamonds_folded))
+}
+
+local rc_call_kind(f: IrFunc, fc: int, exts: [Utf8String], i: int) -> int {
+    if gi(f.ops, i, -1) != IR[#call] || gi(f.a2, i, 0) != 1 || gi(f.secret, i, 0) != 0 {
+        return 0;
+    };
+    (nm, im) = (peep_ext_name(exts, fc, gi(f.a0, i, -1)), gi(f.imm, i, 0));
+    if im == IR_RC_DUP_INLINE || nm == "s1_rc_dup" { 1 } else if im == IR_RC_DROP_INLINE
+        || nm == "s1_rc_drop" { 2 } else if nm == "s1_int_dup" { 3 } else if nm == "s1_int_drop" { 4 } else {
+        0
+    }
+}
+
+local rc_window_safe(f: IrFunc, j: int) -> bool {
+    op = gi(f.ops, j, -1);
+    if ir_is_term(op) || ir_is_call(op) || op == IR[#wipe] || gi(f.secret, j, 0) != 0 { false } else if op
+        == IR[#store_i64]
+        || op == IR[#store_f64]
+        || op >= IR[#rt_store_u8] && op <= IR[#rt_memset] { false } else { true }
+}
+
+local is_immortal_rc_arg(f: IrFunc, rk: int, arg: int) -> bool = if rk == 1 || rk == 2 {
+    peep_is_immortal_const(f, arg)
+} else if rk == 3 || rk == 4 {
+    arg >= 0
+        && arg < f.ops.len
+        && gi(f.ops, arg, -1) == IR[#const_i64]
+        && gi(f.secret, arg, 0) == 0
+        && peep_in_i62(gi(f.imm, arg, 0))
+} else { false };
+
+/// Runs strict Perceus local RC peepholes: `retain(x); release(x)` cancellation & immortal const elision.
+peep_run_rc_pass(f0: IrFunc, fc: int, exts: [Utf8String]) -> (IrFunc, PeepRcCounts) {
+    (n, uses) = (f0.ops.len, peep_count_uses(f0));
+    res = loop b {
+        initial .dead = fill_ints(n, 0);
+        initial .pairs = 0;
+        initial .imm_el = 0;
+        while b < f0.num_blocks;
+        (bs, bl) = (gi(f0.block_start, b, 0), gi(f0.block_len, b, 0));
+        bk = loop k {
+            initial .d = dead;
+            initial .np = pairs;
+            initial .ni = imm_el;
+            while k < bl;
+            i = bs + k;
+            rk = if gi(d, i, 0) == 0 && gi(uses, i, 1) == 0 then rc_call_kind(f0, fc, exts, i) else 0;
+            if rk != 0 {
+                arg = gi(f0.call_args, gi(f0.a1, i, 0), CK[#none]);
+                if is_immortal_rc_arg(f0, rk, arg) {
+                    (d', ni') = (si(d, i, 1), ni + 1);
+                } else if rk == 1 || rk == 3 {
+                    want_drop = rk + 1;
+                    hit = loop m {
+                        initial .found = CK[#none];
+                        initial .stop = false;
+                        while k + 1 + m < bl && !stop;
+                        j = i + 1 + m;
+                        if gi(d, j, 0) == 0 {
+                            ok_d = gi(uses, j, 1) == 0
+                                && rc_call_kind(f0, fc, exts, j) == want_drop
+                                && gi(f0.call_args, gi(f0.a1, j, 0), CK[#none]) == arg;
+                            (found', stop') = if ok_d then (j, true) else (found, !rc_window_safe(f0, j));
+                        };
+                    }.found;
+                    if hit >= 0 {
+                        (d', np') = (si(si(d, i, 1), hit, 1), np + 1);
+                    };
+                };
+            };
+        };
+        (dead', pairs', imm_el') = (bk.d, bk.np, bk.ni);
+    };
+    out = if res.pairs + res.imm_el > 0 { peep_compact_ir(f0, res.dead, fill_ints(n, CK[#none])) } else {
+        f0
+    };
+    (out, PeepRcCounts(pairs: res.pairs, immortal: res.imm_el))
+}

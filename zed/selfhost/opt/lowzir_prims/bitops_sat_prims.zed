@@ -1,0 +1,495 @@
+//! Pure-Zed structured Low-ZIR bit-ops (`rotl`/`rotr`/`clz`/`ctz`/`popcnt`/`bswap`), saturating/checked
+//! arithmetic primitives, and cross-arch legalization helpers (`PortCaps = []`).
+//!
+//! Models exact fixed-width bit-vector semantics across `8`, `16`, `32`, and `64` bits via a two-limb
+//! `Word64 { lo, hi }` carrier so all intermediates stay within signed `i64` range, and enforces fail-closed
+//! `@cryptosafe` and cross-ISA legalization for `x64`, `arm64`, `riscv64`, `wasm32`.
+
+PortCaps = [];
+
+/// Fixed machine integer bit width for Low-ZIR bit-op and saturating/checked primitives.
+type BitWidth = #bw8 | #bw16 | #bw32 | #bw64;
+
+/// Signedness mode for saturating and checked arithmetic primitives.
+type Signedness = #unsigned | #signed;
+
+/// Structured Low-ZIR bit-manipulation primitive kind.
+type BitOpKind = #opRotl | #opRotr | #opClz | #opCtz | #opPopcnt | #opBswap;
+
+/// Structured Low-ZIR saturating and checked arithmetic primitive kind.
+type ArithOpKind = #opSatAdd
+    | #opSatSub
+    | #opSatMul
+    | #opCheckedAdd
+    | #opCheckedSub
+    | #opCheckedMul
+    | #opCheckedNeg
+    | #opCheckedDiv;
+
+/// Tagged Low-ZIR primitive operation descriptor.
+type LowZirPrimOp = #bitOp(kind: BitOpKind, width: BitWidth)
+    | #arithOp(kind: ArithOpKind, width: BitWidth, sign: Signedness);
+
+/// Target backend ISA for cross-architecture legalization.
+type TargetArch = #archX64 | #archArm64 | #archRiscv64 | #archWasm32;
+
+/// Target ISA extension feature flags consulted during Low-ZIR legalization.
+struct ArchFeatures {
+    has_popcnt: bool,
+    has_bmi1: bool,
+    has_lzcnt: bool,
+    has_cssc: bool,
+    has_neon: bool,
+    has_zbb: bool,
+}
+
+/// Fail-closed error taxonomy for primitive evaluation and legalization verification.
+type PrimErr = #errNone
+    | #errInvalidWidth
+    | #errCryptosafeVarTime
+    | #errNonConstTimePlan
+    | #errZeroGuardMissing
+    | #errIllegalNativeLower
+    | #errEmptyPlan
+    | #errDivByZero
+    | #errOverflow;
+
+/// Lowering strategy chosen by cross-arch legalization.
+type LegalizeStrategy = #stratNative | #stratIntrinsicSeq | #stratSwEmul | #stratReject;
+
+/// Structured lowered Low-ZIR micro-op step produced by legalization.
+type LegalizeStep = #stepNative(tag: int)
+    | #stepZeroGuard
+    | #stepBitReverse
+    | #stepVecPopcnt
+    | #stepFlagSelect
+    | #stepOverflowCheck
+    | #stepSatClamp
+    | #stepSwarEmul;
+
+/// Cross-arch legalization plan with cost, constant-time guarantee, and micro-op steps.
+struct LegalizePlan {
+    ok: bool,
+    err: PrimErr,
+    strategy: LegalizeStrategy,
+    arch: TargetArch,
+    cost_uops: int,
+    is_constant_time: bool,
+    needs_zero_guard: bool,
+    steps: [LegalizeStep],
+}
+
+/// Exact 64-bit unsigned bit-pattern carrier split into two 32-bit limbs (`0..=0xFFFFFFFF`).
+struct Word64 { lo: int, hi: int }
+
+/// Result of a checked arithmetic primitive evaluation.
+struct CheckedResult { ok: bool, val: Word64, err: PrimErr }
+
+/// Algebraic identity simplification outcome for bit-op peepholes.
+type IdentRewrite = #idNone | #idSelf | #idConst(val: int);
+
+local K_M32 = 4294967295;
+
+local K_S32 = 2147483648;
+
+/// Returns the bit width (`8`, `16`, `32`, or `64`) of [w].
+lzp_width_bits(w: BitWidth) -> int = match w { #bw8 -> 8, #bw16 -> 16, #bw32 -> 32, #bw64 -> 64 };
+
+/// Parses a raw integer width (`8`, `16`, `32`, `64`) into a [BitWidth] or `#errInvalidWidth`.
+lzp_parse_width(b: int) -> BitWidth | PrimErr = if b == 8 then #bw8 else if b == 16 then #bw16 else if b
+    == 32 then #bw32 else if b == 64 then #bw64 else #errInvalidWidth;
+
+/// Constructs a masked [Word64] from two 32-bit halves `(hi, lo)`.
+lzp_w64(hi: int, lo: int) -> Word64 = Word64(lo: bitAnd(lo, K_M32), hi: bitAnd(hi, K_M32));
+
+/// Constructs a [Word64] from a low 32-bit integer value (`hi = 0`).
+lzp_w32(lo: int) -> Word64 = Word64(lo: bitAnd(lo, K_M32), hi: 0);
+
+/// Returns structural equality of two [Word64] values.
+lzp_w64_eq(a: Word64, b: Word64) -> bool = a.lo == b.lo && a.hi == b.hi;
+
+local lzp_lo_mask(w: BitWidth) -> int = match w { #bw8 -> 255, #bw16 -> 65535, _ -> K_M32 };
+
+/// Masks [x] down to the exact active bits of [w].
+lzp_mask_w64(w: BitWidth, x: Word64) -> Word64 = if w is #bw64 then lzp_w64(x.hi, x.lo) else lzp_w32(
+    bitAnd(x.lo, lzp_lo_mask(w)),
+);
+
+local lzp_is_neg(w: BitWidth, x: Word64) -> bool = match w {
+    #bw8 -> bitAnd(x.lo, 128) != 0,
+    #bw16 -> bitAnd(x.lo, 32768) != 0,
+    #bw32 -> bitAnd(x.lo, K_S32) != 0,
+    #bw64 -> bitAnd(x.hi, K_S32) != 0,
+};
+
+/// Returns the maximum unsigned [Word64] value for width [w].
+lzp_max_u(w: BitWidth) -> Word64 = if w is #bw64 then lzp_w64(K_M32, K_M32) else lzp_w32(lzp_lo_mask(w));
+
+/// Returns the minimum signed [Word64] bit-pattern (`-2^(w-1)`) for width [w].
+lzp_min_s(w: BitWidth) -> Word64 = match w {
+    #bw8 -> lzp_w32(128),
+    #bw16 -> lzp_w32(32768),
+    #bw32 -> lzp_w32(K_S32),
+    #bw64 -> Word64(lo: 0, hi: K_S32),
+};
+
+/// Returns the maximum signed [Word64] bit-pattern (`2^(w-1) - 1`) for width [w].
+lzp_max_s(w: BitWidth) -> Word64 = match w {
+    #bw8 -> lzp_w32(127),
+    #bw16 -> lzp_w32(32767),
+    #bw32 -> lzp_w32(K_S32 - 1),
+    #bw64 -> Word64(lo: K_M32, hi: K_S32 - 1),
+};
+
+local lzp_ok(v: Word64) -> CheckedResult = CheckedResult(ok: true, val: v, err: #errNone);
+
+local lzp_err(e: PrimErr) -> CheckedResult = CheckedResult(ok: false, val: Word64(lo: 0, hi: 0), err: e);
+
+local lzp_chk_ov(p: (Word64, bool)) -> CheckedResult = if p[1] then lzp_err(#errOverflow) else lzp_ok(p[0]);
+
+/// Evaluates `rotl(x, raw_k)` over width [w] with Euclidean shift reduction `raw_k mod bits`.
+lzp_rotl(w: BitWidth, x: Word64, raw_k: int) -> Word64 {
+    bits = lzp_width_bits(w);
+    m = lzp_mask_w64(w, x);
+    k = raw_k mod bits else #divByZero -> 0;
+    if k == 0 { m } else if bits < 64 {
+        lzp_w32(bitAnd(bitOr(shl(m.lo, k), shr(m.lo, bits - k)), lzp_lo_mask(w)))
+    } else if k == 32 { Word64(lo: m.hi, hi: m.lo) } else if k < 32 {
+        rk = 32 - k;
+        lzp_w64(bitOr(shl(m.hi, k), shr(m.lo, rk)), bitOr(shl(m.lo, k), shr(m.hi, rk)))
+    } else {
+        (s, rs) = (k - 32, 64 - k);
+        lzp_w64(bitOr(shl(m.lo, s), shr(m.hi, rs)), bitOr(shl(m.hi, s), shr(m.lo, rs)))
+    }
+}
+
+/// Evaluates `rotr(x, raw_k)` over width [w] with Euclidean shift reduction `raw_k mod bits`.
+lzp_rotr(w: BitWidth, x: Word64, raw_k: int) -> Word64 {
+    bits = lzp_width_bits(w);
+    k = raw_k mod bits else #divByZero -> 0;
+    if k == 0 then lzp_mask_w64(w, x) else lzp_rotl(w, x, bits - k)
+}
+
+local lzp_zscan32(v: int, from_msb: bool) -> int = loop i {
+    initial .c = 0;
+    while i < 32 && bitAnd(shr(bitAnd(v, K_M32), if from_msb then 31 - i else i), 1) == 0;
+    c' = c + 1;
+}.c;
+
+/// Evaluates total `clz(x)` over width [w] (`clz(0) == bits`).
+lzp_clz(w: BitWidth, x: Word64) -> int {
+    m = lzp_mask_w64(w, x);
+    match w {
+        #bw8 -> lzp_zscan32(m.lo, true) - 24,
+        #bw16 -> lzp_zscan32(m.lo, true) - 16,
+        #bw32 -> lzp_zscan32(m.lo, true),
+        #bw64 -> if m.hi != 0 then lzp_zscan32(m.hi, true) else 32 + lzp_zscan32(m.lo, true),
+    }
+}
+
+/// Evaluates total `ctz(x)` over width [w] (`ctz(0) == bits`).
+lzp_ctz(w: BitWidth, x: Word64) -> int {
+    m = lzp_mask_w64(w, x);
+    match w {
+        #bw8 -> if m.lo == 0 then 8 else lzp_zscan32(m.lo, false),
+        #bw16 -> if m.lo == 0 then 16 else lzp_zscan32(m.lo, false),
+        #bw32 -> lzp_zscan32(m.lo, false),
+        #bw64 -> if m.lo != 0 then lzp_zscan32(m.lo, false) else 32 + lzp_zscan32(m.hi, false),
+    }
+}
+
+local lzp_popcnt32(v: int) -> int {
+    x0 = bitAnd(v, K_M32);
+    x1 = x0 - bitAnd(shr(x0, 1), 1431655765);
+    x2 = bitAnd(x1, 858993459) + bitAnd(shr(x1, 2), 858993459);
+    x3 = bitAnd(x2 + shr(x2, 4), 252645135);
+    bitAnd(x3 + shr(x3, 8) + shr(x3 + shr(x3, 8), 16), 63)
+}
+
+/// Evaluates exact SWAR `popcnt(x)` over width [w].
+lzp_popcnt(w: BitWidth, x: Word64) -> int {
+    m = lzp_mask_w64(w, x);
+    lzp_popcnt32(m.lo) + lzp_popcnt32(m.hi)
+}
+
+local lzp_bswap32(v: int) -> int = bitOr(
+    bitOr(shl(bitAnd(v, 255), 24), shl(bitAnd(shr(v, 8), 255), 16)),
+    bitOr(shl(bitAnd(shr(v, 16), 255), 8), bitAnd(shr(v, 24), 255)),
+);
+
+/// Evaluates byte-order reversal `bswap(x)` over width [w] (identity on `#bw8`).
+lzp_bswap(w: BitWidth, x: Word64) -> Word64 {
+    m = lzp_mask_w64(w, x);
+    match w {
+        #bw8 -> m,
+        #bw16 -> lzp_w32(bitOr(shl(bitAnd(m.lo, 255), 8), bitAnd(shr(m.lo, 8), 255))),
+        #bw32 -> lzp_w32(lzp_bswap32(m.lo)),
+        #bw64 -> Word64(lo: lzp_bswap32(m.hi), hi: lzp_bswap32(m.lo)),
+    }
+}
+
+local lzp_add_u64(a: Word64, b: Word64) -> (Word64, bool) {
+    ls = a.lo + b.lo;
+    c0 = if ls >= 4294967296 then 1 else 0;
+    hs = a.hi + b.hi + c0;
+    c1 = hs >= 4294967296;
+    (Word64(lo: if c0 == 1 then ls - 4294967296 else ls, hi: if c1 then hs - 4294967296 else hs), c1)
+}
+
+local lzp_sub_u64(a: Word64, b: Word64) -> (Word64, bool) {
+    b0 = if a.lo < b.lo then 1 else 0;
+    b1 = a.hi < b.hi + b0;
+    lo = if b0 == 1 then a.lo + 4294967296 - b.lo else a.lo - b.lo;
+    (Word64(lo:, hi: if b1 then a.hi + 4294967296 - b.hi - b0 else a.hi - b.hi - b0), b1)
+}
+
+local lzp_neg_u64(a: Word64) -> Word64 = lzp_sub_u64(Word64(lo: 0, hi: 0), a)[0];
+
+local lzp_mul32_wide(x: int, y: int) -> (int, int) {
+    (x0, x1) = (bitAnd(x, 65535), shr(x, 16));
+    (y0, y1) = (bitAnd(y, 65535), shr(y, 16));
+    (p00, p01, p10) = (x0 * y0, x0 * y1, x1 * y0);
+    mid = shr(p00, 16) + bitAnd(p01, 65535) + bitAnd(p10, 65535);
+    (
+        bitOr(shl(bitAnd(mid, 65535), 16), bitAnd(p00, 65535)),
+        x1 * y1 + shr(p01, 16) + shr(p10, 16) + shr(mid, 16),
+    )
+}
+
+local lzp_mul_u64(a: Word64, b: Word64) -> (Word64, bool) {
+    (p0_lo, p0_hi) = lzp_mul32_wide(a.lo, b.lo);
+    (p1_lo, p1_hi) = lzp_mul32_wide(a.lo, b.hi);
+    (p2_lo, p2_hi) = lzp_mul32_wide(a.hi, b.lo);
+    hs = p0_hi + p1_lo + p2_lo;
+    ov = a.hi != 0 && b.hi != 0 || p1_hi != 0 || p2_hi != 0 || hs >= 4294967296;
+    (Word64(lo: p0_lo, hi: bitAnd(hs, K_M32)), ov)
+}
+
+local lzp_div_u64(a: Word64, b: Word64) -> Word64 = loop i {
+    initial .q = Word64(lo: 0, hi: 0);
+    initial .r = Word64(lo: 0, hi: 0);
+    while i < 64;
+    bp = 63 - i;
+    ib = if bp >= 32 then bitAnd(shr(a.hi, bp - 32), 1) else bitAnd(shr(a.lo, bp), 1);
+    r_sh = lzp_w64(bitOr(shl(r.hi, 1), shr(r.lo, 31)), bitOr(shl(r.lo, 1), ib));
+    ge = r_sh.hi > b.hi || r_sh.hi == b.hi && r_sh.lo >= b.lo;
+    r' = if ge then lzp_sub_u64(r_sh, b)[0] else r_sh;
+    q' = lzp_w64(bitOr(shl(q.hi, 1), shr(q.lo, 31)), bitOr(shl(q.lo, 1), if ge then 1 else 0));
+}.q;
+
+local lzp_eval_u64(nk: ArithOpKind, a: Word64, b: Word64) -> CheckedResult = match nk {
+    #opCheckedAdd -> lzp_chk_ov(lzp_add_u64(a, b)),
+    #opCheckedSub -> lzp_chk_ov(lzp_sub_u64(a, b)),
+    #opCheckedMul -> lzp_chk_ov(lzp_mul_u64(a, b)),
+    #opCheckedNeg -> if a.lo != 0 || a.hi != 0 then lzp_err(#errOverflow) else lzp_ok(lzp_w32(0)),
+    _ -> if b.lo == 0 && b.hi == 0 then lzp_err(#errDivByZero) else lzp_ok(lzp_div_u64(a, b)),
+};
+
+local lzp_eval_i64(nk: ArithOpKind, a: Word64, b: Word64) -> CheckedResult {
+    (sa, sb, min64) = (lzp_is_neg(#bw64, a), lzp_is_neg(#bw64, b), lzp_min_s(#bw64));
+    match nk {
+        #opCheckedAdd -> {
+            r = lzp_add_u64(a, b)[0];
+            if sa == sb && lzp_is_neg(#bw64, r) != sa then lzp_err(#errOverflow) else lzp_ok(r)
+        },
+        #opCheckedSub -> {
+            r = lzp_sub_u64(a, b)[0];
+            if sa != sb && lzp_is_neg(#bw64, r) != sa then lzp_err(#errOverflow) else lzp_ok(r)
+        },
+        #opCheckedMul -> {
+            (mag, ov_u) = lzp_mul_u64(if sa then lzp_neg_u64(a) else a, if sb then lzp_neg_u64(b) else b);
+            nr = sa != sb;
+            ov_s = if nr then ov_u || mag.hi > K_S32 || mag.hi == K_S32 && mag.lo > 0 else ov_u
+                || lzp_is_neg(#bw64, mag);
+            if ov_s then lzp_err(#errOverflow) else lzp_ok(if nr then lzp_neg_u64(mag) else mag)
+        },
+        #opCheckedNeg -> if lzp_w64_eq(a, min64) then lzp_err(#errOverflow) else lzp_ok(lzp_neg_u64(a)),
+        _ -> if b.lo == 0 && b.hi == 0 { lzp_err(#errDivByZero) } else if lzp_w64_eq(a, min64)
+            && b.lo == K_M32
+            && b.hi == K_M32 { lzp_err(#errOverflow) } else {
+            q = lzp_div_u64(if sa then lzp_neg_u64(a) else a, if sb then lzp_neg_u64(b) else b);
+            lzp_ok(if sa != sb then lzp_neg_u64(q) else q)
+        },
+    }
+}
+
+/// Evaluates checked arithmetic (`add`/`sub`/`mul`/`neg`/`div`) over width [w] and [sign].
+lzp_eval_checked(kind: ArithOpKind, w: BitWidth, sign: Signedness, ra: Word64, rb: Word64) -> CheckedResult {
+    (a, b) = (lzp_mask_w64(w, ra), lzp_mask_w64(w, rb));
+    nk = match kind {
+        #opSatAdd -> #opCheckedAdd,
+        #opSatSub -> #opCheckedSub,
+        #opSatMul -> #opCheckedMul,
+        _ -> kind,
+    };
+    if sign is #unsigned {
+        r = lzp_eval_u64(nk, a, b);
+        if !r.ok || w is #bw64 || r.val.hi == 0 && r.val.lo <= lzp_lo_mask(w) then r else lzp_err(
+            #errOverflow,
+        )
+    } else {
+        m = lzp_lo_mask(w);
+        sa = if w is #bw64 || !lzp_is_neg(w, a) then a else Word64(lo: bitOr(a.lo, K_M32 - m), hi: K_M32);
+        sb = if w is #bw64 || !lzp_is_neg(w, b) then b else Word64(lo: bitOr(b.lo, K_M32 - m), hi: K_M32);
+        r = lzp_eval_i64(nk, sa, sb);
+        fits = if w is #bw64 { true } else if lzp_is_neg(#bw64, r.val) {
+            r.val.hi == K_M32 && bitAnd(r.val.lo, K_M32 - m) == K_M32 - m && lzp_is_neg(w, r.val)
+        } else { r.val.hi == 0 && r.val.lo <= lzp_max_s(w).lo };
+        if !r.ok { r } else if fits { lzp_ok(lzp_mask_w64(w, r.val)) } else { lzp_err(#errOverflow) }
+    }
+}
+
+/// Evaluates saturating arithmetic (`sat_add`/`sat_sub`/`sat_mul`) over width [w] and [sign].
+lzp_eval_sat(kind: ArithOpKind, w: BitWidth, sign: Signedness, ra: Word64, rb: Word64) -> Word64 {
+    (a, b) = (lzp_mask_w64(w, ra), lzp_mask_w64(w, rb));
+    chk = lzp_eval_checked(kind, w, sign, a, b);
+    if chk.ok { chk.val } else if sign is #unsigned {
+        if kind is #opSatSub || kind is #opCheckedSub then Word64(lo: 0, hi: 0) else lzp_max_u(w)
+    } else {
+        sa = lzp_is_neg(w, a);
+        neg_ov = if kind is #opSatMul || kind is #opCheckedMul then sa != lzp_is_neg(w, b) else sa;
+        if neg_ov then lzp_min_s(w) else lzp_max_s(w)
+    }
+}
+
+/// Algebraic identity peephole for Low-ZIR bit-ops (`rotl`/`rotr`/`clz`/`ctz`/`popcnt`/`bswap`).
+lzp_simplify_bitop_ident(kind: BitOpKind, w: BitWidth, x_is_zero: bool, raw_k: int) -> IdentRewrite {
+    bits = lzp_width_bits(w);
+    k = raw_k mod bits else #divByZero -> 0;
+    match kind {
+        #opRotl -> if x_is_zero then #idConst(0) else if k == 0 then #idSelf else #idNone,
+        #opRotr -> if x_is_zero then #idConst(0) else if k == 0 then #idSelf else #idNone,
+        #opClz -> if x_is_zero then #idConst(bits) else #idNone,
+        #opCtz -> if x_is_zero then #idConst(bits) else #idNone,
+        #opPopcnt -> if x_is_zero then #idConst(0) else #idNone,
+        #opBswap -> if x_is_zero then #idConst(0) else if w is #bw8 then #idSelf else #idNone,
+    }
+}
+
+local lzp_mk(
+    s: LegalizeStrategy,
+    a: TargetArch,
+    c: int,
+    zg: bool,
+    st: [LegalizeStep],
+) -> LegalizePlan = LegalizePlan(
+    ok: true,
+    err: #errNone,
+    strategy: s,
+    arch: a,
+    cost_uops: c,
+    is_constant_time: true,
+    needs_zero_guard: zg,
+    steps: st,
+);
+
+local lzp_sw(a: TargetArch, c: int) -> LegalizePlan = lzp_mk(#stratSwEmul, a, c, false, [#stepSwarEmul]);
+
+local lzp_legalize_bitop(
+    k: BitOpKind,
+    w: BitWidth,
+    a: TargetArch,
+    f: ArchFeatures,
+    cs: bool,
+) -> LegalizePlan {
+    tag = match k { #opRotl -> 1, #opRotr -> 2, #opClz -> 3, #opCtz -> 4, #opPopcnt -> 5, #opBswap -> 6 };
+    nat = lzp_mk(#stratNative, a, 1, false, [#stepNative(tag)]);
+    zg_p = if cs then lzp_mk(#stratSwEmul, a, 12, true, [#stepSwarEmul]) else lzp_mk(
+        #stratIntrinsicSeq,
+        a,
+        3,
+        true,
+        [#stepNative(tag), #stepZeroGuard],
+    );
+    match a {
+        #archX64 -> match k {
+            #opPopcnt -> if f.has_popcnt then nat else lzp_sw(a, 10),
+            #opClz -> if f.has_lzcnt then nat else zg_p,
+            #opCtz -> if f.has_bmi1 then nat else zg_p,
+            _ -> nat,
+        },
+        #archArm64 -> match k {
+            #opRotl -> lzp_mk(#stratIntrinsicSeq, a, 2, false, [#stepNative(2)]),
+            #opCtz -> if f.has_cssc then nat else lzp_mk(
+                #stratIntrinsicSeq,
+                a,
+                2,
+                false,
+                [#stepBitReverse, #stepNative(3)],
+            ),
+            #opPopcnt -> if f.has_cssc then nat else if f.has_neon then lzp_mk(
+                #stratIntrinsicSeq,
+                a,
+                3,
+                false,
+                [#stepVecPopcnt],
+            ) else lzp_sw(a, 10),
+            _ -> nat,
+        },
+        #archRiscv64 -> if f.has_zbb then nat else lzp_sw(a, 11),
+        #archWasm32 -> if k is #opBswap then lzp_sw(a, 7) else if w is #bw32
+            || w is #bw64 then nat else lzp_sw(a, 6),
+    }
+}
+
+/// Legalizes a structured [LowZirPrimOp] for `(arch, feat, is_cryptosafe)` fail-closed.
+lzp_legalize_prim(op: LowZirPrimOp, a: TargetArch, f: ArchFeatures, cs: bool) -> LegalizePlan = match op {
+    #bitOp(k, w) -> lzp_legalize_bitop(k, w, a, f, cs),
+    #arithOp(k, _, _) -> if k is #opCheckedDiv {
+        if cs then LegalizePlan(
+            ok: false,
+            err: #errCryptosafeVarTime,
+            strategy: #stratReject,
+            arch: a,
+            cost_uops: 0,
+            is_constant_time: true,
+            needs_zero_guard: false,
+            steps: [],
+        ) else lzp_mk(#stratIntrinsicSeq, a, 4, true, [#stepZeroGuard, #stepOverflowCheck]) with {
+            is_constant_time = false,
+        }
+    } else if k is #opSatAdd || k is #opSatSub || k is #opSatMul {
+        if a is #archWasm32 || cs then lzp_mk(#stratSwEmul, a, 6, false, [#stepSatClamp]) else lzp_mk(
+            #stratIntrinsicSeq,
+            a,
+            3,
+            false,
+            [#stepNative(7), #stepFlagSelect],
+        )
+    } else if a is #archWasm32 || cs {
+        lzp_mk(#stratSwEmul, a, 5, false, [#stepOverflowCheck, #stepSwarEmul])
+    } else { lzp_mk(#stratIntrinsicSeq, a, 2, false, [#stepNative(8), #stepOverflowCheck]) },
+};
+
+/// Independent soundness verifier for a [LegalizePlan]; returns `#errNone` iff all invariants hold.
+lzp_verify_plan(op: LowZirPrimOp, a: TargetArch, f: ArchFeatures, cs: bool, p: LegalizePlan) -> PrimErr {
+    is_div = match op { #arithOp(#opCheckedDiv, _, _) -> true, _ -> false };
+    if cs && is_div { if p.ok then #errCryptosafeVarTime else #errNone } else if !p.ok {
+        #errNone
+    } else if p.steps.len == 0 || p.cost_uops <= 0 { #errEmptyPlan } else if cs && !p.is_constant_time {
+        #errNonConstTimePlan
+    } else {
+        match op {
+            #bitOp(k, w) -> match a {
+                #archX64 -> {
+                    nz = p.strategy is #stratNative || !p.needs_zero_guard;
+                    if k is #opClz && !f.has_lzcnt && nz || k is #opCtz && !f.has_bmi1 && nz {
+                        #errZeroGuardMissing
+                    } else if k is #opPopcnt && !f.has_popcnt && p.strategy is #stratNative {
+                        #errIllegalNativeLower
+                    } else { #errNone }
+                },
+                #archRiscv64 -> if !f.has_zbb
+                    && p.strategy is #stratNative then #errIllegalNativeLower else #errNone,
+                #archWasm32 -> if (k is #opBswap || w is #bw8 || w is #bw16) && p.strategy is #stratNative {
+                    #errIllegalNativeLower
+                } else { #errNone },
+                #archArm64 -> if k is #opPopcnt && !f.has_cssc && p.strategy is #stratNative {
+                    #errIllegalNativeLower
+                } else { #errNone },
+            },
+            #arithOp(_, _, _) -> if a is #archWasm32
+                && p.strategy is #stratNative then #errIllegalNativeLower else #errNone,
+        }
+    }
+}

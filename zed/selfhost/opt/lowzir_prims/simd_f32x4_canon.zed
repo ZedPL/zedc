@@ -1,0 +1,498 @@
+//! Pure-Zed Low-ZIR SIMD `f32x4` splat/shuffle/horizontal-reduce & guarded FMA canonicalizer
+//! (`PortCaps = []`).
+//!
+//! Strictly honors `-ffp-contract=off` by default (`fastmath = false`). FMA contraction (`vMul` + `vAdd` ->
+//! `vFma`) and horizontal-reduce tree reassociation (`#vHAddStrict` -> `#vHAddTree`) fire ONLY when
+//! `@fastmath` is set, `force_contract_off` is false, `@cryptosafe` is false, and no NaN/Inf, multi-use, or
+//! barrier hazard is present.
+
+PortCaps = [];
+
+/// IEEE-754 binary32 (`f32`) bit-pattern constants for canonicalization and NaN/Inf/contract guards.
+F32_BITS_POS_ZERO: int = 0;
+
+F32_BITS_NEG_ZERO: int = 2147483648;
+
+F32_BITS_ONE: int = 1065353216;
+
+F32_BITS_QNAN: int = 2143289344;
+
+F32_BITS_SNAN: int = 2139095041;
+
+F32_BITS_POS_INF: int = 2139095040;
+
+F32_BITS_NEG_INF: int = 4286578688;
+
+/// Binary32 FMA double-rounding witness: `a = b = 1 + 2^-23` (`0x3F800001`), `c = -(1 + 2^-22)`
+/// (`0xBF800002`), exact `a*b+c = 2^-46` (`0x28800000`).
+F32_BITS_WITNESS_A: int = 1065353217;
+
+F32_BITS_WITNESS_C: int = 3212836866;
+
+F32_BITS_WITNESS_FMA: int = 679477248;
+
+/// Structured Low-ZIR `f32x4` SIMD instruction.
+type SimdF32x4Inst = #vConst(int, int, int, int, int)
+    | #vSplatConst(int, int)
+    | #vSplatScalar(int, int)
+    | #vBuild4(int, int, int, int, int)
+    | #vShuffle(int, int, int, int, int, int, int)
+    | #vExtract(int, int, int)
+    | #vAdd(int, int, int)
+    | #vSub(int, int, int)
+    | #vMul(int, int, int)
+    | #vFma(int, int, int, int)
+    | #vHAddStrict(int, int)
+    | #vHAddTree(int, int)
+    | #vCopy(int, int)
+    | #vBarrier(int);
+
+/// Straight-line Low-ZIR `f32x4` basic block. Strictly honors `-ffp-contract=off` by default
+/// (`fastmath = false`).
+struct SimdF32x4Block {
+    insts: [SimdF32x4Inst],
+    num_inputs: int = 0,
+    fastmath: bool = false,
+    force_contract_off: bool = false,
+    cryptosafe: bool = false,
+}
+
+/// Fail-closed structural verification error for [verify_simd_f32x4_block].
+type SimdCanonVerifyErr = #ok
+    | #invalidSsaId(int)
+    | #duplicateSsaDef(int)
+    | #useBeforeDef(int)
+    | #invalidLane(int)
+    | #invalidShuffleLane(int)
+    | #cryptosafeFmaForbidden(int);
+
+/// Telemetry counters produced by [canonicalize_simd_f32x4].
+struct SimdCanonStats {
+    splats_folded: int = 0,
+    shuffles_folded: int = 0,
+    hreds_reassociated: int = 0,
+    fma_contracted: int = 0,
+    rejected_contract_off: int = 0,
+    rejected_nan_inf_hazard: int = 0,
+    rejected_multi_use: int = 0,
+    rejected_barrier: int = 0,
+    rejected_hred_strict: int = 0,
+    skipped_cryptosafe: int = 0,
+    rejected_invalid: int = 0,
+    reverted_verify: int = 0,
+}
+
+/// Result of [canonicalize_simd_f32x4]: transformed block plus telemetry [SimdCanonStats].
+struct SimdCanonResult { block: SimdF32x4Block, stats: SimdCanonStats }
+
+/// Returns true iff `bits` is an IEEE-754 binary32 NaN (quiet or signaling).
+f32_bits_is_nan(bits: int) -> bool = bitAnd(bits, 0x7FFFFFFF) > 0x7F800000;
+
+/// Returns true iff `bits` is an IEEE-754 binary32 infinity (`+Inf` or `-Inf`).
+f32_bits_is_inf(bits: int) -> bool = bitAnd(bits, 0x7FFFFFFF) == 0x7F800000;
+
+/// Returns true iff `bits` is an IEEE-754 binary32 NaN or infinity.
+f32_bits_is_nan_or_inf(bits: int) -> bool = bitAnd(bits, 0x7FFFFFFF) >= 0x7F800000;
+
+/// Returns true iff FMA contraction is permitted for [blk] (`@fastmath`, not forced off, not `@cryptosafe`).
+fma_contraction_allowed(blk: SimdF32x4Block) -> bool = blk.fastmath
+    && !blk.force_contract_off
+    && !blk.cryptosafe;
+
+/// Returns zeroed [SimdCanonStats].
+simd_canon_stats_zero() -> SimdCanonStats = SimdCanonStats();
+
+local get_int(xs: [int], idx: int, def: int) -> int = xs[idx] else #outOfBounds -> def;
+
+local has_int(xs: [int], target: int) -> bool = loop i {
+    initial .found = false;
+    while i < xs.len && !found;
+    found' = get_int(xs, i, -1) == target;
+}.found;
+
+local inst_dst(ins: SimdF32x4Inst) -> int = match ins {
+    #vConst(d, _, _, _, _) -> d,
+    #vSplatConst(d, _) -> d,
+    #vSplatScalar(d, _) -> d,
+    #vBuild4(d, _, _, _, _) -> d,
+    #vShuffle(d, _, _, _, _, _, _) -> d,
+    #vExtract(d, _, _) -> d,
+    #vAdd(d, _, _) -> d,
+    #vSub(d, _, _) -> d,
+    #vMul(d, _, _) -> d,
+    #vFma(d, _, _, _) -> d,
+    #vHAddStrict(d, _) -> d,
+    #vHAddTree(d, _) -> d,
+    #vCopy(d, _) -> d,
+    #vBarrier(_) -> -1,
+};
+
+local inst_uses(ins: SimdF32x4Inst) -> [int] = match ins {
+    #vConst(_, _, _, _, _) -> [],
+    #vSplatConst(_, _) -> [],
+    #vSplatScalar(_, s) -> [s],
+    #vBuild4(_, s0, s1, s2, s3) -> [s0, s1, s2, s3],
+    #vShuffle(_, l, r, _, _, _, _) -> [l, r],
+    #vExtract(_, v, _) -> [v],
+    #vAdd(_, l, r) -> [l, r],
+    #vSub(_, l, r) -> [l, r],
+    #vMul(_, l, r) -> [l, r],
+    #vFma(_, a, b, c) -> [a, b, c],
+    #vHAddStrict(_, v) -> [v],
+    #vHAddTree(_, v) -> [v],
+    #vCopy(_, s) -> [s],
+    #vBarrier(_) -> [],
+};
+
+local check_uses_defined(uses: [int], defined: [int]) -> SimdCanonVerifyErr = loop i {
+    initial .err: SimdCanonVerifyErr = #ok;
+    while i < uses.len && err is #ok;
+    u = get_int(uses, i, -1);
+    err' = if u < 0 { #invalidSsaId(u) } else if !has_int(defined, u) { #useBeforeDef(u) } else { #ok };
+}.err;
+
+local check_inst_shape(ins: SimdF32x4Inst, cryptosafe: bool) -> SimdCanonVerifyErr = match ins {
+    #vExtract(_, _, lane) -> if lane < 0 || lane > 3 { #invalidLane(lane) } else { #ok },
+    #vShuffle(_, _, _, i0, i1, i2, i3) -> if i0 < 0 || i0 > 7 { #invalidShuffleLane(i0) } else if i1 < 0
+        || i1 > 7 { #invalidShuffleLane(i1) } else if i2 < 0 || i2 > 7 { #invalidShuffleLane(i2) } else if i3
+        < 0
+        || i3 > 7 { #invalidShuffleLane(i3) } else { #ok },
+    #vFma(d, _, _, _) -> if cryptosafe { #cryptosafeFmaForbidden(d) } else { #ok },
+    _ -> #ok,
+};
+
+local init_input_defs(n: int) -> [int] = loop i {
+    initial .acc: [int] = [];
+    while i < n;
+    acc' = acc.push(i);
+}.acc;
+
+/// Verifies SSA, lane-range, and `@cryptosafe` invariants of [blk].
+verify_simd_f32x4_block(blk: SimdF32x4Block) -> SimdCanonVerifyErr = if blk.num_inputs < 0 {
+    #invalidSsaId(blk.num_inputs)
+} else {
+    loop i {
+        initial .defined = init_input_defs(blk.num_inputs);
+        initial .err: SimdCanonVerifyErr = #ok;
+        while i < blk.insts.len && err is #ok;
+        ins = blk.insts[i] else #outOfBounds -> #vBarrier(0);
+        e_shape = check_inst_shape(ins, blk.cryptosafe);
+        e_uses = if e_shape is #ok { check_uses_defined(inst_uses(ins), defined) } else { e_shape };
+        dst = inst_dst(ins);
+        e_dst = if !(e_uses is #ok) { e_uses } else if ins is #vBarrier { #ok } else if dst < 0 {
+            #invalidSsaId(dst)
+        } else if has_int(defined, dst) { #duplicateSsaDef(dst) } else { #ok };
+        defined' = if e_dst is #ok && dst >= 0 { defined.push(dst) } else { defined };
+        err' = e_dst;
+    }.err
+};
+
+local pick4(a: int, b: int, c: int, d: int, idx: int) -> int = if idx == 0 { a } else if idx == 1 {
+    b
+} else if idx == 2 { c } else { d };
+
+local find_inst_by_dst(insts: [SimdF32x4Inst], target: int) -> int = loop i {
+    initial .found = -1;
+    while i < insts.len && found < 0;
+    ins = insts[i] else #outOfBounds -> #vBarrier(0);
+    found' = if inst_dst(ins) == target { i } else { -1 };
+}.found;
+
+local fold_shuffle_inst(
+    out: [SimdF32x4Inst],
+    splats: [int],
+    d: int,
+    l: int,
+    r: int,
+    i0: int,
+    i1: int,
+    i2: int,
+    i3: int,
+) -> (SimdF32x4Inst, bool, bool) {
+    if i0 == 0 && i1 == 1 && i2 == 2 && i3 == 3 { (#vCopy(d, l), true, has_int(splats, l)) } else if i0 == 4
+        && i1 == 5
+        && i2 == 6
+        && i3 == 7 { (#vCopy(d, r), true, has_int(splats, r)) } else if has_int(splats, l)
+        && i0 < 4
+        && i1 < 4
+        && i2 < 4
+        && i3 < 4 { (#vCopy(d, l), true, true) } else if has_int(splats, r)
+        && i0 >= 4
+        && i1 >= 4
+        && i2 >= 4
+        && i3 >= 4 { (#vCopy(d, r), true, true) } else if l == r {
+        pidx = find_inst_by_dst(out, l);
+        if pidx >= 0 {
+            pins = out[pidx] else #outOfBounds -> #vBarrier(0);
+            match pins {
+                #vShuffle(_, pa, pb, m0, m1, m2, m3) -> {
+                    k0 = pick4(m0, m1, m2, m3, bitAnd(i0, 3));
+                    k1 = pick4(m0, m1, m2, m3, bitAnd(i1, 3));
+                    k2 = pick4(m0, m1, m2, m3, bitAnd(i2, 3));
+                    k3 = pick4(m0, m1, m2, m3, bitAnd(i3, 3));
+                    if k0 == 0 && k1 == 1 && k2 == 2 && k3 == 3 {
+                        (#vCopy(d, pa), true, has_int(splats, pa))
+                    } else if k0 == 4 && k1 == 5 && k2 == 6 && k3 == 7 {
+                        (#vCopy(d, pb), true, has_int(splats, pb))
+                    } else { (#vShuffle(d, pa, pb, k0, k1, k2, k3), true, false) }
+                },
+                _ -> (#vShuffle(d, l, r, i0, i1, i2, i3), false, false),
+            }
+        } else { (#vShuffle(d, l, r, i0, i1, i2, i3), false, false) }
+    } else { (#vShuffle(d, l, r, i0, i1, i2, i3), false, false) }
+}
+
+struct Pass1State { out: [SimdF32x4Inst], splats: [int], nan_inf: [int], stats: SimdCanonStats }
+
+local p1_emit(st: Pass1State, ins: SimdF32x4Inst, stats: SimdCanonStats) -> Pass1State = st with {
+    out = st.out.push(ins),
+    stats = stats,
+};
+
+local step_pass1(st: Pass1State, ins: SimdF32x4Inst, allow_fast: bool) -> Pass1State = match ins {
+    #vBuild4(d, s0, s1, s2, s3) -> if s0 == s1 && s1 == s2 && s2 == s3 {
+        st with {
+            out = st.out.push(#vSplatScalar(d, s0)),
+            splats = st.splats.push(d),
+            stats = st.stats with { splats_folded = st.stats.splats_folded + 1 },
+        }
+    } else { st with { out = st.out.push(ins) } },
+    #vConst(d, b0, b1, b2, b3) -> {
+        has_ni = f32_bits_is_nan_or_inf(b0)
+            || f32_bits_is_nan_or_inf(b1)
+            || f32_bits_is_nan_or_inf(b2)
+            || f32_bits_is_nan_or_inf(b3);
+        ni2 = if has_ni { st.nan_inf.push(d) } else { st.nan_inf };
+        if b0 == b1 && b1 == b2 && b2 == b3 {
+            Pass1State(
+                out: st.out.push(#vSplatConst(d, b0)),
+                splats: st.splats.push(d),
+                nan_inf: ni2,
+                stats: st.stats with { splats_folded = st.stats.splats_folded + 1 },
+            )
+        } else { st with { out = st.out.push(ins), nan_inf = ni2 } }
+    },
+    #vSplatConst(d, b) -> st with {
+        out = st.out.push(ins),
+        splats = st.splats.push(d),
+        nan_inf = if f32_bits_is_nan_or_inf(b) { st.nan_inf.push(d) } else { st.nan_inf },
+    },
+    #vSplatScalar(d, _) -> st with { out = st.out.push(ins), splats = st.splats.push(d) },
+    #vShuffle(d, l, r, i0, i1, i2, i3) -> {
+        (new_ins, folded, is_sp) = fold_shuffle_inst(st.out, st.splats, d, l, r, i0, i1, i2, i3);
+        has_ni = (i0 < 4 || i1 < 4 || i2 < 4 || i3 < 4) && has_int(st.nan_inf, l)
+            || (i0 >= 4 || i1 >= 4 || i2 >= 4 || i3 >= 4) && has_int(st.nan_inf, r);
+        st with {
+            out = st.out.push(new_ins),
+            splats = if is_sp { st.splats.push(d) } else { st.splats },
+            nan_inf = if has_ni { st.nan_inf.push(d) } else { st.nan_inf },
+            stats = if folded { st.stats with { shuffles_folded = st.stats.shuffles_folded + 1 } } else {
+                st.stats
+            },
+        }
+    },
+    #vHAddStrict(d, v) -> if !allow_fast {
+        p1_emit(st, ins, st.stats with { rejected_hred_strict = st.stats.rejected_hred_strict + 1 })
+    } else if has_int(st.nan_inf, v) {
+        p1_emit(st, ins, st.stats with { rejected_nan_inf_hazard = st.stats.rejected_nan_inf_hazard + 1 })
+    } else {
+        p1_emit(st, #vHAddTree(d, v), st.stats with { hreds_reassociated = st.stats.hreds_reassociated + 1 })
+    },
+    #vCopy(d, s) -> st with {
+        out = st.out.push(ins),
+        splats = if has_int(st.splats, s) { st.splats.push(d) } else { st.splats },
+        nan_inf = if has_int(st.nan_inf, s) { st.nan_inf.push(d) } else { st.nan_inf },
+    },
+    _ -> st with { out = st.out.push(ins) },
+};
+
+local count_ssa_uses(insts: [SimdF32x4Inst], target: int) -> int = loop i {
+    initial .cnt = 0;
+    while i < insts.len;
+    uses = inst_uses(insts[i] else #outOfBounds -> #vBarrier(0));
+    add = loop j {
+        initial .c = 0;
+        while j < uses.len;
+        c' = if get_int(uses, j, -1) == target { c + 1 } else { c };
+    }.c;
+    cnt' = cnt + add;
+}.cnt;
+
+local has_barrier_between(insts: [SimdF32x4Inst], lo: int, hi: int) -> bool = loop i {
+    initial .found = false;
+    while i < hi && !found;
+    found' = i > lo && (insts[i] else #outOfBounds -> #vBarrier(0)) is #vBarrier;
+}.found;
+
+local find_mul_producer(insts: [SimdF32x4Inst], limit: int, target: int) -> (int, int, int) = loop i {
+    initial .res = (-1, -1, -1);
+    while i < limit && res[0] < 0;
+    res' = match insts[i] else #outOfBounds -> #vBarrier(0) {
+        #vMul(d, a, b) -> if d == target { (i, a, b) } else { (-1, -1, -1) },
+        _ -> (-1, -1, -1),
+    };
+}.res;
+
+struct FmaPassState { insts: [SimdF32x4Inst], dead_muls: [int], stats: SimdCanonStats }
+
+local fma_keep(s: FmaPassState, ins: SimdF32x4Inst, stats: SimdCanonStats) -> FmaPassState = s with {
+    insts = s.insts.push(ins),
+    stats = stats,
+};
+
+local step_fma_add(
+    mid: [SimdF32x4Inst],
+    nan_inf: [int],
+    allow_fast: bool,
+    s: FmaPassState,
+    i: int,
+    d: int,
+    x: int,
+    y: int,
+) -> FmaPassState {
+    ins = #vAdd(d, x, y);
+    m_x = find_mul_producer(mid, i, x);
+    m_y = if m_x[0] >= 0 { (-1, -1, -1) } else { find_mul_producer(mid, i, y) };
+    (m_idx, p_id, a_id, b_id, c_id) = if m_x[0] >= 0 { (m_x[0], x, m_x[1], m_x[2], y) } else if m_y[0] >= 0 {
+        (m_y[0], y, m_y[1], m_y[2], x)
+    } else { (-1, -1, -1, -1, -1) };
+    if m_idx < 0 { s with { insts = s.insts.push(ins) } } else if !allow_fast {
+        fma_keep(s, ins, s.stats with { rejected_contract_off = s.stats.rejected_contract_off + 1 })
+    } else if has_barrier_between(mid, m_idx, i) {
+        fma_keep(s, ins, s.stats with { rejected_barrier = s.stats.rejected_barrier + 1 })
+    } else if count_ssa_uses(mid, p_id) != 1 {
+        fma_keep(s, ins, s.stats with { rejected_multi_use = s.stats.rejected_multi_use + 1 })
+    } else if has_int(nan_inf, a_id) || has_int(nan_inf, b_id) || has_int(nan_inf, c_id) {
+        fma_keep(s, ins, s.stats with { rejected_nan_inf_hazard = s.stats.rejected_nan_inf_hazard + 1 })
+    } else {
+        FmaPassState(
+            insts: s.insts.push(#vFma(d, a_id, b_id, c_id)),
+            dead_muls: s.dead_muls.push(m_idx),
+            stats: s.stats with { fma_contracted = s.stats.fma_contracted + 1 },
+        )
+    }
+}
+
+local run_guarded_fma_pass(
+    mid: [SimdF32x4Inst],
+    nan_inf: [int],
+    allow_fast: bool,
+    init_stats: SimdCanonStats,
+) -> ([SimdF32x4Inst], SimdCanonStats) {
+    st = loop i {
+        initial .s = FmaPassState(insts: [], dead_muls: [], stats: init_stats);
+        while i < mid.len;
+        ins = mid[i] else #outOfBounds -> #vBarrier(0);
+        s' = match ins {
+            #vAdd(d, x, y) -> step_fma_add(mid, nan_inf, allow_fast, s, i, d, x, y),
+            _ -> s with { insts = s.insts.push(ins) },
+        };
+    }.s;
+    final_insts = loop i {
+        initial .acc: [SimdF32x4Inst] = [];
+        while i < st.insts.len;
+        ins = st.insts[i] else #outOfBounds -> #vBarrier(0);
+        acc' = if has_int(st.dead_muls, i) { acc } else { acc.push(ins) };
+    }.acc;
+    (final_insts, st.stats)
+}
+
+/// Runs splat/shuffle/horizontal-reduce & guarded FMA canonicalization on [blk].
+canonicalize_simd_f32x4(blk: SimdF32x4Block) -> SimdCanonResult {
+    z = simd_canon_stats_zero();
+    if blk.cryptosafe {
+        SimdCanonResult(block: blk, stats: z with { skipped_cryptosafe = 1 })
+    } else if !(verify_simd_f32x4_block(blk) is #ok) {
+        SimdCanonResult(block: blk, stats: z with { rejected_invalid = 1 })
+    } else {
+        allow_fast = fma_contraction_allowed(blk);
+        p1 = loop i {
+            initial .st = Pass1State(out: [], splats: [], nan_inf: [], stats: z);
+            while i < blk.insts.len;
+            st' = step_pass1(st, blk.insts[i] else #outOfBounds -> #vBarrier(0), allow_fast);
+        }.st;
+        (out_insts, st2) = run_guarded_fma_pass(p1.out, p1.nan_inf, allow_fast, p1.stats);
+        cand = blk with { insts = out_insts };
+        if verify_simd_f32x4_block(cand) is #ok { SimdCanonResult(block: cand, stats: st2) } else {
+            SimdCanonResult(block: blk, stats: st2 with { reverted_verify = 1 })
+        }
+    }
+}
+
+local f32_sgn(x: int) -> int = bitAnd(shr(x, 31), 1);
+
+local f32_exp(x: int) -> int = bitAnd(shr(x, 23), 255);
+
+local f32_sig(x: int) -> int = bitOr(bitAnd(x, 0x7FFFFF), 0x800000);
+
+local f32_pack(s: int, e: int, m: int) -> int = bitOr(shl(s, 31), bitOr(shl(e, 23), bitAnd(m, 0x7FFFFF)));
+
+local f32_mul_rne_norm(a: int, b: int) -> int {
+    prod = f32_sig(a) * f32_sig(b);
+    hi = prod >= shl(1, 47);
+    sh = if hi { 24 } else { 23 };
+    q = shr(prod, sh);
+    rem = bitAnd(prod, shl(1, sh) - 1);
+    half = shl(1, sh - 1);
+    q2 = if rem > half || rem == half && bitAnd(q, 1) == 1 { q + 1 } else { q };
+    ov = q2 >= shl(1, 24);
+    exp = f32_exp(a) + f32_exp(b) - 127 + if hi { 1 } else { 0 } + if ov { 1 } else { 0 };
+    f32_pack(if f32_sgn(a) == f32_sgn(b) { 0 } else { 1 }, exp, if ov { shr(q2, 1) } else { q2 })
+}
+
+local f32_add_rne_eqexp(a: int, b: int) -> int {
+    sa = f32_sgn(a);
+    sb = f32_sgn(b);
+    ma = f32_sig(a);
+    mb = f32_sig(b);
+    if sa != sb && ma == mb { F32_BITS_POS_ZERO } else if sa == sb {
+        f32_pack(sa, f32_exp(a) + 1, shr(ma + mb, 1))
+    } else { f32_pack(if ma > mb { sa } else { sb }, f32_exp(a), if ma > mb { ma - mb } else { mb - ma }) }
+}
+
+local f32_fma_rne_witness(a: int, b: int, c: int) -> int {
+    ep = f32_exp(a) + f32_exp(b) - 127;
+    prod = f32_sig(a) * f32_sig(b);
+    c_sh = shl(f32_sig(c), 23);
+    exact = if f32_sgn(a) == f32_sgn(b) { prod } else { 0 - prod }
+        + if f32_sgn(c) == 0 { c_sh } else { 0 - c_sh };
+    if exact == 0 { F32_BITS_POS_ZERO } else if f32_exp(c) != ep { F32_BITS_QNAN } else {
+        norm = loop {
+            initial .m = if exact < 0 { 0 - exact } else { exact };
+            initial .e = ep - 23;
+            while m < shl(1, 23);
+            m' = shl(m, 1);
+            e' = e - 1;
+        };
+        f32_pack(if exact < 0 { 1 } else { 0 }, norm.e, norm.m)
+    }
+}
+
+local lookup_val(ids: [int], vals: [int], target: int) -> int = loop i {
+    initial .res = F32_BITS_POS_ZERO;
+    while i < ids.len;
+    res' = if get_int(ids, i, -1) == target { get_int(vals, i, F32_BITS_POS_ZERO) } else { res };
+}.res;
+
+/// Evaluates the binary32 FMA double-rounding witness `(a * b) + c` vs `fma(a, b, c)` for lane 0 of [blk].
+eval_witness_lane0(blk: SimdF32x4Block) -> int = loop i {
+    initial .ids: [int] = [];
+    initial .vals: [int] = [];
+    initial .last = F32_BITS_POS_ZERO;
+    while i < blk.insts.len;
+    (d, v) = match blk.insts[i] else #outOfBounds -> #vBarrier(0) {
+        #vSplatConst(dst, b) -> (dst, b),
+        #vConst(dst, b0, _, _, _) -> (dst, b0),
+        #vCopy(dst, s) -> (dst, lookup_val(ids, vals, s)),
+        #vMul(dst, a, b) -> (dst, f32_mul_rne_norm(lookup_val(ids, vals, a), lookup_val(ids, vals, b))),
+        #vAdd(dst, a, b) -> (dst, f32_add_rne_eqexp(lookup_val(ids, vals, a), lookup_val(ids, vals, b))),
+        #vFma(dst, a, b, c) -> (
+            dst,
+            f32_fma_rne_witness(lookup_val(ids, vals, a), lookup_val(ids, vals, b), lookup_val(ids, vals, c)),
+        ),
+        _ -> (-1, last),
+    };
+    ids' = if d >= 0 { ids.push(d) } else { ids };
+    vals' = if d >= 0 { vals.push(v) } else { vals };
+    last' = if d >= 0 { v } else { last };
+}.last;

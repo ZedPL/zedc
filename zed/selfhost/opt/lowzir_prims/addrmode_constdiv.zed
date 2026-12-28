@@ -1,0 +1,490 @@
+//! Pure-Zed Low-ZIR address-mode folding (`[base + idx*scale + disp]`) & unsigned/signed constant-divisor
+//! magic-multiplier strength reduction pass (`PortCaps = []`).
+//!
+//! - Matches `[base + idx*scale + disp]` (`scale in {1, 2, 4, 8}`, signed `i32` displacement) on
+//!   `load_i64`/`store_i64`/`load_f64`/`store_f64`, rejecting `i32` overflow, invalid scales, & checked ops.
+//! - Synthesizes overflow-safe 64-bit unsigned/signed magic multipliers & pow2 shifts, rejecting `d == 0`,
+//!   `I64_MIN` negation, and 64-bit product overflows; skips `@cryptosafe` & fails closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_remap_inst};
+
+/// Numeric limits, addressing-mode limits, reject codes, and strength-reduction plan tags.
+AC_K = {
+    #i32_min -> -2147483648,
+    #i32_max -> 2147483647,
+    #i64_max -> 9223372036854775807,
+    #i62_max -> 4611686018427387903,
+    #max_shift -> 62,
+    #sign_shift -> 63,
+    #bits64 -> 64,
+    #scale_max_shift -> 3,
+    #max_chain_depth -> 8,
+    #rej_none -> 0,
+    #rej_ovf -> 1,
+    #rej_scale -> 2,
+    #rej_checked -> 3,
+    #plan_none -> 0,
+    #plan_div_one -> 1,
+    #plan_div_neg_one -> 2,
+    #plan_const_zero -> 3,
+    #plan_mod_self -> 4,
+    #plan_upow2 -> 5,
+    #plan_spow2 -> 6,
+    #plan_umagic -> 7,
+    #plan_smagic -> 8,
+};
+
+/// Decoded addressing mode `[base + idx*scale + disp]` (`idx >= 0` iff scaled index present).
+struct AddrMode { valid: bool, mem_inst: int, base: int, idx: int, scale: int, disp: int, addr_vreg: int }
+
+/// Closed integer interval `[lo, hi]` known for SSA value [vreg].
+struct DivBound { vreg: int, lo: int, hi: int }
+
+/// Exact 64-bit strength-reduction plan for `x div d` (`is_div = true`) or `x mod d`.
+struct MagicPlan {
+    kind: int,
+    is_div: bool,
+    pre_shr: int,
+    mult: int,
+    post_shr: int,
+    neg_div: bool,
+    divisor: int,
+}
+
+/// Summary counters returned by [optimize_addrmode_constdiv_fn].
+struct AddrConstDivStats {
+    addr_disp_folded: int,
+    addr_sib_matched: int,
+    addr_rejected_ovf: int,
+    addr_rejected_scale: int,
+    div_unsigned_magic: int,
+    div_signed_magic: int,
+    div_pow2_folded: int,
+    div_trivial_folded: int,
+    div_rejected_ovf: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Returns a zeroed [AddrConstDivStats] record.
+addr_constdiv_stats_zero() -> AddrConstDivStats = AddrConstDivStats(
+    addr_disp_folded: 0,
+    addr_sib_matched: 0,
+    addr_rejected_ovf: 0,
+    addr_rejected_scale: 0,
+    div_unsigned_magic: 0,
+    div_signed_magic: 0,
+    div_pow2_folded: 0,
+    div_trivial_folded: 0,
+    div_rejected_ovf: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+local mk_p(k: int, idv: bool, pre: int, m: int, post: int, nd: bool, d: int) -> MagicPlan = MagicPlan(
+    kind: k,
+    is_div: idv,
+    pre_shr: pre,
+    mult: m,
+    post_shr: post,
+    neg_div: nd,
+    divisor: d,
+);
+
+/// Returns an empty [MagicPlan] (`#plan_none`).
+magic_plan_none(d: int) -> MagicPlan = mk_p(AC_K[#plan_none], true, 0, 0, 0, false, d);
+
+/// Returns `true` iff [v] fits in signed 32-bit displacement `[-2^31, 2^31 - 1]`.
+ac_fits_i32(v: int) -> bool = v >= AC_K[#i32_min] && v <= AC_K[#i32_max];
+
+/// Returns `k in 0..=3` when [s] is a valid SIB scale (`1, 2, 4, 8`), else `-1`.
+ac_scale_shift(s: int) -> int = if s == 1 then 0 else if s == 2 then 1 else if s == 4 then 2 else if s
+    == 8 then 3 else -1;
+
+/// Factors positive `d = 2^k * d_odd` and returns `(k, d_odd)`.
+ac_factor_pow2(d: int) -> (int, int) = if d <= 0 { (0, d) } else {
+    r = loop {
+        initial .x = d;
+        initial .k = 0;
+        while k < AC_K[#max_shift] && bitAnd(x, 1) == 0;
+        (x', k') = (shr(x, 1), k + 1);
+    };
+    (r.k, r.x)
+};
+
+/// Returns `k in 1..=62` when `d == 2^k`, else `-1`.
+ac_pow2_shift(d: int) -> int {
+    (k, odd) = ac_factor_pow2(d);
+    if d >= 2 && odd == 1 then k else -1
+}
+
+local ushr64(x: int, s: int) -> int = if s <= 0 then x else bitAnd(shr(x, s), shr(AC_K[#i64_max], s - 1));
+
+local add_i32_step(cur: int, disp: int, delta: int, nxt: int) -> (int, int, int, bool) = if delta > 0
+    && disp > AC_K[#i64_max] - delta
+    || delta < 0 && disp < -AC_K[#i64_max] - 1 - delta
+    || !ac_fits_i32(disp + delta) { (cur, disp, AC_K[#rej_ovf], true) } else {
+    (nxt, disp + delta, AC_K[#rej_none], false)
+};
+
+local is_mem_op(op: int) -> bool = op == IR[#load_i64]
+    || op == IR[#store_i64]
+    || op == IR[#load_f64]
+    || op == IR[#store_f64];
+
+local const_of(f: IrFunc, v: int) -> (bool, int) = if v >= 0
+    && v < f.ops.len
+    && gi(f.ops, v, -1) == IR[#const_i64] { (true, gi(f.imm, v, 0)) } else { (false, 0) };
+
+local match_scaled_idx(f: IrFunc, v: int) -> (bool, int, int, int) {
+    (op, im, u0, u1) = (gi(f.ops, v, -1), gi(f.imm, v, 0), gi(f.a0, v, -1), gi(f.a1, v, -1));
+    if v < 0 || v >= f.ops.len || op != IR[#shl] && op != IR[#mul] {
+        (false, -1, 1, AC_K[#rej_none])
+    } else if im != 0 { (false, -1, 1, AC_K[#rej_checked]) } else if op == IR[#shl] {
+        (ok, k) = const_of(f, u1);
+        if ok && k >= 0 && k <= AC_K[#scale_max_shift] && u0 >= 0 && u0 < v {
+            (true, u0, shl(1, k), AC_K[#rej_none])
+        } else { (false, -1, 1, if ok then AC_K[#rej_scale] else AC_K[#rej_none]) }
+    } else {
+        (c1, s1) = const_of(f, u1);
+        (c0, s0) = const_of(f, u0);
+        if c1 && ac_scale_shift(s1) >= 0 && u0 >= 0 && u0 < v { (true, u0, s1, AC_K[#rej_none]) } else if c0
+            && ac_scale_shift(s0) >= 0
+            && u1 >= 0
+            && u1 < v { (true, u1, s0, AC_K[#rej_none]) } else {
+            (false, -1, 1, if c1 || c0 then AC_K[#rej_scale] else AC_K[#rej_none])
+        }
+    }
+}
+
+local peel_disp_chain(f: IrFunc, start_v: int, init_disp: int) -> (int, int, int, int) {
+    r = loop step {
+        initial .cur = start_v;
+        initial .disp = init_disp;
+        initial .cnt = 0;
+        initial .rej = AC_K[#rej_none];
+        initial .done = false;
+        while step < AC_K[#max_chain_depth] && !done;
+        (op, im, u0, u1) = (gi(f.ops, cur, -1), gi(f.imm, cur, 0), gi(f.a0, cur, -1), gi(f.a1, cur, -1));
+        (c1, k1) = const_of(f, u1);
+        (c0, k0) = const_of(f, u0);
+        (nc, nd, nr, dn) = if op != IR[#add] && op != IR[#sub] {
+            (cur, disp, AC_K[#rej_none], true)
+        } else if im != 0 { (cur, disp, AC_K[#rej_checked], true) } else if op == IR[#add]
+            && c1
+            && u0 >= 0
+            && u0 < cur { add_i32_step(cur, disp, k1, u0) } else if op == IR[#add]
+            && c0
+            && u1 >= 0
+            && u1 < cur { add_i32_step(cur, disp, k0, u1) } else if op == IR[#sub]
+            && c1
+            && u0 >= 0
+            && u0 < cur {
+            if k1 == -AC_K[#i64_max] - 1 then (cur, disp, AC_K[#rej_ovf], true) else add_i32_step(
+                cur,
+                disp,
+                -k1,
+                u0,
+            )
+        } else { (cur, disp, AC_K[#rej_none], true) };
+        (cur', disp', rej', done', cnt') = (nc, nd, nr, dn, if !dn then cnt + 1 else cnt);
+    };
+    (r.cur, r.disp, r.cnt, r.rej)
+}
+
+/// Matches `[base + idx*scale + disp]` for memory instruction [mem_i] in [f].
+match_addr_mode(f: IrFunc, mem_i: int) -> (AddrMode, int) {
+    (op, idisp, a0) = (gi(f.ops, mem_i, -1), gi(f.imm, mem_i, 0), gi(f.a0, mem_i, -1));
+    empty = AddrMode(valid: false, mem_inst: mem_i, base: a0, idx: -1, scale: 1, disp: idisp, addr_vreg: a0);
+    if !is_mem_op(op) || a0 < 0 || a0 >= mem_i || !ac_fits_i32(idisp) { (empty, AC_K[#rej_none]) } else {
+        (cur, d1, c1, rej1) = peel_disp_chain(f, a0, idisp);
+        plain = empty with { valid = c1 > 0, base = cur, disp = d1, addr_vreg = cur };
+        if rej1 != AC_K[#rej_none] { (empty, rej1) } else if gi(f.ops, cur, -1) != IR[#add] {
+            (plain, AC_K[#rej_none])
+        } else if gi(f.imm, cur, 0) != 0 { (empty, AC_K[#rej_checked]) } else {
+            (u0, u1) = (gi(f.a0, cur, -1), gi(f.a1, cur, -1));
+            (m1, ix1, sc1, r1) = match_scaled_idx(f, u1);
+            (m0, ix0, sc0, r0) = match_scaled_idx(f, u0);
+            (hit, bv, ix, sc) = if m1 && u0 >= 0 && u0 < cur { (true, u0, ix1, sc1) } else if m0
+                && u1 >= 0
+                && u1 < cur { (true, u1, ix0, sc0) } else { (false, -1, -1, 1) };
+            if hit {
+                (b2, d2, c2, rej2) = peel_disp_chain(f, bv, d1);
+                if rej2 != AC_K[#rej_none] { (empty, rej2) } else {
+                    av = if c2 == 0 then cur else a0;
+                    (
+                        empty with {
+                            valid = true,
+                            base = b2,
+                            idx = ix,
+                            scale = sc,
+                            disp = d2,
+                            addr_vreg = av,
+                        },
+                        AC_K[#rej_none],
+                    )
+                }
+            } else if r1 != AC_K[#rej_none] { (empty, r1) } else if r0 != AC_K[#rej_none] {
+                (empty, r0)
+            } else { (plain, AC_K[#rej_none]) }
+        }
+    }
+}
+
+/// Evaluates effective byte address `base_val + idx_val * scale + disp` for [am].
+eval_addr_mode(am: AddrMode, base_val: int, idx_val: int) -> int = base_val
+    + (if am.idx >= 0 then idx_val * am.scale else 0)
+    + am.disp;
+
+/// Collects all matched [AddrMode] descriptors across memory instructions in [f].
+analyze_addr_modes(f: IrFunc) -> [AddrMode] = loop i {
+    initial .out: [AddrMode] = [];
+    while i < f.ops.len;
+    (am, _) = match_addr_mode(f, i);
+    out' = if am.valid then out.push(am) else out;
+}.out;
+
+local search_magic_pair(d_pos: int, x_bound: int, prod_lim: int) -> (bool, int, int) = if d_pos < 3
+    || x_bound < 0 { (false, 0, 0) } else {
+    res = loop s {
+        initial .found = false;
+        initial .mult = 0;
+        initial .post_s = 0;
+        while s < AC_K[#max_shift] && !found;
+        (sh, p2) = (s + 1, shl(1, s + 1));
+        if p2 > d_pos {
+            m = (p2 - 1) div d_pos + 1;
+            if m > 0 && m <= AC_K[#i64_max] div d_pos {
+                eps = m * d_pos - p2;
+                if (eps == 0 || x_bound <= (p2 - 1) div eps) && (x_bound == 0 || x_bound <= prod_lim div m) {
+                    (found', mult', post_s') = (true, m, sh);
+                };
+            };
+        };
+    };
+    (res.found, res.mult, res.post_s)
+};
+
+/// Synthesizes an overflow-safe 64-bit unsigned/non-negative [MagicPlan] for `0 <= x <= xmax`, `d >= 1`.
+synth_unsigned_magic(d: int, xmax: int, is_div: bool) -> MagicPlan {
+    if d < 1 || xmax < 0 { magic_plan_none(d) } else if d == 1 {
+        mk_p(if is_div then AC_K[#plan_div_one] else AC_K[#plan_const_zero], is_div, 0, 0, 0, false, d)
+    } else if xmax < d {
+        mk_p(if is_div then AC_K[#plan_const_zero] else AC_K[#plan_mod_self], is_div, 0, 0, 0, false, d)
+    } else {
+        pk = ac_pow2_shift(d);
+        if pk >= 1 { mk_p(AC_K[#plan_upow2], is_div, 0, d - 1, pk, false, d) } else {
+            (pre_k, d_odd) = ac_factor_pow2(d);
+            (ok, m, sh) = search_magic_pair(
+                d_odd,
+                if pre_k > 0 then shr(xmax, pre_k) else xmax,
+                AC_K[#i64_max],
+            );
+            if ok then mk_p(AC_K[#plan_umagic], is_div, pre_k, m, sh, false, d) else magic_plan_none(d)
+        }
+    }
+}
+
+/// Synthesizes an overflow-safe 64-bit signed [MagicPlan] for `lo <= x <= hi` and non-zero `d`.
+synth_signed_magic(d: int, lo: int, hi: int, is_div: bool) -> MagicPlan {
+    if d == 0 || lo > hi || d < -AC_K[#i64_max] || lo < -AC_K[#i64_max] { magic_plan_none(d) } else if lo >= 0
+        && d > 0 { synth_unsigned_magic(d, hi, is_div) } else if d == 1 {
+        mk_p(if is_div then AC_K[#plan_div_one] else AC_K[#plan_const_zero], is_div, 0, 0, 0, false, d)
+    } else if d == -1 {
+        mk_p(if is_div then AC_K[#plan_div_neg_one] else AC_K[#plan_const_zero], is_div, 0, 0, 0, true, d)
+    } else {
+        (neg_div, d_abs, abs_max) = (d < 0, if d < 0 then -d else d, max(abs(lo), abs(hi)));
+        pk = ac_pow2_shift(d_abs);
+        if pk >= 1 {
+            if abs_max > AC_K[#i64_max] - (d_abs - 1) then magic_plan_none(d) else mk_p(
+                AC_K[#plan_spow2],
+                is_div,
+                0,
+                AC_K[#bits64] - pk,
+                pk,
+                neg_div,
+                d,
+            )
+        } else {
+            (ok, m, sh) = search_magic_pair(d_abs, abs_max, AC_K[#i62_max]);
+            if ok then mk_p(AC_K[#plan_smagic], is_div, 0, m, sh, neg_div, d) else magic_plan_none(d)
+        }
+    }
+}
+
+/// Evaluates [p] on concrete 64-bit input [x] using the exact strength-reduced shift/mul sequence.
+eval_magic_plan(p: MagicPlan, x: int) -> int {
+    k = p.kind;
+    if k == AC_K[#plan_div_one] || k == AC_K[#plan_mod_self] { x } else if k == AC_K[#plan_div_neg_one] {
+        -x
+    } else if k == AC_K[#plan_const_zero] { 0 } else if k == AC_K[#plan_upow2] {
+        if p.is_div then ushr64(x, p.post_shr) else bitAnd(x, p.mult)
+    } else if k == AC_K[#plan_spow2] {
+        q0 = shr(x + ushr64(shr(x, AC_K[#sign_shift]), p.mult), p.post_shr);
+        if p.is_div then if p.neg_div then -q0 else q0 else x - shl(q0, p.post_shr)
+    } else if k == AC_K[#plan_umagic] {
+        q = ushr64((if p.pre_shr > 0 then ushr64(x, p.pre_shr) else x) * p.mult, p.post_shr);
+        if p.is_div then q else x - q * p.divisor
+    } else if k == AC_K[#plan_smagic] {
+        q0 = shr(x * p.mult, p.post_shr) + ushr64(x, AC_K[#sign_shift]);
+        q = if p.neg_div then -q0 else q0;
+        if p.is_div then q else x - q * p.divisor
+    } else { 0 }
+}
+
+local push_op(a: IrFunc, op: int, u0: int, u1: int, im: int) -> IrFunc = a with {
+    ops = a.ops.push(op),
+    types = a.types.push(TY[#i64]),
+    a0 = a.a0.push(u0),
+    a1 = a.a1.push(u1),
+    a2 = a.a2.push(0),
+    imm = a.imm.push(im),
+    secret = a.secret.push(0),
+};
+
+local emit_cbin(a: IrFunc, op: int, x: int, cval: int) -> (IrFunc, int) = (
+    push_op(push_op(a, IR[#const_i64], 0, 0, cval), op, x, a.ops.len, 0),
+    a.ops.len + 1,
+);
+
+local lookup_bound(f: IrFunc, bounds: [DivBound], v: int) -> (bool, int, int) {
+    hit = loop i {
+        initial .ok = false;
+        initial .lo = 0;
+        initial .hi = 0;
+        while i < bounds.len && !ok;
+        b = bounds[i] else #outOfBounds -> DivBound(vreg: -1, lo: 0, hi: 0);
+        if b.vreg == v {
+            (ok', lo', hi') = (true, b.lo, b.hi);
+        };
+    };
+    (op, im) = (gi(f.ops, v, -1), gi(f.imm, v, 0));
+    if hit.ok { (true, hit.lo, hit.hi) } else if op == IR[#const_i64] { (true, im, im) } else if op
+        == IR[#and]
+        && im == 0 {
+        (c1, m1) = const_of(f, gi(f.a1, v, -1));
+        (c0, m0) = const_of(f, gi(f.a0, v, -1));
+        if c1 && m1 >= 0 then (true, 0, m1) else if c0 && m0 >= 0 then (true, 0, m0) else (false, 0, 0)
+    } else if op == IR[#shr] && im == 0 {
+        (c1, sh) = const_of(f, gi(f.a1, v, -1));
+        if c1 && sh >= 1 && sh <= AC_K[#max_shift] then (true, 0, shr(AC_K[#i64_max], sh - 1)) else (
+            false,
+            0,
+            0,
+        )
+    } else { (false, 0, 0) }
+}
+
+local emit_plan_ir(a0: IrFunc, x: int, p: MagicPlan) -> (IrFunc, int) {
+    k = p.kind;
+    if k == AC_K[#plan_div_one] || k == AC_K[#plan_mod_self] { (a0, x) } else if k
+        == AC_K[#plan_div_neg_one] { (push_op(a0, IR[#neg], x, 0, 0), a0.ops.len) } else if k
+        == AC_K[#plan_const_zero] { (push_op(a0, IR[#const_i64], 0, 0, 0), a0.ops.len) } else if k
+        == AC_K[#plan_upow2] {
+        if p.is_div then emit_cbin(a0, IR[#shr], x, p.post_shr) else emit_cbin(a0, IR[#and], x, p.mult)
+    } else if k == AC_K[#plan_spow2] {
+        (a1, sgn) = emit_cbin(a0, IR[#sar], x, AC_K[#sign_shift]);
+        (a2, bias) = emit_cbin(a1, IR[#shr], sgn, p.mult);
+        (a3, q0) = emit_cbin(push_op(a2, IR[#add], x, bias, 0), IR[#sar], a2.ops.len, p.post_shr);
+        if p.is_div { if p.neg_div then (push_op(a3, IR[#neg], q0, 0, 0), a3.ops.len) else (a3, q0) } else {
+            (a4, qd) = emit_cbin(a3, IR[#shl], q0, p.post_shr);
+            (push_op(a4, IR[#sub], x, qd, 0), a4.ops.len)
+        }
+    } else if k == AC_K[#plan_umagic] {
+        (a1, xs) = if p.pre_shr > 0 then emit_cbin(a0, IR[#shr], x, p.pre_shr) else (a0, x);
+        (a2, pr) = emit_cbin(a1, IR[#mul], xs, p.mult);
+        (a3, q) = emit_cbin(a2, IR[#shr], pr, p.post_shr);
+        if p.is_div { (a3, q) } else {
+            (a4, qd) = emit_cbin(a3, IR[#mul], q, p.divisor);
+            (push_op(a4, IR[#sub], x, qd, 0), a4.ops.len)
+        }
+    } else {
+        (a1, pr) = emit_cbin(a0, IR[#mul], x, p.mult);
+        (a2, hi) = emit_cbin(a1, IR[#sar], pr, p.post_shr);
+        (a3, sg) = emit_cbin(a2, IR[#shr], x, AC_K[#sign_shift]);
+        (q0, a4) = (a3.ops.len, push_op(a3, IR[#add], hi, sg, 0));
+        (a5, q) = if p.neg_div then (push_op(a4, IR[#neg], q0, 0, 0), a4.ops.len) else (a4, q0);
+        if p.is_div { (a5, q) } else {
+            (a6, qd) = emit_cbin(a5, IR[#mul], q, p.divisor);
+            (push_op(a6, IR[#sub], x, qd, 0), a6.ops.len)
+        }
+    }
+}
+
+local bump_div_stats(st: AddrConstDivStats, k: int) -> AddrConstDivStats = if k == AC_K[#plan_umagic] {
+    st with { div_unsigned_magic = st.div_unsigned_magic + 1 }
+} else if k == AC_K[#plan_smagic] { st with { div_signed_magic = st.div_signed_magic + 1 } } else if k
+    == AC_K[#plan_upow2]
+    || k == AC_K[#plan_spow2] { st with { div_pow2_folded = st.div_pow2_folded + 1 } } else {
+    st with { div_trivial_folded = st.div_trivial_folded + 1 }
+};
+
+local rewrite_inst(f: IrFunc, bounds: [DivBound], idx: int, a: IrFunc, vmap: [int], s: AddrConstDivStats) -> (
+    IrFunc,
+    [int],
+    AddrConstDivStats,
+) {
+    (op, im, nid) = (gi(f.ops, idx, -1), gi(f.imm, idx, 0), a.ops.len);
+    keep = ir_remap_inst(f, idx, vmap, 0, f.num_blocks, false, a);
+    if is_mem_op(op) {
+        (am, rej) = match_addr_mode(f, idx);
+        s1 = if rej == AC_K[#rej_ovf] { s with { addr_rejected_ovf = s.addr_rejected_ovf + 1 } } else if rej
+            == AC_K[#rej_scale] { s with { addr_rejected_scale = s.addr_rejected_scale + 1 } } else { s };
+        if am.valid && am.idx < 0 {
+            a2 = keep with { a0 = si(keep.a0, nid, gi(vmap, am.base, 0)), imm = si(keep.imm, nid, am.disp) };
+            (a2, si(vmap, idx, nid), s1 with { addr_disp_folded = s1.addr_disp_folded + 1 })
+        } else if am.valid {
+            s2 = s1 with { addr_sib_matched = s1.addr_sib_matched + 1 };
+            if am.addr_vreg != gi(f.a0, idx, -1) && am.disp != im {
+                a2 = keep with {
+                    a0 = si(keep.a0, nid, gi(vmap, am.addr_vreg, 0)),
+                    imm = si(keep.imm, nid, am.disp),
+                };
+                (a2, si(vmap, idx, nid), s2 with { addr_disp_folded = s2.addr_disp_folded + 1 })
+            } else { (keep, si(vmap, idx, nid), s2) }
+        } else { (keep, si(vmap, idx, nid), s1) }
+    } else if (op == IR[#div] || op == IR[#mod]) && gi(f.types, idx, 0) == TY[#i64] && im == 0 {
+        (u0, u1) = (gi(f.a0, idx, -1), gi(f.a1, idx, -1));
+        (c_ok, d) = const_of(f, u1);
+        if c_ok {
+            (b_ok, lo, hi) = lookup_bound(f, bounds, u0);
+            p = if b_ok then synth_signed_magic(d, lo, hi, op == IR[#div]) else magic_plan_none(d);
+            if p.kind != AC_K[#plan_none] {
+                (a2, rv) = emit_plan_ir(a, gi(vmap, u0, 0), p);
+                (a2, si(vmap, idx, rv), bump_div_stats(s, p.kind))
+            } else { (keep, si(vmap, idx, nid), s with { div_rejected_ovf = s.div_rejected_ovf + 1 }) }
+        } else { (keep, si(vmap, idx, nid), s) }
+    } else { (keep, si(vmap, idx, nid), s) }
+}
+
+/// Runs Low-ZIR address-mode folding and unsigned/signed constant-divisor magic-multiplier strength reduction
+/// on [f], failing closed via `ir_validate` and skipping `@cryptosafe`.
+optimize_addrmode_constdiv_fn(f: IrFunc, bounds: [DivBound]) -> (IrFunc, AddrConstDivStats) {
+    zst = addr_constdiv_stats_zero();
+    if f.cryptosafe { (f, zst with { fns_skipped_cryptosafe = 1 }) } else {
+        r = loop b {
+            initial .acc = ir_empty_like(f);
+            initial .vm = fill_ints(f.ops.len, -1);
+            initial .st = zst;
+            while b < f.num_blocks;
+            (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+            blk = loop k {
+                initial .a = acc;
+                initial .vmap = vm;
+                initial .s = st;
+                while k < bl;
+                (a', vmap', s') = rewrite_inst(f, bounds, bs + k, a, vmap, s);
+            };
+            acc' = blk.a with {
+                num_blocks = blk.a.num_blocks + 1,
+                block_start = blk.a.block_start.push(ns),
+                block_len = blk.a.block_len.push(blk.a.ops.len - ns),
+            };
+            (vm', st') = (blk.vmap, blk.s);
+        };
+        if ir_validate(r.acc) is [int] then (r.acc, r.st) else (f, zst)
+    }
+}

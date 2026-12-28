@@ -1,0 +1,497 @@
+//! Low-ZIR cold failure-path & bounds-trap outlining pass (`PortCaps = []`). Splits cold trap blocks out of
+//! hot loops to the function tail, tail-merges identical closed failure stubs, skips `@cryptosafe` functions
+//! verbatim, and gates every rewrite fail-closed on `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_cfg_preds.{build_cfg_preds, cfg_collect_loop_body};
+
+/// Symbolic constants for cold-call flag (`IR_COLD_CALL = 5`) and FNV-1a atom hashing.
+local CTO_K = { #cold_flag -> 5, #basis -> 2166136261, #prime -> 16777619, #mask31 -> 2147483647 };
+
+/// Summary metrics returned by [outline_cold_traps_fn] and [outline_cold_traps_workspace].
+struct ColdTrapOutlineStats {
+    fns_transformed: int,
+    cold_traps_found: int,
+    traps_outlined_from_loops: int,
+    stubs_tail_merged: int,
+    insts_saved: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Returns a zeroed [ColdTrapOutlineStats] record.
+cold_trap_outline_stats_zero() -> ColdTrapOutlineStats = ColdTrapOutlineStats(
+    fns_transformed: 0,
+    cold_traps_found: 0,
+    traps_outlined_from_loops: 0,
+    stubs_tail_merged: 0,
+    insts_saved: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+/// Computes the deterministic 31-bit FNV-1a atom tag ID matching `stage1_driver.s1_types.atom_tag_id`.
+cold_trap_atom_tag(name: Utf8String) -> int {
+    h = loop i {
+        initial .acc = CTO_K[#basis];
+        while i < name.byte_len;
+        b = name.byte_at(i) else #outOfBounds -> @sentinel 0;
+        acc' = bitAnd(bitXor(acc, b) * CTO_K[#prime], CTO_K[#mask31]);
+    }.acc;
+    if h == 0 then 1 else h
+}
+
+local is_trap_sym(nm: Utf8String) -> bool = nm.starts_with("s1_trap")
+    || nm.starts_with("s1_panic")
+    || nm.starts_with("s1_oob")
+    || nm.starts_with("s1_bounds")
+    || nm.starts_with("s1_div_zero")
+    || nm.starts_with("s1_fail");
+
+local extract_succs(f: IrFunc) -> ([int], [int]) {
+    (nb, n) = (f.num_blocks, f.ops.len);
+    st = loop b {
+        initial .s0 = fill_ints(nb, -1);
+        initial .s1 = fill_ints(nb, -1);
+        while b < nb;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        ti = if bl > 0 && bs >= 0 && bs + bl <= n then bs + bl - 1 else -1;
+        op = if ti >= 0 then gi(f.ops, ti, -1) else -1;
+        if op == IR[#jmp] {
+            t = gi(f.a0, ti, -1);
+            s0' = if t >= 0 && t < nb then si(s0, b, t) else s0;
+        } else if op == IR[#br_if] {
+            (t0, t1) = (gi(f.a1, ti, -1), gi(f.a2, ti, -1));
+            s0' = if t0 >= 0 && t0 < nb then si(s0, b, t0) else s0;
+            s1' = if t1 >= 0 && t1 < nb && t1 != t0 then si(s1, b, t1) else s1;
+        };
+    };
+    (st.s0, st.s1)
+}
+
+local analyze_loops(f: IrFunc, s0: [int], s1: [int], dom: DomTree) -> ([int], [int]) {
+    (nb, cp) = (f.num_blocks, build_cfg_preds(f));
+    hdrs = loop u {
+        initial .ih = fill_ints(nb, 0);
+        initial .bt = fill_ints(nb + 1, -1);
+        while u < nb;
+        (t0, t1) = (gi(s0, u, -1), gi(s1, u, -1));
+        (ih1, bt1) = if t0 >= 0 && ir_dom_dominates(dom, t0, u) {
+            (si(ih, t0, 1), si(bt, gi(dom.tin, t0, 0), t0))
+        } else { (ih, bt) };
+        (ih', bt') = if t1 >= 0 && ir_dom_dominates(dom, t1, u) {
+            (si(ih1, t1, 1), si(bt1, gi(dom.tin, t1, 0), t1))
+        } else { (ih1, bt1) };
+    };
+    ihdr = loop k {
+        initial .ih = fill_ints(nb, -1);
+        while k < nb;
+        h = gi(hdrs.bt, k + 1, -1);
+        if h >= 0 {
+            (lo, hi) = (gi(cp.off, h, 0), gi(cp.off, h + 1, 0));
+            lats = loop j {
+                initial .ls: [int] = [];
+                while lo + j < hi;
+                pr = gi(cp.preds, lo + j, -1);
+                ls' = if pr >= 0 && ir_dom_dominates(dom, h, pr) then ls.push(pr) else ls;
+            }.ls;
+            in_lp = cfg_collect_loop_body(cp, nb, h, lats);
+            ih' = for b in 0..<nb { if gi(in_lp, b, 0) == 1 then h else gi(ih, b, -1) };
+        };
+    }.ih;
+    (hdrs.ih, ihdr)
+}
+
+local is_err_atom(f: IrFunc, v: int, tags: [int]) -> bool = v >= 0
+    && v < f.ops.len
+    && gi(f.ops, v, -1) == IR[#const_i64]
+    && tags.contains(gi(f.imm, v, 0));
+
+local is_term_trap(f: IrFunc, fc: int, ex: [Utf8String], tags: [int], b: int) -> bool {
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    top = if bs >= 0 && bl > 0 && bs + bl <= f.ops.len then gi(f.ops, bs + bl - 1, -1) else -1;
+    (top == IR[#ret] || top == IR[#ret_word] || top == IR[#tail_call])
+        && loop k {
+            initial .found = false;
+            while k < bl && !found;
+            idx = bs + k;
+            (op, im, sym) = (gi(f.ops, idx, -1), gi(f.imm, idx, 0), gi(f.a0, idx, -1));
+            nm = ex[sym - fc] else #outOfBounds -> @sentinel "";
+            c_t = ir_is_call(op) && im == CTO_K[#cold_flag]
+                || (op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call])
+                    && sym >= fc
+                    && is_trap_sym(nm);
+            r_t = op == IR[#ret] && is_err_atom(f, sym, tags)
+                || op == IR[#ret_word]
+                    && (is_err_atom(f, sym, tags) || is_err_atom(f, gi(f.a1, idx, -1), tags));
+            found' = c_t || r_t;
+        }.found
+}
+
+local classify_cold(f: IrFunc, fc: int, ex: [Utf8String], s0: [int], s1: [int], ih: [int]) -> [int] {
+    nb = f.num_blocks;
+    tags = for nm in [
+        "outOfBounds",
+        "notFound",
+        "divByZero",
+        "notFinite",
+        "overflow",
+        "underflow",
+        "invalidArg",
+    ] { cold_trap_atom_tag(nm) };
+    base = for b in 0..<nb {
+        if b > 0 && gi(ih, b, 0) == 0 && is_term_trap(f, fc, ex, tags, b) then 1 else 0
+    };
+    loop rd {
+        initial .c = base;
+        initial .chg = true;
+        while rd < 6 && chg;
+        st = loop b {
+            initial .cc = c;
+            initial .did = false;
+            while b < nb;
+            (t0, t1) = (gi(s0, b, -1), gi(s1, b, -1));
+            c_ok = b > 0 && gi(ih, b, 0) == 0 && gi(cc, b, 0) == 0 && t0 >= 0;
+            if c_ok && gi(cc, t0, 0) == 1 && (t1 < 0 || gi(cc, t1, 0) == 1) {
+                (cc', did') = (si(cc, b, 1), true);
+            };
+        };
+        (c', chg') = (st.cc, st.did);
+    }.c
+}
+
+local opnd_ok(vblk: [int], bs: int, be: int, u: int) -> bool = u >= bs && u < be
+    || u >= 0 && gi(vblk, u, -1) == 0;
+
+local norm_opnd(u: int, bs: int, be: int) -> int = if u >= bs && u < be then u - bs else -(u + 1);
+
+local stub_is_mergeable(f: IrFunc, vblk: [int], b: int) -> bool {
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    be = bs + bl;
+    top = if bs >= 0 && bl > 0 && be <= f.ops.len then gi(f.ops, be - 1, -1) else -1;
+    b > 0
+        && (top == IR[#ret] || top == IR[#ret_word] || top == IR[#tail_call])
+        && loop k {
+            initial .ok = true;
+            while k < bl && ok;
+            idx = bs + k;
+            (op, u0) = (gi(f.ops, idx, -1), gi(f.a0, idx, 0));
+            (u1, u2) = (gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+            ca_ok = !ir_uses_call_args(op)
+                || loop j {
+                    initial .cok = true;
+                    while j < u2 && cok;
+                    cok' = opnd_ok(vblk, bs, be, gi(f.call_args, u1 + j, -1));
+                }.cok;
+            ok' = op != IR[#block_param]
+                && (!ir_uses_a0(op) || opnd_ok(vblk, bs, be, u0))
+                && (!ir_uses_a1(op) || opnd_ok(vblk, bs, be, u1))
+                && (!ir_uses_a2(op) || opnd_ok(vblk, bs, be, u2))
+                && ca_ok;
+        }.ok
+}
+
+local insts_eq_stub(f: IrFunc, i1: int, bs1: int, be1: int, i2: int, bs2: int, be2: int) -> bool {
+    (op1, u0a, u1a, u2a) = (gi(f.ops, i1, -1), gi(f.a0, i1, 0), gi(f.a1, i1, 0), gi(f.a2, i1, 0));
+    (op2, u0b, u1b, u2b) = (gi(f.ops, i2, -1), gi(f.a0, i2, 0), gi(f.a1, i2, 0), gi(f.a2, i2, 0));
+    e0 = if ir_uses_a0(op1) then norm_opnd(u0a, bs1, be1) == norm_opnd(u0b, bs2, be2) else u0a == u0b;
+    e1 = if ir_uses_a1(op1) { norm_opnd(u1a, bs1, be1) == norm_opnd(u1b, bs2, be2) } else {
+        ir_uses_call_args(op1) || u1a == u1b
+    };
+    e2 = if ir_uses_a2(op1) then norm_opnd(u2a, bs1, be1) == norm_opnd(u2b, bs2, be2) else u2a == u2b;
+    eca = !ir_uses_call_args(op1)
+        || u2a == u2b
+            && loop j {
+                initial .cok = true;
+                while j < u2a && cok;
+                a = norm_opnd(gi(f.call_args, u1a + j, -1), bs1, be1);
+                cok' = a == norm_opnd(gi(f.call_args, u1b + j, -1), bs2, be2);
+            }.cok;
+    op1 == op2
+        && gi(f.types, i1, -1) == gi(f.types, i2, -1)
+        && gi(f.imm, i1, 0) == gi(f.imm, i2, 0)
+        && gi(f.secret, i1, 0) == gi(f.secret, i2, 0)
+        && e0
+        && e1
+        && e2
+        && eca
+}
+
+local stubs_equal(f: IrFunc, b1: int, b2: int) -> bool {
+    (bs1, bl1) = (gi(f.block_start, b1, 0), gi(f.block_len, b1, 0));
+    (bs2, bl2) = (gi(f.block_start, b2, 0), gi(f.block_len, b2, 0));
+    bl1 == bl2
+        && loop k {
+            initial .eq = true;
+            while k < bl1 && eq;
+            eq' = insts_eq_stub(f, bs1 + k, bs1, bs1 + bl1, bs2 + k, bs2, bs2 + bl2);
+        }.eq
+}
+
+local compute_tail_merge_map(f: IrFunc, dom: DomTree, vblk: [int], cold: [int]) -> ([int], int) {
+    nb = f.num_blocks;
+    mrg = for b in 0..<nb {
+        if gi(cold, b, 0) == 1 && gi(dom.tin, b, 0) > 0 && stub_is_mergeable(f, vblk, b) then 1 else 0
+    };
+    res = loop b {
+        initial .canon = for i in 0..<nb { i };
+        initial .merged = 0;
+        while b < nb;
+        if gi(mrg, b, 0) == 1 {
+            hit = loop p {
+                initial .found = -1;
+                while p < b && found < 0;
+                if gi(mrg, p, 0) == 1 && gi(canon, p, p) == p && stubs_equal(f, p, b) {
+                    found' = p;
+                };
+            }.found;
+            if hit >= 0 {
+                (canon', merged') = (si(canon, b, hit), merged + 1);
+            };
+        };
+    };
+    (res.canon, res.merged)
+}
+
+local blk_rank(b: int, last: int, cold: [int], ihdr: [int], s0: [int], s1: [int]) -> int {
+    lh = gi(ihdr, last, -1);
+    nl = if lh >= 0 && gi(ihdr, b, -1) == lh then 0 else 1;
+    fl = if b == gi(s0, last, -1) then 0 else if b == gi(s1, last, -1) then 1 else 2;
+    (gi(cold, b, 0) * 2 + nl) * 3 + fl
+}
+
+local adj_fwd(indeg: [int], dom: DomTree, u: int, t0: int, t1: int, delta: int) -> [int] {
+    d1 = if t0 >= 0 && !ir_dom_dominates(dom, t0, u) then si(indeg, t0, gi(indeg, t0, 0) + delta) else indeg;
+    if t1 >= 0 && t1 != t0 && !ir_dom_dominates(dom, t1, u) { si(d1, t1, gi(d1, t1, 0) + delta) } else { d1 }
+}
+
+local compute_order(nb: int, s0: [int], s1: [int], dom: DomTree, cold: [int], ih: [int], lv: [int]) -> (
+    [int],
+    int,
+) {
+    st0 = loop u {
+        initial .d = fill_ints(nb, 0);
+        initial .cnt = 0;
+        while u < nb;
+        if gi(lv, u, 0) == 1 {
+            (d', cnt') = (adj_fwd(d, dom, u, gi(s0, u, -1), gi(s1, u, -1), 1), cnt + 1);
+        };
+    };
+    ord = loop step {
+        initial .order = [0];
+        initial .placed = si(fill_ints(nb, 0), 0, 1);
+        initial .indeg = adj_fwd(st0.d, dom, 0, gi(s0, 0, -1), gi(s1, 0, -1), -1);
+        initial .last = 0;
+        while step + 1 < st0.cnt;
+        pick = loop b {
+            initial .best = -1;
+            initial .br = 99;
+            while b < nb;
+            if gi(lv, b, 0) == 1 && gi(placed, b, 1) == 0 && gi(indeg, b, 1) == 0 {
+                r = blk_rank(b, last, cold, ih, s0, s1);
+                if best < 0 || r < br {
+                    (best', br') = (b, r);
+                };
+            };
+        };
+        if pick.best >= 0 {
+            nxt = pick.best;
+            (order', placed') = (order.push(nxt), si(placed, nxt, 1));
+            (indeg', last') = (adj_fwd(indeg, dom, nxt, gi(s0, nxt, -1), gi(s1, nxt, -1), -1), nxt);
+        };
+    }.order;
+    (ord, st0.cnt)
+}
+
+local map_slice(dst: [int], src: [int], vm: [int], s: int, l: int) -> [int] = loop k {
+    initial .o = dst;
+    while k < l;
+    o' = o.push(gi(vm, gi(src, s + k, -1), -1));
+}.o;
+
+local push_remapped_inst(f: IrFunc, vm: [int], bm: [int], canon: [int], acc: IrFunc, idx: int) -> IrFunc {
+    (op, u0, u1, u2) = (gi(f.ops, idx, 0), gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+    a0m = if ir_uses_a0(op) then gi(vm, u0, -1) else u0;
+    n0 = if op == IR[#jmp] then gi(bm, gi(canon, u0, u0), -1) else a0m;
+    n1 = if op == IR[#jmp] { if u2 > 0 then acc.phi_dsts.len else 0 } else if op == IR[#br_if] {
+        gi(bm, gi(canon, u1, u1), -1)
+    } else if ir_uses_call_args(op) { if u2 > 0 then acc.call_args.len else 0 } else if ir_uses_a1(op) {
+        gi(vm, u1, -1)
+    } else { u1 };
+    n2 = if op == IR[#br_if] { gi(bm, gi(canon, u2, u2), -1) } else if ir_uses_a2(op) {
+        gi(vm, u2, -1)
+    } else { u2 };
+    ca = if ir_uses_call_args(op) then map_slice(acc.call_args, f.call_args, vm, u1, u2) else acc.call_args;
+    pd = if op == IR[#jmp] then map_slice(acc.phi_dsts, f.phi_dsts, vm, u1, u2) else acc.phi_dsts;
+    ps = if op == IR[#jmp] then map_slice(acc.phi_srcs, f.phi_srcs, vm, u1, u2) else acc.phi_srcs;
+    a1 = acc with {
+        ops = acc.ops.push(op),
+        types = acc.types.push(gi(f.types, idx, 0)),
+        a0 = acc.a0.push(n0),
+    };
+    a2 = a1 with { a1 = a1.a1.push(n1), a2 = a1.a2.push(n2), imm = a1.imm.push(gi(f.imm, idx, 0)) };
+    a2 with { secret = a2.secret.push(gi(f.secret, idx, 0)), call_args = ca, phi_dsts = pd, phi_srcs = ps }
+}
+
+local rebuild_ir(f: IrFunc, order: [int], canon: [int]) -> (IrFunc, [int]) {
+    (n, nb, out_nb, z) = (f.ops.len, f.num_blocks, order.len, fill_ints(0, 0));
+    maps = loop nb_i {
+        initial .vm = fill_ints(n, -1);
+        initial .bm = fill_ints(nb, -1);
+        initial .nv = 0;
+        while nb_i < out_nb;
+        ob = gi(order, nb_i, 0);
+        (bs, bl) = (gi(f.block_start, ob, 0), gi(f.block_len, ob, 0));
+        st = loop k {
+            initial .vv = vm;
+            initial .cc = nv;
+            while k < bl;
+            (vv', cc') = (si(vv, bs + k, cc), cc + 1);
+        };
+        (vm', bm', nv') = (st.vv, si(bm, ob, nb_i), st.cc);
+    };
+    f0 = f with { num_blocks = 0, block_start = z, block_len = z, ops = z, types = z, a0 = z, a1 = z } with {
+        a2 = z,
+        imm = z,
+        secret = z,
+        call_args = z,
+        phi_dsts = z,
+        phi_srcs = z,
+    };
+    out_fn = loop nb_i {
+        initial .acc = f0;
+        while nb_i < out_nb;
+        ob = gi(order, nb_i, 0);
+        (bs, bl) = (gi(f.block_start, ob, 0), gi(f.block_len, ob, 0));
+        ns = acc.ops.len;
+        acc2 = loop k {
+            initial .ia = acc;
+            while k < bl;
+            ia' = push_remapped_inst(f, maps.vm, maps.bm, canon, ia, bs + k);
+        }.ia;
+        acc' = acc2 with {
+            num_blocks = acc2.num_blocks + 1,
+            block_start = acc2.block_start.push(ns),
+            block_len = acc2.block_len.push(bl),
+        };
+    }.acc;
+    (out_fn, maps.bm)
+}
+
+local build_stats(
+    nb: int,
+    cold: [int],
+    ih: [int],
+    bm: [int],
+    merged: int,
+    saved: int,
+) -> ColdTrapOutlineStats {
+    sp = loop b {
+        initial .lo = nb;
+        initial .hi = -1;
+        while b < nb;
+        if gi(ih, b, -1) >= 0 {
+            (lo', hi') = (if b < lo then b else lo, if b > hi then b else hi);
+        };
+    };
+    cnt = loop b {
+        initial .cf = 0;
+        initial .ol = 0;
+        while b < nb;
+        if gi(cold, b, 0) == 1 {
+            cf' = cf + 1;
+            nb_i = gi(bm, b, -1);
+            if sp.hi >= 0 && b > sp.lo && b < sp.hi && (nb_i < 0 || nb_i > b) {
+                ol' = ol + 1;
+            };
+        };
+    };
+    cold_trap_outline_stats_zero() with {
+        fns_transformed = 1,
+        cold_traps_found = cnt.cf,
+        traps_outlined_from_loops = cnt.ol,
+        stubs_tail_merged = merged,
+        insts_saved = saved,
+    }
+}
+
+/// Returns `true` iff every cold trap block in [irf] appears strictly after every hot block.
+cold_trap_is_outlined_layout(
+    irf: IrFunc,
+    fn_cnt: int,
+    ext_names: [Utf8String],
+) -> bool = match ir_build_dom_tree(irf) {
+    #invalidIr -> false,
+    dom -> {
+        (s0, s1) = extract_succs(irf);
+        (is_hdr, _) = analyze_loops(irf, s0, s1, dom);
+        cold = classify_cold(irf, fn_cnt, ext_names, s0, s1, is_hdr);
+        loop b {
+            initial .seen = false;
+            initial .ok = true;
+            while b < irf.num_blocks && ok;
+            (seen', ok') = if gi(cold, b, 0) == 1 then (true, ok) else (seen, !seen);
+        }.ok
+    },
+};
+
+/// Runs the fail-closed Low-ZIR cold failure-path & bounds-trap outlining + tail-merging pass on [irf].
+outline_cold_traps_fn(irf: IrFunc, fn_cnt: int, ext_names: [Utf8String]) -> (IrFunc, ColdTrapOutlineStats) {
+    z = cold_trap_outline_stats_zero();
+    if irf.cryptosafe { (irf, z with { fns_skipped_cryptosafe = 1 }) } else if irf.ops.len == 0
+        || irf.num_blocks <= 2 { (irf, z) } else {
+        match ir_build_dom_tree(irf) {
+            #invalidIr -> (irf, z),
+            dom -> match ir_build_block_map(irf) {
+                #invalidIr -> (irf, z),
+                vblk -> {
+                    nb = irf.num_blocks;
+                    (s0, s1) = extract_succs(irf);
+                    (is_hdr, ihdr) = analyze_loops(irf, s0, s1, dom);
+                    cold = classify_cold(irf, fn_cnt, ext_names, s0, s1, is_hdr);
+                    (canon, merged) = compute_tail_merge_map(irf, dom, vblk, cold);
+                    s0m = for b in 0..<nb { if gi(s0, b, -1) >= 0 then gi(canon, gi(s0, b, -1), -1) else -1 };
+                    s1m = for b in 0..<nb { if gi(s1, b, -1) >= 0 then gi(canon, gi(s1, b, -1), -1) else -1 };
+                    live = for b in 0..<nb { if gi(canon, b, b) == b && gi(dom.tin, b, 0) > 0 then 1 else 0 };
+                    (order, lcnt) = compute_order(nb, s0m, s1m, dom, cold, ihdr, live);
+                    changed = order.len == lcnt
+                        && (merged > 0
+                            || order.len != nb
+                            || loop i {
+                                initial .diff = false;
+                                while i < order.len && !diff;
+                                diff' = gi(order, i, i) != i;
+                            }.diff);
+                    if !changed { (irf, z) } else {
+                        (out_fn, bmap) = rebuild_ir(irf, order, canon);
+                        st = build_stats(nb, cold, ihdr, bmap, merged, irf.ops.len - out_fn.ops.len);
+                        if ir_validate(out_fn) is [int] then (out_fn, st) else (irf, z)
+                    }
+                },
+            },
+        }
+    }
+}
+
+/// Runs [outline_cold_traps_fn] across every `IrFunc` in [irs], aggregating [ColdTrapOutlineStats].
+outline_cold_traps_workspace(irs: [IrFunc], fc: int, exts: [Utf8String]) -> ([IrFunc], ColdTrapOutlineStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = cold_trap_outline_stats_zero();
+        while i < irs.len;
+        (opt_fn, st) = outline_cold_traps_fn(irs[i], fc, exts);
+        tot' = tot with {
+            fns_transformed = tot.fns_transformed + st.fns_transformed,
+            cold_traps_found = tot.cold_traps_found + st.cold_traps_found,
+            traps_outlined_from_loops = tot.traps_outlined_from_loops + st.traps_outlined_from_loops,
+            stubs_tail_merged = tot.stubs_tail_merged + st.stubs_tail_merged,
+            insts_saved = tot.insts_saved + st.insts_saved,
+            fns_skipped_cryptosafe = tot.fns_skipped_cryptosafe + st.fns_skipped_cryptosafe,
+        };
+        out' = out.push(opt_fn);
+    };
+    (res.out, res.tot)
+}
