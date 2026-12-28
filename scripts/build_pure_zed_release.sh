@@ -2038,6 +2038,7 @@ GAP_UNITS = (
     "s1_gap_fs", "s1_gap_fs_dir", "s1_gap_os_cli", "s1_gap_os_proc",
     "s1_gap_tty", "s1_gap_f64_core", "s1_gap_f64_trig", "s1_gap_int_math",
     "s1_gap_str", "s1_gap_str_ops", "s1_gap_arr", "s1_gap_misc",
+    "s1_gap_net", "s1_gap_net_dgram",
 )
 ECS_UNITS = (
     "s1_ecs_v091_abi", "s1_ecs_v091_unboxed", "s1_ecs_v091_aux", "s1_ecs_v091_gen_dense",
@@ -2417,6 +2418,7 @@ GAP_UNITS = (
     "s1_gap_fs", "s1_gap_fs_dir", "s1_gap_os_cli", "s1_gap_os_proc",
     "s1_gap_tty", "s1_gap_f64_core", "s1_gap_f64_trig", "s1_gap_int_math",
     "s1_gap_str", "s1_gap_str_ops", "s1_gap_arr", "s1_gap_misc",
+    "s1_gap_net", "s1_gap_net_dgram",
 )
 ECS_UNITS = (
     "s1_ecs_v091_abi", "s1_ecs_v091_unboxed", "s1_ecs_v091_aux", "s1_ecs_v091_gen_dense",

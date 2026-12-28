@@ -1,11 +1,15 @@
-//! Lightweight Low-ZIR lowering for `[T].chunks(n)`, `[T].windows(n)`, and fail-closed socket I/O builtins
-//! (`netTcp*`, `netLocalAddr`, `netUdp*`, `netClose`) (`PortCaps = []`) for `stage1_driver`.
+//! Lightweight Low-ZIR lowering for `[T].chunks(n)`, `[T].windows(n)`, and capability-gated live OS socket
+//! builtins (`netTcp*`, `netLocalAddr`, `netPeerAddr`, `netUdp*`, `netUnix*`, `netSet*`, `netPoll`,
+//! `netClose`) (`PortCaps = []`) for `stage1_driver`.
 
 PortCaps = [];
 
 import inst.{CC_G, CC_GE, CC_LE};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
 import ir.{IR_ADD, IR_CALL, IR_CMP, IR_OR, IR_SELECT, IR_SUB, TY_I64};
 import lower_bigint.{IR_INT_CHECKED};
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+import syntax.ast.ids.{ExprId};
 import stage1_driver.ir_build.{
     irb_const_i64,
     irb_emit,
@@ -17,10 +21,11 @@ import stage1_driver.ir_build.{
     irb_push_call_args,
 };
 import stage1_driver.ir_build_ext.{irb_close_counted_loop, irb_open_counted_loop};
-import stage1_driver.lower_builtins_table.{lookup_net_builtin_spec};
+import stage1_driver.lower_box.{box_val_to_word, emit_rt_call_word};
+import stage1_driver.lower_builtins_table.{lookup_net_builtin_spec, lookup_net_rt_sym};
 import stage1_driver.lower_frames.{Emit, LowerVal, ext_pool_intern};
 import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_is_int_compat, s1_type_describe};
-import stage1_driver.types.{CompileErr, err_check};
+import stage1_driver.types.{CompileErr, ModuleEnv, err_check};
 
 local lv_ty(lv: LowerVal) -> S1Type = match lv {
     #val(_, ty) -> ty,
@@ -132,17 +137,76 @@ lower_arr_chunks_or_windows(
     }
 }
 
+local strip_str_quotes(raw: Utf8String) -> Utf8String = if raw.byte_len >= 2
+    && (raw.byte_at(0) else #outOfBounds -> @sentinel 0) == 34
+    && (raw.byte_at(raw.byte_len - 1) else #outOfBounds -> @sentinel 0) == 34 {
+    raw.slice(1, raw.byte_len - 1)
+} else { raw };
+
+local is_net_cap_name(nm: Utf8String) -> bool = match nm {
+    ("net" | "socket" | "Net" | "Socket" | "all" | "port(Socket)") -> true,
+    _ -> false,
+};
+
+local cap_expr_allows_net(arena: AstArena, it: StringInterner, eid: ExprId) -> bool = match arena_expr(
+    arena,
+    eid,
+) {
+    #atom(sym) -> is_net_cap_name(interner_resolve_or_empty(it, sym)),
+    #string(sym) -> is_net_cap_name(strip_str_quotes(interner_resolve_or_empty(it, sym))),
+    #array(elems) -> loop i {
+        initial .ok = false;
+        while i < elems.len && !ok;
+        ok' = cap_expr_allows_net(arena, it, elems[i]);
+    }.ok,
+    #call(c) -> loop i {
+        initial .ok = false;
+        while i < c.args.len && !ok;
+        a = c.args[i];
+        lbl = match a.label { #none -> "", s -> interner_resolve_or_empty(it, s) };
+        ok' = (lbl == "net" || lbl == "socket")
+            && match a.value {
+                #none -> false,
+                ve -> match arena_expr(arena, ve) { #bool(bv) -> bv, _ -> false },
+            };
+    }.ok,
+    _ -> false,
+};
+
+/// Returns `true` iff the module owning [unit_idx] explicitly grants network/socket capability in `PortCaps`.
+mod_port_caps_allows_net(
+    arena: AstArena,
+    it: StringInterner,
+    mod_env: ModuleEnv,
+    unit_idx: int,
+) -> bool = match mod_env.const_fns.get("PortCaps") {
+    #notFound -> false,
+    fidx -> if fidx < 0 || fidx >= mod_env.fns.len { false } else {
+        sig = mod_env.fns[fidx];
+        if sig.unit_idx != unit_idx || sig.decl_id < 0 { false } else {
+            match arena_decl(arena, sig.decl_id) {
+                #bind(db) -> cap_expr_allows_net(arena, it, db.value),
+                _ -> false,
+            }
+        }
+    },
+};
+
 /// Checks whether lowered socket builtin argument type [got] is compatible with parameter type [want].
 local net_arg_ok(want: S1Type, got: S1Type) -> bool = match want {
     #int -> s1_is_int_compat(got),
+    #bool -> got is #bool || s1_is_int_compat(got),
     #str -> got is #str || got is #any,
     #bytes -> got is #bytes || got is #any,
     _ -> true,
 };
 
-/// Lowers socket I/O port builtins (`netTcp*`, `netLocalAddr`, `netUdp*`, `netClose`) fail-closed with
-/// `#permissionDenied` and exact prelude return union types (zero leaks).
-lower_net_builtin(em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
+/// Lowers socket I/O builtins to real `s1_net_*` runtime calls when [net_allowed] is `true`, or fail-closed
+/// `#permissionDenied` with zero external calls when [net_allowed] is `false`.
+lower_net_builtin_cap(fc: int, em: Emit, cname: Utf8String, avs: [LowerVal], net_allowed: bool) -> (
+    Emit,
+    LowerVal,
+)
     | #notNet
     | CompileErr = match lookup_net_builtin_spec(cname) {
     #none -> #notNet,
@@ -163,10 +227,36 @@ lower_net_builtin(em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerV
                     ++ "`";
             };
         }.msg;
-        if bad != "" { err_check(bad) } else {
+        if bad != "" { err_check(bad) } else if !net_allowed {
             (b1, tpm) = irb_const_i64(em.b, atom_tag_id("permissionDenied"));
             (b2, z0) = irb_const_i64(b1, 0);
             (Emit(b: b2, exts: em.exts), #tagged(tpm, z0, rty))
+        } else {
+            rt_sym = lookup_net_rt_sym(cname);
+            if rt_sym == "" { err_check("missing runtime symbol for `" ++ cname ++ "`") } else {
+                st = loop k {
+                    initial .cur = em;
+                    initial .ws: [int] = [];
+                    initial .err: CompileErr | #none = #none;
+                    while k < avs.len && err is #none;
+                    (cur', ws', err') = match box_val_to_word(fc, cur, avs[k]) {
+                        #err(e) -> (cur, ws, #err(e)),
+                        (e1, w) -> (e1, ws.push(w), err),
+                    };
+                };
+                match st.err {
+                    #err(e) -> #err(e),
+                    #none -> {
+                        (em1, tv, pv) = emit_rt_call_word(fc, st.cur, rt_sym, st.ws);
+                        (em1, #tagged(tv, pv, rty))
+                    },
+                }
+            }
         }
     },
 };
+
+/// Backwards-compatible fail-closed wrapper (`net_allowed = false`) for unit tests.
+lower_net_builtin(em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
+    | #notNet
+    | CompileErr = lower_net_builtin_cap(0, em, cname, avs, false);
