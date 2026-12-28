@@ -1,0 +1,449 @@
+//! Pure-Zed RISC-V 64 (`RV64GC` + `Zba` + `Zbb` + `Zkt` + `RVV 1.0`) direct lowering helpers for pushed-up
+//! Low-ZIR primitives (`w226_01`: P3 `@dense` word-aligned shifts, P4 `Zba` `sh1add`/`sh2add`/ `sh3add`, P9
+//! `Zbb` `rol`/`ror`/`clz`/`ctz`/`cpop`, and P11 RVV `f32x4`). `PortCaps = []`.
+
+PortCaps = [];
+
+import riscv64_full.encode_fp_rvv.{
+    RvFpEncRes,
+    enc_vfadd_vv,
+    enc_vfmacc_vv,
+    enc_vfmul_vv,
+    enc_vfredosum_vs,
+    make_vtypei,
+};
+import riscv64_full.encode_rv64gc.{RvEncRes, RvGcInst, RvGcOp, encode_rv64gc, mk_rv_gc};
+import riscv64_full.isa_tiers.{
+    feat_rv64i,
+    feat_rvv10,
+    feat_zba,
+    feat_zbb,
+    feat_zkt,
+    tier_has_features,
+    tier_rv64gc,
+    tier_rv64gc_zba_zbb,
+    tier_rv64gcv,
+};
+import riscv64_full.rv64_dense_word_lower.{
+    Rv64DenseErr,
+    Rv64DenseLayout,
+    Rv64DenseRegs,
+    Rv64DenseSign,
+    rv64_dense_layout,
+    rv64_dense_lower_get_const,
+    rv64_dense_lower_get_dyn,
+    rv64_dense_lower_set_const,
+    rv64_dense_lower_set_dyn,
+    rv64_dense_verify_strict_align,
+};
+import riscv64_full.rv64_zbb_bitops_and_sret.{
+    RvEmitOut,
+    RvLowerErr,
+    RvZbbOp,
+    rv64_lower_zbb_bitop,
+    rv64_words_to_le32,
+};
+
+/// Fail-closed error atoms for RV64 pushed-up Low-ZIR direct instruction selection.
+type Rv64SelectErr = #badReg
+    | #badShift
+    | #badImm
+    | #badWidth
+    | #badLen
+    | #outOfBounds
+    | #regAlias
+    | #badVtype
+    | #badMask
+    | #zbaRequired
+    | #zbbRequired
+    | #rvvRequired
+    | #cryptosafeUnsupported
+    | #approxRequired
+    | #unalignedMemOp
+    | #subWordMemOp
+    | #guardWordWrite
+    | #badEncoding;
+
+/// Scaled-index shift amounts for `Zba` `sh1add`/`sh2add`/`sh3add` (and `RV64I` fallback).
+type Rv64ScaleShift = #sh1 | #sh2 | #sh3;
+
+/// Pushed-up Low-ZIR bit-manipulation primitives lowered via `Zbb` (or branchless `RV64I` fallback).
+type Rv64BitopKind = #rol | #ror | #clz | #ctz | #cpop;
+
+/// Pushed-up Low-ZIR `@dense` word-aligned access modes.
+type Rv64DenseMode = #getConst | #setConst | #getDyn | #setDyn;
+
+/// Pushed-up Low-ZIR portable 4-lane single-precision vector (`f32x4`) primitives for `RVV 1.0`.
+type Rv64RvvF32x4Op = #vload | #vstore | #vadd | #vsub | #vmul | #vfma | #vhaddOrdered;
+
+/// Target capability and safety context for RV64 Low-ZIR direct selection.
+struct Rv64SelectCtx { feat_mask: int, cryptosafe: bool, approx_fp: bool }
+
+/// Emitted 32-bit RV64 instruction words, LE32 bytes, and provenance metadata.
+struct Rv64SelectOut { words: [int], bytes: [int], rule_tag: int, used_ext: int, cryptosafe_ok: bool }
+
+/// Result type for all RV64 Low-ZIR direct lowering helpers.
+type Rv64SelectRes = Rv64SelectOut | Rv64SelectErr;
+
+/// Bijective provenance tags identifying which thin RV64 selection rule fired.
+RV64_RULE_TAG = {
+    #sh1add <-> 1,
+    #sh2add <-> 2,
+    #sh3add <-> 3,
+    #zbaFallback <-> 4,
+    #rol <-> 10,
+    #ror <-> 11,
+    #clz <-> 12,
+    #ctz <-> 13,
+    #cpop <-> 14,
+    #zbbFallback <-> 15,
+    #rori <-> 16,
+    #denseGetConst <-> 20,
+    #denseSetConst <-> 21,
+    #denseGetDyn <-> 22,
+    #denseSetDyn <-> 23,
+    #rvvF32x4Load <-> 30,
+    #rvvF32x4Store <-> 31,
+    #rvvF32x4Add <-> 32,
+    #rvvF32x4Sub <-> 33,
+    #rvvF32x4Mul <-> 34,
+    #rvvF32x4Fma <-> 35,
+    #rvvF32x4HaddOrdered <-> 36,
+};
+
+local RVV32_K = {
+    #maxReg -> 31,
+    #opcLoad -> 0x07,
+    #opcStore -> 0x27,
+    #opcV -> 0x57,
+    #f3Cfg -> 7,
+    #f3Fvv -> 1,
+    #wE32 -> 6,
+    #f6Vfsub -> 0x02,
+    #sew32 -> 2,
+    #lmul1 -> 0,
+    #avlF32x4 -> 4,
+    #vsetivliTop -> 3,
+    #sh7 -> 7,
+    #sh12 -> 12,
+    #sh15 -> 15,
+    #sh20 -> 20,
+    #sh25 -> 25,
+    #sh26 -> 26,
+    #sh30 -> 30,
+    #bytesPerWord -> 4,
+};
+
+/// Constructs a baseline `RV64GC` selection context (no `Zba`, `Zbb`, `Zkt`, or `RVV`).
+rv64_ctx_rv64gc() -> Rv64SelectCtx = Rv64SelectCtx(
+    feat_mask: tier_rv64gc(),
+    cryptosafe: false,
+    approx_fp: false,
+);
+
+/// Constructs an `RV64GC + Zba + Zbb` selection context.
+rv64_ctx_zba_zbb() -> Rv64SelectCtx = Rv64SelectCtx(
+    feat_mask: tier_rv64gc_zba_zbb(),
+    cryptosafe: false,
+    approx_fp: false,
+);
+
+/// Constructs a full `RV64GCV` (`RV64GC + Zba + Zbb + Zbs + Zkt + RVV 1.0`) selection context.
+rv64_ctx_gcv(cryptosafe: bool, approx_fp: bool) -> Rv64SelectCtx = Rv64SelectCtx(
+    feat_mask: tier_rv64gcv(),
+    cryptosafe:,
+    approx_fp:,
+);
+
+local ok_reg(r: int) -> bool = r >= 0 && r <= RVV32_K[#maxReg];
+
+local ok_dst_reg(r: int) -> bool = r >= 1 && r <= RVV32_K[#maxReg];
+
+local zkt_ok(feat_mask: int) -> bool = tier_has_features(feat_mask, bitOr(feat_rv64i(), feat_zkt()));
+
+local check_cryptosafe(ctx: Rv64SelectCtx) -> #ok | Rv64SelectErr = if ctx.cryptosafe
+    && !zkt_ok(ctx.feat_mask) { #cryptosafeUnsupported } else { #ok };
+
+local mk_out(words: [int], rule_tag: int, used_ext: int, feat_mask: int) -> Rv64SelectOut = Rv64SelectOut(
+    words:,
+    bytes: rv64_words_to_le32(words),
+    rule_tag:,
+    used_ext:,
+    cryptosafe_ok: zkt_ok(feat_mask),
+);
+
+local encode_gc_list(insts: [RvGcInst]) -> [int] | Rv64SelectErr {
+    st = loop i {
+        initial .ws: [int] = [];
+        initial .err: Rv64SelectErr | #ok = #ok;
+        while i < insts.len && err == #ok;
+        ins = insts[i] else #outOfBounds -> mk_rv_gc(#addi, -1, 0, 0, 0);
+        match encode_rv64gc(ins) {
+            #enc32(w) -> {
+                ws*.push(w);
+            },
+            #encErr(_) -> {
+                err' = #badEncoding;
+            },
+        };
+    };
+    match st.err { #ok -> st.ws, e -> e }
+}
+
+local map_zbb_err(e: RvLowerErr) -> Rv64SelectErr = match e {
+    #badReg -> #badReg,
+    #badImm -> #badImm,
+    #zbbRequired -> #zbbRequired,
+    #cryptosafeUnsupported -> #cryptosafeUnsupported,
+    _ -> #badEncoding,
+};
+
+local map_dense_err(e: Rv64DenseErr) -> Rv64SelectErr = match e {
+    #badWidth -> #badWidth,
+    #badLen -> #badLen,
+    #outOfBounds -> #outOfBounds,
+    #badReg -> #badReg,
+    #regAlias -> #regAlias,
+    #unalignedMemOp -> #unalignedMemOp,
+    #subWordMemOp -> #subWordMemOp,
+    #guardWordWrite -> #guardWordWrite,
+    #badEncoding -> #badEncoding,
+};
+
+/// Direct selector for pushed-up `sh1add`/`sh2add`/`sh3add` scaled-index addition (`rd = (rs1 << k) + rs2`).
+/// Uses 1-insn `Zba` when available, else 2-insn `slli scratch, rs1, k; add rd, scratch, rs2`.
+rv64_select_shadd(
+    shift: Rv64ScaleShift,
+    rd: int,
+    rs1_idx: int,
+    rs2_base: int,
+    scratch: int,
+    ctx: Rv64SelectCtx,
+) -> Rv64SelectRes = match check_cryptosafe(ctx) {
+    (e is Rv64SelectErr) -> e,
+    #ok -> if !ok_dst_reg(rd) || !ok_reg(rs1_idx) || !ok_reg(rs2_base) { #badReg } else if tier_has_features(
+        ctx.feat_mask,
+        feat_zba(),
+    ) {
+        (op, tag): (RvGcOp, int) = match shift {
+            #sh1 -> (#sh1add, RV64_RULE_TAG[#sh1add]),
+            #sh2 -> (#sh2add, RV64_RULE_TAG[#sh2add]),
+            #sh3 -> (#sh3add, RV64_RULE_TAG[#sh3add]),
+        };
+        match encode_rv64gc(mk_rv_gc(op, rd, rs1_idx, rs2_base, 0)) {
+            #enc32(w) -> mk_out([w], tag, feat_zba(), ctx.feat_mask),
+            #encErr(_) -> #badEncoding,
+        }
+    } else if !ok_dst_reg(scratch) { #badReg } else if scratch == rs2_base { #regAlias } else {
+        shamt = match shift { #sh1 -> 1, #sh2 -> 2, #sh3 -> 3 };
+        insts = [mk_rv_gc(#slli, scratch, rs1_idx, 0, shamt), mk_rv_gc(#add, rd, scratch, rs2_base, 0)];
+        match encode_gc_list(insts) {
+            (e is Rv64SelectErr) -> e,
+            (ws is [int]) -> mk_out(ws, RV64_RULE_TAG[#zbaFallback], feat_rv64i(), ctx.feat_mask),
+        }
+    },
+};
+
+/// Direct selector for P4 packed-array element address `base + idx * elem_bytes` (`elem_bytes in {2,4,8}`).
+rv64_select_elem_addr(
+    elem_bytes: int,
+    rd: int,
+    rs1_idx: int,
+    rs2_base: int,
+    scratch: int,
+    ctx: Rv64SelectCtx,
+) -> Rv64SelectRes = match elem_bytes {
+    2 -> rv64_select_shadd(#sh1, rd, rs1_idx, rs2_base, scratch, ctx),
+    4 -> rv64_select_shadd(#sh2, rd, rs1_idx, rs2_base, scratch, ctx),
+    8 -> rv64_select_shadd(#sh3, rd, rs1_idx, rs2_base, scratch, ctx),
+    _ -> #badShift,
+};
+
+/// Direct selector for pushed-up P9 `Zbb` bitops (`rol`/`ror`/`clz`/`ctz`/`cpop`). Emits 1-insn `Zbb` when
+/// enabled, branchless 4-insn `RV64I` fallback for `rol`/`ror`, and fails closed with `#zbbRequired` for
+/// `clz`/`ctz`/`cpop` without `Zbb`.
+rv64_select_zbb_bitop(
+    op: Rv64BitopKind,
+    rd: int,
+    rs1: int,
+    rs2: int,
+    ctx: Rv64SelectCtx,
+) -> Rv64SelectRes = if !ok_dst_reg(rd) || !ok_reg(rs1) || !ok_reg(rs2) { #badReg } else {
+    (zop, tag): (RvZbbOp, int) = match op {
+        #rol -> (#rol, RV64_RULE_TAG[#rol]),
+        #ror -> (#ror, RV64_RULE_TAG[#ror]),
+        #clz -> (#clz, RV64_RULE_TAG[#clz]),
+        #ctz -> (#ctz, RV64_RULE_TAG[#ctz]),
+        #cpop -> (#cpop, RV64_RULE_TAG[#cpop]),
+    };
+    match rv64_lower_zbb_bitop(zop, rd, rs1, rs2, 0, ctx.feat_mask, ctx.cryptosafe) {
+        (e is RvLowerErr) -> map_zbb_err(e),
+        (out is RvEmitOut) -> {
+            rtag = if out.uses_zbb { tag } else { RV64_RULE_TAG[#zbbFallback] };
+            ext = if out.uses_zbb { feat_zbb() } else { feat_rv64i() };
+            mk_out(out.words, rtag, ext, ctx.feat_mask)
+        },
+    }
+};
+
+/// Direct selector for constant-shift `rotr(rs1, shamt)` (`0 <= shamt <= 63`) via `Zbb` `rori` or fallback.
+rv64_select_rori(rd: int, rs1: int, shamt: int, ctx: Rv64SelectCtx) -> Rv64SelectRes = if !ok_dst_reg(rd)
+    || !ok_reg(rs1) { #badReg } else {
+    match rv64_lower_zbb_bitop(#rori, rd, rs1, 0, shamt, ctx.feat_mask, ctx.cryptosafe) {
+        (e is RvLowerErr) -> map_zbb_err(e),
+        (out is RvEmitOut) -> {
+            rtag = if out.uses_zbb { RV64_RULE_TAG[#rori] } else { RV64_RULE_TAG[#zbbFallback] };
+            ext = if out.uses_zbb { feat_zbb() } else { feat_rv64i() };
+            mk_out(out.words, rtag, ext, ctx.feat_mask)
+        },
+    }
+};
+
+/// Returns canonical P3 `@dense` 64-bit word geometry (`data_words`, `guard_words`, `alloc_words`).
+rv64_dense_word_geometry(width: int, len: int) -> Rv64DenseLayout | Rv64SelectErr = match rv64_dense_layout(
+    width,
+    len,
+) {
+    (e is Rv64DenseErr) -> map_dense_err(e),
+    (lay is Rv64DenseLayout) -> lay,
+};
+
+/// Direct selector for pushed-up P3 `@dense` word-aligned shift/mask loads and stores. Verifies 100% 8-byte
+/// aligned `ld`/`sd` memory ops (zero sub-word, zero guard-word writes).
+rv64_select_dense_word(
+    mode: Rv64DenseMode,
+    width: int,
+    len: int,
+    idx: int,
+    sign: Rv64DenseSign,
+    regs: Rv64DenseRegs,
+    ctx: Rv64SelectCtx,
+) -> Rv64SelectRes = match check_cryptosafe(ctx) {
+    (e is Rv64SelectErr) -> e,
+    #ok -> {
+        (raw, tag): ([RvGcInst] | Rv64DenseErr, int) = match mode {
+            #getConst -> (
+                rv64_dense_lower_get_const(width, len, idx, sign, regs),
+                RV64_RULE_TAG[#denseGetConst],
+            ),
+            #setConst -> (rv64_dense_lower_set_const(width, len, idx, regs), RV64_RULE_TAG[#denseSetConst]),
+            #getDyn -> (rv64_dense_lower_get_dyn(width, sign, regs), RV64_RULE_TAG[#denseGetDyn]),
+            #setDyn -> (rv64_dense_lower_set_dyn(width, regs), RV64_RULE_TAG[#denseSetDyn]),
+        };
+        match raw {
+            (e is Rv64DenseErr) -> map_dense_err(e),
+            (insts is [RvGcInst]) -> match rv64_dense_verify_strict_align(insts) {
+                (ve is Rv64DenseErr) -> map_dense_err(ve),
+                #ok -> match encode_gc_list(insts) {
+                    (ee is Rv64SelectErr) -> ee,
+                    (ws is [int]) -> mk_out(ws, tag, feat_rv64i(), ctx.feat_mask),
+                },
+            },
+        }
+    },
+};
+
+/// Encodes `vsetivli rd, 4, e32, m1, ta, ma` (`AVL = 4`, `SEW = 32`, `LMUL = 1`) for `f32x4`.
+rv64_enc_vsetivli_f32x4(rd: int) -> int | Rv64SelectErr = if !ok_reg(rd) { #badReg } else {
+    match make_vtypei(RVV32_K[#sew32], RVV32_K[#lmul1], 1, 1) {
+        (vt is int) -> bitOr(
+            bitOr(bitOr(RVV32_K[#opcV], shl(rd, RVV32_K[#sh7])), shl(RVV32_K[#f3Cfg], RVV32_K[#sh12])),
+            bitOr(
+                bitOr(shl(RVV32_K[#avlF32x4], RVV32_K[#sh15]), shl(vt, RVV32_K[#sh20])),
+                shl(RVV32_K[#vsetivliTop], RVV32_K[#sh30]),
+            ),
+        ),
+        _ -> #badVtype,
+    }
+};
+
+local enc_rvv_e32_mem(opc: int, vreg: int, rs1: int, vm: int) -> int | Rv64SelectErr = if !ok_reg(vreg)
+    || !ok_dst_reg(rs1) { #badReg } else if vm != 0 && vm != 1 { #badMask } else if opc == RVV32_K[#opcLoad]
+    && vm == 0
+    && vreg == 0 { #badMask } else {
+    bitOr(
+        bitOr(bitOr(opc, shl(vreg, RVV32_K[#sh7])), shl(RVV32_K[#wE32], RVV32_K[#sh12])),
+        bitOr(shl(rs1, RVV32_K[#sh15]), shl(vm, RVV32_K[#sh25])),
+    )
+};
+
+local enc_vfsub_vv(vd: int, vs2: int, vs1: int, vm: int) -> int | Rv64SelectErr = if !ok_reg(vd)
+    || !ok_reg(vs2)
+    || !ok_reg(vs1) { #badReg } else if vm != 0 && vm != 1 || vm == 0 && vd == 0 { #badMask } else {
+    bitOr(
+        bitOr(bitOr(RVV32_K[#opcV], shl(vd, RVV32_K[#sh7])), shl(RVV32_K[#f3Fvv], RVV32_K[#sh12])),
+        bitOr(
+            bitOr(shl(vs1, RVV32_K[#sh15]), shl(vs2, RVV32_K[#sh20])),
+            bitOr(shl(vm, RVV32_K[#sh25]), shl(RVV32_K[#f6Vfsub], RVV32_K[#sh26])),
+        ),
+    )
+};
+
+local unwrap_fp_res(res: RvFpEncRes) -> int | Rv64SelectErr = match res {
+    #enc32(w) -> w,
+    #encErr(#badReg) -> #badReg,
+    #encErr(#badMask) -> #badMask,
+    #encErr(#badVtype) -> #badVtype,
+    #encErr(_) -> #badEncoding,
+};
+
+/// Direct selector for pushed-up P11 RVV 1.0 `f32x4` vector ops (`vsetivli x0, 4, e32,m1,ta,ma` + op).
+/// Enforces `RVV 1.0` feature presence, `@approx` gating on `#vfma`, and RVV mask/register invariants.
+rv64_select_rvv_f32x4(
+    op: Rv64RvvF32x4Op,
+    vd: int,
+    src_a: int,
+    src_b: int,
+    vm: int,
+    ctx: Rv64SelectCtx,
+) -> Rv64SelectRes = match check_cryptosafe(ctx) {
+    (e is Rv64SelectErr) -> e,
+    #ok -> if !tier_has_features(ctx.feat_mask, feat_rvv10()) { #rvvRequired } else if op == #vfma
+        && !ctx.approx_fp { #approxRequired } else {
+        match rv64_enc_vsetivli_f32x4(0) {
+            (ve is Rv64SelectErr) -> ve,
+            (w_cfg is int) -> {
+                (w_op, tag): (int | Rv64SelectErr, int) = match op {
+                    #vload -> (
+                        enc_rvv_e32_mem(RVV32_K[#opcLoad], vd, src_a, vm),
+                        RV64_RULE_TAG[#rvvF32x4Load],
+                    ),
+                    #vstore -> (
+                        enc_rvv_e32_mem(RVV32_K[#opcStore], vd, src_a, vm),
+                        RV64_RULE_TAG[#rvvF32x4Store],
+                    ),
+                    #vadd -> (unwrap_fp_res(enc_vfadd_vv(vd, src_a, src_b, vm)), RV64_RULE_TAG[#rvvF32x4Add]),
+                    #vsub -> (enc_vfsub_vv(vd, src_a, src_b, vm), RV64_RULE_TAG[#rvvF32x4Sub]),
+                    #vmul -> (unwrap_fp_res(enc_vfmul_vv(vd, src_a, src_b, vm)), RV64_RULE_TAG[#rvvF32x4Mul]),
+                    #vfma -> (
+                        unwrap_fp_res(enc_vfmacc_vv(vd, src_a, src_b, vm)),
+                        RV64_RULE_TAG[#rvvF32x4Fma],
+                    ),
+                    #vhaddOrdered -> (
+                        unwrap_fp_res(enc_vfredosum_vs(vd, src_a, src_b, vm)),
+                        RV64_RULE_TAG[#rvvF32x4HaddOrdered],
+                    ),
+                };
+                match w_op {
+                    (oe is Rv64SelectErr) -> oe,
+                    (w is int) -> mk_out([w_cfg, w], tag, feat_rvv10(), ctx.feat_mask),
+                }
+            },
+        }
+    },
+};
+
+/// Verifies byte-length and LE32 round-trip integrity of an emitted [Rv64SelectOut].
+rv64_verify_select_out(out: Rv64SelectOut) -> bool {
+    if out.words.len <= 0 || out.bytes.len != out.words.len * RVV32_K[#bytesPerWord] { false } else {
+        re = rv64_words_to_le32(out.words);
+        re.len == out.bytes.len
+            && loop i {
+                initial .ok = true;
+                while i < re.len && ok;
+                a = re[i] else #outOfBounds -> -1;
+                b = out.bytes[i] else #outOfBounds -> -2;
+                ok' = a == b;
+            }.ok
+    }
+}

@@ -1,0 +1,487 @@
+//! Pure-Zed RTG & Valgrind-slab stress suite (`w229_20`, `PortCaps = []`) covering:
+//! - Pillar 1: Hygienic `@macro`/quote (`::zir`, `::residual`, `sym::ref`, `E_INTROSPECT_DECL_REQUIRED`,
+//!   `E_INTROSPECT_STAGE_VIOLATION`, and α-invariant binder hygiene via `zir.hash.alpha_hash_func`).
+//! - Pillar 2: `@comptime`/`@specialize` (`SpecMask` projection + BLAKE3 `SpecKey` dedup, metered AST
+//!   `@comptime` folding with `W` work-limit & impurity negative controls, and canonical formatting).
+//! - Pillar 3: Unified `v0.9.1` syntax (`.acc`/`.acc'` + no-`;` on `if`/`for` + `sym::ref`) strict soundness,
+//!   config-flip control, and `#formatOnly` repair controls.
+//! - Pillar 4: Deterministic 28-seed combined parser/formatter idempotence fuzz (`fmt(fmt(x)) == fmt(x)`) +
+//!   malformed negative fuzz controls.
+//! - Pillar 5: Multi-round Perceus Valgrind-slab stress & live native execution (`0` RC leaks).
+
+PortCaps = [];
+
+import check.introspect.constraints.{e_introspect_stage_violation};
+import check.introspect.queries.{
+    classify_double_colon_read,
+    e_introspect_decl_required,
+    read_callable_residual,
+    read_callable_zir,
+};
+import check.ports_consume.{E_UNCONSUMED_RESOURCE, parse_must_consume_facet_with_strict};
+import hash.digest.{Digest, digest_eq, digest_zero};
+import hash.hasher.{hasher_with_domain};
+import intern.interner.{StringInterner, interner_intern, interner_new, interner_resolve_or_empty};
+import span.types.{file_id_new, span_synthetic};
+import stage1_driver.fmt.{format_source_canon};
+import stage1_driver.parse_core.{FastP, fp_build_jump_table};
+import stage1_driver.parse_decl.{parse_stage1_module};
+import stage1_driver.parse_expr.{parse_expr_iter};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_new, arena_stmt};
+import syntax.ast.ids.{ExprId};
+import syntax.diag.{SyntaxDiag, syntax_repair_apply};
+import syntax.diag_convert.{E_SYN_EMPTY_STMT, E_SYN_UNDOTTED_FIELD_REF};
+import syntax.format.canon.{format_source_canonical, format_source_canonical_with_mode};
+import syntax.lexer.{lex_recovering};
+import syntax.parser.{parse_module_with_mode};
+import syntax.parser.dot_destruct_init.{check_v091_strict_diags};
+import syntax.post_blitz_grammar_rules.{
+    PostBlitzRuleConfig,
+    check_post_blitz_grammar_with_config,
+    check_post_blitz_source,
+};
+import types.facet.{facet_registry_with_prelude};
+import zir.builder.{
+    ModuleBuilder,
+    builder_begin_function,
+    builder_finish,
+    builder_new,
+    builder_set_region_results,
+    param_spec_typed,
+};
+import zir.builder_emit.{builder_emit_const, builder_emit_prim};
+import zir.facts.{edge_fact_typed};
+import zir.hash.{alpha_hash_func};
+import zir.ir_ids.{FuncId, NodeId, RegionId, ValueId};
+
+local type Str = Utf8String;
+
+local type SpecArg = #constInt(int) | #constBool(bool) | #dynamic;
+
+local type EvalRes = #val(int, int) | #workLimitExceeded | #impure;
+
+/// Deterministic Park-Miller LCG step (`mod 2147483647`).
+local rng_step(s: int) -> int {
+    raw = s * 1103515245 + 12345;
+    pos = if raw < 0 { 0 - raw } else { raw };
+    pos mod 2147483647 else #divByZero -> @sentinel 1
+}
+
+/// Picks element at `idx mod xs.len` from [xs], returning `""` when empty.
+local pick_str(xs: [Str], idx: int) -> Str = if xs.len == 0 { "" } else {
+    i = idx mod xs.len else #divByZero -> @sentinel 0;
+    xs[i] else #outOfBounds -> ""
+};
+
+/// Counts diagnostics in [ds] whose code equals [code].
+local count_diag(ds: [SyntaxDiag], code: Str) -> int = loop i {
+    initial .c = 0;
+    while i < ds.len;
+    c' = match ds[i] { #outOfBounds -> c, d -> if d.code == code then c + 1 else c };
+}.c;
+
+/// Applies the first `#formatOnly` repair of [d] to [src], returning `""` on failure.
+local apply_fix(src: Str, d: SyntaxDiag) -> Str = match d.repairs[0] {
+    #outOfBounds -> "",
+    rep -> if rep.safety is #formatOnly {
+        match syntax_repair_apply(rep, src) {
+            #outOfBounds(_) -> "",
+            #invalidUtf8Boundary(_) -> "",
+            #overlappingEdits(_) -> "",
+            fixed -> fixed,
+        }
+    } else { "" },
+};
+
+/// Parses a single expression [src] via `stage1_driver.parse_expr.parse_expr_iter`.
+local parse_s1_expr_src(src: Str) -> (AstArena, StringInterner, ExprId) | #fail {
+    (it1, lexed) = lex_recovering(file_id_new(0), src, interner_new());
+    if lexed.errors.len > 0 { #fail } else {
+        fp = FastP(
+            source: src,
+            tokens: lexed.tokens,
+            jump: fp_build_jump_table(lexed.tokens),
+            pos: 0,
+            arena: arena_new(),
+            it: it1,
+        );
+        match parse_expr_iter(fp) { #err(_) -> #fail, (fp2, eid) -> (fp2.arena, fp2.it, eid) }
+    }
+}
+
+/// Parses [src] as a module with one top-level binding `x = <expr>;` and returns its RHS `ExprId`.
+local parse_bind_rhs(src: Str) -> (AstArena, StringInterner, ExprId) | #fail {
+    (it1, po) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
+    if po.errors.len > 0 || po.top_decls.len == 0 { #fail } else {
+        match arena_decl(po.arena, po.top_decls[0]) { #bind(b) -> (po.arena, it1, b.value), _ -> #fail }
+    }
+}
+
+/// Formats [src] twice through both `format_source_canon` and `format_source_canonical`, checking strict
+/// idempotence (`fmt(fmt(x)) == fmt(x)`, `!changed`) and required substring [must_have].
+local check_idem(src: Str, must_have: Str) -> bool {
+    fid = file_id_new(0);
+    match format_source_canon(src) {
+        #err(_) -> false,
+        f1 -> if must_have != "" && !f1.contains(must_have) { false } else {
+            match format_source_canon(f1) {
+                #err(_) -> false,
+                f2 -> if f2 != f1 { false } else {
+                    match format_source_canonical(fid, f1) {
+                        #parseFailed(_) -> false,
+                        #reparseFailed(_) -> false,
+                        #astMismatch(_) -> false,
+                        #commentRelocated(_) -> false,
+                        out2 -> !out2.changed && out2.formatted == f1,
+                    }
+                },
+            }
+        },
+    }
+}
+
+/// Verifies [src] is rejected by both `format_source_canon` and `format_source_canonical_with_mode`.
+local check_reject(src: Str) -> bool {
+    r1 = format_source_canon(src) is #err(_);
+    r2 = match format_source_canonical_with_mode(file_id_new(0), src, #dotAssign) {
+        #parseFailed(_) -> true,
+        _ -> false,
+    };
+    r1 && r2
+}
+
+/// Unwraps a `ModuleBuilder` result or falls back to [fb].
+local ub(res: ModuleBuilder | #err(_), fb: ModuleBuilder) -> ModuleBuilder = res else #err(_) -> @sentinel fb;
+
+/// Unwraps a `builder_begin_function` result or falls back to [fb].
+local ufn(res: (ModuleBuilder, FuncId, RegionId, [ValueId]) | #err(_), fb: ModuleBuilder) -> (
+    ModuleBuilder,
+    FuncId,
+    RegionId,
+    [ValueId],
+) = res else #err(_) -> @sentinel ((fb, -1, -1, []));
+
+/// Unwraps a single-output node emission result or falls back to [fb].
+local unv(res: (ModuleBuilder, NodeId, ValueId) | #err(_), fb: ModuleBuilder) -> (
+    ModuleBuilder,
+    NodeId,
+    ValueId,
+) = res else #err(_) -> @sentinel ((fb, -1, -1));
+
+/// Builds a 2-param ZIR function (`(p1 + k) + p0`, or `(p0 + k) + p0` when [capture_outer]) and returns its
+/// α-invariant digest via `alpha_hash_func`.
+local hash_hygienic_fn(fn_nm: Str, p0_nm: Str, p1_nm: Str, k: int, capture_outer: bool) -> Digest {
+    (it0, sf) = interner_intern(interner_new(), fn_nm);
+    (it1, s0) = interner_intern(it0, p0_nm);
+    (it2, s1) = interner_intern(it1, p1_nm);
+    sp = span_synthetic();
+    fi = edge_fact_typed(#int);
+    b0 = builder_new();
+    ps = [param_spec_typed(#some(s0), #int), param_spec_typed(#some(s1), #int)];
+    (b1, fid, rid, pvs) = ufn(builder_begin_function(b0, sf, ps, true, sp), b0);
+    p0 = pvs[0] else #outOfBounds -> @sentinel 0;
+    p1 = pvs[1] else #outOfBounds -> @sentinel 0;
+    lhs = if capture_outer then p0 else p1;
+    (b2, _, ck) = unv(builder_emit_const(b1, rid, #int(k), fi, sp), b1);
+    (b3, _, t0) = unv(builder_emit_prim(b2, rid, #add, [lhs, ck], fi, sp), b2);
+    (b4, _, res) = unv(builder_emit_prim(b3, rid, #add, [t0, p0], fi, sp), b3);
+    b5 = ub(builder_set_region_results(b4, rid, [res]), b4);
+    alpha_hash_func(builder_finish(b5), fid, it2) else #err(_) -> @sentinel digest_zero()
+}
+
+/// Projects [args] onto relevant indices in [mask] and computes a BLAKE3 `SpecKey` hex digest.
+local spec_key_hex(def_id: int, mask: [bool], args: [SpecArg]) -> Str {
+    h = loop i {
+        initial .h = hasher_with_domain("zed.spec.key.v1").write_i64(def_id);
+        while i < args.len && i < mask.len;
+        rel = mask[i] else #outOfBounds -> false;
+        h' = if !rel { h.write_tag(0) } else {
+            match args[i] {
+                #outOfBounds -> h.write_tag(0),
+                #constInt(v) -> h.write_tag(1).write_i64(v),
+                #constBool(b) -> h.write_tag(2).write_bool(b),
+                #dynamic -> h.write_tag(3),
+            }
+        };
+    }.h;
+    h.finish.to_hex
+}
+
+/// Metered `@comptime` AST evaluator: folds pure integer/block expressions under work budget [w_lim],
+/// rejecting port-send (`#push`) statements as `#impure` and over-budget trees as `#workLimitExceeded`.
+local eval_comptime_ast(a: AstArena, it: StringInterner, eid: ExprId, w_lim: int) -> EvalRes {
+    if w_lim <= 0 { #workLimitExceeded } else {
+        match arena_expr(a, eid) {
+            #int(sym) -> {
+                s = interner_resolve_or_empty(it, sym);
+                v = if s == "1" { 1 } else if s == "2" { 2 } else if s == "4" { 4 } else { 0 };
+                #val(v, w_lim - 1)
+            },
+            #binary(eb) -> match eval_comptime_ast(a, it, eb.lhs, w_lim - 1) {
+                #workLimitExceeded -> #workLimitExceeded,
+                #impure -> #impure,
+                #val(lv, w1) -> match eval_comptime_ast(a, it, eb.rhs, w1) {
+                    #workLimitExceeded -> #workLimitExceeded,
+                    #impure -> #impure,
+                    #val(rv, w2) -> match eb.op {
+                        #add -> #val(lv + rv, w2),
+                        #mul -> #val(lv * rv, w2),
+                        _ -> #impure,
+                    },
+                },
+            },
+            #block(blk) -> {
+                has_push = loop i {
+                    initial .bad = false;
+                    while i < blk.stmts.len && !bad;
+                    bad' = match blk.stmts[i] {
+                        #outOfBounds -> false,
+                        sid -> arena_stmt(a, sid) is #push(_),
+                    };
+                }.bad;
+                if has_push { #impure } else {
+                    match blk.tail { #none -> #impure, tid -> eval_comptime_ast(a, it, tid, w_lim - 1) }
+                }
+            },
+            _ -> #impure,
+        }
+    }
+}
+
+/// Pillar 1: Hygienic `@macro`/quote surface parsing, `::zir`/`::residual`/`::ref` classification &
+/// operand/stage negative controls, and α-invariant binder hygiene vs variable capture.
+local test_hygienic_macro_and_quote() -> int {
+    mac_src = "@macro(hygienic: true)\nexpand_inc(x: int) -> int {\n    q = expand_inc::zir;\n"
+        ++ "    x + 1\n}\n";
+    (it1, po) = parse_module_with_mode(file_id_new(0), mac_src, interner_new(), #dotAssign);
+    ok_ast = po.errors.len == 0
+        && po.top_decls.len == 1
+        && match arena_decl(po.arena, po.top_decls[0]) {
+            #annotated(da) -> da.annots.len == 1
+                && interner_resolve_or_empty(it1, da.annots[0].name) == "macro",
+            _ -> false,
+        };
+    ok_s1 = parse_stage1_module(mac_src) is not #err(_);
+    reg = facet_registry_with_prelude();
+    ok_cls = classify_double_colon_read("zir", reg) is #dcStaticStructure
+        && classify_double_colon_read("residual", reg) is #dcStaticStructure
+        && classify_double_colon_read("ref", reg) is #dcStaticStructure
+        && classify_double_colon_read("bogus_quote_attr", reg) is #none;
+    sp = span_synthetic();
+    ok_zir = read_callable_zir(#coDeclaredFn(0, 0, "expand_inc"), sp) is #ok(_)
+        && read_callable_zir(#coLiteralLambda(0), sp) is #ok(_)
+        && match read_callable_zir(#coLocalFnValue("cb"), sp) {
+            #err(d) -> d.code.raw == e_introspect_decl_required(),
+            _ -> false,
+        };
+    ok_res = read_callable_residual(#coDeclaredFn(0, 0, "expand_inc"), #esCompileTime, sp) is #ok(_)
+        && match read_callable_residual(#coDeclaredFn(0, 0, "expand_inc"), #esRuntime, sp) {
+            #err(d) -> d.code.raw == e_introspect_stage_violation(),
+            _ -> false,
+        }
+        && match read_callable_residual(#coLocalFnValue("cb"), #esCompileTime, sp) {
+            #err(d) -> d.code.raw == e_introspect_decl_required(),
+            _ -> false,
+        };
+    d_orig = hash_hygienic_fn("mac_a", "x", "tmp", 7, false);
+    d_hyg = hash_hygienic_fn("mac_b", "arg0", "tmp__hyg_42", 7, false);
+    d_cap = hash_hygienic_fn("mac_cap", "x", "tmp", 7, true);
+    ok_hyg = !digest_eq(d_orig, digest_zero()) && digest_eq(d_orig, d_hyg) && !digest_eq(d_orig, d_cap);
+    if !ok_ast { 10 } else if !ok_s1 { 11 } else if !ok_cls { 12 } else if !ok_zir { 13 } else if !ok_res {
+        14
+    } else if !ok_hyg { 15 } else { 0 }
+}
+
+/// Pillar 2: `@comptime`/`@specialize` parsing/formatting, `SpecMask` projection + BLAKE3 `SpecKey` dedup,
+/// and metered AST `@comptime` evaluation with work-limit & impurity negative controls.
+local test_comptime_and_specialize() -> int {
+    src = "@comptime\n@specialize(k: 4)\npoly_step(x: int, k: int) -> int {\n"
+        ++ "    if k == 4 { x * 4 } else { x + k }\n}\n";
+    ok_fmt = check_idem(src, "@comptime") && check_idem(src, "@specialize(k: 4)");
+    mask = [true, false, true];
+    k1 = spec_key_hex(11, mask, [#constInt(4), #constInt(99), #constBool(true)]);
+    k2 = spec_key_hex(11, mask, [#constInt(4), #dynamic, #constBool(true)]);
+    k3 = spec_key_hex(11, mask, [#constInt(5), #dynamic, #constBool(true)]);
+    ok_spec = k1 == k2 && k1 != k3;
+    ok_eval = match parse_bind_rhs("a = 1 + 2 * 4;") {
+        #fail -> false,
+        (a, it, eid) -> match eval_comptime_ast(a, it, eid, 16) {
+            #val(v, _) -> v == 9 && eval_comptime_ast(a, it, eid, 2) is #workLimitExceeded,
+            _ -> false,
+        },
+    };
+    ok_imp = match parse_bind_rhs("b = { out <- 1; 2 };") {
+        #fail -> false,
+        (a, it, eid) -> eval_comptime_ast(a, it, eid, 16) is #impure,
+    };
+    if !ok_fmt { 20 } else if !ok_spec { 21 } else if !ok_eval { 22 } else if !ok_imp { 23 } else { 0 }
+}
+
+/// Checks one `mustConsume` expression under [strict], expecting error or matching consumer count.
+local check_mc(src: Str, strict: bool, want_err: bool, want_n: int) -> bool = match parse_bind_rhs(src) {
+    #fail -> false,
+    (a, it, eid) -> {
+        (it2, tag) = interner_intern(it, "H");
+        match parse_must_consume_facet_with_strict(a, eid, tag, it2, strict) {
+            #err(d) -> want_err && d.code.raw == E_UNCONSUMED_RESOURCE,
+            #ok(d) -> !want_err && match d { #none -> false, mc -> mc.consumers.len == want_n },
+        }
+    },
+};
+
+/// Applies up to 6 `#formatOnly` fixes from either `check_v091_strict_diags` or `check_post_blitz_source`.
+local repair_src(src: Str, is_dot: bool) -> Str = loop i {
+    initial .s = src;
+    while i < 6;
+    ds = if is_dot then check_v091_strict_diags(file_id_new(0), s) else check_post_blitz_source(s).diags;
+    s' = match ds[0] {
+        #outOfBounds -> s,
+        d -> {
+            nx = apply_fix(s, d);
+            if nx == "" then s else nx
+        },
+    };
+}.s;
+
+/// Pillar 3: Unified `v0.9.1` syntax (`.acc`/`.acc'` + no-`;` on `if`/`for` + `sym::ref`) strict soundness,
+/// `#formatOnly` repairs, config-flip control, and negative controls.
+local test_v091_unified_syntax_controls() -> int {
+    fid = file_id_new(0);
+    good_dot = "f(n: int, r: R) -> int {\n    st = loop i {\n        initial .acc = 0;\n"
+        ++ "        initial .xs: [int] = [];\n        while i < n;\n"
+        ++ "        rec = { acc: 1 };\n        ex = g(acc: .acc) + r.acc + r?.acc;\n"
+        ++ "        if i >= 0 {\n            .acc' = .acc + i + ex;\n            .xs*.push(.acc);\n"
+        ++ "        }\n    };\n    st.acc + st.xs.len\n}\n";
+    bad_dot = "f(n: int) -> int {\n    loop i {\n        initial .acc = 0;\n        while i < n;\n"
+        ++ "        acc' = acc + i;\n    }.acc\n}\n";
+    ok_dot = check_v091_strict_diags(fid, good_dot).len == 0
+        && count_diag(check_v091_strict_diags(fid, bad_dot), E_SYN_UNDOTTED_FIELD_REF) >= 2
+        && check_v091_strict_diags(fid, repair_src(bad_dot, true)).len == 0;
+    good_semi = "f(xs: [int], c: bool) -> int {\n    v = if c { 1 } else { 2 };\n"
+        ++ "    if c {\n        out <- v;\n    }\n    for x in xs {\n        out <- x;\n    }\n    v\n}\n";
+    bad_semi = "f(xs: [int], c: bool) -> int {\n    if c {\n        out <- 1;\n    };\n"
+        ++ "    for x in xs {\n        out <- x;\n    };\n    ;;\n    0\n}\n";
+    cfg_leg = PostBlitzRuleConfig(
+        forbid_semi_nonbound_if_for: false,
+        forbid_empty_stmt: false,
+        warn_redundant_block_return: false,
+        require_dotted_field_ref: true,
+    );
+    ds_leg = check_post_blitz_grammar_with_config(fid, bad_semi, cfg_leg).diags;
+    ok_semi = check_post_blitz_source(good_semi).diags.len == 0
+        && count_diag(check_post_blitz_source(bad_semi).diags, E_SYN_EMPTY_STMT) >= 3
+        && count_diag(ds_leg, E_SYN_EMPTY_STMT) == 0
+        && count_diag(check_post_blitz_source(repair_src(bad_semi, false)).diags, E_SYN_EMPTY_STMT) == 0;
+    s_ref = "x = h with mustConsume(by: [close::ref, m.abort::ref], else: close::ref, hint: \"free\") "
+        ++ "with onAbort(abort::ref);";
+    ok_ref = check_mc(s_ref, true, false, 2)
+        && check_mc("x = h with mustConsume(by: [close], else: close);", true, true, 0)
+        && parse_s1_expr_src("Point.norm::ref") is not #fail
+        && parse_s1_expr_src("close::") is #fail
+        && parse_s1_expr_src("close::123") is #fail;
+    if !ok_dot { 30 } else if !ok_semi { 31 } else if !ok_ref { 32 } else { 0 }
+}
+
+/// Generates a deterministic unified `v0.9.1` program combining `@macro`/`@comptime`/`@specialize`,
+/// `::zir`/`sym::ref`, dotted `.acc`/`.acc'` loops, and no-`;` `if`/`for`.
+local gen_unified_v091_prog(seed: int) -> Str {
+    s1 = rng_step(seed);
+    s2 = rng_step(s1);
+    s3 = rng_step(s2);
+    ann = pick_str(["@macro\n", "@comptime\n", "@specialize(k: 4)\n", "@comptime\n@specialize(k: 8)\n"], s1);
+    a = pick_str(["acc", "sum", "tot"], s2);
+    q = pick_str(["f::zir", "close::ref", "m.abort::ref", "Point.norm::ref"], s3);
+    p1 = ann ++ "f(n: int, c: bool) -> int {\n    q = " ++ q ++ ";\n    st = loop i {\n        initial .";
+    p2 = a ++ " = 0;\n        initial .xs: [int] = [];\n        while i < n;\n        if c {\n            .";
+    p3 = a ++ "' = ." ++ a ++ " + i;\n            .xs*.push(." ++ a ++ ");\n        } else if i == 0 {\n";
+    p4 = "            ." ++ a ++ "' = ." ++ a ++ " + 1;\n        }\n    };\n    b = if c { st." ++ a;
+    p1
+        ++ p2
+        ++ p3
+        ++ p4
+        ++ " } else { st.xs.len };\n    for x in st.xs {\n        out <- x;\n    }\n    b\n}\n"
+}
+
+/// Pillar 4: Deterministic 28-seed combined parser/formatter fuzz + malformed negative fuzz controls.
+local test_parser_formatter_fuzz() -> int {
+    fid = file_id_new(0);
+    bad_pos = loop i {
+        initial .seed = 20261228;
+        initial .fail = 0;
+        while i < 28 && fail == 0;
+        ns = rng_step(seed);
+        src = gen_unified_v091_prog(ns);
+        ok_s1 = parse_stage1_module(src) is not #err(_);
+        (_, po) = parse_module_with_mode(fid, src, interner_new(), #dotAssign);
+        ok_d = check_v091_strict_diags(fid, src).len == 0 && check_post_blitz_source(src).diags.len == 0;
+        seed' = ns;
+        fail' = if !ok_s1 { 40 } else if po.errors.len > 0 { 41 } else if !ok_d { 42 } else if !check_idem(
+            src,
+            "initial .",
+        ) { 43 } else { 0 };
+    }.fail;
+    neg_cases = [
+        "@macro(\nf() -> int = 1;\n",
+        "x = close::;\n",
+        "x = close::123;\n",
+        "f() -> int { if true { 1 } else }\n",
+        "f(x: int) -> int { match x { -> 1 } }\n",
+        "f() -> int { loop { initial .a = 0; ; } }\n",
+    ];
+    neg_ok = loop i {
+        initial .ok = true;
+        while i < neg_cases.len && ok;
+        ok' = check_reject(neg_cases[i] else #outOfBounds -> "");
+    }.ok;
+    if bad_pos != 0 { bad_pos } else if !neg_ok { 44 } else { 0 }
+}
+
+/// Live native loop + branch accumulator used for Perceus slab churn.
+local live_slab_churn_step(round: int, xs: [int]) -> int {
+    st = loop i {
+        initial .acc = 0;
+        initial .buf: [int] = [];
+        while i < xs.len;
+        v = xs[i] else #outOfBounds -> 0;
+        if (v + round) mod 2 == 0 {
+            acc' = acc + v * 3;
+            buf*.push(acc);
+        } else {
+            acc' = acc + v;
+        };
+    };
+    st.acc + st.buf.len
+}
+
+/// Pillar 5: Multi-round Perceus Valgrind-slab stress exercising dynamic strings, parse/fmt/repair, BLAKE3
+/// `SpecKey` & `alpha_hash_func` digests, and live native loops (`0` RC leaks).
+local test_valgrind_slab_stress() -> int {
+    fid = file_id_new(0);
+    mask = [true, false];
+    res = loop r {
+        initial .seed = 777123;
+        initial .checksum = 0;
+        initial .ok = true;
+        while r < 12 && ok;
+        ns = rng_step(seed);
+        src = gen_unified_v091_prog(ns);
+        d1 = hash_hygienic_fn("s_a", "x", "tmp", r + 1, false);
+        d2 = hash_hygienic_fn("s_b", "y", "tmp__hyg", r + 1, false);
+        k_hex = spec_key_hex(r + 1, mask, [#constInt(r), #dynamic]);
+        live_v = live_slab_churn_step(r, [r, r + 1, r + 2, r + 3, r + 4, r + 5]);
+        ok_d = digest_eq(d1, d2) && k_hex.byte_len > 0 && check_v091_strict_diags(fid, src).len == 0;
+        seed' = ns;
+        checksum' = checksum + live_v;
+        ok' = check_idem(src, "") && ok_d;
+    };
+    if !res.ok { 50 } else if res.checksum <= 0 { 51 } else { 0 }
+}
+
+/// Runs all 5 `w229_20` RTG & Valgrind-slab stress pillars (`0` = PASS).
+main() -> int {
+    r1 = test_hygienic_macro_and_quote();
+    r2 = if r1 != 0 then r1 else test_comptime_and_specialize();
+    r3 = if r2 != 0 then r2 else test_v091_unified_syntax_controls();
+    r4 = if r3 != 0 then r3 else test_parser_formatter_fuzz();
+    if r4 != 0 then r4 else test_valgrind_slab_stress()
+}

@@ -1,0 +1,361 @@
+//! Pure-Zed Low-ZIR peephole pass (`w230_09`, grounded in `w226_03` Categories 1-2 & P4): transitive
+//! copy-chain & trivial-phi collapse, intra-block load-after-store forwarding (LASF), redundant load
+//! elimination (RLE/LSE), self-store elimination, and backward dead-store elimination (DSE) with strict
+//! alias, partial-overlap, call/atomic/syscall barrier negative controls, `@cryptosafe` preservation, and
+//! fail-closed `ir_validate` post-check (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, ir_is_call};
+import ir_validate.{ir_validate};
+import opt.lowzir_peep.copy_dse_lse_copy.{compact_ir, pass_copy_collapse};
+
+local SAFE_DISP_LIM = 1073741823;
+
+local MAX_ROUNDS = 3;
+
+local MAX_ADDR_HOPS = 8;
+
+/// Summary telemetry returned by [optimize_copy_dse_lse_fn] and [optimize_copy_dse_lse_workspace].
+struct CopyDseLseStats {
+    copies_collapsed: int,
+    trivial_phis_collapsed: int,
+    loads_forwarded: int,
+    redundant_loads_elim: int,
+    dead_stores_elim: int,
+    self_stores_elim: int,
+    fns_skipped_cryptosafe: int,
+    fns_rolled_back: int,
+}
+
+/// Returns a zeroed [CopyDseLseStats] record.
+copy_dse_lse_stats_zero() -> CopyDseLseStats = CopyDseLseStats(
+    copies_collapsed: 0,
+    trivial_phis_collapsed: 0,
+    loads_forwarded: 0,
+    redundant_loads_elim: 0,
+    dead_stores_elim: 0,
+    self_stores_elim: 0,
+    fns_skipped_cryptosafe: 0,
+    fns_rolled_back: 0,
+);
+
+/// Sums two [CopyDseLseStats] telemetry records field-by-field.
+copy_dse_lse_stats_add(a: CopyDseLseStats, b: CopyDseLseStats) -> CopyDseLseStats = CopyDseLseStats(
+    copies_collapsed: a.copies_collapsed + b.copies_collapsed,
+    trivial_phis_collapsed: a.trivial_phis_collapsed + b.trivial_phis_collapsed,
+    loads_forwarded: a.loads_forwarded + b.loads_forwarded,
+    redundant_loads_elim: a.redundant_loads_elim + b.redundant_loads_elim,
+    dead_stores_elim: a.dead_stores_elim + b.dead_stores_elim,
+    self_stores_elim: a.self_stores_elim + b.self_stores_elim,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+    fns_rolled_back: a.fns_rolled_back + b.fns_rolled_back,
+);
+
+local ir_is_valid(f: IrFunc) -> bool = match ir_validate(f) {
+    #invalidIr -> false,
+    #cryptoViolation -> false,
+    _ -> true,
+};
+
+local is_mem_barrier(op: int) -> bool = ir_is_call(op)
+    || op == IR[#wipe]
+    || op == IR[#rt_syscall6]
+    || op >= IR[#rt_atomic_fetch_add] && op <= IR[#rt_memset];
+
+local load_width(op: int) -> int = if op == IR[#load_i64] || op == IR[#load_f64] || op == IR[#rt_load_u64] {
+    8
+} else if op == IR[#rt_load_u32] { 4 } else if op == IR[#rt_load_u16] { 2 } else if op == IR[#rt_load_u8] {
+    1
+} else { 0 };
+
+local store_width(op: int) -> int = if op == IR[#store_i64]
+    || op == IR[#store_f64]
+    || op == IR[#rt_store_u64] { 8 } else if op == IR[#rt_store_u32] { 4 } else if op == IR[#rt_store_u16] {
+    2
+} else if op == IR[#rt_store_u8] { 1 } else { 0 };
+
+local mem_raw_disp(f: IrFunc, i: int, op: int) -> int = if op == IR[#load_i64]
+    || op == IR[#load_f64]
+    || op == IR[#store_i64]
+    || op == IR[#store_f64] { gi(f.imm, i, 0) } else { 0 };
+
+local norm_addr(f: IrFunc, ptr0: int, disp0: int) -> (int, int) {
+    res = loop hop {
+        initial .b = ptr0;
+        initial .d = disp0;
+        initial .go = true;
+        while hop < MAX_ADDR_HOPS && go && b >= 0 && b < f.ops.len;
+        (op, im) = (gi(f.ops, b, -1), gi(f.imm, b, 0));
+        if im == 0 && (op == IR[#add] || op == IR[#sub]) {
+            (u0, u1) = (gi(f.a0, b, -1), gi(f.a1, b, -1));
+            c1 = u1 >= 0 && gi(f.ops, u1, -1) == IR[#const_i64];
+            c0 = op == IR[#add] && u0 >= 0 && gi(f.ops, u0, -1) == IR[#const_i64];
+            (nb, delta) = if c1 {
+                k = gi(f.imm, u1, 0);
+                (u0, if op == IR[#add] then k else 0 - k)
+            } else if c0 { (u1, gi(f.imm, u0, 0)) } else { (-1, 0) };
+            ok_d = nb >= 0
+                && delta >= 0 - SAFE_DISP_LIM
+                && delta <= SAFE_DISP_LIM
+                && d >= 0 - SAFE_DISP_LIM
+                && d <= SAFE_DISP_LIM;
+            (b', d', go') = if ok_d then (nb, d + delta, true) else (b, d, false);
+        } else {
+            go' = false;
+        };
+    };
+    (res.b, res.d)
+}
+
+local is_disjoint_root_op(op: int) -> bool = op == IR[#param]
+    || op == IR[#rodata_addr]
+    || op == IR[#sym_addr_abs64]
+    || op == IR[#sym_addr_pc32];
+
+local may_alias(f: IrFunc, b1: int, d1: int, w1: int, b2: int, d2: int, w2: int) -> bool {
+    if b1 == b2 { !(d1 + w1 <= d2 || d2 + w2 <= d1) } else {
+        (op1, op2) = (gi(f.ops, b1, -1), gi(f.ops, b2, -1));
+        (a1, a2) = (op1 == IR[#rt_stack_alloca], op2 == IR[#rt_stack_alloca]);
+        if a1 && a2 { false } else if a1 && is_disjoint_root_op(op2) || a2 && is_disjoint_root_op(op1) {
+            false
+        } else { true }
+    }
+}
+
+local struct MemTab { kb: [int], kd: [int], kw: [int], kt: [int], kv: [int], ks: [int], kst: [int] }
+
+local mt_empty() -> MemTab = MemTab(kb: [], kd: [], kw: [], kt: [], kv: [], ks: [], kst: []);
+
+local mt_find(t: MemTab, b: int, d: int, w: int) -> int = loop k {
+    initial .hit = -1;
+    while k < t.kb.len && hit < 0;
+    hit' = if gi(t.kb, k, -1) == b && gi(t.kd, k, 0) == d && gi(t.kw, k, 0) == w then k else -1;
+}.hit;
+
+local mt_push(t: MemTab, b: int, d: int, w: int, ty: int, v: int, sec: int, fst: int) -> MemTab = t with {
+    kb = t.kb.push(b),
+    kd = t.kd.push(d),
+    kw = t.kw.push(w),
+    kt = t.kt.push(ty),
+    kv = t.kv.push(v),
+    ks = t.ks.push(sec),
+    kst = t.kst.push(fst),
+};
+
+local mt_kill(f: IrFunc, t: MemTab, b: int, d: int, w: int) -> MemTab = loop k {
+    initial .out = mt_empty();
+    while k < t.kb.len;
+    (eb, ed, ew) = (gi(t.kb, k, -1), gi(t.kd, k, 0), gi(t.kw, k, 0));
+    out' = if !may_alias(f, eb, ed, ew, b, d, w) then mt_push(
+        out,
+        eb,
+        ed,
+        ew,
+        gi(t.kt, k, -1),
+        gi(t.kv, k, -1),
+        gi(t.ks, k, 0),
+        gi(t.kst, k, 0),
+    ) else out;
+}.out;
+
+local mt_put(t: MemTab, b: int, d: int, w: int, ty: int, v: int, sec: int, fst: int) -> MemTab {
+    idx = mt_find(t, b, d, w);
+    if idx >= 0 {
+        t with {
+            kt = si(t.kt, idx, ty),
+            kv = si(t.kv, idx, v),
+            ks = si(t.ks, idx, sec),
+            kst = si(t.kst, idx, fst),
+        }
+    } else { mt_push(t, b, d, w, ty, v, sec, fst) }
+}
+
+local pass_lasf_rle_block(f: IrFunc, bs: int, bl: int, d0: [int], a0: [int]) -> (
+    [int],
+    [int],
+    int,
+    int,
+    int,
+) {
+    res = loop k {
+        initial .tab = mt_empty();
+        initial .dead = d0;
+        initial .al = a0;
+        initial .nf = 0;
+        initial .nr = 0;
+        initial .ns = 0;
+        while k < bl;
+        i = bs + k;
+        op = gi(f.ops, i, -1);
+        (lw, sw) = (load_width(op), store_width(op));
+        if is_mem_barrier(op) {
+            tab' = mt_empty();
+        } else if lw > 0 {
+            (b, d) = norm_addr(f, gi(f.a0, i, -1), mem_raw_disp(f, i, op));
+            (ty, sec, hit) = (gi(f.types, i, -1), gi(f.secret, i, 0), mt_find(tab, b, d, lw));
+            if hit >= 0
+                && gi(tab.kt, hit, -2) == ty
+                && gi(tab.ks, hit, -2) == sec
+                && gi(tab.kv, hit, -1) >= 0
+                && gi(tab.kv, hit, -1) < i {
+                (dead', al') = (si(dead, i, 1), si(al, i, gi(tab.kv, hit, -1)));
+                if gi(tab.kst, hit, 0) != 0 {
+                    nf' = nf + 1;
+                } else {
+                    nr' = nr + 1;
+                };
+            } else {
+                tab' = mt_put(tab, b, d, lw, ty, i, sec, 0);
+            };
+        } else if sw > 0 {
+            (b, d) = norm_addr(f, gi(f.a0, i, -1), mem_raw_disp(f, i, op));
+            val = gi(f.a1, i, -1);
+            (vty, vsec, hit) = (gi(f.types, val, -1), gi(f.secret, val, 0), mt_find(tab, b, d, sw));
+            if sw == 8
+                && hit >= 0
+                && gi(tab.kv, hit, -1) == val
+                && gi(tab.kt, hit, -2) == vty
+                && gi(tab.ks, hit, -2) == vsec {
+                (dead', ns') = (si(dead, i, 1), ns + 1);
+            } else {
+                t1 = mt_kill(f, tab, b, d, sw);
+                tab' = if sw == 8 && val >= 0 then mt_push(t1, b, d, sw, vty, val, vsec, 1) else t1;
+            };
+        };
+    };
+    (res.dead, res.al, res.nf, res.nr, res.ns)
+}
+
+local pass_lasf_rle(f: IrFunc) -> (IrFunc, int, int, int) {
+    n = f.ops.len;
+    st = loop b {
+        initial .dead = fill_ints(n, 0);
+        initial .al = fill_ints(n, -1);
+        initial .nf = 0;
+        initial .nr = 0;
+        initial .ns = 0;
+        while b < f.num_blocks;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        (d2, a2, df, dr, ds) = pass_lasf_rle_block(f, bs, bl, dead, al);
+        (dead', al', nf', nr', ns') = (d2, a2, nf + df, nr + dr, ns + ds);
+    };
+    if st.nf + st.nr + st.ns == 0 { (f, 0, 0, 0) } else {
+        (compact_ir(f, st.dead, st.al), st.nf, st.nr, st.ns)
+    }
+}
+
+local dse_covered(ov_b: [int], ov_d: [int], ov_w: [int], b: int, d: int, w: int) -> bool = loop k {
+    initial .hit = false;
+    while k < ov_b.len && !hit;
+    (eb, ed, ew) = (gi(ov_b, k, -1), gi(ov_d, k, 0), gi(ov_w, k, 0));
+    hit' = eb == b && ed <= d && ed + ew >= d + w;
+}.hit;
+
+local dse_filter_load(f: IrFunc, ob: [int], od: [int], ow: [int], lb: int, ld: int, lw: int) -> (
+    [int],
+    [int],
+    [int],
+) {
+    r = loop k {
+        initial .nb: [int] = [];
+        initial .nd: [int] = [];
+        initial .nw: [int] = [];
+        while k < ob.len;
+        (eb, ed, ew) = (gi(ob, k, -1), gi(od, k, 0), gi(ow, k, 0));
+        if !may_alias(f, eb, ed, ew, lb, ld, lw) {
+            nb*.push(eb);
+            nd*.push(ed);
+            nw*.push(ew);
+        };
+    };
+    (r.nb, r.nd, r.nw)
+}
+
+local pass_dse_block(f: IrFunc, bs: int, bl: int, d0: [int]) -> ([int], int) {
+    res = loop step {
+        initial .ob: [int] = [];
+        initial .od: [int] = [];
+        initial .ow: [int] = [];
+        initial .dead = d0;
+        initial .nd = 0;
+        while step < bl;
+        i = bs + bl - 1 - step;
+        op = gi(f.ops, i, -1);
+        (lw, sw) = (load_width(op), store_width(op));
+        if is_mem_barrier(op) {
+            (ob', od', ow') = ([], [], []);
+        } else if lw > 0 {
+            (b, d) = norm_addr(f, gi(f.a0, i, -1), mem_raw_disp(f, i, op));
+            (ob', od', ow') = dse_filter_load(f, ob, od, ow, b, d, lw);
+        } else if sw > 0 {
+            (b, d) = norm_addr(f, gi(f.a0, i, -1), mem_raw_disp(f, i, op));
+            if dse_covered(ob, od, ow, b, d, sw) {
+                (dead', nd') = (si(dead, i, 1), nd + 1);
+            } else {
+                ob*.push(b);
+                od*.push(d);
+                ow*.push(sw);
+            };
+        };
+    };
+    (res.dead, res.nd)
+}
+
+local pass_dse(f: IrFunc) -> (IrFunc, int) {
+    n = f.ops.len;
+    st = loop b {
+        initial .dead = fill_ints(n, 0);
+        initial .nd = 0;
+        while b < f.num_blocks;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        (d2, dd) = pass_dse_block(f, bs, bl, dead);
+        (dead', nd') = (d2, nd + dd);
+    };
+    if st.nd == 0 { (f, 0) } else { (compact_ir(f, st.dead, fill_ints(n, -1)), st.nd) }
+}
+
+/// Runs bounded copy-chain collapse, load-after-store forwarding, redundant load elimination, self-store
+/// elimination, and backward dead-store elimination on [f], preserving `@cryptosafe` verbatim and failing
+/// closed through `ir_validate`.
+optimize_copy_dse_lse_fn(f: IrFunc) -> (IrFunc, CopyDseLseStats) {
+    if f.cryptosafe { (f, copy_dse_lse_stats_zero() with { fns_skipped_cryptosafe = 1 }) } else {
+        st = loop r {
+            initial .cur = f;
+            initial .acc = copy_dse_lse_stats_zero();
+            initial .go = true;
+            while r < MAX_ROUNDS && go;
+            (f1, nc, np) = pass_copy_collapse(cur);
+            (f2, nf, nr, ns) = pass_lasf_rle(f1);
+            (f3, nd) = pass_dse(f2);
+            step_s = CopyDseLseStats(
+                copies_collapsed: nc,
+                trivial_phis_collapsed: np,
+                loads_forwarded: nf,
+                redundant_loads_elim: nr,
+                dead_stores_elim: nd,
+                self_stores_elim: ns,
+                fns_skipped_cryptosafe: 0,
+                fns_rolled_back: 0,
+            );
+            (cur', acc', go') = (f3, copy_dse_lse_stats_add(acc, step_s), nc + np + nf + nr + ns + nd > 0);
+        };
+        if ir_is_valid(st.cur) { (st.cur, st.acc) } else {
+            (f, copy_dse_lse_stats_zero() with { fns_rolled_back = 1 })
+        }
+    }
+}
+
+/// Applies [optimize_copy_dse_lse_fn] across all functions in [fns] and returns updated functions + stats.
+optimize_copy_dse_lse_workspace(fns: [IrFunc]) -> ([IrFunc], CopyDseLseStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .acc = copy_dse_lse_stats_zero();
+        while i < fns.len;
+        (f2, s2) = optimize_copy_dse_lse_fn(fns[i]);
+        out*.push(f2);
+        acc' = copy_dse_lse_stats_add(acc, s2);
+    };
+    (res.out, res.acc)
+}

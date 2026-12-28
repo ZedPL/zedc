@@ -1,0 +1,388 @@
+//! Pure-Zed WebAssembly/WASI direct instruction-selection helpers for pushed-up Low-ZIR primitives
+//! (`w230_04`, `PortCaps = []`).
+//!
+//! Implements thin, auditable WebAssembly 2.0 + SIMD128 + WASI direct lowering rules grounded in
+//! `docs/v091_audits/w226_01_cpu_wasm_low_zir_pushup_audit.md`:
+//! - Structured CFG (`block`, `loop`, `br_if`, `br`, `end`) with lexical depth & `@cryptosafe` gating.
+//! - Native 64-bit bit-manipulation ops (`i64.rotl`, `i64.rotr`, `i64.clz`, `i64.ctz`, `i64.popcnt`).
+//! - Branchless `select` (`0x1B`) and typed `select t` (`0x1C`) with constant-time validation.
+//! - SIMD128 `v128` `f32x4` vector ops (`0xFD` prefix) with lane, alignment, and linear-memory checks.
+//! - Bounds-elided linear-memory scalar loads (`u8`/`i32`/`i64`/`f32`/`f64`) when Low-ZIR BCE proves safety.
+
+PortCaps = [];
+
+import wasm_full.consts.{WASM_ALIGN, WASM_LIMITS, WASM_OP, WASM_VAL};
+import wasm_full.leb128.{append_bytes, push_uleb_unchecked};
+import wasm_full.opcodes_ext.{SIMD_OP, wasm_is_block_valtype};
+
+/// Target capability flags and linear-memory bounds for Wasm/WASI direct lowering.
+struct WasmSelectCaps {
+    simd128: bool,
+    relaxed_simd: bool,
+    wasi_p1: bool,
+    cryptosafe: bool,
+    max_mem_bytes: int,
+}
+
+/// Fail-closed validation and lowering errors for pushed-up Low-ZIR Wasm rules.
+type WasmSelectErr = #invalidBlockType
+    | #invalidBranchDepth
+    | #cryptosafeBranchForbidden
+    | #cryptosafeFpForbidden
+    | #simd128Disabled
+    | #invalidVectorLane
+    | #invalidAlign
+    | #boundsNotProven
+    | #linearMemOverflow
+    | #invalidShiftAmount
+    | #invalidSelectType;
+
+/// Encoded WebAssembly byte sequence plus audit metadata produced by a direct selector rule.
+struct WasmEmitResult { bytes: [int], inst_count: int, bounds_check_elided: bool, is_constant_time: bool }
+
+/// Structured WebAssembly control-flow primitives lowered from pushed-up Low-ZIR.
+type WasmStructuredCtrl = #block(int) | #loop(int) | #brIf(int, bool) | #br(int) | #end;
+
+/// Pushed-up 64-bit integer bit-manipulation primitives (`w226_01` P9).
+type LowZirBitopKind = #rotl | #rotr | #clz | #ctz | #popcnt;
+
+/// Pushed-up SIMD128 `f32x4` vector primitives (`w226_01` P11).
+type LowZirF32x4Op = #vload
+    | #vstore
+    | #splat
+    | #add
+    | #sub
+    | #mul
+    | #div
+    | #sqrt
+    | #min
+    | #max
+    | #extractLane
+    | #replaceLane;
+
+/// Descriptor for lowering one pushed-up `v128` `f32x4` instruction.
+struct LowZirF32x4Spec { op: LowZirF32x4Op, align_log2: int, offset: int, lane: int, in_bounds: bool }
+
+/// Scalar element types supported by bounds-elided linear-memory array loads (`w226_01` P4/P5).
+type LowZirScalarElemTy = #u8 | #i32 | #i64 | #f32 | #f64;
+
+/// Descriptor for a linear-memory load whose bounds check was proven redundant in Low-ZIR.
+struct LinearMemLoadSpec {
+    elem_ty: LowZirScalarElemTy,
+    base_offset: int,
+    elem_index: int,
+    proven_len: int,
+    align_log2: int,
+    bounds_proven: bool,
+}
+
+/// Unified pushed-up Low-ZIR instruction rule dispatched by `wasm_select_lower_batch`.
+type WasmPushupRule = #ctrl(WasmStructuredCtrl)
+    | #bitop(LowZirBitopKind)
+    | #rotConst(bool, int)
+    | #select(int, bool)
+    | #f32x4(LowZirF32x4Spec)
+    | #elidedLoad(LinearMemLoadSpec);
+
+/// Per-category instruction counts emitted by `wasm_select_lower_batch`.
+struct WasmBatchStats {
+    ctrl_ops: int,
+    bitops: int,
+    selects: int,
+    f32x4_ops: int,
+    elided_loads: int,
+    total_insts: int,
+    total_bytes: int,
+}
+
+/// Complete byte stream and audit statistics from lowering a batch of pushed-up Low-ZIR rules.
+struct WasmBatchResult { bytes: [int], stats: WasmBatchStats }
+
+/// Lane bounds and byte widths for `f32x4`, scalar loads, and typed `select` immediate encoding.
+local SELECT_CFG = {
+    #f32x4MaxLane -> 3,
+    #f32x4Bytes -> 16,
+    #typedSelectArity -> 1,
+    #u8Bytes -> 1,
+    #w32Bytes -> 4,
+    #w64Bytes -> 8,
+};
+
+/// Constructs default WASI Preview 1 capabilities with SIMD128 enabled and [max_mem_bytes] limit.
+wasm_caps_wasi_default(max_mem_bytes: int) -> WasmSelectCaps = WasmSelectCaps(
+    simd128: true,
+    relaxed_simd: false,
+    wasi_p1: true,
+    cryptosafe: false,
+    max_mem_bytes:,
+);
+
+/// Constructs `@cryptosafe` WASI capabilities (SIMD128 off, constant-time enforcement on).
+wasm_caps_cryptosafe(max_mem_bytes: int) -> WasmSelectCaps = WasmSelectCaps(
+    simd128: false,
+    relaxed_simd: false,
+    wasi_p1: true,
+    cryptosafe: true,
+    max_mem_bytes:,
+);
+
+/// Constructs baseline Wasm32 MVP capabilities with SIMD128 disabled.
+wasm_caps_mvp_no_simd(max_mem_bytes: int) -> WasmSelectCaps = WasmSelectCaps(
+    simd128: false,
+    relaxed_simd: false,
+    wasi_p1: true,
+    cryptosafe: false,
+    max_mem_bytes:,
+);
+
+/// Returns `true` iff [val_ty] is a floating-point Wasm value type (`f32` or `f64`).
+local is_fp_valtype(val_ty: int) -> bool = val_ty == WASM_VAL[#f32] || val_ty == WASM_VAL[#f64];
+
+/// Returns `true` iff [val_ty] is a valid non-void scalar or `v128` value type for `select`.
+local is_select_valtype(val_ty: int) -> bool = val_ty == WASM_VAL[#i32]
+    || val_ty == WASM_VAL[#i64]
+    || val_ty == WASM_VAL[#f32]
+    || val_ty == WASM_VAL[#f64]
+    || val_ty == WASM_VAL[#v128];
+
+/// Clamps [n] to `int[0..]` after callers have verified `n >= 0`.
+local as_nonneg(n: int) -> int[0..] = if n < 0 then 0 else n;
+
+/// Appends a `0xFD`-prefixed SIMD128 sub-opcode [sub_op] onto [buf].
+local emit_simd_prefix_op(buf: [int], sub_op: int[0..]) -> [int] = push_uleb_unchecked(
+    buf.push(WASM_OP[#prefixSimd]),
+    sub_op,
+);
+
+/// Returns `(opcode, elem_bytes, max_align_log2, is_fp)` for [elem_ty].
+local scalar_load_meta(elem_ty: LowZirScalarElemTy) -> (int, int, int, bool) = match elem_ty {
+    #u8 -> (WASM_OP[#i32Load8U], SELECT_CFG[#u8Bytes], WASM_ALIGN[#a1], false),
+    #i32 -> (WASM_OP[#i32Load], SELECT_CFG[#w32Bytes], WASM_ALIGN[#a4], false),
+    #i64 -> (WASM_OP[#i64Load], SELECT_CFG[#w64Bytes], WASM_ALIGN[#a8], false),
+    #f32 -> (WASM_OP[#f32Load], SELECT_CFG[#w32Bytes], WASM_ALIGN[#a4], true),
+    #f64 -> (WASM_OP[#f64Load], SELECT_CFG[#w64Bytes], WASM_ALIGN[#a8], true),
+};
+
+/// Constructs a single-instruction [WasmEmitResult] with [bytes], [elided], and [ct] flags.
+local emit_one(bytes: [int], elided: bool, ct: bool) -> WasmEmitResult = WasmEmitResult(
+    bytes:,
+    inst_count: 1,
+    bounds_check_elided: elided,
+    is_constant_time: ct,
+);
+
+/// Validates and emits a structured `block` or `loop` header opcode with result type [block_ty].
+local emit_ctrl_header(caps: WasmSelectCaps, op: int, block_ty: int) -> WasmEmitResult
+    | WasmSelectErr = if !wasm_is_block_valtype(block_ty) { #invalidBlockType } else if caps.cryptosafe
+    && is_fp_valtype(block_ty) { #cryptosafeFpForbidden } else { emit_one([op, block_ty], false, true) };
+
+/// Direct selector for structured WebAssembly control flow (`block`/`loop`/`br_if`/`br`/`end`).
+wasm_select_structured_ctrl(
+    caps: WasmSelectCaps,
+    ctrl: WasmStructuredCtrl,
+    active_depth: int,
+) -> WasmEmitResult | WasmSelectErr = match ctrl {
+    #block(block_ty) -> emit_ctrl_header(caps, WASM_OP[#block], block_ty),
+    #loop(block_ty) -> emit_ctrl_header(caps, WASM_OP[#loop], block_ty),
+    #brIf(depth, cond_is_secret) -> if depth < 0 || depth >= active_depth {
+        #invalidBranchDepth
+    } else if caps.cryptosafe && cond_is_secret { #cryptosafeBranchForbidden } else {
+        emit_one(push_uleb_unchecked([WASM_OP[#brIf]], as_nonneg(depth)), false, !cond_is_secret)
+    },
+    #br(depth) -> if depth < 0 || depth >= active_depth { #invalidBranchDepth } else {
+        emit_one(push_uleb_unchecked([WASM_OP[#br]], as_nonneg(depth)), false, true)
+    },
+    #end -> if active_depth <= 0 { #invalidBranchDepth } else { emit_one([WASM_OP[#end]], false, true) },
+};
+
+/// Direct selector for a structured `block <ty> { loop void { body; br_if 0 } }` loop frame.
+wasm_select_counted_loop(
+    caps: WasmSelectCaps,
+    block_ty: int,
+    cond_is_secret: bool,
+    body_bytes: [int],
+) -> WasmEmitResult | WasmSelectErr = if !wasm_is_block_valtype(block_ty) {
+    #invalidBlockType
+} else if caps.cryptosafe && is_fp_valtype(block_ty) { #cryptosafeFpForbidden } else if caps.cryptosafe
+    && cond_is_secret { #cryptosafeBranchForbidden } else {
+    b0 = [WASM_OP[#block], block_ty, WASM_OP[#loop], WASM_VAL[#blockVoid]];
+    b1 = append_bytes(b0, body_bytes);
+    b2 = push_uleb_unchecked(b1.push(WASM_OP[#brIf]), 0).push(WASM_OP[#end]).push(WASM_OP[#end]);
+    WasmEmitResult(bytes: b2, inst_count: 5, bounds_check_elided: false, is_constant_time: !cond_is_secret)
+};
+
+/// Direct selector for pushed-up 64-bit hardware bitops (`i64.rotl`/`rotr`/`clz`/`ctz`/`popcnt`).
+wasm_select_i64_bitop(caps: WasmSelectCaps, kind: LowZirBitopKind) -> WasmEmitResult {
+    _ = caps.wasi_p1;
+    op = match kind {
+        #rotl -> WASM_OP[#i64Rotl],
+        #rotr -> WASM_OP[#i64Rotr],
+        #clz -> WASM_OP[#i64Clz],
+        #ctz -> WASM_OP[#i64Ctz],
+        #popcnt -> WASM_OP[#i64Popcnt],
+    };
+    emit_one([op], false, true)
+}
+
+/// Direct selector for constant-distance 64-bit rotation (`shift` in `0..=63`).
+wasm_select_i64_rot_const(caps: WasmSelectCaps, is_left: bool, shift: int) -> WasmEmitResult | WasmSelectErr {
+    _ = caps.wasi_p1;
+    if shift < 0 || shift > WASM_LIMITS[#i64ShiftMax] { #invalidShiftAmount } else if shift == 0 {
+        WasmEmitResult(bytes: [], inst_count: 0, bounds_check_elided: false, is_constant_time: true)
+    } else {
+        rot_op = if is_left then WASM_OP[#i64Rotl] else WASM_OP[#i64Rotr];
+        WasmEmitResult(
+            bytes: [WASM_OP[#i64Const], shift, rot_op],
+            inst_count: 2,
+            bounds_check_elided: false,
+            is_constant_time: true,
+        )
+    }
+}
+
+/// Direct selector for branchless WebAssembly `select` (`0x1B`) or typed `select t` (`0x1C`).
+wasm_select_branchless(caps: WasmSelectCaps, val_ty: int, typed_select: bool) -> WasmEmitResult
+    | WasmSelectErr = if !is_select_valtype(val_ty) { #invalidSelectType } else if caps.cryptosafe
+    && is_fp_valtype(val_ty) { #cryptosafeFpForbidden } else if val_ty == WASM_VAL[#v128] && !caps.simd128 {
+    #simd128Disabled
+} else if typed_select {
+    emit_one([WASM_OP[#selectT], SELECT_CFG[#typedSelectArity], val_ty], false, true)
+} else { emit_one([WASM_OP[#select]], false, true) };
+
+/// Emits a `v128.load` or `v128.store` memarg after verifying alignment, BCE proof, and memory limit.
+local select_f32x4_mem(caps: WasmSelectCaps, sub_op: int[0..], spec: LowZirF32x4Spec) -> WasmEmitResult
+    | WasmSelectErr = if !spec.in_bounds { #boundsNotProven } else if spec.align_log2 < 0
+    || spec.align_log2 > WASM_ALIGN[#a16] { #invalidAlign } else if spec.offset < 0
+    || spec.offset + SELECT_CFG[#f32x4Bytes] > caps.max_mem_bytes { #linearMemOverflow } else {
+    b0 = emit_simd_prefix_op([], sub_op);
+    b1 = push_uleb_unchecked(b0, as_nonneg(spec.align_log2));
+    b2 = push_uleb_unchecked(b1, as_nonneg(spec.offset));
+    emit_one(b2, true, false)
+};
+
+/// Validates lane index (`0..=3`) and emits `f32x4.extract_lane` or `f32x4.replace_lane`.
+local select_f32x4_lane(sub_op: int[0..], lane: int) -> WasmEmitResult | WasmSelectErr = if lane < 0
+    || lane > SELECT_CFG[#f32x4MaxLane] { #invalidVectorLane } else {
+    emit_one(emit_simd_prefix_op([], sub_op).push(lane), false, false)
+};
+
+/// Direct selector for pushed-up SIMD128 `v128` `f32x4` vector primitives (`0xFD` prefix).
+wasm_select_f32x4(caps: WasmSelectCaps, spec: LowZirF32x4Spec) -> WasmEmitResult
+    | WasmSelectErr = if !caps.simd128 { #simd128Disabled } else if caps.cryptosafe {
+    #cryptosafeFpForbidden
+} else {
+    match spec.op {
+        #vload -> select_f32x4_mem(caps, SIMD_OP[#v128Load], spec),
+        #vstore -> select_f32x4_mem(caps, SIMD_OP[#v128Store], spec),
+        #extractLane -> select_f32x4_lane(SIMD_OP[#f32x4Extract], spec.lane),
+        #replaceLane -> select_f32x4_lane(SIMD_OP[#f32x4Replace], spec.lane),
+        #splat -> emit_one(emit_simd_prefix_op([], SIMD_OP[#f32x4Splat]), false, false),
+        #add -> emit_one(emit_simd_prefix_op([], SIMD_OP[#f32x4Add]), false, false),
+        #sub -> emit_one(emit_simd_prefix_op([], SIMD_OP[#f32x4Sub]), false, false),
+        #mul -> emit_one(emit_simd_prefix_op([], SIMD_OP[#f32x4Mul]), false, false),
+        #div -> emit_one(emit_simd_prefix_op([], SIMD_OP[#f32x4Div]), false, false),
+        #sqrt -> emit_one(emit_simd_prefix_op([], SIMD_OP[#f32x4Sqrt]), false, false),
+        #min -> emit_one(emit_simd_prefix_op([], SIMD_OP[#f32x4Min]), false, false),
+        #max -> emit_one(emit_simd_prefix_op([], SIMD_OP[#f32x4Max]), false, false),
+    }
+};
+
+/// Direct selector for linear-memory scalar loads whose bounds check was elided in Low-ZIR.
+wasm_select_bounds_elided_load(caps: WasmSelectCaps, spec: LinearMemLoadSpec) -> WasmEmitResult
+    | WasmSelectErr {
+    (op, elem_bytes, max_align, is_fp) = scalar_load_meta(spec.elem_ty);
+    if !spec.bounds_proven
+        || spec.proven_len <= 0
+        || spec.elem_index < 0
+        || spec.elem_index >= spec.proven_len { #boundsNotProven } else if spec.align_log2 < 0
+        || spec.align_log2 > max_align { #invalidAlign } else if caps.cryptosafe && is_fp {
+        #cryptosafeFpForbidden
+    } else if spec.base_offset < 0 { #linearMemOverflow } else {
+        eff_off = spec.base_offset + spec.elem_index * elem_bytes;
+        if eff_off < 0 || eff_off + elem_bytes > caps.max_mem_bytes { #linearMemOverflow } else {
+            b0 = push_uleb_unchecked([op], as_nonneg(spec.align_log2));
+            b1 = push_uleb_unchecked(b0, as_nonneg(eff_off));
+            emit_one(b1, true, !is_fp)
+        }
+    }
+}
+
+/// Computes the updated lexical control-frame nesting depth after [ctrl].
+local next_ctrl_depth(depth: int, ctrl: WasmStructuredCtrl) -> int = match ctrl {
+    #block(_) -> depth + 1,
+    #loop(_) -> depth + 1,
+    #end -> depth - 1,
+    _ -> depth,
+};
+
+/// Lowers an ordered sequence of pushed-up Low-ZIR [rules] into one Wasm byte buffer with balanced structured
+/// control-frame verification.
+wasm_select_lower_batch(caps: WasmSelectCaps, rules: [WasmPushupRule]) -> WasmBatchResult | WasmSelectErr {
+    st = loop i {
+        initial .bytes: [int] = [];
+        initial .depth = 0;
+        initial .ctrl_ops = 0;
+        initial .bitops = 0;
+        initial .selects = 0;
+        initial .f32x4_ops = 0;
+        initial .elided_loads = 0;
+        initial .total_insts = 0;
+        initial .ok = true;
+        initial .err: WasmSelectErr = #invalidBlockType;
+        while i < rules.len && ok;
+        rule = rules[i];
+        step = match rule {
+            #ctrl(c) -> wasm_select_structured_ctrl(caps, c, depth),
+            #bitop(k) -> wasm_select_i64_bitop(caps, k),
+            #rotConst(is_l, sh) -> wasm_select_i64_rot_const(caps, is_l, sh),
+            #select(ty, typed) -> wasm_select_branchless(caps, ty, typed),
+            #f32x4(sp) -> wasm_select_f32x4(caps, sp),
+            #elidedLoad(ld) -> wasm_select_bounds_elided_load(caps, ld),
+        };
+        match step {
+            WasmEmitResult(bytes: bs, inst_count: ic, bounds_check_elided: _, is_constant_time: _) -> {
+                bytes' = append_bytes(bytes, bs);
+                total_insts' = total_insts + ic;
+                match rule {
+                    #ctrl(c) -> {
+                        depth' = next_ctrl_depth(depth, c);
+                        ctrl_ops' = ctrl_ops + 1;
+                    },
+                    #bitop(_) -> {
+                        bitops' = bitops + 1;
+                    },
+                    #rotConst(_, _) -> {
+                        bitops' = bitops + 1;
+                    },
+                    #select(_, _) -> {
+                        selects' = selects + 1;
+                    },
+                    #f32x4(_) -> {
+                        f32x4_ops' = f32x4_ops + 1;
+                    },
+                    #elidedLoad(_) -> {
+                        elided_loads' = elided_loads + 1;
+                    },
+                };
+            },
+            e -> {
+                ok' = false;
+                err' = e;
+            },
+        };
+    };
+    if !st.ok { st.err } else if st.depth != 0 { #invalidBranchDepth } else {
+        WasmBatchResult(
+            bytes: st.bytes,
+            stats: WasmBatchStats(
+                ctrl_ops: st.ctrl_ops,
+                bitops: st.bitops,
+                selects: st.selects,
+                f32x4_ops: st.f32x4_ops,
+                elided_loads: st.elided_loads,
+                total_insts: st.total_insts,
+                total_bytes: st.bytes.len,
+            ),
+        )
+    }
+}

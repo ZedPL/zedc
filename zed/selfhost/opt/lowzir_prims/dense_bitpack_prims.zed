@@ -1,0 +1,491 @@
+//! Pure-Zed (`PortCaps = []`) structured Low-ZIR `@dense` word-aligned bitfield extract/insert & word-rounded
+//! backing-size primitives targeting `x86_64`, `arm64`, `riscv64`, `wasm32`, `wasm64`, `mcu32`, and `mcu8`.
+
+PortCaps = [];
+
+import bytes_util.{gi, si};
+import codegen.dense_arch_parity.dense_parity_layout.{
+    dense_is_pow2_divisor,
+    dense_needs_guard_word,
+    dense_parity_bit_mask,
+    dense_parity_lsr64,
+    dense_parity_shl64,
+    dense_parity_sign_extend,
+    dense_parity_trunc64_s,
+};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_load_i64,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_store_i64,
+};
+
+/// Target ISA family supported by structured Low-ZIR `@dense` bitpack primitives.
+type DenseTarget = #x86_64 | #arm64 | #riscv64 | #wasm32 | #wasm64 | #mcu32 | #mcu8;
+
+/// Fail-closed error atoms for geometry, bounds, Low-ZIR emission, IR audit, and word-memory checks.
+type DensePrimErr = #invalidWidth
+    | #invalidLen
+    | #invalidHeaderWords
+    | #outOfBounds
+    | #oobWordAccess
+    | #guardWordWrite
+    | #misalignedAccess
+    | #tailBitsDirty
+    | #nonUniqueRc
+    | #invalidIr;
+
+/// Canonical word-rounded backing-size geometry for `(target, elem_bits, len, header_words)`.
+struct DenseBackingSpec {
+    target: DenseTarget,
+    elem_bits: int,
+    len: int,
+    header_words: int,
+    word_bits: int,
+    word_bytes: int,
+    word_shift: int,
+    total_bits: int,
+    logical_bytes: int,
+    data_words: int,
+    guard_words: int,
+    alloc_words: int,
+    alloc_bytes: int,
+    tail_unused_bits: int,
+}
+
+/// Configuration for structured Low-ZIR `@dense` word-aligned extract/insert emission.
+struct DenseAccessCfg {
+    target: DenseTarget,
+    elem_bits: int,
+    header_words: int,
+    is_signed: bool,
+    range_lo: int,
+}
+
+/// SSA virtual register handles returned by [emit_lowzir_dense_backing_size].
+struct DenseBackingVregs {
+    total_bits: int,
+    data_words: int,
+    guard_words: int,
+    alloc_words: int,
+    alloc_bytes: int,
+}
+
+/// Executable word-aligned backing memory image for verifying OOB, guard-word, and tail-zero safety.
+struct DenseWordMem {
+    spec: DenseBackingSpec,
+    rc: int,
+    words: [int],
+    word_reads: int,
+    word_writes: int,
+    guard_reads: int,
+}
+
+local MAX_W = 64;
+
+/// Returns all 7 target architectures covering x86_64, arm64, riscv64, wasm (32/64), and mcu (32/8).
+dense_all_targets() -> [DenseTarget] = [#x86_64, #arm64, #riscv64, #wasm32, #wasm64, #mcu32, #mcu8];
+
+/// Returns `log2(word_bits)` for [target] (`6` -> 64b, `5` -> 32b, `3` -> 8b).
+dense_target_word_shift(target: DenseTarget) -> int = match target {
+    (#x86_64 | #arm64 | #riscv64 | #wasm64) -> 6,
+    (#wasm32 | #mcu32) -> 5,
+    #mcu8 -> 3,
+};
+
+/// Returns native backing word width in bits (`64`, `32`, or `8`) for [target].
+dense_target_word_bits(target: DenseTarget) -> int = shl(1, dense_target_word_shift(target));
+
+/// Returns native backing word size in bytes (`8`, `4`, or `1`) for [target].
+dense_target_word_bytes(target: DenseTarget) -> int = shr(dense_target_word_bits(target), 3);
+
+/// Returns `true` iff [target] requires strict natural alignment on word memory operations.
+dense_target_strict_align(target: DenseTarget) -> bool = match target { #x86_64 -> false, _ -> true };
+
+/// Returns the number of aligned native words touched by a branchless read for `(word_bits, elem_bits)`.
+dense_read_span_words(word_bits: int, elem_bits: int) -> int {
+    wsh = if word_bits == 64 { 6 } else if word_bits == 32 { 5 } else { 3 };
+    if dense_is_pow2_divisor(elem_bits, word_bits) { 1 } else if bitAnd(elem_bits, word_bits - 1) == 0 {
+        shr(elem_bits, wsh)
+    } else if elem_bits <= word_bits { 2 } else { shr(elem_bits + word_bits - 1, wsh) + 1 }
+}
+
+/// Computes exact word-rounded backing-size geometry for `(target, elem_bits, len, header_words)`.
+dense_compute_backing_spec(
+    target: DenseTarget,
+    elem_bits: int,
+    len: int,
+    header_words: int,
+) -> DenseBackingSpec | DensePrimErr = if elem_bits < 1 || elem_bits > MAX_W { #invalidWidth } else if len
+    < 0 { #invalidLen } else if header_words < 0 { #invalidHeaderWords } else {
+    wsh = dense_target_word_shift(target);
+    (wb, total_bits) = (shl(1, wsh), len * elem_bits);
+    wbytes = shr(wb, 3);
+    logical_bytes = if total_bits == 0 { 0 } else { shr(total_bits + 7, 3) };
+    data_words = if total_bits == 0 { 0 } else { shr(total_bits + wb - 1, wsh) };
+    guard_words = if dense_needs_guard_word(wb, elem_bits, len) { 1 } else { 0 };
+    alloc_words = data_words + guard_words;
+    DenseBackingSpec(
+        target:,
+        elem_bits:,
+        len:,
+        header_words:,
+        word_bits: wb,
+        word_bytes: wbytes,
+        word_shift: wsh,
+        total_bits:,
+        logical_bytes:,
+        data_words:,
+        guard_words:,
+        alloc_words:,
+        alloc_bytes: alloc_words * wbytes,
+        tail_unused_bits: data_words * wb - total_bits,
+    )
+};
+
+/// Verifies element index and owned word bounds for a read (`is_write=false`) or write (`is_write=true`).
+dense_check_access_bounds(spec: DenseBackingSpec, idx: int, is_write: bool) -> (int, int, int)
+    | DensePrimErr = if spec.elem_bits < 1 || spec.elem_bits > MAX_W { #invalidWidth } else if idx < 0
+    || idx >= spec.len { #outOfBounds } else {
+    bp = idx * spec.elem_bits;
+    (wi, bo) = (shr(bp, spec.word_shift), bitAnd(bp, spec.word_bits - 1));
+    if is_write {
+        last_w = shr(bp + spec.elem_bits - 1, spec.word_shift);
+        if last_w >= spec.data_words { #guardWordWrite } else if last_w >= spec.alloc_words {
+            #oobWordAccess
+        } else { (wi, bo, last_w - wi + 1) }
+    } else {
+        span = dense_read_span_words(spec.word_bits, spec.elem_bits);
+        if wi + span > spec.alloc_words { #oobWordAccess } else { (wi, bo, span) }
+    }
+};
+
+local op2(b: IrBuilder, op: int, x: int, y: int) -> (IrBuilder, int) {
+    irb_emit(b, op, TY[#i64], x, y, 0, 0, 0)
+}
+
+local emit_mul_w(b0: IrBuilder, v: int, w: int) -> (IrBuilder, int) {
+    sh = match w { 1 -> 0, 2 -> 1, 4 -> 2, 8 -> 3, 16 -> 4, 32 -> 5, 64 -> 6, _ -> -1 };
+    if sh == 0 { (b0, v) } else if sh > 0 {
+        (b1, sv) = irb_const_i64(b0, sh);
+        op2(b1, IR[#shl], v, sv)
+    } else {
+        (b1, wv) = irb_const_i64(b0, w);
+        op2(b1, IR[#mul], v, wv)
+    }
+}
+
+local emit_wld(b0: IrBuilder, t: DenseTarget, a: int, d: int) -> (IrBuilder, int) = match t {
+    (#x86_64 | #arm64 | #riscv64 | #wasm64) -> irb_load_i64(b0, a, d),
+    (#wasm32 | #mcu32) -> irb_emit(b0, IR[#rt_load_u32], TY[#i64], a, 0, 0, d, 0),
+    #mcu8 -> irb_emit(b0, IR[#rt_load_u8], TY[#i64], a, 0, 0, d, 0),
+};
+
+local emit_wst(b0: IrBuilder, t: DenseTarget, a: int, v: int, d: int) -> IrBuilder = match t {
+    (#x86_64 | #arm64 | #riscv64 | #wasm64) -> irb_store_i64(b0, a, v, d),
+    (#wasm32 | #mcu32) -> irb_emit(b0, IR[#rt_store_u32], TY[#i64], a, v, 0, d, 0)[0],
+    #mcu8 -> irb_emit(b0, IR[#rt_store_u8], TY[#i64], a, v, 0, d, 0)[0],
+};
+
+/// Emits structured Low-ZIR computing word-rounded backing size for dynamic [len_v] on [target].
+emit_lowzir_dense_backing_size(b0: IrBuilder, target: DenseTarget, len_v: int, elem_bits: int) -> (
+    IrBuilder,
+    DenseBackingVregs,
+)
+    | DensePrimErr = if elem_bits < 1 || elem_bits > MAX_W { #invalidWidth } else {
+    wsh = dense_target_word_shift(target);
+    (wb, bsh) = (shl(1, wsh), wsh - 3);
+    (b1, total_bits) = emit_mul_w(b0, len_v, elem_bits);
+    (b2, c_wm1) = irb_const_i64(b1, wb - 1);
+    (b3, c_wsh) = irb_const_i64(b2, wsh);
+    (b4, z0) = irb_const_i64(b3, 0);
+    (b5, padded) = op2(b4, IR[#add], total_bits, c_wm1);
+    (b6, raw_dw) = op2(b5, IR[#shr], padded, c_wsh);
+    (b7, nz) = irb_emit(b6, IR[#cmp], TY[#i64], len_v, z0, CC[#g], 0, 0);
+    (b8, data_words) = irb_emit(b7, IR[#select], TY[#i64], nz, raw_dw, z0, 0, 0);
+    needs_gw = !dense_is_pow2_divisor(elem_bits, wb) && bitAnd(elem_bits, wb - 1) != 0;
+    (b9, guard_words, alloc_words) = if !needs_gw { (b8, z0, data_words) } else {
+        (ba, one) = irb_const_i64(b8, 1);
+        (bb, gv) = irb_emit(ba, IR[#select], TY[#i64], nz, one, z0, 0, 0);
+        (bc, av) = op2(bb, IR[#add], data_words, gv);
+        (bc, gv, av)
+    };
+    (b10, alloc_bytes) = if bsh == 0 { (b9, alloc_words) } else {
+        (bd, bsv) = irb_const_i64(b9, bsh);
+        op2(bd, IR[#shl], alloc_words, bsv)
+    };
+    vr = DenseBackingVregs(total_bits:, data_words:, guard_words:, alloc_words:, alloc_bytes:);
+    (b10, vr)
+};
+
+/// Emits strictly word-aligned `(word_addr, bit_off)` for element [idx_v] in [data_ptr].
+emit_lowzir_dense_word_addr(b0: IrBuilder, cfg: DenseAccessCfg, data_ptr: int, idx_v: int) -> (
+    IrBuilder,
+    int,
+    int,
+)
+    | DensePrimErr = if cfg.elem_bits < 1 || cfg.elem_bits > MAX_W { #invalidWidth } else if cfg.header_words
+    < 0 { #invalidHeaderWords } else {
+    wsh = dense_target_word_shift(cfg.target);
+    (wb, bsh) = (shl(1, wsh), wsh - 3);
+    (b1, bp) = emit_mul_w(b0, idx_v, cfg.elem_bits);
+    (b2, c_wsh) = irb_const_i64(b1, wsh);
+    (b3, c_wm) = irb_const_i64(b2, wb - 1);
+    (b4, wi) = op2(b3, IR[#shr], bp, c_wsh);
+    (b5, bo) = op2(b4, IR[#and], bp, c_wm);
+    (b6, wi_h) = if cfg.header_words == 0 { (b5, wi) } else {
+        (ba, hw) = irb_const_i64(b5, cfg.header_words);
+        op2(ba, IR[#add], wi, hw)
+    };
+    (b7, boff) = if bsh == 0 { (b6, wi_h) } else {
+        (bb, bsv) = irb_const_i64(b6, bsh);
+        op2(bb, IR[#shl], wi_h, bsv)
+    };
+    (b8, waddr) = op2(b7, IR[#add], data_ptr, boff);
+    (b8, waddr, bo)
+};
+
+/// Emits structured Low-ZIR word-aligned bitfield extract for [cfg] (`is_signed`, `range_lo`).
+emit_lowzir_dense_extract(b0: IrBuilder, cfg: DenseAccessCfg, data_ptr: int, idx_v: int) -> (IrBuilder, int)
+    | DensePrimErr = match emit_lowzir_dense_word_addr(b0, cfg, data_ptr, idx_v) {
+    (e is DensePrimErr) -> e,
+    (b1, wa, bo) -> {
+        (wb, wbytes) = (dense_target_word_bits(cfg.target), dense_target_word_bytes(cfg.target));
+        span = dense_read_span_words(wb, cfg.elem_bits);
+        (b2, w0) = emit_wld(b1, cfg.target, wa, 0);
+        (b3, acc0) = op2(b2, IR[#shr], w0, bo);
+        (b4, z0) = irb_const_i64(b3, 0);
+        (b5, c64) = irb_const_i64(b4, MAX_W);
+        st = loop k {
+            initial .cb = b5;
+            initial .acc = acc0;
+            while k + 1 < span;
+            kk = k + 1;
+            (ba, wk) = emit_wld(cb, cfg.target, wa, kk * wbytes);
+            (bb, kwb) = irb_const_i64(ba, kk * wb);
+            (bc, sh) = op2(bb, IR[#sub], kwb, bo);
+            (bd, ok) = irb_emit(bc, IR[#cmp], TY[#i64], sh, c64, CC[#b], 0, 0);
+            (be, shs) = irb_emit(bd, IR[#select], TY[#i64], ok, sh, z0, 0, 0);
+            (bf, pr) = op2(be, IR[#shl], wk, shs);
+            (bg, pt) = irb_emit(bf, IR[#select], TY[#i64], ok, pr, z0, 0, 0);
+            (bh, na) = op2(bg, IR[#or], acc, pt);
+            (cb', acc') = (bh, na);
+        };
+        (b6, m) = if cfg.elem_bits >= MAX_W { (st.cb, st.acc) } else {
+            (bm, mv) = irb_const_i64(st.cb, dense_parity_bit_mask(cfg.elem_bits));
+            op2(bm, IR[#and], st.acc, mv)
+        };
+        if cfg.is_signed && cfg.elem_bits < MAX_W {
+            (bs1, shv) = irb_const_i64(b6, MAX_W - cfg.elem_bits);
+            (bs2, s1) = op2(bs1, IR[#shl], m, shv);
+            op2(bs2, IR[#sar], s1, shv)
+        } else if cfg.range_lo != 0 {
+            (br1, lv) = irb_const_i64(b6, cfg.range_lo);
+            op2(br1, IR[#add], m, lv)
+        } else { (b6, m) }
+    },
+};
+
+local rmw_lo(b0: IrBuilder, t: DenseTarget, wa: int, d: int, v: (int, int, int)) -> IrBuilder {
+    (bv, mv, bo) = v;
+    (b1, m1) = irb_const_i64(b0, -1);
+    (b2, wo) = emit_wld(b1, t, wa, d);
+    (b3, lm) = op2(b2, IR[#shl], mv, bo);
+    (b4, ln) = op2(b3, IR[#xor], lm, m1);
+    (b5, wc) = op2(b4, IR[#and], wo, ln);
+    (b6, bs) = op2(b5, IR[#shl], bv, bo);
+    (b7, wn) = op2(b6, IR[#or], wc, bs);
+    emit_wst(b7, t, wa, wn, d)
+}
+
+local rmw_hi(b0: IrBuilder, t: DenseTarget, wa: int, v: (int, int, int), sp: (int, int, int)) -> IrBuilder {
+    (bv, mv, bo) = v;
+    (d, lim, rb) = sp;
+    (b1, lv) = irb_const_i64(b0, lim);
+    (b2, c) = irb_emit(b1, IR[#cmp], TY[#i64], bo, lv, CC[#g], 0, 0);
+    (b3, br) = irb_emit_br_placeholder(b2, c, b2.block_start.len);
+    (b4, _) = irb_open_block(b3);
+    (b5, m1) = irb_const_i64(b4, -1);
+    (b6, rv) = irb_const_i64(b5, rb);
+    (b7, rem) = op2(b6, IR[#sub], rv, bo);
+    (b8, wo) = emit_wld(b7, t, wa, d);
+    (b9, hm) = op2(b8, IR[#shr], mv, rem);
+    (b10, hn) = op2(b9, IR[#xor], hm, m1);
+    (b11, wc) = op2(b10, IR[#and], wo, hn);
+    (b12, bh) = op2(b11, IR[#shr], bv, rem);
+    (b13, wn) = op2(b12, IR[#or], wc, bh);
+    (b14, j) = irb_emit_jmp_placeholder(emit_wst(b13, t, wa, wn, d));
+    (b15, mb) = irb_open_block(irb_patch_br_else(b14, br, b14.block_start.len));
+    (b16, _) = irb_const_i64(b15, 0);
+    irb_patch_jmp_phi(b16, j, mb, [], [])
+}
+
+/// Emits structured Low-ZIR word-aligned bitfield insert (guarding spill stores so guard word is untouched).
+emit_lowzir_dense_insert(
+    b0: IrBuilder,
+    cfg: DenseAccessCfg,
+    data_ptr: int,
+    idx_v: int,
+    val_v: int,
+) -> IrBuilder | DensePrimErr = match emit_lowzir_dense_word_addr(b0, cfg, data_ptr, idx_v) {
+    (e is DensePrimErr) -> e,
+    (b1, wa, bo) -> {
+        (t, w) = (cfg.target, cfg.elem_bits);
+        (wb, wbytes) = (dense_target_word_bits(t), dense_target_word_bytes(t));
+        (b2, adj) = if cfg.range_lo == 0 { (b1, val_v) } else {
+            (ba, lv) = irb_const_i64(b1, cfg.range_lo);
+            op2(ba, IR[#sub], val_v, lv)
+        };
+        (b3, mv) = irb_const_i64(b2, dense_parity_bit_mask(w));
+        (b4, bv) = if w >= MAX_W { (b3, adj) } else { op2(b3, IR[#and], adj, mv) };
+        v = (bv, mv, bo);
+        b5 = rmw_lo(b4, t, wa, 0, v);
+        if dense_is_pow2_divisor(w, wb) { b5 } else if w <= wb {
+            rmw_hi(b5, t, wa, v, (wbytes, wb - w, wb))
+        } else {
+            (fw, rb) = (shr(w, dense_target_word_shift(t)), bitAnd(w, wb - 1));
+            bm = loop k {
+                initial .cb = b5;
+                while k + 1 < fw;
+                kk = k + 1;
+                cb' = rmw_hi(cb, t, wa, v, (kk * wbytes, -1, kk * wb));
+            }.cb;
+            if rb == 0 { rmw_hi(bm, t, wa, v, (fw * wbytes, 0, fw * wb)) } else {
+                bp = rmw_hi(bm, t, wa, v, (fw * wbytes, -1, fw * wb));
+                rmw_hi(bp, t, wa, v, ((fw + 1) * wbytes, wb - rb, (fw + 1) * wb))
+            }
+        }
+    },
+};
+
+/// Audits a compiled Low-ZIR [IrFunc] for `ir_validate` soundness and target-native aligned word accesses.
+audit_lowzir_dense_ir(fn: IrFunc, target: DenseTarget) -> #ok | DensePrimErr = if ir_validate(
+    fn,
+) is #invalidIr | #cryptoViolation { #invalidIr } else {
+    (wb, wbytes) = (dense_target_word_bits(target), dense_target_word_bytes(target));
+    wld = if wb == 64 { IR[#load_i64] } else if wb == 32 { IR[#rt_load_u32] } else { IR[#rt_load_u8] };
+    wst = if wb == 64 { IR[#store_i64] } else if wb == 32 { IR[#rt_store_u32] } else { IR[#rt_store_u8] };
+    loop i {
+        initial .res: #ok | DensePrimErr = #ok;
+        while i < fn.ops.len && res is #ok;
+        (op, im) = (gi(fn.ops, i, -1), gi(fn.imm, i, 0));
+        is_rt = op >= IR[#rt_load_u8] && op <= IR[#rt_store_u64];
+        is_mem = op == IR[#load_i64] || op == IR[#store_i64] || is_rt;
+        if is_mem && (op != wld && op != wst || im < 0 || bitAnd(im, wbytes - 1) != 0) {
+            res' = #misalignedAccess;
+        };
+    }.res
+};
+
+/// Allocates a zero-initialized word-aligned [DenseWordMem] backing buffer for `(target, elem_bits, len)`.
+dense_mem_new(target: DenseTarget, elem_bits: int, len: int, header_words: int, rc: int) -> DenseWordMem
+    | DensePrimErr = match dense_compute_backing_spec(target, elem_bits, len, header_words) {
+    (e is DensePrimErr) -> e,
+    spec -> DenseWordMem(
+        spec:,
+        rc:,
+        words: for _ in 0..<spec.alloc_words { 0 },
+        word_reads: 0,
+        word_writes: 0,
+        guard_reads: 0,
+    ),
+};
+
+/// Executes a word-aligned bitfield extract against [mem], enforcing owned-word bounds and guard tracking.
+dense_mem_extract(mem: DenseWordMem, idx: int, is_signed: bool, range_lo: int) -> (DenseWordMem, int)
+    | DensePrimErr = match dense_check_access_bounds(mem.spec, idx, false) {
+    (e is DensePrimErr) -> e,
+    (wi, bo, span) -> if wi < 0 || wi + span > mem.words.len { #oobWordAccess } else {
+        (wb, wmask) = (mem.spec.word_bits, dense_parity_bit_mask(mem.spec.word_bits));
+        st = loop k {
+            initial .acc = 0;
+            initial .rd = mem.word_reads;
+            initial .grd = mem.guard_reads;
+            while k < span;
+            slot = wi + k;
+            wv = bitAnd(gi(mem.words, slot, 0), wmask);
+            (rd', grd') = (rd + 1, if slot >= mem.spec.data_words { grd + 1 } else { grd });
+            acc' = if k == 0 { dense_parity_lsr64(wv, bo) } else {
+                sh = k * wb - bo;
+                if sh < MAX_W { bitOr(acc, dense_parity_shl64(wv, sh)) } else { acc }
+            };
+        };
+        raw = if mem.spec.elem_bits >= MAX_W { dense_parity_trunc64_s(st.acc) } else {
+            bitAnd(st.acc, dense_parity_bit_mask(mem.spec.elem_bits))
+        };
+        out_v = if is_signed && mem.spec.elem_bits < MAX_W {
+            dense_parity_sign_extend(raw, mem.spec.elem_bits)
+        } else { raw + range_lo };
+        (mem with { word_reads = st.rd, guard_reads = st.grd }, out_v)
+    },
+};
+
+/// Executes a unique-owner (`rc == 1`) word-aligned bitfield insert, strictly forbidding guard-word writes.
+dense_mem_insert(mem: DenseWordMem, idx: int, val: int, range_lo: int) -> DenseWordMem
+    | DensePrimErr = if mem.rc != 1 { #nonUniqueRc } else {
+    match dense_check_access_bounds(mem.spec, idx, true) {
+        (e is DensePrimErr) -> e,
+        (wi, bo, span) -> if wi < 0 || wi + span > mem.words.len { #oobWordAccess } else {
+            (wb, wmask) = (mem.spec.word_bits, dense_parity_bit_mask(mem.spec.word_bits));
+            bits = if mem.spec.elem_bits >= MAX_W { dense_parity_trunc64_s(val - range_lo) } else {
+                bitAnd(val - range_lo, dense_parity_bit_mask(mem.spec.elem_bits))
+            };
+            st = loop k {
+                initial .ws = mem.words;
+                initial .rem = mem.spec.elem_bits;
+                initial .wr = 0;
+                initial .rd = mem.word_reads;
+                initial .wt = mem.word_writes;
+                while rem > 0;
+                slot = wi + k;
+                co = if k == 0 { bo } else { 0 };
+                ch = if rem < wb - co { rem } else { wb - co };
+                (fm, ck) = (
+                    dense_parity_shl64(dense_parity_bit_mask(ch), co),
+                    dense_parity_shl64(bitAnd(dense_parity_lsr64(bits, wr), dense_parity_bit_mask(ch)), co),
+                );
+                nw = bitAnd(bitOr(bitAnd(bitAnd(gi(ws, slot, 0), wmask), bitXor(fm, -1)), ck), wmask);
+                (ws', rem', wr', rd', wt') = (si(ws, slot, nw), rem - ch, wr + ch, rd + 1, wt + 1);
+            };
+            mem with { words = st.ws, word_reads = st.rd, word_writes = st.wt }
+        },
+    }
+};
+
+/// Verifies the Chapter 5.9b §3.1 canonical tail-zero invariant on final data word and guard word(s).
+dense_mem_check_tail_zero(mem: DenseWordMem) -> #ok | DensePrimErr {
+    s = mem.spec;
+    if mem.words.len != s.alloc_words { #oobWordAccess } else {
+        tail_ok = if s.data_words == 0 || s.tail_unused_bits == 0 { true } else {
+            last_w = bitAnd(gi(mem.words, s.data_words - 1, 0), dense_parity_bit_mask(s.word_bits));
+            dense_parity_lsr64(last_w, s.word_bits - s.tail_unused_bits) == 0
+        };
+        if !tail_ok { #tailBitsDirty } else {
+            loop g {
+                initial .res: #ok | DensePrimErr = #ok;
+                while g < s.guard_words && res is #ok;
+                if gi(mem.words, s.data_words + g, 0) != 0 {
+                    res' = #tailBitsDirty;
+                };
+            }.res
+        }
+    }
+}
+
+/// Serializes logical payload `[0 ..< logical_bytes)` of [mem] in canonical little-endian byte order.
+dense_mem_to_le_bytes(mem: DenseWordMem) -> [int] {
+    (s, wb) = (mem.spec, mem.spec.word_bytes);
+    for b in 0..<s.logical_bytes {
+        (wi, bi) = (b div wb else #divByZero -> 0, b mod wb else #divByZero -> 0);
+        bitAnd(dense_parity_lsr64(gi(mem.words, wi, 0), shl(bi, 3)), 255)
+    }
+}
