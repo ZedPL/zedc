@@ -498,7 +498,7 @@ main() -> int = if !test_d411_rng() { 1 } else if !test_d412_exit_cap() { 2 } el
             probe_zed = tpath / "probe.zed"
             probe_zed.write_text(probe_src, encoding="utf-8")
             # Symlink zed/tooling so imports `self_fuzz.*` and `self_fuzz_v2.*` resolve cleanly.
-            (tpath / "zed.manifest").write_text('name = "probe"\n', encoding="utf-8")
+            (tpath / "zed.manifest").write_text('version = "0.1.0";\ncompiler = "0.1.0";\n', encoding="utf-8")
             os.symlink(str(REPO_ROOT / "zed" / "tooling" / "self_fuzz"), str(tpath / "self_fuzz"))
             os.symlink(str(REPO_ROOT / "zed" / "tooling" / "self_fuzz_v2"), str(tpath / "self_fuzz_v2"))
 
