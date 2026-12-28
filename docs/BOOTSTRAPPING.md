@@ -39,7 +39,8 @@ Before building the next stage, verify canonical formatting, static checking, ca
 ```bash
 build/bootstrap/seed_zedc fmt --check zed/selfhost/zedc_full/boot_main.zed
 build/bootstrap/seed_zedc check --deny-warnings --dot-assign zed/selfhost/zedc_full/boot_main.zed
-build/bootstrap/seed_zedc ports zed/selfhost/zedc_full/boot_main.zed
+# Planned command (not yet implemented in zedc): `zedc ports ...`; use `check` today:
+build/bootstrap/seed_zedc check zed/selfhost/zedc_full/boot_main.zed
 lean --trust=0 -DwarningAsError=true verify/lean/ZedVerify.lean
 ```
 

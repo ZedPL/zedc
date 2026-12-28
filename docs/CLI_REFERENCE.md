@@ -49,19 +49,29 @@ Global switches apply across `run` / `build` (or top-level invocation) and may b
 
 ## 2. Subcommand Index
 
-| Category | Subcommands |
+> **Implemented vs. Planned Subcommands (`zed/selfhost/zedc_full/workspace_types.zed` `SUBCMD_MAP`):**
+> Commands marked **Implemented** below are accepted by the current `zedc` binary. Commands marked **Planned** are part of the target CLI design but are **not yet wired into `SUBCMD_MAP`** and currently return usage exit code `2` (verified by `scripts/check_cli_reference_sync.py`).
+
+### Implemented `zedc` Subcommands (21 canonical + aliases)
+
+| Category | Implemented Subcommands |
 | --- | --- |
-| **Core build, run & check** | [`run`](#31-zedc-run), [`build`](#32-zedc-build), [`check`](#33-zedc-check), [`fmt`](#34-zedc-fmt), [`pin`](#35-zedc-pin) |
-| **Testing, benchmarking & replay** | [`test`](#41-zedc-test), [`bench`](#42-zedc-bench), [`trace`](#43-zedc-trace), [`replay`](#44-zedc-replay), [`cover`](#45-zedc-cover), [`live-debug`](#46-zedc-live-debug), [`sim`](#47-zedc-sim), [`profile`](#48-zedc-profile) |
-| **Inspection, proofs & auditing** | [`mem`](#51-zedc-mem), [`size`](#52-zedc-size), [`inspect`](#53-zedc-inspect), [`targets`](#54-zedc-targets--zedc-cross---list-backends), [`ports`](#55-zedc-ports), [`proof`](#56-zedc-proof), [`kernel-gate`](#510-zedc-kernel-gate-cache-and-opt-audit), [`cache`](#510-zedc-kernel-gate-cache-and-opt-audit), [`opt-audit`](#510-zedc-kernel-gate-cache-and-opt-audit), [`abi`](#57-zedc-abi), [`check-exe`](#58-zedc-check-exe), [`info`](#59-zedc-info) |
-| **Agent, semantic & refactoring** | [`dev`](#61-zedc-dev), [`view`](#62-zedc-view), [`query`](#63-zedc-query), [`edit`](#64-zedc-edit), [`rewrite`](#65-zedc-rewrite), [`merge-driver`](#67-zedc-merge-driver), [`explain`](#68-zedc-explain), [`spec`](#69-zedc-spec), [`context`](#610-zedc-context), [`skill`](#611-zedc-skill), [`skills`](#612-zedc-skills) |
-| **Docs, protocols & interactive** | [`doc`](#71-zedc-doc), [`mcp`](#72-zedc-mcp), [`lsp`](#73-zedc-lsp), [`kernel`](#74-zedc-kernel), [`repl`](#75-zedc-repl) |
+| **Core build, run & check** | [`run`](#31-zedc-run), [`build`](#32-zedc-build), `emit-obj`, [`check`](#33-zedc-check), [`fmt`](#34-zedc-fmt) (`--format`) |
+| **Testing, simulation & profiling** | [`test`](#41-zedc-test), [`cover`](#45-zedc-cover), [`sim`](#47-zedc-sim), [`profile`](#48-zedc-profile) |
+| **Inspection, proofs & auditing** | [`targets`](#54-zedc-targets--zedc-cross---list-backends), [`proof`](#56-zedc-proof), [`cache`](#510-zedc-kernel-gate-cache-and-opt-audit), [`opt-audit`](#510-zedc-kernel-gate-cache-and-opt-audit) (`opt-ledger`), [`info`](#59-zedc-info) ([`skill`](#611-zedc-skill)) |
+| **Semantic query, docs & protocols** | [`query`](#63-zedc-query), [`explain`](#68-zedc-explain), [`doc`](#71-zedc-doc), [`mcp`](#72-zedc-mcp), [`lsp`](#73-zedc-lsp), `version` (`--version`, `-V`), `help` (`--help`, `-h`) |
+
+### Planned / Not-Yet-Implemented Subcommands (23 — currently refused with exit code `2`)
+
+`abi`, `bench`, `check-exe`, `context`, `dev`, `diff`, `edit`, `inspect`, `kernel`, `kernel-gate` *(use `zedc proof --kernel-gate` today)*, `live-debug`, `mem`, `merge-driver`, `pin`, `ports`, `repl` *(use `zedi` today)*, `replay`, `rewrite`, `size`, `skills`, `spec`, `trace`, `view`.
 
 ---
 
 ## 3. Core Build, Run & Check Commands
 
 ### 3.1 `zedc run`
+
+> **Currently accepted flags (`cli_parse_flags.zed` `parse_single_file_cli_args_core`):** `--check`, `--json`, `--deny-warnings`, `--no-cache`, `--dot-assign`, `--legacy`, and `-- <ARGS>...`. All other flags in the target design table below (including `--opt`, `--interp`, `--max-steps`, `--max-wall-ms`, `--max-heap-bytes`, `--mock-ports`, `--replay-log`, `--single-core`, `--no-threads`, `--freestanding`) are **planned** and currently refused with exit code `2`.
 
 Compile and execute a `.zed` file or multi-unit package natively via the fast pure-Zed JIT/compiler by default (or selected `--target` / `--backend`, with automatic **Zero-C-Shim pure-Zed runtime** `lib/zed/rt/{libzed_rt_pure.a,zed_start.o}` resolution via executable path and `PATH`).
 
@@ -96,6 +106,8 @@ zedc run <FILE> [OPTIONS] [-- <ARGS>...]
 
 ### 3.2 `zedc build`
 
+> **Currently accepted host `zedc build` flags (`host_only_dispatch.zed`):** value flags `-o`/`--output`, `--opt`/`--opt-level`, `--jobs`, `--size-budget`/`--max-size-bytes`, `--output-mode`, `--backend`, `--rt-mode`; boolean flags `--dot-assign`, `--legacy`, `--deny-warnings`, `--no-cache`, `--json`, `--verified-only`, `--zero-c-shim`, `--pipeline-report`, `--proof-report`, `-O0`, `-O1`, `-O2`, `-O3`, `--fast`, `--debug`, `--release`, `--strip`, `--no-strip`, `--no-dwarf`, `--no-size-limit`. Other switches in the design table below (such as `--debug-info`, `--strict`, `--stack-limit`, `--cpu-tiers`, `--c-library`, `--verify-pins`, `--remarks`, `--single-core`, `--no-threads`, `--freestanding`) are **planned** and currently refused with exit code `2`.
+
 Compile a `.zed` file or multi-unit package into a standalone native executable (`< 1 MB` stripped), cross-target release binary, `riscv64-linux` ELF, Wasm module (WASI Preview 1 or standalone), GPU kernel, direct Xilinx Kintex-7 FPGA `.bit` bitstream (`--target=kintex7 --part=xc7k70t`), object file, or C-ABI library — with zero LLVM, zero Cargo/Rust, zero C++, zero C runtime shims, zero Xcode, and zero Windows SDK for tiny build times, plus automatic **Zero-C-Shim pure-Zed runtime** (`lib/zed/rt/{libzed_rt_pure.a,zed_start.o}`) discovery via executable path and `PATH`.
 
 ```text
@@ -129,6 +141,8 @@ zedc build <FILE> [OPTIONS]
 *(Host-only `zedc build` accepts `--backend`, `--emit-obj`, `--debug-nan-origin`, `--pgo-generate`, `--pgo-use`; cross-target switches `--target`, `--part`, `--emit`, `--backend-dir`, `--gpu-backend`, `--wasi`, `--standalone`, and `--emit-wat` belong exclusively to `zedc-cross build`.)*
 
 ### 3.3 `zedc check`
+
+> **Currently accepted flags (`cli_parse_flags.zed` `parse_single_file_cli_args_core`):** `--check`, `--json`, `--deny-warnings`, `--no-cache`, `--dot-assign`, `--legacy`. Other flags below (`--format`, `--fix-plan`, `--max-safety`, `--verify-pins`, `--opt`, `--remarks`, `--incremental`) are **planned** and currently refused with exit code `2`.
 
 Run multi-unit loading, manifest grant/pin verification, type/refinement/domain/effect/cost checking, and optional fix-plan projection.
 
@@ -165,6 +179,8 @@ zedc fmt <FILE> [--check]
 
 ### 3.5 `zedc pin`
 
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
+
 Compute, write, or verify framed BLAKE3 `@hash` import pins and `zed.pins`.
 
 ```text
@@ -182,6 +198,8 @@ zedc pin <PATH> [--check] [--repin]
 ## 4. Testing, Benchmarking & Replay Commands
 
 ### 4.1 `zedc test`
+
+> **Currently accepted flags (`cli_parse_flags.zed` `parse_single_file_cli_args_core`):** `--check`, `--json`, `--deny-warnings`, `--no-cache`, `--dot-assign`, `--legacy`, `--compile-only`. Other flags below (`--stack-limit`, `--only`, `--skip`, `--replay-only`, `--mutate`, `--max-mutants`, `--black-box`, `--seed`, `--trials`, `--cache-dir`, `--bench`, `--require-pmu`, `--bench-size`, `--bench-runs`, `--distrust`, `--hostile`, `--fault-all`, `--fault-budget`) are **planned** and currently refused with exit code `2`.
 
 Execute inline `test { ... }` / `test reject` suites, property tests, mutation tests, hardening probes, proof replay, and optional `1x -> 8x` PMU scaling benchmarks.
 
@@ -216,6 +234,8 @@ zedc test <FILE> [OPTIONS]
 
 ### 4.2 `zedc bench`
 
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
+
 Run `1x -> 8x` hardware-PMU retired-instruction and heap-allocation scaling verdicts over `bench*(n: int)` functions.
 
 ```text
@@ -236,6 +256,8 @@ zedc bench <FILE> [OPTIONS]
 
 ### 4.3 `zedc trace`
 
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
+
 Execute a `.zed` program while capturing a canonical JSONL port trace and Merkle root.
 
 ```text
@@ -252,6 +274,8 @@ zedc trace <FILE> [OPTIONS]
 | `--dot-assign` | flag | Explicit `SyntaxMode::DotAssign` marker. |
 
 ### 4.4 `zedc replay`
+
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
 
 Deterministically replay a `.zed` file against a recorded `ZEDRLOG` file or verify a canonical JSONL trace (`--check`).
 
@@ -270,6 +294,8 @@ zedc replay <FILE> [<LOG>] [--check <TRACE_FILE>] [OPTIONS]
 
 ### 4.5 `zedc cover`
 
+> **Currently accepted flags (`cli_parse_flags.zed` `parse_single_file_cli_args_core`):** `--check`, `--json`, `--deny-warnings`, `--no-cache`, `--dot-assign`, `--legacy`. Other flags below are **planned** and currently refused with exit code `2`.
+
 Execute static branch and function reachability probes, workspace-wide branch/function coverage verification, and failure-atom exit-site auditing.
 
 ```text
@@ -286,6 +312,8 @@ zedc cover <FILE_OR_DIR> [--workspace] [--min-pct <PCT>] [--jobs <N>] [--json] [
 | `--dot-assign` | flag | Explicit `SyntaxMode::DotAssign` marker. |
 
 ### 4.6 `zedc live-debug`
+
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
 
 Time-travel `Replay`/`Continue` checkpoint resume and `--debug-nan-origin` provenance inspector.
 
@@ -343,6 +371,8 @@ zedc profile <FILE> [OPTIONS]
 
 ### 5.1 `zedc mem`
 
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
+
 Project `zed-zir::ModuleRcPlan` value representations, UMP ownership classifications, and Perceus RC/reuse counts.
 
 ```text
@@ -356,6 +386,8 @@ zedc mem <FILE> [--json]
 
 ### 5.2 `zedc size`
 
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
+
 Report per-function / runtime-helper byte sizes and shortest reachability retention chains.
 
 ```text
@@ -368,6 +400,8 @@ zedc size <TARGET> [--json]
 | `--json` | flag | Emit deterministic JSON report. |
 
 ### 5.3 `zedc inspect`
+
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
 
 Inspect per-function lowered IR (`clif`), native target machine code (`vcode`), multi-tier codegen, or active algebraic/refinement laws.
 
@@ -404,6 +438,8 @@ zedc-cross --list-backends [--json]
 
 ### 5.5 `zedc ports`
 
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
+
 Linear `O(|V| + |E|)` call-graph capability and port reachability audit.
 
 ```text
@@ -417,6 +453,8 @@ zedc ports <FILE> [--json] [--dot-assign]
 | `--dot-assign` | flag | Explicit `SyntaxMode::DotAssign` marker. |
 
 ### 5.6 `zedc proof`
+
+> **Currently accepted flags (`cli_tools_trust.zed` `parse_proof_cli_args`):** `--audit <FN>`, `--kernel-gate`, `--file <PATH>`, `--baseline <PATH>`, `--axioms <PATH>`, `--json`, `--strict`, `--strict-pure`, `--mutate`, `--self-test`, `--require-evidence`. Other flags below are **planned** and currently refused with exit code `2`.
 
 Manage canonical `zed.proof` witness artifacts and run cache-bypassing transitive trust-closure audits.
 
@@ -441,6 +479,8 @@ zedc proof --audit <SYMBOL> --no-cache [--strict] [--json]
 
 ### 5.7 `zedc abi`
 
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
+
 Emit canonical C ABI JSON metadata, C11/C++11 headers, or typed FFI bindings.
 
 ```text
@@ -462,6 +502,8 @@ zedc abi bindings <FILE> [--lang <c|python>] [--prefix <P>] [-o|--out <PATH>] [-
 | `--dot-assign` | flag | Explicit `SyntaxMode::DotAssign` marker. |
 
 ### 5.8 `zedc check-exe`
+
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
 
 Audit a standalone AOT ELF binary (`< 1 MB`, `0` compiler symbols, `0` host RPATHs).
 
@@ -492,6 +534,8 @@ zedc info [--path <DIR_OR_FILE>] [--json]
 
 ### 5.10 `zedc kernel-gate`, `cache`, and `opt-audit`
 
+> **Status:** `zedc cache` and `zedc opt-audit` (alias `opt-ledger`) are **implemented**. Top-level `zedc kernel-gate` is **planned** (currently returns exit code `2`; use `zedc proof --kernel-gate` today).
+
 Formal-kernel verification, content-addressed build caching, and optimizer telemetry commands wired in `zed/selfhost/zedc/cli_tools_wire/`:
 
 ```text
@@ -513,6 +557,8 @@ zedc opt-audit [--pass <P>] [--func <FN>] [--hot-limit <N>] [--max-fallbacks <N>
 
 ### 6.1 `zedc dev`
 
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
+
 Stateless single-shot agent check returning diagnostics, declaration outline, exported symbols, and interface fingerprints.
 
 ```text
@@ -520,6 +566,8 @@ zedc dev <FILE> [--json]
 ```
 
 ### 6.2 `zedc view`
+
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
 
 Scoped, token-efficient source inspection with deterministic BLAKE3 `#handle` tags.
 
@@ -538,6 +586,8 @@ zedc view <FILE> [--outline | --decl <NAME_OR_HANDLE> | --around <LINE_OR_TEXT>]
 | `--json` | flag | Emit deterministic JSON. |
 
 ### 6.3 `zedc query`
+
+> **Currently accepted flags (`cli_tools.zed` `run_query_cli`):** `--ast-match <PAT>`, `--idioms`, `--dot-assign`, `--legacy`, `--json`, `--exported-only`. The remaining 13 design flags below (`--sig-match`, `--kind`, `--slots-json`, `--where-json`, `--root`, `--refs`, `--calls`, `--uses-port`, `--type`, `--by-hash`, `--duplicates`, `--relevant-laws`, `--holes`, plus `--handle`, `--pure`, `--no-writes`, `--include-types`, `--include-defs`) are **planned** on the CLI and currently refused with exit code `2` (use MCP `lsp_ast_match` for `kind`/`slots`/`where` queries).
 
 Exact resolved structural, AST-pattern, type-signature, α-hash, hole, and law queries over a `.zed` file or package workspace.
 
@@ -569,6 +619,8 @@ zedc query [<FILE>] <MODE_FLAG> [OPTIONS]
 
 ### 6.4 `zedc edit`
 
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
+
 Hash-guarded, type-checked atomic semantic edits over canonical `.zed` source.
 
 ```text
@@ -591,6 +643,8 @@ zedc edit <FILE> --expect-hash <BLAKE3> <ACTION_FLAG> [OPTIONS]
 
 ### 6.5 `zedc rewrite`
 
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
+
 Structural `$A..$Z` AST rewrite-by-example with optional proof-backed semantic equivalence verification.
 
 ```text
@@ -611,6 +665,8 @@ zedc rewrite <PATTERN_OR_FILE> [<FILE>] [OPTIONS]
 | `--json` | flag | Emit deterministic JSON (`zedc.rewrite.v1`). |
 
 ### 6.7 `zedc merge-driver`
+
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
 
 Canonical declaration-level Git 3-way semantic merge driver.
 
@@ -635,6 +691,8 @@ zedc explain <RULE_ID> [--json]
 
 ### 6.9 `zedc spec`
 
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
+
 Extract compiler-verified function signatures, effects, capabilities, and contracts (`zedc.spec.v1`).
 
 ```text
@@ -642,6 +700,8 @@ zedc spec <FILE> [--json] [--dot-assign]
 ```
 
 ### 6.10 `zedc context`
+
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
 
 Token-budgeted `O(V + E)` BFS dependency-graph digest of signatures, effects, and contracts (`zedc.context.v1`).
 
@@ -672,6 +732,8 @@ zedc skill [--full] [--json]
 
 ### 6.12 `zedc skills`
 
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
+
 Serve version-locked, ring-accurate embedded compiler skill topics.
 
 ```text
@@ -690,6 +752,8 @@ zedc skills [--json] [list | get <TOPIC> [--section <HEADING>]]
 ## 7. Documentation, Protocol Servers & Interactive Commands
 
 ### 7.1 `zedc doc`
+
+> **Currently accepted flags (`cli_parse_flags.zed` `parse_doc_cli_args`):** `--out <DIR>`, `--strict-links`, `--document-private`, `--json`, `--dot-assign`, `--no-cache`, `--cache-dir <DIR>`. Other flags below (`--test`, `--markdown`) are **planned** and currently refused with exit code `2`.
 
 Generate API documentation (honoring `@docHidden`), verify intra-doc `[symbol]` links (`[param]`, `[field]`, `[Struct.field]`, `[Type]`, `[fn_name]`, `[module.symbol]`, `[#atom]` in `///` and `//!` comments; implemented in `zed/selfhost/lsp/doc_links_parse.zed` and `zed/selfhost/zedc/doc_gen_links.zed`), and execute documentation code fences. Markdown links `[text](url)`, reference links `[text][ref]`, inline code spans `` `[...]` ``, and fenced code blocks are ignored as non-link brackets.
 
@@ -746,6 +810,8 @@ zedc lsp [--max-width <N>] [--dot-assign] [--once] [--live-patch]
 
 ### 7.4 `zedc kernel`
 
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
+
 Run the interactive JSON-framed execution and inspection kernel (Jupyter-compatible).
 
 ```text
@@ -759,6 +825,8 @@ zedc kernel [--connection-file <PATH>] [--once] [--dot-assign]
 | `--dot-assign` | flag | Parse snippets using `SyntaxMode::DotAssign`. |
 
 ### 7.5 `zedc repl`
+
+> **Status: Planned — not yet implemented in `zedc` `SUBCMD_MAP` (currently refused with exit code `2`).**
 
 Evaluate an interactive or batch incremental JIT REPL session with multi-line buffering.
 

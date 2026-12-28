@@ -18,7 +18,7 @@ and snippet package (`zedpl.zed-language`) for the
   `design/06-tooling-and-architecture/05-zed-executor-zedsh-and-shell-semantics.md`,
   and `design/06-tooling-and-architecture/06-ast-pattern-and-type-signature-matching.md`.
 - `language-configuration.json` — Comment delimiters, bracket matching,
-  auto-closing/surrounding pairs (including backtick shell commands `` `...` ``),
+  auto-closing/surrounding pairs (including planned backtick shell commands `` `...` `` — not yet accepted by the compiler lexer/parser),
   folding markers, indentation rules, and a `wordPattern` supporting trailing
   generation primes (`x'`), atoms (`#ok`), annotations (`@sentinel`), and
   AST structural search metavariables (`$var`).
@@ -57,8 +57,8 @@ The official `zedpl` toolchain ships **four genuinely separate standalone `main`
   `zedi -e '<expr>'`, `zedi [--interp] script.zed`, zero compiler backends/LSP/MCP).
 - **`zedsh`** (`zedsh_main.zed`) — Standalone interactive and scripting
   Zed-syntax shell (`zedsh`, `zedsh -c '<code...>'`, `#!/usr/bin/env zedsh`,
-  `/etc/shells`-compatible, zero compiler backends/LSP/MCP) featuring backtick
-  commands, `with prop: val` options, and single-stream `|` pipelines.
+  `/etc/shells`-compatible, zero compiler backends/LSP/MCP) featuring planned backtick
+  commands (not yet accepted by the compiler lexer/parser), `with prop: val` options, and single-stream `|` pipelines.
 
 ### VS Code
 
@@ -111,7 +111,7 @@ The package adheres to GitHub Linguist's grammar guidelines:
 | Construct | Example | Scope |
 |---|---|---|
 | Doc / watch / line / nested block comments | `///`, `//!`, `//>`, `//`, `/* /* */ */` | `comment.line.documentation.zed`, `comment.line.watch-probe.zed`, `comment.line.double-slash.zed`, `comment.block.zed` |
-| Single / triple strings, backtick shell commands & escapes | `"a\n\u{202E}"`, `"""..."""`, `` `grep`["-n", "${p}"] `` | `string.quoted.{double,triple}.zed`, `string.interpolated.shell.zed`, `constant.character.escape.*`, `invalid.illegal.escape.zed`, `meta.interpolation.zed` |
+| Single / triple strings, backtick shell commands *(planned)* & escapes | `"a\n\u{202E}"`, `"""..."""`, `` `grep`["-n", "${p}"] `` | `string.quoted.{double,triple}.zed`, `string.interpolated.shell.zed`, `constant.character.escape.*`, `invalid.illegal.escape.zed`, `meta.interpolation.zed` |
 | Numbers | `0xFF`, `0o75`, `0b10`, `0.1r`, `1.0f64`, `1_000` | `constant.numeric.{integer.*,rational,float}.zed` |
 | Atoms, `@sentinel`, `@dense`, `@unboxed` & annotations | `#ok`, `#_`, `else #outOfBounds -> @sentinel -1`, `@dense`, `@unboxed`, `@borrowed`, `@intrinsic`, `@cryptosafe` | `constant.other.symbol.atom.*`, `storage.modifier.annotation.{sentinel,dense,unboxed}.zed`, `storage.modifier.annotation.zed`, `entity.name.tag.annotation.zed` |
 | AST structural search slots | `${tag:atom}`, `${opt:with_opt}`, `$lhs:expr`, `$...xs` | `variable.other.ast-slot.zed`, `variable.other.metavariable.zed`, `support.type.ast-slot-kind.zed` |
