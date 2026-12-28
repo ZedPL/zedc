@@ -266,13 +266,14 @@ spin_summary(grid: Grid2x3) {
     .norm_total = normSq(q) + normSq(o);
 }
 
-parse_and_spin(
-    raw_n: <b>Utf8String</b>,
-    grid: Grid2x3,
-) -&gt; (<b>int</b>, <b>f64</b>) | <b>#invalidNumber</b> | <b>#overflow</b> | <b>#nonPositive</b> {
-    n = parse_pos_int(raw_n);
+parse_and_spin(raw_n: <b>Utf8String</b>, grid: Grid2x3) -&gt; (<b>int</b>, <b>f64</b>) | <b>#invalidNumber</b> | <b>#overflow</b> | <b>#nonPositive</b> {
     s = spin_summary(grid);
-    (n, s.norm_total)
+    <b>match</b> parse_pos_int(raw_n) {
+        <b>#invalidNumber</b> -&gt; <b>#invalidNumber</b>,
+        <b>#overflow</b> -&gt; <b>#overflow</b>,
+        <b>#nonPositive</b> -&gt; <b>#nonPositive</b>,
+        n -&gt; (n, s.norm_total),
+    }
 }</code></pre>
 
 Flat `@unboxed` value structs (`[Vec3]`), monomorphized user generics (`Handle(T)` / `Assets(T)`), zero-copy `@borrowed` `(ptr, len)` slice FFI, packed 4-byte `[f32]` SIMD auto-vectorization (`NEON f32x4` / `AVX2 f32x8` / `RVV e32` / `WASM SIMD128`), and nested container `RC == 1` auto swap-out (`cs[c]*.method(...)`) compose seamlessly with zero per-element heap allocation:
@@ -334,7 +335,8 @@ zedc fmt --check zed/corpus/01-word-count.zed
 zedc check --deny-warnings zed/corpus/01-word-count.zed
 zedc build --strip --no-dwarf zed/corpus/01-word-count.zed -o word-count
 
-# Cross-compile to macOS ARM64, Windows x64, WASI Preview 1, or Kintex-7 FPGA via `zedc-cross` (zero external SDKs)
+# Cross-compile to macOS ARM64, Windows x64, WASI Preview 1, or Kintex-7 FPGA via `zedc-cross`
+# (zero external SDKs)
 zedc-cross build --target aarch64-macos --strip --no-dwarf zed/corpus/01-word-count.zed -o word-count-macos
 zedc-cross build --target x86_64-windows --strip --no-dwarf zed/corpus/01-word-count.zed -o word-count.exe
 zedc-cross build --target wasm32-wasip1 --wasi zed/corpus/01-word-count.zed -o word-count.wasm
