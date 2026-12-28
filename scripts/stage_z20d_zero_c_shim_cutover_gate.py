@@ -838,6 +838,33 @@ def parse_export_c_fn_map(zed_src: str) -> dict[str, str]:
     return {fn: cn for cn, fn in Z20D_EXPORT_C_FN_RE.findall(cleaned)}
 
 
+Z20D_TOP_DECL_RE = re.compile(
+    r"^\s*(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|=|:)",
+    re.MULTILINE,
+)
+
+
+def parse_own_declared_symbols(
+    zed_src: str,
+    redefs: tuple[tuple[str, str], ...],
+) -> set[str]:
+    """Returns all bare symbol names directly declared or redefined by `zed_src`.
+
+    Under `BOOT v27+` (`s2`/`s3`), `@export_c` functions are emitted with unprefixed bare C names
+    even when transitively imported into another archive member (e.g. `rtu_bi_*` in
+    `z20a_bigint_bit_abi.o`, `s1_rtk_alg_*` in `z15_num_ad_zset.o` / `z15_num_bytes_any.o`).
+    Localizing bare symbols absent from the member's own declarations eliminates duplicate globals
+    while preserving 100% of each member's own ABI exports.
+    """
+    cleaned = strip_zed_comments(zed_src, strip_strings=False)
+    ec = parse_export_c_fn_map(zed_src)
+    own: set[str] = set(ec.values()) | set(ec.keys()) | set(Z20D_TOP_DECL_RE.findall(cleaned))
+    for old, new in redefs:
+        own.add(old)
+        own.add(new)
+    return own
+
+
 def plan_archive_unit_symbol_transforms(
     defined_globals: set[str],
     *,
@@ -851,7 +878,8 @@ def plan_archive_unit_symbol_transforms(
     Handles all compiler symbol-naming generations cleanly without hiding public ABI exports:
     - `stage2_latest` (v20): bare entry symbols + `__`-mangled imported helpers.
     - `s1_v25`: `zed$entry$<fn>` entry symbols + `$`-mangled imported/const helpers + `__s1_clo_*`.
-    - `BOOT v27+` (`agy60w`): unmangled `@export_c` + `zed$entry$<fn>` non-`@export_c` entry helpers.
+    - `BOOT v27+` (`agy60w`): unmangled `@export_c` + `zed$entry$<fn>` non-`@export_c` entry helpers;
+      transitively imported bare `@export_c` helpers absent from `zed_src` are localized cleanly.
     - Dual-alias objects containing both bare `<fn>` and `zed$entry$<fn>`: localizes the redundant
       `zed$entry$<fn>` alias while preserving bare `<fn>` for export/localization/redefinition.
     """
@@ -907,6 +935,14 @@ def plan_archive_unit_symbol_transforms(
             s
             for s in post_entry_defs
             if "__" in s and not s.startswith("__rt_")
+        }
+        # Also localize bare symbols emitted from transitively imported `@export_c` units
+        # (under BOOT v27+ unprefixed `@export_c` emission) that are not declared in `zed_src`.
+        own_declared = parse_own_declared_symbols(zed_src, redefs)
+        to_localize |= {
+            s
+            for s in post_entry_defs
+            if s not in own_declared and s not in ("_start", "main")
         }
 
     remaining_globals = post_entry_defs - to_localize
