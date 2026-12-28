@@ -34,7 +34,7 @@ ZERO_C_SHIM=1
 SKIP_PLUGINS=0
 ALLOW_C_PLUGINS=0
 PURE_ZED_PLUGINS=0
-BUILD_MODE="full"
+BUILD_MODE="bins"
 LIBDIR_NAME="lib"
 MACOS_SIGNER="auto"
 SIGN_MACHO_ONLY=""
@@ -89,8 +89,8 @@ Options:
   --pure-zed-plugins        Build all 12 ZABI v1 plugins via pure-Zed --zero-c-shim (0 C compiler)
   --allow-c-plugins         Explicitly allow C-template compilation of the 12 ZABI v1 plugins
   --cc <bin>                C99 compiler override (allowed ONLY with --allow-c-plugins for plugins)
-  --mode <full|bins>        Entrypoints: full (zedc_full/*_main.zed) or
-                            bins (zed/selfhost/bins/{zedc_host,zedc_cross,zedi,zedsh}/main.zed)
+  --mode <bins|full>        Entrypoints: bins (DEFAULT; zed/selfhost/bins/{zedc_host,zedc_cross,zedi,zedsh}/main.zed,
+                            matching BOOT v27 Stage 5) or full (legacy zedc_full/*_main.zed)
   --rpm-libdir              Stage dynlibs under <out_dir>/lib64/zed/backends/ (RPM layout)
   --macos-signer <mode>     Zero-xcode macOS JIT signer: auto | pure-zed | ldid | rcodesign
   --sign-macho <path>       Apply & verify macOS Hardened Runtime JIT signature on <path>
@@ -686,14 +686,6 @@ case "$TARGET" in
 esac
 
 case "$BUILD_MODE" in
-  full)
-    BIN_ENTRIES=(
-      "zedc|zed/selfhost/zedc_full/host_main.zed|host"
-      "zedc-cross|zed/selfhost/zedc_full/cross_main.zed|cross"
-      "zedi|zed/selfhost/zedc_full/zedi_main.zed|repl"
-      "zedsh|zed/selfhost/zedc_full/zedsh_main.zed|shell"
-    )
-    ;;
   bins)
     BIN_ENTRIES=(
       "zedc|zed/selfhost/bins/zedc_host/main.zed|host"
@@ -702,8 +694,16 @@ case "$BUILD_MODE" in
       "zedsh|zed/selfhost/bins/zedsh/main.zed|shell"
     )
     ;;
+  full)
+    BIN_ENTRIES=(
+      "zedc|zed/selfhost/zedc_full/host_main.zed|host"
+      "zedc-cross|zed/selfhost/zedc_full/cross_main.zed|cross"
+      "zedi|zed/selfhost/zedc_full/zedi_main.zed|repl"
+      "zedsh|zed/selfhost/zedc_full/zedsh_main.zed|shell"
+    )
+    ;;
   *)
-    die "unsupported --mode '${BUILD_MODE}' (expected: full|bins)"
+    die "unsupported --mode '${BUILD_MODE}' (expected: bins|full)"
     ;;
 esac
 
@@ -729,12 +729,18 @@ if [ -n "$CC_BIN" ] && [ "$ALLOW_C_PLUGINS" -ne 1 ]; then
 fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
+  EP_LIST=""
+  for entry in "${BIN_ENTRIES[@]}"; do
+    IFS='|' read -r _bn brel _bk <<< "$entry"
+    EP_LIST="${EP_LIST:+${EP_LIST}, }${brel}"
+  done
   echo "==> [dry-run] target=${TARGET} mode=${BUILD_MODE} out=${OUT_DIR} zero_c_shim=${ZERO_C_SHIM} (DEFAULT)"
   echo "    bin_dir=${BIN_DIR}"
   echo "    pure_rt_dir=${RT_DIR} (libzed_rt_pure.a + zed_start.o; ZERO legacy C shims)"
   echo "    backends_dir=${BACKENDS_DIR}"
   echo "    macos_signer=${MACOS_SIGNER} (zero xcode-tools, entitlements=${ENTITLEMENTS_PLIST})"
   echo "    binaries=4 (zedc${EXE_EXT}, zedc-cross${EXE_EXT}, zedi${EXE_EXT}, zedsh${EXE_EXT})"
+  echo "    entrypoints=${EP_LIST}"
   if [ "$DYNLIB_FMT" = "wasm" ] || [ "$PURE_ZED_PLUGINS" -eq 1 ]; then
     echo "    plugins=12 (pure-Zed --zero-c-shim: 8 libzed_be_* + 4 libzed_os_*${DYLIB_EXT}; 0 C compiler invocations)"
   elif [ "$ALLOW_C_PLUGINS" -eq 1 ]; then

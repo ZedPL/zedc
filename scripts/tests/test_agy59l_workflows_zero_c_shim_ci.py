@@ -278,6 +278,8 @@ class TestAgy59lWorkflowsZeroCShimCI(unittest.TestCase):
                 self.assertIn(tool, blob, f"release.yml:{label} missing standalone binary {tool}")
             for stem in CANONICAL_12_STEMS:
                 self.assertIn(stem, blob, f"release.yml:{label} missing canonical ZABI v1 plugin {stem}")
+        for label, blob in (("cross_os_isa_qemu", qemu_run), ("build", build_run)):
+            self.assertIn("--mode bins", blob, f"release.yml:{label} must build standalone bins/* via --mode bins")
 
         # Non-bin/lib libdirs enforced across platforms & distros
         for token in (
@@ -389,15 +391,16 @@ class TestAgy59lWorkflowsZeroCShimCI(unittest.TestCase):
         boot_run = _job_runs(ci_doc, "pure-zed-bootstrap")
         self.assertNotIn("gcc", boot_run, "ci.yml:pure-zed-bootstrap must not install or invoke gcc")
         for needle in (
+            "--mode bins",
             "--zero-c-shim",
             "--pure-zed-plugins",
             "lib/zed/rt/libzed_rt_pure.a",
             "lib/zed/rt/zed_start.o",
+            "zed/selfhost/bins/zedc_host/main.zed",
+            "zed/selfhost/bins/zedc_cross/main.zed",
+            "zed/selfhost/bins/zedi/main.zed",
+            "zed/selfhost/bins/zedsh/main.zed",
             "zed/selfhost/zedc_full/boot_main.zed",
-            "zed/selfhost/zedc_full/host_main.zed",
-            "zed/selfhost/zedc_full/cross_main.zed",
-            "zed/selfhost/zedc_full/zedi_main.zed",
-            "zed/selfhost/zedc_full/zedsh_main.zed",
             "--require-bare-path --require-two-binary",
             "scripts/test_corpus_e2e.sh",
             "--pure-rt-archive",
@@ -471,13 +474,17 @@ class TestAgy59lWorkflowsZeroCShimCI(unittest.TestCase):
             for req in (
                 "zed/backend/**",
                 "zed/prelude/rt_core/**",
+                "zed/selfhost/bins/**",
                 "zed/selfhost/codegen/rt_zero_shim/**",
                 "zed/selfhost/stage1_driver/**",
                 "scripts/build_pure_zed_release.sh",
             ):
                 self.assertIn(req, paths, f"cross-os-isa-syscalls.yml {trigger}.paths missing {req}")
 
+        native_run = _job_runs(cross_doc, "native-os-isa")
+        self.assertIn("--mode bins", native_run)
         qemu_run = _job_runs(cross_doc, "qemu-emulated-isa")
+        self.assertIn("--mode bins", qemu_run)
         self.assertIn("build_pure_zed_release.sh build-stage1", qemu_run)
         self.assertIn("--zero-c-shim", qemu_run)
         self.assertNotIn("entry.c", qemu_run)

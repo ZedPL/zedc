@@ -73,7 +73,9 @@ HOST_ASSET="zedc-${HOST_TGT}"
 make_sandbox_repo() {
   local dst="$1"
   mkdir -p "$dst/scripts" "$dst/zed/selfhost/zedc" "$dst/zed/selfhost/zedc_full" \
-    "$dst/zed/selfhost/stage1_driver" "$dst/dist"
+    "$dst/zed/selfhost/stage1_driver" "$dst/zed/selfhost/bins/zedc_host" \
+    "$dst/zed/selfhost/bins/zedc_cross" "$dst/zed/selfhost/bins/zedi" \
+    "$dst/zed/selfhost/bins/zedsh" "$dst/dist"
   cp "$BUILD_SCRIPT" "$dst/scripts/build_pure_zed_release.sh"
   chmod 0755 "$dst/scripts/build_pure_zed_release.sh"
   printf 'MIT\n' > "$dst/LICENSE"
@@ -84,6 +86,10 @@ make_sandbox_repo() {
     > "$dst/zed/selfhost/stage1_driver/cli_targets.zed"
   printf 'ZEDC_FULL_BUILD_COMMIT: Utf8String = "unknown";\n' \
     > "$dst/zed/selfhost/zedc_full/cli_parse_flags.zed"
+  printf 'main() -> int = 1;\n' > "$dst/zed/selfhost/bins/zedc_host/main.zed"
+  printf 'main() -> int = 2;\n' > "$dst/zed/selfhost/bins/zedc_cross/main.zed"
+  printf 'main() -> int = 3;\n' > "$dst/zed/selfhost/bins/zedi/main.zed"
+  printf 'main() -> int = 4;\n' > "$dst/zed/selfhost/bins/zedsh/main.zed"
   printf 'main() -> int = 0;\n' > "$dst/zed/selfhost/zedc_full/boot_main.zed"
   printf 'main() -> int = 1;\n' > "$dst/zed/selfhost/zedc_full/host_main.zed"
   printf 'main() -> int = 2;\n' > "$dst/zed/selfhost/zedc_full/cross_main.zed"

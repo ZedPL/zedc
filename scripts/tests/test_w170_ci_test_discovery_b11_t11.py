@@ -214,8 +214,13 @@ class TestW170CiTestDiscoveryAndPreReleaseGates(unittest.TestCase):
                 ]
             )
             self.assertEqual(pos.returncode, 0, f"4-bin dry-run failed:\n{pos.stdout}\n{pos.stderr}")
+            self.assertIn("mode=bins", pos.stdout)
             self.assertIn("zero_c_shim=1 (DEFAULT)", pos.stdout)
             self.assertIn("binaries=4 (zedc, zedc-cross, zedi, zedsh)", pos.stdout)
+            self.assertIn("zed/selfhost/bins/zedc_host/main.zed", pos.stdout)
+            self.assertIn("zed/selfhost/bins/zedc_cross/main.zed", pos.stdout)
+            self.assertIn("zed/selfhost/bins/zedi/main.zed", pos.stdout)
+            self.assertIn("zed/selfhost/bins/zedsh/main.zed", pos.stdout)
             self.assertIn("plugins=12 (8 libzed_be_* + 4 libzed_os_*", pos.stdout)
 
             # Negative control: bin/ as --out-dir MUST be rejected (no bin/lib layout)

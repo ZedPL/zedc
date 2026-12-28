@@ -99,9 +99,21 @@ await check("ci.yml wires dynamic glob loops, Lean L2/L3/T11 test, live M1 MCP t
   );
   assert.match(
     ciYml,
-    /zed\/selfhost\/zedc_full\/boot_main\.zed/,
-    "ci.yml pure-zed-bootstrap must run same-commit check of zed/selfhost/zedc_full/boot_main.zed",
+    /--mode bins/,
+    "ci.yml pure-zed-bootstrap must build standalone bins/* via --mode bins",
   );
+  for (const ep of [
+    "zed/selfhost/bins/zedc_host/main.zed",
+    "zed/selfhost/bins/zedc_cross/main.zed",
+    "zed/selfhost/bins/zedi/main.zed",
+    "zed/selfhost/bins/zedsh/main.zed",
+    "zed/selfhost/zedc_full/boot_main.zed",
+  ]) {
+    assert.ok(
+      ciYml.includes(ep),
+      `ci.yml pure-zed-bootstrap must run same-commit check of ${ep}`,
+    );
+  }
   assert.match(
     ciYml,
     /--run-rtg[\s\S]*--strict[\s\S]*--manifest/,
@@ -385,6 +397,8 @@ try {
       mockCompiler,
       "--cc",
       cc,
+      "--rt-shim",
+      mockRtO,
       "--timeout",
       "30",
       "--file",

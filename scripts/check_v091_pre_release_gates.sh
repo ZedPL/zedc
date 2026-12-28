@@ -297,12 +297,26 @@ check_zero_c_shim_cutover_defaults() {
 
 check_zero_c_shim_4bin_12plugin_wiring() {
   local harness="${REPO_ROOT}/scripts/build_v091_4bins_and_zabi_plugins.sh"
+  local release_sh="${REPO_ROOT}/scripts/build_pure_zed_release.sh"
   local ci_yml="${REPO_ROOT}/.github/workflows/ci.yml"
   [ -s "$harness" ] || { echo "missing or empty: scripts/build_v091_4bins_and_zabi_plugins.sh" >&2; return 1; }
   [ -x "$harness" ] || { echo "scripts/build_v091_4bins_and_zabi_plugins.sh missing +x permission" >&2; return 1; }
   bash -n "$harness"
 
   grep -Fxq 'ZERO_C_SHIM=1' "$harness" || { echo "build_v091_4bins_and_zabi_plugins.sh must default to ZERO_C_SHIM=1" >&2; return 1; }
+  grep -Fxq 'BUILD_MODE="bins"' "$harness" || { echo "build_v091_4bins_and_zabi_plugins.sh must default to BUILD_MODE=\"bins\"" >&2; return 1; }
+  grep -Fxq 'DEFAULT_BUILD_MODE="bins"' "$release_sh" || { echo "build_pure_zed_release.sh must default to DEFAULT_BUILD_MODE=\"bins\"" >&2; return 1; }
+
+  local bin_ep
+  for bin_ep in \
+    zed/selfhost/bins/zedc_host/main.zed \
+    zed/selfhost/bins/zedc_cross/main.zed \
+    zed/selfhost/bins/zedi/main.zed \
+    zed/selfhost/bins/zedsh/main.zed; do
+    grep -Fq "$bin_ep" "$harness" || { echo "build_v091_4bins_and_zabi_plugins.sh missing standalone entrypoint: ${bin_ep}" >&2; return 1; }
+    grep -Fq "$bin_ep" "$release_sh" || { echo "build_pure_zed_release.sh missing standalone entrypoint: ${bin_ep}" >&2; return 1; }
+    grep -Fq "$bin_ep" "$ci_yml" || { echo ".github/workflows/ci.yml missing standalone entrypoint: ${bin_ep}" >&2; return 1; }
+  done
 
   local stem
   for stem in \
@@ -318,8 +332,13 @@ check_zero_c_shim_4bin_12plugin_wiring() {
   mkdir -p "$dry_dir"
   local dry_out
   dry_out="$(bash "$harness" --dry-run --allow-c-plugins --out-dir "${dry_dir}/prefix" --compiler /bin/true)"
+  printf '%s\n' "$dry_out" | grep -Fq 'mode=bins' || { echo "4-bin dry-run must default to mode=bins" >&2; return 1; }
   printf '%s\n' "$dry_out" | grep -Fq 'zero_c_shim=1 (DEFAULT)' || { echo "4-bin dry-run missing zero_c_shim=1 (DEFAULT)" >&2; return 1; }
   printf '%s\n' "$dry_out" | grep -Fq 'binaries=4 (zedc, zedc-cross, zedi, zedsh)' || { echo "4-bin dry-run missing 4 binaries line" >&2; return 1; }
+  printf '%s\n' "$dry_out" | grep -Fq 'zed/selfhost/bins/zedc_host/main.zed' || { echo "4-bin dry-run missing bins/zedc_host/main.zed entrypoint" >&2; return 1; }
+  printf '%s\n' "$dry_out" | grep -Fq 'zed/selfhost/bins/zedc_cross/main.zed' || { echo "4-bin dry-run missing bins/zedc_cross/main.zed entrypoint" >&2; return 1; }
+  printf '%s\n' "$dry_out" | grep -Fq 'zed/selfhost/bins/zedi/main.zed' || { echo "4-bin dry-run missing bins/zedi/main.zed entrypoint" >&2; return 1; }
+  printf '%s\n' "$dry_out" | grep -Fq 'zed/selfhost/bins/zedsh/main.zed' || { echo "4-bin dry-run missing bins/zedsh/main.zed entrypoint" >&2; return 1; }
   printf '%s\n' "$dry_out" | grep -Fq 'plugins=12 (8 libzed_be_* + 4 libzed_os_*' || { echo "4-bin dry-run missing 12 plugins line" >&2; return 1; }
 
   # Negative control: bin/ as --out-dir must fail closed (never bin/lib)
@@ -330,6 +349,7 @@ check_zero_c_shim_4bin_12plugin_wiring() {
 
   local tok
   for tok in \
+    '--mode bins' \
     '--zero-c-shim' \
     'for tool in zedc zedc-cross zedi zedsh; do' \
     'libzed_rt_pure.a' \
@@ -339,7 +359,7 @@ check_zero_c_shim_4bin_12plugin_wiring() {
     '[ "${#OS_LIBS[@]}" -eq 4 ]'; do
     grep -Fq -- "$tok" "$ci_yml" || { echo ".github/workflows/ci.yml missing 4-bin/12-plugin Zero-C-Shim token: ${tok}" >&2; return 1; }
   done
-  echo "verified Zero-C-Shim 4-bin (zedc, zedc-cross, zedi, zedsh) + 12-plugin (8 BE + 4 OS) harness dry-run, negative bin/ guard, and ci.yml wiring"
+  echo "verified Zero-C-Shim --mode bins 4-bin (zedc, zedc-cross, zedi, zedsh) + 12-plugin (8 BE + 4 OS) harness dry-run, negative bin/ guard, release script default, and ci.yml wiring"
 }
 
 check_ci_workflow_b11_t11_gates() {
@@ -380,6 +400,11 @@ for pat in required_globs:
     assert pat in ci_raw, f"ci.yml missing dynamic B11/T11 test discovery glob: {pat}"
 
 required_tokens = [
+    "--mode bins",
+    "zed/selfhost/bins/zedc_host/main.zed",
+    "zed/selfhost/bins/zedc_cross/main.zed",
+    "zed/selfhost/bins/zedi/main.zed",
+    "zed/selfhost/bins/zedsh/main.zed",
     "--run-rtg",
     "--run-tests",
     "--strict",
@@ -607,6 +632,7 @@ for j in expected_jobs:
     assert j in rel_doc["jobs"], f"release.yml missing required job: {j}"
 
 required_tokens = [
+    "--mode bins",
     "zedc-cross",
     "libzed_be_",
     "libzed_os_",
@@ -853,10 +879,10 @@ check_option2_two_binary_release_e2e_manifest() {
     bash -n "$f"
   done
   for tok in \
-    'host_main.zed' \
-    'cross_main.zed' \
-    'zedi_main.zed' \
-    'zedsh_main.zed' \
+    'zed/selfhost/bins/zedc_host/main.zed' \
+    'zed/selfhost/bins/zedc_cross/main.zed' \
+    'zed/selfhost/bins/zedi/main.zed' \
+    'zed/selfhost/bins/zedsh/main.zed' \
     'scripts/build_backend_dynlibs.sh' \
     'packaging/install.sh' \
     'unrecognized option' \

@@ -3,8 +3,8 @@
 #
 # In an isolated clean temp directory (/tmp/46e_e2e.*, cleaned via trap EXIT):
 #   1. Compiles FOUR REAL standalone binaries via /tmp/stage2_latest (fmt --check, check, emit-obj):
-#      host_main.zed -> bin/zedc, cross_main.zed -> bin/zedc-cross,
-#      zedi_main.zed -> bin/zedi, and zedsh_main.zed -> bin/zedsh (zero symlinks!).
+#      bins/zedc_host/main.zed -> bin/zedc, bins/zedc_cross/main.zed -> bin/zedc-cross,
+#      bins/zedi/main.zed -> bin/zedi, and bins/zedsh/main.zed -> bin/zedsh (zero symlinks!).
 #   2. Builds ALL 12 real ELF .so backend/OS dynlibs into lib/zed/backends/ via
 #      scripts/build_backend_dynlibs.sh.
 #   3. Bundles pure-Zed lib/zed/rt/{libzed_rt_pure.a,zed_start.o} (Zero-C-Shim default; optional
@@ -29,10 +29,10 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
 ZED_COMPILER="${ZED_COMPILER:-/tmp/stage2_latest}"
 BUILD_RELEASE_SCRIPT="${REPO_ROOT}/scripts/build_pure_zed_release.sh"
-HOST_MAIN="${REPO_ROOT}/zed/selfhost/zedc_full/host_main.zed"
-CROSS_MAIN="${REPO_ROOT}/zed/selfhost/zedc_full/cross_main.zed"
-ZEDI_MAIN="${REPO_ROOT}/zed/selfhost/zedc_full/zedi_main.zed"
-ZEDSH_MAIN="${REPO_ROOT}/zed/selfhost/zedc_full/zedsh_main.zed"
+HOST_MAIN="${REPO_ROOT}/zed/selfhost/bins/zedc_host/main.zed"
+CROSS_MAIN="${REPO_ROOT}/zed/selfhost/bins/zedc_cross/main.zed"
+ZEDI_MAIN="${REPO_ROOT}/zed/selfhost/bins/zedi/main.zed"
+ZEDSH_MAIN="${REPO_ROOT}/zed/selfhost/bins/zedsh/main.zed"
 CROSS_LIVE_LOADER="${REPO_ROOT}/zed/selfhost/zedc_full/cross_live_loader.zed"
 RT_SHIM_C="${REPO_ROOT}/zed/selfhost/stage1_driver/rt_shim.c"
 MCP_TTY_BRIDGE_C="${REPO_ROOT}/zed/selfhost/zedc_full/mcp_tty_bridge.c"
@@ -170,7 +170,7 @@ sh -n "$INSTALL_SH"
 "$ZED_COMPILER" check "$ZEDI_MAIN" >/dev/null
 "$ZED_COMPILER" check "$ZEDSH_MAIN" >/dev/null
 "$ZED_COMPILER" check "$CROSS_LIVE_LOADER" >/dev/null
-echo "    OK: scripts syntax-clean; host_main, cross_main, zedi_main, zedsh_main, and cross_live_loader fmt-clean"
+echo "    OK: scripts syntax-clean; bins/{zedc_host,zedc_cross,zedi,zedsh}/main.zed and cross_live_loader fmt-clean"
 
 echo "==> [2/8] Compiling 4 REAL standalone binaries (zedc, zedc-cross, zedi, zedsh)"
 HOST_OBJ="${BUILD_DIR}/host_main.o"
@@ -217,7 +217,7 @@ else
   [ -s "$PURE_START_OBJ" ] || die "missing pure-Zed startup object: $PURE_START_OBJ"
 fi
 
-# Emit real host_main.o, cross_main.o, zedi_main.o, and zedsh_main.o in parallel via /tmp/stage2_latest emit-obj.
+# Emit real bins/{zedc_host,zedc_cross,zedi,zedsh}/main.zed objects in parallel via /tmp/stage2_latest emit-obj.
 ZED_S1_VERIFY_LIVE_ZERO=1 "$ZED_COMPILER" emit-obj "$HOST_MAIN" "$HOST_OBJ" >"${BUILD_DIR}/host_emit.log" 2>&1 &
 HOST_EMIT_PID=$!
 ZED_S1_VERIFY_LIVE_ZERO=1 "$ZED_COMPILER" emit-obj "$CROSS_MAIN" "$CROSS_OBJ" >"${BUILD_DIR}/cross_emit.log" 2>&1 &
@@ -237,19 +237,19 @@ wait "$ZEDI_EMIT_PID" || ZEDI_EMIT_RC=$?
 wait "$ZEDSH_EMIT_PID" || ZEDSH_EMIT_RC=$?
 if [ "$HOST_EMIT_RC" -ne 0 ]; then
   cat "${BUILD_DIR}/host_emit.log" >&2 || true
-  die "emit-obj failed for host_main.zed (exit ${HOST_EMIT_RC})"
+  die "emit-obj failed for bins/zedc_host/main.zed (exit ${HOST_EMIT_RC})"
 fi
 if [ "$CROSS_EMIT_RC" -ne 0 ]; then
   cat "${BUILD_DIR}/cross_emit.log" >&2 || true
-  die "emit-obj failed for cross_main.zed (exit ${CROSS_EMIT_RC})"
+  die "emit-obj failed for bins/zedc_cross/main.zed (exit ${CROSS_EMIT_RC})"
 fi
 if [ "$ZEDI_EMIT_RC" -ne 0 ]; then
   cat "${BUILD_DIR}/zedi_emit.log" >&2 || true
-  die "emit-obj failed for zedi_main.zed (exit ${ZEDI_EMIT_RC})"
+  die "emit-obj failed for bins/zedi/main.zed (exit ${ZEDI_EMIT_RC})"
 fi
 if [ "$ZEDSH_EMIT_RC" -ne 0 ]; then
   cat "${BUILD_DIR}/zedsh_emit.log" >&2 || true
-  die "emit-obj failed for zedsh_main.zed (exit ${ZEDSH_EMIT_RC})"
+  die "emit-obj failed for bins/zedsh/main.zed (exit ${ZEDSH_EMIT_RC})"
 fi
 [ -s "$HOST_OBJ" ] || die "host_main.o is empty"
 [ -s "$CROSS_OBJ" ] || die "cross_main.o is empty"

@@ -553,18 +553,26 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
     assert.notEqual(rMissing.status, 0, "R5: file missing ZED_TOOL_VERSION must fail closed");
 
     // 5b. End-to-end sandboxed Zero-C-Shim build-native test proving build-native injects
-    //     ZED_TOOL_VERSION BEFORE compiling boot_main.zed and leaves tracked
+    //     ZED_TOOL_VERSION BEFORE compiling bins/zedc_host/main.zed and leaves tracked
     //     version_info.zed untouched on BOTH success and failure!
     const fakeRepo = path.join(tmpDir, "fake_repo");
     await fsp.mkdir(path.join(fakeRepo, "scripts"), { recursive: true });
     await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/zedc"), { recursive: true });
     await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/zedc_full"), { recursive: true });
     await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/stage1_driver"), { recursive: true });
+    await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/bins/zedc_host"), { recursive: true });
+    await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/bins/zedc_cross"), { recursive: true });
+    await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/bins/zedi"), { recursive: true });
+    await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/bins/zedsh"), { recursive: true });
     await fsp.copyFile(buildScript, path.join(fakeRepo, "scripts/build_pure_zed_release.sh"));
     await fsp.chmod(path.join(fakeRepo, "scripts/build_pure_zed_release.sh"), 0o755);
     await fsp.writeFile(path.join(fakeRepo, "LICENSE"), "MIT\n");
     await fsp.writeFile(path.join(fakeRepo, "README.md"), "# mock\n");
     await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc/version_info.zed"), realVersionInfoBefore, "utf8");
+    await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/bins/zedc_host/main.zed"), "main() -> int = 0;\n");
+    await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/bins/zedc_cross/main.zed"), "main() -> int = 0;\n");
+    await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/bins/zedi/main.zed"), "main() -> int = 0;\n");
+    await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/bins/zedsh/main.zed"), "main() -> int = 0;\n");
     await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/boot_main.zed"), "main() -> int = 0;\n");
     await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/cross_main.zed"), "main() -> int = 0;\n");
     await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/zedi_main.zed"), "main() -> int = 0;\n");
@@ -620,8 +628,8 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
         "  shift",
         '  if [ "${1:-}" = "--target" ]; then shift 2; fi',
         '  src="$1"; out="$2"',
-        '  if [[ "$src" == *boot_main.zed ]]; then',
-        '    cp "$(dirname "$src")/../zedc/version_info.zed" "' + observedFile + '"',
+        '  if [[ "$src" == *bins/zedc_host/main.zed ]]; then',
+        '    cp "$(dirname "$src")/../../zedc/version_info.zed" "' + observedFile + '"',
         '    if [ "${MOCK_BOOT_FAIL:-0}" = "1" ]; then exit 42; fi',
         "  fi",
         '  c_tmp="$(mktemp --suffix=.c)"',
@@ -763,12 +771,20 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
     await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/zedc"), { recursive: true });
     await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/zedc_full"), { recursive: true });
     await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/stage1_driver"), { recursive: true });
+    await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/bins/zedc_host"), { recursive: true });
+    await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/bins/zedc_cross"), { recursive: true });
+    await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/bins/zedi"), { recursive: true });
+    await fsp.mkdir(path.join(fakeRepo, "zed/selfhost/bins/zedsh"), { recursive: true });
     await fsp.copyFile(buildScript, path.join(fakeRepo, "scripts/build_pure_zed_release.sh"));
     await fsp.chmod(path.join(fakeRepo, "scripts/build_pure_zed_release.sh"), 0o755);
     await fsp.writeFile(path.join(fakeRepo, "LICENSE"), "MIT\n");
     await fsp.writeFile(path.join(fakeRepo, "README.md"), "# mock\n");
     const origVerInfo = await fsp.readFile(path.join(repoRoot, "zed/selfhost/zedc/version_info.zed"), "utf8");
     await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc/version_info.zed"), origVerInfo, "utf8");
+    await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/bins/zedc_host/main.zed"), "main() -> int = 0;\n");
+    await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/bins/zedc_cross/main.zed"), "main() -> int = 0;\n");
+    await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/bins/zedi/main.zed"), "main() -> int = 0;\n");
+    await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/bins/zedsh/main.zed"), "main() -> int = 0;\n");
     await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/boot_main.zed"), "main() -> int = 0;\n");
     await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/cross_main.zed"), "main() -> int = 0;\n");
     await fsp.writeFile(path.join(fakeRepo, "zed/selfhost/zedc_full/zedi_main.zed"), "main() -> int = 0;\n");
@@ -826,9 +842,9 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
         "  shift",
         '  if [ "${1:-}" = "--target" ]; then shift 2; fi',
         '  src="$1"; out="$2"',
-        '  if [[ "$src" == *boot_main.zed ]]; then',
+        '  if [[ "$src" == *bins/zedc_host/main.zed ]]; then',
         `    cp "${path.join(fakeRepo, "zed/selfhost/zedc/version_info.zed")}" "${trackedObserved}"`,
-        '    staged_ver="$(dirname "$src")/../zedc/version_info.zed"',
+        '    staged_ver="$(dirname "$src")/../../zedc/version_info.zed"',
         `    cp "$staged_ver" "${stagedObserved}"`,
         '    if [ "${MOCK_SEND_SIGTERM:-0}" = "1" ]; then',
         "      kill -TERM $PPID",

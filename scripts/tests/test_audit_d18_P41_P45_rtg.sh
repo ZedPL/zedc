@@ -120,14 +120,14 @@ MOCK_PURE_AR="${MOCK_PURE_RT_DIR}/libzed_rt_pure.a"
 MOCK_PURE_START="${MOCK_PURE_RT_DIR}/zed_start.o"
 
 # ---------------------------------------------------------------------------
-# P41: --mode bins must use real main.zed entrypoints (never *_rtg_tests.zed)
-#      and link s1_tty_is_tty cleanly from pure-Zed libzed_rt_pure.a (Zero-C-Shim).
+# P41: default mode (and explicit --mode bins) must use real bins/*/main.zed
+#      entrypoints (never *_rtg_tests.zed) and link s1_tty_is_tty cleanly from
+#      pure-Zed libzed_rt_pure.a (Zero-C-Shim).
 # ---------------------------------------------------------------------------
 : > "$MOCK_LOG"
 P41_OUT="${TMP_DIR}/p41_out"
 if MOCK_REQUIRE_TTY=1 MOCK_ZEDC_LOG="$MOCK_LOG" bash "${REPO_ROOT}/scripts/build_v091_4bins_and_zabi_plugins.sh" \
     --out-dir "$P41_OUT" \
-    --mode bins \
     --compiler "$MOCK_ZEDC" \
     --pure-rt-archive "$MOCK_PURE_AR" \
     --pure-start-obj "$MOCK_PURE_START" >"${TMP_DIR}/p41.log" 2>&1; then
@@ -136,12 +136,12 @@ if MOCK_REQUIRE_TTY=1 MOCK_ZEDC_LOG="$MOCK_LOG" bash "${REPO_ROOT}/scripts/build
       && grep -Fq "zed/selfhost/bins/zedc_cross/main.zed|" "$MOCK_LOG" \
       && grep -Fq "zed/selfhost/bins/zedi/main.zed|" "$MOCK_LOG" \
       && grep -Fq "zed/selfhost/bins/zedsh/main.zed|" "$MOCK_LOG"; then
-    pass "P41: --mode bins compiles all 4 real bins/*/main.zed entrypoints and links pure-Zed libzed_rt_pure.a (s1_tty_is_tty)"
+    pass "P41: default build mode compiles all 4 real bins/*/main.zed entrypoints and links pure-Zed libzed_rt_pure.a (s1_tty_is_tty)"
   else
-    fail "P41: --mode bins used wrong entrypoint(s): $(cat "$MOCK_LOG")"
+    fail "P41: default build mode used wrong entrypoint(s): $(cat "$MOCK_LOG")"
   fi
 else
-  fail "P41: --mode bins build/link failed (missing pure-Zed s1_tty_is_tty or broken entry): $(tail -n 5 "${TMP_DIR}/p41.log")"
+  fail "P41: default build mode build/link failed (missing pure-Zed s1_tty_is_tty or broken entry): $(tail -n 5 "${TMP_DIR}/p41.log")"
 fi
 
 # ---------------------------------------------------------------------------

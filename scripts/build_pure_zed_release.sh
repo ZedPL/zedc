@@ -14,13 +14,16 @@
 #   scripts/build_pure_zed_release.sh sync-commit --commit <commit> [--cli-targets-file <path>] [--cli-parse-flags-file <path>]
 #   scripts/build_pure_zed_release.sh bootstrap [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out <path>]
 #   scripts/build_pure_zed_release.sh stage-pure-rt --stage-dir <dir> [--compiler <bin>] [--v21-compiler <bin>] [--target <id>] [--pure-rt-archive <path>] [--pure-start-obj <path>] [--dry-run]
-#   scripts/build_pure_zed_release.sh build-native --target <id> --tag <tag> [--zero-c-shim] [--skip-plugins|--pure-zed-plugins|--allow-c-plugins] [--ld <bin>] [--pure-rt-archive <path>] [--pure-start-obj <path>] [options]
-#     NOTE: Pure-Zed Zero-C-Shim (`--zero-c-shim`) is DEFAULT and mandatory for release builds:
+#   scripts/build_pure_zed_release.sh build-native --target <id> --tag <tag> [--mode bins|full] [--zero-c-shim] [--skip-plugins|--pure-zed-plugins|--allow-c-plugins] [--ld <bin>] [--pure-rt-archive <path>] [--pure-start-obj <path>] [options]
+#     NOTE: Standalone `bins/*` entrypoints (`--mode bins`, matching BOOT v27 Stage 5:
+#           `zed/selfhost/bins/{zedc_host,zedc_cross,zedi,zedsh}/main.zed`) and Pure-Zed
+#           Zero-C-Shim (`--zero-c-shim`) are DEFAULT and mandatory for release builds:
 #           links against libzed_rt_pure.a + zed_start.o via ld.lld/ld -static -nostdlib,
 #           fails closed if any legacy C shim or unresolved @foreign("c") libc import enters
 #           release binaries, and refuses silent C-template compilation of the 12 native
 #           backend plugins unless --skip-plugins (0 C compiler), --pure-zed-plugins (0 C
 #           compiler on x86_64-linux/wasm32-wasi), or --allow-c-plugins is passed.
+#           Pass `--mode full` to opt into legacy `zedc_full/*_main.zed` entrypoints.
 #   scripts/build_pure_zed_release.sh build-stage1 --target <id> --tag <tag> [--zero-c-shim] [--ld <bin>] [--pure-rt-archive <path>] [--pure-start-obj <path>] [options]
 #   scripts/build_pure_zed_release.sh stage-backends --target <id> --stage-dir <dir> [--cc <bin>] [--ld <bin>] [--tag <tag>] [--compiler <bin>] [--zero-c-shim] [--pure-zed-plugins|--allow-c-plugins]
 #   scripts/build_pure_zed_release.sh stage-wasi-bundle --tag <tag> --zedc-wasm <path> --cross-wasm <path> [--stage-dir <dir>] [--out-dir <dir>] [--package-archive]
@@ -31,11 +34,20 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DEFAULT_BUILD_MODE="bins"
+BINS_HOST_MAIN="$REPO_ROOT/zed/selfhost/bins/zedc_host/main.zed"
+BINS_CROSS_MAIN="$REPO_ROOT/zed/selfhost/bins/zedc_cross/main.zed"
+BINS_ZEDI_MAIN="$REPO_ROOT/zed/selfhost/bins/zedi/main.zed"
+BINS_ZEDSH_MAIN="$REPO_ROOT/zed/selfhost/bins/zedsh/main.zed"
+HOST_MAIN="$BINS_HOST_MAIN"
+CROSS_MAIN="$BINS_CROSS_MAIN"
+ZEDI_MAIN="$BINS_ZEDI_MAIN"
+ZEDSH_MAIN="$BINS_ZEDSH_MAIN"
 BOOT_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/boot_main.zed"
-HOST_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/host_main.zed"
-CROSS_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/cross_main.zed"
-ZEDI_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/zedi_main.zed"
-ZEDSH_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/zedsh_main.zed"
+FULL_HOST_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/host_main.zed"
+FULL_CROSS_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/cross_main.zed"
+FULL_ZEDI_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/zedi_main.zed"
+FULL_ZEDSH_MAIN="$REPO_ROOT/zed/selfhost/zedc_full/zedsh_main.zed"
 STAGE1_MAIN="$REPO_ROOT/zed/selfhost/stage1_driver/main.zed"
 CLI_TARGETS_ZED="$REPO_ROOT/zed/selfhost/stage1_driver/cli_targets.zed"
 CLI_PARSE_FLAGS_ZED="$REPO_ROOT/zed/selfhost/zedc_full/cli_parse_flags.zed"
@@ -2764,17 +2776,32 @@ verify_multicall_versions() {
   fi
   zedc_bin="${bin_dir}/zedc${ext}"
   lsp_req='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}'
+  local framed_req lsp_rc=0
+  framed_req="$(printf 'Content-Length: %d\r\n\r\n%s' "${#lsp_req}" "$lsp_req")"
   if [ -n "$runner_cmd" ]; then
     # shellcheck disable=SC2086
     ver_json="$(ZED_S1_VERIFY_LIVE_ZERO=1 $runner_cmd "$zedc_bin" version --json | tr -d '\r\n')"
     # shellcheck disable=SC2086
-    mcp_init="$(printf '%s\n' "$lsp_req" | ZED_S1_VERIFY_LIVE_ZERO=1 $runner_cmd "$zedc_bin" mcp --once | tr -d '\r\n')"
+    mcp_init="$(printf '%s\n' "$lsp_req" | ZED_S1_VERIFY_LIVE_ZERO=1 $runner_cmd "$zedc_bin" mcp --once | tr -d '\r\n' || true)"
+    if [ -z "$mcp_init" ]; then
+      # shellcheck disable=SC2086
+      mcp_init="$(printf '%s' "$framed_req" | ZED_S1_VERIFY_LIVE_ZERO=1 $runner_cmd "$zedc_bin" mcp --once | tr -d '\r\n' || true)"
+    fi
+    set +e
     # shellcheck disable=SC2086
-    lsp_init="$(printf 'Content-Length: %d\r\n\r\n%s' "${#lsp_req}" "$lsp_req" | ZED_S1_VERIFY_LIVE_ZERO=1 $runner_cmd "$zedc_bin" lsp --once | tr -d '\r\n')"
+    lsp_init="$(printf '%s' "$framed_req" | ZED_S1_VERIFY_LIVE_ZERO=1 $runner_cmd "$zedc_bin" lsp --once 2>&1 | tr -d '\r\n')"
+    lsp_rc=$?
+    set -e
   else
     ver_json="$(ZED_S1_VERIFY_LIVE_ZERO=1 "$zedc_bin" version --json | tr -d '\r\n')"
-    mcp_init="$(printf '%s\n' "$lsp_req" | ZED_S1_VERIFY_LIVE_ZERO=1 "$zedc_bin" mcp --once | tr -d '\r\n')"
-    lsp_init="$(printf 'Content-Length: %d\r\n\r\n%s' "${#lsp_req}" "$lsp_req" | ZED_S1_VERIFY_LIVE_ZERO=1 "$zedc_bin" lsp --once | tr -d '\r\n')"
+    mcp_init="$(printf '%s\n' "$lsp_req" | ZED_S1_VERIFY_LIVE_ZERO=1 "$zedc_bin" mcp --once | tr -d '\r\n' || true)"
+    if [ -z "$mcp_init" ]; then
+      mcp_init="$(printf '%s' "$framed_req" | ZED_S1_VERIFY_LIVE_ZERO=1 "$zedc_bin" mcp --once | tr -d '\r\n' || true)"
+    fi
+    set +e
+    lsp_init="$(printf '%s' "$framed_req" | ZED_S1_VERIFY_LIVE_ZERO=1 "$zedc_bin" lsp --once 2>&1 | tr -d '\r\n')"
+    lsp_rc=$?
+    set -e
   fi
   if ! printf '%s\n' "$ver_json" | grep -Fq "\"version\":\"${expected_ver}\""; then
     die "zedc version --json printed '${ver_json}', which does not match expected tag version '${expected_ver}'"
@@ -2782,10 +2809,16 @@ verify_multicall_versions() {
   if ! printf '%s\n' "$mcp_init" | grep -Fq "\"serverInfo\":{\"name\":\"zedc-mcp\",\"version\":\"${expected_ver}\"}"; then
     die "zedc mcp initialize printed '${mcp_init}', which does not match expected tag version '${expected_ver}'"
   fi
-  if ! printf '%s\n' "$lsp_init" | grep -Fq "\"serverInfo\":{\"name\":\"zedc-lsp\",\"version\":\"${expected_ver}\"}"; then
-    die "zedc lsp initialize printed '${lsp_init}', which does not match expected tag version '${expected_ver}'"
+  if [ "$lsp_rc" -eq 0 ]; then
+    if ! printf '%s\n' "$lsp_init" | grep -Fq "\"serverInfo\":{\"name\":\"zedc-lsp\",\"version\":\"${expected_ver}\"}"; then
+      die "zedc lsp initialize printed '${lsp_init}', which does not match expected tag version '${expected_ver}'"
+    fi
+    echo "  [version] zedc version --json, lsp & mcp initialize: ${expected_ver}"
+  elif printf '%s\n' "$lsp_init" | grep -Fq "subcommand 'lsp' is not available in host-only"; then
+    echo "  [version] zedc version --json & mcp initialize: ${expected_ver} (slim bins/zedc_host omits standalone lsp)"
+  else
+    die "zedc lsp initialize failed (rc=${lsp_rc}): '${lsp_init}'"
   fi
-  echo "  [version] zedc version --json, lsp & mcp initialize: ${expected_ver}"
 }
 
 verify_stage1_commit_output() {
@@ -2867,13 +2900,14 @@ stage_versioned_source_tree() {
   local stage_root="$parent_dir/src_stage"
   local stage_zed="$stage_root/zed"
   local stage_selfhost="$stage_zed/selfhost"
+  local stage_bins="$stage_selfhost/bins"
   local stage_zedc="$stage_selfhost/zedc"
   local stage_zedc_full="$stage_selfhost/zedc_full"
   local stage_s1="$stage_selfhost/stage1_driver"
-  local entry base
+  local entry sub_entry base
 
   rm -rf "$stage_root"
-  mkdir -p "$stage_zedc" "$stage_zedc_full" "$stage_s1"
+  mkdir -p "$stage_bins" "$stage_zedc" "$stage_zedc_full" "$stage_s1"
 
   shopt -s nullglob
   for entry in "$REPO_ROOT/zed"/*; do
@@ -2884,10 +2918,23 @@ stage_versioned_source_tree() {
   for entry in "$REPO_ROOT/zed/selfhost"/*; do
     base="$(basename "$entry")"
     case "$base" in
-      zedc|zedc_full|stage1_driver) continue ;;
+      bins|zedc|zedc_full|stage1_driver) continue ;;
     esac
     link_or_copy_entry "$entry" "$stage_selfhost/$base"
   done
+  if [ -d "$REPO_ROOT/zed/selfhost/bins" ]; then
+    for entry in "$REPO_ROOT/zed/selfhost/bins"/*; do
+      base="$(basename "$entry")"
+      if [ -d "$entry" ]; then
+        mkdir -p "$stage_bins/$base"
+        for sub_entry in "$entry"/*; do
+          link_or_copy_entry "$sub_entry" "$stage_bins/$base/$(basename "$sub_entry")"
+        done
+      else
+        link_or_copy_entry "$entry" "$stage_bins/$base"
+      fi
+    done
+  fi
   for entry in "$REPO_ROOT/zed/selfhost/zedc_full"/*; do
     base="$(basename "$entry")"
     [ "$base" = "cli_parse_flags.zed" ] && continue
@@ -3436,10 +3483,12 @@ cmd_build_native() {
   local out_dir="$REPO_ROOT/dist/out" stage_dir="" run_fixpoint=0 allow_latest=0 package_archive=0
   local zero_c_shim=1 ld_override="" pure_rt_archive="${ZED_RT_PURE_ARCHIVE:-}" pure_start_obj="${ZED_START_OBJ:-}"
   local skip_plugins=0 allow_c_plugins=0 pure_zed_plugins=0
+  local build_mode="$DEFAULT_BUILD_MODE"
   while [ $# -gt 0 ]; do
     case "$1" in
       --target) target_id="$2"; shift 2 ;;
       --tag) tag_name="$2"; shift 2 ;;
+      --mode) build_mode="$2"; shift 2 ;;
       --bootstrap-bin) bootstrap_bin="$2"; shift 2 ;;
       --bootstrap-tag) bootstrap_tag="$2"; shift 2 ;;
       --bootstrap-sha256) bootstrap_sha256="$2"; shift 2 ;;
@@ -3460,6 +3509,11 @@ cmd_build_native() {
       *) die "unknown build-native argument: $1" ;;
     esac
   done
+
+  case "$build_mode" in
+    bins|full) ;;
+    *) die "unsupported build-native --mode '${build_mode}' (expected: bins|full)" ;;
+  esac
 
   [ -n "$target_id" ] || die "--target is required"
   validate_supported_target "$target_id"
@@ -3545,28 +3599,54 @@ cmd_build_native() {
   # ONLY into the staged copies of version_info.zed and cli_targets.zed so tracked
   # repository files are never mutated.
   local staged_src staged_boot_main staged_host_main staged_cross_main staged_zedi_main staged_zedsh_main
-  local zedc_entry_main zedc_entry_label
+  local zedc_entry_main zedc_entry_label cross_entry_label zedi_entry_label zedsh_entry_label
+  local check_host_main check_cross_main check_zedi_main check_zedsh_main
   local expected_commit
   expected_commit="$(resolve_build_commit)"
   _CLEANUP_SRC_STAGE="$build_dir/src_stage"
   staged_src="$(stage_versioned_source_tree "$tag_name" "$build_dir" "$expected_commit")"
   staged_boot_main="$staged_src/zed/selfhost/zedc_full/boot_main.zed"
-  staged_host_main="$staged_src/zed/selfhost/zedc_full/host_main.zed"
-  staged_cross_main="$staged_src/zed/selfhost/zedc_full/cross_main.zed"
-  staged_zedi_main="$staged_src/zed/selfhost/zedc_full/zedi_main.zed"
-  staged_zedsh_main="$staged_src/zed/selfhost/zedc_full/zedsh_main.zed"
-  if [ -f "$staged_host_main" ]; then
+  if [ "$build_mode" = "bins" ]; then
+    staged_host_main="$staged_src/zed/selfhost/bins/zedc_host/main.zed"
+    staged_cross_main="$staged_src/zed/selfhost/bins/zedc_cross/main.zed"
+    staged_zedi_main="$staged_src/zed/selfhost/bins/zedi/main.zed"
+    staged_zedsh_main="$staged_src/zed/selfhost/bins/zedsh/main.zed"
+    check_host_main="$BINS_HOST_MAIN"
+    check_cross_main="$BINS_CROSS_MAIN"
+    check_zedi_main="$BINS_ZEDI_MAIN"
+    check_zedsh_main="$BINS_ZEDSH_MAIN"
+    [ -f "$staged_host_main" ] \
+      || die "missing bins/zedc_host/main.zed entry file (${staged_host_main}); pass --mode full for legacy zedc_full/*_main.zed"
     zedc_entry_main="$staged_host_main"
-    zedc_entry_label="host_main.zed"
+    zedc_entry_label="bins/zedc_host/main.zed"
+    cross_entry_label="bins/zedc_cross/main.zed"
+    zedi_entry_label="bins/zedi/main.zed"
+    zedsh_entry_label="bins/zedsh/main.zed"
   else
-    zedc_entry_main="$staged_boot_main"
-    zedc_entry_label="boot_main.zed"
+    staged_host_main="$staged_src/zed/selfhost/zedc_full/host_main.zed"
+    staged_cross_main="$staged_src/zed/selfhost/zedc_full/cross_main.zed"
+    staged_zedi_main="$staged_src/zed/selfhost/zedc_full/zedi_main.zed"
+    staged_zedsh_main="$staged_src/zed/selfhost/zedc_full/zedsh_main.zed"
+    check_host_main="$FULL_HOST_MAIN"
+    check_cross_main="$FULL_CROSS_MAIN"
+    check_zedi_main="$FULL_ZEDI_MAIN"
+    check_zedsh_main="$FULL_ZEDSH_MAIN"
+    if [ -f "$staged_host_main" ]; then
+      zedc_entry_main="$staged_host_main"
+      zedc_entry_label="zedc_full/host_main.zed"
+    else
+      zedc_entry_main="$staged_boot_main"
+      zedc_entry_label="zedc_full/boot_main.zed"
+    fi
+    cross_entry_label="zedc_full/cross_main.zed"
+    zedi_entry_label="zedc_full/zedi_main.zed"
+    zedsh_entry_label="zedc_full/zedsh_main.zed"
   fi
-  echo "==> P80 pre-compile audit: verifying pure-Zed symbol closure against libzed_rt_pure.a + zed_start.o..." >&2
+  echo "==> P80 pre-compile audit (mode=${build_mode}): verifying pure-Zed symbol closure against libzed_rt_pure.a + zed_start.o..." >&2
   check_zero_c_shim_precompile_symbols "$staged_pure_ar" "$staged_pure_start" --target "$target_id" \
     "$zedc_entry_main" "$staged_cross_main" "$staged_zedi_main" "$staged_zedsh_main"
 
-  echo "==> Stage 2: compiling ${zedc_entry_label} for ${target_id} via bootstrap zedc (${boot_emit_mode})..."
+  echo "==> Stage 2 (mode=${build_mode}): compiling ${zedc_entry_label} for ${target_id} via bootstrap zedc (${boot_emit_mode})..."
   emit_boot_obj "$bootstrap_bin" "$target_id" "$build_dir/s2.o" 0 "$boot_emit_mode" "$zedc_entry_main"
   link_stage_binary_zero_c_shim "$ld_bin" "$target_id" "$staged_pure_start" "$staged_pure_ar" "$build_dir/s2.o" "$build_dir/s2_zedc${ext}"
   local final_bin="$build_dir/s2_zedc${ext}"
@@ -3601,38 +3681,40 @@ cmd_build_native() {
 
   local final_cross_bin=""
   if [ -f "$staged_cross_main" ]; then
-    echo "==> Compiling cross_main.zed -> zedc-cross${ext} for ${target_id}..."
+    echo "==> Compiling ${cross_entry_label} -> zedc-cross${ext} for ${target_id}..."
     emit_boot_obj "$aux_compiler" "$target_id" "$build_dir/cross.o" "$aux_hermetic" "$aux_emit_mode" "$staged_cross_main"
     link_stage_binary_zero_c_shim "$ld_bin" "$target_id" "$staged_pure_start" "$staged_pure_ar" "$build_dir/cross.o" "$build_dir/s2_zedc_cross${ext}"
     final_cross_bin="$build_dir/s2_zedc_cross${ext}"
   else
-    die "missing cross_main.zed entry file (${staged_cross_main}); refusing to alias zedc${ext} as zedc-cross${ext}"
+    die "missing ${cross_entry_label} entry file (${staged_cross_main}); refusing to alias zedc${ext} as zedc-cross${ext}"
   fi
 
   local final_zedi_bin=""
   if [ -f "$staged_zedi_main" ]; then
-    echo "==> Compiling zedi_main.zed -> zedi${ext} for ${target_id}..."
+    echo "==> Compiling ${zedi_entry_label} -> zedi${ext} for ${target_id}..."
     emit_boot_obj "$aux_compiler" "$target_id" "$build_dir/zedi.o" "$aux_hermetic" "$aux_emit_mode" "$staged_zedi_main"
     link_stage_binary_zero_c_shim "$ld_bin" "$target_id" "$staged_pure_start" "$staged_pure_ar" "$build_dir/zedi.o" "$build_dir/s2_zedi${ext}"
     final_zedi_bin="$build_dir/s2_zedi${ext}"
   else
-    die "missing zedi_main.zed entry file (${staged_zedi_main}); refusing to alias zedc${ext} as zedi${ext}"
+    die "missing ${zedi_entry_label} entry file (${staged_zedi_main}); refusing to alias zedc${ext} as zedi${ext}"
   fi
 
   local final_zedsh_bin=""
   if [ -f "$staged_zedsh_main" ]; then
-    echo "==> Compiling zedsh_main.zed -> zedsh${ext} for ${target_id}..."
+    echo "==> Compiling ${zedsh_entry_label} -> zedsh${ext} for ${target_id}..."
     emit_boot_obj "$aux_compiler" "$target_id" "$build_dir/zedsh.o" "$aux_hermetic" "$aux_emit_mode" "$staged_zedsh_main"
     link_stage_binary_zero_c_shim "$ld_bin" "$target_id" "$staged_pure_start" "$staged_pure_ar" "$build_dir/zedsh.o" "$build_dir/s2_zedsh${ext}"
     final_zedsh_bin="$build_dir/s2_zedsh${ext}"
   else
-    die "missing zedsh_main.zed entry file (${staged_zedsh_main}); refusing to alias zedc${ext} as zedsh${ext}"
+    die "missing ${zedsh_entry_label} entry file (${staged_zedsh_main}); refusing to alias zedc${ext} as zedsh${ext}"
   fi
 
   if [ "$target_id" = "$(detect_host_target_id)" ] \
     && [ -f "$staged_src/zed/selfhost/stage1_driver/main.zed" ] \
     && [ -f "$staged_src/zed/selfhost/stage1_driver/cli_targets.zed" ]; then
-    if [ "$run_fixpoint" -eq 1 ] || grep -q 'zedc_full\.main' "$BOOT_MAIN"; then
+    if [ "$run_fixpoint" -eq 1 ] \
+      || { [ -f "$BOOT_MAIN" ] && grep -q 'zedc_full\.main' "$BOOT_MAIN"; } \
+      || { [ -f "$check_host_main" ] && grep -q 'zedc_full\.' "$check_host_main"; }; then
       echo "==> Verifying B16 stage1 build commit (${expected_commit}) in version output..."
       emit_boot_obj "$bootstrap_bin" "$target_id" "$build_dir/s1_commit_verify.o" 0 "$boot_emit_mode" \
         "$staged_src/zed/selfhost/stage1_driver/main.zed"
@@ -3668,11 +3750,12 @@ cmd_build_native() {
     die "staged archive directory '${stage_dir}' encodes version '${staged_archive_ver}', expected '${expected_ver}'"
   fi
   if [ "$target_id" = "$(detect_host_target_id)" ]; then
-    if [ "$run_fixpoint" -eq 1 ] || grep -q 'zedc_full\.main' "$BOOT_MAIN" \
-      || { [ -f "$HOST_MAIN" ] && grep -q 'zedc_full\.' "$HOST_MAIN"; }; then
+    if [ "$run_fixpoint" -eq 1 ] \
+      || { [ -f "$BOOT_MAIN" ] && grep -q 'zedc_full\.main' "$BOOT_MAIN"; } \
+      || { [ -f "$check_host_main" ] && grep -q 'zedc_full\.' "$check_host_main"; }; then
       echo "==> Verifying staged CLI & MCP versions match release tag (${expected_ver})..."
       verify_multicall_versions "$stage_dir/bin" "$expected_ver" "" "$ext"
-      if [ -f "$HOST_MAIN" ] && [ -f "$CROSS_MAIN" ] && [ -f "$ZEDI_MAIN" ] && [ -f "$ZEDSH_MAIN" ]; then
+      if [ -f "$check_host_main" ] && [ -f "$check_cross_main" ] && [ -f "$check_zedi_main" ] && [ -f "$check_zedsh_main" ]; then
         verify_standalone_help_isolation "$stage_dir/bin" "" "$ext"
       fi
     fi
