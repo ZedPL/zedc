@@ -1,0 +1,500 @@
+//! Pure-Zed CLI replacement for `ZedPL/zed-benchmarks/benchmarks/zedqlite_vs_sqlite/run_benchmark.py`.
+//!
+//! Thin OS/FS/process boundary isolating pure-Zed `s1_*` runtime calls (zero C shims, zero libc, zero
+//! Python). All parsing, SHA-256, ELF hygiene, interop/Valgrind verification, multi-sample median
+//! aggregation, and JSON/Markdown rendering live in pure `PortCaps = []` `tooling.zedqlite_bench_core`.
+
+import diag.text_util.{diag_int_dec, join_str_chunks, str_trim};
+import tooling.os_tool_primitives.{json_kv_bool, json_kv_int, json_kv_str, tool_path_join, tool_path_norm};
+import tooling.zedqlite_bench_core.{
+    BenchCliOpts,
+    BenchSummaryRow,
+    CheckVerdict,
+    ElfAuditResult,
+    WorkloadSample,
+    aggregate_bench_samples,
+    audit_pure_static_elf,
+    fmt_fixed,
+    median_int,
+    parse_cli_args,
+    parse_workloads,
+    render_staged_manifest,
+    sha256_utf8_hex,
+    shell_quote,
+    str_at,
+    str_to_u8_arr,
+    verify_diff_correctness,
+    verify_two_way_interop,
+    verify_valgrind_log,
+};
+
+local type Str = Utf8String;
+
+@foreign("c", "s1_os_getenv")
+local c_s1_getenv: (key: Str) -> i64 | #lost;
+
+@foreign("c", "s1_os_path_exists")
+local c_s1_exists: (path: Str) -> i64 | #lost;
+
+@foreign("c", "s1_io_read_file")
+local c_s1_read_file: (path: Str) -> i64 | #lost;
+
+@foreign("c", "s1_fs_write_file_atomic")
+local c_s1_write_atomic: (path: Str, bytes: [int[0..=255]]) -> i64 | #lost;
+
+@foreign("c", "s1_stat_size")
+local c_s1_stat_size: (path: Str) -> i64 | #lost;
+
+@foreign("c", "s1_system")
+local c_s1_system: (cmd: Str) -> i64 | #lost;
+
+@foreign("c", "s1_getpid")
+local c_s1_getpid: () -> i64 | #lost;
+
+@foreign("c", "s1_str_concat")
+local c_s1_take_str: (raw: i64, empty: Str) -> Str | #lost;
+
+@foreign("c", "s1_rc_drop")
+local c_s1_rc_drop: (p: i64) -> () | #lost;
+
+local STRICT_ENV = "ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 ";
+
+local take_s1_str(raw: i64, fb: Str) -> Str = if raw == 0 { fb } else {
+    out = c_s1_take_str(raw, "") else #lost -> @sentinel fb;
+    _ = c_s1_rc_drop(raw) else #lost -> ();
+    out
+};
+
+local os_getenv(k: Str) -> Str = take_s1_str(c_s1_getenv(k) else #lost -> @sentinel 0, "");
+
+local os_exists(p: Str) -> bool = (c_s1_exists(p) else #lost -> @sentinel 0) != 0;
+
+local os_size(p: Str) -> int = int(c_s1_stat_size(p) else #lost -> @sentinel 0);
+
+local os_read(p: Str) -> Str = take_s1_str(c_s1_read_file(p) else #lost -> @sentinel 0, "");
+
+local os_run(cmd: Str) -> int = int(c_s1_system(cmd) else #lost -> @sentinel -1);
+
+local os_write(p: Str, txt: Str) -> bool = (c_s1_write_atomic(p, str_to_u8_arr(txt))
+    else #lost -> @sentinel -1)
+    == 0;
+
+local run_cap(cmd: Str, out_file: Str) -> (int, Str) = (
+    os_run(cmd ++ " >" ++ shell_quote(out_file) ++ " 2>&1"),
+    os_read(out_file),
+);
+
+local resolve_rt_pair(opts: BenchCliOpts) -> (Str, Str) {
+    a0 = if opts.rt_archive != "" { opts.rt_archive } else if os_getenv("ZED_RT_PURE_ARCHIVE") != "" {
+        os_getenv("ZED_RT_PURE_ARCHIVE")
+    } else { os_getenv("ZED_PURE_RT_ARCHIVE") };
+    s0 = if opts.start_obj != "" then opts.start_obj else os_getenv("ZED_START_OBJ");
+    (a0, s0)
+}
+
+local build_and_audit(opts: BenchCliOpts, stage: Str, c_bin: Str, z_bin: Str) -> (int, Str, ElfAuditResult) {
+    nil_e = audit_pure_static_elf(0, "NEEDED", "", "", "", true);
+    c_src = tool_path_join(opts.bench_dir, "c/main.c");
+    z_src = tool_path_join(opts.bench_dir, "zed/main.zed");
+    if !os_exists(c_src) || !os_exists(z_src) {
+        return (2, "error: missing c/main.c or zed/main.zed under " ++ opts.bench_dir ++ "\n", nil_e);
+    };
+    lz = if opts.libzed_root != "" { opts.libzed_root } else if os_getenv("ZED_LIBZED_DIR") != "" {
+        os_getenv("ZED_LIBZED_DIR")
+    } else { tool_path_join(opts.bench_dir, "../../../../libzed") };
+    fw = if opts.libzed_framework_root != "" then opts.libzed_framework_root else os_getenv(
+        "ZED_LIBZED_FRAMEWORK_DIR",
+    );
+    _ = os_write(tool_path_join(stage, "zed.manifest"), render_staged_manifest(lz, fw));
+    c_cmd = "gcc -O3 -ffp-contract=off "
+        ++ shell_quote(c_src)
+        ++ " -lsqlite3 -lm -o "
+        ++ shell_quote(c_bin)
+        ++ " && cp "
+        ++ shell_quote(z_src)
+        ++ " "
+        ++ shell_quote(tool_path_join(stage, "main.zed"));
+    if os_run(c_cmd) != 0 {
+        return (1, "error: failed compiling C sqlite3 reference\n", nil_e);
+    };
+    obj = tool_path_join(stage, "zedqlite_bench.o");
+    z_cmd = "cd "
+        ++ shell_quote(stage)
+        ++ " && env -u ZED_S1_VERIFY_LIVE_ZERO "
+        ++ shell_quote(opts.compiler)
+        ++ " check main.zed && env -u ZED_S1_VERIFY_LIVE_ZERO "
+        ++ shell_quote(opts.compiler)
+        ++ " emit-obj main.zed "
+        ++ shell_quote(obj);
+    (rt_a, st_o) = resolve_rt_pair(opts);
+    if os_run(z_cmd) != 0 || rt_a == "" || st_o == "" {
+        return (2, "error: zed compile failed or missing --rt-archive/--start-obj\n", nil_e);
+    };
+    ld_cmd = "objcopy --redefine-sym zed\\$entry\\$zed_main=zed_main "
+        ++ shell_quote(obj)
+        ++ " 2>/dev/null || true; ld.lld -static -nostdlib --build-id=none -e _start "
+        ++ "--wrap=__rt_sys_mmap --wrap=__rt_sys_munmap "
+        ++ shell_quote(st_o)
+        ++ " "
+        ++ shell_quote(obj)
+        ++ " --start-group "
+        ++ shell_quote(rt_a)
+        ++ " --end-group -o "
+        ++ shell_quote(z_bin)
+        ++ " && chmod +x "
+        ++ shell_quote(z_bin);
+    if os_run(ld_cmd) != 0 {
+        return (1, "error: ld.lld pure-RT static link failed\n", nil_e);
+    };
+    (_, dt) = run_cap("readelf -d " ++ shell_quote(z_bin), tool_path_join(stage, "d.txt"));
+    (_, pt) = run_cap("readelf -l " ++ shell_quote(z_bin), tool_path_join(stage, "p.txt"));
+    (_, nu) = run_cap("nm -u " ++ shell_quote(z_bin), tool_path_join(stage, "u.txt"));
+    (_, na) = run_cap("nm " ++ shell_quote(z_bin), tool_path_join(stage, "a.txt"));
+    elf = audit_pure_static_elf(os_size(z_bin), dt, pt, nu, na, true);
+    if !elf.ok then (1, "error: ELF audit failed: " ++ elf.reason ++ "\n", elf) else (0, "", elf)
+}
+
+local run_interop_checks(stage: Str, c_bin: Str, z_bin: Str) -> (CheckVerdict, int, int) {
+    zdb = tool_path_join(stage, "from_zedqlite.sqlite");
+    cdb = tool_path_join(stage, "from_libsqlite3.sqlite");
+    _ = os_run(STRICT_ENV ++ shell_quote(z_bin) ++ " --interop-write " ++ shell_quote(zdb));
+    (_, ic) = run_cap(
+        "sqlite3 -batch -init /dev/null -noheader -list " ++ shell_quote(zdb) ++ " 'PRAGMA integrity_check;'",
+        tool_path_join(stage, "ic.txt"),
+    );
+    (_, crz) = run_cap(
+        shell_quote(c_bin) ++ " --interop-read " ++ shell_quote(zdb),
+        tool_path_join(stage, "crz.txt"),
+    );
+    (_, zrz) = run_cap(
+        STRICT_ENV ++ shell_quote(z_bin) ++ " --interop-read " ++ shell_quote(zdb),
+        tool_path_join(stage, "zrz.txt"),
+    );
+    _ = os_run(shell_quote(c_bin) ++ " --interop-write " ++ shell_quote(cdb));
+    (_, crc) = run_cap(
+        shell_quote(c_bin) ++ " --interop-read " ++ shell_quote(cdb),
+        tool_path_join(stage, "crc.txt"),
+    );
+    (_, zrc) = run_cap(
+        STRICT_ENV ++ shell_quote(z_bin) ++ " --interop-read " ++ shell_quote(cdb),
+        tool_path_join(stage, "zrc.txt"),
+    );
+    (verify_two_way_interop(ic, crz, zrz, crc, zrc), os_size(zdb), os_size(cdb))
+}
+
+local run_valgrind_5cases(opts: BenchCliOpts, stage: Str, c_bin: Str, z_bin: Str) -> CheckVerdict {
+    zdb = tool_path_join(stage, "vg_zed.sqlite");
+    cdb = tool_path_join(stage, "vg_c.sqlite");
+    _ = os_run(shell_quote(c_bin) ++ " --interop-write " ++ shell_quote(cdb));
+    args = [
+        "--correctness",
+        "--interop-write " ++ shell_quote(zdb),
+        "--interop-read " ++ shell_quote(zdb),
+        "--interop-read " ++ shell_quote(cdb),
+        "--bench " ++ diag_int_dec(opts.valgrind_n),
+    ];
+    loop i {
+        initial .v = CheckVerdict(ok: true, detail: "5/5 valgrind suites clean");
+        while i < args.len && v.ok;
+        logp = tool_path_join(stage, "vg_" ++ diag_int_dec(i) ++ ".log");
+        cmd = "ulimit -c 0; "
+            ++ STRICT_ENV
+            ++ "valgrind --tool=memcheck --leak-check=full --show-leak-kinds=all "
+            ++ "--track-origins=yes --error-exitcode=99 "
+            ++ shell_quote(z_bin)
+            ++ " "
+            ++ str_at(args, i);
+        (rc, txt) = run_cap(cmd, logp);
+        v' = verify_valgrind_log(rc, 0, txt);
+    }.v
+}
+
+local run_measured_samples(opts: BenchCliOpts, stage: Str, c_bin: Str, z_bin: Str) -> #ok([BenchSummaryRow])
+    | #err(Str) {
+    n_arg = " --bench " ++ diag_int_dec(opts.n_rows);
+    _ = loop w {
+        initial .d = 0;
+        while w < opts.warmup;
+        _ = os_run(shell_quote(c_bin) ++ n_arg ++ " >/dev/null");
+        _ = os_run(STRICT_ENV ++ shell_quote(z_bin) ++ n_arg ++ " >/dev/null");
+        d' = d + 1;
+    };
+    st = loop s {
+        initial .c_runs: [[WorkloadSample]] = [];
+        initial .z_runs: [[WorkloadSample]] = [];
+        while s < opts.samples;
+        (_, cb) = run_cap(shell_quote(c_bin) ++ n_arg, tool_path_join(stage, "cb.txt"));
+        (_, zb) = run_cap(STRICT_ENV ++ shell_quote(z_bin) ++ n_arg, tool_path_join(stage, "zb.txt"));
+        c_runs' = c_runs.push(parse_workloads(cb));
+        z_runs' = z_runs.push(parse_workloads(zb));
+    };
+    aggregate_bench_samples(st.c_runs, st.z_runs)
+}
+
+local run_live_pipeline(opts: BenchCliOpts) -> (int, Str) {
+    pid = diag_int_dec(int(c_s1_getpid() else #lost -> @sentinel 1));
+    bd = tool_path_norm(opts.build_dir);
+    stage = tool_path_join(bd, "zed_stage_" ++ pid);
+    _ = os_run("mkdir -p " ++ shell_quote(bd) ++ " " ++ shell_quote(stage));
+    c_bin = tool_path_join(bd, "sqlite_bench");
+    z_bin = tool_path_join(bd, "zedqlite_bench_pure");
+    (b_rc, b_err, elf) = build_and_audit(opts, stage, c_bin, z_bin);
+    if b_rc != 0 {
+        return (b_rc, b_err);
+    };
+    (rc1, co) = run_cap(shell_quote(c_bin) ++ " --correctness", tool_path_join(stage, "cc.txt"));
+    (rc2, zo) = run_cap(
+        STRICT_ENV ++ shell_quote(z_bin) ++ " --correctness",
+        tool_path_join(stage, "zc.txt"),
+    );
+    cv = verify_diff_correctness(co, zo);
+    if rc1 != 0 || rc2 != 0 || !cv.ok {
+        return (1, "error: differential correctness failed: " ++ cv.detail ++ "\n");
+    };
+    (iv, z_sz, c_sz) = run_interop_checks(stage, c_bin, z_bin);
+    if !iv.ok {
+        return (1, "error: two-way interop failed: " ++ iv.detail ++ "\n");
+    };
+    if opts.valgrind {
+        vgv = run_valgrind_5cases(opts, stage, c_bin, z_bin);
+        if !vgv.ok {
+            return (1, "error: " ++ vgv.detail ++ "\n");
+        };
+    };
+    (_, sv) = run_cap("sqlite3 --version", tool_path_join(stage, "sv.txt"));
+    match run_measured_samples(opts, stage, c_bin, z_bin) {
+        #err(e) -> (1, "error: benchmark parity failed: " ++ e ++ "\n"),
+        #ok(rows) -> {
+            js = render_report_json(
+                opts,
+                str_trim(sv),
+                elf,
+                cv.detail,
+                co.split("\n").len,
+                iv.detail,
+                z_sz,
+                c_sz,
+                rows,
+            );
+            md = render_report_md(opts, str_trim(sv), elf, cv.detail, co.split("\n").len, iv.detail, rows);
+            _ = os_write(opts.json_out, js);
+            _ = os_write(opts.md_out, md);
+            (0, md)
+        },
+    }
+}
+
+local render_bench_row_json(r: BenchSummaryRow) -> Str = "{"
+    ++ json_kv_str("workload", r.workload)
+    ++ ","
+    ++ json_kv_int("ops", r.ops)
+    ++ ","
+    ++ json_kv_int("checksum", r.checksum)
+    ++ ","
+    ++ json_kv_bool("checksum_match", true)
+    ++ ",\"libsqlite3_ms\":"
+    ++ fmt_fixed(r.c_ms_milli, 3)
+    ++ ",\"zedqlite_ms\":"
+    ++ fmt_fixed(r.z_ms_milli, 3)
+    ++ ",\"libsqlite3_ops_per_sec\":"
+    ++ fmt_fixed(r.c_ops_x10, 1)
+    ++ ",\"zedqlite_ops_per_sec\":"
+    ++ fmt_fixed(r.z_ops_x10, 1)
+    ++ ",\"zedqlite_over_libsqlite3_ratio\":"
+    ++ fmt_fixed(r.ratio_x100, 2)
+    ++ "}";
+
+/// Renders RFC-8259 JSON report matching `zedqlite_vs_sqlite_report.json`.
+render_report_json(
+    opts: BenchCliOpts,
+    sv: Str,
+    elf: ElfAuditResult,
+    c_sha: Str,
+    c_rows: int,
+    i_sha: Str,
+    z_sz: int,
+    c_sz: int,
+    rows: [BenchSummaryRow],
+) -> Str {
+    rjs = join_str_chunks(
+        loop i {
+            initial .out: [Str] = [];
+            while i < rows.len;
+            out' = out.push(render_bench_row_json(rows[i]));
+        }.out,
+        ",",
+    );
+    elf_j = "\"elf_audit\":{"
+        ++ json_kv_int("bytes", elf.bytes)
+        ++ ","
+        ++ json_kv_int("needed", elf.needed)
+        ++ ","
+        ++ json_kv_int("pt_interp", elf.pt_interp)
+        ++ ","
+        ++ json_kv_int("undefs", elf.undefs)
+        ++ ","
+        ++ json_kv_int("forbidden_syms", elf.forbidden_syms)
+        ++ ","
+        ++ json_kv_bool("mmap_wrapped", elf.mmap_wrapped)
+        ++ "}";
+    corr_j = "\"correctness\":{"
+        ++ json_kv_bool("pass", true)
+        ++ ","
+        ++ json_kv_str("sha256", c_sha)
+        ++ ","
+        ++ json_kv_int("rows", c_rows)
+        ++ ","
+        ++ json_kv_int("perceus_leaks", 0)
+        ++ "}";
+    io_j = "\"interop\":{"
+        ++ json_kv_bool("pass", true)
+        ++ ","
+        ++ json_kv_str("sqlite3_cli_integrity_check", "ok")
+        ++ ","
+        ++ json_kv_str("sha256", i_sha)
+        ++ ","
+        ++ json_kv_int("zedqlite_file_bytes", z_sz)
+        ++ ","
+        ++ json_kv_int("libsqlite3_file_bytes", c_sz)
+        ++ "}";
+    "{"
+        ++ json_kv_str("sqlite3_version", sv)
+        ++ ","
+        ++ json_kv_str("compiler", opts.compiler)
+        ++ ","
+        ++ json_kv_str("link_mode", "ld.lld -static -nostdlib (pure-RT zero-C-shim)")
+        ++ ","
+        ++ elf_j
+        ++ ","
+        ++ json_kv_int("n", opts.n_rows)
+        ++ ","
+        ++ json_kv_int("warmup", opts.warmup)
+        ++ ","
+        ++ json_kv_int("samples", opts.samples)
+        ++ ","
+        ++ corr_j
+        ++ ","
+        ++ io_j
+        ++ ",\"benchmarks\":["
+        ++ rjs
+        ++ "]}\n"
+}
+
+/// Renders Markdown benchmark report matching `zedqlite_vs_sqlite_report.md`.
+render_report_md(
+    opts: BenchCliOpts,
+    sv: Str,
+    elf: ElfAuditResult,
+    c_sha: Str,
+    c_rows: int,
+    i_sha: Str,
+    rows: [BenchSummaryRow],
+) -> Str {
+    hdr = "# `zedqlite` vs System `libsqlite3` Differential Correctness & Performance Report\n\n"
+        ++ "- **System SQLite**: `"
+        ++ sv
+        ++ "`\n- **Zed Compiler**: `"
+        ++ opts.compiler
+        ++ "` (pure-RT `ld.lld -static -nostdlib`)\n- **ELF Hygiene**: `"
+        ++ diag_int_dec(elf.bytes)
+        ++ " B`, `NEEDED=0`, `PT_INTERP=0`, `undefs=0`, `forbidden_syms=0`\n- **Benchmark Scale**: `N = "
+        ++ diag_int_dec(opts.n_rows)
+        ++ "` ("
+        ++ diag_int_dec(opts.warmup)
+        ++ " warmup, median of "
+        ++ diag_int_dec(opts.samples)
+        ++ " samples)\n- **Differential Correctness**: **PASS** (SHA-256 `"
+        ++ c_sha
+        ++ "`, "
+        ++ diag_int_dec(c_rows)
+        ++ " rows)\n- **Two-Way `.sqlite` Binary Interop**: **PASS** (`PRAGMA integrity_check == ok`, "
+        ++ "SHA-256 `"
+        ++ i_sha
+        ++ "`)\n\n| Workload | Ops | `libsqlite3` (ms) | `zedqlite` (ms) | Ratio | Checksum Parity |\n"
+        ++ "|---|---:|---:|---:|---:|:---:|\n";
+    body = loop i {
+        initial .out: [Str] = [];
+        while i < rows.len;
+        r = rows[i];
+        out' = out.push(
+            "| `"
+                ++ r.workload
+                ++ "` | "
+                ++ diag_int_dec(r.ops)
+                ++ " | "
+                ++ fmt_fixed(r.c_ms_milli, 3)
+                ++ " | "
+                ++ fmt_fixed(r.z_ms_milli, 3)
+                ++ " | "
+                ++ fmt_fixed(r.ratio_x100, 2)
+                ++ "x | `"
+                ++ diag_int_dec(r.checksum)
+                ++ "` (MATCH) |",
+        );
+    }.out;
+    hdr ++ join_str_chunks(body, "\n") ++ "\n"
+}
+
+/// Runs positive & RED->GREEN negative self-tests covering all pure-Zed runner logic.
+self_test_zedqlite_runner() -> int {
+    sha_ok = sha256_utf8_hex("abc") == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    cli_ok = match parse_cli_args(["p", "--n", "500", "--libzed-framework-root", "../fw", "--valgrind"]) {
+        #ok(o) -> o.n_rows == 500 && o.libzed_framework_root == "../fw" && o.valgrind,
+        #err(_) -> false,
+    };
+    cli_neg = match parse_cli_args(["p", "--n", "0"]) { #err(_) -> true, #ok(_) -> false };
+    c1 = parse_workloads("WORKLOAD ins ops=2000 ms=1.250 ops_per_sec=1600000.0 checksum=-42\n");
+    z1 = parse_workloads("WORKLOAD ins ops=2000 ms=1.000 ops_per_sec=2000000.0 checksum=-42\n");
+    z_bad = parse_workloads("WORKLOAD ins ops=2000 ms=1.000 ops_per_sec=2000000.0 checksum=99\n");
+    agg_ok = match aggregate_bench_samples([c1], [z1]) {
+        #ok(rs) -> rs.len == 1 && rs[0].ratio_x100 == 80 && median_int([50, 10, 30]) == 30,
+        #err(_) -> false,
+    };
+    agg_neg = match aggregate_bench_samples([c1], [z_bad]) { #err(_) -> true, #ok(_) -> false };
+    elf_ok = audit_pure_static_elf(
+        65536,
+        "",
+        "LOAD",
+        "",
+        "0 T _start\n0 T __wrap___rt_sys_mmap\n0 T __wrap___rt_sys_munmap\n",
+        true,
+    ).ok;
+    elf_neg = !audit_pure_static_elf(65536, "NEEDED libc.so.6", "", "", "0 T malloc", true).ok
+        && !audit_pure_static_elf(65536, "", "", "", "0 T _start", true).ok;
+    io_ok = verify_two_way_interop("ok\n", "r1", "r1", "r1", "r1").ok
+        && !verify_two_way_interop("corrupt", "r1", "r1", "r1", "r1").ok
+        && !verify_two_way_interop("ok", "r1", "r2", "r1", "r1").ok;
+    vg_ok = verify_valgrind_log(0, 0, "ERROR SUMMARY: 0 errors\nin use at exit: 0 bytes in 0 blocks").ok
+        && !verify_valgrind_log(99, 0, "ERROR SUMMARY: 1 errors").ok;
+    mf = render_staged_manifest("../libzed", "../libzed-framework");
+    mf_ok = mf.contains("libzed=../libzed;") && mf.contains("libzed_framework=../libzed-framework;");
+    if !sha_ok { 10 } else if !cli_ok || !cli_neg { 11 } else if !agg_ok || !agg_neg { 12 } else if !elf_ok
+        || !elf_neg { 13 } else if !io_ok { 14 } else if !vg_ok { 15 } else if !mf_ok { 16 } else { 0 }
+}
+
+/// CLI entrypoint for pure-Zed `zedqlite_bench_runner`.
+main(m: MainArgs) -> int = match parse_cli_args(m.args) {
+    #err(msg) -> {
+        m.stderr <- "error: " ++ msg ++ "\n";
+        2
+    },
+    #ok(opts) -> if opts.show_help {
+        m.stdout <- "usage: zedqlite_bench_runner [--self-test] [--bench-dir DIR] [--n N] "
+            ++ "[--libzed-root DIR] [--libzed-framework-root DIR] [--valgrind]\n";
+        0
+    } else if opts.self_test {
+        rc = self_test_zedqlite_runner();
+        m.stdout <- if rc == 0 { "PASS: zedqlite_bench_runner --self-test (0 failures)\n" } else {
+            "FAIL: zedqlite_bench_runner --self-test rc=" ++ diag_int_dec(rc) ++ "\n"
+        };
+        rc
+    } else {
+        (rc, msg) = run_live_pipeline(opts);
+        if rc == 0 {
+            m.stdout <- msg;
+        } else {
+            m.stderr <- msg;
+        };
+        rc
+    },
+};
