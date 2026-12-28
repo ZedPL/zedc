@@ -5671,6 +5671,38 @@ int64_t s1_arr_get_unchecked(int64_t a_ptr, int64_t idx) {
     return s1_arr_get_unchecked_slow(a_ptr, idx);
 }
 
+static S1_NOINLINE int64_t s1_arr_get_unchecked_borrowed_slow(int64_t a_ptr, int64_t idx) {
+    S1Arr *a = a_ptr != 0 ? (S1Arr *)(uintptr_t)a_ptr : (S1Arr *)g_empty_arr_ptr;
+    s1_strict_check_kind((int64_t)(uintptr_t)a, S1_KIND_ARR, "s1_arr_get_unchecked_borrowed");
+    uint64_t meta = s1_chdr(a)->meta;
+    if (__builtin_expect((meta & (S1_ARR_META_PACKED_F32 | S1_ARR_META_UNBOXED)) != 0u, 0)) {
+        s1_rt_fatal(
+            "s1_arr_get_unchecked_borrowed",
+            "cannot index packed f32 or unboxed array via generic get"
+        );
+    }
+    if ((meta & S1_ARR_META_FLAT) != 0u) {
+        if (s1_hdr(a)->rc == 1u) s1_arr_decay_shared_cow(s1_hdr(a));
+    } else if (a->len > 2 && s1_arr_maybe_flatten_rc1(a, S1_ARR_FLATTEN_READ_W)) {
+        meta = s1_chdr(a)->meta;
+    }
+    return (meta & S1_ARR_META_FLAT) != 0u
+        ? a->u.f.data[idx]
+        : ((meta & S1_ARR_META_WIDE_TRIE) != 0u
+            ? s1_wtrie_at_meta(a, idx, meta)
+            : (a->len <= 2 ? a->u.inl[idx] : s1_leaf_for(a, idx)->slots[idx & 7]));
+}
+
+int64_t s1_arr_get_unchecked_borrowed(int64_t a_ptr, int64_t idx) {
+    if (__builtin_expect(a_ptr > g_s1_fast_ptr_floor, 1)) {
+        const S1Arr *a = (const S1Arr *)(uintptr_t)a_ptr;
+        if (__builtin_expect((s1_chdr(a)->meta & ~(uint64_t)8u) == (S1_KIND_ARR | S1_ARR_META_FLAT), 1)) {
+            return a->u.f.data[idx];
+        }
+    }
+    return s1_arr_get_unchecked_borrowed_slow(a_ptr, idx);
+}
+
 static S1_NOINLINE S1Word s1_arr_get_checked_slow(int64_t a_ptr, int64_t idx, int64_t oob_tag) {
     S1Arr *a = a_ptr != 0 ? (S1Arr *)(uintptr_t)a_ptr : (S1Arr *)g_empty_arr_ptr;
     s1_strict_check_kind((int64_t)(uintptr_t)a, S1_KIND_ARR, "s1_arr_get_checked");
@@ -5801,6 +5833,52 @@ S1Word s1_arr_get_checked(int64_t a_ptr, int64_t idx, int64_t oob_tag) {
         }
     }
     return s1_arr_get_checked_slow(a_ptr, idx, oob_tag);
+}
+
+static S1_NOINLINE S1Word s1_arr_get_checked_borrowed_slow(
+    int64_t a_ptr,
+    int64_t idx,
+    int64_t oob_tag
+) {
+    S1Arr *a = a_ptr != 0 ? (S1Arr *)(uintptr_t)a_ptr : (S1Arr *)g_empty_arr_ptr;
+    s1_strict_check_kind((int64_t)(uintptr_t)a, S1_KIND_ARR, "s1_arr_get_checked_borrowed");
+    if (__builtin_expect((uint64_t)idx >= (uint64_t)a->len, 0)) {
+        S1Word w = {oob_tag, 0};
+        return w;
+    }
+    uint64_t meta = s1_chdr(a)->meta;
+    if (__builtin_expect((meta & (S1_ARR_META_PACKED_F32 | S1_ARR_META_UNBOXED)) != 0u, 0)) {
+        S1Word w = {oob_tag, 0};
+        return w;
+    }
+    if ((meta & S1_ARR_META_FLAT) != 0u) {
+        if (s1_hdr(a)->rc == 1u) s1_arr_decay_shared_cow(s1_hdr(a));
+    } else if (a->len > 2 && s1_arr_maybe_flatten_rc1(a, S1_ARR_FLATTEN_READ_W)) {
+        meta = s1_chdr(a)->meta;
+    }
+    int64_t v = (meta & S1_ARR_META_FLAT) != 0u
+        ? a->u.f.data[idx]
+        : ((meta & S1_ARR_META_WIDE_TRIE) != 0u
+            ? s1_wtrie_at_meta(a, idx, meta)
+            : (a->len <= 2 ? a->u.inl[idx] : s1_leaf_for(a, idx)->slots[idx & 7]));
+    S1Word w = {0, v};
+    return w;
+}
+
+S1Word s1_arr_get_checked_borrowed(int64_t a_ptr, int64_t idx, int64_t oob_tag) {
+    if (__builtin_expect(a_ptr > g_s1_fast_ptr_floor, 1)) {
+        const S1Arr *a = (const S1Arr *)(uintptr_t)a_ptr;
+        if (__builtin_expect((uint64_t)idx < (uint64_t)a->len, 1)) {
+            if (__builtin_expect(
+                (s1_chdr(a)->meta & ~(uint64_t)8u) == (S1_KIND_ARR | S1_ARR_META_FLAT),
+                1
+            )) {
+                S1Word w = {0, a->u.f.data[idx]};
+                return w;
+            }
+        }
+    }
+    return s1_arr_get_checked_borrowed_slow(a_ptr, idx, oob_tag);
 }
 
 static S1_NOINLINE S1Word s1_wtrie_set_slow(S1Arr *a, int64_t idx, int64_t val) {
