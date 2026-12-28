@@ -1,0 +1,321 @@
+//! Diamond matching, purity verification, and CFG helpers for `s1_const_cache_get`/`s1_const_cache_put` CSE
+//! and LICM (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_cfg_preds.{CfgPreds, cfg_pred_count};
+import ir_dom.{DomTree, ir_dom_dominates};
+import lower_bigint.{IR_INT_RC_GUARD};
+import stage1_driver.ir_opt_licm_arr_dom.{no_ext};
+import stage1_driver.ir_opt_str_bytes_scan.{sym_in};
+import stage1_driver.lower_frames.{ExtPool};
+
+/// Matched 4-block `s1_const_cache_get`/`s1_const_cache_put` lazy-init diamond.
+struct CcDiamond {
+    eb: int,
+    hb: int,
+    mb: int,
+    jb: int,
+    bp: int,
+    hv: int,
+    ci: int,
+    pv: int,
+    slot: int,
+    get_sym: int,
+}
+
+/// Summary counters for `optimize_const_cache_licm_cse_fn` and workspace runs.
+struct CcLicmCseStats {
+    cse_drop_cancel: int,
+    cse_live_borrow: int,
+    licm_hoisted: int,
+    skipped_cryptosafe: int,
+}
+
+local CC_INIT_ALLOW = "|s1_const_cache_put|s1_rc_drop|s1_rc_dup|s1_heap_alloc|zed_s1_alloc|"
+    ++ "s1_arr_from_words_rc|s1_arr_from_words|s1_arr_empty|s1_arr_new|s1_arr_repeat_rc|"
+    ++ "s1_arr_push|s1_arr_push_rc|s1_map_empty|s1_map_new|s1_map_set|s1_map_set_rc|"
+    ++ "s1_set_empty|s1_set_new|s1_set_insert|s1_set_insert_rc|s1_str_empty|"
+    ++ "s1_str_from_rodata|s1_str_from_bytes|s1_str_concat|__rt_str_alloc|s1_bytes_empty|"
+    ++ "s1_bytes_from_words|s1_bytes_from_rodata|s1_box_alloc|s1_box_alloc_rc|s1_box_pair|"
+    ++ "s1_box_pair_rc|s1_pair_new|";
+
+local op(f: IrFunc, i: int) -> int = gi(f.ops, i, -1);
+
+local a0(f: IrFunc, i: int) -> int = gi(f.a0, i, -1);
+
+local a1(f: IrFunc, i: int) -> int = gi(f.a1, i, -1);
+
+local a2(f: IrFunc, i: int) -> int = gi(f.a2, i, -1);
+
+local im(f: IrFunc, i: int) -> int = gi(f.imm, i, -1);
+
+local bs(f: IrFunc, b: int) -> int = gi(f.block_start, b, 0);
+
+local bl(f: IrFunc, b: int) -> int = gi(f.block_len, b, 0);
+
+local bti(f: IrFunc, b: int) -> int = bs(f, b) + bl(f, b) - 1;
+
+/// Resolves external symbol name [s] relative to function count [fc] in [e].
+cc_ext_name(e: ExtPool, fc: int, s: int) -> Utf8String {
+    k = s - fc;
+    if k >= 0 { e.names[k] else #outOfBounds -> @sentinel "" } else { "" }
+}
+
+/// Returns an empty sentinel `CcDiamond`.
+cc_empty_diamond() -> CcDiamond = CcDiamond(
+    eb: -1,
+    hb: -1,
+    mb: -1,
+    jb: -1,
+    bp: -1,
+    hv: -1,
+    ci: -1,
+    pv: -1,
+    slot: -1,
+    get_sym: -1,
+);
+
+/// Returns `true` iff opcode [o] is a zero-operand constant or address materialization.
+cc_is_const_like_op(o: int) -> bool = o == IR[#const_i64]
+    || o == IR[#const_f64]
+    || o == IR[#rodata_addr]
+    || o == IR[#rodata_f64]
+    || o == IR[#sym_addr_abs64]
+    || o == IR[#sym_addr_pc32];
+
+local c64(f: IrFunc, v: int, w: int) -> bool = v >= 0 && op(f, v) == IR[#const_i64] && im(f, v) == w;
+
+local cmp0(f: IrFunc, cv: int, cc: int) -> int = if cv >= 0 && op(f, cv) == IR[#cmp] && a2(f, cv) == cc {
+    if c64(f, a1(f, cv), 0) then a0(f, cv) else if c64(f, a0(f, cv), 0) then a1(f, cv) else -1
+} else { -1 };
+
+local is_pure_init_op(o: int, w: int) -> bool {
+    i_ok = w == 0
+        && (o >= IR[#add] && o <= IR[#shr]
+            || o == IR[#sar]
+            || o == IR[#neg]
+            || o == IR[#cmp]
+            || o == IR[#select]);
+    f_ok = o == IR[#fadd]
+        || o == IR[#fsub]
+        || o == IR[#fmul]
+        || o == IR[#fdiv]
+        || o == IR[#i2f]
+        || o == IR[#f2i]
+        || o == IR[#f64_from_bits]
+        || o == IR[#f64_to_bits];
+    cc_is_const_like_op(o) || i_ok || f_ok
+}
+
+/// Returns `(is_drop, drop_op, drop_sym, drop_imm)` for a direct RC drop of [target] at instruction [i].
+cc_is_drop_inst(f: IrFunc, fc: int, e: ExtPool, i: int, target: int) -> (bool, int, int, int) {
+    o = op(f, i);
+    if gi(f.secret, i, 0) != 0 { (false, -1, -1, 0) } else if o == IR[#call]
+        && a2(f, i) == 1
+        && im(f, i) != IR_INT_RC_GUARD
+        && gi(f.call_args, a1(f, i), -1) == target
+        && cc_ext_name(e, fc, a0(f, i)) == "s1_rc_drop" { (true, IR[#call], a0(f, i), im(f, i)) } else {
+        (false, -1, -1, 0)
+    }
+}
+
+/// Returns `true` iff instruction [i] uses vreg [v] in any operand, call argument, or phi source.
+cc_inst_uses(f: IrFunc, i: int, v: int) -> bool {
+    (o, u0, u1, u2) = (op(f, i), a0(f, i), a1(f, i), a2(f, i));
+    h_op = ir_uses_a0(o) && u0 == v || ir_uses_a1(o) && u1 == v || ir_uses_a2(o) && u2 == v;
+    if h_op { true } else if ir_uses_call_args(o) || o == IR[#jmp] {
+        xs = if o == IR[#jmp] then f.phi_srcs else f.call_args;
+        loop k {
+            initial .q = false;
+            while k < u2 && !q;
+            q' = gi(xs, u1 + k, -1) == v;
+        }.q
+    } else { false }
+}
+
+/// BFS reachability over CFG blocks from [starts], stopping at [stop] and reporting if any [bad] block is
+/// hit.
+cc_bfs_hits(f: IrFunc, starts: [int], stop: [int], bad: [int]) -> bool = loop {
+    initial .vis = fill_ints(f.num_blocks, 0);
+    initial .wl = starts;
+    initial .hd = 0;
+    initial .hit = false;
+    while hd < wl.len && !hit;
+    (cur, hd') = (gi(wl, hd, -1), hd + 1);
+    if cur >= 0 && gi(vis, cur, 1) == 0 {
+        vis' = si(vis, cur, 1);
+        if gi(bad, cur, 0) != 0 {
+            hit' = true;
+        } else if gi(stop, cur, 0) == 0 && bl(f, cur) > 0 {
+            (ti, o) = (bti(f, cur), op(f, bti(f, cur)));
+            wl' = if o == IR[#jmp] { wl.push(a0(f, ti)) } else if o == IR[#br_if] {
+                wl.push(a1(f, ti)).push(a2(f, ti))
+            } else { wl };
+        };
+    };
+}.hit;
+
+local op_avail(f: IrFunc, dom: DomTree, db: [int], pre: int, mst: int, i: int, hv: int, u: int) -> bool {
+    (ub, uo) = (gi(db, u, -1), op(f, u));
+    u >= mst && u < i
+        || u == hv
+        || cc_is_const_like_op(uo)
+        || pre >= 0 && ub >= 0 && ub <= pre && ir_dom_dominates(dom, ub, pre)
+}
+
+/// Verifies that miss block [mb] contains only pure constant/allocation/container init ops and
+/// `s1_const_cache_put` at [pv], with all operands available at [pre] (or locally in [mb] when `pre < 0`).
+cc_miss_pure_ok(
+    f: IrFunc,
+    dom: DomTree,
+    db: [int],
+    e: ExtPool,
+    fc: int,
+    pre: int,
+    mb: int,
+    hv: int,
+    pv: int,
+) -> bool {
+    (mst, mti) = (bs(f, mb), bti(f, mb));
+    no_ext(f, db, mst, mti + 1, -1, mb, -1, -1)
+        && loop i {
+            initial .ok = true;
+            while mst + i < mti && ok;
+            (idx, o, w) = (mst + i, op(f, mst + i), im(f, mst + i));
+            nm = if o == IR[#call] then cc_ext_name(e, fc, a0(f, idx)) else "";
+            ok_drop = nm != "s1_rc_drop"
+                || a2(f, idx) == 1
+                    && {
+                        da = gi(f.call_args, a1(f, idx), -1);
+                        da == hv || da >= mst && da < idx
+                    };
+            ok_c = o == IR[#call]
+                && a0(f, idx) >= fc
+                && w != IR_INT_RC_GUARD
+                && sym_in(CC_INIT_ALLOW, nm)
+                && ok_drop
+                && (nm != "s1_const_cache_put" || idx == pv && a2(f, idx) == 2);
+            ok_st = (o == IR[#store_i64] || o == IR[#store_f64]) && a0(f, idx) >= mst && a0(f, idx) < idx;
+            ok_o = gi(f.secret, idx, 0) == 0 && (is_pure_init_op(o, w) || ok_st || ok_c);
+            args_ok = (!ir_uses_a0(o) || op_avail(f, dom, db, pre, mst, idx, hv, a0(f, idx)))
+                && (!ir_uses_a1(o) || op_avail(f, dom, db, pre, mst, idx, hv, a1(f, idx)))
+                && (!ir_uses_a2(o) || op_avail(f, dom, db, pre, mst, idx, hv, a2(f, idx)))
+                && (!ir_uses_call_args(o)
+                    || loop k {
+                        initial .q = true;
+                        while k < a2(f, idx) && q;
+                        q' = op_avail(f, dom, db, pre, mst, idx, hv, gi(f.call_args, a1(f, idx) + k, -1));
+                    }.q);
+            ok' = ok_o && args_ok;
+        }.ok
+}
+
+/// Attempts to match a canonical 4-block `s1_const_cache_get`/`s1_const_cache_put` diamond at block [eb].
+cc_match_diamond(f: IrFunc, cp: CfgPreds, db: [int], e: ExtPool, fc: int, eb: int) -> CcDiamond {
+    (est, eln, eti) = (bs(f, eb), bl(f, eb), bti(f, eb));
+    cv = if eln >= 2 && op(f, eti) == IR[#br_if] then a0(f, eti) else -1;
+    (hv, ci, hb, mb) = if cv >= est && cv < eti && op(f, cv) == IR[#call] {
+        (cv, -1, a1(f, eti), a2(f, eti))
+    } else if cv >= est && cv < eti && cmp0(f, cv, CC[#ne]) >= 0 {
+        (cmp0(f, cv, CC[#ne]), cv, a1(f, eti), a2(f, eti))
+    } else if cv >= est && cv < eti && cmp0(f, cv, CC[#e]) >= 0 {
+        (cmp0(f, cv, CC[#e]), cv, a2(f, eti), a1(f, eti))
+    } else { (-1, -1, -1, -1) };
+    is_get = hv >= est
+        && hv < eti
+        && op(f, hv) == IR[#call]
+        && a2(f, hv) == 1
+        && gi(f.secret, hv, 0) == 0
+        && cc_ext_name(e, fc, a0(f, hv)) == "s1_const_cache_get";
+    sv = if is_get then gi(f.call_args, a1(f, hv), -1) else -1;
+    slot = if sv >= 0 && op(f, sv) == IR[#const_i64] then im(f, sv) else -1;
+    ok_h = slot >= 0
+        && hb >= 0
+        && mb >= 0
+        && hb != eb
+        && mb != eb
+        && hb != mb
+        && cfg_pred_count(cp, hb) == 1
+        && cfg_pred_count(cp, mb) == 1
+        && bl(f, hb) == 1
+        && op(f, bs(f, hb)) == IR[#jmp]
+        && a2(f, bs(f, hb)) == 1
+        && bl(f, mb) >= 2
+        && op(f, bs(f, mb)) != IR[#block_param];
+    if !ok_h { cc_empty_diamond() } else {
+        (hti, mti) = (bs(f, hb), bti(f, mb));
+        (jb, ph) = (a0(f, hti), a1(f, hti));
+        (bp, hs) = (gi(f.phi_dsts, ph, -1), gi(f.phi_srcs, ph, -1));
+        pm = if op(f, mti) == IR[#jmp] && a0(f, mti) == jb && a2(f, mti) == 1 then a1(f, mti) else -1;
+        pv = if pm >= 0 && gi(f.phi_dsts, pm, -1) == bp then gi(f.phi_srcs, pm, -1) else -1;
+        psv = if pv >= bs(f, mb) && pv < mti && op(f, pv) == IR[#call] && a2(f, pv) == 2 {
+            gi(f.call_args, a1(f, pv), -1)
+        } else { -1 };
+        (jst, jen) = if jb >= 0 then (gi(cp.off, jb, 0), gi(cp.off, jb + 1, 0)) else (0, 0);
+        ok_j = jb >= 0
+            && jb != eb
+            && jb != hb
+            && jb != mb
+            && hs == hv
+            && bp == bs(f, jb)
+            && op(f, bp) == IR[#block_param]
+            && (bl(f, jb) == 1 || op(f, bp + 1) != IR[#block_param])
+            && psv >= 0
+            && c64(f, psv, slot)
+            && gi(f.secret, pv, 0) == 0
+            && cc_ext_name(e, fc, a0(f, pv)) == "s1_const_cache_put"
+            && cfg_pred_count(cp, jb) == 2
+            && loop k {
+                initial .q = true;
+                while k < jen - jst && q;
+                p = gi(cp.preds, jst + k, -1);
+                q' = p == hb || p == mb;
+            }.q;
+        u_ok = ok_j
+            && no_ext(f, db, hv, hv + 1, -1, eb, hb, mb)
+            && (ci < 0 || no_ext(f, db, ci, ci + 1, -1, eb, -1, -1))
+            && loop k {
+                initial .q = true;
+                while hv + 1 + k <= eti && q;
+                (j, o) = (hv + 1 + k, op(f, hv + 1 + k));
+                uh = ir_uses_a0(o) && a0(f, j) == hv || ir_uses_a1(o) && a1(f, j) == hv;
+                uc = ci >= 0 && (ir_uses_a0(o) && a0(f, j) == ci || ir_uses_a1(o) && a1(f, j) == ci);
+                q' = (!uh || j == ci || j == eti) && (!uc || j == eti);
+            }.q;
+        if u_ok { CcDiamond(eb:, hb:, mb:, jb:, bp:, hv:, ci:, pv:, slot:, get_sym: a0(f, hv)) } else {
+            cc_empty_diamond()
+        }
+    }
+}
+
+/// Returns `true` iff [f] contains at least one `s1_const_cache_get` external call.
+cc_has_get(f: IrFunc, e: ExtPool, fc: int) -> bool {
+    gsym = match e.by_name.get("s1_const_cache_get") {
+        #notFound -> loop k {
+            initial .s = -1;
+            while k < e.names.len && s < 0;
+            s' = if e.names[k] == "s1_const_cache_get" then fc + k else -1;
+        }.s,
+        idx -> fc + idx,
+    };
+    gsym >= fc
+        && loop i {
+            initial .hit = false;
+            while i < f.ops.len && !hit;
+            hit' = op(f, i) == IR[#call] && a0(f, i) == gsym;
+        }.hit
+}
+
+/// Collects all canonical `s1_const_cache_get`/`s1_const_cache_put` diamonds in [f].
+cc_collect_diamonds(f: IrFunc, cp: CfgPreds, db: [int], e: ExtPool, fc: int) -> [CcDiamond] = loop b {
+    initial .out: [CcDiamond] = [];
+    while b < f.num_blocks;
+    d = cc_match_diamond(f, cp, db, e, fc, b);
+    if d.eb >= 0 {
+        out' = out.push(d);
+    };
+}.out;
