@@ -1,0 +1,467 @@
+//! Wave 180 (`w180_13`) RTG verification & fuzz suite for pure-Zed LRU & LFU caches backed by `Map` plus an
+//! indexed intrusive doubly-linked arena (`[CacheNode]` with slot free-list).
+//!
+//! Verifies exact eviction order, LRU tie-breaking in LFU, capacity/structural invariants, negative/boundary
+//! fault injection, determinism replay, and 0 Perceus leaks under 2,000+ mixed `get`/`put`/`del` ops under
+//! `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`.
+
+PortCaps = [];
+
+local NIL = -1;
+
+local MISS = -999999;
+
+local NONE = -888888;
+
+/// Intrusive doubly-linked arena node carrying heap-allocated `Utf8String` payload.
+struct CacheNode { key: int, val: int, tag: Utf8String, freq: int, prev: int, next: int, alive: bool }
+
+/// Indexed-arena LRU (`is_lfu = false`, bucket `0`) and LFU (`is_lfu = true`, per-freq buckets) cache.
+struct ArenaCache {
+    cap: int,
+    is_lfu: bool,
+    nodes: [CacheNode],
+    free: [int],
+    idx: Map(int, int),
+    heads: Map(int, int),
+    tails: Map(int, int),
+    min_freq: int,
+    size: int,
+    evicts: int,
+}
+
+/// Array-backed reference oracle verifying both LRU (`is_lfu = false`) and LFU (`is_lfu = true`).
+struct RefOracle { cap: int, ks: [int], vs: [int], fs: [int], ts: [int], tick: int }
+
+local lcg(s: int) -> int = (s * 1103515245 + 12345) mod 2147483647;
+
+local c_mod(a: int, b: int) -> int = if b > 0 { if a < 0 { -a } else { a } mod b } else { 0 };
+
+local mk_tag(k: int, v: int) -> Utf8String {
+    m = c_mod(k + v, 4);
+    if m == 0 { "hot_a" } else if m == 1 { "warm_b" } else if m == 2 { "cold_c" } else { "evict_d" }
+}
+
+local dead_node() -> CacheNode = CacheNode(
+    key: 0,
+    val: 0,
+    tag: "",
+    freq: 0,
+    prev: NIL,
+    next: NIL,
+    alive: false,
+);
+
+local get_nd(ns: [CacheNode], s: int) -> CacheNode = ns[s] else #outOfBounds -> dead_node();
+
+local set_nd(ns: [CacheNode], s: int, nd: CacheNode) -> [CacheNode] = ns.set(s, nd) else #outOfBounds -> ns;
+
+local pop_slot(xs: [int]) -> ([int], int) {
+    n = xs.len;
+    if n <= 0 { (xs, NIL) } else {
+        (xs.slice(0, n - 1) else #outOfBounds -> xs, xs[n - 1] else #outOfBounds -> NIL)
+    }
+}
+
+/// Creates a new empty [ArenaCache] in LRU (`is_lfu = false`) or LFU (`is_lfu = true`) mode.
+local cache_new(cap: int, is_lfu: bool) -> ArenaCache = ArenaCache(
+    cap: if cap > 0 { cap } else { 0 },
+    is_lfu:,
+    nodes: [],
+    free: [],
+    idx: Map(),
+    heads: Map(),
+    tails: Map(),
+    min_freq: 0,
+    size: 0,
+    evicts: 0,
+);
+
+/// Unlinks [slot] from intrusive doubly-linked bucket [b] in [c].
+local cache_unlink(c: ArenaCache, slot: int, b: int) -> ArenaCache {
+    nd = get_nd(c.nodes, slot);
+    (p, n) = (nd.prev, nd.next);
+    c1 = if p != NIL { c with { nodes = set_nd(c.nodes, p, get_nd(c.nodes, p) with { next = n }) } } else if n
+        != NIL { c with { heads = c.heads.set(b, n) } } else { c with { heads = c.heads.remove(b) } };
+    c2 = if n != NIL {
+        c1 with { nodes = set_nd(c1.nodes, n, get_nd(c1.nodes, n) with { prev = p }) }
+    } else if p != NIL { c1 with { tails = c1.tails.set(b, p) } } else {
+        c1 with { tails = c1.tails.remove(b) }
+    };
+    c2 with { nodes = set_nd(c2.nodes, slot, nd with { prev = NIL, next = NIL }) }
+}
+
+/// Pushes [slot] to the MRU head of intrusive doubly-linked bucket [b] in [c].
+local cache_push(c: ArenaCache, slot: int, b: int) -> ArenaCache {
+    h = c.heads[b] else #notFound -> NIL;
+    nd = get_nd(c.nodes, slot);
+    c1 = c with { nodes = set_nd(c.nodes, slot, nd with { freq = b, prev = NIL, next = h }) };
+    c2 = if h != NIL {
+        c1 with { nodes = set_nd(c1.nodes, h, get_nd(c1.nodes, h) with { prev = slot }) }
+    } else { c1 with { tails = c1.tails.set(b, slot) } };
+    c2 with { heads = c2.heads.set(b, slot) }
+}
+
+/// Promotes [slot] on access (MRU head of bucket `0` for LRU; `freq + 1` bucket for LFU).
+local cache_touch(c: ArenaCache, slot: int) -> ArenaCache {
+    of = get_nd(c.nodes, slot).freq;
+    if !c.is_lfu {
+        h0 = c.heads[0] else #notFound -> NIL;
+        if slot == h0 { c } else { cache_push(cache_unlink(c, slot, 0), slot, 0) }
+    } else {
+        c2 = cache_push(cache_unlink(c, slot, of), slot, of + 1);
+        mh = c2.heads[c2.min_freq] else #notFound -> NIL;
+        if of == c2.min_freq && mh == NIL { c2 with { min_freq = of + 1 } } else { c2 }
+    }
+}
+
+/// Repairs `min_freq` after deletion in LFU mode.
+local cache_fix_min(c: ArenaCache) -> ArenaCache {
+    if !c.is_lfu { c } else if c.size == 0 { c with { min_freq = 0 } } else if (c.heads[c.min_freq]
+        else #notFound -> NIL)
+        != NIL { c } else {
+        best = loop i {
+            initial .mf = 0;
+            while i < c.nodes.len;
+            nd = get_nd(c.nodes, i);
+            mf' = if nd.alive && (mf == 0 || nd.freq < mf) { nd.freq } else { mf };
+        }.mf;
+        c with { min_freq = best }
+    }
+}
+
+/// Looks up [key] in [c], promoting hits and returning `(updated, val_or_MISS)`.
+local cache_get(c: ArenaCache, key: int) -> (ArenaCache, int) {
+    slot = c.idx[key] else #notFound -> NIL;
+    if slot == NIL { (c, MISS) } else { (cache_touch(c, slot), get_nd(c.nodes, slot).val) }
+}
+
+/// Inserts or updates `(key, val, tag)` in [c], evicting victim if at capacity.
+local cache_put(c: ArenaCache, key: int, val: int, tag: Utf8String) -> (ArenaCache, int) {
+    if c.cap <= 0 { (c, NONE) } else {
+        ex = c.idx[key] else #notFound -> NIL;
+        if ex != NIL {
+            c1 = c with { nodes = set_nd(c.nodes, ex, get_nd(c.nodes, ex) with { val = val, tag = tag }) };
+            (cache_touch(c1, ex), NONE)
+        } else {
+            vb = if c.is_lfu { c.min_freq } else { 0 };
+            (c_ev, ev_key) = if c.size >= c.cap {
+                vs = c.tails[vb] else #notFound -> NIL;
+                if vs == NIL { (c, NONE) } else {
+                    vn = get_nd(c.nodes, vs);
+                    cd = cache_unlink(c, vs, vn.freq);
+                    (
+                        cd with {
+                            nodes = set_nd(cd.nodes, vs, dead_node()),
+                            idx = cd.idx.remove(vn.key),
+                            free = cd.free.push(vs),
+                            size = cd.size - 1,
+                            evicts = cd.evicts + 1,
+                        },
+                        vn.key,
+                    )
+                }
+            } else { (c, NONE) };
+            ib = if c.is_lfu { 1 } else { 0 };
+            fresh = CacheNode(key:, val:, tag:, freq: ib, prev: NIL, next: NIL, alive: true);
+            (c_al, slot) = if c_ev.free.len > 0 {
+                (nf, s) = pop_slot(c_ev.free);
+                (c_ev with { free = nf, nodes = set_nd(c_ev.nodes, s, fresh) }, s)
+            } else { (c_ev with { nodes = c_ev.nodes.push(fresh) }, c_ev.nodes.len) };
+            c_in = cache_push(
+                c_al with { idx = c_al.idx.set(key, slot), size = c_al.size + 1, min_freq = ib },
+                slot,
+                ib,
+            );
+            (c_in, ev_key)
+        }
+    }
+}
+
+/// Deletes [key] from [c], recycling its arena slot and repairing `min_freq`.
+local cache_del(c: ArenaCache, key: int) -> (ArenaCache, bool) {
+    slot = c.idx[key] else #notFound -> NIL;
+    if slot == NIL { (c, false) } else {
+        c1 = cache_unlink(c, slot, get_nd(c.nodes, slot).freq);
+        c2 = c1 with {
+            nodes = set_nd(c1.nodes, slot, dead_node()),
+            idx = c1.idx.remove(key),
+            free = c1.free.push(slot),
+            size = c1.size - 1,
+        };
+        (cache_fix_min(c2), true)
+    }
+}
+
+/// Verifies all capacity, map-index, doubly-linked bucket, `min_freq`, and free-list invariants.
+local cache_verify(c: ArenaCache) -> int {
+    if c.size < 0 || c.size > c.cap || c.size != c.idx.len { 1 } else if c.size + c.free.len != c.nodes.len {
+        2
+    } else if c.size == 0 {
+        if c.is_lfu && c.min_freq != 0 { 3 } else if (c.heads[0] else #notFound -> NIL) != NIL { 4 } else {
+            0
+        }
+    } else {
+        vb = if c.is_lfu { c.min_freq } else { 0 };
+        if (c.heads[vb] else #notFound -> NIL) == NIL || (c.tails[vb] else #notFound -> NIL) == NIL {
+            5
+        } else {
+            chk = loop i {
+                initial .alive_cnt = 0;
+                initial .err = 0;
+                while i < c.nodes.len && err == 0;
+                nd = get_nd(c.nodes, i);
+                (alive_cnt', err') = if !nd.alive { (alive_cnt, 0) } else {
+                    mapped = c.idx[nd.key] else #notFound -> NIL;
+                    bh = c.heads[nd.freq] else #notFound -> NIL;
+                    bt = c.tails[nd.freq] else #notFound -> NIL;
+                    p_ok = if nd.prev == NIL { bh == i } else { get_nd(c.nodes, nd.prev).next == i };
+                    n_ok = if nd.next == NIL { bt == i } else { get_nd(c.nodes, nd.next).prev == i };
+                    f_ok = if c.is_lfu { nd.freq >= c.min_freq } else { nd.freq == 0 };
+                    e = if mapped != i { 6 } else if !f_ok { 7 } else if !p_ok || !n_ok { 8 } else { 0 };
+                    (alive_cnt + 1, e)
+                };
+            };
+            if chk.err != 0 { chk.err } else if chk.alive_cnt != c.size { 9 } else {
+                loop j {
+                    initial .err = 0;
+                    while j < c.free.len && err == 0;
+                    fs = c.free[j] else #outOfBounds -> NIL;
+                    err' = if fs < 0 || fs >= c.nodes.len || get_nd(c.nodes, fs).alive { 10 } else { 0 };
+                }.err
+            }
+        }
+    }
+}
+
+/// Traverses LRU bucket `0` head-to-tail and returns keys in exact MRU-to-LRU order.
+local lru_order(c: ArenaCache) -> [int] = loop step {
+    initial .cur = c.heads[0] else #notFound -> NIL;
+    initial .out: [int] = [];
+    while cur != NIL && step <= c.size;
+    nd = get_nd(c.nodes, cur);
+    out' = out.push(nd.key);
+    cur' = nd.next;
+}.out;
+
+local ref_find(ks: [int], k: int) -> int = loop i {
+    initial .pos = NIL;
+    while i < ks.len && pos == NIL;
+    pos' = if (ks[i] else #outOfBounds -> MISS) == k { i } else { pos };
+}.pos;
+
+local ref_rm_at(o: RefOracle, pos: int) -> RefOracle {
+    r = loop i {
+        initial .nk: [int] = [];
+        initial .nv: [int] = [];
+        initial .nf: [int] = [];
+        initial .nt: [int] = [];
+        while i < o.ks.len;
+        (nk', nv', nf', nt') = if i == pos { (nk, nv, nf, nt) } else {
+            (
+                nk.push(o.ks[i] else #outOfBounds -> 0),
+                nv.push(o.vs[i] else #outOfBounds -> 0),
+                nf.push(o.fs[i] else #outOfBounds -> 0),
+                nt.push(o.ts[i] else #outOfBounds -> 0),
+            )
+        };
+    };
+    o with { ks = r.nk, vs = r.nv, fs = r.nf, ts = r.nt }
+}
+
+local ref_get(o: RefOracle, k: int) -> (RefOracle, int) {
+    pos = ref_find(o.ks, k);
+    if pos == NIL { (o, MISS) } else {
+        nt = o.tick + 1;
+        v = o.vs[pos] else #outOfBounds -> MISS;
+        of = o.fs[pos] else #outOfBounds -> 0;
+        (
+            o with {
+                fs = o.fs.set(pos, of + 1) else #outOfBounds -> o.fs,
+                ts = o.ts.set(pos, nt) else #outOfBounds -> o.ts,
+                tick = nt,
+            },
+            v,
+        )
+    }
+}
+
+local ref_put(o: RefOracle, k: int, v: int, is_lfu: bool) -> (RefOracle, int) {
+    if o.cap <= 0 { (o, NONE) } else {
+        nt = o.tick + 1;
+        pos = ref_find(o.ks, k);
+        if pos != NIL {
+            of = o.fs[pos] else #outOfBounds -> 0;
+            (
+                o with {
+                    vs = o.vs.set(pos, v) else #outOfBounds -> o.vs,
+                    fs = o.fs.set(pos, of + 1) else #outOfBounds -> o.fs,
+                    ts = o.ts.set(pos, nt) else #outOfBounds -> o.ts,
+                    tick = nt,
+                },
+                NONE,
+            )
+        } else {
+            (o1, ev) = if o.ks.len >= o.cap {
+                vi = loop i {
+                    initial .best = 0;
+                    while i < o.ks.len;
+                    bf = o.fs[best] else #outOfBounds -> 0;
+                    bt = o.ts[best] else #outOfBounds -> 0;
+                    cf = o.fs[i] else #outOfBounds -> 0;
+                    ct = o.ts[i] else #outOfBounds -> 0;
+                    better = if is_lfu { cf < bf || cf == bf && ct < bt } else { ct < bt };
+                    best' = if better { i } else { best };
+                }.best;
+                (ref_rm_at(o, vi), o.ks[vi] else #outOfBounds -> NONE)
+            } else { (o, NONE) };
+            (
+                o1 with {
+                    ks = o1.ks.push(k),
+                    vs = o1.vs.push(v),
+                    fs = o1.fs.push(1),
+                    ts = o1.ts.push(nt),
+                    tick = nt,
+                },
+                ev,
+            )
+        }
+    }
+}
+
+local ref_del(o: RefOracle, k: int) -> (RefOracle, bool) {
+    pos = ref_find(o.ks, k);
+    if pos == NIL { (o, false) } else { (ref_rm_at(o, pos), true) }
+}
+
+/// Suite 1: Deterministic LRU exact MRU-to-LRU order, eviction, overwrite, and slot recycling.
+local suite1_lru_exact() -> int {
+    (c1, e1) = cache_put(cache_new(3, false), 10, 100, "a");
+    (c2, e2) = cache_put(c1, 20, 200, "b");
+    (c3, e3) = cache_put(c2, 30, 300, "c");
+    (c4, g1) = cache_get(c3, 10);
+    (c5, e4) = cache_put(c4, 40, 400, "d");
+    (c6, g2) = cache_get(c5, 20);
+    (c7, e5) = cache_put(c6, 30, 333, "c2");
+    (c8, d1) = cache_del(c7, 40);
+    (c9, e6) = cache_put(c8, 50, 500, "e");
+    (c10, g3) = cache_get(c9, 30);
+    ord = lru_order(c10);
+    ord_ok = ord.len == 3
+        && (ord[0] else #outOfBounds -> 0) == 30
+        && (ord[1] else #outOfBounds -> 0) == 50
+        && (ord[2] else #outOfBounds -> 0) == 10;
+    if e1 != NONE || e2 != NONE || e3 != NONE || g1 != 100 || e4 != 20 { 101 } else if g2 != MISS
+        || e5 != NONE
+        || !d1
+        || e6 != NONE
+        || g3 != 333 { 102 } else if !ord_ok || c10.nodes.len > 3 || cache_verify(c10) != 0 { 103 } else { 0 }
+}
+
+/// Suite 2: Deterministic LFU exact eviction order, LRU tie-breaking, and `min_freq` repair.
+local suite2_lfu_exact() -> int {
+    (c1, _) = cache_put(cache_new(3, true), 1, 10, "a");
+    (c2, _) = cache_put(c1, 2, 20, "b");
+    (c3, _) = cache_put(c2, 3, 30, "c");
+    (c4, g1) = cache_get(c3, 1);
+    (c5, g2) = cache_get(c4, 2);
+    (c6, ev1) = cache_put(c5, 4, 40, "d");
+    (c7, g3) = cache_get(c6, 4);
+    (c8, ev2) = cache_put(c7, 5, 50, "e");
+    (c9, d1) = cache_del(c8, 5);
+    if g1 != 10 || g2 != 20 || ev1 != 3 || g3 != 40 || ev2 != 1 { 201 } else if !d1
+        || c9.min_freq != 2
+        || c9.nodes.len > 3
+        || cache_verify(c9) != 0 { 202 } else { 0 }
+}
+
+/// Runs `ops` mixed get/put/del ops on LRU or LFU `ArenaCache` vs `RefOracle`, returning `(err, evicts)`.
+local run_fuzz(seed: int, cap: int, ops: int, is_lfu: bool, base_err: int) -> (int, int) {
+    r = loop step {
+        initial .s = seed;
+        initial .c = cache_new(cap, is_lfu);
+        initial .o = RefOracle(cap:, ks: [], vs: [], fs: [], ts: [], tick: 0);
+        initial .err = 0;
+        while step < ops && err == 0;
+        s1 = lcg(s);
+        s2 = lcg(s1);
+        op = c_mod(s1, 10);
+        k = c_mod(s2, cap * 2);
+        v = step * 7 + k;
+        (c', o', ok) = if op < 4 {
+            (nc, cv) = cache_get(c, k);
+            (no, ov) = ref_get(o, k);
+            (nc, no, cv == ov)
+        } else if op < 8 {
+            (nc, ce) = cache_put(c, k, v, mk_tag(k, v));
+            (no, oe) = ref_put(o, k, v, is_lfu);
+            (nc, no, ce == oe)
+        } else {
+            (nc, cd) = cache_del(c, k);
+            (no, od) = ref_del(o, k);
+            (nc, no, cd == od)
+        };
+        v_ok = if c_mod(step, 50) == 0 { cache_verify(c') == 0 } else { true };
+        err' = if !ok { base_err + 1 } else if !v_ok { base_err + 2 } else if c'.nodes.len > cap {
+            base_err + 3
+        } else { 0 };
+        s' = s2;
+    };
+    e = if r.err != 0 { r.err } else if cache_verify(r.c) != 0 || r.c.size != r.o.ks.len {
+        base_err + 4
+    } else { 0 };
+    (e, r.c.evicts)
+}
+
+/// Suite 5: Negative/boundary tests (`cap <= 0`, `cap == 1`, fault injection, determinism replay).
+local suite5_negative_and_faults() -> int {
+    (z1, ze) = cache_put(cache_new(0, false), 1, 10, "z");
+    (z2, zg) = cache_get(z1, 1);
+    (z3, zd) = cache_del(z2, 1);
+    (fz1, fze) = cache_put(cache_new(-3, true), 1, 10, "z");
+    (fz2, fzg) = cache_get(fz1, 1);
+    (fz3, fzd) = cache_del(fz2, 1);
+    if ze != NONE || zg != MISS || zd || z3.size != 0 || cache_verify(z3) != 0 { 501 } else if fze != NONE
+        || fzg != MISS
+        || fzd
+        || fz3.size != 0
+        || cache_verify(fz3) != 0 { 502 } else {
+        (o1, oe1) = cache_put(cache_new(1, false), 7, 70, "x");
+        (o2, oe2) = cache_put(o1, 8, 80, "y");
+        (o3, od1) = cache_del(o2, 8);
+        (o4, od2) = cache_del(o3, 8);
+        if oe1 != NONE || oe2 != 7 || !od1 || od2 || o4.size != 0 || cache_verify(o4) != 0 { 503 } else {
+            (b1, _) = cache_put(cache_new(2, false), 1, 11, "a");
+            (b2, _) = cache_put(b1, 2, 22, "b");
+            t0 = b2.tails[0] else #notFound -> 0;
+            f_sz = cache_verify(b2 with { size = 1 });
+            f_hd = cache_verify(b2 with { heads = Map() });
+            f_lk = cache_verify(
+                b2 with { nodes = set_nd(b2.nodes, t0, get_nd(b2.nodes, t0) with { prev = NIL }) },
+            );
+            (lb1, _) = cache_put(cache_new(2, true), 1, 11, "a");
+            f_mf = cache_verify(lb1 with { min_freq = 9 });
+            (de1, ev1) = run_fuzz(77777, 6, 200, false, 510);
+            (de2, ev2) = run_fuzz(77777, 6, 200, false, 520);
+            if f_sz == 0 || f_hd == 0 || f_lk == 0 || f_mf == 0 { 504 } else if de1 != 0
+                || de2 != 0
+                || ev1 != ev2
+                || ev1 <= 0 { 505 } else { 0 }
+        }
+    }
+}
+
+/// Entrypoint running all 5 LRU/LFU verification & 2,000-op fuzz suites; returns `0` on PASS.
+main() -> int {
+    r1 = suite1_lru_exact();
+    if r1 != 0 { r1 } else {
+        r2 = suite2_lfu_exact();
+        if r2 != 0 { r2 } else {
+            (r3, _) = run_fuzz(424242, 12, 2000, false, 300);
+            if r3 != 0 { r3 } else {
+                (r4, _) = run_fuzz(987651, 10, 2000, true, 400);
+                if r4 != 0 { r4 } else { suite5_negative_and_faults() }
+            }
+        }
+    }
+}
