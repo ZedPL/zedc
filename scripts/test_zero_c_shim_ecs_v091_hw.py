@@ -1146,6 +1146,72 @@ int main(int argc, char **argv) {
     )
 
 
+
+Q505_TRAP_DRIVER_C = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+extern int64_t s1_int_add_slow(int64_t a, int64_t b);
+extern int64_t s1_int_mul_slow(int64_t a, int64_t b);
+extern int64_t s1_int_shl(int64_t a, int64_t b);
+extern int64_t s1_int_div_slow(int64_t a, int64_t b);
+extern int64_t s1_int_mod_slow(int64_t a, int64_t b);
+
+#define WSTUB(fn) __attribute__((weak)) void fn(void) {}
+WSTUB(s1_ecs_mem_init) WSTUB(rtk_s1_arr_f32_new) WSTUB(rtk_s1_arr_f32_push_bits)
+WSTUB(rtk_s1_arr_f32_get_bits) WSTUB(rtk_s1_arr_f32_backing_bytes)
+WSTUB(rtk_s1_arr_borrowed_len) WSTUB(rtk_s1_arr_borrowed_byte_len)
+WSTUB(rtk_s1_arr_borrowed_acquire) WSTUB(rtk_s1_arr_borrowed_release)
+WSTUB(rtk_s1_arr_f32_drop) WSTUB(rtk_s1_arr_unboxed_new)
+WSTUB(rtk_s1_arr_unboxed_elem_words) WSTUB(rtk_s1_arr_unboxed_drop)
+WSTUB(s1_ecs_dense_guard_words) WSTUB(s1_ecs_dense_alloc_words)
+WSTUB(s1_ecs_handle_pack) WSTUB(s1_ecs_handle_gen) WSTUB(s1_ecs_verify_live_zero)
+WSTUB(zed_main) WSTUB(ecs_hw_run)
+
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
+    const char *m = argv[1];
+    if (strcmp(m, "ok") == 0) {
+        if (s1_int_add_slow(40, 2) != 42) return 10;
+        if (s1_int_mul_slow(6, 7) != 42) return 11;
+        if (s1_int_shl(1, 10) != 1024) return 12;
+        if (s1_int_div_slow(84, 2) != 42) return 13;
+        if (s1_int_mod_slow(INT64_MIN, -1) != 0) return 14;
+        return 0;
+    }
+    if (strcmp(m, "add") == 0) return (int)s1_int_add_slow(INT64_MAX, 1);
+    if (strcmp(m, "mul") == 0) return (int)s1_int_mul_slow(INT64_MAX, 4);
+    if (strcmp(m, "shl") == 0) return (int)s1_int_shl(1, 70);
+    if (strcmp(m, "div0") == 0) return (int)s1_int_div_slow(7, 0);
+    if (strcmp(m, "divmin") == 0) return (int)s1_int_div_slow(INT64_MIN, -1);
+    return 3;
+}
+"""
+
+
+def gate_q505_int_slow_traps(cc: str, work_dir: Path, start_o: Path) -> None:
+    src = work_dir / "q505_trap_driver.c"
+    exe = work_dir / "q505_trap_driver"
+    src.write_text(Q505_TRAP_DRIVER_C, encoding="utf-8")
+    start_c = work_dir / "z17_start_rt_c.o"
+    run_cmd(["objcopy", "--localize-symbol=_start", str(start_o), str(start_c)])
+    run_cmd([cc, "-O2", str(src), str(start_c), "-o", str(exe)])
+    ok_res = run_cmd([str(exe), "ok"])
+    if ok_res.returncode != 0:
+        raise RuntimeError(f"Q505 positive control failed: rc={ok_res.returncode}")
+    for mode in ("add", "mul", "shl", "div0", "divmin"):
+        res = run_cmd([str(exe), mode], check=False)
+        if res.returncode != 134:
+            raise RuntimeError(
+                f"Q505 trap case {mode!r} expected rc=134, got rc={res.returncode} stderr={res.stderr!r}"
+            )
+        if not res.stderr.strip():
+            raise RuntimeError(f"Q505 trap case {mode!r} produced empty stderr")
+    print("[9/9] Q505 Stage Z17 checked s1_int_*_slow + s1_int_shl 5-input live trap gate PASS (rc=134)")
+
+
 def cleanup_z17_temps() -> None:
     for p in Path("/tmp").glob("z17_*"):
         try:
@@ -1201,6 +1267,7 @@ def main() -> int:
         )
         gate_native_rtg_suite(repo_root, compiler, args.cc, work_dir)
         gate_c_header_caller_abi_parity(repo_root, compiler, args.cc, work_dir, archive_path)
+        gate_q505_int_slow_traps(args.cc, work_dir, start_o)
     finally:
         cleanup_z17_temps()
 
