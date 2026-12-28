@@ -13,14 +13,19 @@ Verifies all 5 Stage Z20g exit gates required prior to physically removing legac
    - 0 forbidden libc / rt_shim / mcp_tty_bridge / main_shim undefs or defs
    - Live `ld.lld -static -nostdlib --whole-archive` link + `env -i` execution + leak-trap rc=86 proof
 
-2. Gate 2 (Differential C-Runtime vs Pure-Zed-Runtime Bit-Exact Parity):
-   Compiles 14 real end-to-end Zed programs ONCE (`emit-obj`) and links + runs EACH binary BOTH ways:
-   - (A) Legacy `rt_shim.c + cc` (`main_shim.c` enforcing `s1_rc_live_objects() == 0`)
-   - (B) Pure-Zed zero-C-shim `ld.lld -static -nostdlib` against `libzed_rt_pure.a + zed_start.o`
-         under `env -i` (plus controlled minimal env for the env-var parity case)
-   Asserts bit-exact identical stdout, stderr, and exit code, `0 NEEDED`, `0 PT_INTERP`,
-   `0` forbidden C-shim/libc symbols, and `g_s1_live_objects == 0` across all 14 programs,
-   including all 4 D538 programs (`fact(25)`, `grow(3, 70)`, const-list `.push()`,
+2. Gate 2 (Differential C-Runtime vs Pure-Zed-Runtime Bit-Exact Parity / Post-Delete Pure-Zed):
+   Compiles 14 real end-to-end Zed programs ONCE (`emit-obj`) and:
+   - Pre-delete (when `rt_shim.c` exists): links + runs EACH binary BOTH ways:
+     - (A) Legacy `rt_shim.c + cc` (`main_shim.c` enforcing `s1_rc_live_objects() == 0`)
+     - (B) Pure-Zed zero-C-shim `ld.lld -static -nostdlib` against `libzed_rt_pure.a + zed_start.o`
+           under `env -i` (plus controlled minimal env for the env-var parity case)
+     and asserts bit-exact identical stdout, stderr, and exit code, `0 NEEDED`, `0 PT_INTERP`,
+     `0` forbidden C-shim/libc symbols, and `g_s1_live_objects == 0` across all 14 programs.
+   - Post-delete (when `rt_shim.c` has been physically removed): links + audits + runs all 14
+     programs purely with `ld.lld -static -nostdlib` against `libzed_rt_pure.a + zed_start.o`
+     under `env -i` (ZERO `cc`, ZERO C shims), verifying expected rc, output markers, empty
+     stderr, `0 NEEDED`, `0 PT_INTERP`, and `g_s1_live_objects == 0`.
+   Covers all 4 D538 programs (`fact(25)`, `grow(3, 70)`, const-list `.push()`,
    `[3, 1, 2].map((x: int) -> x * 2).filter((x: int) -> x > 2)`), Map, Set, String, Bytes,
    Rat, f64 IEEE-754 (`-0.0 == 0.0`, `NaN != NaN`), closures, file-exists/read/write in `mktemp -d`,
    CLI `MainArgs` argv + env var handling, and non-zero exit code / structs CoW.
@@ -36,9 +41,15 @@ Verifies all 5 Stage Z20g exit gates required prior to physically removing legac
 
 5. Gate 5 (Live Static Zero-C-Shim Self-Host Execution):
    When Gate 4 has 0 missing symbols (and `--skip-selfhost-link` is not set), statically links
-   `zed/selfhost/stage1_driver/main.zed` via `ld.lld -static -nostdlib` (`0 NEEDED`, `0 PT_INTERP`,
-   `0` forbidden symbols) and executes `--version` + `check` on a test `.zed` file under `env -i`
-   with `rc=0` and `g_s1_live_objects == 0`.
+   `stage1_o` (`zed/selfhost/stage1_driver/main.zed`) via `ld.lld -static -nostdlib` against
+   `libzed_rt_pure.a + zed_start.o` (`0 NEEDED`, `0 PT_INTERP`, `0` forbidden symbols) and executes
+   `--version`, `check`, and `emit-obj` (plus Gen-2 static pure-Zed link & run of the emitted `.o`)
+   under `env -i` with `rc=0` and `g_s1_live_objects == 0`:
+   - Pre-delete (when `rt_shim.c` exists): links the EXACT SAME `stage1_o` with `rt_shim.c` and
+     asserts bit-exact identical `--version`, `check`, `emit-obj` stdout/stderr AND bit-exact
+     identical emitted ELF64 `.o` bytes between pure-Zed RT and legacy C-shim RT!
+   - Post-delete (when `rt_shim.c` has been physically deleted): validates `--version`, `check`,
+     `emit-obj`, and Gen-2 static pure-Zed execution cleanly with ZERO `cc` / ZERO C-shim deps.
 """
 
 from __future__ import annotations
@@ -47,6 +58,7 @@ import argparse
 import concurrent.futures
 import dataclasses
 import difflib
+import hashlib
 import json
 import os
 import platform
@@ -67,6 +79,11 @@ import stage_z20d_zero_c_shim_cutover_gate as z20d  # noqa: E402
 
 DEFAULT_TIMEOUT_SECS = 120
 DEFAULT_SELFHOST_TIMEOUT_SECS = 900
+LEGACY_RT_SHIM_REL = "zed/selfhost/stage1_driver/rt_shim.c"
+
+
+def has_legacy_rt_shim(repo_root: Path) -> bool:
+    return (repo_root / LEGACY_RT_SHIM_REL).is_file()
 
 LEGACY_MAIN_SHIM_C = r"""
 #include <stdint.h>
@@ -722,20 +739,27 @@ def run_cmd(
     return proc
 
 
-def check_prerequisites(compiler: Path, cc_bin: str) -> tuple[str, str]:
+def check_prerequisites(
+    compiler: Path,
+    cc_bin: str,
+    *,
+    require_cc: bool | None = None,
+    repo_root: Path = REPO_ROOT,
+) -> tuple[str, str]:
     if platform.system() != "Linux" or platform.machine() != "x86_64":
         raise RuntimeError(
             f"Linux x86_64 host required, got {platform.system()} {platform.machine()}"
         )
     if not compiler.is_file() or not os.access(compiler, os.X_OK):
         raise RuntimeError(f"executable stage2 compiler not found: {compiler}")
-    resolved_cc = shutil.which(cc_bin)
-    if resolved_cc is None:
+    need_cc = has_legacy_rt_shim(repo_root) if require_cc is None else require_cc
+    resolved_cc = shutil.which(cc_bin) if cc_bin else None
+    if need_cc and resolved_cc is None:
         raise RuntimeError(f"host C compiler not found in PATH: {cc_bin}")
     for tool in ("ar", "ld.lld", "objcopy", "readelf", "nm", "ldd", "objdump"):
         if shutil.which(tool) is None:
             raise RuntimeError(f"required host tool missing in PATH: {tool}")
-    return z20d.sha256_file(compiler), resolved_cc
+    return z20d.sha256_file(compiler), (resolved_cc or "")
 
 
 def audit_static_zero_shim_binary(
@@ -1058,9 +1082,9 @@ def _run_one_parity_program(
     prog: ParityProgram,
     repo_root: Path,
     compiler: Path,
-    cc_bin: str,
-    rt_shim_o: Path,
-    main_shim_o: Path,
+    cc_bin: str | None,
+    rt_shim_o: Path | None,
+    main_shim_o: Path | None,
     pure_archive: Path,
     pure_start: Path,
     defined_all: set[str],
@@ -1075,6 +1099,7 @@ def _run_one_parity_program(
     legacy_exe = pdir / f"{prog.name}_legacy"
     pure_exe = pdir / f"{prog.name}_pure"
     zed_path.write_text(prog.source, encoding="utf-8")
+    has_legacy = bool(cc_bin and rt_shim_o is not None and main_shim_o is not None)
 
     rec: dict[str, Any] = {
         "name": prog.name,
@@ -1105,23 +1130,28 @@ def _run_one_parity_program(
         ]
         rec["rtk_simulator_hits"] = rtk_hits
 
-        # (A) Legacy rt_shim.c + cc link
-        run_cmd(
-            [
-                cc_bin,
-                "-O1",
-                "-no-pie",
-                str(obj_path),
-                str(rt_shim_o),
-                str(main_shim_o),
-                "-lpthread",
-                "-ldl",
-                "-o",
-                str(legacy_exe),
-            ],
-            cwd=repo_root,
-            timeout=timeout,
-        )
+        # (A) Legacy rt_shim.c + cc link (pre-delete differential parity only)
+        if has_legacy:
+            assert cc_bin is not None and rt_shim_o is not None and main_shim_o is not None
+            run_cmd(
+                [
+                    cc_bin,
+                    "-O1",
+                    "-no-pie",
+                    str(obj_path),
+                    str(rt_shim_o),
+                    str(main_shim_o),
+                    "-lpthread",
+                    "-ldl",
+                    "-o",
+                    str(legacy_exe),
+                ],
+                cwd=repo_root,
+                timeout=timeout,
+            )
+            legacy_exe.chmod(
+                legacy_exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+            )
 
         # (B) Pure-Zed zero-C-shim ld.lld -static -nostdlib link
         run_cmd(
@@ -1144,7 +1174,6 @@ def _run_one_parity_program(
         )
         rec["pure_elf_audit"] = elf_audit
 
-        legacy_exe.chmod(legacy_exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         pure_exe.chmod(pure_exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
         for rspec in prog.runs:
@@ -1154,18 +1183,21 @@ def _run_one_parity_program(
                 argv_a = list(rspec.argv)
                 argv_b = list(rspec.argv)
                 if rspec.needs_mktemp_dir:
-                    tmp_a = Path(tempfile.mkdtemp(prefix=f"z20g_{prog.name}_leg_"))
+                    if has_legacy:
+                        tmp_a = Path(tempfile.mkdtemp(prefix=f"z20g_{prog.name}_leg_"))
+                        argv_a = [str(tmp_a), *argv_a]
                     tmp_b = Path(tempfile.mkdtemp(prefix=f"z20g_{prog.name}_pure_"))
-                    argv_a = [str(tmp_a), *argv_a]
                     argv_b = [str(tmp_b), *argv_b]
 
-                # Legacy rt_shim.c enforces g_s1_live_objects == 0 in s1_rc_atexit() AFTER
-                # releasing g_const_immortal when ZED_S1_VERIFY_LIVE_ZERO=1 is set.
-                legacy_env = dict(rspec.env)
-                legacy_env["ZED_S1_VERIFY_LIVE_ZERO"] = "1"
-                proc_a = run_cmd_bytes(
-                    [str(legacy_exe), *argv_a], env=legacy_env, timeout=timeout
-                )
+                proc_a: subprocess.CompletedProcess[bytes] | None = None
+                if has_legacy:
+                    # Legacy rt_shim.c enforces g_s1_live_objects == 0 in s1_rc_atexit() AFTER
+                    # releasing g_const_immortal when ZED_S1_VERIFY_LIVE_ZERO=1 is set.
+                    legacy_env = dict(rspec.env)
+                    legacy_env["ZED_S1_VERIFY_LIVE_ZERO"] = "1"
+                    proc_a = run_cmd_bytes(
+                        [str(legacy_exe), *argv_a], env=legacy_env, timeout=timeout
+                    )
                 # Pure-Zed runs under exact clean env (env -i = {}) and enforces
                 # g_s1_live_objects == 0 unconditionally inside zed_start.o's _start.
                 proc_b = run_cmd_bytes(
@@ -1174,17 +1206,17 @@ def _run_one_parity_program(
 
                 run_info = {
                     "label": rspec.label,
-                    "legacy_rc": proc_a.returncode,
+                    "legacy_rc": proc_a.returncode if proc_a is not None else None,
                     "pure_rc": proc_b.returncode,
                     "expected_rc": rspec.expected_rc,
                     "stdout_bytes": len(proc_b.stdout),
-                    "stdout_equal": proc_a.stdout == proc_b.stdout,
-                    "stderr_equal": proc_a.stderr == proc_b.stderr,
+                    "stdout_equal": (proc_a.stdout == proc_b.stdout) if proc_a is not None else None,
+                    "stderr_equal": (proc_a.stderr == proc_b.stderr) if proc_a is not None else None,
                 }
                 rec["runs"].append(run_info)
 
                 rtk_note = f"\n  rtk_simulator_abi_hits={rtk_hits}" if rtk_hits else ""
-                if proc_a.returncode != rspec.expected_rc:
+                if proc_a is not None and proc_a.returncode != rspec.expected_rc:
                     raise RuntimeError(
                         f"[{prog.name}/{rspec.label}] legacy rt_shim rc={proc_a.returncode}, "
                         f"expected={rspec.expected_rc}\n"
@@ -1193,22 +1225,28 @@ def _run_one_parity_program(
                     )
                 if proc_b.returncode != rspec.expected_rc:
                     leak_hint = " (LEAK TRAP g_s1_live_objects != 0!)" if proc_b.returncode == 86 else ""
+                    leg_ctx = (
+                        f" (legacy rc={proc_a.returncode})\n  legacy_stdout={proc_a.stdout!r}"
+                        if proc_a is not None
+                        else ""
+                    )
                     raise RuntimeError(
                         f"[{prog.name}/{rspec.label}] pure-Zed RT rc={proc_b.returncode}{leak_hint}, "
-                        f"expected={rspec.expected_rc} (legacy rc={proc_a.returncode})\n"
-                        f"  legacy_stdout={proc_a.stdout!r}\n  pure_stdout={proc_b.stdout!r}\n"
+                        f"expected={rspec.expected_rc}{leg_ctx}\n"
+                        f"  pure_stdout={proc_b.stdout!r}\n"
                         f"  pure_stderr={proc_b.stderr!r}{rtk_note}"
                     )
-                if proc_a.stdout != proc_b.stdout:
+                if proc_a is not None and proc_a.stdout != proc_b.stdout:
                     raise RuntimeError(
                         f"[{prog.name}/{rspec.label}] BIT-EXACT STDOUT MISMATCH:\n"
                         + _format_bytes_diff(f"{prog.name}/{rspec.label}", proc_a.stdout, proc_b.stdout)
                         + rtk_note
                     )
-                if proc_a.stderr != proc_b.stderr or proc_b.stderr != b"":
+                if (proc_a is not None and proc_a.stderr != proc_b.stderr) or proc_b.stderr != b"":
+                    leg_err = f"  legacy={proc_a.stderr!r}\n" if proc_a is not None else ""
                     raise RuntimeError(
                         f"[{prog.name}/{rspec.label}] STDERR MISMATCH/NON-EMPTY:\n"
-                        f"  legacy={proc_a.stderr!r}\n  pure={proc_b.stderr!r}{rtk_note}"
+                        f"{leg_err}  pure={proc_b.stderr!r}{rtk_note}"
                     )
                 want_bytes = rspec.must_contain.encode("utf-8")
                 if want_bytes not in proc_b.stdout:
@@ -1231,7 +1269,7 @@ def _run_one_parity_program(
 def gate_2_differential_parity(
     repo_root: Path,
     compiler: Path,
-    cc_bin: str,
+    cc_bin: str | None,
     pure_archive: Path,
     pure_start: Path,
     defined_all: set[str],
@@ -1244,9 +1282,17 @@ def gate_2_differential_parity(
 ) -> dict[str, Any]:
     assert len(PARITY_PROGRAMS) >= 12, "Gate 2 requires at least 12 parity programs"
     g2_dir = work_dir / "gate2_diff_parity"
-    rt_shim_o, main_shim_o = build_legacy_rt_objects(
-        repo_root, cc_bin, g2_dir / "legacy_rt", timeout=timeout
-    )
+    rt_shim_present = has_legacy_rt_shim(repo_root)
+    rt_shim_o: Path | None = None
+    main_shim_o: Path | None = None
+    eff_cc: str | None = None
+    if rt_shim_present:
+        eff_cc = cc_bin or shutil.which(os.environ.get("CC", "cc"))
+        if not eff_cc:
+            raise RuntimeError("Gate 2 differential parity requires host C compiler while rt_shim.c exists")
+        rt_shim_o, main_shim_o = build_legacy_rt_objects(
+            repo_root, eff_cc, g2_dir / "legacy_rt", timeout=timeout
+        )
 
     results_by_name: dict[str, dict[str, Any]] = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(jobs, len(PARITY_PROGRAMS)))) as ex:
@@ -1256,7 +1302,7 @@ def gate_2_differential_parity(
                 prog,
                 repo_root,
                 compiler,
-                cc_bin,
+                eff_cc,
                 rt_shim_o,
                 main_shim_o,
                 pure_archive,
@@ -1280,7 +1326,11 @@ def gate_2_differential_parity(
     for r in ordered:
         status = "PASS" if r["passed"] else "FAIL"
         runs_summary = ", ".join(
-            f"{rn['label']}:leg={rn['legacy_rc']}/pure={rn['pure_rc']}/{rn['stdout_bytes']}B"
+            (
+                f"{rn['label']}:leg={rn['legacy_rc']}/pure={rn['pure_rc']}/{rn['stdout_bytes']}B"
+                if rt_shim_present
+                else f"{rn['label']}:pure={rn['pure_rc']}/{rn['stdout_bytes']}B"
+            )
             for rn in r["runs"]
         )
         log_msg(
@@ -1290,22 +1340,32 @@ def gate_2_differential_parity(
         if not r["passed"]:
             log_msg(f"        DETAIL: {r['error']}", json_mode=json_mode)
 
+    mode_str = "differential_c_vs_pure" if rt_shim_present else "post_delete_pure_zed_only"
     if failed:
         fail_names = [r["name"] for r in failed]
         log_msg(
-            f"[Gate 2/5] FAIL Differential C-Runtime vs Pure-Zed-Runtime Bit-Exact Parity: "
+            f"[Gate 2/5] FAIL ({mode_str}): "
             f"{len(passed)}/{len(ordered)} passed, {len(failed)} failed: {fail_names}",
             json_mode=json_mode,
         )
-    else:
+    elif rt_shim_present:
         log_msg(
             f"[Gate 2/5] PASS Differential C-Runtime vs Pure-Zed-Runtime Bit-Exact Parity: "
             f"{len(passed)}/{len(ordered)} programs ({total_runs} live runs) bit-exact identical "
             f"stdout/stderr/rc, 0 NEEDED, 0 PT_INTERP, g_s1_live_objects == 0",
             json_mode=json_mode,
         )
+    else:
+        log_msg(
+            f"[Gate 2/5] PASS Pure-Zed Runtime Execution Suite (post-delete mode, 0 C shims): "
+            f"{len(passed)}/{len(ordered)} programs ({total_runs} live runs) rc/stdout/stderr "
+            f"verified under env -i, 0 NEEDED, 0 PT_INTERP, g_s1_live_objects == 0",
+            json_mode=json_mode,
+        )
     return {
         "passed": len(failed) == 0,
+        "mode": mode_str,
+        "rt_shim_present": rt_shim_present,
         "program_count": len(ordered),
         "passed_count": len(passed),
         "failed_count": len(failed),
@@ -1540,7 +1600,11 @@ def gate_5_live_selfhost_static_exec(
     skip_selfhost_link: bool,
     timeout: int,
     json_mode: bool,
+    cc_bin: str | None = None,
+    rt_shim_o: Path | None = None,
+    main_shim_o: Path | None = None,
 ) -> dict[str, Any]:
+    _ = compiler  # Gate 5 compares stage1_o pure-Zed RT vs exact same stage1_o + rt_shim.c (never bootstrap compiler)
     if skip_selfhost_link or stage1_o is None:
         log_msg(
             "[Gate 5/5] SKIPPED Live Static Zero-C-Shim Self-Host Execution "
@@ -1586,11 +1650,10 @@ def gate_5_live_selfhost_static_exec(
             f"stdout={ver_proc.stdout!r}\nstderr={ver_proc.stderr!r}"
         )
 
-    # 2. Run `check <test.zed>` under `env -i` and compare against reference compiler
+    # 2. Run `check <test.zed>` under `env -i`
     test_zed = g5_dir / "z20g_selfhost_check_sample.zed"
     test_zed.write_text(SELFHOST_CHECK_TEST_ZED, encoding="utf-8")
 
-    ref_chk = run_cmd_bytes([str(compiler), "check", str(test_zed)], env={}, timeout=timeout)
     chk_proc = run_cmd_bytes([str(selfhost_exe), "check", str(test_zed)], env={}, timeout=timeout)
     if chk_proc.returncode != 0:
         leak_hint = " (LEAK TRAP g_s1_live_objects != 0!)" if chk_proc.returncode == 86 else ""
@@ -1603,28 +1666,207 @@ def gate_5_live_selfhost_static_exec(
             f"Gate 5 selfhost check unexpected output:\n"
             f"stdout={chk_proc.stdout!r}\nstderr={chk_proc.stderr!r}"
         )
-    if ref_chk.returncode == 0 and ref_chk.stdout != chk_proc.stdout:
+
+    # 3. Run `emit-obj <test.zed> z20g_sample.o` under `env -i`, audit emitted ELF64 .o,
+    #    and statically link + execute the Gen-2 pure-Zed binary under `env -i`.
+    pure_emit_dir = g5_dir / "pure_emit"
+    pure_emit_dir.mkdir(parents=True, exist_ok=True)
+    emitted_name = "z20g_sample.o"
+    pure_emitted_o = pure_emit_dir / emitted_name
+    emit_proc = run_cmd_bytes(
+        [str(selfhost_exe), "emit-obj", str(test_zed), emitted_name],
+        cwd=pure_emit_dir,
+        env={},
+        timeout=timeout,
+    )
+    if emit_proc.returncode != 0:
+        leak_hint = " (LEAK TRAP g_s1_live_objects != 0!)" if emit_proc.returncode == 86 else ""
         raise RuntimeError(
-            "Gate 5 selfhost check stdout differed from reference compiler:\n"
-            + _format_bytes_diff("selfhost-check", ref_chk.stdout, chk_proc.stdout)
+            f"Gate 5 selfhost emit-obj failed: rc={emit_proc.returncode}{leak_hint}\n"
+            f"stdout={emit_proc.stdout!r}\nstderr={emit_proc.stderr!r}"
+        )
+    if emit_proc.stderr != b"" or not pure_emitted_o.is_file() or pure_emitted_o.stat().st_size == 0:
+        raise RuntimeError(
+            f"Gate 5 selfhost emit-obj did not emit valid object:\n"
+            f"stdout={emit_proc.stdout!r}\nstderr={emit_proc.stderr!r}"
+        )
+    emit_hdr = run_cmd(["readelf", "-h", str(pure_emitted_o)], timeout=timeout).stdout
+    for tok in ("ELF64", "REL (Relocatable file)", "X86-64"):
+        if tok not in emit_hdr:
+            raise RuntimeError(f"Gate 5 selfhost emit-obj {pure_emitted_o}: readelf -h missing {tok!r}")
+    pure_obj_raw = pure_emitted_o.read_bytes()
+    pure_obj_sha256 = hashlib.sha256(pure_obj_raw).hexdigest()
+
+    gen2_exe = pure_emit_dir / "z20g_sample_gen2"
+    run_cmd(
+        [
+            "ld.lld",
+            "-static",
+            "-nostdlib",
+            str(pure_start),
+            str(pure_emitted_o),
+            str(pure_archive),
+            "-o",
+            str(gen2_exe),
+        ],
+        cwd=repo_root,
+        timeout=timeout,
+    )
+    gen2_elf_audit = audit_static_zero_shim_binary(
+        "gate5/selfhost-gen2-sample", gen2_exe, timeout=timeout
+    )
+    gen2_exe.chmod(gen2_exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    gen2_run = run_cmd_bytes([str(gen2_exe)], env={}, timeout=timeout)
+    if gen2_run.returncode != 0 or gen2_run.stderr != b"":
+        leak_hint = " (LEAK TRAP g_s1_live_objects != 0!)" if gen2_run.returncode == 86 else ""
+        raise RuntimeError(
+            f"Gate 5 Gen-2 pure-Zed execution of selfhost-emitted .o failed: "
+            f"rc={gen2_run.returncode}{leak_hint}\n"
+            f"stdout={gen2_run.stdout!r}\nstderr={gen2_run.stderr!r}"
         )
 
+    # 4. Pre-delete differential parity vs EXACT SAME stage1_o linked with rt_shim.c;
+    #    post-delete (rt_shim.c physically absent): pure-Zed verification above suffices cleanly!
+    rt_shim_present = has_legacy_rt_shim(repo_root)
+    differential_verified = False
+    emit_obj_bytes_bit_exact: bool | None = None
+    mode = "post_delete_pure_zed_only"
+
+    if rt_shim_present:
+        mode = "differential_same_stage1_o_vs_rt_shim"
+        eff_cc = cc_bin or shutil.which(os.environ.get("CC", "cc"))
+        if not eff_cc:
+            raise RuntimeError(
+                "Gate 5 differential parity requires host C compiler while rt_shim.c exists"
+            )
+        leg_rt_o = rt_shim_o
+        leg_main_o = main_shim_o
+        if (
+            leg_rt_o is None
+            or leg_main_o is None
+            or not leg_rt_o.is_file()
+            or not leg_main_o.is_file()
+        ):
+            leg_rt_o, leg_main_o = build_legacy_rt_objects(
+                repo_root, eff_cc, g5_dir / "legacy_rt", timeout=timeout
+            )
+
+        legacy_selfhost_exe = g5_dir / "zed_stage1_legacy_rt_shim"
+        run_cmd(
+            [
+                eff_cc,
+                "-O1",
+                "-no-pie",
+                str(stage1_o),
+                str(leg_rt_o),
+                str(leg_main_o),
+                "-lpthread",
+                "-ldl",
+                "-o",
+                str(legacy_selfhost_exe),
+            ],
+            cwd=repo_root,
+            timeout=timeout,
+        )
+        legacy_selfhost_exe.chmod(
+            legacy_selfhost_exe.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+        )
+
+        legacy_env = {"ZED_S1_VERIFY_LIVE_ZERO": "1"}
+
+        # 4a. Bit-exact `--version` parity (same stage1_o: pure-Zed RT vs rt_shim.c)
+        leg_ver = run_cmd_bytes([str(legacy_selfhost_exe), "--version"], env=legacy_env, timeout=timeout)
+        if leg_ver.returncode != 0:
+            raise RuntimeError(
+                f"Gate 5 legacy stage1_o+rt_shim --version failed: rc={leg_ver.returncode}\n"
+                f"stdout={leg_ver.stdout!r}\nstderr={leg_ver.stderr!r}"
+            )
+        if leg_ver.stdout != ver_proc.stdout or leg_ver.stderr != ver_proc.stderr:
+            raise RuntimeError(
+                "Gate 5 selfhost --version differed between same stage1_o+rt_shim.c and stage1_o+libzed_rt_pure.a:\n"
+                + _format_bytes_diff("selfhost-version", leg_ver.stdout, ver_proc.stdout)
+            )
+
+        # 4b. Bit-exact `check` parity (same stage1_o: pure-Zed RT vs rt_shim.c)
+        leg_chk = run_cmd_bytes(
+            [str(legacy_selfhost_exe), "check", str(test_zed)], env=legacy_env, timeout=timeout
+        )
+        if leg_chk.returncode != 0:
+            raise RuntimeError(
+                f"Gate 5 legacy stage1_o+rt_shim check failed: rc={leg_chk.returncode}\n"
+                f"stdout={leg_chk.stdout!r}\nstderr={leg_chk.stderr!r}"
+            )
+        if leg_chk.stdout != chk_proc.stdout or leg_chk.stderr != chk_proc.stderr:
+            raise RuntimeError(
+                "Gate 5 selfhost check differed between same stage1_o+rt_shim.c and stage1_o+libzed_rt_pure.a:\n"
+                + _format_bytes_diff("selfhost-check", leg_chk.stdout, chk_proc.stdout)
+            )
+
+        # 4c. Bit-exact `emit-obj` stdout/stderr AND emitted ELF64 `.o` byte parity
+        legacy_emit_dir = g5_dir / "legacy_emit"
+        legacy_emit_dir.mkdir(parents=True, exist_ok=True)
+        legacy_emitted_o = legacy_emit_dir / emitted_name
+        leg_emit = run_cmd_bytes(
+            [str(legacy_selfhost_exe), "emit-obj", str(test_zed), emitted_name],
+            cwd=legacy_emit_dir,
+            env=legacy_env,
+            timeout=timeout,
+        )
+        if leg_emit.returncode != 0:
+            raise RuntimeError(
+                f"Gate 5 legacy stage1_o+rt_shim emit-obj failed: rc={leg_emit.returncode}\n"
+                f"stdout={leg_emit.stdout!r}\nstderr={leg_emit.stderr!r}"
+            )
+        if leg_emit.stdout != emit_proc.stdout or leg_emit.stderr != emit_proc.stderr:
+            raise RuntimeError(
+                "Gate 5 selfhost emit-obj stdout differed between same stage1_o+rt_shim.c and stage1_o+libzed_rt_pure.a:\n"
+                + _format_bytes_diff("selfhost-emit-obj", leg_emit.stdout, emit_proc.stdout)
+            )
+        if not legacy_emitted_o.is_file():
+            raise RuntimeError("Gate 5 legacy stage1_o+rt_shim emit-obj did not emit object file")
+        legacy_obj_raw = legacy_emitted_o.read_bytes()
+        if legacy_obj_raw != pure_obj_raw:
+            legacy_sha = hashlib.sha256(legacy_obj_raw).hexdigest()
+            raise RuntimeError(
+                f"Gate 5 selfhost emit-obj ELF64 .o bytes differed between same stage1_o+rt_shim.c "
+                f"({len(legacy_obj_raw)}B sha256={legacy_sha}) and stage1_o+libzed_rt_pure.a "
+                f"({len(pure_obj_raw)}B sha256={pure_obj_sha256})"
+            )
+        differential_verified = True
+        emit_obj_bytes_bit_exact = True
+
+    mode_desc = (
+        "BIT-EXACT parity vs exact same stage1_o + rt_shim.c (--version, check, emit-obj stdout & .o bytes)"
+        if differential_verified
+        else "post-delete pure-Zed mode (0 C shims, 0 cc)"
+    )
     log_msg(
-        f"[Gate 5/5] PASS Live Static Zero-C-Shim Self-Host Execution: "
+        f"[Gate 5/5] PASS Live Static Zero-C-Shim Self-Host Execution ({mode_desc}): "
         f"{selfhost_exe.name} ({elf_audit['bytes']}B, 0 NEEDED, 0 PT_INTERP, 0 forbidden syms) "
         f"--version ({ver_proc.stdout.decode('utf-8', errors='replace').strip()!r}, rc=0) + "
-        f"check ({chk_proc.stdout.decode('utf-8', errors='replace').strip()!r}, rc=0) under env -i, "
+        f"check ({chk_proc.stdout.decode('utf-8', errors='replace').strip()!r}, rc=0) + "
+        f"emit-obj ({len(pure_obj_raw)}B sha256={pure_obj_sha256[:16]}..., Gen-2 rc=0) under env -i, "
         f"g_s1_live_objects == 0!",
         json_mode=json_mode,
     )
     return {
         "passed": True,
         "skipped": False,
+        "mode": mode,
+        "rt_shim_present": rt_shim_present,
+        "differential_parity_verified": differential_verified,
         "elf_audit": elf_audit,
+        "gen2_elf_audit": gen2_elf_audit,
         "version_rc": ver_proc.returncode,
         "version_stdout": ver_proc.stdout.decode("utf-8", errors="replace"),
         "check_rc": chk_proc.returncode,
         "check_stdout": chk_proc.stdout.decode("utf-8", errors="replace"),
+        "emit_obj_rc": emit_proc.returncode,
+        "emit_obj_stdout": emit_proc.stdout.decode("utf-8", errors="replace"),
+        "emit_obj_bytes": len(pure_obj_raw),
+        "emit_obj_sha256": pure_obj_sha256,
+        "emit_obj_bytes_bit_exact": emit_obj_bytes_bit_exact,
+        "gen2_exec_rc": gen2_run.returncode,
     }
 
 
@@ -1643,7 +1885,10 @@ def main() -> int:
     parser.add_argument(
         "--cc",
         default=os.environ.get("CC", "cc"),
-        help="Host C compiler used ONLY for Gate 2(A) legacy rt_shim.c reference build (default: cc)",
+        help=(
+            "Host C compiler used ONLY pre-delete for Gate 2(A) & Gate 5 legacy rt_shim.c "
+            "reference builds (unused after rt_shim.c is deleted; default: cc)"
+        ),
     )
     parser.add_argument(
         "--skip-selfhost-link",
@@ -1691,10 +1936,14 @@ def main() -> int:
     stage1_obj = Path(args.stage1_obj) if args.stage1_obj else None
     json_mode = bool(args.json)
 
-    compiler_sha256, cc_bin = check_prerequisites(compiler, args.cc)
+    rt_shim_present = has_legacy_rt_shim(REPO_ROOT)
+    compiler_sha256, cc_bin = check_prerequisites(
+        compiler, args.cc, require_cc=rt_shim_present, repo_root=REPO_ROOT
+    )
     log_msg(
         f"[Z20g] Starting Stage Z20g Zero-C-Shim Final Gate "
-        f"(compiler={compiler} sha256={compiler_sha256[:16]}..., cc={cc_bin}, "
+        f"(compiler={compiler} sha256={compiler_sha256[:16]}..., "
+        f"rt_shim_present={rt_shim_present}, cc={cc_bin or '<unused>'}, "
         f"skip_selfhost_link={args.skip_selfhost_link}, jobs={args.jobs})",
         json_mode=json_mode,
     )
@@ -1715,7 +1964,7 @@ def main() -> int:
         g2 = gate_2_differential_parity(
             REPO_ROOT,
             compiler,
-            cc_bin,
+            cc_bin or None,
             pure_archive,
             pure_start,
             defined_all,
@@ -1750,6 +1999,10 @@ def main() -> int:
             json_mode=json_mode,
         )
 
+        g2_leg_dir = work_dir / "gate2_diff_parity" / "legacy_rt"
+        g2_rt_o = g2_leg_dir / "rt_shim.o"
+        g2_main_o = g2_leg_dir / "main_shim.o"
+
         if g4["passed"]:
             g5 = gate_5_live_selfhost_static_exec(
                 REPO_ROOT,
@@ -1761,6 +2014,9 @@ def main() -> int:
                 skip_selfhost_link=args.skip_selfhost_link,
                 timeout=args.timeout,
                 json_mode=json_mode,
+                cc_bin=cc_bin or None,
+                rt_shim_o=g2_rt_o if g2_rt_o.is_file() else None,
+                main_shim_o=g2_main_o if g2_main_o.is_file() else None,
             )
         else:
             log_msg(
@@ -1774,6 +2030,7 @@ def main() -> int:
         report = {
             "stage": "STAGE_Z20G_ZERO_C_SHIM_FINAL_GATE",
             "status": "PASS" if all_passed else "FAIL",
+            "rt_shim_present": rt_shim_present,
             "compiler": {"path": str(compiler), "sha256": compiler_sha256},
             "skip_selfhost_link": bool(args.skip_selfhost_link),
             "gate_1_archive_integrity": g1,
@@ -1804,12 +2061,18 @@ def main() -> int:
                     if not g["passed"]
                 ]
                 mode_tag = f"FAIL ({', '.join(failed_gates)})"
+            g2_desc = (
+                f"{g2['passed_count']}/{g2['program_count']} diff-parity programs "
+                f"[{g2['total_runs']} runs] bit-exact"
+                if rt_shim_present
+                else f"{g2['passed_count']}/{g2['program_count']} post-delete pure-Zed programs "
+                f"[{g2['total_runs']} runs] verified (0 C shims)"
+            )
             print(
                 f"STAGE_Z20G_ZERO_C_SHIM_FINAL_GATE: {mode_tag} "
                 f"({g1['archive']['member_count']}-member libzed_rt_pure.a, "
                 f"{g1['archive']['unique_global_count']} unique globals, "
-                f"0 dupes --whole-archive, {g2['passed_count']}/{g2['program_count']} "
-                f"diff-parity programs [{g2['total_runs']} runs] bit-exact, "
+                f"0 dupes --whole-archive, {g2_desc}, "
                 f"neg-ctrl __bogus_libc_sym fail-closed, "
                 f"selfhost missing={g4['missing_count']}, 0 NEEDED, 0 PT_INTERP, "
                 f"g_s1_live_objects == 0)"

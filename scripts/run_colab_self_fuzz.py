@@ -312,7 +312,7 @@ def build_payload_tar_xz(
             )
 
     buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:xz") as tf:
+    with tarfile.open(fileobj=buf, mode="w:xz", dereference=True) as tf:
         tf.add(str(zedc_path), arcname="payload/bin/zedc")
         tf.add(str(runner), arcname="payload/repo/scripts/run_bootstrapped_self_fuzz.sh")
 
@@ -332,6 +332,8 @@ def build_payload_tar_xz(
                 if full_rt.is_file():
                     tf.add(str(full_rt), arcname=f"payload/repo/{rel_rt_file}")
             for rel_rt_dir in (
+                "zed/prelude/rt_kernel",
+                "zed/prelude/rt_kernel_ext",
                 "zed/prelude/rt_exports_s1_abi",
                 "zed/prelude/rt_exports_s1_coll",
                 "zed/prelude/rt_exports_s1_full",
@@ -408,7 +410,7 @@ cleanup_remote() {{
 }}
 trap cleanup_remote EXIT
 
-if ! command -v ld >/dev/null 2>&1 || ! command -v ar >/dev/null 2>&1; then
+if ! command -v ld >/dev/null 2>&1 || ! command -v ar >/dev/null 2>&1 || ! command -v objcopy >/dev/null 2>&1 || ! command -v nm >/dev/null 2>&1 || ! command -v readelf >/dev/null 2>&1; then
   DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq binutils >/dev/null
 fi
 

@@ -471,6 +471,34 @@ def audit_post_delete_readiness(
                 if bad_default in src_txt:
                     failures.append(f"{rel} still contains unconditional legacy default: {bad_default}")
 
+        # 1b. Syntax & post-delete readiness checks for stage_z20g_zero_c_shim_final_gate.py and codemod_v091_grammar.py.
+        for extra_py in (
+            "scripts/stage_z20g_zero_c_shim_final_gate.py",
+            "scripts/codemod_v091_grammar.py",
+        ):
+            epath = repo_root / extra_py
+            if not epath.is_file():
+                failures.append(f"missing script: {extra_py}")
+                continue
+            try:
+                py_compile.compile(str(epath), cfile=str(tmp_dir / f"{epath.stem}.pyc"), doraise=True)
+                checks.append({"check": f"script_syntax:{extra_py}", "ok": True})
+            except py_compile.PyCompileError as exc:
+                failures.append(f"py_compile failed on {extra_py}: {exc}")
+            etext = epath.read_text(encoding="utf-8")
+            if extra_py == "scripts/codemod_v091_grammar.py":
+                if TARGET_SHIM_RX.search(etext):
+                    failures.append("scripts/codemod_v091_grammar.py unexpectedly references legacy C shims")
+                else:
+                    checks.append({"check": "codemod_v091_grammar:zero_c_shim_refs", "ok": True})
+            elif extra_py == "scripts/stage_z20g_zero_c_shim_final_gate.py":
+                if "has_legacy_rt_shim" not in etext or "differential_same_stage1_o_vs_rt_shim" not in etext or "post_delete_pure_zed_only" not in etext:
+                    failures.append(
+                        "scripts/stage_z20g_zero_c_shim_final_gate.py missing pre-delete same-stage1_o differential + post-delete pure-Zed gate5 support"
+                    )
+                else:
+                    checks.append({"check": "stage_z20g:gate5_same_stage1_and_post_delete", "ok": True})
+
         # 2. Live shadow-repo verification with ALL 3 C shim files physically absent!
         shadow_verified = False
         if not audit_only:
@@ -635,7 +663,9 @@ def audit_post_delete_readiness(
                         "tf = tarfile.open(fileobj=io.BytesIO(raw), mode='r:xz'); "
                         "names = set(tf.getnames()); "
                         "assert not any('rt_shim' in n or 'mcp_tty_bridge' in n for n in names), 'legacy shim in payload'; "
-                        "assert 'payload/repo/scripts/build_pure_zed_release.sh' in names"
+                        "assert 'payload/repo/scripts/build_pure_zed_release.sh' in names; "
+                        "assert any(n.startswith('payload/repo/zed/prelude/rt_kernel/') for n in names), 'missing rt_kernel'; "
+                        "assert any(n.startswith('payload/repo/zed/prelude/rt_kernel_ext/') for n in names), 'missing rt_kernel_ext'"
                     ),
                     str(shadow_repo / "scripts/run_colab_self_fuzz.py"),
                     str(shadow_repo),
@@ -648,7 +678,44 @@ def audit_post_delete_readiness(
             if p_col.returncode != 0:
                 failures.append(f"post-delete run_colab_self_fuzz.py build_payload_tar_xz failed: {p_col.stderr}")
             else:
-                checks.append({"check": "post_delete:run_colab_self_fuzz.py payload (0 C shims)", "ok": True})
+                checks.append({"check": "post_delete:run_colab_self_fuzz.py payload (0 C shims + full pure RT closure)", "ok": True})
+
+            # 2f-bis. stage_z20g_zero_c_shim_final_gate.py + check_v091_pre_release_gates.sh in post-delete shadow repo
+            p_z20g = run_cmd(
+                [
+                    sys.executable,
+                    "-c",
+                    (
+                        "import importlib.util, pathlib, sys; "
+                        "shadow = pathlib.Path(sys.argv[2]); "
+                        "sys.path.insert(0, str(shadow / 'scripts')); "
+                        "spec = importlib.util.spec_from_file_location('z20g_shadow', sys.argv[1]); "
+                        "m = importlib.util.module_from_spec(spec); sys.modules['z20g_shadow'] = m; spec.loader.exec_module(m); "
+                        "assert m.has_legacy_rt_shim(shadow) is False, 'shadow must not have rt_shim.c'; "
+                        "sha, cc = m.check_prerequisites(pathlib.Path(sys.argv[3]), 'nonexistent_cc_post_delete', repo_root=shadow); "
+                        "assert len(sha) == 64 and cc == '', f'unexpected prereqs: {sha!r} {cc!r}'"
+                    ),
+                    str(shadow_repo / "scripts/stage_z20g_zero_c_shim_final_gate.py"),
+                    str(shadow_repo),
+                    str(dummy_zedc),
+                ],
+                cwd=shadow_repo,
+                check=False,
+            )
+            if p_z20g.returncode != 0:
+                failures.append(f"post-delete stage_z20g_zero_c_shim_final_gate.py shadow check failed: {p_z20g.stderr}")
+            else:
+                checks.append({"check": "post_delete:stage_z20g_zero_c_shim_final_gate.py (0 C shims, 0 cc required)", "ok": True})
+
+            p_gates_help = run_cmd(
+                ["bash", str(shadow_repo / "scripts/check_v091_pre_release_gates.sh"), "--help"],
+                cwd=shadow_repo,
+                check=False,
+            )
+            if p_gates_help.returncode != 0 or "check_v091_pre_release_gates.sh" not in p_gates_help.stdout:
+                failures.append(f"post-delete check_v091_pre_release_gates.sh --help failed: {p_gates_help.stderr}")
+            else:
+                checks.append({"check": "post_delete:check_v091_pre_release_gates.sh --help", "ok": True})
 
             # 2g. verify_audit_and_bench_parity.sh --self-test (0 C shims!)
             p_ab = run_cmd(
@@ -1038,10 +1105,20 @@ def main(argv: list[str] | None = None) -> int:
             "test_harness_files_count": inventory["counts_by_category"]["test_harness"],
             "deletion_gate_files_count": inventory["counts_by_category"]["deletion_gate"],
             "next_step": (
-                "Physical `git rm zed/selfhost/stage1_driver/rt_shim.c "
-                "zed/selfhost/stage1_driver/rt_shim_ecs_v091.h "
-                "zed/selfhost/zedc_full/mcp_tty_bridge.c` once Stage Z20g 5/5 passes "
-                "(and follow-up `.github/workflows/*.yml` cutover PR)."
+                "Zero-C-Shim cutover COMPLETE: all 3 legacy C shims physically removed and verified."
+                if not inventory["legacy_shims_on_disk"]
+                else (
+                    "Physical `git rm zed/selfhost/stage1_driver/rt_shim.c "
+                    "zed/selfhost/stage1_driver/rt_shim_ecs_v091.h "
+                    "zed/selfhost/zedc_full/mcp_tty_bridge.c` once Stage Z20g 5/5 passes."
+                    if workflows_clean
+                    else (
+                        "Physical `git rm zed/selfhost/stage1_driver/rt_shim.c "
+                        "zed/selfhost/stage1_driver/rt_shim_ecs_v091.h "
+                        "zed/selfhost/zedc_full/mcp_tty_bridge.c` once Stage Z20g 5/5 passes "
+                        "(and follow-up `.github/workflows/*.yml` cutover PR)."
+                    )
+                )
             ),
         },
     }

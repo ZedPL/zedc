@@ -584,26 +584,42 @@ check_branding() {
   local bad_pat='zed''lang'
   local hits=""
   local notes_hits=""
-  hits="$(
-    cd "$REPO_ROOT" && git grep -in "$bad_pat" -- \
-      docs/ \
-      packaging/ \
-      scripts/ \
-      editors/ \
-      .github/ \
-      INSTALL.md \
-      BOOTSTRAP.md \
-      CLAUDE.md \
-      flake.nix \
-      ':!docs/site/node_modules' \
-      ':!scripts/check_v091_pre_release_gates.sh' \
-      ':!scripts/verify_all_16_packaging_channels.py' \
-      ':!scripts/verify_evergreen_docs_and_examples.py' \
-      ':!scripts/verify_v091_grammar_readiness.py' \
-      ':!scripts/tests/test_agy59l_workflows_zero_c_shim_ci.py' \
-      ':!scripts/tests/test_agy59s_evergreen_spec_grammar_sync.py' \
-      | grep -vi '@ZedLang' || true
-  )"
+  if [ -e "${REPO_ROOT}/.git" ]; then
+    hits="$(
+      cd "$REPO_ROOT" && git grep -in "$bad_pat" -- \
+        docs/ \
+        packaging/ \
+        scripts/ \
+        editors/ \
+        .github/ \
+        INSTALL.md \
+        BOOTSTRAP.md \
+        CLAUDE.md \
+        flake.nix \
+        ':!docs/site/node_modules' \
+        ':!scripts/check_v091_pre_release_gates.sh' \
+        ':!scripts/verify_all_16_packaging_channels.py' \
+        ':!scripts/verify_evergreen_docs_and_examples.py' \
+        ':!scripts/verify_v091_grammar_readiness.py' \
+        ':!scripts/tests/test_agy59l_workflows_zero_c_shim_ci.py' \
+        ':!scripts/tests/test_agy59s_evergreen_spec_grammar_sync.py' \
+        | grep -vi '@ZedLang' || true
+    )"
+  else
+    hits="$(
+      cd "$REPO_ROOT" && grep -rin \
+        --exclude-dir=node_modules \
+        --exclude=check_v091_pre_release_gates.sh \
+        --exclude=verify_all_16_packaging_channels.py \
+        --exclude=verify_evergreen_docs_and_examples.py \
+        --exclude=verify_v091_grammar_readiness.py \
+        --exclude=test_agy59l_workflows_zero_c_shim_ci.py \
+        --exclude=test_agy59s_evergreen_spec_grammar_sync.py \
+        "$bad_pat" \
+        docs/ packaging/ scripts/ editors/ .github/ INSTALL.md BOOTSTRAP.md CLAUDE.md flake.nix 2>/dev/null \
+        | grep -vi '@ZedLang' || true
+    )"
+  fi
   if [ -f "${REPO_ROOT}/docs/RELEASE_NOTES_v0.9.1.md" ]; then
     notes_hits="$(grep -in "$bad_pat" "${REPO_ROOT}/docs/RELEASE_NOTES_v0.9.1.md" | grep -vi '@ZedLang' || true)"
   fi
@@ -895,6 +911,16 @@ for t in "${sh_tests[@]}"; do
     continue
   fi
   case "$base" in
+    test_audit_58q_codex_q1_q6_d1_d3_s1_s4.sh)
+      if [ "$WITH_LIVE_E2E" -eq 0 ]; then
+        skip_gate "$rel" "live-compiler harness; pass --with-live-e2e to execute"
+        continue
+      fi
+      if [ ! -f "${REPO_ROOT}/zed/selfhost/stage1_driver/rt_shim.c" ]; then # forbid legacy C-shim post-delete failure
+        skip_gate "$rel" "legacy C shim physically removed; post-cutover zero-C-shim mode"
+        continue
+      fi
+      ;;
     test_two_binary_live_dlopen.sh|\
     test_two_binary_release_e2e.sh|\
     test_kintex7_circuits_e2e.sh|\
@@ -940,6 +966,10 @@ for t in "${py_tests[@]}"; do
   rel="${t#"${REPO_ROOT}/"}"
   run_gate "scripts:${rel}" python3 "$t"
 done
+
+if [ -f "${REPO_ROOT}/tests/packaging/test_60q_stage_z20g_gate5_and_post_delete_scripts.py" ]; then
+  run_gate "scripts:tests/packaging/test_60q_stage_z20g_gate5_and_post_delete_scripts.py" python3 "${REPO_ROOT}/tests/packaging/test_60q_stage_z20g_gate5_and_post_delete_scripts.py"
+fi
 
 if [ "$WITH_LEAN" -eq 1 ]; then
   run_gate "lean:scripts/check_lean_proofs.sh" bash "${REPO_ROOT}/scripts/check_lean_proofs.sh"
