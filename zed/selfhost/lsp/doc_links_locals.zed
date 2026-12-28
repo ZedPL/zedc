@@ -1,0 +1,492 @@
+//! Scoped iterative local-variable collector (`D81`) backing `lsp.doc_links_scope` (`PortCaps = []`).
+//!
+//! Collects local `#bind` variables, `loop` step variables and `initial` bindings, `for` generator binders,
+//! `#lambda` parameters, `#match` / `#else` pattern bindings, and nested `#decl` locals across ALL child
+//! expressions, recording each local's lexical `[scope_start_byte, scope_end_byte]` range so go-to-definition
+//! and hover resolve the innermost enclosing binding rather than a sibling branch or top-level symbol.
+
+PortCaps = [];
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import lsp.doc_links_parse.{extract_doc_comment_before};
+import lsp.doc_links_types.{DocSymbolEntry, doc_make_symbol, doc_slice_type, doc_unwrap_annotated_id};
+import span.source_file.{SourceFile};
+import span.types.{Span};
+import syntax.ast.{
+    AstArena,
+    arena_decl,
+    arena_expr,
+    arena_expr_span,
+    arena_pat,
+    arena_pat_span,
+    arena_stmt,
+    arena_stmt_span,
+};
+import syntax.ast.decl_annot.{BindTarget};
+import syntax.ast.expr.{Expr, ExprBlock};
+import syntax.ast.expr_ops.{CallArg, Param};
+import syntax.ast.ids.{DeclId, ExprId, PatId};
+import syntax.ast.ty_pat.{PatField};
+
+/// Shared read-only traversal context for scoped body-local collection.
+local struct LocalCtx { uri: Utf8String, sf: SourceFile, ast: AstArena, it: StringInterner }
+
+/// Worklist item `(expr_id, scope_start_byte, scope_end_byte)` for iterative body traversal.
+local type LocalWork = (ExprId, int, int);
+
+local mk_scoped(
+    c: LocalCtx,
+    sp: Span,
+    nm: Utf8String,
+    kind: Utf8String,
+    ty_opt: Utf8String | #none,
+    sig: Utf8String,
+    doc_opt: Utf8String | #none,
+    lo: int,
+    hi: int,
+) -> DocSymbolEntry = doc_make_symbol(c.uri, c.sf, sp, nm, kind, ty_opt, sig, doc_opt, true) with {
+    scope_start_byte = lo,
+    scope_end_byte = hi,
+};
+
+local infer_ctor_type(c: LocalCtx, eid: ExprId) -> Utf8String | #none = match arena_expr(c.ast, eid) {
+    #call(cl) -> match arena_expr(c.ast, cl.callee) {
+        #name(sym) -> {
+            nm = interner_resolve_or_empty(c.it, sym);
+            bs = nm.bytes();
+            if bs.len > 0 && bs[0] >= 65 && bs[0] <= 90 then nm else #none
+        },
+        _ -> #none,
+    },
+    _ -> #none,
+};
+
+local push_sym(
+    c: LocalCtx,
+    sp: Span,
+    sym: SymId,
+    ty_opt: Utf8String | #none,
+    lo: int,
+    hi: int,
+    out0: [DocSymbolEntry],
+) -> [DocSymbolEntry] {
+    nm = interner_resolve_or_empty(c.it, sym);
+    if nm == "" || nm == "_" { out0 } else {
+        sg = "local " ++ nm ++ match ty_opt { #none -> "", t -> ": " ++ t };
+        out0.push(mk_scoped(c, sp, nm, "local", ty_opt, sg, #none, lo, hi))
+    }
+}
+
+local push_bind_targets(
+    c: LocalCtx,
+    sp: Span,
+    tgs: [BindTarget],
+    ty_opt: Utf8String | #none,
+    ldoc: Utf8String | #none,
+    lo: int,
+    hi: int,
+    out0: [DocSymbolEntry],
+) -> [DocSymbolEntry] = loop ti {
+    initial .acc = out0;
+    while ti < tgs.len;
+    acc' = match tgs[ti] {
+        #wild -> acc,
+        #name(sym) -> {
+            nm = interner_resolve_or_empty(c.it, sym);
+            if nm == "" || nm == "_" { acc } else {
+                sg = "local " ++ nm ++ match ty_opt { #none -> "", t -> ": " ++ t };
+                acc.push(mk_scoped(c, sp, nm, "local", ty_opt, sg, ldoc, lo, hi))
+            }
+        },
+    };
+}.acc;
+
+local push_params_scoped(
+    c: LocalCtx,
+    params: [Param],
+    lo: int,
+    hi: int,
+    out0: [DocSymbolEntry],
+) -> [DocSymbolEntry] = loop i {
+    initial .acc = out0;
+    while i < params.len;
+    p = params[i];
+    nm = interner_resolve_or_empty(c.it, p.name);
+    if nm != "" && nm != "_" {
+        ty_opt: Utf8String | #none = match p.ty { #none -> #none, t -> doc_slice_type(c.sf.text, c.ast, t) };
+        sg = "parameter " ++ nm ++ match ty_opt { #none -> "", t -> ": " ++ t };
+        acc*.push(mk_scoped(c, p.span, nm, "parameter", ty_opt, sg, #none, lo, hi));
+    };
+}.acc;
+
+local push_pat_fields(
+    c: LocalCtx,
+    fields: [PatField],
+    lo: int,
+    hi: int,
+    stk0: [PatId],
+    out0: [DocSymbolEntry],
+) -> ([PatId], [DocSymbolEntry]) {
+    st = loop i {
+        initial .s = stk0;
+        initial .o = out0;
+        while i < fields.len;
+        f = fields[i];
+        (s', o') = match f.pat {
+            #none -> (s, push_sym(c, f.span, f.name, #none, lo, hi, o)),
+            fp -> (s.push(fp), o),
+        };
+    };
+    (st.s, st.o)
+}
+
+local push_pat_ids(stk0: [PatId], ps: [PatId]) -> [PatId] = loop i {
+    initial .s = stk0;
+    while i < ps.len;
+    s*.push(ps[i]);
+}.s;
+
+/// Iteratively extracts all pattern-bound variable names from [root_pid] scoped to `[lo, hi]`.
+local collect_pat_locals(
+    c: LocalCtx,
+    root_pid: PatId,
+    lo: int,
+    hi: int,
+    out0: [DocSymbolEntry],
+) -> [DocSymbolEntry] = loop {
+    initial stk: [PatId] = [root_pid];
+    initial .out = out0;
+    while stk.len > 0;
+    (rest, pid) = stk.pop();
+    sp_opt = arena_pat_span(c.ast, pid);
+    (stk', out') = match arena_pat(c.ast, pid) {
+        #name(sym) -> match sp_opt {
+            #none -> (rest, out),
+            sp -> (rest, push_sym(c, sp, sym, #none, lo, hi, out)),
+        },
+        #atom(pa) -> push_pat_fields(c, pa.fields, lo, hi, push_pat_ids(rest, pa.ordered), out),
+        #ctor(pc) -> push_pat_fields(c, pc.fields, lo, hi, rest, out),
+        #record(fs) -> push_pat_fields(c, fs, lo, hi, rest, out),
+        (#tuple(ps) | #or(ps)) -> (push_pat_ids(rest, ps), out),
+        #list(pl) -> {
+            s1 = push_pat_ids(rest, pl.items);
+            o1 = match pl.rest {
+                #none -> out,
+                sym -> match sp_opt { #none -> out, sp -> push_sym(c, sp, sym, #none, lo, hi, out) },
+            };
+            (s1, o1)
+        },
+        #is(pi) -> match pi.binder {
+            #none -> (rest, out),
+            sym -> match sp_opt {
+                #none -> (rest, out),
+                sp -> (rest, push_sym(c, sp, sym, doc_slice_type(c.sf.text, c.ast, pi.ty), lo, hi, out)),
+            },
+        },
+        _ -> (rest, out),
+    };
+}.out;
+
+local push_expr_ids_w(stk: [LocalWork], ids: [ExprId], lo: int, hi: int) -> [LocalWork] = loop i {
+    initial .s = stk;
+    while i < ids.len;
+    s*.push((ids[i], lo, hi));
+}.s;
+
+local push_args_w(stk: [LocalWork], args: [CallArg], lo: int, hi: int) -> [LocalWork] = loop i {
+    initial .s = stk;
+    while i < args.len;
+    s' = match args[i].value { #none -> s, v -> s.push((v, lo, hi)) };
+}.s;
+
+local step_stmt_decl_locals(
+    c: LocalCtx,
+    did: DeclId,
+    sp_opt: Span | #none,
+    lo: int,
+    hi: int,
+    s0: [LocalWork],
+    o0: [DocSymbolEntry],
+) -> ([LocalWork], [DocSymbolEntry]) = match arena_decl(c.ast, doc_unwrap_annotated_id(c.ast, did)) {
+    #bind(db) -> {
+        s1 = s0.push((db.value, lo, hi));
+        o1 = match sp_opt {
+            #none -> o0,
+            sp -> {
+                ty_opt: Utf8String | #none = match db.ty {
+                    #none -> infer_ctor_type(c, db.value),
+                    t -> doc_slice_type(c.sf.text, c.ast, t),
+                };
+                push_bind_targets(c, sp, db.targets, ty_opt, #none, sp.start.raw, hi, o0)
+            },
+        };
+        (s1, o1)
+    },
+    #function(df) -> {
+        (flo, fhi) = match arena_expr_span(c.ast, df.body) {
+            #none -> (lo, hi),
+            bsp -> (bsp.start.raw, bsp.end.raw),
+        };
+        o1 = match sp_opt { #none -> o0, sp -> push_sym(c, sp, df.name, #none, lo, hi, o0) };
+        (s0.push((df.body, flo, fhi)), push_params_scoped(c, df.params, flo, fhi, o1))
+    },
+    _ -> (s0, o0),
+};
+
+local step_block_locals(
+    c: LocalCtx,
+    blk: ExprBlock,
+    lo: int,
+    hi: int,
+    rest: [LocalWork],
+    out0: [DocSymbolEntry],
+) -> ([LocalWork], [DocSymbolEntry]) {
+    st = loop si {
+        initial .s = rest;
+        initial .o = out0;
+        while si < blk.stmts.len;
+        sid = blk.stmts[si];
+        sp_opt = arena_stmt_span(c.ast, sid);
+        (s', o') = match arena_stmt(c.ast, sid) {
+            #bind(bd) -> {
+                s1 = s.push((bd.value, lo, hi));
+                o1 = match sp_opt {
+                    #none -> o,
+                    sp -> {
+                        ty_opt: Utf8String | #none = match bd.ty {
+                            #none -> infer_ctor_type(c, bd.value),
+                            t -> doc_slice_type(c.sf.text, c.ast, t),
+                        };
+                        ldoc = extract_doc_comment_before(c.sf.text, sp.start.raw);
+                        push_bind_targets(c, sp, bd.targets, ty_opt, ldoc, sp.start.raw, hi, o)
+                    },
+                };
+                (s1, o1)
+            },
+            #initial(ini) -> {
+                s1 = s.push((ini.value, lo, hi));
+                o1 = match sp_opt {
+                    #none -> o,
+                    sp -> match ini.target {
+                        #typed(tg) -> push_sym(
+                            c,
+                            sp,
+                            tg.name,
+                            doc_slice_type(c.sf.text, c.ast, tg.ty),
+                            lo,
+                            hi,
+                            o,
+                        ),
+                        #names(ns) -> loop ni {
+                            initial .oa = o;
+                            while ni < ns.len;
+                            oa' = push_sym(c, sp, ns[ni], #none, lo, hi, oa);
+                        }.oa,
+                        #indexed(ix) -> push_sym(c, sp, ix.name, #none, lo, hi, o),
+                        _ -> o,
+                    },
+                };
+                (s1, o1)
+            },
+            (#expr(e) | #while(e) | #until(e)) -> (s.push((e, lo, hi)), o),
+            #return(es) -> (push_expr_ids_w(s, es, lo, hi), o),
+            #push(ps) -> (s.push((ps.value, lo, hi)), o),
+            #emit(em) -> (s.push((em.value, lo, hi)), o),
+            #indexedDef(ix) -> (s.push((ix.value, lo, hi)), o),
+            #decl(did) -> step_stmt_decl_locals(c, did, sp_opt, lo, hi, s, o),
+            _ -> (s, o),
+        };
+    };
+    (match blk.tail { #none -> st.s, t -> st.s.push((t, lo, hi)) }, st.o)
+}
+
+local step_loop_for_lam(
+    c: LocalCtx,
+    ex: Expr,
+    sp_opt: Span | #none,
+    lo: int,
+    hi: int,
+    rest: [LocalWork],
+    out0: [DocSymbolEntry],
+) -> ([LocalWork], [DocSymbolEntry]) = match ex {
+    #loop(lp) -> {
+        (llo, lhi) = match sp_opt { #none -> (lo, hi), sp -> (sp.start.raw, sp.end.raw) };
+        o1 = match lp.step_var {
+            #none -> out0,
+            sv -> match sp_opt { #none -> out0, sp -> push_sym(c, sp, sv, "int", llo, lhi, out0) },
+        };
+        (rest.push((lp.body, llo, lhi)), o1)
+    },
+    #for(fr) -> {
+        (flo, fhi) = match sp_opt { #none -> (lo, hi), sp -> (sp.start.raw, sp.end.raw) };
+        st = loop gi {
+            initial .s = rest;
+            initial .o = out0;
+            while gi < fr.gens.len;
+            g = fr.gens[gi];
+            s' = s.push((g.iter, lo, hi));
+            o' = push_bind_targets(c, g.span, g.binders, #none, #none, flo, fhi, o);
+        };
+        s1 = match fr.guard { #none -> st.s, g -> st.s.push((g, flo, fhi)) };
+        (s1.push((fr.body, flo, fhi)), st.o)
+    },
+    #lambda(lam) -> {
+        (llo, lhi) = match sp_opt { #none -> (lo, hi), sp -> (sp.start.raw, sp.end.raw) };
+        o1 = push_params_scoped(c, lam.params, llo, lhi, out0);
+        s1 = loop pi {
+            initial .s = rest;
+            while pi < lam.params.len;
+            s' = match lam.params[pi].default { #none -> s, d -> s.push((d, lo, hi)) };
+        }.s;
+        (s1.push((lam.body, llo, lhi)), o1)
+    },
+    _ -> (rest, out0),
+};
+
+local push_expr_children_w(ex: Expr, rest: [LocalWork], lo: int, hi: int) -> [LocalWork] = match ex {
+    #unary(u) -> rest.push((u.operand, lo, hi)),
+    #is(x) -> rest.push((x.expr, lo, hi)),
+    #binary(b) -> rest.push((b.lhs, lo, hi)).push((b.rhs, lo, hi)),
+    #infixCall(c) -> rest.push((c.lhs, lo, hi)).push((c.rhs, lo, hi)),
+    #range(r) -> match r.end {
+        #none -> rest.push((r.start, lo, hi)),
+        e -> rest.push((r.start, lo, hi)).push((e, lo, hi)),
+    },
+    #call(c) -> push_args_w(rest.push((c.callee, lo, hi)), c.args, lo, hi),
+    #methodCall(m) -> push_args_w(rest.push((m.receiver, lo, hi)), m.args, lo, hi),
+    #mutMethodCall(m) -> push_args_w(rest.push((m.receiver, lo, hi)), m.args, lo, hi),
+    #withFacet(wf) -> push_args_w(rest.push((wf.base, lo, hi)), wf.args, lo, hi),
+    #field(f) -> rest.push((f.receiver, lo, hi)),
+    #safeField(f) -> rest.push((f.receiver, lo, hi)),
+    #readFacet(f) -> rest.push((f.receiver, lo, hi)),
+    #index(ix) -> rest.push((ix.receiver, lo, hi)).push((ix.index, lo, hi)),
+    (#tuple(xs) | #array(xs)) -> push_expr_ids_w(rest, xs, lo, hi),
+    #stringInterp(si) -> loop i {
+        initial .s = rest;
+        while i < si.parts.len;
+        s' = match si.parts[i] { #hole(h) -> s.push((h, lo, hi)), _ -> s };
+    }.s,
+    #record(fs) -> loop i {
+        initial .s = rest;
+        while i < fs.len;
+        s' = match fs[i].value { #none -> s, v -> s.push((v, lo, hi)) };
+    }.s,
+    #display(d) -> match d {
+        #empty -> rest,
+        #set(xs) -> push_expr_ids_w(rest, xs, lo, hi),
+        #map(ps) -> loop i {
+            initial .s = rest;
+            while i < ps.len;
+            (k, v) = ps[i];
+            s' = s.push((k, lo, hi)).push((v, lo, hi));
+        }.s,
+    },
+    #with(w) -> loop i {
+        initial .s = rest.push((w.base, lo, hi));
+        while i < w.updates.len;
+        s*.push((w.updates[i].value, lo, hi));
+    }.s,
+    #parBool(pb) -> push_expr_ids_w(rest, pb.operands, lo, hi),
+    #annotated(an) -> rest.push((an.expr, lo, hi)),
+    _ -> rest,
+};
+
+/// Steps `#match` and `#else` arms, recording pattern bindings scoped to each arm (`D81`).
+local step_match_else_locals(
+    c: LocalCtx,
+    ex: Expr,
+    lo: int,
+    hi: int,
+    rest: [LocalWork],
+    out: [DocSymbolEntry],
+) -> ([LocalWork], [DocSymbolEntry]) = match ex {
+    #match(mt) -> {
+        st = loop ai {
+            initial .s = rest.push((mt.scrutinee, lo, hi));
+            initial .o = out;
+            while ai < mt.arms.len;
+            a = mt.arms[ai];
+            alo = match arena_pat_span(c.ast, a.pat) { #none -> lo, sp -> sp.start.raw };
+            ahi = match arena_expr_span(c.ast, a.body) { #none -> hi, sp -> sp.end.raw };
+            o' = collect_pat_locals(c, a.pat, alo, ahi, o);
+            s1 = match a.guard { #none -> s, g -> s.push((g, alo, ahi)) };
+            s' = s1.push((a.body, alo, ahi));
+        };
+        (st.s, st.o)
+    },
+    #else(el) -> {
+        st = loop ai {
+            initial .s = rest.push((el.expr, lo, hi));
+            initial .o = out;
+            while ai < el.arms.len;
+            a = el.arms[ai];
+            alo = match a.pat {
+                #none -> a.span.start.raw,
+                pid -> match arena_pat_span(c.ast, pid) { #none -> lo, sp -> sp.start.raw },
+            };
+            ahi = match arena_expr_span(c.ast, a.body) { #none -> hi, sp -> sp.end.raw };
+            o' = match a.pat { #none -> o, pid -> collect_pat_locals(c, pid, alo, ahi, o) };
+            s' = s.push((a.body, alo, ahi));
+        };
+        (st.s, st.o)
+    },
+    _ -> (rest, out),
+};
+
+/// Iteratively collects scoped local variable entries (`#bind`, `loop` step var / `initial`, `for`, `lambda`,
+/// `match` / `else` patterns, nested `#decl`) across the entire expression tree of [body] (`D81`).
+doc_collect_body_locals(
+    uri: Utf8String,
+    sf: SourceFile,
+    ast: AstArena,
+    it: StringInterner,
+    body: ExprId,
+) -> [DocSymbolEntry] {
+    c = LocalCtx(uri:, sf:, ast:, it:);
+    (b_lo, b_hi) = match arena_expr_span(ast, body) {
+        #none -> (0, sf.text.byte_len),
+        sp -> (sp.start.raw, sp.end.raw),
+    };
+    loop {
+        initial stk: [LocalWork] = [(body, b_lo, b_hi)];
+        initial .out: [DocSymbolEntry] = [];
+        while stk.len > 0;
+        (rest, item) = stk.pop();
+        (eid, lo, hi) = item;
+        sp_opt = arena_expr_span(ast, eid);
+        (stk', out') = match arena_expr(ast, eid) {
+            #none -> (rest, out),
+            #block(blk) -> {
+                (blo, bhi) = match sp_opt { #none -> (lo, hi), sp -> (sp.start.raw, sp.end.raw) };
+                step_block_locals(c, blk, blo, bhi, rest, out)
+            },
+            #if(iff) -> {
+                (tlo, thi) = match arena_expr_span(ast, iff.then_branch) {
+                    #none -> (lo, hi),
+                    sp -> (sp.start.raw, sp.end.raw),
+                };
+                s1 = rest.push((iff.cond, lo, hi)).push((iff.then_branch, tlo, thi));
+                s2 = match iff.else_branch {
+                    #none -> s1,
+                    eb -> {
+                        (elo, ehi) = match arena_expr_span(ast, eb) {
+                            #none -> (lo, hi),
+                            sp -> (sp.start.raw, sp.end.raw),
+                        };
+                        s1.push((eb, elo, ehi))
+                    },
+                };
+                (s2, out)
+            },
+            (#match(_) | #else(_)) -> match arena_expr(ast, eid) {
+                #none -> (rest, out),
+                ex -> step_match_else_locals(c, ex, lo, hi, rest, out),
+            },
+            (#loop(_) | #for(_) | #lambda(_)) -> match arena_expr(ast, eid) {
+                #none -> (rest, out),
+                ex -> step_loop_for_lam(c, ex, sp_opt, lo, hi, rest, out),
+            },
+            other -> (push_expr_children_w(other, rest, lo, hi), out),
+        };
+    }.out
+}
