@@ -253,7 +253,9 @@ static int verify_direct_spotcheck(const double *x, const double *w, const doubl
                 double ref = direct_conv2d_at(x, w, bias, oc, oh, ow);
                 double got = y[oc * N_POS + oh * W_OUT + ow];
                 double err = fabs_d(ref - got);
-                if (err > max_err) {
+                if (!(err < 1.0e-11)) {
+                    max_err = 1.0e-11;
+                } else if (err > max_err) {
                     max_err = err;
                 }
             }

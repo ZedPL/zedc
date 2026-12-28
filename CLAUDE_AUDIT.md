@@ -18,7 +18,7 @@ Some entries name a compiler by the number of its build in this audit: 117 is bu
 
 ## Start here: the most serious open findings
 
-This list is newer than the tables below it. "Open" means: wrong in a compiler built from the newest source that was tried (`29cf07be9` to `72bf7579e`), or the faulty source is unchanged. All of them give no message to the user, unless the row says so.
+This list is newer than the tables below it. "Open" means: wrong in a compiler built from the newest source that was tried for that entry (`29cf07be9` to `bb908a550`), or the faulty source is unchanged. In a row with several entries some may be repaired; the last status of each entry counts. Commits after `bb908a550` were not reviewed, except `01832bc08`. All of them give no message to the user, unless the row says so.
 
 | Finding | What goes wrong |
 |---|---|
@@ -27,38 +27,26 @@ This list is newer than the tables below it. "Open" means: wrong in a compiler b
 | **P73**, **Q396** | the check of the Windows runtime without C (`1e10175fb`) shows only that a program that does nothing starts; that runtime also never frees memory blocks that another allocator made |
 | **S512** | since `610a46002` the taint check refuses a record update when a field has a recursive union type from another file; this stops three modules of the compiler itself |
 | **L96** | the Lean step of CI refuses one of the repo's own proof files (`macro_rules` is a forbidden word since `e7542e59d`) and stops before any proof is checked |
-| **P40** | the mise/asdf plugin refuses every correct installation, because it compares the last word of `zedc 0.9.0 (unknown)`; the wrong advice came from P39 of this audit |
 | **S259** to **S261** | the full checker refuses correct programs with `match`, `else` or closures, and does not check short arguments `f(a:)` |
 | **S268**, **S269** | `a*.push(v)` and `a*.set(k, v)` skip two checks that `a' = a.push(v)` has: a `taint(#secret)` value can leave the function without its label, and a number outside the declared element range is stored, which can crash a division that was accepted as safe; also in 0.9.0 |
 | **S270** | `with mustConsume(...)` is accepted and does nothing: a resource can be left open or closed twice; also in 0.9.0 |
 | **S308** to **S312** | units of measure give wrong numbers without a message: 2 km becomes 2 m in a call of an imported function, in a small function that calls another, in `p with { d = k }` and in arrays; `zedc run` and `zedc test` ignore units; differences of degF readings are wrong. Also in 0.9.0 |
-| **S320** | A function of the main module named like a C library function (`malloc`, `memcpy`, `getenv`, …) replaces it for the whole program: crash, endless run or wrong result, with no message |
-| **S321** | `IntervalSet(5)`, `IntervalSet(1, 7, 9)` and `zset(5)` are accepted and crash; `IntervalSet(1..=7).contains(2)` is false |
 | **D193**, **D194** | The editor rename changes a definition but not its method-form calls, or changes the `@ex` example and not the definition, and reports no error |
 | **S323** | `grad` and `jvp` confuse a module constant with a parameter or local of the same name and return a wrong number, for example 16 instead of 0.25; also in 0.9.0 |
-| **W21** | the generator of the API documentation takes every successful write for a failure and stops after `style.css`; the build script has deleted the old pages before |
 | **L84**, **L85** | two certificate checks of the full compiler answer "proved" for a changed function body (`a + b` to `a - b`) and for a forged value range in an unrelated function |
 | **B179** | the negative of -2^63 is treated as a small number: `-LIM[#lo] div 1000` gives 6504680288289816, right 9223372036854775; 0.9.0 is right |
 | **B209** (Critical) | an array, map or text in a field of a generic record (`struct Box(A) { v: A }`) is freed while in use, and `b.v[i]` reads the wrong memory: wrong numbers or a crash; also in 0.9.0. Still open at `69c9783ca`, although the message of `93a2b2151` names it |
-| **C114** | a map or set with atom keys does not find an atom that was bound by the last arm of a `match`: `CODE[e]` gives 0 and `contains` gives false; also in 0.9.0. A one-line repair is tested |
 | **S326** | in a loop that starts with `[]` or `Map()` without a type, elements have no type in the body: 1.5 is added as the integer 4609434218613702656, text as an address; also in 0.9.0 |
 | **S327** | `x is [int[0..=255]]` is true for every integer array, so the byte checks of the crypto modules do nothing; also in 0.9.0 |
 | **S328** | in a parameter default, `else _ -> d` replaces successful values too |
 | **Q154** | a text literal inside a tuple, record or nested array is not equal to the same text built at run time: map lookup, sets, `==` and `sort` are wrong. Affects RISC-V, and every target linked with LLD; by simulation also macOS and Windows. New since `755521c09` |
 | **S330**, **S331** | a unit conversion takes an integer out of its declared range (`int[0..=10]` holds 5000), so index checks and exhaustive `match` start from a false statement; `${..}` prints a wrong unit after `else`, for overloads and for temperature differences |
-| **C115**, **C116** | reducing a map whose values are all 1 (or `true`) now reduces the keys: `Map((6, 1), (8, 1)) >< (+)` gives 14 instead of 2, from the repair commit `755521c09`; an `IntervalSet` with a large bound calculated at run time answers wrongly and frees the bound |
 | **S336** to **S342** | seven ordinary forms let a secret out without an error: nested functions, functions passed by name, `((i, v)) -> v`, methods such as `byte_at(secret)` and `startsWith`, `partition`/`findAny`, and a `foldl` that needs three rounds |
 | **S362**, **S363** | After a typed `match` arm the next variable arm keeps the type already taken, so correct programs and three library modules are refused; `logWrite` returns 0 where its declared result is `#ok`, so `r is #ok` is false |
 | **C55** (addition), **B180**, **B183** | Three causes of slow programs with simple repairs: `f64(int)` takes about 600 instructions, `with` on two or more fields copies the record, and an array field that is bound to a name first is copied in part on each write. |
 | **C124**, **C125** | `><` over a tuple of texts and set operations on `Set(int \| Utf8String)` with a plain set crash or give wrong results. |
 | **C127** | `K = {a: 1, b: 4242}; K.b` gives 1: a field of a constant record without a written type is always read as the first field |
-| **C128** | `[p, 2, 3].map(5)`, or a lambda with the wrong parameters, is accepted and crashes or gives a random number |
-| **S394** | the range of a parameter is not checked for a call inside a record, set or map literal: division by zero, or a read outside an array, in an accepted program |
-| **B185** | a `#secret` parameter together with a local lambda that captures nothing can crash a correct program |
 | **S375** to **S385** | eleven more ordinary forms let a secret out without an error: labeled constants, functions used as values, overloads, imported structs, and every label except `#secret` |
-| **S397** | **every set literal is empty** with a compiler built from any commit since `cf799393f`: `Set(1, 2).len` is 0. The repair is one line |
-| **B184** | a value read back from the stack after a division by a constant can be the wrong register (new since `d4b089ddd`) |
-| **P41**, **P42** | the release script with `--mode bins` builds four programs that ignore their arguments; with `--target` for Windows or ARM it writes x86-64 Linux files under the foreign names |
 | **E255**, **E249**, **E250** | WebAssembly: calling a `@cryptosafe` function overwrites live data with zeros; eight integer functions and the comparison of tuples, structs and maps are wrong for big integers |
 | **S402**, **S404** | the repaired function cache can still mix up two compilers of equal size; the new check of C calls in dependencies can be passed in three ways |
 | **S407**, **S408** | `p.q = 3;` in a block is accepted and does nothing; the name of a type used as a value is the number 0, and calling it crashes |
@@ -66,45 +54,25 @@ This list is newer than the tables below it. "Open" means: wrong in a compiler b
 | **S411** | Since `5a5352421`, a program that passes a command-line argument to an ordinary function, or prints a value computed from one, is refused; 24 of 25 example programs in `zed/corpus` no longer compile. One comparison was changed and its older copy was not. |
 | **G154** | The Kintex-7 repair of `9da22daf5` does not pass the compiler's own check, so the full compiler cannot be rebuilt from this source with a current compiler. One line. |
 | **P48** | The WASI release build always stops, because its cross compiler has no entry file. In `release.yml` this one job blocks publishing for all targets. |
-| **C129** | A function name with several overloads, passed to `map` and similar methods, always means the overload declared first: crash or silently wrong numbers, depending on the order of the declarations. |
 | **S427**, **S428** | New secret leaks since `5a5352421`: generic functions, and local function names that are bound again. |
 | **S431**, **S432**, **S433** | Physical units after `40e43b63e`: most of the new conversion code is never called (2 km counts as 2 m); an `f64` from a generic function becomes 0; `min` and `max` of two units give a value in the wrong unit. |
 | **C130**, **C131**, **C132** | A C function declared `-> f64 \| #lost` returns a wrong number; `min`, `max`, `abs` and `if .. then .. else` in a `@cryptosafe` function are wrong for public integers above 64 bits, and the result can be freed memory. |
 | **W34**, **E313** | The authoring prompt that ships inside the compiler recommends `@dense [T]`, `[oct(T)]`, `@borrowed` and other forms that no compiler accepts; the new emitted code for dense arrays reads and writes behind the array for widths 1, 2, 4, 8, 16 and 32. |
 | **Z562**, **Z555**, **Z556** | Repairs that made things worse or stop half way: the energy check of the BRDF no longer sees an error in the specular part; the UART receiver is repaired only in the simulation model, not in the emitted hardware; two repaired FPGA modules are refused by the compiler. |
-| **B214** (Critical) | new since `c8d3be6b4`, the repair of B193: a tail-recursive function gives a wrong number without a message when a constant from 2^62 on reaches a parameter; `g(40, 6364136223846793005)` in a plain hash loop gives 617, right is 425 (B35 behind the new loop conversion) |
 | **B193** | Repaired at `c8d3be6b4` for plain calls; method calls, calls after `&&` or `\|\|` and mutual recursion still crash (B216). Before: a correct function that calls itself in tail position crashes with a stack overflow after 100,000 to 200,000 steps when it has more than six parameters or returns an array, an `f64` or a value with a failure atom. The design chapter promises constant stack space. |
-| **B197** | High, silent, caused by B76: a large integer in the first field of a record is read wrongly, or after it was freed, when another case of the same union holds an array |
-| **B199** | High, silent: a large integer in the first field of a union case is read as its internal reference |
 | **E352, E353, E354** | High, silent, WebAssembly only: large integers in maps are freed too early; `mod`, `div`, `bitAnd`, `bitOr`, `bitXor`, `shr` of large integers are wrong; `p with { a = f(p.a) }` destroys the old record |
 | **D441, D442** | High: two options of the command line do not do what the help says. `--proof-report=<path>` is refused by `zedc build` and `zedc emit-obj` since `ecdf3391f`, and `zedc build --zero-c-shim` ignores the option without a message. |
-| **E380, E389, E390, E393** | High, silent: the runtimes and the linker that are meant to replace the C runtime (Stages Z6, Z8, Z12) compute wrong numbers as soon as a value needs more than 62 bits, and the Stage Z8 linker makes wrong programs from valid objects. E382: the check "ready to delete the C shim" compares a list with itself. |
 | **D444, D445** | High, not yet used by the compiler: the new fast build cache treats two different texts as equal (a pair is found in 15 seconds), and its main file does not compile. |
-| **Q340, Q341, Q345** | High, in the Zed code that is meant to replace the C runtime: fractions overflow silently, changing one owner's complex number changes it for all owners, and the string machine code writes past its memory block. |
-| **C136** | High, silent: an ordinary integer between 6504680288289816576 and 6504680288306593791 that is computed while the program runs is taken for a large integer. Two different numbers are then equal, or a number in another variable changes. |
-| **T135** | High: the xz encoder of the library writes files that no other program can unpack (caused by B29). |
-| **G164** | Kintex-7: since `349c40be8` most designs with more than 32 nets at LUT inputs are refused, also for SystemVerilog and FASM output |
 | **S457** | argument labels on built-in methods are ignored: `"abcdef".slice(end: 3, start: 1)` is empty, `m.set(value: 5, key: 7)` stores 5 -> 7 |
-| **S472** | the compiler refuses its own source: `check` of all three entry points of the complete compiler stops with a parse error at the atom `#import` |
-| **Z598**, **Z597** | the quaternion and octonion library `zed/lib/math/div_algebra.zed` and the new packed kernels are refused by the compiler, so no program can import them |
 | **W40** | the grammar chapter and the authoring guide call two forms hard errors that every compiler accepts without a message |
-| **Q353** | the new file, process, network and thread functions meant to replace the C runtime work on a simulated computer; they open no file and start no process |
 | **Q359**, **Q360** | the runtime functions of Stage Z13, written to replace the C runtime, lose the content of a constant list on `push` and cut whole numbers to 64 bits without an error; only two scripts link them so far |
 | **S475** | since `f2154412f` every generic function that returns a parameter of type `T` is refused by the checker |
 | **S476** to **S479** | secrets still leave without a message: through a struct field of type `T`, a lambda given to a function-typed parameter, constants computed with `match`, blocks, loops or calls, and overloads |
 | **S483** | the time of `zedc check` grows exponentially with nested structs: ten levels take 6 to 9 seconds, eleven more than 16 |
-| **C137**, **C138** | `grad` and `jvp` use a module constant or a top-level function instead of the local one with the same name and return a wrong number without a message |
 | **S486** | functions of the main file are exported only as `zed$entry$<name>`; C and WebAssembly callers and eight scripts of the repository still use the plain name |
 | **S487** | valid `IntervalSet(..)` calls are refused when the element type is a named union |
-| **B207** | a stack in a record that is popped with `match st.xs.pop() { (rest, x) -> st with { xs = rest, .. } }` can use freed memory: wrong numbers or a crash; it makes a test file of the repository crash |
-| **E417**, **E421** | the driver `build_zero_c_shim_standalone_zed.py` reports success for programs that crash at the first list access or compute wrong large integers |
 | **T165** | eight of twelve new fuzz test suites are refused by the compiler built from the same sources, two more return a failure (B29), although their commit messages report them as passing |
-| **D482** | the escape pass gives an object that is stored in another object no memory, although its address is used later, and reports the result as verified (only tests import the pass) |
-| **E426** | `zedc build in.zed --json -o x.o` (also with `--strip` or `--opt`) writes a linked program into `x.o` instead of an object file |
-| **E425** | `check_full_source` and `compile_full_source` never return, because a helper function only calls itself (only tests call them) |
 | **D485** to **D490** | the stack placement pass of `0fd30d33a` plans leaks and wrong values, and its checker accepts them (only tests import the pass) |
-| **C145** | the repair of C136 covers only x86-64: on ARM64 and RISC-V 64 the sum `6504680288289816570 + 1 + 6` is still mistaken for a large integer, so `p == big` is true and both numbers print wrong |
-| **S518** | since `a12ba3681` an `else` handler for a failure atom with a payload (`f(x) else #bad(k) -> ...`) is refused; this refuses `interner.zed`, which almost every compiler module imports, and 170 non-test files contain the form |
 | **W51** and **W52** | the compiler offered as `zedc.wasm` gives wrong numbers without a message: `if c { 10 } else { 20 } * 5` gives 10, right 50; `1 + a div b else #divByZero -> 7` with b = 0 gives 8, right 7 |
 | **S523** | the full compiler for targets other than Linux passes a failure value into the called function: `k(h(n))` with `h` returning `#none` traps instead of returning `#none` |
 | **S535 to S537** | `@fuel(n)` can be avoided through a helper, a lambda or text interpolation, does not count loop passes, and leaks one block per call |
@@ -112,12 +80,10 @@ This list is newer than the tables below it. "Open" means: wrong in a compiler b
 | **B208** (Critical, addition) | a record inside a tuple returned by a call is read after it was freed when it is matched in a loop; no failure alternative is needed. Repaired at `93a2b2151` |
 | **D517** | the modules of the incremental cache do not compile since `150214ae5`, the commit that repairs them |
 | **Q443 to Q447** (High) | the runtime archive in Zed (`e8c20b504`) gives wrong results without an error: shifts above 63 bits, more than 127 big numbers, copied lists with big numbers, `slice` of non-ASCII text, standard input; only its build script uses it so far |
-| **B29** (Critical), new effect | with a compiler of `6c8ba63bb` the regular expression and glob libraries answer "no match" for `a+b`, `[ab]c` and `a*c`: in `(b with { xs = b.xs.push(v) }, b.xs.len)` the second part reads the changed record. Repaired at `93a2b2151`: a compiler of `69c9783ca` gives the right matches |
 | **S559** (High) | a tuple binding whose right side can fail, `(p, q) = a[i]` or `(a, b) = f(n)`, is accepted without a handler; the program ends with a segmentation fault |
 | **D538** (Critical), **D537** (High) | `zedc build --zero-c-shim` as of `d4115ccee`: the runtime files were in no release, and a program linked with them computes with 64-bit integers without a message and changes constant lists |
 | **Q455**, **Q456** to **Q461** | the replacement functions of `aa2301e46` for the C runtime crash or give other results: comparing, hashing, number texts, arithmetic, ranges; an atomic file write replaces a symbolic link by a world-readable file (tests and scripts only so far) |
 | **P77** | when one file cannot be replaced on Windows, `install.ps1` deletes old files that it has not saved yet and can delete the only saved copy (by reading) |
-| **G186** (High) | since `96ec6ec59` the PTX kernel for tiled matrix multiplication uses wrong addresses for all tile loads and stores (`eb_s` is bound twice); newer compilers refuse the module |
 | **S570**, **S571** (High) | functions declared inside a function are skipped by the range check and by the division check: an argument outside `int[1..=9]` or a divisor of 0 is accepted and the program crashes; a nested function that returns `#divByZero` crashes too |
 | **S574** (High) | an ambiguous call of two overloads is accepted, and the order of the declarations decides the result |
 | **L136** (High) | the proof for dense arrays no longer compiles since `ce958c3d8`, so its main theorem is unproved |
@@ -146,26 +112,29 @@ This list is newer than the tables below it. "Open" means: wrong in a compiler b
 | **Z707** (High) | `coreutils.yaml_block_parser` deletes every non-ASCII character from quoted strings, keys and JSON output without an error since `80ad99512` (`café` becomes `caf`; the keys `é` and `è` both become empty). |
 | **C147** (High) | A table defined by a rule (`t[k in a..<b] = …`) with texts, records or arrays as cells frees the cells after the first read: crash or wrong result. `zed/corpus/08` and `zed/corpus/12` crash because of it. |
 | **C148** (High) | `xs.group(…).map(g -> g.orderedValues)`, the usual way to turn groups into lists, frees the lists after the first read. |
+| **B257**, **B258** (High) | In an object with exported functions the compiler assumes that it sees every caller. A big integer or a list passed in from C or from another object is then compared or read as if its values were known, and the result is wrong. |
+| **Q499** (High) | `nested_fix` of the runtime written in Zed never reads the edges and returns the seeds. |
+| **C149** (Medium) | A method call in tail position calls an own function named like a built-in method (`endsWith`, `sum`, …), so the result changes without a message. New since `b6335c9e1`. |
+| **Q503** (High) | Sine, cosine and tangent of the Zed runtime are wrong for arguments above about 1e9 and exceed 1 without limit above 2^63. Programs linked with the C runtime are not affected. |
+| **Q511**, **Q514**, **Q515** (High as soon as used) | Zed runtime that replaces the C runtime: large integers are silently wrong once the memory block exceeds 16 MB, unboxed arrays lose the reference of a big integer, and freeing a packed `[f32]` array unmaps twice its size. |
+| **C150** (High) | `csqrt`, `clog` and `inv` return 0 for a complex value that arrives as a function parameter, a lambda parameter or a loop element. Still so at `bb908a550`. |
+| **S652**, **S654** (High) | Secret labels: a label inside a type argument of a generic struct is ignored, and a method called on a value that holds a secret can return the secret. Both are accepted without a message, still at `bb908a550`. |
+| **C152** (High) | `m::domain` on a map that is not empty never returns and takes memory until none is left. |
+| **S653** (High) | A generic struct that holds a labeled value can no longer be passed or returned, even with the right declared type (since `e0aad6bf7`). |
+| **S657** (High) | In a call of a function value with named arguments the secret check ignores the labels, so a secret goes to a public parameter and is printed. Still so at `bb908a550`. |
+| **L148** (High) | All Lean source scanners pass files that Lean accepts with `sorry` or with a false theorem. |
+| **Q519** to **Q522** (High as soon as used) | More functions of the Zed runtime: drop helpers free a wrong length, "is this an object" tests read memory at ordinary numbers, sorting compares lists and records by address, and Z-sets cannot be printed. No shipped program links them yet. |
+| **T427** (High) | The only program that shows Zed running on several cores fails with every compiler since `d3e26be69`, because it looks up a function by its old symbol name. |
 | **S244** | a type with both `#name` and `#name(T)`: a correct `match` crashes or takes the wrong arm; also in 0.9.0 |
 | **S245** | `emit-obj --verified-only` exchanges named arguments: `f(b: 1, a: 2)` computes a wrong result without a message |
 | **S246** to **S248** | the two checkers accept types they do not check: recursive types, `x <= 3`, `"r" \| "w"`, `A \ B` |
 | **S220** | `(a, b) = f()` on a union of two tuples of the same length reads the values with the wrong types: a memory address is printed, or the program crashes |
-| **S221** | `x is #tag(payload)` ignores the payload; 3,580 lines of the tests use this form and cannot notice a wrong payload |
 | **S222** | a top-level constant `Set(..)`, `Map(..)` or `Bytes(..)`, or a call of an unknown name, silently becomes 0 |
-| **B85** | comparisons with the values of `.codepoints` are decided with the value range of another array (a tested patch for this and for B29, B30, B39, B61, B62, B67, B73, B74, B197, B198, B200, B201, S133, S134, S139, S146 and S147 is in Appendix A) |
-| **B73** to **B77** | ordinary integer programs print wrong numbers because the compiler assumes a wrong value range: elements of `for`-built arrays, elements after `slice` or `++`, record fields used as a loop limit, `acc * 10 + (x - c)`; or because it reuses an array element that was overwritten (B75, wrong again in compilers of `69c9783ca` and `24d4cad28`). B75 is new since 0.9.0, the others are also in 0.9.0 |
-| **B78**, **B79**, **B80** | records of a union type merged after an `if` crash or give wrong numbers; loop counters lose their overflow check (new since 0.9.0); `xs.sum == ys.sum` is false for equal large sums |
-| **B67** | a read of element 0 or 2 of an `[f64]` array inside a loop that writes the array uses the old value; wrong result without a message |
-| **B24**, **B28**, **B34** | wrong integers: values above 2^31, combined masks, and large integers after a small `push` or `scan` |
-| **B29** | updating an array or a record changes the old one; repaired at `93a2b2151` for all programs tried |
-| **B30**, **B33**, **B35**, **B36** | wrong values or endless loops in loops with arrays or records; B30 also in code that keeps a stack of pairs |
-| **B38**, **B39**, **B40** | `fma` returns its first argument; division of a negative constant is one too small; some square roots read the wrong register |
 | **C61**, **E35**, **E40** | wrong integers and invalid files for WebAssembly |
 | **C64**, **C65** | missing length check in the runtime; exit codes above 125 or below 0 end as 0 |
 | **C67**, **C68**, **C86**, **C87** | sets, maps and groups give wrong contents for large integers, tuples, structs and atoms |
 | **C71** | `serializeBytes`, `parseBytes`, `parseText` do not encode or check anything |
 | **S95**, **S96**, **S98**, **S100**, **S112** | checks of the type checker that do not check |
-| **S133**, **S134** | named arguments are taken by position in inlined functions and in `grad` |
 | **S137**, **S140**, **S142**, **S146**, **S147** | `::nfc` does nothing; reductions of ranges and sets, small floats, slices with a range, `abs_diff` and `sign` of floats are wrong |
 | **S153** to **S156**, **C85** | values that pass through a type variable are changed, leaked, or crash the program; atoms are sorted by a hash |
 | **E34** | the shared compile cache can return code of another compiler |
@@ -178,28 +147,79 @@ This list is newer than the tables below it. "Open" means: wrong in a compiler b
 | **L76** | the Lean lock file now lists 1,085 files, but no program reads these lines; a weakened theorem still passes |
 | **T29** | the new CI job for the forgotten tests has no compiler and stops at its seventh script |
 | **L45**, **L32** | `@approx` limits are never checked; the Lean lock file misses changes to 211 theorem statements |
-| **C108** | `all`, `any`, `count`, `find` and others treat a condition that can fail as true for every element, also in correct programs that divide by a captured value; affects the released compiler |
 | **C101** to **C107** | function values, sets, maps, small structs and generic results that pass through a union type or a type variable crash, change, or are never freed |
 | **B59**, **B60**, **B208** | in loops: the length of a replaced array is still used (reads and writes outside the array); records are freed while in use (B208: already with one `match` on the result of a call that can fail) |
 | **C109**, **C110** | in loops: `x*.m(a)` gives another result than the documented `x' = x.m(a)`, also in the released compiler; a write to an outer loop's variable inside a nested `for` is lost without a message |
-| **E96** | code for ARM64 macOS and Windows adds the content of a leftover register to every product. The released 0.9.0 does the same. One constant is wrong |
-| **B61**, **B62** | the compiler works out a too narrow range for array elements; then comparisons give the wrong answer and large integers wrap without an error. Small correct programs are affected, also with the released compiler |
 | **C111** | `push` or `set` of a union member with a number, on an array that so far holds only members with text or arrays, crashes; affects the released compiler |
 | **S218**, **S195**, **S206**, **S207** | `check` and `build` accept without a message: values outside `u8`, `i32` and the other fixed-width types; two modules with one name (import order decides); wrong import hashes; C calls of a dependency without a grant |
 | **S211**, **S217**, **S203**, **S196** | `zedc test` gives wrong results for shadowed names and refuses every program with a method or with a type test in `if` |
 | **C92** to **C97** | `><`, `only(p)`, `findKey`, `delay`, `differentiate`, `whereMap`, `findMap` and `zset_insert` give wrong values or crash for some element types or ordinary integers |
 | **Z359** | ray marching through a signed distance octree misses solid objects: 298 of 300 rays aimed at the center of a sphere |
 | **Z375** | the shader pipeline cache returns the pipeline of a different shader when two hashes differ only in high bits |
-| **Z380** | the annealing placer for Kintex-7 never moves up to half of the cells |
 | **D145** | `zed/watchProbes` in the language server shows wrong values: named arguments are bound by position, escapes are not decoded |
 | **D160** | `lsp_rename_preview` accepts a new name that is already a parameter, and the result has a different meaning |
 | **D152**, **D153**, **D154** | structural search (hidden today by S204): `same_ast` ignores call arguments, many patterns always give "0 matches", and code inside interpolations, defaults and `@ex` is skipped |
 | **G94** to **G96** | `--target=kintex7`: every integer constant keeps only its lowest bit, so `x + 5` becomes `x + 1`; right shifts and mixed signed values are wrong too; the built-in equivalence check reports the circuits as proved |
-| **P38** | `flake.nix` cannot be evaluated since `abb490d6f` (by reading), so every documented Nix command fails |
 | **S374** | `@fuel(n)` has no effect in compiled programs; `@total @fuel(10) same(n) = same(n)` is accepted and never ends |
 | **G42**, **G85**, **G86** | `--target=kintex7` wrote a `.bit` file without the user's program. `e8a1b059f` repaired most of it, but `786a3b003` removed the result node again, so `f(a, b) = a` is built as `b`; the output of a DSP product is wired to operand A and still reported as proved |
-| **Z414** | since `e8a1b059f` the Llama loader refuses every GGUF file whose dimensions are in the order of the format |
 | **Z271** | thirteen Verilog emitters write modules that do nothing |
+
+### Repaired since they were listed
+
+The newest status of every entry in these rows says "repaired"; the entry names the commit and whether this was run or only read. Some have smaller open points, given in the entry. The text describes the fault as it was.
+
+| Finding | What went wrong |
+|---|---|
+| **P40** | the mise/asdf plugin refuses every correct installation, because it compares the last word of `zedc 0.9.0 (unknown)`; the wrong advice came from P39 of this audit |
+| **S320** | A function of the main module named like a C library function (`malloc`, `memcpy`, `getenv`, …) replaces it for the whole program: crash, endless run or wrong result, with no message |
+| **S321** | `IntervalSet(5)`, `IntervalSet(1, 7, 9)` and `zset(5)` are accepted and crash; `IntervalSet(1..=7).contains(2)` is false |
+| **W21** | the generator of the API documentation takes every successful write for a failure and stops after `style.css`; the build script has deleted the old pages before |
+| **C114** | a map or set with atom keys does not find an atom that was bound by the last arm of a `match`: `CODE[e]` gives 0 and `contains` gives false; also in 0.9.0. A one-line repair is tested |
+| **C115**, **C116** | reducing a map whose values are all 1 (or `true`) now reduces the keys: `Map((6, 1), (8, 1)) >< (+)` gives 14 instead of 2, from the repair commit `755521c09`; an `IntervalSet` with a large bound calculated at run time answers wrongly and frees the bound |
+| **C128** | `[p, 2, 3].map(5)`, or a lambda with the wrong parameters, is accepted and crashes or gives a random number |
+| **S394** | the range of a parameter is not checked for a call inside a record, set or map literal: division by zero, or a read outside an array, in an accepted program |
+| **B185** | a `#secret` parameter together with a local lambda that captures nothing can crash a correct program |
+| **S397** | **every set literal is empty** with a compiler built from any commit since `cf799393f`: `Set(1, 2).len` is 0. The repair is one line |
+| **B184** | a value read back from the stack after a division by a constant can be the wrong register (new since `d4b089ddd`) |
+| **P41**, **P42** | the release script with `--mode bins` builds four programs that ignore their arguments; with `--target` for Windows or ARM it writes x86-64 Linux files under the foreign names |
+| **C129** | A function name with several overloads, passed to `map` and similar methods, always means the overload declared first: crash or silently wrong numbers, depending on the order of the declarations. |
+| **B214** (Critical) | new since `c8d3be6b4`, the repair of B193: a tail-recursive function gives a wrong number without a message when a constant from 2^62 on reaches a parameter; `g(40, 6364136223846793005)` in a plain hash loop gives 617, right is 425 (B35 behind the new loop conversion) |
+| **B197** | High, silent, caused by B76: a large integer in the first field of a record is read wrongly, or after it was freed, when another case of the same union holds an array |
+| **B199** | High, silent: a large integer in the first field of a union case is read as its internal reference |
+| **E380, E389, E390, E393** | High, silent: the runtimes and the linker that are meant to replace the C runtime (Stages Z6, Z8, Z12) compute wrong numbers as soon as a value needs more than 62 bits, and the Stage Z8 linker makes wrong programs from valid objects. E382: the check "ready to delete the C shim" compares a list with itself. |
+| **Q340, Q341, Q345** | High, in the Zed code that is meant to replace the C runtime: fractions overflow silently, changing one owner's complex number changes it for all owners, and the string machine code writes past its memory block. |
+| **C136** | High, silent: an ordinary integer between 6504680288289816576 and 6504680288306593791 that is computed while the program runs is taken for a large integer. Two different numbers are then equal, or a number in another variable changes. |
+| **T135** | High: the xz encoder of the library writes files that no other program can unpack (caused by B29). |
+| **G164** | Kintex-7: since `349c40be8` most designs with more than 32 nets at LUT inputs are refused, also for SystemVerilog and FASM output |
+| **S472** | the compiler refuses its own source: `check` of all three entry points of the complete compiler stops with a parse error at the atom `#import` |
+| **Z598**, **Z597** | the quaternion and octonion library `zed/lib/math/div_algebra.zed` and the new packed kernels are refused by the compiler, so no program can import them |
+| **Q353** | the new file, process, network and thread functions meant to replace the C runtime work on a simulated computer; they open no file and start no process |
+| **C137**, **C138** | `grad` and `jvp` use a module constant or a top-level function instead of the local one with the same name and return a wrong number without a message |
+| **B207** | a stack in a record that is popped with `match st.xs.pop() { (rest, x) -> st with { xs = rest, .. } }` can use freed memory: wrong numbers or a crash; it makes a test file of the repository crash |
+| **E417**, **E421** | the driver `build_zero_c_shim_standalone_zed.py` reports success for programs that crash at the first list access or compute wrong large integers |
+| **D482** | the escape pass gives an object that is stored in another object no memory, although its address is used later, and reports the result as verified (only tests import the pass) |
+| **E426** | `zedc build in.zed --json -o x.o` (also with `--strip` or `--opt`) writes a linked program into `x.o` instead of an object file |
+| **E425** | `check_full_source` and `compile_full_source` never return, because a helper function only calls itself (only tests call them) |
+| **C145** | the repair of C136 covers only x86-64: on ARM64 and RISC-V 64 the sum `6504680288289816570 + 1 + 6` is still mistaken for a large integer, so `p == big` is true and both numbers print wrong |
+| **S518** | since `a12ba3681` an `else` handler for a failure atom with a payload (`f(x) else #bad(k) -> ...`) is refused; this refuses `interner.zed`, which almost every compiler module imports, and 170 non-test files contain the form |
+| **B29** (Critical), new effect | with a compiler of `6c8ba63bb` the regular expression and glob libraries answer "no match" for `a+b`, `[ab]c` and `a*c`: in `(b with { xs = b.xs.push(v) }, b.xs.len)` the second part reads the changed record. Repaired at `93a2b2151`: a compiler of `69c9783ca` gives the right matches |
+| **G186** (High) | since `96ec6ec59` the PTX kernel for tiled matrix multiplication uses wrong addresses for all tile loads and stores (`eb_s` is bound twice); newer compilers refuse the module |
+| **S221** | `x is #tag(payload)` ignores the payload; 3,580 lines of the tests use this form and cannot notice a wrong payload |
+| **B85** | comparisons with the values of `.codepoints` are decided with the value range of another array (a tested patch for this and for B29, B30, B39, B61, B62, B67, B73, B74, B197, B198, B200, B201, S133, S134, S139, S146 and S147 is in Appendix A) |
+| **B73** to **B77** | ordinary integer programs print wrong numbers because the compiler assumes a wrong value range: elements of `for`-built arrays, elements after `slice` or `++`, record fields used as a loop limit, `acc * 10 + (x - c)`; or because it reuses an array element that was overwritten (B75, wrong again in compilers of `69c9783ca` and `24d4cad28`). B75 is new since 0.9.0, the others are also in 0.9.0 |
+| **B78**, **B79**, **B80** | records of a union type merged after an `if` crash or give wrong numbers; loop counters lose their overflow check (new since 0.9.0); `xs.sum == ys.sum` is false for equal large sums |
+| **B67** | a read of element 0 or 2 of an `[f64]` array inside a loop that writes the array uses the old value; wrong result without a message |
+| **B24**, **B28**, **B34** | wrong integers: values above 2^31, combined masks, and large integers after a small `push` or `scan` |
+| **B29** | updating an array or a record changes the old one; repaired at `93a2b2151` for all programs tried |
+| **B30**, **B33**, **B35**, **B36** | wrong values or endless loops in loops with arrays or records; B30 also in code that keeps a stack of pairs |
+| **B38**, **B39**, **B40** | `fma` returns its first argument; division of a negative constant is one too small; some square roots read the wrong register |
+| **S133**, **S134** | named arguments are taken by position in inlined functions and in `grad` |
+| **C108** | `all`, `any`, `count`, `find` and others treat a condition that can fail as true for every element, also in correct programs that divide by a captured value; affects the released compiler |
+| **E96** | code for ARM64 macOS and Windows adds the content of a leftover register to every product. The released 0.9.0 does the same. One constant is wrong |
+| **B61**, **B62** | the compiler works out a too narrow range for array elements; then comparisons give the wrong answer and large integers wrap without an error. Small correct programs are affected, also with the released compiler |
+| **Z380** | the annealing placer for Kintex-7 never moves up to half of the cells |
+| **P38** | `flake.nix` cannot be evaluated since `abb490d6f` (by reading), so every documented Nix command fails |
+| **Z414** | since `e8a1b059f` the Llama loader refuses every GGUF file whose dimensions are in the order of the format |
 | **E55**, **E56**, **E62**, **E63**, **E66**, **E78** | Windows ARM64 prologue and unwind record, C worker stub, Apple ARM64 struct arguments, COFF relocation count: wrong output from modules that are not yet connected to a command (E66 is imported by the C call lowering) |
 
 ## Recheck of 78 serious findings between `de8f41851` and `d1e2d2089`
@@ -951,6 +971,20 @@ The repo has 13,700 tracked files, including 12,241 `.zed` files with 3.7 millio
 | Commits `b36db6020`, `43d667aae`, `54438049a`, `a729e63e2`; 117 library files (63 `coreutils`, 19 `graph`, 35 `fpga`; 47,273 lines) | read completely; none of the files is used by a shipped program. Compared by running with GNU tools, git, gawk, openssl, iverilog and Python models. About 45 of the files were read but not run |
 | Commits `0beb7d592`, `ef6f22c20`, `1bba2e44b`, `c86d2908f`, `420da9d4a`, `a62a84268`, `2cfb852e3`; 137 modules and 27 corpus programs (46,081 lines, version of `8d4b63981`) | read completely. Compared by running with Python models, PyYAML, `objdump`, `spirv-val`, `opt` and LLVM tools. 39 of the modules are refused by a compiler of `24d4cad28` and three do not finish `check` in 60 s; there the findings rest on reading, an older compiler or repaired copies |
 | Commits `a34048941`, `65d038e74`, `2c353d807`; 101 files of `zed/selfhost/codegen` (18,280 lines, version of `2c353d807`) | read completely. None is reached by a shipped program: 85 by no program with `main`, 16 by test or benchmark programs only. About 40 of them were read without a detailed comparison with the former Rust source; generated instructions were checked as text, not executed |
+| Exported functions and callers visible in one object: optimizer passes of `stage1_driver`, 504 exported functions of the Zed runtime at `95b0ea9ca` | which passes draw conclusions from the callers in the same object was read for all of them; 17 exported functions were run with 91 calls. B257, B258, B259 and B256 are the result. The runtime without C was built from `95b0ea9ca` and 157 of its functions compared with the C functions in 4,804 calls (78 equal, 23 different only for big integers). Not compared: the 29 functions for packed arrays (Q428, Q429) and 11 others. Not run in WebAssembly: B257 and B258 |
+| `778b6f392`, `7afe7989d`, `3fa0fec88`, `f296b18f1`, `5070835ca`, `95b0ea9ca`, `e796ca075`, `b6335c9e1` (every changed line), `bb908a550` (without the packed machine code) | W70 to T401. Faults were planted in the tests of `778b6f392` and `7afe7989d` only. The title of `e796ca075` names the range B29 to B85, but the patch has no repair for B31, B32, B38, B40 to B60, B63 to B66, B68 to B72, B79, B83 and B84. Not run: the new runtime of `bb908a550`; the WebAssembly program of C145 |
+| `9bcee6445`, `cd66a9a0b`, `3729a06dd`, `0ad10985e`, `9bb2f4f9c`, `d7b8f21c5`, `f8f807a4f`, `b2cc9692d`, `196eb7609`, `bc3892b8c`, `ed4c1ed37`, `8d4b63981`, `411e18ae7`, `b26ddca82`, `716de488b`, `e3374490f`, `ba91e0ee9` (without two test files), `d7519bcee`, `72b16aed3`, `a34048941`, `65d038e74`, `2c353d807` (every changed line); machine code of `s1_int_pow` and of the Stage Z17 start object | B260 to T406. `3fa0fec88` was read in outline only. No faults were planted in the test of `716de488b`. Six test files did not finish building within 60 seconds |
+| `e3374490f`, `ba91e0ee9`, `716de488b` (every changed line) | Q507 to T412. The parts of the test of `716de488b` for S464 to S467 never finished within the time limit, so those statuses are by reading. `72b16aed3` and `d7519bcee` are covered by the row for `9bcee6445` and following commits |
+| 77 test files under `zed/selfhost` and `zed/backend` whose names appear in no script (all lines), and 27 open suspicions of earlier rounds | E580 to T415. With a compiler of `b26ddca82` 22 files pass, 1 fails, 34 are refused and 20 take over 60 seconds. Not read: eight statement walks (`contract_calls_inv`, `contract_lower`, `mut_while_aux`, `extract_opaque`, `cover_inv`, `cover_eval`, `matcher_core`, `block_plan`) |
+| `e65e0513a`, `6088bd354`, `d67a2e853`, `48d19ed69`, `16a7e1099`, `39ab64d2a`, `317bf6876`, `87bda5db8`, `6f73a0d93`, `76e4d9dc6`, `f02e6f195`, `ccabaab01`, `95b54d6d6`, `1de8b4982`, `0ecc001b3`, `82dde7ef9` (every changed line); 15 of 42 optimizer files in `zed/selfhost/stage1_driver` that no shipped program reaches | N60 to B262. 25 of the 42 files are not read and 2 only in part (`ir_opt_v11_pgo_inline_sr` and its helpers). The packaging script was not run as a whole |
+| Secret labels: S475 to S483, S627 to S631, S427, S411, S336, S380 run again, and 2,200 generated programs with labels; 175 generated programs without labels | S652 to S656. Of the programs with labels 8 were accepted although a secret can arrive, and 43 were refused although none can. Of the programs without labels 84 were right, 9 wrong and 82 refused; the refusals were counted by message, not checked one by one, and seven crashing programs are not explained yet. Imports and programs with two different labels are not covered |
+| `f5ef24f3e`, `8d4b63981`, `411e18ae7`, `b26ddca82` (every changed line); all places that read an array length as `load_i64(x, 0)`; 1,500 random loop programs and 28 ordinary programs | L148 to T426. Every wrong result of the random programs comes from B67 or B75, which `e796ca075` repairs. Six planted faults for L132 have no result (time limit) |
+| `dbaeb976b`, `504cf07e9`, `c9e53eec2`, `7cd3698c1` (every changed line); 11 files of the evaluator (`zed/selfhost/zedc_full/ws_eval_*.zed`) | T427 to G202. 127 of 138 further files of `zedc_full` are not read. Not run: the barrier, ROCm, Metal and Vulkan texts of `pipeline.zed` with rates other than 1 |
+| `5ec3ed9b7`, `13afdc11f`, `4a5038c65` (every changed line); `zed/selfhost/stage1_driver/import_scan.zed` | T435 to D613. The import scanners were compared on 15,685 files. No faults were planted. `e23838f8e`, `be004c278` and 178 files of `zed/selfhost/check` are not read |
+| Derivative rules (`zed/selfhost/zir/ad_jvp`, `ad_vjp`) and optimizer laws (`zed/selfhost/opt/laws`) compared by running: 3,486 random programs with 45,224 derivatives, laws 1 to 24 and 26 to 28 | E586 to E589. Not run: law 25, carrier fusion, cross-function fusion (B141, D209, D300), reverse mode with checkpoints |
+| The eight modules that keep 449 test files from compiling: 1,230 of 1,338 refused test files compiled again after repairs | E590, T437 to T439. 108 files were not compiled, and about 18 failing tests have no known cause; they are listed after T439 |
+| `95b0ea9ca`, `b6335c9e1`, `01832bc08` (every changed line), `e796ca075` (compared with Appendix A), `bb908a550` (runtime objects); 109 programs from older entries run again | statuses only. 698 statements about which programs reach a faulty module were compared with the import lines: 9 were wrong and are corrected, about 65 still need a search for callers |
+| `2a0921633`, `9bcbae193` and all later commits | not read yet |
 | everything else | not read yet |
 
 ### How the compiler findings were tested
@@ -1121,6 +1155,8 @@ returns 0. The installed compiler reports `E_UNHANDLED_FAILURE`.
 *Status at `1050737f0`:* open for a handler after a larger expression, confirmed by running with the compiler from `400bf8a64`: `1 + a div b else #divByZero -> 7`, `a div b * 2 else ..`, `a div b div 2 else ..` and `(100 + (a div b)) else ..` with b = 0 are accepted, and the program stops with signal 4; right is 7. The plain form gives 7.
 
 *Status at `400bf8a64`:* open; one or more test files fail for each.
+
+*Status:* open at `24d4cad28`, confirmed by running. `f(a: int, b: int) -> int = 1 + a div b else #divByZero -> 7` with `f(5, 0)` still stops with signal 4 in the native compiler, also with `mod` and with parentheses; `a div b else #divByZero -> 7` gives 7.
 
 **S6. High, confirmed by running. Correct programs are rejected.**
 Each cause below was reduced to a small program that stage1 rejects. The installed compiler accepts all of them. They stop
@@ -2322,6 +2358,8 @@ I wrote the range into that line in a copy (`initial .diff: int[0..=4294967295] 
 
 *Status at `400bf8a64`:* open; 32 files.
 
+*Correction:* the secure random generator of the library is refused for another reason than the one in this entry, see S651.
+
 **S35. Low, confirmed by timing. The `@cryptosafe` range check takes exponential time in nested `match`.**
 `match a { 0 -> match a { 0 -> .., _ -> x }, _ -> x }` takes 0.02 s at 18 levels, 0.09 s at 20, 0.34 s at 22 and 1.38 s at 24. By reading, `eval_cs_compound_iv`
 in `static_crypto_iv.zed` evaluates the first arm before the loop and again inside it.
@@ -2720,6 +2758,8 @@ The 5 comes from the top bits of the big-integer handle. The same constants in `
 **Status at `82e78518`, confirmed by running.** Three of the reported forms are now refused with a clear error. Four are still
 accepted, and `check` prints nothing, although `2f5a46d4` adds the warnings `W_AMBIGUOUS_NEWLINE_CONTINUATION` and
 `W_REDUNDANT_BLOCK_RETURN`. *Fix:* print the collected warnings in `check` and `build` (the same gap as S18 and C44).
+
+*Status:* open at `b26ddca82`, confirmed by running. After `if c { return 1; }` a next line that starts with `(`, `[` or `-` still continues the `if`; the messages ("call target is not a function value", "indexing requires tuple, array, or bytes receiver", "expected ], found ,") do not name the missing `;`.
 
 **S47. High, confirmed by running. `IntervalSet([...])` with a list that mixes ranges and plain integers has the wrong contents.**
 The same wrong result comes from every stage1 compiler tried, from `820df3bb` to `26c1b4b2`, so the fault is old.
@@ -4386,6 +4426,8 @@ Text, structs with a text field, tuples and integers up to 2^70 gave right value
 
 *Status at `d801409be`:* open; wrong by running.
 
+*Status:* open at `bb908a550`, confirmed by running. Two more silent forms with the correct function `id(x: T) -> T = x`. (1) `id("abc").byte_len` is 0, right is 3; also after `d: Utf8String = id("abc")`. `id("abc").len` and `d == "abc"` are right. Cause by reading: an unknown name on a value of type `#any` reads field 0 (last branch of `try_lower_any_field`, `zed/selfhost/stage1_driver/lower_builtins_ext.zed:196-200`), and `byte_len` is not among the known names. (2) `t: (int, int) = if s > 0 { id((5, 3)) } else { (5, 3) }; t[0]` prints an address that changes from run to run, right is 5; without the `if` the result is right. Cause by reading: `unify_val_branch` (`zed/selfhost/stage1_driver/lower_ctrl_shape.zed:95-99`) joins an `#any` branch and a tuple branch to `#boxed` with the tuple's type, and `val_needs_shape_coerce` (`:199-221`) then reports that the `#any` word needs no conversion. Fix besides the one of the entry: add `byte_len` to the known names and refuse unknown names; convert, or refuse, an `#any` branch joined with a tuple.
+
 **S99. Low, confirmed by running. Type variables with a digit are refused, and a type may be declared with the name of a type variable.** `stage1_driver/s1_type_res.zed:135-137` takes only names of one byte as type variables.
 *Failure:* `f(n: T1) -> T1 = n;` gives "unknown parameter type `T1`"; `type T = #a | #b;` is accepted. Right: the rule is `[A-Z][0-9]*`, and no type may take such a name (design 04/03-checking-and-narrowing.md, section 1.4, point 2).
 *Fix:* one function `is_type_var_name` that implements the rule; use it here and to refuse declarations with such a name.
@@ -4397,6 +4439,12 @@ Text, structs with a text field, tuples and integers up to 2^70 gave right value
 *Status at `400bf8a64`:* open, by running with `400bf8a64`.
 
 *Status:* open, confirmed by running compilers built from `6c8ba63bb`, `69c9783ca` and `24d4cad28`, and wider than the entry says: the type definition alone is enough, no expression of the type is needed. `struct E { k: V, v: V }` with `type V = #nil | #a([V]) | #b([V]) | #m([E]);` and `main() -> int = 1;` does not finish `check` in 40 s. Without `#b([V])` it needs 1.8 s, and with a third field `w: V` in place of `#b([V])` 27 s; a compiler from before the change needs 0.01 s for each. More than 80% of the time is spent in `facet_all_taint_sc_d` and `struct_all_taint_sc` (`static_taint_scan`), called for every struct from `expand_struct_ff_d16`. Besides the files in the entry, `zed/lib/codec/cbor_canonical_helpers.zed`, `zed/lib/codec/msgpack_strict_helpers.zed` and `zed/lib/parse/yaml_subset_helpers.zed` do not finish `check` in 60 s, so no program can import them.
+
+*Status:* open at `716de488b`, confirmed by running with the compiler of `b26ddca82`. Five lines are enough: `struct P { d: int, e: K }`, `type K = #c(n: int) | #t(i: K) | #u(es: [K]) | #w(bs: [P]);`, `main() -> int = 0;`: stopped after 11 s of processor time without a result; without `#t` and `#u` 7 ms. `KeyExpr` and `PieceBranch` in `zed/selfhost/domains/injective/types.zed` have this form, so `check` did not end within the time limit for most of `zed/selfhost/check/order`, for example `ast_walk.zed`, `propagate.zed` and `field_alg_a.zed`.
+
+*Status:* open at `69c9783ca`, confirmed by running: same file.
+
+*Status:* open at `b26ddca82`, confirmed by running: `zed/selfhost/zir/facts.zed` gives no result in 40 s; an older compiler without the newer checks needs 6.1 s. At `24d4cad28`, 84% of the time is in `facet_all_taint_sc_d` (`zed/selfhost/stage1_driver/static_taint_scan.zed:41-104`).
 
 **S101. Medium, confirmed by running. `local` on a struct field has no effect: other modules can read, set and match the field.** Both checkers. No code in `zed/selfhost/stage1_driver` or `zed/selfhost/check` reads the flag on a field (searched for `is_local`, `local_field`).
 *Failure:* module `g13lib` has `struct PS { local cents: int, pub_: int }` and `mk(n: int) -> PS`. In another module `mk(4).cents`, `PS(cents: 1, pub_: 2)`, `mk(3) with { cents = 9 }`, `match mk(3) { PS(cents: c, pub_: _) -> c }` and `{cents: c} = mk(3)` are all accepted by stage1; the full checker accepts the first two (it refuses the others for unrelated reasons). Right: all refused (design 04-type-system-and-verification/01-set-theoretic-types.md, section on structs, point 4). The library and the compiler mark about 20 fields as `local`, so they rely on a protection that does not exist. Private functions, constants, structs and types are refused correctly (8 cases).
@@ -4420,6 +4468,8 @@ Text, structs with a text field, tuples and integers up to 2^70 gave right value
 *Status at `d4b089ddd`, by running:* open ((a) a different number in each run, (b) 2).
 
 *Status:* open at `69c9783ca`, and also wrong when the index is valid: `K2 = [7, 8, 9].map((q) -> q + 1)[0]; main() -> int = K2;` compiles and returns an arbitrary number (exit code 80 instead of 8). With `K2: int` it is refused with `E_UNHANDLED_FAILURE`, and the handled form `.. [0] else #outOfBounds -> 0` is refused with "unsupported top-level constant initializer", so this constant cannot be written at all. Confirmed by running.
+
+*Status:* open at `b26ddca82`, confirmed by running. Some accepted programs above print an address for this reason.
 
 **S104. Medium, confirmed by running. The declared type or range of a constant is checked only where the constant is used.** Stage1.
 *Failure:* `A: int[0..=9] = 10;`, `A: Utf8String = 5;`, `A: int = 1.5;` and `struct R { a: int[0..=9] } A = R(a: 10); "${A.a}"` (prints 10) are accepted by `check`. Right: refused at the declaration, as the full checker does and as stage1 does for local variables. A library module with such a constant passes its own check, and the error appears in the program that imports it. `A: f64 = 1;` is refused only at a use, with a message about the use.
@@ -4626,6 +4676,8 @@ The Wasm output has the same float fault. Accepted without a message, also by th
 
 *Status at `400bf8a64`, by running:* see B209 for a further effect: arrays, maps and texts in generic fields are freed too early.
 
+*Status:* open at `bb908a550`, confirmed by running. The same `if` fault with a generic struct: with `struct Box { v: T, k: int }`, `t = if s > 0 { Box(v: (s, "xyz"), k: p).v } else { (s, "xyz") }; t[0]` ends in a segmentation fault, and with `(s, 2)` and `(s, 3)` it prints an address; right is `s`. Also a silent wrong number: with `struct Rec { x: int, y: int }`, `unb(b: Box(T)) -> T = b.v` and `p` = 5, `h = ({1 -> unb(Box(v: Rec(x: p, y: 1), k: p)), 2 -> unb(Box(v: Rec(x: 1, y: 1), k: 1))})[s] else #notFound -> unb(Box(v: Rec(x: 2, y: 1), k: p)); h.x` gives 1 for `s` = 1, right is 5. The map is right with plain `Rec` values and with `id(Rec(..))`. The cause of the map form is not known.
+
 **S120. High, confirmed by running. Wasm: a program that uses `m.args` twice stops with a trap or computes with overwritten data.** `zed/selfhost/stage1_driver/wasm_rt_embed_io.zed`, `emit_main_args_rt`: `s1_main_args_get` loads the array from the box and returns it without raising its count. The compiled code drops the result after each use. The native function (`rt_shim.c:19263`) calls `s1_rc_dup` first. After the first use the block is free, the next allocation takes it, and the second drop frees a live value. By reading, `s1_main_stdin_get` in the same function has the same fault.
 *Failure:* `mk(n: int) -> [int] { for i in 0..<n { i + 40 } }` with `xs = mk(m.args.len + 2); ys = mk(m.args.len + 2); zs = mk(m.args.len + 2);` and the result `xs[0] + ys.len + zs.len - 39`: Wasm 89, native 7 (right: 40 + 3 + 3 - 39 = 7). `x = "a${m.args.len}"; y = "b${m.args.len}"; if x == "a1" && y == "b1" { 7 } else { 8 }`: Wasm trap `unreachable`, native 7.
 *Fix:* call the count-raising function on the loaded word in both getters, as the native code does. Add a test that runs the module with `wasmtime` and compares it with the native result.
@@ -4718,6 +4770,8 @@ A `float` argument 1.5 arrives in C as 0.
 
 *Addition, by running with compilers of `29cf07be9`, `72bf7579e`, `6ddb1a939`, `5a5352421` and `b26ddca82`:* open. The same message comes for the result of every generic function: with `id(x: T) -> T = x;` the texts `"${id(5)}"`, `x = id(5); "${x}"` and even `x: int = id(5); "${x}"` are refused with "cannot interpolate `_`". `x = id(5) + 1; "${x}"` works.
 
+*Status:* open at `b26ddca82`, confirmed by running.
+
 **S131. High, confirmed by running. Unit names with non-ASCII letters keep their closing quote, so valid programs are refused.** zed/selfhost/stage1_driver/static_units.zed:378 (`unit_extract_ast_text`: `raw.slice(1, raw.byte_len - 1)`), same at :179. The quoted text is cut with a byte length; for each extra byte the cut runs past the end, so the closing `"` stays in the unit.
 *Failure:* `f(a: f64 with unit("Ω"), b: f64 with unit("s")) -> f64 with unit("Ω/s") = a / b;` gives `E_UNIT_MISMATCH: return unit `Ω"/s` != `Ω/s``. Same for `"μm/s"`, `"Ω*A"`, `"Ω^2"`; `a.to("kΩ")` from `"Ω"` and `.to("μm")` from `"m"` give `E_UNIT_CONVERSION_REJECTED`. The same programs with ASCII names are accepted (control). Seen with the shipped compiler.
 *Fix:* `raw.byte_slice(1, raw.byte_len - 1)` or `raw.slice(1, raw.len() - 1)` at both lines, and the same edit in the seven places with the same pattern listed below the table; add tests with `Ω` and `μm`.
@@ -4746,6 +4800,8 @@ local u1(x: int) -> int = gg(r: x, q: 2, p: 1);
 
 *Status at `d801409be`:* open; wrong by running; the fix in Appendix A is not in the main branch.
 
+*Status:* repaired at `bb908a550`, confirmed by running: gives `50 50 123`; at `b26ddca82` it gave `20 20 321`.
+
 **S134. High, confirmed by running (compilers of `29cf07be9` and `fbf6c01ab`). `grad`, `diff`, `jvp`, `vjp` and `hvp` ignore the names of named arguments in the differentiated function.** zed/selfhost/stage1_driver/lower_ad_sym_diff.zed:134-157 (`lift_inline_fn`) binds `df.params[i]` to `arg_at(args, i)`.
 *Failure:* `local g2(a: f64, b: f64) -> f64 = a * a * b; local lab(x: f64) -> f64 = g2(b: x, a: 5.0);` `grad(lab, 2.0)` gives 20; the function is 25 x, so the right result is 25. No message.
 *Fix:* map each argument to its parameter with the same `plan_call_arg_slots`, and refuse with `E_AD_UNSUPPORTED` when a label is unknown or an argument is missing. One function that returns the arguments of a call in parameter order, used by the general call path, `eval_call` and `lift_inline_fn`, would prevent a third copy of this fault.
@@ -4753,6 +4809,8 @@ local u1(x: int) -> int = gg(r: x, q: 2, p: 1);
 **Fix tested, it works** (built into a private copy of the compiler; the patch is in Appendix A). All programs of the entry give the right value.
 
 *Status at `d801409be`:* open; wrong by running.
+
+*Status:* repaired at `bb908a550`, confirmed by running: gives 25; at `b26ddca82` it gave 20.
 
 **S135. Medium, confirmed by running. `grad` returns a number at a kink, where the design requires `#notDifferentiable`.** `zed/selfhost/stage1_driver/lower_ad_sym_memo.zed` (`diff_call1_m`, case `abs`, and the `#sIf` case). The derivative of `abs(u)` is built as "if 0 > u then -du else du", and the derivative of an `if` is the derivative of the branch taken. Neither looks at whether the two compared values are equal.
 *Failure:* `grad(f, 1.0)` for `f(x) = if x > 1.0 then x * x else x` returns 1. With `>=` in place of `>`, which is the same function, it returns 2. `grad(abs, 0.0)` returns 1. `design/04-type-system-and-verification/05-numerics-and-approx.md:434` says that at a kink or tie the derivative returns `#notDifferentiable(at: site)` "rather than silently picking an arbitrary one-sided subgradient", and `zed/tests/ad_calculus/kinks_not_differentiable.zed` expects that for `grad(abs, 0.0)`.
@@ -4774,6 +4832,8 @@ local u1(x: int) -> int = gg(r: x, q: 2, p: 1);
 
 *Status at `d801409be`:* open; wrong by running.
 
+*Status:* open at `bb908a550`, confirmed by running: gives `false false 2`, right is `true true 1`. Not touched by `e796ca075`, although its message names a range that includes this entry.
+
 **S138. Low, confirmed by running. The integral of `c / u^k` is written but no program can reach it, so `1/x^2` has "no closed form".** `zed/selfhost/stage1_driver/lower_ad_sym_int.zed:266-283` handles a constant divided by a power of a linear function, but only when the divisor is an `#sPow` node. For f64, `pow(x, 2)` is refused by the type checker, `pow(x, 2.0)` by the differentiator (S136), and `x * x` stays a product.
 *Failure:* `integral(g, 2.0, 1.0)` with `g(x) = 1.0 / (x * x)` stops with `E_INTEGRAL_NO_CLOSED_FORM: #noClosedForm`; the right function is -1/x. The same for `1.0 / ((x + 1.0) * (x + 1.0))`. `1.0 / x` works. There is no wrong value, only a refusal with an untrue reason.
 *Fix:* before the match, turn a product of k equal factors in the divisor into `#sPow(base, k)`; and accept constant f64 exponents that are whole numbers.
@@ -4794,6 +4854,8 @@ local u1(x: int) -> int = gg(r: x, q: 2, p: 1);
 
 *Status at `48e5531fe`:* open, confirmed by running: `17 mod -2^64` gives 17, `-2^70 mod -2^64` gives 0; right `#divByZero`.
 
+*Status:* repaired at `bb908a550`, confirmed by running: gives `77 77`; at `b26ddca82` it gave `7 -100000000000000000007`.
+
 **S140. High, confirmed by running. A reduction over a range or a set gives a wrong value without a message.** `zed/selfhost/stage1_driver/rt_shim.c:15215` (`s1_coll_reduce`), `lower_surface_ext.zed:207` (`step_bin_reduce`).
 
 | Program (with `else #empty -> ..`) | Result | Right |
@@ -4811,6 +4873,8 @@ Arrays, map values and `for .. { }` results are right. A range is stored as the 
 
 *Status at `d801409be`:* repaired (`755521c09`); by running with the older source plus private repairs and the current runtime; at `cf799393f` the same programs still end with signal 6 (the compiler of `cf799393f` has B26 and B30 open; that this is the cause is inferred).
 
+*Status:* repaired at `bb908a550`, confirmed by running: a reduction over a range and one over a set are right. They were right at `b26ddca82` already.
+
 **S141. High, confirmed by running. `@compensated xs >< (+)` and `@exact xs >< (+)` are plain sums.**
 *Failure:* `[1.0e16, 1.0, -1.0e16, 1.0]` with `@compensated` gives 1; right is 2. `[1.0e308, 1.0e-308, -1.0e308, 1.0e-308]` with `@exact` gives 1e-308; right is 2e-308. The form in `docs/ZED_STYLE_GUIDE.md:166-168`, `xs >< (+) compensated`, is a parse error.
 *Fix:* add a Neumaier sum and an exact sum to the runtime and call them for these policies. Until then refuse the policy names. Correct either the guide or the parser.
@@ -4823,6 +4887,8 @@ Arrays, map values and `for .. { }` results are right. A range is stored as the 
 
 *Status at `d801409be`:* open; by running 4.6e18 instead of 2, although the message of `755521c09` names it.
 
+*Status:* open at `bb908a550`, confirmed by running: `f64(x)` of a small float gives 4.612586738352862e18, right is 2; a comparison gives false, right is true. Not touched by `e796ca075`, although its message names a range that includes this entry.
+
 **S143. High, confirmed by running. `loop::len` and `loop::frames` are the constant 0.** `zed/selfhost/stage1_driver/lower_agg.zed:234`. `design/04-type-system-and-verification/04-facets-units-and-security.md:279` says they are lowered end to end.
 *Failure:* a named loop with two rounds has `::len` 0 (right 2) and `::frames[1]` 0 (right 71). A Fibonacci function that uses the last frames gives 1 for 5 (right 8). With the strict runtime there is also an invalid pointer.
 *Fix:* refuse both facets with an error until they are lowered. Then: count the rounds for `len`; collect the frames in an array, or a ring of `k` entries with `bound(k)`.
@@ -4834,16 +4900,22 @@ Tests that show it: `loops_gen/frames_lookback.zed` (4 functions, 17 rows).
 
 *Status:* open at `24d4cad28`, confirmed by running: `run::frames` in `zed/corpus/15-spreadsheet.zed` is empty, so the program prints nothing.
 
+*Status:* open at `bb908a550`, confirmed by running: gives 0, right is 2. Not touched by `e796ca075`, although its message names a range that includes this entry.
+
 **S144. High, confirmed by running. A derivative does not convert the unit of its argument, and `x::units` is empty.**
 *Failure:* for a position in meters over seconds, `derivative(pos, 3000.0 with units("ms"))` gives 30000; right is 30 (`05-numerics-and-approx.md:452` has this example). `v::units` gives "" instead of "m/s".
 *Fix:* carry the unit in the static type through `derivative`, convert the argument at the call, and lower `::units` to a constant text.
 
 *Status at `d801409be`:* open; by running, one of two forms wrong (30000 instead of 30).
 
+*Status:* open at `bb908a550`, confirmed by running: one program gives 30000, right is 30; a second form is right. Not touched by `e796ca075`, although its message names a range that includes this entry.
+
 **S145. High, confirmed by running. Library names that the compiler knows but does not implement crash the program.** `lower_builtins_table.zed:57` (`is_ad_or_misc_builtin_name`). `netTcpListen`, `runProc`, `readDir` and `cholesky` compile without a message and end in a segmentation fault. In `lower_ad_ext.zed` every name without a case is passed to `s1_ad_eval_rc`, which calls its first argument as a function; for `runProc("ls", ..)` this is the length of the text. A script finds 18 such names: `netTcpConnect`, `netUdpBind`, `readStdinBytes` (gives an empty result), `solve`, `nnf`, `anf`, `dnf`, `cnf`, `collect`, `nf4`, and five small float names are the others.
 *Fix:* end `lower_ad_symbolic_ext` with an error for every name that is not on its own list.
 
 *Status at `d801409be`:* open; wrong by running.
+
+*Status:* open at `bb908a550`, confirmed by running: two programs that use a library name that is not implemented still compile and print `a`; a refusal is right. Not touched by `e796ca075`, although its message names a range that includes this entry.
 
 **S146. High, confirmed by running (`29cf07be9`, `6c3f3d7e2`; source unchanged at `c0c2fccb6`). A slice with a range is one element too short.** `zed/selfhost/stage1_driver/lower_rt_str.zed:260-282` (`lower_str_slice_cp`); arrays have the same fault. A stored range has an inclusive end (`0..<5` is stored as 0, 4). The code passes both stored numbers to `s1_str_slice_cp(ptr, lo, hi)`, whose `hi` is exclusive.
 *Failure:* `"abcdefgh".sliceCodePoints(1..<3)` gives "b" (right "bc"); `(1..=3)` gives "bc" (right "bcd"); `(0..=0)` gives "" (right "a"); `[10, 11, 12, 13, 14, 15].slice(1..<4)` gives [11, 12] (right [11, 12, 13]). The forms with two arguments are right. The right values follow from the meaning of `..<` and `..=`, and from the test tables.
@@ -4855,6 +4927,8 @@ Tests that show it: `loops_gen/frames_lookback.zed` (4 functions, 17 rows).
 
 *Status:* open at `24d4cad28`, confirmed by running: `rows.slice(1..<1 + n)` (`zed/corpus/06`) and `sliceCodePoints(a..<b)` (`zed/corpus/11`) give one element too few.
 
+*Status:* repaired at `bb908a550`, confirmed by running: both programs are right, `bc` and `3 13`; at `b26ddca82` they gave `b` and `2 0`.
+
 **S147. High, confirmed by running (compilers of `29cf07be9` and `6c3f3d7e2`). `abs_diff` and `sign` treat an `f64` as an integer.** `zed/selfhost/stage1_driver/lower_builtins_table.zed:252, 259`: both have the result type `int` and call the integer function with the bit pattern of the float.
 *Failure:* `"${abs_diff(3.5, 1.0)}"` prints 7881299347898368 (right 2.5); `abs_diff(-0.0, 0.0)` prints 9223372036854775808 (right 0); `sign(0.0 / 0.0)` prints 1. When the result is used as `f64` the program is refused with "expected `f64`, got `int`".
 *Fix:* select a float version by the argument type, as for `abs` and `min`; until then refuse a float argument. Tests that need it: `part20_lib_prelude_adversarial_audit_test.zed:24`, `part16_waves_o8_o17_audit_test.zed`. The tests are right.
@@ -4862,6 +4936,8 @@ Tests that show it: `loops_gen/frames_lookback.zed` (4 functions, 17 rows).
 **Fix tested, it works** (built into a private copy of the compiler; the patch is in Appendix A). All programs of the entry give the right value.
 
 *Status at `d801409be`:* open; wrong by running.
+
+*Status:* repaired at `bb908a550`, confirmed by running: gives 2.5; at `b26ddca82` it gave 7881299347898368.
 
 **S148. High, confirmed by running (compilers of `29cf07be9` and `6c3f3d7e2`). A constant that is defined by itself makes the program run forever.**
 *Failure:* `rec_fn(n: int) -> int = if n <= 0 { REC } else { rec_fn(n - 1) + 1 }; REC: int = rec_fn(0);` is accepted by `check`; the program that prints `REC` did not end in 60 s. The fixture `zed/tests/diagnostics/reject/stage_cycle.zed` requires E_STAGE_CYCLE.
@@ -4999,6 +5075,10 @@ The unmodified compiler of `6c3f3d7e2` refuses 146 of the 148 with the same mess
 *Status at `400bf8a64`:* open; 233 files stop there first (`zed/selfhost/num/int/bigint.zed:84` alone 125).
 
 *Status:* open at `b36db6020`, confirmed by running `check` with the compiler built from `24d4cad28`: it refuses 386 of the 687 library test files that were checked. A test file is also counted when the refused place is in a module it imports. Which of the refusals are wrong was not examined.
+
+*Status:* open at `b26ddca82`, confirmed by running: of the 77 files 22 compile and pass or have no failing check, 1 fails, 34 are refused, 20 take over 60 seconds.
+
+*Status:* open at `6c8ba63bb` and `69c9783ca` (row 39 of its table), confirmed by running: the compilers of both commits refuse `zed/selfhost/stage1_driver/import_scan.zed` ("loop update for `left` may exceed declared range", from `zed/selfhost/span/line_index.zed:231`). The compiler of `6c8ba63bb` also refuses both tests of `4a5038c65` (`left` and `i`; the place of `i` was not looked up).
 
 **S158. High, confirmed by running. The full checker translates every function body into its unit form and then does not check it, so no unit mistake in a body is found, comparisons across units give the wrong answer, and every `.to("unit")` is refused.** `zed/selfhost/check/facet_wire/units_lower.zed:376-391`. `check_one_unit_body` calls `walk_lower_body`, never uses the result `low.arena`, and passes a table with five empty lists (`empty_tbl`) to `translate_unit_rewrites`. The checker for that form, `check_unit_expr` (`unit_check/bidir_eval.zed:173`), has no caller outside its own module and tests. `UnitWalkShared.callees` and `values` also stay empty (`units_lower.zed`, `sh0`). S112 says the full checker does not check units; this is the reason for bodies, now that `facet_wire` is connected.
 *Failure* (`zedc run --verified-only`):
@@ -5236,6 +5316,8 @@ What the refusal hid: with that one line changed in `encode_clever.zed` and a si
 *Status at `457522524`:* open for `zed/tooling/live_evolve/recovery.zed`.
 
 *Status at `400bf8a64`:* the place in `zed/backend/arm64_full/encode_clever.zed:112` is repaired by `01e4e78ea`; `zed/backend/wasm_full/lower_ir.zed:123` is open (19 files).
+
+*Status:* repaired at `0beb7d592`, confirmed by running: a compiler of `b26ddca82` accepts the unchanged `bigint.zed`, `zed/backend/wasm_full/lower_ir.zed` and `line_index.zed`. `initial .p: int[0..] = x` with an unrestricted `x` is still refused.
 
 **S179. Low, confirmed by running (heap model only; only tests call the function).** `heap_alloc_closure` stores the closure's arity in the header's flag bits. `zed/selfhost/rt/objects.zed` (function `heap_alloc_closure`, read back in `heap_closure_info`). The call `rc_header_new(obj_tag_closure(), 0, arity, ...)` puts the arity in `flags`. Bit value 2 of `flags` marks an object that belongs to a region arena (`rt/rc_fast.zed`, `is_arena_header_pub`), so a closure of arity 2, 3, 6, 7 and so on is taken for a region-arena object.
 *Failure:* allocate a closure of arity 2, retain it, release it twice. Result: `heap_inc_rc` and `heap_dec_rc` both refuse with the "poisoned-heap guard" error; `heap_retain_live` and `heap_release_live` hide that error by returning the heap unchanged, so 1 object is still alive at the end. Right result: 0 objects alive, as for arity 0, 1 and 4. Also, `heap_can_reuse_slot` refuses any slot whose flags are not 0, so a closure with arity above 0 is never reused.
@@ -6023,6 +6105,8 @@ Second check with `mod 9` and `div 9` on -13: inside `@cryptosafe` -4 and -1, ou
 
 *Status at `b26ddca82`, by running complete programs:* repaired; `div 9` and `mod 9` of -13 give -2 and 5 in a `@cryptosafe` function (-1 and -4 before). The forms with large integers and with default arguments were not rerun.
 
+*Status:* partly repaired at `48d19ed69`; by reading. `emit_cs_pub_arith` and `emit_bubbling_int_op` now correct the truncated result. The second place, default arguments in `zed/selfhost/stage1_driver/lower_call_args_aux.zed:352`, still calls `s1_int_mod_slow` directly. That this path is wrong is confirmed by running with a compiler of `69c9783ca`: `g(a: int, b: int = (a mod 7)) -> int = b` called with -10 from a `@cryptosafe` function gives -3, right is 4. The same program still gives -3 with a compiler of `bb908a550` (second check).
+
 **S259. High, confirmed by running. Correct programs with `match`, `else` or `is` are refused only because an unused by-product cannot be built.** This is the cause, and the fix, of the refusals with "unsupported expression `kernel expression`" that E32 lists as a symptom. `zed/selfhost/check/elab/verify.zed:195` calls `lower_unit_to_kernel` after the program was already lowered to ZIR, validated, and its reference counts were verified (lines 134-190). `zed/selfhost/check/elab/kernel_bridge_ops.zed:104` and `:107` have no case for `match`, `else`, `is`, `loop` and `for`, and return an error. That error makes the whole elaboration fail. No command uses the kernel terms: only their number is copied (`zed/selfhost/zedc_full/full_pipeline.zed:185`), and nothing reads that number. The reach is `run --verified-only`, `check --verified-only`, `test` and `emit-obj --verified-only`.
 *Failure:* The four programs below are refused by `run --verified-only`. Each one is accepted, and gives the right result, when an unrelated function with a loop is added to the file: `unused() -> int = loop i { initial .s = 0; while i < 4; s' = s + i; }.s;`. A loop makes the pipeline take a second path that does not build the kernel terms.
 
@@ -6145,7 +6229,7 @@ Second check: the same with another unknown name; the object file is written and
 *Fix:* run the consumption check of `check/ports_consume` in the shipped check for every value whose type carries the facet. Until then refuse the facet with "not supported", as an accepted resource rule without effect is worse than none. Give the two reject tests a definition of `store_begin`, and compare the error code, not only the failure.
 *Checked again with a program of my own:* `dropped` and `twice` are accepted without a message by the same three compilers and run.
 
-Entries S271 to S307 are about modules of `zed/selfhost/check` that no command uses (S112, S169); only tests import them. They are rated Low for that reason, and each entry names the severity it would have once the module is connected.
+Entries S271 to S307 are about modules of `zed/selfhost/check` that no command uses (S112, S169); only tests import them. One exception: `check/witness/body_verify.zed` (S307) is in `zedc`, but `check_lib.zed:163` discards its result. They are rated Low for that reason, and each entry names the severity it would have once the module is connected.
 
 *Status at `d801409be`:* open; source of the rule unchanged; wrong by running.
 
@@ -6888,6 +6972,8 @@ In the replaced `_` branch, `#decl` of another kind than a function (type, struc
 
 *Status:* partly repaired at `e0aad6bf7` (unchanged from `e0aad6bf7^`). The five listed programs are refused. A nested function with an early `return` still leaks: `g(x: int) -> int { if s > 3 { return 1; } 2 }  g(1)` and `g(x: int) { if x > 0 { return s; } 1 }  g(1)` are accepted. Confirmed by running.
 
+*Status:* partly repaired at `b26ddca82`, confirmed by running. An early `return` in a nested block still leaks (2/2/1 and 1/3/6); the other forms are refused.
+
 **S337. High, confirmed by running. A call to a nested function is checked with the labels of a top-level function of the same name.** `check_call_w` (`static_taint_pure_ext_walk.zed:130`) and `infer_named_call` look the name up in the table of top-level functions, and nothing records that a nested declaration hides it.
 *Failure:* leak:
 ```
@@ -7007,6 +7093,8 @@ The machine was busy, so single times vary. With labels the time grew by a facto
 *Status at `5a5352421`, by running:* (a), (b) and (c) are accepted now, but the repair of (c) opened S427. The advice "let the label be part of the type variable" in this entry did not say that the labels of all other arguments must be kept as well.
 
 *Status at `f2154412f`:* open again: a and b were accepted before `f2154412f` and are refused now (S481); c is refused as a generic function (S475).
+
+*Status:* partly repaired at `b26ddca82`, confirmed by running. (c) is repaired for a parameter `x: T`, not for `[T]` and `Map(K, V)`.
 
 **S347. Low today (High once connected), confirmed by running. A helper that calls the same callback twice is checked for one of the two calls only.** `dispatch_work_a.zed:137` (`target_visit_key`) builds the key of a visited target from the target, its environment, the slot, the pun, the NUMBER of arguments and the length of the chain. The arguments themselves are not in the key. `run_dispatch_worklist` (`dispatch_work.zed:273`, test on `seen_targets`) therefore drops the second call of the same target, even when its argument is tainted and the first one was not. The work list is a stack, so the last call in the source is the one that is checked. The key for captured callbacks (`outer_visit_key`, line 119) does hold the slots of the arguments.
 *Failure:* `tw(g, a, b) { p = g(a); g(b) }  ap(f, h, c, d) = f(h, c, d);  m() = ap(tw, (x) -> sqlExec(x), src(), "ok");`. Actual: 0 violations. Right: 1. With the arguments exchanged (`"ok", src()`) the result is 1. The same with a named callback `q(z) = sqlExec(z)`.
@@ -7443,6 +7531,8 @@ With `KEY: int with taint(#secret) = 4242; load(i: int) -> int with taint(#secre
 
 *Status:* partly repaired at `e0aad6bf7`; what is left is in the status of S479. Confirmed by running.
 
+*Status:* partly repaired at `b26ddca82`, confirmed by running. 380a and 380b are refused; the rest is in S479.
+
 **S381. High, confirmed by running. A user function or method that has the name of a built-in method loses its return label when it is called with a dot.** `is_builtin_ufcs_nm_ty` and `ufcs_ret_facet_tbl` (`static_taint_ty_facets.zed:37` and `:54`) and `static_taint_s80_calls.zed:52`, `:268` decide by the name only. The type of the receiver is not used.
 *Failure:* all leak, with `struct B { x: int with taint(#secret), y: int }`:
 ```
@@ -7551,6 +7641,8 @@ prints the sum. (`#taint` is the internal name of the highest label.)
 
 *Status at `f2154412f`:* partly: a refused; b, c, d and e accepted.
 
+*Status:* open in its general form at `b26ddca82`, confirmed by running. The same holders (local name, tuple, record field, returned function, alias of the function type) also let `#secret` through to an unlabeled parameter; see S657.
+
 **S391. Low, confirmed by running. A shortened argument `f(q:)` is not checked when `q` is a loop variable or a lambda parameter.** `sk(q: int with taint(#clean)) -> int = 1;` accepts `[s].map((q) -> sk(q:))` and `loop i { initial .q = 0; while i < 3; q' = s + sk(q:); }.q`; the long form `sk(q)` in the same lambda is refused. Shortened arguments from tuple, record, `match` and `for` bindings are refused correctly.
 *Fix:* resolve the shortened name in the same environment as an ordinary argument.
 
@@ -7561,6 +7653,8 @@ prints the sum. (`#taint` is the internal name of the highest label.)
 **S392. Low, confirmed by running. Some violations of the `@cryptosafe` rules are found only in the generated code, so `check` reports nothing and `build` gives no reason.** *Failure:* a secret index, division or loop bound in a helper that is called through `h = g; h(s)`, `s.g()`, `g(k:)`, a nested function, an overload declared before another one, or a function parameter gives only "@cryptosafe violation in `f`" from `build`, without line, rule or helper. No unsafe program was accepted. *Fix:* follow these calls in `static_taint_cs_interproc.zed`; until then, name the rule and the source line in the message of the later check.
 
 *Status at `6c8ba63bb` and `69c9783ca`:* open. A secret index or a secret divisor in a nested function is refused, but only with "@cryptosafe violation in `g`".
+
+*Status:* open at `24d4cad28`, confirmed by running.
 
 **S393. Low, confirmed by running. A result with all parts labeled `#secret` is refused when a secret decides which value is returned.** The return check compares the label of the whole value with the declared type and does not see that every part already allows it (inferred from the results below).
 *Failure:* `g(h: int with taint(#secret), k: int) -> (int with taint(#secret), int with taint(#secret)) = if h > 3 then (1, 2) else (3, 4);` is refused with E_TAINT_RETURN_VIOLATION. The same holds for a struct or a record whose fields are all labeled, and for the record of a loop that a secret bounds. Accepted, with the same meaning: `-> (int, int) with taint(#secret)`, a tuple of two `if` expressions, and a local value whose parts are put together again (`R(c: x.c, d: x.d)`).
@@ -7680,6 +7774,8 @@ Sums: compiler wrong 73 modules, module wrong 169, undecided 44. The sums of the
 
 *Status:* open at `b36db6020`, confirmed by running `check` with the compiler built from `24d4cad28`: it refuses 355 of the 948 library modules (without tests) that were checked, 279 of them for an unhandled failure such as `#outOfBounds` or `#divByZero`. A module is also counted when the refused place is in a module it imports. In zed/lib/coreutils 37 of 235 files are refused, in zed/lib/graph and zed/lib/fpga together 8 of 139.
 
+*Status:* open at `bb908a550` for `zed/lib/random/csprng.zed`, confirmed by running; the cause is not S34 as the table says but the lost narrowing described in S651.
+
 **S400. High, confirmed by running. Addition to S157: the number of refused modules understates the work, because the compiler stops at the first refused function.** In private copies of 42 modules each refusal was repaired and the module checked again. 40 modules were accepted in the end. About 160 functions had to be changed in them, 4 for each module on average (coreutils/test_bracket.zed 9, math/matrix_chain.zed 13, math/sparse_csr_cg_gmres_helpers.zed 11, graph/min_cost_max_flow_helpers.zed 10). Then their tests: of 41 test files, 34 are still refused by the default compiler, because the test file itself (`xs[0]` on a computed array) or another imported module has a refusal of the same kind. The 7 others compile and pass.
 *Fix:* report all refused functions of a module in one run and not only the first one. Repair the compiler causes in the table before changing modules one at a time.
 
@@ -7766,6 +7862,8 @@ Test every operator in four forms: argument, local binding, struct field, result
 
 *Status:* open at `65d038e74`, confirmed by running: `max`, `(-)` and `bitXor` passed as function names end with a segmentation fault.
 
+*Status:* open at `65d038e74`, confirmed by running. This commit adds only a test, `zed/tests/v091_fuzz_suites/fuzz_hof_ops_and_euclidean_div.zed`. `f = (div); f(k + 6, 2)` ends with a segmentation fault with the runtime of `b6335c9e1`; `s1_op_closure` and its two call sites in `lower_surface_ext.zed` are unchanged up to `2a0921633` (by reading). The test does not use the failing forms: suite 1a wraps every operator in a lambda, and suite 1b passes a bare operator only to `foldl`, `scan` and `><`, which work.
+
 **S410. High, confirmed by running (compilers of `6ddb1a939` and `72bf7579e`). `xs >< (div)`, `xs >< (/)` and `xs.scan((div))` round toward zero; `div` everywhere else follows the Euclidean rule.** `zed/selfhost/stage1_driver/rt_shim.c:12037` calls `s1_int_div_slow` (`:10529`), which is the C operator `/`. S258 (`@cryptosafe` functions) names the same runtime function, but not this path.
 
 *Failure:* `[-7, 2] >< (div) else #empty -> 0` gives -3, and `[-7, 2].scan((div))` ends with -3. `(-7) div 2` and `>< ((x, y) -> x div y else #divByZero -> 0)` in the same program give -4, which is right by the language's own rule. Release 0.9.0 refuses this program. (The array elements were computed at run time.) A zero divisor, `[8, 0] >< (div) else #empty -> -5`, stops the program with an illegal instruction and no message.
@@ -7775,6 +7873,8 @@ Test every operator in four forms: argument, local binding, struct field, result
 *Status at `400bf8a64`:* open (-3 instead of -4 with the compiler of `400bf8a64`; T224).
 
 *Status:* open at `65d038e74`, confirmed by running: `(div)` as an operator argument of `><`, `scan` and `foldl` rounds toward zero (-3) instead of the Euclidean result (-4) for -7 and 2.
+
+*Status:* open at `65d038e74`, confirmed by running. `[-7, 2] >< (div)` gives -3 and `[-7, 2].scan((div))` gives `[-7,-3]` with the runtime of `b6335c9e1` (right -4); `s1_op_trampoline` still calls `s1_int_div_slow`. The test uses the bare `(div)` with positive numbers only, and a lambda for the negative ones, so it passes with the fault present. The runtime written in Zed has the right rule, so the two runtimes differ.
 
 **S411. High, confirmed by running; new since `5a5352421`, unchanged at `0eae6692f`. The checker refuses almost every program that passes command-line arguments or standard input to an ordinary function, or prints a value computed from them.** The commit gives everything from `m.args`, `m.env` and `m.stdin` a label, and teaches one comparison function, `taint_le_set` (`zed/selfhost/stage1_driver/static_taint_labels.zed:137`), that a parameter without a label accepts it. An earlier pass has its own comparison, and that one was not changed:
 ```
@@ -7806,6 +7906,8 @@ Actual: `E_TAINT_PARAM_VIOLATION: tainted arg #0 (m.args.len) with taint(#untrus
 *Status:* not touched by `e0aad6bf7`; `g = rd; g(K(v: s))` is refused. Confirmed by running.
 
 *Status:* open at `24d4cad28`, confirmed by running: of the unchanged corpus programs only `05-max-prefix-sum` is accepted; 17 are refused with "tainted value pushed to output sink" and 7 with `E_TAINT_PARAM_VIOLATION`.
+
+*Status:* open at `b26ddca82`, confirmed by running for 411a (`g = rd; g(K(v: s))` refused). The other parts of the entry were not repeated.
 
 **S412. Medium, confirmed by running. `if b is T` does not narrow `b` when `T` is a range type of several parts, so `zed/tooling/agent_review/codec.zed` no longer compiles since `1c02099aa`.** `zed/tooling/agent_review/codec.zed:44`, `:174-176`; cause in `zed/selfhost/stage1_driver/static_range_eval_aux.zed:249` (`narrow_is_expr_aux`) and `zed/selfhost/stage1_driver/static_facets.zed:245-310` (`extract_type_meta_aliased_with_consts`). The parser turns `int[0..<32, 34, 92, 127]` into a union of ranges. The function that computes the bounds has cases for a range, an intersection, an array and a name, but none for a union, so the result has no bounds and `narrow_is_meta` leaves the variable unchanged. A type written as `int[0..<32] | int[34..=34]` behaves the same. Reach: the compiler part is reached by every program. The module `codec.zed` is reached from `zed/tooling/agent_review/audit_parity_entry.zed`, and not from the installed `zedc`, which has its own review modules.
 
@@ -7933,6 +8035,8 @@ Reach: `zedc check`, `build`, `run` and `emit-obj`, and all `zedc_full` entry po
 
 *Status:* open at `e0aad6bf7`, and wider than at `e0aad6bf7^`: programs a, d, f and g are accepted again; c (`cnt`) is refused now; e (`snd(y: p, x: s)`) is still wrongly refused. Confirmed by running.
 
+*Status:* open at `b26ddca82`, confirmed by running. 427a, d, f, g, h, j leak; 427c is repaired; 427e is wrongly refused.
+
 **S428. High, confirmed by running. The body of a local function is checked with the local functions of the caller, so a name that is bound again gets the wrong function and a secret leaves.** `zed/selfhost/stage1_driver/static_taint_infer_ops.zed:52` (`LocalCal`), `static_taint_infer_engine.zed:66-80` (`eval_local_cal_t`, `infer_named_call_t`), static_taint_infer_engine_aux.zed:117-122 and 136 (`prep_local_cal_t`, `bind_cb_t`). `LocalCal` keeps the captured variables (`cap_fe`) but not the table of local functions. The body is evaluated with `te.lams` of the place of the call. In addition, a parameter or a pattern name does not remove an outer local function of the same name from `te.lams`.
 *Failure:* `f(s: int with taint(#secret), p: int) -> int { k = (v: int) -> 7; h = (k: (int) -> int) -> k(s); h((v) -> v) + k(1) }` prints 8 9 10 11 12 13; `{ k = (v: int) -> v; h = (x: int) -> k(x); r = { k = (v: int) -> 0; h(s) }; r + k(0) }` prints 1 2 3 4 5 6. Both were refused before `5a5352421`. Right: refused; the first is refused when the parameter is called `j`. The same with `match o { #fn(k) -> k(s) }`.
 *Fix:* store the table of local functions in `LocalCal` when it is made, evaluate the body with that table, and remove every name bound by a parameter, a pattern or a record field from the table.
@@ -7941,6 +8045,8 @@ Reach: `zedc check`, `build`, `run` and `emit-obj`, and all `zedc_full` entry po
 *Status at `f2154412f`:* partly: a still leaks (8 / 10 / 13); b and c are refused only by the first pass and leak without result type, in a nested function, through a tuple (1 / 3 / 6) and with an early `return` (0 / 1 / 1).
 
 *Status at `400bf8a64`:* partly open: `h = (k: (int) -> int) -> k(s)` is still accepted at `610a46002` and `400bf8a64`.
+
+*Status:* open at `6f73a0d93`, by running the compiler (sources `69c9783ca`): `f(s: int with taint(#secret), p: int) -> int { k = (v: int) -> 7; h = (k: (int) -> int) -> k(s); h((v) -> v) + k(1) }` is accepted.
 
 **S429. Medium, confirmed by running. The time of `check` grows with the fourth power of the number of calls when local functions call each other.** `zed/selfhost/stage1_driver/static_taint_infer_engine.zed:73-79`. Every call of a local function evaluates its body again, down to depth `MAX_CALL_FOLLOW` = 4, and no result is kept.
 *Failure:* five local functions, each of which calls the previous one n times, in a file of a few KB: 0.020, 0.110, 1.315 and 19.66 s for n = 5, 10, 20, 40. Before `5a5352421`: 0.009, 0.015, 0.025 and 0.048 s. Right: about linear.
@@ -8024,6 +8130,8 @@ prints 0; right is 2000 (2 km). Before `40e43b63e` it printed 2. *Second check w
 *Status at `400bf8a64`, by running:* the program with the atom `#import` compiles. The second half (text inside `${ }`) was not run again.
 
 *Status at `24d4cad28`, by running complete programs:* open; the forms with `bool` constants are still wrong or refused; the form with atoms is right.
+
+*Status:* the second half, `${ }` inside text, is repaired at `4a5038c65`, confirmed by running (texts p4 and p5 of the test).
 
 **S442. High, confirmed by running. A top-level constant whose value is a bool has the type `int` in stage1: it prints as `0` or `1`, and `if`, `!`, `&&` and `match` refuse it.** zed/selfhost/stage1_driver/const_eval.zed:205 (`#bool(flag)` pushes 1 or 0), check_consts.zed:443-459 (last branch of the function that registers scalar constants) and lower_eval_step.zed:217-223 (`step_eval_name`, branch `cv`, pushes `#val(v, #int)`). The value of a scalar constant is stored in the table `consts: Map(Utf8String, int)`, which has no place for a type. (Line numbers hold for `f40bed3b8`.) Every reader of this table then answers `#int`: lower_eval_step.zed:221, check_fast_sym_index.zed:168, lam_ret_guards.zed:136, lower_for_dbz.zed:138, lower_is_ranges.zed:207, lower_call_defaults.zed:279, lower_expr_fast_ext.zed:426, s5_div_check_ty_aux.zed:260. A declared type `: bool` is not looked at on this path.
 *Failure:* each program starts with `//! t` and `PortCaps = [];`; one command-line argument.
@@ -8258,15 +8366,25 @@ Repairing the first row alone is not enough for its files. With `check_move_post
 *Failure:* the meet of "strictly ascending by field a" and "strictly ascending by field b" prints `trivial (length <= 1)`. Right: one of the two facts (each is true), never `#trivial`. Only ascending and descending strict order by the same key force length 1. For non-strict facts even that is wrong: `[1, 1]` is ascending and descending. The function is called once, in `check_a.zed` for `.orderedValues`, together with the fact "ascending by value"; a wrong `#trivial` there would remove a later sort. `tests/lattice_mono_chunk_tests.zed:204` states the wrong result as expected.
 *Fix:* return `#trivial` only for the same key, opposite directions and both facts strict; otherwise return the first fact. Correct the test.
 
+*Status:* repaired at `716de488b`, confirmed by running (the part of the new test for it ends with exit 0 with a repaired compiler).
+
 **S464. Low, confirmed by running. Two different piecewise keys get the same key text and the same digest.** `zed/selfhost/check/order/field_alg_a.zed:163-175, 256` (`canon_piecewise_str`). A branch that is not linear is written as `?`, and the number of the coordinate is dropped. Reach: `check/order/check.zed` and `check_a.zed` are used only by tests, no compiler contains them (S112).
 *Failure:* the keys "x squared for 0 <= x <= 3" and "x cubed for 0 <= x <= 3" both give `piecewise([0..3]=>?)`. Sorting by one of them would then be taken as proof of being sorted by the other. A piecewise key over coordinate 1 is written like one over coordinate 0. The function that follows it returns "no text" for other unknown forms; this is the right answer here too.
 *Fix:* return `#none` when a branch is not linear, and write the coordinate. No program shows a wrong order today: inferred, the folder is not connected.
 
+*Status:* repaired at `716de488b`, by reading: a branch that is not linear gives `#none`, and the coordinate is written.
+
 **S465. Low, confirmed by running. The proposed key function for a composite key is the identity.** `zed/selfhost/check/order/lattice_a.zed:192-210` (`order_key_surface_lambda_hint`). *Failure:* for the key "ts divided by 10" and for the key "chunk by day" the text is `x -> x`, and `slice_diag.zed` puts it into the repair `.sortBy(x -> x)`. This sorts by the whole value, not by the key. `tests/lattice_mono_chunk_tests.zed` states this result as expected for unknown texts. *Fix:* return `#none` for keys that have no source form, and offer no repair. Reach: `check/order/check.zed` and `check_a.zed` are used only by tests, no compiler contains them (S112).
+
+*Status:* repaired at `716de488b`, by reading: the hint is `#none` for keys without a source form, and `slice_diag.zed` then offers no repair. It broke an older test (T411).
 
 **S466. Low, by reading. Smaller faults in `check/order`.** (a) `ast_walk.zed` (`expr_uses_param`) skips the short field `{ i: }`, which stands for `{ i: i }`, so `(i, v) -> { i:, v: v.x }` counts as independent of the position; the short form in call arguments is handled. (b) `slice_diag.zed:241` (`find_slice_by_key_method`) takes the first `.sliceByKey(` in the whole call text, so for `xs.sliceByKey(k, a, b).sliceByKey(1, 2)` the repair for the outer call changes the inner one. (c) `order_table_bind_def_from_expr` is called only by tests, although the header of `propagate.zed` describes order facts passing from one binding to the next. (d) Many doc comments stand above the wrong function, for example above `pop_str` (`field_alg_a.zed:260-270`), `expr_at` in `key_extract.zed` and `parse_small_int_expr` with two parameter lists. *Fix:* treat a short field as a use of the name; start the search at the end of the receiver; connect or delete (c); move the comments. Reach: `check/order/check.zed` and `check_a.zed` are used only by tests, no compiler contains them (S112).
 
+*Status:* partly repaired at `716de488b`, by reading: (a) and (b) are repaired, but the function for (a) is refused by compilers from `6c8ba63bb` on and is wrong without a definition number (S646, confirmed by running); (c) the function is now called, but only when a finished block is processed (see `## Not done`); (d) not every comment was checked.
+
 **S467. Low, by reading. Smaller faults in `check/shared_s1`.** (a) `error_bounds_a.zed` (`parse_approx_annot`): an unknown word in `prefer:` becomes the default without a message, also `#fast`, which the type `ApproxPrefer` has, and a repeated argument silently replaces the first (tests only). (b) `typed_ctx.zed` (`resolved_pun_key`, `eid * 1024 + idx`): argument 1024 of one call has the number of argument 0 of the next expression. (c) `lit.zed` (`parse_rat_lit`): `1e1000000000` would calculate 10 to the power 1000000000 in full, without a limit. (d) `effects.zed` (`push_stmt_body_exprs`) leaves out the keys of indexed definitions and the bodies of nested functions. (e) `facet_ops.zed` (`apply_reductions`) always returns `max_possible_descents: 0`, although the field is described as the exact upper bound; `check_port_descriptor` does not refuse a zero or negative `bound`. *Fix:* report unknown and repeated arguments; use a pair as key; limit the exponent; visit the missing nodes; calculate the bound or delete the field.
+
+*Status:* mostly repaired at `716de488b`, by reading: (a) unknown and repeated arguments are reported and `#fast` is read, (b) the key is a pair, (c) the exponent is limited to 1000, (d) keys and nested bodies are visited, (e) the bound is calculated and a bound of 0 or less is refused.
 
 **S468. Low, confirmed by running. Two different accepted optimization plans can have the same digest, because the numbers of a proposal are neither checked below nor written in full.** `zed/selfhost/opt/strategy/opt_plan.zed:94-113` (`hash_rewrite_proposal`) and `zed/selfhost/opt/strategy/complexity_floor.zed:184, 201-226`. The logarithms are written as one byte, the tile size as 32 bits and the component sizes as 64 bits; the hasher keeps only the low bits of a larger or negative number. `validate_complexity_floor` tests only an upper bound for the logarithms, `== 0` for the tile size and `== 0` for the limit of the component size. In the Rust original these fields had unsigned fixed-width types, so the case could not occur there. Reach: tests only; besides its own tests only `zed/selfhost/opt/proof_catalog` imports the folder, and only tests use that.
 *Failure:* `validate_opt_strategy_plan(#r7EGraphSpeed, [#tier1LinearCanonicalizer, #zedVerifyCertEmit], [p])` accepts each `p` below. Right: the second value of each pair is refused, or at least gives another digest.
@@ -8281,9 +8399,13 @@ Repairing the first row alone is not enough for its files. With `check_move_post
 
 *Fix:* give the fields of `AlgebraicRewriteKind` ranges (`int[0..=255]` for the logarithms, `int[0..4294967296]` for the tile size, `int[0..18446744073709551616]` for the sizes), or refuse numbers outside these ranges in `validate_complexity_floor`. Test: the pairs above.
 
+*Status:* partly repaired at `716de488b`, confirmed by running with a compiler of `bb908a550`. Logarithms, tile size and negative component sizes are now refused (by reading), but `#semiringClosure` (`zed/selfhost/opt/strategy/complexity_floor.zed:208`) has no upper limit while `zed/selfhost/opt/strategy/opt_plan.zed:97-98` writes both numbers with `write_u64`. `(5, 1, true)` and `(5, 18446744073709551617, true)` are both accepted by `validate_complexity_floor_canonical`, and the same sequence of write calls as in `hash_rewrite_proposal` gives the same digest for both; right: the second is refused. The complete plan validator was not run. Fix: refuse component sizes and limits above 2^64 - 1.
+
 **S469. Low, confirmed by running. A plan may contain the same stage twice and may continue after the final check.** `zed/selfhost/opt/strategy/opt_plan.zed`, `check_opt_stage` and `validate_opt_strategy_plan`. The stage `#zedVerifyCertEmit` must be last, but the function tests only the last element. This is the counterpart, in another function, of the known fault that `validate_phase_pipeline` accepts the same pass twice. Reach: tests only; besides its own tests only `zed/selfhost/opt/proof_catalog` imports the folder, and only tests use that.
 *Failure:* `[#tier1LinearCanonicalizer, #tier1LinearCanonicalizer, #zedVerifyCertEmit]` and `[#tier1LinearCanonicalizer, #zedVerifyCertEmit, #zedVerifyCertEmit]` are both accepted with three stages. Right: an error for the repeated stage. The Rust original has the same rule missing.
 *Fix:* refuse a stage whose bit is already in `seen_mask` with a new error `#duplicateStage(index, stage)`.
+
+*Status:* repaired at `716de488b`, confirmed by running; the test fails when the check for a repeated stage is switched off.
 
 **S470. Low, confirmed by reading. Four of the six switches of the complexity policy do nothing.** `zed/selfhost/opt/strategy/complexity_floor.zed:36-39`: `hong_kung_cache_tiling_primary`, `forbid_tensor_rank_search`, `forbid_border_rank_degeneration` and `forbid_galactic_crossover_above_bound` are only written into the digest (`opt_plan.zed:339-342`). `validate_complexity_floor` does not read them. Reach: tests only; besides its own tests only `zed/selfhost/opt/proof_catalog` imports the folder, and only tests use that.
 *Failure:* `validate_complexity_floor(canonical_opt_complexity_floor() with { forbid_tensor_rank_search = false }, #compileTimeTensorRankSearch)` still answers `#forbiddenTensorRankSearch`. Right by the field name: accepted. The other two switches (`semiring_kerr_cubic_floor`, `strict_ieee_matmul_cubic_default`) do work.
@@ -8307,6 +8429,8 @@ Repairing the first row alone is not enough for its files. With `check_move_post
 *Status at `a561d586c`:* already repaired by `a75e129f7`; `a561d586c` only adds a test.
 
 *Status at `400bf8a64`:* repaired by `a75e129f7`; its own test is still refused, at `zed/selfhost/span/line_index.zed:231` (T68).
+
+*Status:* repaired at `4a5038c65` for `#import` and `.import`, confirmed by running (test returns 0).
 
 **S473. Medium, confirmed by running for the modules, by reading for the entry points. After the import scan of S472, at least six more modules that the compiler imports are refused, because `45b1f3de9` did not rewrite all places of the form `(_, x) = a[i];`.** The checker reports `#outOfBounds` for a tuple pattern with `_` although the index is proved in range (the table row on "discarded expression" beside S156 describes the compiler fault). Places left: zed/selfhost/codegen/tree_shake_cg_scc.zed:121, zed/selfhost/types/mu/analysis_scc.zed:99, zed/selfhost/resolve/export_hash.zed:69, zed/selfhost/zir/rc_outcomes_join_else.zed:43, 71, 156, 253, zed/selfhost/zir/rc_outcomes_row_steps.zed:275 and 334, zed/selfhost/zir/remap_emit/sign.zed:449. In addition, a compiler of `5a5352421` still refuses two functions that `45b1f3de9` did rewrite (checker files changed since then, so this is not certain for a newer compiler): `check_inv_shape` (zed/selfhost/domains/shapes/ops.zed:244; the bound is now `i < len && m + i < len`, which the checker does not use) and `rej_cand` (zed/selfhost/driver/middle_end/reactive_port.zed:81; "unhandled failure atom `#err((PortRetentionRejectReason,int) | #none)` in return value").
 *Failure:* `zedc check` of a module that imports one of these files ends with, for example, "unhandled failure atom `#outOfBounds` in discarded expression in `tarjan_step`". Right: accepted.
@@ -8346,6 +8470,8 @@ Reach: `zedc check`, `build`, `run`, `emit-obj`.
 
 *Status at `b26ddca82`, by running complete programs:* the generic function `id` called with a literal is accepted again (refused by a compiler of `24d4cad28`). What is left is in S627, S628 and S629.
 
+*Status:* partly repaired at `b26ddca82`, confirmed by running. Generic functions with a result `T` accept a labeled argument. Open: `mk(x: T) -> Box(T)` (S628) and lists of labeled values.
+
 **S476. High, confirmed by running. Since `f2154412f` a secret given to a field whose type is a type variable loses its label.** `zed/selfhost/stage1_driver/static_ext_elem_fields.zed:262-272` (`finish_struct_ctor_ffj`) and `zed/selfhost/stage1_driver/static_taint_s80.zed:295-298` (`facet_taint_sub_s80`).
 The constructor now computes the label of the new value as the difference between argument and declared field type. For a field of type `T`, `facet_taint_sub_s80` returns no difference for every label, and the constructor stores the argument's label nowhere else.
 *Failure:* `struct Box { v: T }  f(s: int with taint(#secret), p: int) -> int = Box(v: s).v;` is accepted and the program prints 1 / 3 / 6. Before `f2154412f`: `` `f` leaks `taint(#secret)` ``. The same result through a local variable, a positional argument, `match`, destructuring, `[Box(v: s)].map((b) -> b.v)`, an unlabeled parameter `g(b: Box) -> int = b.v`, returning the `Box`, and even an argument for a `#clean` parameter `snk(Box(v: s).v)`. Fields of type `[T]` and `Box(v: p) with { v = s }` are refused correctly.
@@ -8353,6 +8479,8 @@ The constructor now computes the label of the new value as the difference betwee
 Reach: `zedc check`, `build`, `run`, `emit-obj`.
 
 *Status:* partly repaired at `e0aad6bf7`. All nine listed forms and a field `T | #none` are refused; a field of type `(T, int)` still leaks: `struct Box { v: (T, int) }  f(..) -> int = Box(v: (s, 1)).v[0];` is accepted. Confirmed by running.
+
+*Status:* partly repaired at `b26ddca82`, confirmed by running. Only `struct Box { v: (T, int) }  Box(v: (s, 1)).v[0]` still leaks, 1/3/6. The price is S653.
 
 **S477. High, confirmed by running. Since `f2154412f` a call of a function-typed parameter forgets the labels of its arguments, so a lambda passed to it lets a secret out.** `zed/selfhost/stage1_driver/static_taint_infer_aux.zed:245-257` (`combine_named_call_res`) and `zed/selfhost/stage1_driver/static_ext_elem_fields.zed:455-465` (`combine_indirect_call_ffj`).
 A value with a declared arrow type carries the mark `@arr_ty`. With this mark only the declared result label is used and the argument labels are dropped. That would be right if every function passed for the parameter had been compared with the arrow type; a lambda without written types is not.
@@ -8362,6 +8490,8 @@ Reach: `zedc check`, `build`, `run`, `emit-obj`.
 
 *Status:* repaired at `e0aad6bf7`. Sixteen own forms are refused, also a function in a struct field and a returned function. The price named in the entry is real: `ap(B(x: s, y: 1), (b) -> b.y)` is refused. Confirmed by running.
 
+*Status:* repaired at `b26ddca82`, confirmed by running. New needless refusal: `ap(B(x: s, y: 1), (b) -> b.y)`.
+
 **S478. High, confirmed by running. Constants computed from a secret constant still lose the label when the expression is a `match`, block, loop, function call, `map` with a lambda, tuple element, or deeper than ten levels (rest of S375, S384).** `zed/selfhost/stage1_driver/static_taint_d16_consts.zed:236-315` (`eval_const_expr_d16`).
 This evaluator is a second, smaller copy of the ordinary one. Depth 0 (238) and every form it does not know (313) give "no label". A call of a named function uses only its declared result and does not check the arguments (96-125); a call through a value ignores the receiver (127-137); an index into a tuple ignores the labels of the single elements (216-234).
 *Failure:* with `KEY: int with taint(#secret) = 4242;` and `f() -> int = K2;` all of these are accepted, before and after: `K2 = match KEY { 1 -> 0, v -> v };` prints 4242; `K2 = { x = KEY + 1; x };` 4243; `K2 = loop i { initial .a = 0; while i < 3; a' = a + KEY; }.a;` 12726; `id(x: int) -> int = x; K2 = id(KEY);` 4242; `K2 = KEY + 1 + 1 ..` (13 additions) 4255; `K2 = (KEY, 1); K3 = K2[0];` with `f` returning `K3` 4242; `KEY: [int with taint(#secret)] = [4242]; K2 = KEY.map((v) -> v + 1);` with `K2[0]` 4243; a default value `k: Utf8String = "a${KEY}"` whose `k.byte_len` is returned, 10. Right: `E_TAINT_RETURN_VIOLATION`, as for the same expressions inside a function.
@@ -8369,6 +8499,8 @@ This evaluator is a second, smaller copy of the ordinary one. Depth 0 (238) and 
 Reach: `zedc check`, `build`, `run`, `emit-obj`.
 
 *Status:* partly repaired at `e0aad6bf7`. All listed forms are refused. Still accepted: a nested function (`K2 = { g(x: int) -> int = x + KEY; g(1) };`, prints 4243), a method call of a function with a labeled result (`K2 = 1.rd();`, 4243), a map in a block (`K2 = { x = {1 -> KEY}; x[1] };`), a struct with a labeled field made in a block (`K2 = { b = B(x: 4242, y: 1); b.x };`, 4242), and every expression with more nodes than the limit of 512 steps of `scan_expr_taint_ty` (S631; `KEY + 1 + 1 ..` with 300 additions, 4542; `{ x = KEY; y = [1, 1, .. 600 times]; x + y[0] }`, 4243). When the limit is reached the scan should answer "secret". Confirmed by running.
+
+*Status:* partly repaired at `b26ddca82`, confirmed by running. Still leaking: a constant read inside a method (`1.rd()`, 4243) and the long constants of S631.
 
 **S479. High, confirmed by running. The choice between overloads of `f2154412f` uses the wrong type for a rebound name and knows no imported overloads, so secrets still leave through overloads (rest of S380).** `zed/selfhost/stage1_driver/static_taint_d16_ovl.zed:102-134` (`build_bty_env_d16`), 163 (`expr_bkind_d16`), 229-293 (`try_resolve_ovl_ret_d16`).
 The table of name types holds only the parameters and the top-level constants. Local names, lambda parameters and names of inner blocks neither enter it nor hide an outer name. When an overload is chosen, only its result label is used; its parameters are not compared with the arguments.
@@ -8378,6 +8510,8 @@ Reach: `zedc check`, `build`, `run`, `emit-obj`.
 
 *Status:* partly repaired at `e0aad6bf7`. The listed programs (a), (b), (c) are refused. The outer type still decides for names bound by a tuple or record pattern, an array pattern in `match`, a `for` generator and a loop `initial`: with the two functions `load` of the entry and `g(p: Utf8String, s: int with taint(#secret)) -> int`, the bodies `{ (p, q) = (s, 1); load(p) }`, `{ {p} = R(p: s); load(p) }`, `match [s] { [p] -> load(p), _ -> 0 }`, `(for p in [s] { load(p) })[0]` and `loop i { initial .p = s; initial .r = 0; while i < 1; r' = load(p); }.r` are accepted and print 1 / 3 / 6. Confirmed by running.
 
+*Status:* partly repaired at `b26ddca82`, confirmed by running. Still leaking, 1/3/6: 479i, 479j, 479k, 479l. For 479i: `load(i: int with taint(#secret)) -> int with taint(#secret)` and `load(n: Utf8String with taint(#secret)) -> int`; in `g(p: Utf8String, s: int with taint(#secret)) -> int = (for p in [s] { load(p) })[0] else #outOfBounds -> 0;` the loop variable `p` hides the parameter `p`, and the overload is chosen by the type of the parameter.
+
 **S480. Medium, confirmed by running. Since `f2154412f` correct calls of overloads are refused when the argument is a local name, a lambda parameter or a method receiver.** `zed/selfhost/stage1_driver/static_taint_d16_ovl.zed:102-134`, 309-333 (`should_use_ufcs_d16`) and `zed/selfhost/stage1_driver/static_taint_d16_struct.zed` (`merge_ovl_fi_d16`).
 When the type of the argument is not known, the labels of all overloads are joined, so a text argument gets the label of the overload for `int`.
 *Failure:* `sk(x: int with taint(#secret)) -> int with taint(#secret) = x;  sk(n: Utf8String) -> int = n.byte_len;` and then `{ t = "abc"; sk(t) }`, `["abc"].map((v) -> sk(v))[0]` or `g(q: Utf8String) -> int = q.sk();` give `E_TAINT_RETURN_VIOLATION`; accepted before; right is acceptance. `sk("abc")` is accepted.
@@ -8385,6 +8519,8 @@ When the type of the argument is not known, the labels of all overloads are join
 Reach: `zedc check`, `build`, `run`, `emit-obj`.
 
 *Status:* partly repaired at `e0aad6bf7`. `{ t = "abc"; sk(t) }` and `g(q: Utf8String) -> int = q.sk();` are accepted. Still refused: `["abc"].map((v) -> sk(v))[0]` (first pass), `match "abc" { t -> sk(t) }`, `for t in ["abc"] { sk(t) }`, `(t, u) = ("abc", 1); sk(t)`, and the listed form with an imported `sk`. Confirmed by running.
+
+*Status:* partly repaired at `b26ddca82`, confirmed by running. Accepted: 480a, 480d. Still refused: 480b, e, f, g, m. 480c fails for the reason given in S656.
 
 **S481. Low, confirmed by running. Since `f2154412f` local functions whose result does not depend on a secret argument are refused again (S346 a and b had been repaired).** `zed/selfhost/stage1_driver/static_ext_calls.zed:314-320`.
 The first pass gives the result of a call of a local function the labels of its arguments. This had no effect while the return check ran only for functions with a labeled result.
@@ -8394,6 +8530,8 @@ Reach: `zedc check`, `build`, `run`, `emit-obj`.
 
 *Status:* open at `e0aad6bf7`; the four listed programs are still refused. Confirmed by running.
 
+*Status:* open at `b26ddca82`, confirmed by running. Also refused: a nested function or local lambda that gets a struct with a labeled field and returns only its unlabeled field (`e5 = (u: Rec) -> u.y; e5(Rec(x: s, y: 7))`); the same as a top-level function is accepted.
+
 **S482. Low, confirmed by running. Since `f2154412f` the unlabeled part of an atom with named fields is refused when the atom is read by position.** `zed/selfhost/stage1_driver/static_taint_d16_struct.zed` (`join_atom_other_form_d16`) with `atom_fld_f` in `static_ext_elem_fields.zed`.
 All labels of the atom are joined when construction and pattern use different forms (named and by position).
 *Failure:* `type T = #k(a: int, b: int) | #z;  f(s: int with taint(#secret), p: int) -> int { t: T = if p > 0 then #k(a: s, b: p) else #z; match t { #k(_, v) -> v, #z -> 0 } }` is refused; accepted before; `v` is `p`, so acceptance is right.
@@ -8401,6 +8539,8 @@ All labels of the atom are joined when construction and pattern use different fo
 Reach: `zedc check`, `build`, `run`, `emit-obj`.
 
 *Status:* open at `e0aad6bf7`; the listed program is still refused. Confirmed by running.
+
+*Status:* open at `b26ddca82`, confirmed by running.
 
 **S483. High, confirmed by running. Since `f2154412f` the time of `check` grows exponentially with nested structs, and four structs that hold lists of each other need four seconds even without any label.** `zed/selfhost/stage1_driver/static_taint_d16_struct.zed:109-140` (`expand_struct_ff_d16`), called at `zed/selfhost/stage1_driver/static_taint_ty_facets.zed:278`; second cause `zed/selfhost/stage1_driver/static_taint_scan.zed:41-66` (`struct_all_taint_sc`).
 For every written type the first function writes out all fields of all nested structs. The second searches the nested structs again at each use and keeps no result.
@@ -8413,6 +8553,12 @@ Reach: `zedc check`, `build`, `run`, `emit-obj`.
 *Another case at `6c8ba63bb`:* every program that imports `zir.ir`, even one of three lines, is still being checked after 60 s with compilers of `400bf8a64` and `6c8ba63bb`; a compiler from before the change needs 0.5 s. No changed verifier module of `ce958c3d8` can therefore be tested with a strict compiler, although the message of `ce958c3d8` says "GREEN".
 
 *Status:* open at `e0aad6bf7`. Static check of the chain of nested structs: n = 7 0.5 s, 8 1.9 s, 9 6.8 s, 10 24.6 s (`e0aad6bf7^`: 0.6, 2.3, 5.3, 26.9 s); one struct with four lists of itself 2.3 s. Confirmed by running.
+
+*Status:* open at `69c9783ca`, confirmed by running: `check` of `zed/selfhost/zir/facts.zed` does not end within the time limit.
+
+*Status:* open at `b26ddca82`, confirmed by running. With `struct S0 { a0: int with taint(#secret), a1: int }` and `struct Si { l, m, r: S(i-1), k: int }`, `check` needs 11.3 s for i = 7 and more than 40 s for 8, 9 and 10. Without a label a chain of 7 to 10 structs takes less than 0.01 s; one struct with four lists of itself takes 1.8 s.
+
+*Status:* open at `b26ddca82`, confirmed by running (same measurement as S100). 218 of 1,342 refused test files import `zir.facts`, so they reach this time limit once their first refusal is repaired.
 
 **S484. Medium, confirmed by running. The result range of an infix call is not known, so it cannot be used where a range is required.** `zed/selfhost/stage1_driver/static_range_eval.zed:319-361` (`eval_expr_iv_meta`) and `zed/selfhost/stage1_driver/static_range_nested_checks.zed` (`declared_base_nty`, about 400-421).
 Both functions have an arm for `#call` and one for `#methodCall`, but none for `#infixCall`, which falls into the last arm, "unknown". The fault is older than `f2154412f`.
@@ -8435,6 +8581,10 @@ Reach: `zedc check`, `build`, `run`, `emit-obj` of programs with more than one m
 *Status at `93e28a87a`:* two more scripts fail because of it, confirmed by running or by reading as stated. `scripts/test_zero_c_shim_ecs_v091_hw.py` of `93e28a87a` stops in step 3 with "incomplete symbol coverage" and all 28 functions missing when it uses the compiler of `400bf8a64`, because the names begin with `zed$entry$` (confirmed by running); with the compiler of `610a46002` the steps for link and run pass. `d3e26be69`, which changed the names, is an ancestor of `93e28a87a`, so the pass reported in the commit message probably comes from an older compiler (inferred). `scripts/test_zero_c_shim_wasi_wasm_proof.py` of `a86540425` searches for the 14 names `s1_...` with a pattern that finds only `zed` in the new names, so its step 2 must fail as well (names confirmed by running, script by reading; its step 1 already fails for another reason).
 
 *Status at `93a2b2151`:* open, confirmed by running. `scripts/test_zero_c_shim_arm64_rv64_elf.py` is one more script that fails because of it.
+
+*Status:* open at `95b0ea9ca`, confirmed by running for the archive build. The embedded builder of `scripts/build_pure_zed_release.sh` of `95b0ea9ca`, run with a compiler of `b26ddca82`, compiles all members and then stops with "merged pure-Zed archive missing required rt_exports_s1_tail exports", because every exported name is written as `zed$entry$<name>`. So a release build with `--zero-c-shim` still ends without an archive. With the prefix removed after each compile step the same builder finishes and the archive passes the check of the script.
+
+*Status:* open at `ba91e0ee9`, confirmed by running for the packed-array script: all 28 functions are missing under their plain name.
 
 **S487. High, confirmed by running. Valid `IntervalSet(..)` calls are refused when the element type is a named union.** `zed/selfhost/stage1_driver/lower_builtins_ext.zed:56` and `zed/selfhost/stage1_driver/lower_builtins_rt.zed:321, 327`. New in commit `d3e26be69`: the new element check gets the empty map `Map()` instead of the module's type aliases, so it cannot look through the name.
 *Failure:* `type R = (int, int) | int; f(xs: [R]) -> int = IntervalSet(xs).len` with `f([(1, 3), 7])` gave 4 before and is refused since then with "`IntervalSet` elements must be `int` or integer ranges". The same with `type U8 = int[0..=255]; type RU = U8 | (U8, U8)` and with `type I = int | (int, int); type Rs = [I]`. A union written in place, and names for a pair or a range, are accepted. The test of `d3e26be69` passes a filled alias map by hand and so does not see this.
@@ -8548,6 +8698,8 @@ Reach: `zedc check`, `build`, `run`, `emit-obj` of programs with more than one m
 
 *Status at `400bf8a64`:* open. The refusal of every `else` handler for an atom with a payload (S518, `lower_pat.zed:217`) has the same cause, two different keys for an atom with a payload, but needs only one atom. Confirmed by running.
 
+*Status:* open at `95b0ea9ca`, by reading: the commit changes only the part that belongs to S518.
+
 **S506. Medium, confirmed by running. `.serializeText` of a union prints the internal type number.** `zed/selfhost/stage1_driver/lower_serialize_text.zed:238` (place by reading). The error message for `"${x}"` on a union tells the user to call `.serializeText`. Same before `a12ba3681`, which changed this file.
 *Failure:* with `g(k: int) -> int | Utf8String`, `g(1).serializeText()` gives `{1765395688,1}`; for `(int, Utf8String) | (int, int)` it gives `{2023720264,{1,a}}`. The number depends on the name of a type and means nothing to the user. Expected: the value, for example `1` and `{1,a}`. Whether the number is intended, so that the text can be read back, was not determined.
 *Fix:* print the value of the member alone or with a readable type name; if the number is intended, document it and do not recommend the call in the error message.
@@ -8566,6 +8718,8 @@ No `*.zed` file in the repository is affected today: over all 16,205 files the s
 *Reach:* every user of the compiler; `scan_import_mods_checked` is called by `load_workspace_from_disk` for each source file (zed/selfhost/stage1_driver/fs_io.zed). Import statements usually stand before the first text, so mostly the first two rows matter: help texts and code generators that contain the word `import` in quotes.
 *Fix:* in `skip_string_lit`, treat `"""` as its own kind of text that ends at the next `"""`, and inside both kinds skip `${ ... }` with its nested texts, comments and brackets, as zed/selfhost/syntax/lexer/literal_string.zed does. The best form is one shared function used by the lexer and the scanner. Add the four programs to audit_s472_s441_import_atom_rtg_tests.zed.
 
+*Status:* repaired at `4a5038c65`, confirmed by running: the texts with triple quotes and with `"${w("{")} c"` give the right imports. Both tests of `4a5038c65` return 0 without lost memory, built with an older compiler. The scanner before and after `4a5038c65` and the Python copy give the same result for all 15,685 `.zed` files under `zed/` at `be004c278`. The separate string skipper in `zed/selfhost/driver/item_incremental_scan.zed` (`skip_string_literal`) was not changed.
+
 **S508. Low, confirmed by running. Valid import statements with a comment or white space inside are refused or not found.** zed/selfhost/stage1_driver/import_scan.zed:137-145 (`at_import_kw`: the word must be followed by white space) and 149-186 (`scan_dotted_mod_path`: skips white space only before the first name). The parser works on tokens and accepts all these forms.
 *Failure* (module `pk/a.zed` exports `f1`; right in every row: the program compiles, as it does for `import pk.a.{f1};`):
 
@@ -8583,15 +8737,21 @@ The same comparison of the byte directly before the word also makes `x. import +
 *Reach:* every user of the compiler, but only for unusual layouts. The formatter output never contains them.
 *Fix:* skip white space and comments with one helper before the first name and on both sides of each dot, and accept `/` followed by `/` or `*` after the word. Look at the last byte before the word that is neither white space nor part of a comment. If the scanner took tokens from the lexer, this finding, S507 and S441 would all be repaired together.
 
+*Status:* repaired at `4a5038c65`, confirmed by running: all seven layouts, `x. import + 1` and `@import foo;` give the right result in the test.
+
 **S509. Low, confirmed by running. A file whose lines end with a lone carriage return loses all imports after the first `//` comment.** zed/selfhost/stage1_driver/import_scan.zed:91-95 (`skip_line_comment` ends only at a line feed). The lexer also ends a comment at a carriage return.
 *Failure:* the text `// c`, CR, `import pk.a.{f1};`, CR, `main() -> int = 0;` stops with "check error: missing imported module `pk.a`". Right: it compiles, or the lexer refuses a lone carriage return with a message about line ends. Lines that end with CR and LF work.
 *Reach:* users with files from very old editors.
 *Fix:* use the same line-end rule in both places.
 
+*Status:* repaired at `4a5038c65` in `import_scan.zed`, confirmed by running (a single CR ends a `//` comment). `skip_line_comment` in `zed/selfhost/driver/item_incremental_scan.zed` still ends only at LF, by reading.
+
 **S510. Low, by reading. Eight other places find import statements line by line and disagree with the compiler's scanner.** zed/selfhost/zedc/lsp_workspace.zed:218, zed/selfhost/driver/lsp_session/cross_file.zed:155 and 336, zed/selfhost/driver/item_incremental_scan.zed:231, zed/selfhost/driver/global_cache_extract.zed:161, scripts/check_all_test_suites.sh:2331, scripts/check_w105_tree_shake_imports.sh:19, scripts/build_all_4_standalone_bins.py:405. The scripts use the pattern `^\s*import\s+([a-zA-Z0-9_.]+)`.
 *Failure:* `local import a.b;`, the second import of `import a; import b;`, and a path on the line after `import` are not found by the scripts; a line that begins with `import x` inside a block comment or a triple-quoted text is found. Right: the answer of `scan_import_mods_checked`. The byte scanner itself exists only once; none of the eight has the `#import` fault, because they need the word at the start of a line.
 *Reach:* editors that use the language server, and the CI scripts.
 *Fix:* let the Zed modules call `scan_import_mods_checked`; let the scripts ask the compiler, or state the limits in a comment.
+
+*Status:* partly repaired at `4a5038c65`. `lsp_workspace.zed`, both places in `cross_file.zed` and the three scripts now use the scanner or a copy of it; the three Python copies are identical (confirmed by running). `item_incremental_scan.zed` and `global_cache_extract.zed` only recognize the start of an import through the scanner and still split the source by their own rules, `global_cache_extract.zed` still line by line (by reading).
 
 **S511. Low, by reading. The comment for `at_import_kw` now stands above another function.** zed/selfhost/stage1_driver/import_scan.zed:131-135. Commit `a75e129f7` put `is_import_prefix_blocked` between the comment "Returns `true` iff [src] at byte offset [pos] spells the standalone keyword `import` followed by whitespace" and the function it describes.
 *Fix:* move the comment down and give `is_import_prefix_blocked` its own: "true if a byte directly before `import` makes it part of a name, an atom or a field access".
@@ -8633,6 +8793,8 @@ Effect: `zedc check` with the compiler of `610a46002` refuses `zed/selfhost/inte
 *Fix:* in `strip_atom_from_type`, insert both keys: `Set().insert(a).insert(s1_atom_cov_key(a, true))`. This restores the old behavior for all five callers. For S505, let the callers say whether the pattern has a payload and insert only that key. Add a test that runs the program above, and let CI compile the compiler with the compiler it has just built.
 
 *Status:* open at `69c9783ca`: `zedc check` refuses `zed/selfhost/intern/interner.zed` (`interner_intern`, `#arenaOverflow(_, _)`), so none of the nine modules changed by `e0aad6bf7`, nor its test, can be compiled with a compiler of `69c9783ca`. Confirmed by running.
+
+*Status:* repaired at `bb908a550`, confirmed by running: `else #b(n) -> n + 200` and a handler block with `#b(n)` give 205 (both refused at `b26ddca82`), and `zed/selfhost/intern/interner.zed` and `zed/selfhost/zir/bytes.zed` pass `check`.
 
 **S519. Low, confirmed by running. Type names are cut off at a depth limit, so two instances of a generic struct with deeply nested types become one.** `zed/selfhost/check/pillars/mono_types.zed:194` (`mono_param_mangle`) and `zed/selfhost/check/pillars/packed_names.zed:57` (`pillar_type_mangle`) write `deep` for everything below the limit. The name is the key of the instance cache. The guard `param_depth` (`mono_types.zed:222`) refuses types that are too deep, but its limit is two levels higher, and it counts a `#concrete(...)` type as depth 0 however deep it is.
 *Failure:* request `Box` with a list type nested 14 or 15 levels deep around `u8`, then the same around `u16`. The second request returns the instance of the first: field type `u8`, `struct_cache_hits` = 1. Right: a second instance with `u16`. The same happens from 14 levels on, without an upper limit, when the nested type is given as `#concrete(...)`. From 16 levels of `#arrOf` on, the request is refused, which is right.
@@ -8859,11 +9021,15 @@ The wrapper gets its counter from `s1_box_alloc`, calls the worker and returns. 
 
 *Note:* an earlier status line of this entry gave the wrong result 156 of the default compile path. That is the fault S500, not this one. The `--verified-only` path was not rerun at `24d4cad28`.
 
+*Status:* repaired at `0ad10985e`, by reading. The code belongs to the complete checker, which none of the compilers used here contains.
+
 **S547. Medium, confirmed by running. The full checker gives no type to names bound in struct, record and list patterns, so correct matches are refused.**
 `zed/selfhost/check/s5a_core/failure_pat.zed`, function `step_bind_pat` (from line 68): only `#name`, `#tuple`, `#atom`, `#or` and `#is` patterns have an arm. The last arm `_ -> (env, srest)` drops `#record`, `#ctor` and `#list`. The caller is `bind_pat_type` (`zed/selfhost/check/failure.zed:300-306`), used by `zed/selfhost/check/s5a_core/infer_ctrl_step.zed:176`.
 *Failure:* with `struct P { x: int, y: int }`, a function that returns `int` and has the body `match p { P(x: a, y: b) -> a * 10 + b }` is refused with "function return type mismatch: expected `int`, found `f64 | #_`". The same happens for `P(x:, y:)`, for the record pattern `{x: a, y: b}` and for the list pattern `[a, b]`. The default compile path accepts all four and returns the right values (43, 43, 43 and 4 for the test programs).
 *Reach:* every program with such a pattern whose names are used in arithmetic, in every command that takes `--verified-only`. It also means that the struct, record and list arms of `zed/selfhost/check/elab/lower_expr_pat_bind.zed` are never exercised by such programs.
 *Fix:* add three arms: for `#record` and `#ctor`, look up the type of each named field in the matched type; for `#list`, bind each part to the element type and the rest name to the array type. Add the four programs as tests.
+
+*Status:* repaired at `0ad10985e`, by reading. Same limit as for S546.
 
 **S548. Low, confirmed by reading. Further faults in the kernel terms, in addition to those listed under S265.**
 No program evaluates these terms, so no result is wrong; the faults matter when the terms are first used. (1) `zed/selfhost/check/elab/lower_as_into_kernel.zed:197` (`alloc_idx_get`) and `zed/selfhost/check/elab/lower_as_into_fold_custom.zed:430` (`alloc_indexed_get`) write the index itself as a value number, `#lit(ValId(raw: idx))`. A `ValId` is a position in the value table, so the literal names an unrelated value. `zed/selfhost/check/elab/lower_interp.zed:175` and `:192` do the same with a symbol number and with 0. (2) `zed/selfhost/check/elab/kernel_bridge_coll.zed:120-180` passes (collection, key) to `#containsKey` for `contains` on maps and sets, but `eval_prim_contains_key` (`zed/selfhost/kernel/family_prims.zed:114-120`) reads the key first. (3) The last arm of the same function turns `contains` on a string into `#at`. (4) `kernel_bridge_coll.zed:101-104` drops the flags of the patch operations (ranked, list of edits, range check). (5) `wrap_kcall_atom_bubbles` (`zed/selfhost/check/elab/kernel_bridge_record.zed:146-170`) tests the term of an argument without binding it first, so an argument with a failure check is evaluated twice, and nested calls double the work at each level.
@@ -8901,6 +9067,8 @@ With 30 calls in all instead of 200, n = 18 takes 4.6 s. Profile for n = 18: 37%
 
 *Status:* repaired at `2c353d807`, confirmed by running.
 
+*Status:* repaired at `2c353d807`, by reading; the test returns 0 with an older compiler.
+
 **S552. Medium, confirmed by running, the effect on the table by reading. New fault of `98b85f1eb`: one generic type with a field `[T]` used at `T = int` makes the whole side table invalid.**
 `zed/selfhost/check/pillars/monomorph.zed:179-191` (`field_requires_boxing`) with `zed/selfhost/zir/pillar_layout_meta.zed:320-321`. Plain `int` elements now have reference counted storage. An array of them is still given the type `#packedArr(#int)`, and such an array counts as "requires boxing", for which `zir_pillar_validate` returns `#errMonoRequiresBoxing`. An array of texts has the same storage, but gets the type `#rcArr` and is accepted.
 *Failure:* `Wrap(T) { xs: [T] }`: at `T = int` the instance has `elem_rc` 1 and `requires_boxing` true, at `T = Utf8String` it has `elem_rc` 1 and `requires_boxing` false. At `6c8ba63bb` both had `requires_boxing` false. Right: both the same, since both are normal reference counted arrays; `Wrap([int])` is an ordinary type.
@@ -8908,6 +9076,8 @@ With 30 calls in all instead of 200, n = 18 takes 4.6 s. Profile for n = 18: 37%
 *Fix:* turn `#packedArr(e)` into `#rcArr(e)` where the type argument is put in, whenever `pillar_type_needs_rc(e)` is true, and set `requires_boxing` only for a failed `@unboxed` layout.
 
 *Status:* repaired at `2c353d807`, confirmed by running; the repair dropped the checks for failed array layouts, see S643.
+
+*Status:* repaired at `2c353d807`, by reading; the test returns 0 with an older compiler.
 
 **S553. Low, confirmed by running. A plain `int` field of a generic instance is still recorded as 8 bytes without reference counting (rest of S419).**
 `zed/selfhost/check/pillars/mono_types.zed:305-309` (`propagate_field_layout`). `98b85f1eb` makes `prim_elem_metrics` refuse plain `int` and ranges of more than 64 bits. The branch for that refusal was left as it was: 8 bytes, `elem_rc` 0, no error.
@@ -8917,6 +9087,8 @@ With 30 calls in all instead of 200, n = 18 takes 4.6 s. Profile for n = 18: 37%
 
 *Status:* repaired at `2c353d807`, confirmed by running.
 
+*Status:* repaired at `2c353d807`, by reading; the test returns 0 with an older compiler.
+
 **S554. Low, confirmed by running. `98b85f1eb` refuses a borrowed `[int]` parameter that the design allows, and the message does not name the reason.**
 `zed/selfhost/check/pillars/packed_layout.zed` (`prim_elem_metrics`), used by `zed/selfhost/check/pillars/borrowed_dense_ffi.zed`. The design (`design/05-compilation-and-runtime/06-ffi-and-interoperability.md:121`) lists `@borrowed xs: [int]` beside `[i64]` as an 8-byte flat buffer.
 *Failure:* a read-only `#bufPackedPrim(#int)` with 10 elements: `#ok` at `6c8ba63bb`, `E_FFI_BORROWED_INVALID_SIG` "bad primitive range" at `0cd79618b`. The older checker `zed/selfhost/check/borrowed_ffi/borrowed_slice_ffi.zed` still has the 8-byte form.
@@ -8924,6 +9096,8 @@ The refusal can be defended, because `int` has no limit, but then the design is 
 *Fix:* decide it once: either remove `[int]` from the table of the design and say "plain int has no fixed width, use i64" in the message, or accept it with a run-time check that all elements fit.
 
 *Status:* repaired at `2c353d807`, confirmed by running for the pillar checker; the older `zed/selfhost/check/borrowed_ffi/borrowed_slice_ffi.zed` still knows only `#sliceArrI64`.
+
+*Status:* repaired at `2c353d807`, by reading; the test returns 0 with an older compiler.
 
 **S555. Low, confirmed by reading. Width 64 for `@dense` is now accepted by the layout and refused by the next steps (rest of S421).**
 `98b85f1eb` changes the limit in `zed/selfhost/check/pillars/packed_layout.zed:321`, `zed/prelude/rt_core/abi_layout.zed:362, 460` and `zed/selfhost/zir/pillar_layout_meta.zed:224`. The limit of 63 is still in:
@@ -8964,6 +9138,8 @@ A plain `x = a[i]; x` used as an integer is refused when `i` is not proved in ra
 *Status at `24d4cad28`, by running complete programs:* open; the three programs end with signal 11 instead of being refused.
 
 *Status at `b26ddca82`, by running complete programs:* open; the program gives the same wrong result as with a compiler of `24d4cad28`.
+
+*Status:* open at `bb908a550`, confirmed by running: three further programs of this kind still crash.
 
 **S560. Low, confirmed by reading. The second repair suggestion for a non-injective key map, as changed by `72acfa3b5`, is not a key map.** `zed/selfhost/check/witness/diag.zed:85-124` (`closed_repair_menu`) now replaces the body by `(k div 2) >< (+)`. `><` is a reduction written after an array (`xs >< (+)`), so the text does not combine the colliding values and does not type-check as a key.
 *Failure:* for `k -> k div 2` the menu offers `k -> (k div 2) >< (+)`; right is a rewrite of the whole update that groups the values by the key and reduces each group.
@@ -9045,6 +9221,8 @@ Also accepted without a crash: `h(x: int[0..=5]) -> int = x; h(77)` gives 77, an
 
 *Status at `b26ddca82`, by running complete programs:* open; the program gives the same wrong result as with a compiler of `24d4cad28`.
 
+*Status:* open at `24d4cad28`, confirmed by running: also `@require` conditions of a call inside a nested function are not checked; the same call at top level or in a lambda is refused.
+
 **S571. High, confirmed by running. The check for division by zero skips functions that are declared inside a function, and a nested function that returns `#divByZero` still stops the program instead of returning it.** Two causes in `zed/selfhost/stage1_driver`, both confirmed by reading:
 - `s5_div_check.zed:164` (`step_stmt`, last branch `_ -> (cx, #none)`): a nested function is a `#decl` statement and has no branch, so `check_expr` never visits its body.
 - `lower_expr.zed:435` (`lower_closure_to_ir_full`): the body of every nested function and lambda is lowered with `ret_type: #any`, although the declared type is in `pc.ret_ty`. `has_dbz` (`lower_ops.zed:111`) looks for `#divByZero` in `ro.ret_type`, does not find it, and `step_bin_arith` emits the `div` that traps.
@@ -9077,6 +9255,7 @@ A `where` condition of a nested parameter is not checked at the call either: `h(
 
 **S573. Low, confirmed by running. Messages about a nested function show an internal name.** `zed/selfhost/stage1_driver/closure_plan.zed:287`. Errors in a nested function `h` name `__s1_lfn_0_0`. *Fix:* keep the source name in the signature for messages.
 
+*Status:* open at `24d4cad28`, confirmed by running: messages name `__s1_lfn_0_0`.
 
 **S574. High, confirmed by running. Stage1 accepts an ambiguous call of overloaded functions, and the order of the declarations decides the result.** `zed/selfhost/stage1_driver/lower_call_defaults.zed:102` (`def_resolve_fn_overload`: `if sc > bsc`) keeps the first of several candidates with the same score and reports nothing. design/04-type-system-and-verification/03-checking-and-narrowing.md, section 4.3, says "Declaration order NEVER ranks overloads" and names exactly this pair as rejected.
 *Failure:* `f(a: int, b: bool) -> int = 1;  f(b: bool, a: int) -> int = 2;  main() -> int = f(a: 3, b: true);` prints 1. With the two declarations exchanged it prints 2. Right is a refusal that names both functions.
@@ -9127,7 +9306,7 @@ A `where` condition of a nested parameter is not checked at the call either: `h(
 **S580. Low, confirmed by running the module (no shipped program today; High once the certificate decides anything). The second termination check takes a local variable for the parameter of the same name.** zed/selfhost/stage/rec_effects_affine.zed:117 (`#name(sym)`) and rec_effects_guards.zed:193 (`extract_div_arg`) recognize a parameter only by its spelling. `extract_callable_call_facts` (rec_effects_guards.zed:288) walks through blocks, match arms and lambdas and never notes that a name is bound again.
 *Failure:* `f(n, m) = if n > 0 then match m { n -> f(n - 1, m) } else 0`. The recursive call passes `m - 1`, so for `n = 1, m = 5` it runs for ever. `build_call_numeric_witness` answers with a witness of strict decrease of parameter 0; right is `#none`. Controls are right: the same match with the pattern `k` gives a witness, and `f(m - 1, m)` gives none. S273 is the same fault in the first check (check/descent). The certificate is meant to be independent of that check, but it repeats the fault, so it cannot catch it.
 *Fix:* compare resolved definitions (`StageResolvedView.expr_defs`) instead of names; or keep, during the walk, the set of parameter names hidden by a pattern, binding or lambda parameter, and drop the affine form and the guards for them. Add the example as a test, together with one for S273.
-*Reach:* stage/pipeline.zed and driver/middle_end.zed, which no shipped program uses.
+*Reach:* only tests. `stage/pipeline.zed` is in no shipped program; `driver/middle_end.zed` is in `zedc`, `zedi` and `zedsh`, but it imports only the type `RecEffectsTable`, so the faulty function is not called.
 
 **S581. Low, by reading (no shipped program today; Critical once one of the two rewriters is used). Parallel forks and schedule nodes are dropped from the program without an error.** zed/selfhost/stage/residual_rewrite.zed:305 (`step_leaf_node`, last arm `_ -> (rw0, reg_w)`) and zed/selfhost/stage/target_fold_rw.zed:338 (`tf_step_leaf`, last arm `_ -> (rw, parent)`). Both modules copy a function node by node into a new module. The callers handle `#gamma`, `#lambda`, `#theta`, `#elseHandle` and `#parBool` and send every other kind to these two functions, which know neither `#parFork` nor `#dagSchedule`.
 *Failure:* a function with a `#parFork` that has no outputs and whose branches write to a port. The new module contains neither the node nor its branches, so the writes never happen, and the answer is `#ok`. When an output of the fork is used, the residual rewriter stops with `#valueOutOfBounds`, which names the wrong cause. Right: the fork is copied with its branches. The test stage/tests/cov_b3_residual_main_tests.zed (`e14`, `ok_edge`) puts a `#parFork` without outputs into the module and asks only for `#ok`, so it accepts the loss.
@@ -9142,7 +9321,7 @@ A `where` condition of a nested parameter is not checked at the call either: `h(
 **S583. Low, by reading (no shipped program today). Five facts in the termination certificate are constants, so the checks of these facts can never fail.** zed/selfhost/stage/rec_effects_proof.zed always writes `initialized: true, not_shadowed: true` (:79-80), `#finiteFix(#invariantJoin(1))` (:66), `#finiteFix(#finiteDomain(1))` (:69), `#finiteFor(true)` (:95) and `is_finite_receiver: true, body_is_total: true` (:285). The checker verify/termination_check_descent.zed:208-233 tests exactly these fields.
 *Failure:* no input can lead to `#nonFiniteCombinator`, `#nonTotalCombinatorBody`, `#nonFiniteForDomain` or `#shadowedOrUninitializedLoopVariant` for a certificate made by this module. When the producer is wrong about one of these facts, the certificate still states it and the checker accepts it. S580, a local variable taken for a parameter of the same name, is such a case for calls: nothing looks at shadowing.
 *Fix:* compute each field from the syntax tree and the types (loop variable set before the loop, name not bound again in the body, type of the receiver, effects of the combinator body, height of the fixpoint domain), and return `#none` when a fact is not known. Or let the checker derive them from the program, as verify/termination_zir_theta_proof.zed does in part.
-*Reach:* stage/pipeline.zed and driver/middle_end.zed, which no shipped program uses.
+*Reach:* only tests. `stage/pipeline.zed` is in no shipped program; `driver/middle_end.zed` is in `zedc`, `zedi` and `zedsh`, but it imports only the type `RecEffectsTable`, so the faulty function is not called.
 
 **S584. Low, by reading (no shipped program today). The second check of `#chain` proofs skips many chains without a message.** zed/selfhost/stage/decides_wire.zed:180-206 (`replay_wired_chains`). A chain that contains a step with `#le` or `#lt`, or a step justified by `#hyp` or `#sym`, fails `chain_is_kernel_supported` (:114) and is left out: no theorem and no diagnostic. The same happens to all chains in `run_unit_decides` (:373) when the unit is not quiescent and has neither `@decides` declarations nor `#reflect` goals. An error while registering the laws of a theory (:103) or of a chain (:174) is dropped too.
 *Failure:* the chain of S290 (a), `#chain(hyps: [a == b], claims: [a, b], steps: [#hyp])` for the false law `a == b`, is accepted by the first check. The second check, which should be independent, skips it because of `#hyp` and says nothing. Right: a message that the chain was not checked. The test stage/tests/cov_b5_decides_wire_tests.zed (`ch_unsup1` to `ch_unsup3`) contains three such chains and asks only that two others are sealed.
@@ -9152,7 +9331,7 @@ A `where` condition of a nested parameter is not checked at the call either: `h(
 **S585. Low, by reading (no shipped program today). The recursion analysis for the termination certificate does not see calls in default values of parameters, infix calls and `#mutMethodCall`.** zed/selfhost/stage/rec_effects_ast.zed, `scan_callable_decls` and `scan_one_expr_node`. The first scans only `f.body` and `m.body`, never `params[i].default`. The second has arms for `#call`, `#methodCall` and `#name`; `#infixCall` and `#mutMethodCall` fall into the last arm `_ -> acc`, so their operands are visited but the called function is not recorded. The list of called functions goes into the certificate as `external_callees`, and `has_indirect_call` is also taken from this scan. The check in zed/selfhost/verify/termination_check_shape.zed:215-236 refuses a member only for functions in that list or for this flag.
 *Failure:* `g` is a function whose termination is not proved. For `f(n: int, m: int = g(n)) -> int = m` and for a function that calls `g` in infix form, the certificate of `f` lists no called function, so this check cannot report `#unprovedExternalCallee`. For `f(n: int) -> int = g(n)` it does. Not tested: whether the first termination check already refuses the two programs.
 *Fix:* also scan the default values of all parameters. Add arms for `#infixCall` and `#mutMethodCall` that record the called function, or set `has_indirect_call` when it is unknown. Replace the last arm `_ -> acc` by a list of the remaining kinds, so that a new kind of expression is a compile error here.
-*Reach:* stage/rec_effects.zed, used by stage/pipeline.zed and driver/middle_end.zed; no shipped program.
+*Reach:* `stage/rec_effects.zed`, which is in no shipped program. `driver/middle_end.zed` is in `zedc`, `zedi` and `zedsh`, but does not import that file.
 
 **S586. High, confirmed by running. In `for k -> v in m` the range checks give the key the range of the value and give the value no range, so a wrong key is accepted and a correct value is refused.** `zed/selfhost/stage1_driver/static_range_facts.zed:207`, `zed/selfhost/stage1_driver/static_range_nested_aux.zed:103` and `:322`, `zed/selfhost/stage1_driver/static_range_nested_infer.zed:324`. All four places read `binders[0]` and bind it to the element of the iterable. With two binders, `binders[0]` is the key of a map or the position in a list, and the element is `binders[1]`. The second name is not bound at all; if an outer variable has the same name, the range of the outer variable stays in force. The length check (`static_arr_len_check_pat.zed`, `bind_for_gen_env`) and the unit check (`static_units_infer_rules.zed:283-290`) do it right.
 *Failure:* with `type Small = int[0..=9];` and `f(x: Small) -> int = x;`:
@@ -9581,6 +9760,7 @@ Two more faults in the same file: `f64_powf_trace` (line 273) gives NaN for `(-i
 *Fix:* the declared parameter names of the function type must decide the order. In the recording functions map each label to its position in the function type of the callee and store the arguments in that order; for a local name of a known function use its `param_name_to_idx`. If the type is not known, join all arguments into every position. Then the five places can keep `label: #none`. Add these programs as tests; stage1's own secret tracking was not tested with these programs.
 *Second check:* `call_chains.zed:125` writes `label: #none` for every argument (read at `778b6f392`).
 
+*Status:* open at `b26ddca82`, confirmed by running for stage1 and by reading for the unconnected check. `check/taint/collect_a.zed` and `call_chains.zed` are unchanged. Stage1's own secret tracking, which the entry left untested, has the same fault and it is active there: `f(k: v, a: s)` with a secret `s` for the public parameter `a` is accepted and prints the secret, `f(k: s, a: v)` is refused. The run-time order of labeled arguments is right (47 and 47 for both forms tested). S657 has the table.
 
 **S618. Low today (Medium once connected), confirmed by running. A taint limit that is written in a type alias is ignored.** `zed/selfhost/check/taint/transfer_a.zed:297-324, 336-369` (`extract_ast_type_taint`) reads the facets of the written type and walks into tuples, records, arrays and type arguments, but a type name ends the walk (`_ -> stack`). Callers: `collect_a.zed:112` and `:238`, `bind_helpers_a.zed:352`, `struct_defaults_a.zed:153`.
 *Failure:* `g(x: int with taint(#clean)) -> int = x; m() -> int = g(ext_u());` gives a violation. With `type C = int with taint(#clean);` and `g(x: C)` there is none. The same for a result: `g() -> int with taint(#clean) = ext_u();` gives a violation, `g() -> C = ext_u();` none. The compiler of `69c9783ca` accepts such an alias.
@@ -9639,6 +9819,8 @@ A compiler of `e0aad6bf7^` refused these programs only because it refused every 
 
 *Second check, with complete compilers of `24d4cad28` and `b26ddca82`:* confirmed. Three small programs of this form are refused by the first and accepted by the second, which prints the secret (1, 4 and 4).
 
+*Status:* open at `b26ddca82`, confirmed by running. All six programs are accepted and leak: `pick` 2/2/1, `at` 2/9/9, `pk` 2/2/1, `fst` 1/3/6, `s.id()` 1/3/6, `lk` accepted. One more form: `apg(g: (T) -> U, x: T) -> U = g(x);  f(s, p) = apg((h: int) -> h, s)`, 1/3/6, also in older compilers.
+
 **S628. High, confirmed by running. Since `e0aad6bf7` a generic function that puts a parameter of type `T` into a struct field of type `T` is refused, also in programs without any label.** `zed/selfhost/stage1_driver/static_ext_elem_fields.zed:244-270` (`finish_struct_ctor_ffj`).
 The first pass gives every parameter of type `T` the label `taint`. The repair of S476 adds all labels of an argument to the whole new struct when the declared field has a type variable, so the struct carries `taint`, and the function result does not allow it. The repair of S475 covers only a result type that is exactly `T`.
 *Failure:* `struct Box { v: T }  mk(x: T) -> Box(T) = Box(v: x);  f(n: int, p: int) -> int = mk(n).v;` gives `E_TAINT_RETURN_VIOLATION: tainted value returned from untainted function`; `e0aad6bf7^` accepts it, and right is acceptance. Also newly refused: the result types `Box`, `Node(K, V)` and `Node(K, V) | #none`, the form `{ b = Box(v: x); b }`, and `struct Box { v: T, n: int }  sz(x: T) -> int { b = Box(v: x, n: 1); b.n }`, whose result does not depend on `x`. Accepted: fields of type `[T]`, an update with `with`, a variant `#some(x)`, a result `[Box(T)]`.
@@ -9648,6 +9830,8 @@ The cause is confirmed: with the test `has_tvar_marker(ef)` taken out again, the
 
 *Second check, with complete compilers of `24d4cad28` and `b26ddca82`:* confirmed. The constructor program gives the right 4 with the first and is refused with `E_TAINT_RETURN_VIOLATION` by the second.
 
+*Status:* open at `b26ddca82`, confirmed by running. The result types `Box(T)`, `Box`, `Node(K, V)`, `Node(K, V) | #none`, the block form and `b.n` are refused without any label.
+
 **S629. High, confirmed by running. Since `e0aad6bf7` a function that accepts a secret cannot be called with one if another function of the same name has an unlabeled parameter at that place.** `zed/selfhost/stage1_driver/static_taint_d16_struct.zed:149-180` (`meet_taint_d16`, `merge_ovl_fi_d16`).
 The labels allowed for a parameter are now the common part over all overloads, and the argument is compared with this common part, also when the type of the argument is known and selects one overload.
 *Failure:* `@declassify dc(x: int with taint(#secret)) -> int = x;  sk(x: int with taint(#secret)) -> int with taint(#secret) = x;  sk(n: Utf8String) -> int = n.byte_len;  f(s: int with taint(#secret), p: int) -> int = dc(sk(s));` gives ``E_TAINT_PARAM_VIOLATION: tainted arg #0 (`s`) with `taint(#secret)` for untainted param `n` (#0) of `sk` ``; `e0aad6bf7^` accepts it, and right is acceptance, because `s: int` selects the first function. Also newly refused: a local name (`t = s + 1; sk(t)`), the receiver form `s.sk()`, `[s].map((v) -> dc(sk(v)))`, the imported `sk`, and a second overload declared `taint(#clean)`. Accepted: `@declassify` on the labeled overload, overloads with a different number of parameters, methods of different structs.
@@ -9656,17 +9840,23 @@ The labels allowed for a parameter are now the common part over all overloads, a
 
 *Second check, with complete compilers of `24d4cad28` and `b26ddca82`:* confirmed. The overloaded function gives the right 4 with the first and is refused with `E_TAINT_PARAM_VIOLATION` by the second.
 
+*Status:* open at `b26ddca82`, confirmed by running. All forms of the entry are refused. More forms: overloads `int with taint(..)` and `[int with taint(..)]` called with `[s]`, and overloads called with a struct that has a labeled field.
+
 **S630. Low, confirmed by running. Since `e0aad6bf7` harmless parts of a generic struct and of a constant block are refused.** `zed/selfhost/stage1_driver/static_ext_elem_fields.zed:244-270` (`finish_struct_ctor_ffj`), `zed/selfhost/stage1_driver/static_taint_ty_facets.zed:437` (`scan_expr_taint_ty`).
 (a) The labels of one field are given to the whole struct. (b) The scan of a constant looks up names without regard to local names and fields.
 *Failure:* all accepted by `e0aad6bf7^`, refused by `e0aad6bf7`, right is acceptance. (a) `struct Pair { a: T, b: U }  .. Pair(a: s, b: p).b`; `struct Cell { k: Utf8String, v: T }  .. Cell(k: "ab", v: s).k.byte_len`. (b) with `KEY: int with taint(#secret) = 4242;`: `K2 = { KEY = 3; KEY + 1 };`, `K3 = [1, 2, 3].map((KEY) -> KEY + 1);`, and with `struct B { x: int with taint(#secret), y: int }  KB = B(x: 4242, y: 1);`: `K2 = { b = KB; b.y };`.
 *Fix:* (a) keep labels per field; (b) evaluate constants with the evaluator for function bodies, as S478 proposes.
 *Reach:* `zedc check`, `build`, `run`, `emit-obj`.
 
+*Status:* open at `b26ddca82`, confirmed by running. Also `(if true { [KEY] } else { [1] })` as a constant returned as `[int with taint(#secret)]`, and `Box(v: Rec(x: s, y: 7), k: 1).v.y` with `Rec.x` declared labeled (accepted by the compiler of `24d4cad28`).
+
 **S631. Medium, confirmed by running. The new check of constants stops after 512 parts without a message, so a secret in a longer constant passes.** `zed/selfhost/stage1_driver/static_taint_ty_facets.zed:437-445` (`scan_expr_taint_ty`, loop condition `while stk.len > 0 && steps < 512`), added by `e0aad6bf7`.
 The function collects the labels of all names in an expression that the constant evaluator does not know. After 512 visited parts it returns the labels found so far, and the unread rest counts as free of secrets.
 *Failure:* `KEY: int with taint(#secret) = 4242;  K2 = { v = loop k { initial .a = 0; while k < 1; a' = a + KEY + [1, 1, .. 600 ones ..].len; }.a; v };  f(s: int, p: int) -> int = K2;` is accepted and prints 4842 (4242 + 600). With 3 ones instead of 600 it is refused with `E_TAINT_RETURN_VIOLATION`, which is right for both. `K2 = [KEY, 1, .. 600 ones ..].map((q) -> q + 1)[0]` is accepted in the same way.
 *Fix:* remove the limit; the expression tree is finite and has no cycles. If a limit must stay, return the label `secret` when parts are left over.
 *Reach:* `zedc check`, `build`, `run`, `emit-obj`, for a constant with a long table and a secret in one expression.
+
+*Status:* open at `b26ddca82`, confirmed by running. A constant `KEY + 1 + ..` with 300 additions leaks (4542), with 100 and 200 it is refused.
 
 **S632. High, confirmed by running. Labels of arguments are ignored in calls of built-in functions, so `clamp(lo: 1, hi: 9, x: 5)` gives 9.** `zed/selfhost/stage1_driver/lower_call.zed:431` hands the argument values to `try_lower_builtin_call` in the order in which they are written; the labels are not looked at. S457 is the same fault for built-in methods, and S27 was the one for user functions.
 *Failure* (compiler of `69c9783ca`, each compiles without a message):
@@ -9712,6 +9902,7 @@ The ten test files (compiler of `400bf8a64`) and the module reported missing: `c
 *Fix:* in `same_pkg_import_candidates` drop the condition on line 140 (always add prefix + name after the bare name), or store and look up modules by their file path. Add a test with the two-folder project above.
 *Second check:* own copy of the two-folder project: refused by a compiler of `24d4cad28` with the same message, accepted by two older compilers.
 
+*Status:* open at `b26ddca82`, confirmed by running: `libzed_rebind/audit_rebind_parity_test.zed`, missing module `crypto.ct_bytes`.
 
 **S636. High, confirmed by running. Since `69bcc7589` correct programs are refused: every `is` test whose type contains an array of a range type or of atoms with values.** zed/selfhost/stage1_driver/lower_is_payload.zed:548-550 (`emit_deep_is_d`, case `#array`) with lower_is_payload_ext.zed (`is_type_needs_deep_ast_ext`). The case refuses as soon as the element type contains a range, a literal or `#name(...)`, also when the element type is the full element type of the value, so that nothing has to be tested. `is_type_needs_deep_ast_ext` now also follows alias names, so the case is reached from plain names. No module that contains such a test can be compiled.
 *Failure:* `type U32 = int[0..=4294967295]; type Words = [U32];` and `x is Words` with `x: Words | #nil` gives the error "unsupported element refinement inside array `is` type test"; the same for `x is [J]` with `type J = #num(int) | #arr([J])` and `x: [J] | #none`. Right: a plain tag test, as with the compiler of `69c9783ca`, which compiles the `[J]` program and gives `ny`.
@@ -9762,6 +9953,128 @@ The ten test files (compiler of `400bf8a64`) and the module reported missing: `c
 *Failure:* `struct R { f: (f64, f64) -> f64 }` with `r = R(f: (a, b) -> a / b)` is refused: "unhandled `#divByZero` in `/`: divisor `b` is not proven non-zero". Right: accepted; division of plain `f64` never fails. Accepted are `R(f: (a: f64, b: f64) -> a / b)`, `xs.foldl(64.0, (a, b) -> a / b)` and the same lambda passed to a function parameter of that type.
 *Reach:* every program that keeps an `f64` division in a struct of functions, among them both copies of `zed/tests/v091_fuzz_suites/fuzz_hof_ops_and_euclidean_div*.zed`. T226 proposes to add failure handling to that test; the handling is not needed, the refusal is the fault.
 *Fix:* give the lambda parameters the types of the struct field before the division check, as is done for function parameters.
+
+**S645. Low, confirmed by running. A secret unbounded integer with a second label is still accepted in `@cryptosafe` code (rest of the fault repaired by `9bb2f4f9c`).** `zed/selfhost/stage1_driver/static_crypto_iv.zed:124-125` (`eval_bitcall_cs_iv`). `9bb2f4f9c` replaced exact comparisons with the label text `secret` by a search in the label list, but this function still compares `!= "secret"`.
+*Failure:* `@cryptosafe f(k: int with taint(#secret), n: int[0..=255]) -> int with taint(#secret) = bitAnd(k, n);` is refused with `E_CRYPTOSAFE_UNBOUNDED_INT`. With `k: int with taint(#secret) with taint(#untrusted)` and the same labels on the result it is accepted. Right: refused as well, because the time of an operation on an unbounded integer depends on its size. Run with the compiler of `24d4cad28`; the two lines are the same at `72b16aed3`.
+*Reach:* every program with an `@cryptosafe` function whose parameter carries two labels.
+*Fix:* use `!taint_has_secret(..)` in both comparisons, and search `zed/selfhost/stage1_driver` for further comparisons with `"secret"`.
+
+**S646. Low, confirmed by running. The two functions that recognize the short form of an argument or a record field are refused by compilers from `6c8ba63bb` on, and the new one gives a wrong answer with an older compiler when the parameter has no definition number.** `zed/selfhost/check/order/ast_walk.zed:137-153` (`record_fields_have_pun`, added by `716de488b`) and `:129-134` (`args_have_pun`, older). The first matches `(param_def, pun)` with `(pd, #resSingle(ed)) -> pd.raw == ed.raw`. `param_def` has the type `DefId | #none`, so `pd` can be `#none`, and there is no earlier branch for that case. The second does the same with the optional label: `(#none, l) -> l.raw == sym.raw`.
+*Failure:* a small program with the same types and the same `match` is refused by the compiler of `b26ddca82` and by a second, repaired compiler: "unhandled failure atom `#none` in return value (expected `bool`)". An older compiler accepts it, and for `param_def = #none` with a resolved field it answers `false`. Right: compare the names, as the last branch does, here `true`. The key function would then count as independent of its parameter, which is the fault of S466 (a) again. In the repository the message is hidden, because `check` of the whole module does not end (S100).
+*Reach:* tests only; `ast_walk.zed` is in none of the complete compilers.
+*Fix:* put `(#none, _) -> f.name.raw == param_sym.raw` before the first branch, and `(#none, #none) -> false` into `args_have_pun`. With the added branch the small program passes `check`.
+
+**S647. Medium, confirmed by running. An `else` with two failure arms inside a string hole is refused when the string stands in a `match` arm.** `zed/selfhost/syntax/parser/expr_primary_string.zed:235` (`hole_sub_parser`) with `zed/selfhost/syntax/parser/else_expr.zed:135`.
+The parser keeps a flag `in_match_arm`. While it is set, a comma after an `else` arm ends the arm, because the comma belongs to the `match`. Every bracket, call argument and index sets the flag to false for its content. The parser for the content of a string hole copies all fields of the outer parser and resets the block depth and the loops, but not this flag, although the hole is closed by its own brace.
+*Failure:* `f(x: int) -> int | #a | #b { ... } g(k: int, x: int) -> Utf8String = match k { 0 -> "z", _ -> "v${f(x) else #a -> 10, #b -> 20}w" };` gives "parse error: expected `}`, found ,". Right: accepted. The same string outside a `match` is accepted and gives `v10w` and `v20w`; with parentheses around the `else` expression it is accepted in the `match` too.
+*Reach:* `zedc check`, `build`, `run`, `fmt` (compiler of `69c9783ca`) and the complete compiler.
+*Fix:* add `in_match_arm = false` to the record in `hole_sub_parser`. Add the program given here as a test. Related: S557 (the same loop takes too much outside a `match`).
+
+**S648. Low, confirmed by reading. After `xs.pop()` the next state of `xs` gets the type of the popped element.**
+`zed/selfhost/check/gen/widen_update.zed:337-346`: for a `#mutMethodCall` on a plain name the function returns the recorded type of the whole call expression. `zed/selfhost/check/elab/lower_mut_method.zed:46` (`MutCallReturnClass { state_ty, val_ty, returns_pair }`) keeps the value type and the state type apart, and `stage1_driver/lower_coll_ext.zed:407` types `pop` as element or `#empty`.
+*Failure:* `loop { initial xs = [1, 2]; while ..; v = xs*.pop(); }`: the update type of `xs` becomes `int | #empty`. Right: `[int]`. Not run; no code was found that records the type of such a call before this place.
+*Reach:* none today (an import search over the whole tree at `9bcbae193` finds no shipped program).
+*Fix:* take `state_ty` from the classification in `lower_mut_method.zed`.
+
+**S649. Low, confirmed by reading. One piece with a reducer silences the overlap check for all pieces of an indexed family.**
+`zed/selfhost/check/gen/indexed_piecewise.zed:321-332` (`prove_family_entries_disjoint`) sets `any_red` as soon as one piece has `with reducer` (computed per piece in lines 89-95) and then returns `#arbitratedByReducer` for the whole family. `design/03-core-calculus-and-semantics/03-collections-and-remapping.md:70` allows an overlap only when an explicit reducer decides it.
+*Failure:* pieces `h[0..5] <- 1`, `h[3..8] <- 2` without reducer and `h[20] <- 3 with reducer((+))`: indices 3 to 5 are defined twice without a rule, and no message is given. Right: overlap error for the first two.
+*Reach:* none today (an import search over the whole tree at `9bcbae193` finds no shipped program).
+*Fix:* compare pairs; accept an overlapping pair only when the reducer applies to both pieces.
+
+**S650. Low, confirmed by running. Two checks of the static checker never look inside a function that is declared inside a function.**
+`zed/selfhost/stage1_driver/static_check.zed:326-377` (`check_stmt`) ends in `_ -> (env, bare, err)`. The statement kind `#decl` falls into this branch, so the body of a nested function is never given to `check_expr`. Most other errors in such a body are still found by a later pass or by the lowering; two are not: `E_MULTIPLE_BARE_EXPRESSIONS` and `E_FACET_INVALID_WITHOUT`.
+*Failure:* (1) `main() -> int { h(a: int) -> int { a + 1; a + 2 } h(1) }` is accepted, runs and returns 3. (2) `main() -> int { h(a: int with taint(#secret)) -> int = a without taint; h(1) }` is accepted and returns 1. Right: the same error as for the same `h` at top level or written as a lambda, which are both refused. A real leak through form (2), with a secret parameter of the outer function as the argument, is still refused with `E_TAINT_RETURN_VIOLATION`.
+*Reach:* every command that checks a program, in the stage1 driver and in the complete compiler (the complete compiler `check` accepts both programs too).
+*Fix:* add a `#decl` branch to `check_stmt` that checks the body of a nested function with its own parameters, as `check_fn_body` does for a top-level function, and write out the remaining statement kinds in place of `_`, so that a new kind is a compile error here.
+
+**S651. Medium, confirmed by running. A failure atom that was narrowed out of `Struct | Err` still counts as secret when the struct has two labeled fields; for this reason the secure random generator of the library cannot be used.** `mk` in the program below returns the failure of a helper unchanged (`if s is Er { s }`). At that point `s` can only be an atom without a payload, but the checker of the stage1 driver gives it the label of the struct. The refusal comes from the static label check (message "E_TAINT_RETURN_VIOLATION: `mk` leaks taint"); the exact line in `zed/selfhost/stage1_driver/static_taint*` was not located.
+*Failure:*
+```
+PortCaps = [];
+type Er = #bad | #worse;
+struct St { a: [int with taint(#secret)], b: [int with taint(#secret)] }
+struct Rg { a: [int with taint(#secret)], n: int }
+step(k: [int with taint(#secret)]) -> St | Er = if k.len() < 2 { #bad } else { St(a: k, b: k) };
+mk(k: [int with taint(#secret)]) -> Rg | Er { s = step(k); if s is Er { s } else { Rg(a: s.a, n: 1) } }
+main() -> int { r = mk([1, 2]); if r is Er { 1 } else { r.n } }
+```
+is refused; right is acceptance, because the length of a list has no label and the atom carries no data. The same program is accepted when the branch returns the literal `#bad` in place of `s`, so the refusal protects nothing. It depends on the number of labeled fields of `St`: with two (lists or `int`) it is refused, with one it is accepted, whatever other fields there are. Same result with compilers built from `6c8ba63bb`, `69c9783ca` and `b26ddca82`.
+In the library `zed/lib/random/csprng.zed:159` (`csprng_from_entropy`), `csprng_reseed` and `csprng_next_u64` (`:251`) use this form with `FkeStep | EntropyErr`. `check random/csprng.zed` stops with "`csprng_from_entropy` leaks taint". With a literal atom in the first two functions the same message comes for `csprng_next_u64`.
+*Reach:* every program that imports `random.csprng` is refused by `check`, `build` and `run` of the stage1 compiler, including `zed/lib/random/random_test.zed` and `zed/lib/random/tests/audit_claude_s44_csprng_uniformity_rtg_tests.zed`. The refusal of the module is listed under S157 and S399 with the cause S34; the cause given here is different.
+*Fix:* after `s is Er` (and in the other branch of `s is St`) give `s` only the labels of the members that remain. As a detour in the library, return the atoms through a `match` with one literal per atom. Add the program above as an accepted case and, as a refused case, the same function with an atom that has a labeled payload.
+
+**S652. High, confirmed by running; the cause by reading. A label written inside a type argument of a generic struct is ignored, so the secret can be read without any message.** `zed/selfhost/stage1_driver/static_taint_ty_facets.zed:132-158` (`ty_apply_tbl`), called at `:217` and from `type_to_facet_ffj` in `static_field_facets_types.zed`.
+The function that turns a written type into its label record handles only `Map` and `Set`. For every other name with type arguments it returns the record without the arguments (`else { base }`, line 157). `Box(int with taint(#secret))` therefore counts as `Box(int)`.
+*Failure:* `struct Box { v: T, k: int }  KEY: Box(int with taint(#secret)) = Box(v: 4242, k: 1);  f(s, p) = KEY.v;` is accepted and prints 4242. Right: `E_TAINT_RETURN_VIOLATION`, as for `KEY: int with taint(#secret)`. Also accepted:
+- `g(b: Box(int with taint(#secret))) -> int = b.v;` with `g(KEY)`: 4242. The body alone is already wrong and is accepted for every caller.
+- `type SecBox = Box(int with taint(#secret));` with a constant of this type: 4242
+- a constant struct with a field `b: Box(int with taint(#secret))`, read as `C.b.v`: 4242
+- `@declassify mk(x: int with taint(#secret)) -> Box(int with taint(#secret)) = Box(v: x, k: 1);  f(s, p) = mk(s).v;`: 1/3/6
+- the body `b.v` with `b: [Box(int with taint(#secret))]`, `Box([int with taint(#secret)])`, `Pair(int with taint(#secret), int)`, after `(Box(v: w, ..) = b)`-style destructuring, in `b.v + 1`, and as argument of an unlabeled parameter.
+Refused correctly: a tuple type, `Map(int, int with taint(#secret))`, and a struct that is not generic with a labeled field.
+The fault is old: compilers built before `e0aad6bf7` accept the same programs, and also `g(Box(v: s, k: 1))`, which prints 1/3/6 there. The compiler of `b26ddca82` refuses this last call only because of the fault described in the next entry; a repair of that one alone opens it again.
+*Fix:* for a generic struct or alias, build the record from the declared fields: replace each type variable of the field type by the record of the matching type argument and store the result under the field name in `field_facets`. Repair it together with the next finding. Tests: the programs above must be refused.
+*Reach:* `zedc check`, `build`, `run`, `emit-obj`.
+*Second check:* confirmed at `bb908a550`: a function with the parameter `b: Box(int with taint(#secret))` and the result `int = b.v` is accepted and prints the secret 4242; the same function with a struct that is not generic is refused.
+
+**S653. High, confirmed by running; the cause by reading. Since `e0aad6bf7` a generic struct that holds a labeled value can no longer be passed or returned, even where the declared type carries the label.** `zed/selfhost/stage1_driver/static_ext_elem_fields.zed:244-270` (`finish_struct_ctor_ffj`).
+For a field whose type is a type variable, the labels of the argument are joined into the label of the whole struct. No parameter or result type `Box(int with taint(#secret))` can match that. The cause is the same as in the entry on `mk(x: T) -> Box(T)` (S628); that entry covers programs without a label, this one covers the correct labeled use.
+*Failure:* `struct Box { v: T }  @declassify dc(x: int with taint(#secret)) -> int = x;  rd(b: Box(int with taint(#secret))) -> int = dc(b.v);  f(s, p) = rd(Box(v: s));` gives ``E_TAINT_PARAM_VIOLATION: tainted arg #0 (`Box(..)`) with `taint(#secret)` for untainted param `b` (#0) of `rd` ``. Right: accepted, 1/3/6; the compiler of `24d4cad28` does this. Also newly refused:
+- `mk(x: int with taint(#secret)) -> Box(int with taint(#secret)) = Box(v: x);`
+- `@declassify dc(b: Box(int with taint(#secret))) -> int = b.v;` called with `Box(v: s)`
+- a local variable with this type
+- `unb(b: Box(T)) -> T = b.v;` in `dc(unb(Box(v: s)))`
+Accepted: a field declared with the label, a parameter `b: Box(int) with taint(#secret)`.
+*Fix:* store the labels of the argument under the field name in `field_facets` and not in the label of the whole struct, and compare field by field with the declared type. This needs the repair of the previous finding, otherwise the declared type has no label to compare with. Tests: the four programs must be accepted, and `f(s, p) = Box(v: s).v` must stay refused.
+*Reach:* `zedc check`, `build`, `run`, `emit-obj`.
+*Second check:* confirmed at `bb908a550`: `Box(v: s)` for a parameter with the matching label is refused with `E_TAINT_PARAM_VIOLATION`.
+
+**S654. High, confirmed by running; the cause by reading. A method called on a struct value that holds a secret can return the secret: the check never compares the receiver.** `zed/selfhost/stage1_driver/static_taint_pure_ext_walk.zed:299-325` (`check_body_call_arg_facets_ffj`, case `#methodCall`).
+The label record of the receiver (`rr`) is computed, but only `mc.args` is passed to `check_fi_args_w`. The result gets the label that the method body has for an unlabeled `this`, that is, none.
+*Failure:* `struct Rec { x: int, y: int }  Rec.m1() -> int = this.x;  f(s, p) = Rec(x: s, y: 1).m1();` is accepted and prints 1/3/6. Right: refused, as for the free function `m1(r: Rec) -> int = r.x` with the same argument. Also accepted: the receiver in a local variable, inside `[Rec(x: s, y: 1)].map((r: Rec) -> r.m1())`, and with the label `#pii`. Refused correctly: methods of `int`, methods of a union, a field declared with the label, a labeled argument of the method.
+The compilers of `b26ddca82` and `24d4cad28` and an older one behave the same. S381 (method with the name of a built-in method) and S427 (generic functions) are other causes.
+*Fix:* treat the receiver as argument 0: compare `rr` with the record of the declared type of `this` by the function that is used for the arguments, for `#methodCall` and `#mutMethodCall`. Tests: the program above must be refused; the same method on `Rec(x: 1, y: 1)` must be accepted.
+*Reach:* `zedc check`, `build`, `run`, `emit-obj`.
+*Second check:* confirmed at `bb908a550`: the method on the record is accepted and prints 6; the same code as an ordinary function is refused.
+
+**S655. Medium, confirmed by running; the cause is inferred. A list or map that holds a labeled value cannot be passed to a generic parameter `xs: [T]` or `m: Map(K, V)`, although a parameter `x: T` accepts the value itself.** Probably `zed/selfhost/stage1_driver/static_taint_s80.zed:287-325` (`facet_taint_sub_s80`): the exception `has_tvar_marker(exp)` is asked for the whole parameter type, and the label of the elements (`act.elem_taint`) is then compared with an element type that is only a type variable.
+*Failure:* `cnt(xs: [T]) -> int = 1;  f(s, p) = cnt([s]);` gives ``tainted arg #0 with `taint(#secret)` for untainted param `xs` (#0) of `cnt` ``. Right: accepted, the result is constant. Also refused: `hd(xs: [T], d: T) -> T = xs[0] else #outOfBounds -> d;` in `dc(hd([s], p))` with a declassifying `dc`, `map2(xs: [T], g: (T) -> U) -> [U]`, and `cnt(m: Map(K, V))` with `{1 -> s}`. Accepted: `x: T` with `s`, `q: (T, int)` with `(s, 1)`, `xs: [T] with taint(#secret)`. No generic list function can therefore be used on secret data, except when it is annotated for one label. This is the remaining part of S346 (c), which `e0aad6bf7` repaired for `x: T`.
+*Fix:* apply the exception for type variables to each part of the type (elements, keys, values) as it is applied to the whole. Do it together with S427, because the result must then carry the label of the elements.
+*Reach:* `zedc check`, `build`, `run`, `emit-obj`.
+
+**S656. Medium, confirmed by running; the line by reading. An own function cannot be called with a dot on a text value.** `zed/selfhost/stage1_driver/lower_rt_str.zed:369` (`lower_str_pred_or_replace`), reached from `zed/selfhost/stage1_driver/lower_rt.zed:283-284`.
+*Failure:* `sk(q: Utf8String) -> int = q.byte_len;  f(s: int, p: int) -> int = "abc".sk();` gives "unknown string/bytes method `sk`". Right: 3, as `sk("abc")`. The same with a local variable, with a field `v.n.sk()` and with a second argument. Receivers of type `int`, `f64`, `bool` and `[int]` work. `design/03-core-calculus-and-semantics/02-values-and-equality.md:102` says that `x.f(args...)` resolves to `f(x, args...)`.
+*Fix:* before the error, look for a function in scope whose first parameter has the type of the receiver, as is done for the other types. Tests: the four forms above, and `Bytes`.
+*Reach:* `zedc check`, `build`, `run`, `emit-obj`.
+
+**S657. High, confirmed by running. In a call of a function value the labels of the arguments are ignored by the secret check, so a secret goes to a public parameter and is printed; a function value held anywhere except in a parameter of the current function is not checked at all.** `zed/selfhost/stage1_driver/static_taint_s80_calls.zed:390-407` (`check_lam_or_arrow_call`) compares argument number `k` with parameter number `k` of the function type and never reads the label, although the generated code does put labeled arguments into the right slots. The table it uses (`collect_arrow_params`) contains only the parameters of the current function, and for every other callee the answer is `#none`, "no fault".
+*Failure:* with `wr(a: int, k: int with taint(#secret)) -> int with taint(#secret) { _ = writeStdout("a=${a} "); k }`, `T = (a: int, k: int with taint(#secret)) -> int with taint(#secret)` written out, `s: int with taint(#secret)` = 5 and `v: int` = 3:
+
+| Program | Right | Result at `b26ddca82` and `6c8ba63bb` |
+|---|---|---|
+| `ap(f: T, s, v) = f(k: v, a: s)`, called with `wr` | refused | **accepted, prints `a=5`, the secret** |
+| `ap(f: T, s, v) = f(k: s, a: v)` | accepted | **refused**: "tainted arg #0 (`s`) for untainted param (#0) of `f`" |
+| the first two through a second helper `ap(f, s, v) = ap1(f, s, v)` | refused / accepted | **accepted / refused** |
+| `f(k: v, a: s)` where the function reads `t[a mod 4]` of a table | refused | **accepted**: a table read at a secret index |
+| `h: T = (a, k) -> ..; h(k: v, a: s)` | refused | **accepted** |
+| `f(s, v)` without labels | refused | refused |
+| `h = f; h(s, v)`; `t = (f, 1); h = t[0]; h(s, v)`; `h = o.run; h(s, v)` and `(o.run)(s, v)` with `struct Ops { run: T }`; `h = mk(); h(s, v)` with `mk() -> T`; `type Fn = T; ap(f: Fn, ..) = f(s, v)` | refused | **accepted, all six** |
+| `h: T = named; h(s, v)`, `h = if c then n1 else n2; h(s, v)`, and `named(k: v, a: s)` directly | refused | refused |
+
+The result of such a call is labeled when any argument is, so the leak needs a callee that prints, stores or branches on its public parameter, or a caller whose result is labeled as well.
+*Fix:* keep the parameter names of the function type beside the labels (`collect_arrow_params`), and map each label to its position before the comparison, as `bind_callee_fenv` (`zed/selfhost/stage1_driver/static_taint_pure_ext.zed:204-217`) already does for named functions. Resolve type aliases first. For function values that are not parameters, keep the labels of the parameters in the value's facet, next to `@ret`, so that they travel through `=`, tuples, fields and results; if the parameters of a callee are not known, refuse a labeled argument. Add the rows of the table as tests, both directions.
+*Reach:* `zedc check`, `build`, `run`, `emit-obj`. S390 describes the same gap for `#clean`, S617 for the check that is not connected yet.
+*Second check:* confirmed at `bb908a550`: `f(k: v, a: s)` with a secret `s` is accepted and prints it; `f(s, v)` is refused.
+
+**S658. Medium, confirmed by running. The compilers of `6c8ba63bb` and of several earlier commits refuse a correct loop that collects values computed from a constant map, when the loop variable has no written type; two files of the x86-64 backend therefore do not compile.** `zed/backend/x64_full/x64_matmul_4x4_48_kernel.zed` (`emit_gpr_48_muls`, `emit_avx2_48_muls`), `zed/backend/x64_full/x64_matmul_4x4_48_unroll.zed:163-165` (`build_leaf8x8_jam_insts`), at `be004c278`. S542 describes the same refusal for array elements (`| #outOfBounds`). With constant maps it appears even though the key is a literal that is in the map, and also when the value is only an argument of a called function.
+*Failure:* `OP = { #a -> 1, #b -> 2 }; f(xs: [int]) -> int = xs.len; g(n: int) -> int { ac = loop t { initial .acc = []; while t < n; acc' = acc.push(OP[#a]); }.acc; f(ac) }` gives "type mismatch in call to `f` arg #0: expected `[int]`, got `[int | #notFound]`". Right: accepted; `ys = [OP[#a]]; f(ys)` is accepted, `initial .acc: [int] = []` is accepted, and two older compilers accept the program and run it correctly.
+*Fix:* in the checker, use the type of the lookup after the check that the key is present, as for the list literal, when the element type of an untyped empty list is taken from the first `push` or `++`. In the two files write the type of the loop variable.
+*Reach:* every Zed program; every program that imports the x86-64 pipeline and is built with the compiler.
+
+**S659. Low, confirmed by running. The unit check of `jvp` refuses equal units when they are written with fractional powers of prefixed units.** `zed/selfhost/check/ad/units.zed:304-331` (`units_dimensionally_equal`, `frac_factors_eq`). Two units are compared by comparing their lists of fractional factors entry by entry. The lists are not in a normal form: `km^(1/2)*ms^(1/2)` keeps the two factors 1000^(1/2) and (1/1000)^(1/2), whose product is 1, and `m^(1/2)*s^(1/2)` has none. Failing input: `check_jvp_units` in the mode `#strictSameUnit` with the argument unit `km^(1/2)*ms^(1/2)` and the tangent unit `m^(1/2)*s^(1/2)` gives `E_AD_UNIT_MISMATCH`; the right result is acceptance, as for `km*ms` and `m*s`, which is accepted. The function `bexp_rational_ratio_to` in `zed/selfhost/domains/units/base_exp.zed:388` finds the ratio 1 for the same two units. The order of the list has the same effect: 1000^(1/2) and 60^(1/2) in the other order would compare unequal (by reading). Reach: tests only; an import search from the shipped programs finds `check/ad/units.zed` from two test programs and from no command. *Fix:* compare with `bexp_rational_ratio_to(ea, eb)` and accept when the ratio is 1.
+
+**S660. Low, confirmed by running. `swap_remove_frac` is documented as an O(1) swap but copies the rest of the list.** `zed/selfhost/domains/units/base_exp.zed:97-116`, called at lines 190 and 204. The comment says "swap-remove matching Rust `Vec::swap_remove`" and "in `O(1)` swaps". The code copies both parts of the list and keeps the order. Example: removing the first of the factors 2, 3, 5, 7 (each to the power 1/2) gives 3, 5, 7; a swap-remove gives 7, 3, 5. The computed unit is right in both cases and the lists are short, so only the comment is wrong, and any comparison with the Rust version by list order differs. Reach: the file is linked into the full compiler (by an import search); no wrong result follows from it. *Fix:* correct the comment and rename the function to `remove_frac`; keeping the order is the better behavior.
 
 ### Whole-tree check
 
@@ -10368,6 +10681,8 @@ A newer build prints -1 instead of 0 in the first and third row, so the result d
 
 *Status at `d801409be`:* repaired (`d4b089ddd`); by reading at `d4b089ddd`; the unit test of the commit fails before it (result 2) and passes after it (result 0), by running.
 
+*Status:* repaired at `bb908a550`, confirmed by running: the five divisions of the entry give 428571428, -428571429, 306783378, 0 and 429496729; already right at `b26ddca82`.
+
 **B25. High, confirmed by running. 51 places in the source still expect `#outOfBounds` from a map lookup. Neither 0.9.0 nor the current stage1 accepts the x86-64 back end, so the documented build from a released compiler cannot work.** Since `f28106ce7` a missing key gives `#notFound` (S87). An approximate text search finds 51 matches with an arm `#outOfBounds` on a map with constant keys: 21 in `selfhost`, 16 in `backend`, 14 in `lib`. `check` refuses such a file: 0.9.0 with `E_UNREACHABLE_MATCH_ARM: bare atom #outOfBounds cannot match int | #notFound`, stage1 of `53804180d` with `E_UNHANDLED_FAILURE: unhandled failure atom #notFound`. Both refuse `x64_full/{encode,encode_simd,superopt,superopt_peephole_core}.zed` and `mcu_cortex_m/encode.zed`.
 In an old lenient compiler, which accepts them, a missing key reads as 0 without a message. B23 is one result of that.
 Places where the key is a variable, so that a wrong result is possible: `backend/x64_full/encode.zed:43,63,68`, `superopt.zed:208,232`, `superopt_peephole_core.zed:363`, `backend/mcu_cortex_m/encode.zed:239,244,251`, `selfhost/codegen/pmu_ops.zed:104`, `selfhost/codegen/quant_simd/reference_pack.zed:76,104,124,130`, `lib/net/hpack.zed:150`, `fixed_core::mcu_target_profile`. I checked the encoder tables: they contain every operation that is asked for, so no wrong encoding follows from them.
@@ -10589,6 +10904,8 @@ returns 6732779179; the right value is 5362658163434 (Python). `bitAnd(bitAnd(k,
 
 **The proposed repair was tested.** A compiler built from `fbf6c01ab` with this repair (and those of B26 and C64) gives 5362658163434 for the function above, 1593 where 2 was printed, and the right result for the other programs of this entry and for 526 random integer programs. The source itself is not repaired.
 
+*Status:* repaired at `d4b089ddd`. `b6335c9e1` adds a second protection, by reading: `zed/backend/x64_full/superopt_peephole_core.zed` returns `#noMatch` for every checked instruction.
+
 **Addition to B28 (same cause, wider reach), confirmed by running with three compilers up to 6c3f3d7e2. `mod` by a power of two after another `mod` or mask is also wrong for integers of 2^62 and more.** `zed/backend/x64_full/superopt_peephole_core.zed`, `try_bit_shift_imm`. B28 names only nested `bitAnd`. `n mod 2^k` becomes the same mask, so ordinary arithmetic is affected too.
 *Failure:* `(n mod 4096) mod 8`, `(n mod 4294967296) mod 8` and `bitAnd(n, 4294967295) mod 8`, called in a loop over a list, give 2 for n = 36893488147419103237 and 1 for n = 9223372036854775813; the right value is 5 (Python). `bitAnd(n, 7) mod 8` is right. Division (`bitAnd(n, 4294967295) div 8`) was right in this program.
 *Fix:* the repair in B28 should cover it; add these three forms to its test.
@@ -10596,6 +10913,8 @@ returns 6732779179; the right value is 5362658163434 (Python). `bitAnd(bitAnd(k,
 **Status at `5b293b6a7`: open.** The source file has not changed since `c0c2fccb6`. The repair was built and tested together with those of the related faults; see the test of the fix in B29.
 
 *Status at `d801409be`:* repaired (`d4b089ddd`); by reading at `d4b089ddd` (B28: the rules named in the entry).
+
+*Status:* repaired at `bb908a550`, confirmed by running: nested masks and `mod` of large integers give 5362658163434, 5, 5, 5 on x86-64; already right at `b26ddca82`.
 
 **B29. Critical, confirmed by running (compilers of `29cf07be9` and `6c3f3d7e2` with the B26 repairs); the source is unchanged at `c0c2fccb6`. Updating an array or a record also changes the old value that is still in use.** `stage1_driver/rc_zero_alias_pass.zed:58-116` (`find_inv_phi_repl`), called through `rza_simplify_inv_rc_phis` at `rc_pass_emit.zed:467`; added in `9a1ee3c2a`
 
@@ -10632,6 +10951,8 @@ The exit code is 0, and strict mode reports nothing.
 *Two more short forms, still open at `d4b089ddd`, by running:* with `struct B { o: [int], k: int }`, `f1(b: B, v: int) -> (B, int) = (B(o: b.o.push(v), k: b.k), b.o.len);` gives length 1 for an empty array, right 0. `f6(b: B) -> (B, int) = (B(o: b.o, k: b.k + 7), b.k)` with k = 1 gives 8, right 1. The committed tests of `rt_regex_thompson` and `rt_packed_prim` therefore end with exit code 1 with this compiler and pass with one in which this entry is repaired.
 
 *Repair:* the patch of Appendix A repairs this entry. With it, the update programs and the regular expression and glob calls named above are right.
+
+*Status:* repaired at `bb908a550`, confirmed by running: the program of the entry gives 34, without a leak.
 
 **Addition, Critical, confirmed by running. An array built by `for` and one unused update are enough.**
 `zed/selfhost/stage1_driver/rc_zero_alias_pass.zed:58-116` (`find_inv_phi_repl`).
@@ -10755,6 +11076,8 @@ gives 705; right is 505. The array is freed and then used again. In random progr
 
 *Status at `b26ddca82`, by running complete programs:* open; the program gives the same wrong result as with a compiler of `24d4cad28`.
 
+*Status:* repaired at `bb908a550`, confirmed by running: the program of the entry gives 505. A record passed to two calls joined with `&&`, and `match u { #a(p, (s, k)) -> s }` on `#a(bool, (Utf8String, int)) | #b(int)`, were not run again.
+
 **Addition to B30, Critical, confirmed by running (compiler of `400bf8a64`; the fault is as old as this entry). A pair that is popped from an array of pairs, pushed back and popped again reads freed memory.** The same call (`zed/selfhost/stage1_driver/ir_opt_arr_uniq.zed:327`) with `is_a_dead_after` (`ir_opt_arr_uniq_reorder_apply.zed:245`) is the cause. The fault appears when both elements of the second popped pair are read, at all optimization levels.
 
 *Failure:*
@@ -10821,6 +11144,8 @@ prints 42211027 without any error message; right: 337. The shorter form with `s2
 
 *Status at `d801409be`:* open; `ir_opt_licm_arr.zed` unchanged; by running at `cf799393f` the program does not end.
 
+*Status:* repaired at `bb908a550`, confirmed by running: the program gives 6; at `b26ddca82` it did not end.
+
 **B34. Critical, confirmed by running (0.9.0 and all later compilers tried); the source is unchanged at `04237e765`. One small `push` anywhere in the program makes large integers read from a `for`-built array come out as wrong numbers.** `ir_opt_bigint_elim.zed:224–262` (`fold_fn_bi`), `ir_opt_v5_sroa_unroll_ext.zed:54–111`.
 The pass decides once for the whole program whether any element of any `[int]` can be outside 64 bits. It looks at the values written by `push`, `set`, `repeat`, array literals and stores followed by `s1_int_drop`. The direct store used by `for i in 0..<n { .. }` and `for x in a { .. }` is not looked at. If all the writes it sees are small, the checks, copies and releases of large integers are removed for every array.
 *Failure:* `a = for i in 0..<3 { 9223372036854775807 + i }; b = [z].push(3);` then `a[2]` prints 6504680288289816578; right is 9223372036854775809, which is also printed when the unrelated `push` line is removed. There is no error, also not with `ZED_RT_STRICT=1`. A second effect of the same decision is that `set` on such an array does not release the old element.
@@ -10829,6 +11154,8 @@ The pass decides once for the whole program whether any element of any `[int]` c
 **Correction: wider than described, and the fix is not complete (confirmed by running; cause by reading).** No `push` is needed: `t = [9223372036854775807, 10 + n].scan((+)); "${t[1] else #outOfBounds -> 0}"` prints 6504680288289816577; right is 9223372036854775818. `v5_fold_ext_nb` (`ir_opt_v5_sroa_unroll_ext.zed:54-111`) leaves `anb_ok` true for every runtime function that it does not name. *Fix:* list the runtime functions that are safe and set `anb_ok` to false for all others.
 
 **The first repair was built and is not complete (confirmed by running).** A compiler in which `fold_fn_bi` also joins the value of every plain `store_i64` still prints 6504680288289816578 for the program of this entry. The other programs of B33 to B35 that I ran are right with it. So a second cause remains; the next thing to look at is which proof marks the stored sum as "not a large integer". *(Corrected: the safe change named here before, `try_anb` set to false, was tried in the running compiler and does not help. See B73.)*
+
+*Status:* repaired at `bb908a550`, confirmed by running: gives 9223372036854775809; at `b26ddca82` it gave 6504680288289816578.
 
 **Addition to B34 (its second effect), confirmed by running in three compilers and in a copy without the passes of B29 and B30. `set` of a small value alone, with no `push` in the program, leaks one large integer.** The value read back is right, so a comparison of outputs does not show it. With a `push` of a small value the results are wrong as well: one program gives 6504680288289816580 instead of 110680464442257309696. If only large values are written, everything is right and nothing leaks, as B34 predicts. *Fix:* as in B34; add a `set`-only test with the leak check on.
 
@@ -10844,6 +11171,8 @@ The pass decides once for the whole program whether any element of any `[int]` c
 For a value with several sources (a loop variable, the result of an `if`) the function decides whether it can ever be a large integer. It starts with "never" and stops at the first source without a known range. If that first source is a plain constant from 2^62 to 2^63 − 1, or from −2^63 to −2^62 − 1, the other sources are not looked at and "never" is returned. The checks in front of `mod`, `div` and comparisons are then removed and work on the address of the number.
 *Failure:* `v = loop k { initial .i = 0; initial .v = 9223372036854775800; while i < 4; v' = v + 5; i' = i + 1; }.v` prints the right 9223372036854775820, but `v mod 1000` gives 579 (right 820) and `v div 10` gives 650468028828981657 (right 922337203685477582). A hash loop that starts with 6364136223846793005 and masks to 64 bits gives `mod 1000` = 580, 582, 585 instead of 471, 794, 568. The numbers also stay in memory. The same start values lead to a lost reference when the result is pushed into an array and read again (strict runtime: exit 87); that this has the same cause is inferred.
 *Fix:* remove `&& ok` from the condition `while pi < pen - pst && ok`, so that all sources are read; the range is still given up after an unknown source because `ok` stays false. Add tests with both orders of the `if` arms.
+
+*Status:* repaired at `bb908a550`, confirmed by running: gives 820 without a leak; at `b26ddca82` it gave 579 and left 4 objects.
 
 **Addition to B35, confirmed by running. The unexplained memory loss (`lin5025`) is B35; the range given there is one too small on the negative side.** `ir_opt_bigint_elim_facts.zed:13` (`#safe` = 2^62 − 1), used by `in_safe_i62` in `eval_phi_guarded`. The bounds are symmetric, so the start value −2^62 itself is also refused as "outside", which stops the search with the answer "never large". The affected constants are 2^62 to 2^63 − 1 and −2^63 to −2^62 (B35 says −2^62 − 1). *Failure:* `f(n: int) -> int = loop j { initial .s = -4611686018427387904; while j < n; s' = s * 3 + 1; }.s mod 1000;` with n = 4 gives 581; right is 816 (Python and an older compiler), and four numbers stay in memory. With start −(2^62 − 1), or with the start value passed as a parameter, the result is right. In `lin5025` the functions `f0` and `f3` start such a loop at −2^62; with `+ (n - 5)` added to these two start values (n is 5, but the compiler cannot know it) nothing stays in memory. (`+ (n - n)` changes nothing, presumably because it is folded to 0.) The fault needs no loop: the first arm of `if` or `match`, or the result of a function, is enough. `(if w == 0 then (-9223372036854775808) else (-9223372036854775809)) mod 1000003` gives 324658 for w = 1; right is 324657. *Fix:* as in B35; add −2^62 to its tests.
 
@@ -10924,6 +11253,8 @@ Both passes move the reads of an array header in front of the loop and test only
 *Failure:* `h1(n: int, u: [f64] | #none | #k(int)) -> f64 = loop i { initial .t = 0.0; while i < n; t' = t + (match u { #none -> 0.5, #k(z) -> 2.0, (v is [f64]) -> v[i] else #outOfBounds -> 100.0 }); }.t` called with `#k(3)` stops with a segmentation fault; right is 6. The same happens with `[f64] | int`, `[f64] | bool` and `[f64] | #k(f64)`. `[f64] | #none` is right.
 *Fix:* in both passes, move a header read only when every branch between the loop header and the read is the loop's own exit test or belongs to the read itself (null, flags, bounds). A tag test that does not change in the loop can be copied in front of the moved read. `ir_opt_flat_arr_raw_ptr.zed` treats the same loops and needs the same check. Add the four unions as tests.
 
+*Status:* repaired at `bb908a550`, confirmed by running: five programs are right; at `b26ddca82` one of them ended with a segmentation fault.
+
 **Addition to B36. Critical instead of High, confirmed by running (three compilers, old and new). The crash also occurs with `[int]`, with zero iterations, and it comes from three passes, not two.**
 *Failure:* `f(u: [int] | #k(int), n: int) -> int = loop i { initial .s = 0; while i < n; s' = s + (match u { #k(q) -> 1, (v is [int]) -> (v[i] else #outOfBounds -> @sentinel 0) }); }.s` with `f(#k(z), 5)` stops with a segmentation fault; right is 5. It also crashes for `f(#k(z), 0)`, where the loop body never runs (right: 0), and for `#k(4096)`. The machine code tests the register for 0 and then reads through it before the loop; for `#k(q)` it holds `q`. With `[int] | #none`, or with only `v.len` in the array arm, the result is right. No large integers and no float arrays are needed, so ordinary code with a union parameter is affected.
 *Cause (confirmed by switching passes off):* with passes 14 (`ir_opt_licm_arr`), 16 (`ir_opt_f64_mem`, which calls the raw array hoisting) and 30 (`ir_opt_flat_arr_hoist` with `ir_opt_flat_arr_raw_ptr`) all switched off the result is 5. With any one of the three left on, the program crashes. The doubt in B36 about `ir_opt_flat_arr_raw_ptr.zed` is therefore confirmed for pass 30 as a whole.
@@ -10960,6 +11291,8 @@ Both passes move the reads of an array header in front of the loop and test only
 
 *Status at `d801409be`:* repaired (`d4b089ddd`); by reading at `d4b089ddd`; the unit test of the commit fails before it (result 8) and passes after it (result 0), by running.
 
+*Status:* repaired at `bb908a550`, confirmed by running: gives 8.
+
 **B39. Critical, confirmed by running (compilers of `29cf07be9` and `6c3f3d7e2`); the cause is by reading. Integer division of a negative constant can be one too small.** `zed/selfhost/stage1_driver/ir_opt_scalar.zed:206-210` (`try_fold_bin_i64`).
 *Failure:* with `min2(a, b) = if a < b then a else b` and
 `r(a, b, c, d) = min2(min2(a div b, a div c), min2(d div b, d div c))` (each `div` with `else #divByZero -> @sentinel 0`), `r(-7, 2, 4, 9)` gives -5; right is -4. The test `domains_wto_luf/t04_bitrange_interval_transfers.zed` fails for this reason (it gets the interval -5..4, right is -4..4). It is only type-checked in CI.
@@ -10971,6 +11304,8 @@ Both passes move the reads of an array header in front of the loop and test only
 **Fix tested, it works** (built into a private copy of the compiler; the patch is in Appendix A). The folder rounded down, but `IR_DIV` at this level is the machine instruction `idiv`, which rounds toward zero. 702 random constant divisions: 17 wrong before, 0 after.
 
 *Status at `d801409be`:* open; by reading and running (-5, right -4); `ir_opt_scalar.zed:203-230` still folds `div` and `mod` rounding down. Named by `d4b089ddd`, but not changed there.
+
+*Status:* repaired at `bb908a550`, confirmed by running: three programs are right, among them the one that gave -5 instead of -4 at `b26ddca82`.
 
 **B40. Critical, confirmed by running (source program, three compilers up to 6c3f3d7e2; the source file is the same at c0c2fccb6). A square root whose operand and result share a register is taken of the wrong register.** `zed/backend/x64_full/x64_v7_avx2_sib_vn.zed:343` and the rewrite loop at `:362-376` (`try_xmm_coal`, called by `x64_v7_retarget_xmm`, which every compiled function passes through). To save a move, the pass changes the instruction that computes `tmp` so that it writes `acc` directly. It accepts `sqrtsd tmp, tmp` as the start of the value, but this instruction also reads `tmp`. The rewrite then renames both operands, so `sqrtsd xmm14, xmm14; movsd xmm8, xmm14` becomes `sqrtsd xmm8, xmm8`, which reads whatever xmm8 held before. The machine code check after the pass accepts the result.
 *Failure:*
@@ -10997,6 +11332,8 @@ Ordinary formulas with one root, such as a distance or the solution of a quadrat
 **Fix tested, it works** (built into a private copy of the compiler; the patch is in Appendix A). 900 random values with nested roots: 9 wrong before, 0 after.
 
 *Status at `d801409be`:* repaired (`d4b089ddd`); by reading at `d4b089ddd`; wrong at `cf799393f` by running.
+
+*Status:* repaired at `bb908a550`, confirmed by running: three programs are right. They were right at `b26ddca82` already; `e796ca075` does not contain the repair.
 
 **B41. Low, confirmed by running at pass level; not reachable from a source program today. `inst_reads_gpr` does not see the index register of a store or FP access with base + index addressing, so the peephole pass deletes the instruction that sets the index.** `zed/backend/x64_full/x64_peephole_ext.zed:70`. Ops 81 to 85 (`store_sib`, `movsd_load_sib`, `movsd_store_sib`, `vmovsd_load_sib`, `vmovsd_store_sib`) reach the last branch, which tests only `ins.dst == r || ins.src == r`. The index register is in `src2`. By reading, ops 81 to 85 are built only by the pass that runs after scheduling (`x64_sib_peep_core.zed:235-240`), while this function is used only during lowering, so no program is wrong now. A pass order change would make it a silent memory error.
 *Failure:* `mov r8,3; mov [rbx+r8*8+0x68],rsi; (epilogue) ret` given to `x64_peephole_ext_stream` comes back without `mov r8,3`; the store then goes to the address made from the old r8. Also `test rcx,rcx; sete r14b; movzx r14,r14b; mov rdx,r14; mov [rbx+r14*8+0x68],rsi; mov r14,5` comes back as `sete dl; movzx rdx,dl; mov [rbx+r14*8+0x68],rsi; ...`, where r14 is never set. The right result is that of the unchanged bytes: both versions were executed from the same registers and memory, and the memory differs.
@@ -11249,6 +11586,8 @@ The pass reads length, flags, count and data pointer of the array once before th
 
 *Status at `d801409be`:* open; `ir_opt_arr_uniq.zed` unchanged; wrong by running.
 
+*Status:* open at `bb908a550`, confirmed by running: the program gives 1111, right is 1133. The message of `e796ca075` names the range B29 to B85, but the patch it applies leaves this entry open.
+
 **B60. Critical, confirmed by running. Two records matched as a pair inside a loop are freed while their fields are still read: wrong results without a message.** `zed/selfhost/stage1_driver/rc_zero_alias_borrow.zed:169-208` (`owner_live_after_drop`), called from `cfg_local_owner_alive` (`:231`) and `rza_elide_borrowed_loads_ext` (`:367`), which runs in `rc_borrow_analyze_workspace`. This function decides whether the object that owns a loaded value is still in use later, so that the reference count of the loaded value need not be raised. It searches forward for any later use of the owner. In a loop the search follows the jump back to the loop start and finds the uses of the object that the *next* round creates under the same number. It stops at the place where the owner is defined only if the owner is a block parameter (`redef_b = if .. IR[#block_param] then gi(vb, owner, -1) else -1`), not if it is the result of a call. The owner is then taken to be alive although it is freed in this round, and the count that kept the records alive is removed.
 *Failure:* with `struct T { s: int, xs: [int] }`, `mk(n, k) -> T | #bad = if n < 0 { #bad } else { T(s: n + k, xs: [n, k, n + k]) }` and `n = 1`, a loop over `q` in 0..2 adds `match (mk(n + q, 5), mk(n + q, 6)) { ((a is T), (b is T)) -> if a.s != b.s { z = fresh(q); w = fresh(q + 1); a.xs.sum * 1000 + b.xs.sum + (z.sum + w.sum) * 0 } else { 0 }, _ -> 0 }`, where `fresh` makes a new array. Result 30051; right is 42048 (calculated in Python; compilers built from sources before this function existed also print 42048). With `ZED_RT_STRICT=1` the program crashes. The same `match` outside a loop is right. Also affected: `for q in 0..<3 { match (..) .. }` and a comparison `a.s == b.s && a.xs.len == b.xs.len` in a loop (the results were right in the normal run, but freed memory was read).
 *Fix:* stop at the block that defines the owner for every kind of owner: `redef_b = if owner >= 0 then gi(vb, owner, -1) else -1`. Checked by changing only this condition in a private copy of the compiler: 42048, no strict stop, no leak, for all six forms of the program. Add the program above to the compiler tests and run it with `ZED_RT_STRICT=1`.
@@ -11294,6 +11633,8 @@ main() -> int = f(3);
 
 *Status at `93a2b2151`:* the rule it names is repaired, by reading: `owner_live_after_drop` now stops at the defining block of every owner that is not a parameter. Confirmed by running: with a compiler of `69c9783ca` the program that `6c8ba63bb` got wrong gives 354555 in normal and strict mode. The programs of B208, which use the same rule, are right.
 
+*Status:* open at `bb908a550`, confirmed by running: the program gives 26030, right is 42048. The rule named in the entry was changed in `93a2b2151`, which is not enough. The message of `e796ca075` includes this entry in its range.
+
 **B61. Critical, confirmed by running. The compiler takes a guessed range for an array element as proved. It then folds comparisons wrongly and lets large integers wrap silently.**
 `zed/selfhost/stage1_driver/check_infer_v4_ext.zed:155-212` (`v4_run_fixpoint`).
 The pass works out one common value range for the elements of all `[int]` arrays. In the first rounds it leaves out every stored value whose range is unknown (`sk` is true, `check_infer_v4_ext2.zed:160`), so those rounds only guess. The ranges of function parameters are computed from that guess. A last round (`ver`) includes the unknown values and checks the guess. When the check fails, the code clears only the array summary:
@@ -11330,6 +11671,8 @@ The shape is the one of B61 (an array with small known values, an array with unk
 *Fix:* as in B61. Add both programs as tests, with the leak check on.
 
 *Status at `d801409be`:* open; wrong by running.
+
+*Status:* repaired at `bb908a550`, confirmed by running: gives `100000000005 1 100000000005000000000`.
 
 **Addition, Critical, confirmed by running. The ranges of function results are also kept after a failed check, and this alone gives wrong numbers.**
 `zed/selfhost/stage1_driver/check_infer_v4_ext.zed:201-205` (`v4_run_fixpoint`), used by `v4_rewrite_fn` (line 215).
@@ -11413,6 +11756,8 @@ Results for B62, B73, B74 and B85:
 
 *Status at `a68533401`:* open, confirmed by a driver. For `buf[0] = 0; (buf + 8)[0] = 900; s1_arr_from_words(buf, 2)`, both array summaries report 0 to 0 for index 1; the element is 900. Stores into the buffer through `buf + offset` or in a loop are ignored (`ir_opt_v4_range_arr.zed:339-356`, `ir_opt_v2_helpers_ext.zed:358`, `ir_opt_v5_sroa_unroll_ext.zed:91`, `ir_opt_int_range_ws.zed:102`). Fix: follow every use of the buffer; if the stores found do not cover the count exactly, record "unknown" for the whole array.
 
+*Status:* repaired at `bb908a550`, confirmed by running: gives 1060.
+
 **B63. Medium, confirmed by running. `ml_q4_k_m_dequant_gemv` needs 47 times the instructions of C and does not finish scale 8 in the time limit; seven other programs grow faster than C.** Instructions at scale 8 divided by scale 1, C against Zed: sim_electromagnetic_fdtd3d 3.75 and 6.36, llama_quant_q4_gemv 5.46 and 7.82 (86 and 123 times C), sim_rb_impulse_constraints 28.1 and 38.75, opt_lbfgs_rosenbrock_ls 14.2 and 18.7, vulkan_tile_barycentric_rast 5.64 and 7.41, db_lsm_compaction_iter 20.95 and 24.39, sim_fdtd_maxwell_2d_pml 6.63 and 7.69.
 *Failure:* part of the cost of these programs depends on size in a way the C program does not have. The cause was not searched.
 *Fix:* profile these at two sizes. Report the ratio at a large size, not only at scale 1.
@@ -11489,6 +11834,8 @@ Second check: with elements 0, 1 and 2 the compiler of `29cf07be9` prints `1999 
 *Status at `d4b089ddd`:* the commit message names B34 and B67; neither is repaired (by reading and by running). It does repair B24, B26, B28, B38, B40 and B43.
 
 *Status at `6c8ba63bb`:* open, confirmed by running. With the patch of Appendix A (compiler of `d895ce25d` plus the patch) both programs with an old array read after the update are right.
+
+*Status:* repaired at `bb908a550`, confirmed by running: both programs are right; at `b26ddca82` they gave `3339 3333` and `1999 1111` instead of `3339 3339` and `1999 1999`. How often the fault occurs: at `24d4cad28`, 56 of about 670 random functions with loops were wrong through this entry or B75.
 
 **B68. Medium, confirmed by running at pass level; no source program found that reaches it. The reload remover keeps a remembered memory value although an indexed store has just overwritten that memory.** `zed/backend/x64_full/x64_loop_mach_opt_helpers.zed:303` (`rc_step`, last `else`) and `:37` (`is_st`).
 `rc_step` remembers which register holds the content of an address and turns a second load into a register copy. Stores must remove remembered values. `is_st` lists `store_mem`, `store_zero_mem`, `movsd_store` and `movaps_store`, but not the stores with base + index: `store_sib` (81), `movsd_store_sib` (83), `vmovsd_store_sib` (85). These reach the last `else`, which only forgets registers. An earlier pass creates such stores from `lea r10,[rbx+rcx*8]; mov [r10],rsi`.
@@ -11578,6 +11925,8 @@ Second check with my own programs (0.9.0 and a compiler of `c0c2fccb6` with repa
 
 *Status at `b26ddca82`, by running complete programs:* open; the program gives the same wrong result as with a compiler of `24d4cad28`.
 
+*Status:* repaired at `bb908a550`, confirmed by running: gives `360000000000000000000000 5 0`.
+
 **B74. Critical, confirmed by running (0.9.0, an older and a newer compiler). The value ranges recorded per array index are also used for the results of `slice` and `++`, whose elements stand at other indexes. Large integers are then multiplied without an overflow check.**
 `ir_opt_bigint_elim_rewrite.zed` (`ARR_EXACT`, used by `ext_safe_arr_bi`) and `ir_opt_v2_helpers_ext.zed:318-373` (`fold_ext_sum`).
 `ARR_EXACT` lists `s1_arr_slice` and `s1_arr_concat` as functions that cannot bring unknown values into an array. That is true for the set of all values. The table of `fold_ext_sum` is however kept per index, and both functions move elements: element `k` of `a.slice(2, 6)` is element `k + 2` of `a`. `fold_ext_sum` has no branch for the two functions, so nothing is recorded for the new indexes, and a read of `b[1]` is answered with the range of `a[1]`. This does not depend on the fault above: all arrays here are plain literals and every element is recorded correctly.
@@ -11600,6 +11949,8 @@ Second check: `a = [z, 3, 5000000000, 8]; b = a.slice(1, a.len)` in a helper fun
 *Status at `24d4cad28`, by running complete programs:* partly. The program of this entry is right. Shorter forms are still wrong: `a = [z, 5000000000 + z]; b = a.slice(1, 2); x = b[0] else #outOfBounds -> 0; "${x * x}"` prints 6553255936290448385, right is 25000000010000000001; `a = [z] ++ [5000000000 + z, 3]` with `x = a[1]` gives the same wrong number.
 
 *Status at `b26ddca82`, by running complete programs:* open; the program gives the same wrong result as with a compiler of `24d4cad28`.
+
+*Status:* repaired at `bb908a550`, confirmed by running: gives 16000000000000000000.
 
 **B75. Critical, confirmed by running (wrong in the two newest compilers tried; the four older ones tried, among them 0.9.0, print the right value). The pass that removes repeated reads of an array's length also removes repeated reads of array elements, although the element was overwritten in between. The program continues with the old value.**
 `ir_opt_v5_gvn_inline_ext.zed:246-268` (`step_len_blk`) with `ir_opt_v5_gvn_inline_ext2.zed:126-215` (`v5_build_dirty_len`, `v5_len_clean`).
@@ -11629,6 +11980,8 @@ Second check with my own loop (element 0 set in every second round, sum `s + x *
 *Status at `69c9783ca` and `24d4cad28`, by running complete programs:* open. **The earlier statement "repaired" in this entry was wrong.** The two programs of this entry print 20828 and 26828 again, and the third 29887 (right: 21166, 27166, 30287). Compilers of `5a5352421` and `6c8ba63bb` print the right numbers, but `step_len_blk` and `v5_len_clean` did not change between `6c8ba63bb` and `b26ddca82`, and the proposed test for an array header was never added. The fault was only hidden by other changes in between. The cause is the same: if the answer of `v5_len_clean` is changed to "not clean" in a debugger while the compiler of `24d4cad28` runs, the third program prints 30287. *Fix:* as proposed above; add the three programs as tests, because right output of a single version does not show that the pass is right.
 
 *Status at `b26ddca82`, by running complete programs:* open; the program gives the same wrong result as with a compiler of `24d4cad28`.
+
+*Status:* repaired at `bb908a550`, confirmed by running: gives 21166; at `b26ddca82` it gave 20828.
 
 **B76. Critical, confirmed by running (0.9.0, an older and a newer compiler). A loop `while j < r.n` marks the record field `n` as an array length between 0 and 2^40. If the field holds a large or a negative large number, the program computes wrong numbers without a message.**
 `ir_opt_int_range_loops.zed:300-305` (`refine_iv_up`) takes the loop bound as an array length if it is any `load_i64` at offset 0 or 8, and line 340 then records the range `0..2^40` for the loaded value itself. An array length stands at offset 0, but so do the first two fields of every record. Nothing checks what the base register is. The recorded range is used in the whole function: overflow checks on the field are removed, and comparisons with it become plain 64-bit comparisons, also when the field holds the handle of a large integer.
@@ -11666,6 +12019,8 @@ Prints `0 3` with the unmodified compiler of `d4b089ddd` and with an older one; 
 
 *Status at `a68533401`:* open, confirmed by a driver. A loop `while j < u.f0` over any record `u` gives the field the range 0 to 2^40, also after the loop and also if the field is negative (`refine_iv_up`, `ir_opt_int_range_loops.zed:290`). Fix as in the entry: accept a load at offset 0 as a length only if the base is known to be an array.
 
+*Status:* repaired at `bb908a550`, confirmed by running: gives `160000000000000000011 176`; at `b26ddca82` the first number was `-24467440737095516149`.
+
 **B77. Critical, confirmed by running (0.9.0, an older and a newer compiler). The compiler assumes that `acc * 10 + (x - c)` never becomes negative. With `x < c` the accumulator runs out of 64 bits and the result is wrong without a message.**
 `ir_opt_int_range_guards.zed:141-155` (`nonneg_upd_ok`), used by `phi_is_nonneg_acc` (`:157-207`) and `narrow_block_ops` (`:320-324`). In the update `acc' = acc * k + d` every subtraction is accepted as `d` (`gi(irf.ops, ub, -1) == IR[#sub]`), without looking at its range. This is meant for reading decimal digits, `d = byte - 48`, but a byte below 48 (space, comma, point, minus sign) gives a negative `d`. Together with a loop condition `acc < LIMIT` the pass concludes `0 <= acc < LIMIT` and removes the check from `acc * k`. In fact only the upper limit holds.
 ```
@@ -11686,6 +12041,8 @@ Second check with `d - 40` and the values 1, 3, 5, 7: both compilers print `7807
 
 *Tested repair (built into one complete compiler of `cf799393f` together with the repairs of the other entries marked this way):* delete the subtraction case of `nonneg_upd_ok` in `ir_opt_int_range_guards.zed`.
 
+*Status:* repaired at `bb908a550`, confirmed by running: gives -5209876552098765520987655209872; at `b26ddca82` it gave 3241466700140999643.
+
 **B78. Critical, confirmed by running (0.9.0, an older and three newer compilers). The pass that removes temporary records at a merge point treats a value of a union type as if it had the field layout of the other branch's record. An array is then released too early and read afterward, or an integer is used as an address.**
 `ir_opt_sroa_phi_analyze.zed:203` (`collect_phi_edges`), `:386` (`check_phi_slots`) and `ir_opt_sroa_ext.zed:69` (`emit_nonloc_unpack`). The pass looks for a value that is a newly built record in one branch and a record of unknown origin (for example a call result) in the other branch. It removes the new record and unpacks the unknown one in its branch: read every used field, raise the reference count of the fields that hold objects, release the record. Which fields hold objects is taken from the pointer mask of the newly built record (`pm`). For the unknown record only two things are checked: it has one use at the merge point, and some field is read in the merge block on every path (`phi_uncond_loaded`). Nothing checks that both have the same type.
 With `u: P | Q`, `P { n: int, k: [int] }` and `Q { n: int, b: int }`, reading the shared field `u.n` before the test `u is P` satisfies `phi_uncond_loaded`. Then two errors are possible:
@@ -11700,6 +12057,8 @@ If the unknown record has fewer fields than the new one, the unpacking also read
 *Status at `d4b089ddd`, unmodified compiler, by running:* repaired.
 
 *Tested repair (built into one complete compiler of `cf799393f` together with the repairs of the other entries marked this way):* first half: `phi_uncond_loaded` in `ir_opt_sroa_phi_analyze.zed` and `nl_ok` in `ir_opt_sroa_fip_v2_ext.zed` require that the field is read on every path. The second half of this entry was not built.
+
+*Status:* repaired at `bb908a550`, confirmed by running: two programs are right.
 
 **B79. Critical, confirmed by running (wrong in the three newer compilers tried; 0.9.0 and an older compiler are right). The upper bound of a loop counter is taken from the loop condition even when the condition does not limit the counter. The overflow checks on products of the counter are then removed and the result is wrong.**
 `ir_opt_flat_arr_hoist_helpers.zed:81-127` (`eval_phi_ub`), used by `flat_arr_hoist_strip_and_guarded_checked` (:130-183), called from `ir_opt_flat_arr_hoist.zed:391`. The function wants to conclude from `while i < bound` with a step of 1 to 8 that the counter is at most `max(start, bound + step)`. Two conditions are missing:
@@ -11717,6 +12076,8 @@ With the false bound (11 in the first example) the products `i * i` and `i * i *
 
 *Tested repair (built into one complete compiler of `cf799393f` together with the repairs of the other entries marked this way):* `eval_phi_ub` in `ir_opt_flat_arr_hoist_helpers.zed` accepts only the tests `phi < bound` and `phi + c < bound` with `c >= 0`, whose true side has one predecessor and dominates the back jumps.
 
+*Status:* repaired at `bb908a550`, confirmed by running: five programs are right. They were right at `b26ddca82` already.
+
 **B80. Critical, confirmed by running (0.9.0, an older and two newer compilers). A program without checked arithmetic counts as "free of large integers" although `xs.sum` or `x.abs` can return one. Comparisons of such results then compare handles instead of values, and releases are deleted.**
 `ir_opt_bigint_elim_rewrite.zed:332-347` (`ext_may_produce_bigint`) lists the runtime functions that can return a large integer and answers "no" for every other name that starts with `s1_`. An unknown name is thus taken as safe. Missing are at least `s1_arr_sum_i64` (`xs.sum`) and `s1_val_abs` (`x.abs`), both confirmed below, and by a call graph of `rt_shim.c` also `s1_f64_bits_round_i64`, `s1_f64_trunc_to_int`, `s1_f64_round_to_int`, `s1_f64_round_away_to_int`, `s1_map_len` (size of a set of ranges), `s1_iset_interval_count`, `s1_interval_count`, `s1_zset_count`, `s1_coll_reduce`, `s1_bin_zigzag_encode` and `s1_bin_zigzag_decode` (by reading; `floor` of 1.0e25 was right when run, because the same code also calls `s1_int_shl`, which is recognized by its prefix).
 `workspace_is_bigint_free` (:350-377) uses the list. If it returns true, `strip_ws_bigint_free_fn` turns all checked comparisons and bit operations into plain 64-bit ones and removes the calls of `s1_int_dup` and `s1_int_drop`. It is also used by `ir_opt_int_range.zed:328`, `ir_opt_pipeline_beyond_perceus.zed:232` and :294.
@@ -11731,6 +12092,8 @@ Second check: two arrays with 4611686018427387100, …101 and …102 in opposite
 *Status at `24d4cad28`, by running complete programs:* open; `xs.sum == ys.sum` is still false for two equal sums above 2^63.
 
 *Status at `b26ddca82`, by running complete programs:* open; the program gives the same wrong result as with a compiler of `24d4cad28`.
+
+*Status:* repaired at `bb908a550`, confirmed by running: three programs are right; at `b26ddca82` two of them gave the opposite answer.
 
 **B81. High, confirmed by running (0.9.0, an older and a newer compiler). The compiler gives `bitAnd(x, y)` of two small numbers the range "0 or higher", although two negative numbers have a negative result. Following subtractions lose their overflow check.**
 `ir_opt_int_range_guards.zed:246-252` (`eval_guarded_op`). If neither operand has a range that starts at 0 or higher, the branch still returns `(true, 0, BI_K[#safe])`, and `narrow_block_ops:333-336` records this range for `and`. The first part ("the operation cannot overflow") is right, the lower limit is wrong. `or`, `xor` and `sar` give the same kind of answer, but there the range is not recorded.
@@ -11766,6 +12129,8 @@ main(m: MainArgs) -> int { z = m.args.len;
 
 *Tested repair (built into one complete compiler of `cf799393f` together with the repairs of the other entries marked this way):* `eval_guarded_op` records no range for `and`, `or` and `xor` unless both operands are known to be non-negative. The narrower range proposed first in this entry is wrong; giving no range is right.
 
+*Status:* repaired at `bb908a550`, confirmed by running: gives 50446744073711648952.
+
 **B82. High, confirmed by running (0.9.0, an older and a newer compiler). `r with { a = .., b = .. }` with two fields of a union type does not release the old values if the record was created in an earlier part of the function. Every execution leaks the old value of the second field.**
 `ir_opt_with_fuse.zed:253` (`step_box_set`). For fields of a type such as `[int] | #none`, and for nested paths, the compiler emits one runtime call `s1_box_set` per field. This pass replaces the second and later calls by a plain store. It leaves out the release of the old field value if `zero_rc` holds: the record is a fresh allocation and "this field was never written". Whether a field was written is noted in the table `wr`. `scan_block` (line 302) creates this table empty for every basic block, but the note "fresh allocation" (`bm.fresh`) holds for the whole function. If the record is filled in one block and updated in a later one, the table is empty and the pass takes the filled field for an empty one.
 ```
@@ -11790,6 +12155,8 @@ local rec(x: int, k: int) -> R {
 *Status at `d4b089ddd`, unmodified compiler, by running:* partly repaired. The result is right; 8 objects are still not released.
 
 *Tested repair (built into one complete compiler of `cf799393f` together with the repairs of the other entries marked this way):* `step_box_set` in `ir_opt_with_fuse.zed` joins the two steps only inside one block (`orig_p >= bs`).
+
+*Status:* repaired at `bb908a550`, confirmed by running: right and without a leak; at `b26ddca82` it left 8 objects.
 
 **B83. Low, by reading. Places that rely on an unchecked assumption, for which I found no program with a wrong result.**
 - `is_sm` in `ir_opt_v3_ivsr_slp_ext.zed` and its copy `is_non_bi` in `ir_opt_pipeline_ext.zed` count every `select` with `imm` 0 as a small number without looking at the two values. A release of a large integer could be lost.
@@ -11817,6 +12184,8 @@ Second check with my own program (0.9.0, a compiler of `c0c2fccb6` with repairs,
 *Status at `d4b089ddd`, unmodified compiler, by running:* partly. The form `"az${z}".codepoints` is right, the program of this entry still gives 2125 (right 2095).
 
 *Status at `a12ba3681`:* open, by running. The program of the entry prints 2000 (right 2095). `s.codepoints.push(98)` with `v > 255` gives `false` for 8364. `a12ba3681` adds the range 0..1114111 only in `check_infer_v4_ext2.zed:332`. It is missing in `fold_ext_sum` (`ir_opt_v2_helpers_ext.zed:320-371`) and in `v5_fold_ext_nb` (`ir_opt_v5_sroa_unroll_ext.zed:54`). The proposed repair of this entry names all three places.
+
+*Status:* repaired at `bb908a550`, confirmed by running: gives 2095.
 
 **B86. Low, confirmed by running. `zir_layout_cosize` returns a size that is too small when the layout has a swizzle.**
 `zed/selfhost/zir/layout/core_ops.zed:40`. The comment promises the exact codomain span. The function adds up `(shape_i - 1) * stride_i` and never looks at the swizzle. A swizzle can move an address above that sum. No function outside `zed/selfhost/zir/layout` calls it, so today only tests are affected.
@@ -11965,7 +12334,7 @@ zed/selfhost/opt/bilinear_lower/fast_4x4_48_rec.zed:372. The comment promises th
 *Failure:* a module with (1) `g(x) = h(x)`, listed in `ad_sites` with `use_reals: true`; (2) a small pure helper `h` whose name lies in the range of generated helpers, so that it is inlined; (3) an ordinary function `strict(x) = x * 0.0` that is not an AD function. `ad_optimize_module(m, ad_opt_config_reals())` leaves `strict` alone in the first round and rewrites it to the constant 0.0 in the second. For x = NaN or x = infinity the right result is NaN and for x = -1 it is -0.0; the rewritten function returns 0.0. Without `h` there is no second round and `strict` stays correct. A driver for this case could not be built, so this rests on reading the call chain.
 *Fix:* copy `ad_sites` in both rebuild functions; function numbers do not change there. Compute the set of `#reals` functions once from the input module and pass it to each round, so that a lost list can never widen it. Add a test with the three functions above.
 
-**B112. Medium, confirmed by reading. Rebuilding a module drops twelve other tables besides `ad_sites`.** `rebuild.zed:399-404`, `scalarize.zed:354-359`, `inline_ad.zed:456-462`. The output lacks `memoized_funcs`, `foreign_imports`, `c_exports`, `linalg_tags`, `keypaths`, `remaps`, `ddg_ranks`, `theta_plans`, `frame_plans`, `patch_plans`, `splice_plans` and `stream_plans`, and nothing reports it. Another pass, `zir/reuse_loop_trmc.zed`, has the same kind of fault. Reach: tests only.
+**B112. Medium, confirmed by reading. Rebuilding a module drops twelve other tables besides `ad_sites`.** `rebuild.zed:399-404`, `scalarize.zed:354-359`, `inline_ad.zed:456-462`. The output lacks `memoized_funcs`, `foreign_imports`, `c_exports`, `linalg_tags`, `keypaths`, `remaps`, `ddg_ranks`, `theta_plans`, `frame_plans`, `patch_plans`, `splice_plans` and `stream_plans`, and nothing reports it. Another pass, `zir/reuse_loop_trmc.zed`, has the same kind of fault. Reach: `rebuild.zed`, `scalarize.zed` and `inline_ad.zed`: tests only. `reuse_loop_trmc.zed` is in `zedc`, `zedi` and `zedsh`: `opt/reuse.zed:248` calls its `lower_trmc_module` when `enable_trmc` is set and the level is not `#fast`. Which command sets `enable_trmc` was not checked. At `9bcbae193` this pass copies `memoized_funcs`, `foreign_imports`, `c_exports`, `linalg_tags` and `ad_sites`.
 *Failure:* optimize a module with one foreign import and one exported C function. The result has `foreign_imports.len == 0` and `c_exports.len == 0`; both should be 1.
 *Fix:* start from `src with { regions = ..., nodes = ..., ... }` instead of an empty module. Renumber the tables that hold node or value numbers with the maps the rebuild already keeps, and return an error for a table that cannot be renumbered.
 
@@ -12073,6 +12442,8 @@ Reach: `run_after_reactive` in `zed/selfhost/driver/middle_end/runner.zed`, rele
 
 *Status at `f0fab2902`, by running:* repaired. The fusion of loops was removed from this pass.
 
+*Status:* repaired at `bc3892b8c`, by reading: `hoist_carrier_producers_in_region` in `zed/selfhost/opt/carrier_fuse.zed` refuses every pair of loops as unsupported.
+
 **B132. High, confirmed by running. Codec fusion treats any loop that contains a record, or a string constant such as "split", as a codec stage, and replaces two such loops by an empty loop over zeros.** `zed/selfhost/opt/codec_fuse_compose.zed:73-100` (`classify_theta_codec_kind`) looks only for a string constant equal to a stage name or for `recordMake`/`recordGet` in the body. It does not check what the loop computes. `zed/selfhost/opt/codec_fuse.zed:139-177` (`compose_codec_chain_into_theta`) then uses `emit_fused_theta_node` (previous entry) with the first input of the first loop and new zero constants, and drops all other inputs, among them the loop bound.
 Reach: same step as the previous entry, directly after carrier fusion.
 *Failure:* loop 1 multiplies `a` by `i` for i = 1 to n-1, loop 2 adds `i` to the result; each body also holds an unused record `{a, i}`. For n = 5 the right result is 34. After the pass the only loop is `theta(1, 0, 0, 0, 0, 0, 0, 0, 0)` with an empty body, and `n` is not used any more. The same happens when the record is replaced by an unused string constant "split". Without either, the pass leaves the loops alone and the result stays 34.
@@ -12094,12 +12465,16 @@ The right values are also what ordinary compiled code prints for constant and va
 
 *Status at `f0fab2902`, by running:* repaired.
 
+*Status:* repaired at `bc3892b8c`, by reading: `try_fold_slice_slice` in `zed/selfhost/opt/carrier_fuse_rules.zed` uses the smaller of the two ends and requires a proof that the bounds are not negative.
+
 **B134. High, confirmed by running. `s.slice(a, b).byte_at(i)` is rewritten to `s.byte_at(a + i)`, which mixes character positions with byte positions.** `zed/selfhost/opt/carrier_fuse_rules.zed:265-318` (`try_fold_get_slice`). `classify_get_op` puts `strByteAt` and `strCharAt` in the same kind `#str` as `strSlice`. `strSlice` counts characters; `strByteAt` counts bytes.
 Reach: same step; needs known constant or interval bounds with `i < b - a`.
 *Failure:* `"héé".slice(2, 9).byte_at(1)` is 169 (second byte of the last "é"). After the pass it is `"héé".byte_at(3)` = 195.
 *Fix:* give `strByteAt` its own kind and fold it only with a byte slice, or require a fact that the text is ASCII. `strCharAt` over `strSlice` can stay.
 
 *Status at `f0fab2902`, by running:* repaired.
+
+*Status:* repaired at `bc3892b8c`, by reading: `classify_get_op` in the same file no longer includes `strByteAt`.
 
 **B135. Medium, confirmed by reading. The driver step for carrier and codec fusion accepts every rewrite without a certificate, although its description says that a missing certificate is rejected.** `zed/selfhost/driver/middle_end/ump8_carrier_codec_pass.zed` (`run_ump8_carrier_codec_pass_with_config`) builds the candidate with `cert: #none`, `cert_grade: #proved` and `require_cert: false`. `check_ump8_cert` then returns `#ok(#none)`. The header says "Any missing, tampered, or non-`#proved` certificate on a rewritten module is rejected". Only the module shape and the reference counts are checked afterward. Those checks catch the empty loops above, but not the two wrong slice rewrites, which are well-formed.
 *Failure:* a changed module always arrives with no certificate and is accepted.
@@ -12672,6 +13047,8 @@ The function with seven integers also ends with a segmentation fault in RISC-V c
 
 *Status at `c8d3be6b4`:* repaired for the functions named here at `c8d3be6b4` (tested with the compiler of `6c8ba63bb`), confirmed by running. With 1,000,000 steps and a stack of 8 MiB the functions with seven parameters, with the result `[int]`, `f64` and `int | #bad` give the right result, and so do functions with 12 and 13 parameters of mixed `int`, `f64`, text, array, record and union types that exchange their parameters at each step; before `c8d3be6b4` they crash. The same programs are right on WebAssembly, ARM64 and RISC-V 64. Method calls, calls after `&&` or `||`, results bound to a name and mutual recursion still crash, and tail recursion with constants from 2^62 on now gives wrong numbers (B216 and B214). The repair disappears when the compiler is built with a compiler that has B29, and the test of `c8d3be6b4` cannot be compiled (B215 and T316).
 
+*Status:* partly repaired at `5ec3ed9b7`. The x86-64 validator accepts self tail calls with more than six arguments, the jump is also emitted without optimization, and the `f64` result type is right. Compared with `c8d3be6b4`: (1) the four forms that still overflow the stack (method call, right operand of `&&` or `||`, result bound to a name first, mutual recursion) are unchanged, because the condition `st_ok` in `lower_call.zed` and `lower_eval_step.zed` are unchanged (by reading); (2) wrong numbers for constants from 2^62 to 2^63-1 are unchanged, `ir_opt_loop_tco.zed` was not touched (by reading); (3) the test of `c8d3be6b4`, `audit_55l_b193_tail_gt6_rtg_tests.zed`, still does not compile; one of its reasons, the refusal of the start functions by `chk_call`, is gone (validator run with 8 arguments), the other is not; (4) the missed conversion because of B29 remains, but the back end now emits a jump for more than six parameters anyway, so the crash should no longer follow (inferred). The own test of `5ec3ed9b7` does not compile.
+
 **B194. Critical, confirmed by running. If `main` reads the arguments through a helper function, two range analyses take `main` for unreachable and ignore its calls: other functions then get wrong constant parameters, which gives wrong results or a crash.** zed/selfhost/stage1_driver/ir_opt_bigint_elim_rewrite.zed:443-505 (`scan_ws_reach_bi`, used by ir_opt_bigint_elim.zed:94 and check_infer_v4_ext.zed:259) and ir_opt_int_range.zed:72-143 (`scan_entry_and_addr`, `compute_reach_fixpoint`). When some function calls `s1_main_args_get` (this is `m.args`), the set of reachable functions starts only from the functions that call it directly and from the functions whose address is taken (lambdas). `main` is not a start point. If `main` calls `arg(m, 1)` and `arg` is not inlined, `main` counts as never executed. The search for parameter ranges then skips all calls that stand in `main` and uses only the calls that stand in `arg`, in lambdas and in what these call. A parameter that has one constant value in those calls is replaced by this value, and the comparisons with it are folded, also the tag tests of `match`.
 *Failure:* first program, argument `5`: prints `100 100 100`; right: `100 200 300`.
 ```
@@ -12762,6 +13139,8 @@ main() -> Utf8String { k = zero(3); v: U = if k == 0 then #range(R(lo: 2^63 - 2 
 
 *Status at `b26ddca82`, by running complete programs:* open; the program gives the same wrong result as with a compiler of `24d4cad28`.
 
+*Status:* repaired at `bb908a550`, confirmed by running: the program gives `46116860184273879025 2361183241434822606847`, and the form that gave 9223372036854775802 at `b26ddca82` gives 27670116110564327418. The form `#ar(t) -> t.push(1).len` was not run again.
+
 **B198. Critical, confirmed by running. The compiler takes the start value of a record field for its value in every round of a loop. Ordinary small numbers then give wrong comparisons, loops that never end and wrapped arithmetic, in native code and in WebAssembly.** `zed/selfhost/stage1_driver/ir_opt_bigint_elim_facts.zed:211-241` (`eval_ret_box_idx`), `:163-209` (`eval_box_one_idx`) and `:80-97` (`build_range_index`). The pass that removes big-integer tests computes a value range for a field that is read through a loop variable. It joins the ranges of all values that flow into the loop variable. When `a' = a with { x = ... }` updates the record in place, the second value that flows in is the loop variable itself, and line 232 (`if ps != b`) skips it. The new field value is then written by a `store_i64` whose base is the loop variable. `build_range_index` (line 88) records a store only when its base is the result of a call, so this store is not seen. The switch `has_box_set` does not help: it looks for calls of `s1_box_set*`, and earlier passes have already replaced them by the store. So the field gets the range [start value, start value]. Comparisons are then decided at compile time, and additions and multiplications lose their overflow test.
 
 *Failure:* `struct Acc { total: int, name: Utf8String }`, all in `main`. Native code and WebAssembly give the same wrong result unless the table says otherwise. No message, exit code 0.
@@ -12801,6 +13180,8 @@ The cause was tested in a debugger with an unchanged compiler: when the pass `op
 
 *Status at `24d4cad28`, by running complete programs:* repaired; the program of this entry prints `50 true false`, the loop `while a.total < 30` ends with 30, and 25 factorial is `15511210043330985984000000`.
 
+*Status:* repaired at `bb908a550`, confirmed by running: three programs are right; the one that left 5 objects at `b26ddca82` leaves none.
+
 **B199. High, confirmed by running. Native code: a big integer in the first field of a union case is read as its internal reference when another case of the same union holds a text or an array and its length is read in the same `match`. The program prints a wrong number and ends with exit code 0.** `zed/selfhost/stage1_driver/ir_opt_bigint_elim_aux.zed:228-261` (`aux_refine_len_loads`). The function first collects every register that is passed to a text or array function (`s1_str_char_len`, `s1_str_slice`, `s1_arr_push_rc` and others). Then it gives every `load_i64(register, 0)` the range 0 to 2^40 - 1 with the mark "never a big integer", because offset 0 of a text or array is its length. It does not ask whether the load can only run when the register holds a text. In a `match` on a union, one register can hold the text itself in one case and the box with the fields in another case. Offset 0 of the box is the first field. The tests for a big integer after that load are then removed. The call sites are `ir_opt_bigint_elim_range.zed:477` and `ir_opt_bounded_bitops_inline.zed:55`.
 Reach: `zedc build`, `run` and `emit-obj` for native targets (this file is imported by all compiler entry programs). The WebAssembly program is right in all rows. That the register is shared between the two cases was read from the source and from the pattern of right and wrong programs, not from a dump of the intermediate code.
 
@@ -12833,6 +13214,8 @@ The last row is wrong because the claimed limit of 2^40 lets the compiler drop t
 *Status at `539bde899`:* open at `400bf8a64`, confirmed by running: the repaired copy returns 14, with 992378 instead of 1087688. `b85ca4658` claims a repair and was not tested.
 
 *Status at `b85ca4658`:* partly repaired at `b85ca4658`, confirmed by running. The row `#tx(t) -> t.len` is right when the rule in `ir_opt_bigint_elim_aux.zed` is off. The row `#ar(t) -> t.push(1).len` still prints 6504680288289816578; right is 18446744073709551617. Same remaining cause as B197 (`eval_load_i64`, line 432).
+
+*Status:* repaired at `bb908a550`, confirmed by running: five programs are right, among them the one that gave 6504680288289816578 instead of 18446744073709551617 at `b26ddca82`.
 
 **B200. Critical, confirmed by running; caused by B61 (see the status). A `match` or an `if .. else if` chain with six or more branches that each do `s with { .. }` always runs the first branch.** The machine code of the function contains only one range test (`key - 1 < 6`) and one arm; the other five arms are gone. The program is accepted without a message and prints wrong text.
 
@@ -13007,6 +13390,8 @@ Reach: every program compiled with `zedc`. A list of numbers read from text and 
 
 *Status at `24d4cad28`, by running complete programs:* repaired; the chain of three tests prints `1 7 11`.
 
+*Status:* repaired at `bb908a550`, confirmed by running: gives 54321.
+
 **B202. Low, confirmed by running. The spread of secret values still stops at key functions of `#seqSort` and `#seqChunkBy`.** `zed/selfhost/verify/par_fork_verify/crypto_taint.zed` (`append_node_extra_edges`) links arguments to parameters for `#apply` only. Operations that call a lambda themselves are not handled. By reading, `call_target_funcs` in `crypto.zed` ignores them for `@cryptosafe` in the same way. Entry B178 is repaired for calls.
 *Failure:* a secret list sorted by a key function (`#prim(#seqSort)` with inputs list, flags and lambda). The sorted list is marked secret; the lambda's parameter and the value computed from it are not. Right: both are marked. That a fork inside such a key function is therefore accepted is inferred, not run.
 *Who can reach it:* `verify_par_fork_module`, called from `driver/middle_end/vector_par_forks.zed:268` and from the verify pipeline. The default policy names no secret values, so today few modules have any.
@@ -13133,6 +13518,8 @@ The same programs with `v: [int]` or `v: Utf8String` written in the record are r
 
 *Status at `b26ddca82`, by running complete programs:* open; the program gives the same wrong result as with a compiler of `24d4cad28`.
 
+*Status:* open at `bb908a550`, confirmed by running: two further programs of this kind still crash.
+
 **B210. Low, confirmed by running. The AVX2 integer matcher takes the address calculation of the second array for the loop's operation, so every two-array loop is planned as addition.**
 `zed/backend/x64_full/x64_avx2_int_simd_vec.zed:99-160` (`ir_scan_flags`, `analyze_avx2_int_ir`; the assignment to `found'` at :118). The code is older than `400bf8a64` (it came with `e0323ea54`), which repaired the kernels in the same file. The scan takes the first arithmetic instruction behind the first load. In a loop over two arrays this is the `add` that forms the address of the second load.
 *Failure:* `d[i] = a[i] - b[i]` gives the plan "map, add, 16 per round"; right is "sub". The same plan comes out for `b[i] - a[i]`, `a[i] + a[i]`, `a[i] + i`, a loop that starts at 3, one with step 2, a store at offset 8, and a loop with `i <= n`. A function without a loop (`load; add 5; mul; ret`) gives "sum, add, 16 per round". The test `zed/backend/x64_full/tests/perf_x64_avx2_int_simd_vec_rtg_tests.zed:328` passes a multiply loop and does not look at the operation in the plan. Its loop starts at 1, while the kernel starts at 0.
@@ -13141,6 +13528,8 @@ The same programs with `v: [int]` or `v: Utf8String` written in the record are r
 
 *Status at `eefb76c27`:* partly repaired: the loops of the entry are refused or planned correctly, confirmed by running; 64-bit accesses with stride 4 are still taken for a 32-bit map (B234).
 
+*Status:* partly repaired at `f8f807a4f`, by reading. `f8f807a4f` adds only a test; the remaining part is B234. The new test returns 0 with an older compiler and is refused by the compiler (S329).
+
 **B211. Low, confirmed by running. The matcher for the third set of AVX2 kernels still accepts loops that are not copies, fills, sums or butterflies (rest of B172).**
 `zed/backend/x64_full/x64_v3_simd_ifconv_ext3.zed:43-107` (`v3_classify_avx2`) and `v3_match_avx2_kernel` below it. Commit `06b79dc87` added checks that the stored value is the loaded (or combined) value. Nothing checks that the addresses move by 8 bytes per round, the start, the step, the load and store offsets, or that the function has a loop at all.
 *Failure:* 14 small functions, each with a loop body in block 2, gave the same answer before and after `06b79dc87`. These get a kernel although the kernel computes something else: `d[i] = a[0]`, `d[0] = a[i]`, `d[i] = a[2i]`, `d[i] = a[i + 1]` through load offset 8, and `d[i] = a[i]` with step 2 (all "copyI64"); `d[i] = i` and `d[i] = (i < n)` ("fillI64", which writes one value everywhere); `d[0] = d[0] ^ a[1]` ("xorI64"); two loads, two multiplications and one addition whose result is not used ("wsumF64"); a body with the right number of operations that are not connected ("butterflyF64"). The function that the test of `06b79dc87` calls good, `mk_copy_ir(6)` in `zed/backend/x64_full/tests/w134_18_x64_full_p2_rtg_tests.zed`, has no loop variable, stores to the fixed address in parameter 0, and uses `IR[#br]`, a name that the table in `ir.zed` does not have (the conditional branch is `#br_if`). The fill body takes its value from xmm0, while an integer parameter arrives in a general register.
@@ -13148,6 +13537,8 @@ The same programs with `v: [int]` or `v: Utf8String` written in the record are r
 *Fix:* compute each address as base + 8 * i + 0 with one common loop variable, start 0, step 1 and comparison `i < n`; refuse all other forms; for `#wsumF64` and `#butterflyF64` check the operands of every operation and that the result is stored or returned. Move the fill value from the general register with `vmovq` first. Use a real copy loop as the good case, and the loops named here as cases to refuse.
 
 *Status at `eefb76c27`:* partly repaired: address, start, step and data flow are checked, confirmed by running; fill with a constant and copy with exchanged parameters still get the wrong kernel (B234).
+
+*Status:* partly repaired at `f8f807a4f`, by reading. Same as B210.
 
 **B212. Critical, confirmed by running. A `match` that returns the `bool` payload of a union in one arm and `true` in another arm crashes on all native targets.** `zed/selfhost/stage1_driver/rc_pass.zed:234-246` (`propagate_phi_rc`); the release is emitted by `rc_pass_emit.zed`, `s1_rc_drop_tagged`.
 
@@ -13186,6 +13577,8 @@ Add as tests: the program of this entry, the parameter form, and `bool | #err(Ut
 
 *Status at `b26ddca82`, by running complete programs:* repaired; the two programs print `strict` and `1 11`.
 
+*Status:* repaired at `bb908a550`, confirmed by running the program of the entry on x86-64 (`strict`); already right at `b26ddca82`.
+
 **B213. Low, confirmed by running; cause not traced. An integer literal outside 64 bits in a record field that is never read is not released.** `zed/selfhost/stage1_driver/lower_coll_ext.zed:44-52` emits the call `s1_int_from_lit_str`; which later pass loses the release was not found.
 
 *Failure:* `struct R { b: int, t: [int] }`, `f(n: int) -> R { R(b: 18446744073709551615, t: [n]) }` and in `main`: `v = f(n); "L ${v.t.len}"`. The text is right on all targets, but the leak check ends with exit code 86 and 2 live objects (right: 1). In the machine code of `main` the record is gone, the call `s1_int_from_lit_str` is still there, and its result is not used and not released. The same with 9223372036854775808, with a tuple instead of the record, and with the compilers of `610a46002` and `400bf8a64`. A computed value (`18446744073709551615 * n`) is released. The loss does not grow: four programs that do this 1,000 times in a loop or a recursion end without a leak.
@@ -13208,12 +13601,18 @@ The numbers are also never released: `g(n: int, p: int) -> int = if n == 0 { p }
 Both functions `g` of rows 1 and 3 were run again with three compilers: `400bf8a64` prints 425 and 499 (right), `6c8ba63bb` prints 617 and 0, and a compiler with the patch of Appendix A, which contains the repair of B35, prints 425 and 499.
 Cause confirmed by running: when `lower_self_tail_jumps_fn` is made to return its input unchanged (in a debugger, compiler of `6c8ba63bb`), the three rows and a fourth program of the same kind give the right results.
 
+*Status:* repaired at `bb908a550`, confirmed by running on x86-64: 425, 19760 and 499, and no integers left alive. At `b26ddca82` the same programs gave 617, 26766 and 0 and left 26 to 500 objects.
+
 **B215. High, confirmed by running on the module; the effect on a complete self-built compiler is inferred. A compiler that is built with a compiler that has the fault of B29 silently loses the conversion of tail calls into loops, and with it the repair of B193.** `zed/selfhost/stage1_driver/ir_opt_loop_tco.zed:57` (`ir_jmp`), `:192` and `:205` (`emit_remapped`), `:262` (`convert_self_tco_fn`), as of commits `c8d3be6b4`, `6c8ba63bb` and `c12835371`.
 `ir_jmp` appends to copies of `f.phi_dsts` and `f.phi_srcs` in a loop and then uses `f.phi_dsts.len` as the start offset of the new entries. By the rules of the language this is the old length. With B29 the compiler appends in place, and the old name shows the new length. The two other places have the same form: `(f with { call_args = nc }, f.call_args.len)` and `(f with { phi_dsts = pr.pd, phi_srcs = pr.pv }, f.phi_dsts.len)`.
 *Failure:* for a function with 4 parameters the first jump gets offset 4 (right: 0) and the second one 8 (right: 4). `ir_validate` refuses the result, and line 262 returns the old function without a message, so the tail call stays a call. Module compiled by the compilers of `6c8ba63bb`, `400bf8a64` and an earlier one with B29: a valid hand-built function with 4 parameters is not converted. Module compiled by an older compiler without B29: it is converted. With the three lengths bound to a name first, it is converted in both cases. The compiler of `6c8ba63bb` that was used for the tests of B193 works because it was itself built with an older compiler (inferred). Before `c8d3be6b4` the loss cost only speed for up to six parameters; now functions with more parameters depend on this pass and crash with a full stack without it.
 The same fault in a small program: `struct R { pd: [int], n: int }  add3(r: R, k0: int) -> (R, int) { p = loop k { initial .pd = r.pd; while k < k0; pd' = pd.push(k); }.pd; (r with { pd = p }, r.pd.len) }`, called twice with 4 pushes from `[]`, gives the lengths 4 and 8; right is 0 and 4.
 *Reach:* every compiler entry program, when it is built by a compiler with B29.
 *Fix:* repair B29. Until then read the lengths first (`p0 = f.phi_dsts.len;`, `c0 = f.call_args.len;`). Report a failed validation at line 262 as an internal error instead of keeping the old function. Add a check to the self-build: compile a function with 8 parameters and 1,000,000 steps with the new compiler and run it.
+
+*Status:* repaired at `bb908a550`, confirmed by running: the `add3` program gives 0, 4 and final length 8; already right at `b26ddca82`. By reading, `b6335c9e1` also takes the lengths before the append in `ir_opt_loop_tco.zed`.
+
+*Addition, by reading:* when `ir_validate` refuses the converted function, the pass still keeps the old function without a message, where the entry asks for an internal error.
 
 **B216. Medium, confirmed by running. Four forms of tail recursion still use the stack and crash after about 100,000 to 1,000,000 steps.** `zed/selfhost/stage1_driver/lower_call.zed:113-119` (`st_ok`), `zed/selfhost/stage1_driver/lower_eval_step.zed:337-347` (method calls), at `6c8ba63bb`.
 `design/05-compilation-and-runtime/04-codegen-and-targets.md:25` promises constant stack for a direct self tail call, and `design/05-compilation-and-runtime/01-zir-and-memory.md:106` promises one loop for a group of functions that call each other in tail position. `c8d3be6b4` repaired only the plain call `f(..)` in the direct tail position.
@@ -13230,10 +13629,16 @@ The first form fails because an ordinary `x.f(..)` pushes its receiver and argum
 *Reach:* every compiler entry program.
 *Fix:* pass `in_tail` through the method call path (after the method is resolved it is the same call) and to the right operand of `&&` and `||`; treat `r = e; r` as `e`. For mutual recursion use the call without a new stack frame (`IR_TAIL_CALL` without the self mark) when the arguments fit in registers, or correct the design text. Add each row with 1,000,000 steps as a test.
 
+*Status:* partly repaired at `bb908a550`, confirmed by running. One million steps now work for the method call, `||`/`&&`, a result bound to a name first, and two functions that call each other; all four crashed at `b26ddca82`. Open: two functions with 7 `int` parameters that call each other still crash with signal 11, because `sibling_tail_ok` allows at most 6 integer arguments.
+
+*Addition, confirmed by running at `bb908a550`:* two forms of mutual recursion still end with a segmentation fault: two functions with 7 parameters, and two functions with the result type `int | #bad`. `sibling_tail_ok` in `zed/selfhost/stage1_driver/lower_tco_guard.zed` allows at most 6 integer arguments and no union result.
+
 **B217. Medium, confirmed by running. The strict compiler refuses a valid program when a list literal has 512 or more elements that need code.** `zed/selfhost/stage1_driver/verify_unit.zed:110`, `zed/backend/x64_full/mop_verify.zed:401-422`. It is refused with the internal message "Meets safety check failed in `<function>`". No line is given.
 *Failure:* `T: [[int]] = [ [..], .. ];` with 511 rows compiles, with 512 rows it ends with "backend error: Meets safety check failed in `__const_T`". `n = m.args.len; t = [n + 0, n + 1, ..]` in `main`: 511 elements compile, 600 are refused. A list of 9,000 plain numbers and a list of 600 texts compile. The same refusal comes from the compilers built from earlier commits, so none of the commits reviewed here introduced it. Tables of test cases and generated programs reach this size easily.
 Cause (inferred): with 511 elements the function reserves 4,088 bytes on the stack in the middle of the code (seen in the disassembly). From 4,096 bytes on, the code must touch every page, and the machine code check does not accept this sequence there.
 *Fix:* let the check accept the page-touching sequence at this place, or build long lists in parts of at most 256 elements in a heap block. Add tests with 511, 512, 513 and 5,000 rows.
+
+*Status:* repaired at `bb908a550`, confirmed by running: a list literal with 600 computed elements compiles and sums to 180300; at `b26ddca82` it was refused with "Meets safety check failed in `t`".
 
 **B218. Medium, confirmed by running on reduced copies. Three optimizer helper files name entries that the opcode and condition tables do not have, so a compiler of `400bf8a64` refuses them, and four tests that import them cannot be built.** `zed/selfhost/stage1_driver/ir_opt_const_arr_rodata_helpers.zed:373` uses `CC[#eq]` (the table at `zed/backend/x64_full/inst.zed:28` calls it `#e`), `ir_opt_map_direct_idx_helpers.zed:129` uses `IR[#store_u8]`, and `ir_opt_sroa_stack_agg_helpers.zed:110` uses `IR[#trap]` (neither is in the table at `zed/backend/x64_full/ir.zed:15`).
 *Failure:* each function, copied with the real tables into a small program, stops with `E_UNHANDLED_FAILURE: unhandled failure atom #notFound`. `is_exit_op` without the `IR[#trap]` line compiles and gives the right answers. An older, more lenient compiler accepts the files; there `CC[#eq]` is stored as 0, which is the overflow condition `#o`, so `car_emit_select_lut` would test "overflow" in place of "equal" and select the wrong table value.
@@ -13492,6 +13897,8 @@ If loop 1 reads memory, `s1_arr_push_rc` is still allowed in loop 2 for every ar
 *Fix:* allow the append only to an array that is created after loop 1 or is proved to be different from every array loop 1 reads.
 *Reach:* tests only (D138).
 
+*Status:* open at `82dde7ef9`, by reading: `check_e1_b2_safe` in `zed/selfhost/stage1_driver/ir_opt_stream_fuse.zed` still allows `s1_arr_push_rc` when the first body reads memory. No shipped program contains the pass.
+
 **B253. Low today (High once connected), confirmed by running. The four-fold loop unrolling changes sums of `f64`, which the design forbids.** `zed/selfhost/stage1_driver/ir_opt_v12_avx2_fma_unroll4.zed:309-370` (`emit_v12_4x_body`), started by `run_ir_opt_v12_avx2_fma_unroll4` (500).
 The pass splits a sum into four partial sums and replaces multiplication and addition by one operation with a single rounding, without asking for a permission in the source. `design/03-core-calculus-and-semantics/02-values-and-equality.md:270` says that reassociation is forbidden on standard floats, and `design/04-type-system-and-verification/05-numerics-and-approx.md:385` forbids the single rounding without `@approx`.
 *Failure:* the loop `acc = acc + x[i] * y[i]` with the products 1e16, 1, -1e16, 1. After the pass the result is 0; right, and the result without the pass: 1. The result also depends on whether the machine has AVX2 and FMA. The pass was run in a private copy with one renamed function, because the file itself is refused by the compilers.
@@ -13524,6 +13931,48 @@ The first file is also refused by an older lenient compiler. With the function r
 **B256. High, confirmed by running. An exported function accepts only the argument values that its callers in the same file use, so a caller from C gets a wrong result without any message.** `zed/selfhost/stage1_driver/ir_opt_int_range.zed:104-115` (`collect_elig_and_arr_ok`) and `zed/selfhost/stage1_driver/ir_opt_bigint_elim.zed:92-130` (`collect_reach_elig`). Both passes compute the range of each parameter from the direct calls inside the compiled file and then remove comparisons that the range decides. A function is left out only if its address is taken, if it is `@cryptosafe`, if it reads the program arguments, or if nothing in the file calls it. Neither condition asks whether the function has `@export_c`, so calls from outside are ignored. *Failure:* with `work(x: int, k: int) -> int = loop i { initial .a = x; while i < 40; a' = if a > 1000000 { a mod 1000 + k } else { a * 3 + bitXor(a, i) }; }.a;`, `@export_c("pk") pk(op: int, x: int) -> int { r = if op == 0 { work(x, 1) } else { work(x, 2) + work(x, 3) }; s = if r > 100 { work(r, 4) } else { work(r, 5) }; if op == 0 { 100 } else if s == 0 - 5 { s } else { 200 } }` and `main() -> int = pk(1, 5) + pk(1, 6);`, a C program that calls `pk(0, 5)` (under its exported name `zed$entry$pk`, see S486) gets 200; right is 100, and without the last line it gets 100. The same happens if two other exported functions call `pk(1, …)` instead of `main`. A second form concerns big integers: if the callers in the file pass only `bitAnd(b, 7)` as `x`, then `x > 9000000000000000000` is 0 for x = 2^70 passed from C; right is 1. The compilers of `69c9783ca` and `24d4cad28` and two older ones agree on the rounding case below; the two small programs were run with the compiler of `24d4cad28` and one older one. If the function is small enough to be inlined into all its callers, the result is right. *Case in the repository:* `s1_f64_bits_round_i64` (`zed/prelude/rt_exports_s1_gap/s1_gap_f64_core.zed:370`) is called in its own file only with the operations 2, 3 and 4. Called from outside with 0 (floor) or 1 (ceiling), it rounds to the nearest even number: `floor(3.5)` in a program linked with the Zed runtime gives 4 (right 3), `ceil(-3.5)` gives -4 (right -3). The source text of the function is right, and copied into an ordinary program it gives the right results. *Reach:* every file with an exported function that is also called inside the file: libraries for C callers and all modules of the Zed runtime. Whether the WebAssembly output has the same fault was not tested. B194 (repaired) is a different fault of the same passes; its proposed fix already named exported functions as start points. *Fix:* pass the list of exported functions to both passes and to the two other users of `scan_ws_reach_bi` (`check_infer_v4_ext.zed:239`, `ir_opt_const_divmod_sr_helpers.zed:324`), and treat such a function like one whose address is taken. Simplest is to set its entry in the `at` list that `scan_ws_reach_bi` returns. `v11_ipcp_const_args` already does this by handling only `local` functions. Add both programs, called from C, as tests. The repair was not built.
 *Second check:* own C program that calls the exported `pk(0, 5)`: 200 with compilers of `72bf7579e`, `6c8ba63bb` and `24d4cad28`, right 100. Without the internal callers in the same file all three give 100.
 
+*Status:* open at `95b0ea9ca`, confirmed by running (compilers of `24d4cad28` and `b26ddca82`; `ir_opt_int_range.zed`, `ir_opt_bigint_elim.zed`, `ir_opt_bigint_elim_rewrite.zed` and `check_infer_v4_ext.zed` are unchanged from `24d4cad28` to `95b0ea9ca`). The effect is worse than described: the check of a list index is removed too. `fc(op: int, x: int)` contains `match TBL.get(op) { #outOfBounds -> 1000, v -> v }` with a list `TBL` of 8 numbers and is called inside the file with 1 to 3. From C, `fc(8, 5)` gives 0 and `fc(-1, 5)` gives 81 on x86-64 and 4100 on ARM64 (memory next to the list; right 1000), and `fc(5000000, 5)` ends with signal 11. The overflow check of `op * 4 + 1` is removed as well: 1 for op = 2^62, right 18446744073709551617. Also wrong: `op == 0`, `op > 100` and `op < 0`. ARM64, RISC-V and WebAssembly (`wasmtime --invoke`) have the same fault; the entry says that WebAssembly was not tested. `ir_opt_const_divmod_sr_helpers.zed:324`, named in the entry as a user, is not reached by the compiler: only tests import that pass. *The Zed runtime is itself affected (sources of `95b0ea9ca`, compiler of `b26ddca82`):* 43 source files of the archive have 504 exported functions; 100 of them are also called in their own file, 25 with a constant argument in some call. If one outside caller with unrestricted values is added per function, the machine code of 64 changes, 21 of them called in their own file. This count is a lower bound, because `s1_arr_sort_dir` changes only through a local function that it calls. A sample of 17 functions was called from C 91 times. 9 functions give a wrong result in 18 calls and are right when the outside caller is visible: `s1_arr_sort_dir`, `s1_arr_sort_by_dir_rc`, `s1_arr_delay_n`, `s1_arr_delay_n_zero`, `s1_arr_window_late`, `s1_arr_sliding_window_step`, `s1_f64_bits_round_i64`, `s1_arr_f32_new`, `s1_arr_unboxed_new`. The worst case: `s1_arr_sort` and `s1_arr_sort_by` call the sort functions with `is_desc` 0, so the descending branch is removed (`s1_tail_arr_sort_abi.zed:353, 404`). In compiled programs linked with the archive `[5, 3, 9, 1].sort(#desc)` gives 1 to 9 instead of 9 to 1, `["pear", "fig", "apple"].sort(#desc)` starts with `apple` (right `pear`), and `sortBy(x -> x mod 5, #desc)` is ascending. Other direct calls: `s1_arr_delay_n([1,2,3,4], -1)` gives five elements (right four), `s1_arr_sliding_window_step(events, 5, 0)` ends with signal 4 (right: empty list), `s1_arr_window_late(events, 5, -1)` loses the late events, rounding 3.5 down gives 4 (right 3). `zed/lib` and `zed/selfhost/rt` have no exported function.
+
+**B257. High, confirmed by running. In a file without big-integer operations, every exported function treats a big integer from its caller as a plain 64-bit word, so comparisons give wrong answers.** `zed/selfhost/stage1_driver/ir_opt_bigint_elim_rewrite.zed:350-383` (`workspace_is_bigint_free`) and `:384` (`strip_ws_bigint_free_fn`), used at `ir_opt_int_range.zed:263`, `ir_opt_bigint_elim.zed:467`, `check_infer_v4_ext.zed:250` and `ir_opt_pipeline_beyond_perceus.zed:226, 290`. The test asks whether any operation in the object can produce a big integer. It does not ask whether an exported function has a parameter through which one can come in. If the answer is "free", all checked comparisons become plain 64-bit comparisons and the calls of `s1_int_dup` and `s1_int_drop` are removed. This differs from B256 (exported functions narrowed): no caller inside the file is needed, so an ordinary library function is affected. *Failure:* a file with only `@export_c("gt") gt(x: int, y: int) -> int = if x > y { 1 } else { 0 };`, `@export_c("eq") eq(x: int, y: int) -> int = if x == y { 1 } else { 0 };`, `@export_c("mx") mx(x: int, y: int) -> int = if x > y { x } else { y };` and `main() -> int = 0;`. Called from C with big integers made by `s1_int_shl`: `gt(5, -2^70)` gives 0 (right 1), `gt(2^70, 2^62 + 2^61)` gives 0 (right 1), `gt(-2^70, 0)` gives 1 (right 0), `eq(2^70, 2^70)` for two separately computed numbers gives 0 (right 1), `mx(-2^70, 7)` does not give 7. The code of `gt` is one `cmp`. The results are the same on x86-64, ARM64 and RISC-V with a compiler of `24d4cad28`, and on x86-64 with one of `b26ddca82`; these passes are unchanged up to `95b0ea9ca`. *Reach:* an object file with exported functions that is called by C or by another Zed object that can hold big integers, for example a runtime module or a library. *Fix:* `workspace_is_bigint_free` must also receive the exported functions and return false if one of them has a parameter that can carry an `int` (an `int`, or a record, list, map, union or function that contains one). Add the three functions, called from C with 2^70 and -2^70, as a test. The repair was not built.
+*Second check:* `gt` and `eq` were compiled with a compiler of `bb908a550` and called from C: `gt(5, -2^70)`, `gt(2^70, 2^62 + 2^61)` and `eq(2^70, 2^70)` all give 0 (right 1).
+
+**B258. High, confirmed by running. The value range of list elements is taken only from the lists built in the same file, also when an exported function receives a list from outside.** `zed/selfhost/stage1_driver/ir_opt_int_range.zed:115-129` (`collect_elig_and_arr_ok`), `ir_opt_bigint_elim.zed:133-146` (`collect_reach_elig`) and `ir_opt_v4_range_arr.zed:427-440` (`v4_scan_elig_core`). One range is kept for the elements of all `[int]` lists of the object. It is refused only if a function without a known caller loads directly from one of its parameters; an exported function that passes the list on to a local function is not noticed. This is not B256: the exported function has no caller inside the file and is left out of the parameter ranges, and the range of the elements is still used. *Failure:* `local scan(xs: [int], k: int, d: int) -> int` is recursive and counts with `if xs[i] > 1000 { n + k } else { n + 1 + bitXor(n, 5) }`; `@export_c("cnt") cnt(xs: [int], k: int) -> int = scan(xs, k, 3)` is not called in the file; another function calls `scan([1, 2, 3, bitAnd(n, 63)], 3, 2)`. From C, `cnt([5000, 1, 70000, 2], 3)` gives 61, right is 809; 61 is the result if the comparison with 1000 is replaced by "false". `cnt([1, 2, 3], 3)` gives 29, which is right. Same results on x86-64, ARM64 and RISC-V with a compiler of `24d4cad28` and on x86-64 with one of `b26ddca82`; unchanged up to `95b0ea9ca`. *Reach:* libraries and runtime modules with an exported function that takes a list, or a record that contains a list. *Fix:* in all three places, set the "all lists known" flag to false if any exported function has a parameter that can contain an `[int]`. Marking exported functions as "address taken" (the fix proposed in B256) does not repair this case, because the function already counts as not eligible. The repair was not built.
+
+**B259. Medium, confirmed by running. Whether an exported function releases its argument depends on its body, so a C caller cannot know if it still owns the value.** `zed/selfhost/stage1_driver/rc_meta_syms.zed:445-454` (`rc_fn_borrow_elig`), used by `rc_borrow_analyze.zed:36-68`. The pass changes a parameter from "released by the function" to "released by the caller" if the body only reads it. It leaves out `@foreign`, `@cryptosafe`, `main` and functions whose address is taken, but not exported functions, although `docs/ZERO_ALIAS_BEYOND_PERCEUS_SPEC.md:99` says that the boundary of exported functions is respected. Q492 and Q484 describe the result for functions of the Zed runtime; the cause is general and also holds for lists. *Failure, big integers:* with a = 2^70 + 12345 from C and two new big integers made after the call, `a mod 1000` is still 769 after `ri(a, 3)` (a loop that only reads `a`), but 848, the value of another number, after `wi(a, 3)` (`loop i { initial .x = a; while i < k; x' = x + i; }.x`) and after `id1(a, 1)` with `id1(a: int, k: int) -> int = if k == 0 { a } else { a + k }`. *Failure, lists:* for a list with reference count 5, `rd(xs, 3)` (sum of the elements) leaves 5, and `keep(xs, 9)` with `keep(s: [int], k: int) -> [int] = if k == 0 { s } else { s.push(k) }` leaves 4. A caller that releases after `keep` frees the list too early; a caller that does not release after `rd` loses it. A change in the body that does not change the signature changes the rule. Same results with compilers of `24d4cad28` and `b26ddca82`; unchanged up to `95b0ea9ca`. No document of the repository states a rule for callers. *Fix:* give exported functions one fixed rule and document it. The rule that fits the C runtime functions and the compiled callers of runtime modules is "the caller keeps its reference": compile the body as an ordinary owned function and export a small entry that increments the count of each argument first. The generated C header should state the rule. The repair was not built.
+
+**B260. Critical, confirmed by running (also without strict mode) and in the machine code. A record that is passed to two functions which consume it is freed by the first call while the second one still uses it, when a later read of a field was folded to a constant. No loop is needed.** The step that removes the count was not found; by reading, the pair cancelling in `zed/selfhost/stage1_driver/ir_opt_rc_coalesce_cfg.zed` (`rc_cfg_scan_pairs`), in `ir_opt_pgo_v2_helpers.zed` (`find_sese_drop`) and in `ir_opt_v12_borrow_drop_sink.zed` (`step_borrow`) all stop at a call of a user function, so they are not it.
+```
+PortCaps = [];
+struct Arr { len: int, words: [int] }
+local st(a: Arr, i: int, v: int) -> Arr | #oob | #range = if i < 0 || i >= a.len { #oob } else if v < 0 || v > 127 { #range } else { ws = a.words.set(i, v) else #outOfBounds -> a.words; Arr(len: a.len, words: ws) };
+local t() -> bool { a = Arr(len: 5, words: [0, 1, 2, 3, 5]); o = st(a, 5, 1) is #oob; v = st(a, 4, 128) is #range; a.len == 5 && o && v }
+main() -> int = if t() { 0 } else { 1 };
+```
+*Failure:* right 0; under the strict runtime this returns 1. In a normal run it returns 0 only because the freed memory still holds the old values. When the list is built by a loop and three records are allocated between the two calls, and the function then returns `tot(xs)` if `a.len == 5 && o && v` holds and `-tot(xs)` if not, a normal run prints -336505; right is 336505. The machine code of `t` creates the record with count 1, calls `st` without raising the count (`st` frees the record on `#oob`), then raises the count in the freed memory and calls `st` again. The final release is missing. So the first raise and the last release were removed as a pair although a consuming call lies between them. Without the read `a.len == 5` the program is right.
+*Reach:* compilers built from the current sources since at least `6c8ba63bb` are wrong; an older full compiler and an older compiler are right. Any function that calls two helpers with the same record is a candidate if the helper is too large to be inlined. In the repository, `zed/tests/v091_fuzz_suites/w153_fuzz_dense_guard_rtg_tests.zed` is hit: it returns 4 under the strict runtime, although the message of `0ad10985e` calls it passing. `zed/tooling/lsp_core/tests/live_patch_d183_d185_rtg_tests.zed` most likely has the same cause and fails even in a normal run: it returns 2 with the compiler and 0 with an older compiler. There `req1` is passed to `le_handle_live_patch` twice, first as `req1 with { new_alpha_hash = 501 }`, and `req1.new_alpha_hash` is read afterward. The second call is refused with error -32022 (with -32601 under the strict runtime, which overwrites freed memory); right is a success. Without the later read of the field the second call succeeds.
+*Fix:* a raise may be removed together with a later release only if no use that consumes the value (a call that takes ownership, a store, a return, a block argument) lies between them, or if the count is known to stay at least 1 there. Add the program above to the tests that run under the strict runtime. To find the step, compile the program with one optimizer pass switched off at a time and look for the missing raise before the first call.
+*Second check:* repaired at `bb908a550`. The program above gives 0 there, normally and in strict mode, and the test files `w153_fuzz_dense_guard_rtg_tests.zed` and `live_patch_d183_d185_rtg_tests.zed`, compiled with that compiler, end with 0 in both modes. The longer form that printed -336505 was not run again.
+
+**B261. Low, confirmed by running a driver. The check for the use of an interior pointer after a drop does not follow block parameters.** `zed/selfhost/stage1_driver/rc_interior_borrow.zed:39-73` (`rc_mem_base_owners`) and `:138-169` (`compute_derived_owners`) at `82dde7ef9`. The owner of a data pointer is computed through additions, but a block parameter has no owner.
+*Failure:* intermediate code that loads the data pointer of an array, drops the array, and then loads through a block parameter: `ir_verify_no_interior_uaf` accepts it. The same code without the block parameter is rejected, which is right for both.
+*Reach:* the check runs in the shipped compilers, but by reading no lowering step passes a data pointer through a block parameter (`lower_display.zed:263` and `lower_fast_v2_ext.zed:396` use it in the same block). So the check is weaker than its description; no wrong program is known.
+*Fix:* propagate the owners along `phi_srcs` and `phi_dsts` until nothing changes, and add this case as a negative test.
+
+**B262. Low, confirmed by running a driver. `run_ir_opt_dead_store_farr` removes stores that are needed; no program contains the pass.** Two faults at `82dde7ef9`. (1) `is_farr_load` in `zed/selfhost/stage1_driver/ir_opt_dead_store_farr_helpers.zed:54` knows only `load_i64` and `load_f64`, so `run_intra_farr_dse` (`zed/selfhost/stage1_driver/ir_opt_dead_store_farr.zed:248`, test at `:269`) does not see `rt_load_u8` and the other loads of 1 to 8 bytes as reads. (2) `is_dead_drop_target` (`zed/selfhost/stage1_driver/ir_opt_dead_store_farr.zed:94`) also accepts arrays of reference-counted elements.
+*Failure:* store to a slot, `rt_load_u8` of the same slot, second store to the slot: 2 stores before the pass, 1 after it, so the byte load reads the old content; right: both stay. With a `load_i64` between them both stay. Store into an array from `s1_arr_repeat_rc`, then `s1_rc_drop` of the array: 1 store before, 0 after; right: 1, because the drop reads the elements. Without the store it releases the old element again and loses the new one (this result is inferred; the removed store is confirmed).
+*Reach:* none now. No shipped main module reaches the pass (import search at `82dde7ef9`).
+*Fix:* delete the pass, or add the operations 52 to 55 to `is_farr_load` and leave out the `_rc` allocation functions and `s1_heap_alloc` in `is_dead_drop_target`, with both cases as tests.
+
+**B263. Medium, confirmed by running. The backend's own conversion of self tail calls into loops silently does nothing in a compiler that is built with a compiler that has the fault of B29.** `zed/backend/x64_full/x64_switch_tail_helpers.zed:209-219` (`tc_build_self_loop_ir`), called by `zed/backend/x64_full/tailcall_opt.zed:358-359`, at `5ec3ed9b7` and `be004c278`. The inner loop starts with `initial .d = b.pd` and appends to `d`; line 219 then uses `b.pd.len` as the start offset of the new entries. By the rules of the language this is the old length; with B29 it is the new one. `ir_validate` refuses the result and line 359 returns the old function without a message.
+*Failure:* a valid function with 8 parameters and one self tail call: module built with the compiler of `6c8ba63bb`: the tail call is still there after `optimize_self_tailcalls_to_loop`. Built with two older compilers: it is converted into a loop. Right: converted. The test of `5ec3ed9b7` would therefore return 130 when it is built with the compiler of `6c8ba63bb` (inferred). The same pattern in `zed/selfhost/stage1_driver/ir_opt_loop_tco.zed` is already in the audit; this is a second place.
+*Fix:* repair B29. Until then bind the length first: `p0 = b.pd.len;` before the inner loop, and use `p0` in line 219. Report a failed validation in `tailcall_opt.zed:359` as an internal error.
+*Reach:* functions that reach the x86-64 backend with a marked self tail call. The jump emitted by `try_emit_self_tail_call` still keeps the stack constant, so the effect is slower code, not a crash (by reading).
+*Later state:* B29 is repaired at `bb908a550`. The conversion itself was not run again with that compiler.
+
+**B264. Low, acceptance confirmed by running, wrong code confirmed by reading. Since `5ec3ed9b7` the x86-64 validator accepts self-marked tail calls with more than six integer arguments that the backend cannot turn into a jump, and wrong machine code follows instead of a refusal.** `zed/backend/x64_full/ir_validate.zed:117-118` (`chk_call`) exempts every tail call with the mark `ir_tail_self` from the register limit. It checks neither that the function is not `cryptosafe`, nor that the number and the types of the arguments equal those of the parameters. In these cases `try_emit_self_tail_call` (`zed/backend/x64_full/x64_fast_lower.zed:317-341`) returns `#noSelfTail`, and `x64_v3_lower_term_ret_tail` (`zed/backend/x64_full/x64_v3_fastrem_clever_ext2.zed:326-331`) writes arguments 7 and up into its own stack frame, removes the frame and jumps. The called function then reads its stack arguments from the wrong place. The return address and the caller's arguments are not updated.
+*Failure:* a function with 8 integer parameters and a marked self tail call: `ir_validate` accepts it with `cryptosafe: true`, with 7 arguments instead of 8, and with an `f64` in the place of an integer parameter. The validator before `5ec3ed9b7` refuses all three. Right: refused. In the fallback path `fn.cryptosafe` functions also lose the `xor r11, r11` that the other branch of the same function emits.
+*Fix:* in `chk_call`, exempt the call only if `!fn.cryptosafe`, `ln` equals the number of parameters in block 0, and each argument has the class (`f64` or not) of its parameter. Let the fallback return `#invalidIr` when a stack argument would be needed.
+*Reach:* only code that builds the low-level form by hand. The front end sets the mark only for calls that are not `cryptosafe` (`zed/selfhost/stage1_driver/lower_call.zed`, `st_ok`).
 
 ### A tested set of repairs for the compiler entries
 
@@ -13537,7 +13986,7 @@ The repairs marked "Tested repair" above (B31, B36, B37, B63 to B65, B75 to B82,
 | 400 random programs with unions in loops | 400 right | older compiler: 267 right, 110 crash, 22 wrong |
 | 95 pairs of `benchmarks/c_vs_zed` | 81 run and equal the C result (20 of them only if C is built with `-ffp-contract=off`) | 61 of the 81 crash or time out |
 
-The programs need 8.8 % fewer instructions than with the older compiler on average; the largest increase is 1.9 %. `cf799393f` itself still lacks B24, B26, B28, B29, B30, B33, B34, B35 and B67.
+The programs need 8.8 % fewer instructions than with the older compiler on average; the largest increase is 1.9 %. `cf799393f` itself still lacks B24, B26, B28, B29, B30, B33, B34, B35 and B67. All nine are in the source at `bb908a550`, see the entries.
 
 ### Command-line driver (`zed/selfhost/stage1_driver`)
 
@@ -14208,10 +14657,14 @@ The shipped REPL is zed/selfhost/zedc/repl* (1808 lines) and zed/selfhost/zedc_f
 
 *Status at `e0aad6bf7`:* open, by reading. The test now is the shared function `union_dist_position_free` in `zed/selfhost/verify/law_guards.zed:19-26`. It still lets a `discard` with a one-argument predicate pass through `arrayConcat` and `seqConcat`, and its comment gives the same wrong reason. The optimizer (`zed/selfhost/opt/laws/group_a3.zed:65`) and the checker (`zed/selfhost/verify/law_replay/group_a2_ext.zed:446`) both use it, so the checker accepts the wrong rewrite.
 
+*Status:* open at `bc3892b8c`, confirmed by running: law 6 moves `discard` over `arrayConcat` and `seqConcat`; 36 of 36 inputs gave another result. Example: `discard([] ++ [1, 2, 3], x -> x > 1)` gives the map `{1: 2, 2: 3}` before (right) and the list `[2, 3]` after. Over set unions there was no difference.
+
 **D75. Low, by reading. Small faults in code and text that no command uses.**
 1. `zed/selfhost/zir/frames_eval_vm.zed:56, 253`: `#mod` is computed with the truncating remainder, so -7 mod 3 is -1. The language defines the result as 2 (`design/04-type-system-and-verification/02-domains-and-solvers.md`, section 2.3), and `zir/theta_interp_ops.zed`, `patch_interp/prims.zed` and `stage/eval_ops` give 2. The header says "wrapping_rem", so it was copied from the Rust version. *Fix:* use `mod` and refuse a modulus of 0 or less.
 2. `zed/selfhost/zir/ad_jvp/pow.zed` (`emit_pow_exp_term`) and `zir/ad_vjp/arith_pow.zed` (`emit_pow_exp_vjp`): the derivative of a^b with respect to b is computed as a^b * log(a). At a = 0 and b > 0 this is 0 * -infinity = NaN; the exact derivative is 0. *Fix:* select 0 when a = 0 and b > 0. For a = 0 and b <= 0 return the `#notDifferentiable` value.
 3. "19-rule catalog" in `opt/egraph/rules_catalog.zed:423`, `opt/egraph.zed:112` and `opt/pipeline_full/passes_canon.zed:422`: the catalog has 47 rules. *Fix:* correct the number, or leave it out.
+
+*Status:* item 2 open at `bc3892b8c`, confirmed by running: the derivative of `a^b` by `b` at a = 0, b > 0 is NaN in forward and in reverse mode; right is 0. The other items were not checked.
 
 **D76. Medium, confirmed by running. `proof --audit --json` writes invalid JSON for a waiver with a non-ASCII letter.** zed/selfhost/zedc_full/cli_tools_trust_walk.zed:430 (`expr_txt`) together with verify/proof_audit/audit_report.zed:258 (`json_escape`, Z154). Two faults of the same kind add up.
 *Failure:* a function with `@waive("w-é", "reason é")`: `zedcfull proof --audit f --file x --json` prints `"waiver_id":"w-é"\"","reason":"reason é"\""`, which a JSON reader refuses; right: `"waiver_id":"w-é","reason":"reason é"`. The text report prints `waiver(w-é") reason é"`; right: `waiver(w-é) reason é`. ASCII control right.
@@ -14855,33 +15308,49 @@ In the first three rows values with the old layout stay in use as clean. Right: 
 *Failure:* `f(x, y) = x mod y` at (7.5, 2.0): reverse mode returns the gradient (0, 0), forward mode returns the tangent `unit`. The right gradient is (1, -3). `f(x) = payload(wrap(x*x))` at 3: reverse mode returns 0 and forward mode `unit`; the right result is 6.
 *Fix:* treat an operation as having no derivative only when none of its inputs and outputs is differentiable. For float `mod` add the rule: `u` to x and `-floor(x/y)*u` to y. For wrap and payload pass the cotangent through, or return `#unsupportedPrimOp` until a rule exists. Add a test that goes through every `PrimOp` with float operands and requires either a nonzero derivative or an error.
 
+*Status:* the `mod` part is open at `bc3892b8c`, confirmed by running: for `x mod y` on f64 at (7.5, 2.0) reverse mode gives (0, 0) and forward mode gives `unit`; right is (1, -3). The part about atom payloads was not run.
+
 **D199. Medium, confirmed by running. In reverse mode an unused result of a branch, loop or closure can turn a correct gradient into NaN or into the `#notDifferentiable` value.** zed/selfhost/zir/ad_vjp/ctrl_apply.zed:376 (`rev_invoke_pullback`) turns a zero cotangent into the number 0 before the call of the pullback function, so the rules inside no longer know that it is zero. They then compute 0 * infinity or take the kink case. Reach: tests only.
 *Failure:* `f(x) = (if x < 1 { (2*x, 1/x) } else { (2*x, 1/x) }).0` at x = 0: reverse mode gives NaN, forward mode gives 2, which is right. With `sqrt(x)` in place of `1/x` it also gives NaN. With `abs(x)` it gives the `#notDifferentiable` value. The mode `#reals` gives the same results.
 *Fix:* before a region is transposed, drop those of its results whose cotangent is known to be zero (build the pullback for the used results only). As a smaller correction, let the rules for div, log, sqrt, pow, abs, min and max return 0 when the incoming cotangent is exactly 0.
+
+*Status:* open at `bc3892b8c`, confirmed by running: for a branch with the results `2*x` and an unused `1/x` or `sqrt(x)`, reverse mode gives NaN at x = 0; with an unused `abs(x)` it gives `#notDifferentiable`. Forward mode gives 2, which is right. Both number modes give the same.
 
 **D200. Medium, confirmed by running. The gradient of a nested array has inner arrays of the wrong length.** zed/selfhost/zir/ad_vjp/cotan_norm.zed:206-210 (`step_norm_visit`, case `#array`). An array is only filled up when it is empty as a whole; its elements are not visited. The file header says that nested arrays are handled. Reach: tests only.
 *Failure:* `f(xs: [[f64]]) = xs[0][1]` with `xs = [[1, 2], [3, 4]]` gives the gradient `[[0, 1], []]`. The right result is `[[0, 1], [0, 0]]`. An update `x - rate * g` over the inner arrays then reads out of bounds or drops elements.
 *Fix:* when the element type contains an array, normalize each element against the element of the input at the same index. Test nested arrays, arrays of tuples that hold arrays, and arrays with rows of different length.
 
+*Status:* open at `bc3892b8c`, confirmed by running: the gradient of `xs[0][1]` for a 2 by 2 nested array is `[[0, 1], []]`; right is `[[0, 1], [0, 0]]`.
+
 **D201. Medium, confirmed by running. The reverse rule for reading an array element costs time proportional to the array length, so the gradient of a simple sum loop takes quadratic time.** zed/selfhost/zir/ad_vjp/array_ops.zed:207-249 (`emit_array_get_vjp`). Each read makes a zero array of full length, sets one element, and adds the whole array to the running cotangent. Reach: tests only.
 *Failure:* loop `s = s + xs[i]*xs[i]` over n elements. The gradient is right, but for n = 100, 200, 400 it evaluates 114,711, 449,411 and 1,778,811 nodes; the function itself evaluates 703, 1,403 and 2,803. If `arrayPush` and `arraySet` copy, 1, 8 and 64 million elements are copied (n cubed).
 *Fix:* add the contribution in place: `d = set(d, i, d[i] + u)` on the running cotangent of the array, and make the zero array once per array.
+
+*Status:* open at `bc3892b8c`, confirmed by running: for the sum of squares over 25, 50 and 100 elements the gradient evaluates 9,590, 35,415 and 135,815 nodes; the function itself evaluates 203, 403 and 803. The gradient values are right.
 
 **D202. Medium, confirmed by running. With the linear tape policy, the code generated for nested loops doubles with each nesting level.** zed/selfhost/zir/ad_vjp/theta_linear.zed:62-112 and theta_step.zed:99-137, 273-331. For each loop the body is translated twice, once for the forward loop that records the tape and once for the step function of the reverse loop. Each translation again contains both copies of the inner loop. Reach: tests only.
 *Failure:* for nesting depth 1 to 7 the source has 8, 14, 20, 26, 32, 38, 44 nodes. The gradient has 53, 119, 251, 515, 1,043, 2,099 and 4,211 nodes, and 2, 5, 11, 23, 47, 95 and 191 loops. Forward mode grows by 8 nodes per level.
 *Fix:* the forward tape loop needs only the original body, so copy it without translation, as the checkpoint policy does with `primal_step_verbatim`. The size is then linear in the depth.
 
+*Status:* open at `bc3892b8c`, confirmed by running: loops nested 1 to 6 deep (7 to 37 nodes) give gradients of 37, 92, 202, 422, 862 and 1,742 nodes with 2, 5, 11, 23, 47 and 95 loops. Forward mode grows by 8 nodes per level.
+
 **D203. Low, confirmed by running. `max(x, x)` and `min(x, x)` are treated as not differentiable, or get the derivative 0.** zed/selfhost/zir/ad_vjp/kink_minmax.zed:249 (`emit_minmax_tie_or_nan`). At a tie the rule does not check whether both arguments have the same derivative. Reach: tests only.
 *Failure:* `f(x) = max(x, x)` at 1 gives the `#notDifferentiable` value, and 0 under `#zeroSubgradient`. The right derivative is 1. Under `#zeroSubgradient`, 0 is also not a subgradient of max(x, x).
 *Fix:* when both operands are the same value, pass the cotangent through once. Under `#zeroSubgradient`, give a tie to one of the two arguments (or half to each) instead of 0, and name this rule in the documentation.
+
+*Status:* open at `bc3892b8c`, confirmed by running: `max(x, x)` and `min(x, x)` at 1 give `#notDifferentiable`, and 0 with the zero-subgradient setting, in forward and in reverse mode; right is 1.
 
 **D204. Low, confirmed by running. Overflow and NaN in two rules of the general differentiation passes.** Supplement to D75.2 and to S324. Reach: tests only.
 *Failure:* (1) zed/selfhost/zir/ad_vjp/arith.zed:266-285 computes `-(u*a)/(b*b)`: for `a/b` at (1e-170, 1e-170) the derivative by b is -infinity (right: -1e170). Forward mode (ad_jvp/arith_ops.zed:345) gives the same, and at (1, 1e-170) also infinity for the derivative by a (right: 1e170). (2) `pow(a, b)` with an exponent known only at run time, at (-2, 2) and (0, 2): forward mode gives NaN for the derivative by a, because the zero tangent of b is multiplied by `log(a)`. Reverse mode gives the right values -4 and 0.
 *Fix:* (1) `da = u/b`, `db = -(a/b)*(u/b)`; forward `(ta - (a/b)*tb)/b`. (2) leave out the exponent term when the tangent of b is 0.
 
+*Status:* both parts open at `bc3892b8c`, confirmed by running. (1) `a/b` at (1e-170, 1e-170): the derivative by `b` is -infinity in both modes (right: -1e170), and forward mode gives +infinity for the derivative by `a` (right: 1e170). (2) `a^b` with an exponent known only at run time: forward mode gives NaN for the derivative by `a` at (-2, 3), (-2, 2), (0, 2) and (0, 1); reverse mode is right.
+
 **D205. Low, confirmed by running. The gradient module keeps a second derivative version of each helper function that nothing calls.** zed/selfhost/zir/ad_vjp/ctrl_predecl.zed:415-463 (`predeclare_one_top`). Reach: tests only.
 *Failure:* for a chain of 16 helper functions the result has 38 functions, and only 18 can be reached from the gradient function.
 *Fix:* in gradient mode, make the top-level version only for the root function.
+
+*Status:* open at `bc3892b8c`, confirmed by running: a chain of 17 functions gives a gradient module of 33 functions, of which 17 can be reached from the gradient function.
 
 **D206. Low, by reading. A missing entry in a translation table silently becomes value number 0.** zed/selfhost/zir/ad_vjp/state.zed:310, 380, 390; ctrl_clone.zed:111, 140; theta_step.zed:203-205; ctrl_apply.zed:238 (function number 0); lift_outer_ctrl.zed:45; math_wrap.zed:127, 177-178. Also theta.zed:170: a loop without a tape record returns the cotangents unchanged, so the gradient through that loop is dropped. No input that triggers this was found, but any later fault in these tables gives wrong code in place of an error. Forward mode reports "unmapped source value" in the same case.
 *Fix:* record a `#malformedOperand` error through `vb_latch_err`, as the builder already does for a wrong number of operands.
@@ -15437,7 +15906,7 @@ D290 to D295 concern the new folders `zed/selfhost/bins/zedc_cross` and `zed/sel
 
 *Fix:* for commands other than `build` and `emit-obj`, test only the part before `=`.
 
-D297 to D366 are faults in modules that only tests, benchmarks and unconnected code import: no command of the compiler reaches them. Each is rated Low for that reason; the level in parentheses is the one it would have once the module is connected. The files were read at commit `915cc604`.
+D297 to D366 are faults in modules that only tests, benchmarks and unconnected code import: no command of the compiler reaches them. Two modules are exceptions, although their faulty parts are not known to run: `zedc` contains `opt/cross_fn_fuse_ir/simplify.zed` (D300; only `const_int_of` is used) and `opt/cross_fn_fuse/fallibility.zed` (D330; `opt/hoist/checks.zed:218` calls `node_kind_is_fallible`). Each is rated Low for that reason; the level in parentheses is the one it would have once the module is connected. The files were read at commit `915cc604`.
 
 D297 to D330: fusion passes of the optimizer (`opt/cross_fn_fuse*`, `opt/carrier_fuse`, `opt/codec_fuse`). They were run on built modules, and the module before and after the pass was evaluated and compared. `f0fab2902` later changed six of the files (`cross_fn_fuse_ir/clone.zed`, `ir_util.zed`, `carrier_fuse.zed`, `carrier_fuse_rules.zed`, `codec_fuse.zed`, `codec_fuse_compose.zed`); the runs were not repeated with these.
 
@@ -16495,6 +16964,8 @@ Reach: tests only.
 
 *Status at `3f31efec0`:* repaired in part, by reading. `run_pass_laws` returns the interner and repeats without laws 19 and 25 when the digest does not fit. `optimize_module` (`zed/selfhost/opt/fuse.zed:255-285`) does not return the interner, and `optimize_r4_converged` (`zed/selfhost/opt/converge.zed:223`) goes on with its old one. The new test calls `optimize_module` only with an interner that already knows the name, so it cannot notice. No shipped program is affected, because `fuse_module` runs with `max_passes = 0`.
 
+*Status:* partly repaired at `bc3892b8c`, by reading: `LawPassResult` (`zed/selfhost/opt/laws/types.zed:281`) has a field for the interner; the callers were not checked.
+
 **D440. Low, by reading. A failed e-graph saturation is reported as "nothing changed".** `zed/selfhost/opt/pipeline_full/passes_canon.zed:389-405` (`converge_one_func`). The repair of D216 (b) checks `sat.err`, `ex.err` and `cr.err`, which stops the use of a damaged graph. In all three cases, and when the certificate is refused, the function returns `(#none, spent)`, the same value as for a function without any rewrite.
 *Failure:* a certificate that fails its own check, which points to a fault in the optimizer, leaves no trace in the statistics. Right: the statistics name the error.
 *Who can reach it:* the optimizer pipeline (`opt-audit`, `converge`).
@@ -16930,17 +17401,23 @@ The fault is older than `1a4762b9a`.
 *Reach:* no command; tests only.
 *Fix:* keep two masks per value, one for the elements and one for the length, as D348 proposes. Until then treat `.len` as public only when the receiver is a parameter or a literal of array type whose elements carry the label, and never for a record field.
 
+*Status:* repaired at `b2cc9692d`, by reading. The test takes more than 60 s to build.
+
 **D498. Low (High once the checker is connected), confirmed by running. `84e1d2665` accepts a secret `until` in a loop without a bound.**
 `zed/selfhost/check/effects/cryptosafe_leak.zed:52-79` (`collect_leaks`). The condition of `until` is skipped when the loop has any `while` whose condition is not secret. `while true` counts.
 *Failure:* `loop i { initial .n = 0; while true; n' = n + 1; until s == i; }.n` with a secret `s` was refused with `E_CRYPTOSAFE_SECRET_LOOP` and is accepted since `84e1d2665`. Right: refused, because section 7.2.3 of `design/04-type-system-and-verification/04-facets-units-and-security-part2.md` allows this only for a loop with a public bound. Also, for `while i < 10` the acceptance rests on a rewrite to a loop of fixed length, and no file under `zed/selfhost` contains that rewrite (by reading), so the loop ends after `s` steps. D349 asked for the acceptance only together with the rewrite. A secret `break` under `while true` is accepted before and after.
 *Reach:* no command; tests only.
 *Fix:* refuse a secret `until` until the rewrite exists; then accept it only when the `while` condition is a comparison of a counter with a public limit.
 
+*Status:* repaired at `b2cc9692d`, by reading. The test takes more than 60 s to build.
+
 **D499. Low (High once the checker is connected), confirmed by running. `retry` and `hedge` still accept a write that must not be repeated when it is given as a lambda or by name, which is the normal form.**
 `zed/selfhost/check/effects/idempotent_wire.zed:273-285` (`expr_idempotency_summary`) and `:327-358` (`select_resilience_target`), as left by `84e1d2665`. The function first asks for the effect of the argument expression and answers "pure" when it writes nothing. The real effect inference records every lambda expression as pure (`zed/selfhost/check/effects/annotate.zed:189`) and keeps the effect of its body in a separate table, `lambda_effects`, which this function does not read. The name of a function is also pure as an expression. The test of `84e1d2665` passes because it writes the effect "writes" for the lambda into the table by hand.
 *Failure:* `bad() = print(3)`, `run() = retry(3, backoff: 10, () -> bad())`, checked through `infer_unit_effects`: no `E_NON_IDEMPOTENT_RETRY`. The same with `retry(3, backoff: 10, bad)`. Right: refused, as `retry(3, backoff: 10, bad())` is. Even with a hand-written effect for the lambda, `retry(policy(), backoff: 10, () -> bad())` is accepted, because the first positional argument that is a call is taken for the operation, and so is `retry(bad, 3)`, because otherwise the last positional argument is taken.
 *Reach:* no command; tests only.
 *Fix:* for a lambda use `et_lambda_effects` and the summary of its body; for a name use the summary of the function it resolves to; choose the operation by the parameter of `retry`, and refuse when it cannot be determined. Let the test build its table with `infer_unit_effects`.
+
+*Status:* partly repaired at `b2cc9692d`, confirmed by running. `op = () -> bad(); retry(3, op)` and `retry(3, if c then bad else ok)` still count as pure: `expr_idempotency_summary` (`zed/selfhost/check/effects/idempotent_resilience.zed`) answers "pure" for local bindings and in its last arm. Fix: carry the effects of a lambda through its binding, and answer "unknown, not repeatable" in the last arm.
 
 **D500. Low (High once the pass is connected), confirmed by running. The step that undoes loop unrolling still replaces unrolled loops that compute something else.**
 `zed/selfhost/opt/codec_fuse/graph_append.zed:363-392` (`quad_body_matches_scalar`) and `zed/selfhost/opt/codec_fuse/unroll_undo.zed:353-400` (`is_unroll_quad_branch`), as left by `56ee42d6f`. For a body with more than a counter the function only counts the operations of the unrolled body; it does not compare them with four copies of the simple body. The test of the remaining rounds may use any result of the unrolled loop, not only the counter.
@@ -17174,6 +17651,8 @@ The option looks for `libzed_rt_pure.a` and `zed_start.o` in `lib/zed/rt/`, next
 
 *Status:* open at `bc3892b8c`, by reading. `69c9783ca` adds the build to the release script, but no workflow and no installer names `--zero-c-shim`, `libzed_rt_pure.a` or `zed_start.o`. The checks of the script refuse the archive (three duplicate and three undefined names), confirmed by running a copy of the build steps.
 
+*Status:* open at `95b0ea9ca`, by reading. No file under `.github` or `packaging` names `--zero-c-shim`, `libzed_rt_pure.a` or `zed_start.o`; only files under `scripts` do.
+
 **D538. Critical, confirmed by running. A program linked in the way `d4115ccee` prescribes returns wrong results without any message: integers are cut at 64 bits, and a constant list is changed by `push`.** `zed/selfhost/zedc/zero_shim_link_exec.zed` with the archive that `scripts/test_zedc_zero_c_shim_build_e2e.py:344-433` builds; causes in `zed/prelude/rt_exports_s1_abi/s1_abi_elf_stubs.zed` (Q360) and `s1_abi_arr_str_math.zed:298-305` (Q359).
 Before `d4115ccee` these two faults could only be reached from test scripts. Now an option of the compiler links with this runtime as soon as somebody follows the hint in the error message and sets `ZED_RT_PURE_ARCHIVE`.
 *Failure:* exit codes of the same object file, C runtime (right) and pure archive (wrong):
@@ -17192,6 +17671,8 @@ A program with `[3, 1, 2].map(..).filter(..)` does not link: `s1_arr_map_rc` and
 *Status at `24d4cad28`:* open, confirmed by running with the same program as Q359.
 
 *Status:* open at `bc3892b8c`, confirmed by running. Pushing onto a constant list still gives 11 (right 44); the three programs with integers are right once the duplicate and missing names of the archive are repaired by hand. With the archive as built no program links.
+
+*Status:* open at `95b0ea9ca`, confirmed by running. With the archive as the script builds it every program ends with signal 11 (Q489). With Q489 and Q490 repaired by hand, the program that pushes onto a constant list still returns 11 (right 44); the integer programs are right.
 
 **D539. Medium, confirmed by running (route) and by reading (the rest). `--verified-only`, `--pipeline-report` and `--proof-report` are silently ignored together with `--zero-c-shim`.** `zed/selfhost/zedc_full/boot_route.zed` (`select_boot_emit_route`: `zero_c_shim` is tested before `should_use_verified_pipeline`), `zed/selfhost/zedc_full/stage1_build_link.zed` (`dispatch_resolved_stage1_build_with_ops`), `zed/selfhost/zedc_full/compiler_cli_emit.zed` (`run_compiler_emit_obj`).
 *Failure:* `zedc build --verified-only --zero-c-shim a.zed -o a`: `resolve_verified_dispatch` gives `verified_only=true zero_c_shim=true` and the route `#bootStdCli`, which compiles with the ordinary compiler and prints "ok: linked ...". Without `--zero-c-shim` the route is `#bootVerifiedPipeline`. Right: refuse the combination with exit code 2. `emit-obj --verified-only --zero-c-shim` and `build --proof-report=p.json --zero-c-shim` behave the same; no `p.json` is written. Before `d4115ccee` the combination was refused together with the option.
@@ -17374,11 +17855,15 @@ A program with `[3, 1, 2].map(..).filter(..)` does not link: `s1_arr_map_rc` and
 *Reach:* tests only.
 *Fix:* `mk_uf("${pfx}.${k}", ...)`; with this line the reduced module compiles and the test of E434 passes on it.
 
+*Status:* repaired at `01832bc08`, by reading: the name is now built from the prefix and the key.
+
 **D573. Low, confirmed by running. After `737611a87` the address function of `@unboxed` arrays does not know the new field names and returns -1.**
 `zed/selfhost/stage1_driver/zero_shim/s1_pillar_lower.zed:472` (`s1_unboxed_elem_field_byte_addr`), `zed/selfhost/check/pillars/unboxed_check.zed:294` (`unboxed_packed_elem_field_byte_off`).
 *Failure:* the lowering now splits a nested struct and a 128-bit field into leaves with names such as `pos.x`, `rot.0`, `u.lo`. The address function still searches the name in the list of the declared fields. For the struct `Nested` of the test 7 of 8 names in the descriptor give -1, for `Mixed` 4 of 8. At the parent every name of the descriptor gives its address. A caller that adds the result to a base pointer reads one byte before the array.
 *Reach:* tests only; the test does not call the function with a leaf name.
 *Fix:* look the name up in `d.fields` of the descriptor and use the offset stored there; return an atom instead of -1 for an unknown name.
+
+*Status:* repaired at `01832bc08`, by reading: `d.fields` is searched first, then the flat layout; an unknown field gives `#unknownField`. A bad element index still gives -1.
 
 **D574. Low, confirmed by running. The check for C shims in `737611a87` accepts files that it refused before.**
 `zed/selfhost/stage1_driver/zero_shim_cutover/s1_export_c_rt_plan.zed` (`is_forbidden_c_shim_path`).
@@ -17386,11 +17871,15 @@ A program with `[3, 1, 2].map(..).filter(..)` does not link: `s1_arr_map_rc` and
 *Reach:* tests only.
 *Fix:* take the file name without the prefix `lib` and without any extension, and refuse it when it is one of the listed names or starts with a listed name followed by `_`, `-` or a digit. Add these five names to the test.
 
+*Status:* repaired at `01832bc08`, by reading: the file stem is checked. Not tried: the name `.rt_shim.o`, which has an empty stem.
+
 **D575. Low, confirmed by running at `30c1d56de`. `reverse_steps` takes quadratic time, although its text promises O(n).**
 `zed/selfhost/opt/egraph/proof_log.zed:152-158`, used by `pf_explain_path` (`:172`), whose text promises time in proportion to the component.
 *Failure:* `out' = [steps[i]] ++ out` copies the whole array in each step. The function alone, copied into a small program: 10,000 steps 0.14 s, 20,000 steps 0.57 s, 40,000 steps 2.25 s. Right: about twice the time for twice the length. The order of the result is right.
 *Reach:* `eg_explain_nodes` and `eg_explain_classes`; inside the compiler sources only `opt/egraph.zed:239` and `:253` call them. The effect needs a path of many thousand steps.
 *Fix:* walk `steps` from the last index to the first and use `push`.
+
+*Status:* repaired at `01832bc08`, by reading: `reverse_steps` builds the list with `push` from the end. The time was not measured.
 
 **D576. Low, confirmed by running. Two more copies of the `bin/lib` check still accept `bin/./lib`.** zed/tooling/v091_parity/parity_w109_zabi_be_os_matrix.zed:249 (`zabi_has_bin_lib`) and zed/tooling/v091_parity/parity_w105_zabi_be_os_orthogonality.zed:252 (`zabi_has_bin_lib_violation`, by reading, same algorithm). `bb6cc76f6` corrected the copies in zed/lib/dynlib_v2 only. Both functions want `lib` directly behind `bin/`, and the caller removes double slashes but no `.` part.
 *Failure:* `zabi_has_bin_lib("/opt/bin/./lib/zed")` gives false; right is true, as for `/opt/bin/lib/zed`.
@@ -17532,6 +18021,62 @@ The function takes the first `)` as the end of the parameter list, splits at eve
 *Reach:* the nightly generator run and tests; no shipped program.
 *Fix:* the generator knows all inputs. Let it compute the right value and compare for equality (for `f64` with a stated tolerance), as gen_fpga_kintex7_widths.zed and mix_pe_equiv_fuzzer.zed do.
 
+**D603. Low, confirmed by running. Since `f296b18f1` the compiler replaces a named pipe by an ordinary file and can no longer write an output file in a folder without write permission.** `zed/selfhost/stage1_driver/fs_io.zed` (`write_binary_file`) and `zed/selfhost/zedc_full/os_fs.zed` (`write_bin_c_stdio`), both through `s1_fs_write_file_atomic` in `zed/selfhost/stage1_driver/rt_shim.c:9363`. The old code opened the output file itself; the new code always writes `<path>.tmp.<pid>.<seq>` and renames it over the target, and the C function looks at the file type only to copy the permissions. *Failure:* a reader waits on a named pipe `ff` and the output is written to `ff`. Before `f296b18f1` the reader received all 816 bytes and `ff` stayed a pipe. With the new function the call reports success, `ff` is an ordinary file afterwards, and the reader waits forever. Second case: the folder has mode 0555 and holds a writable `out.o`. Before, the file was overwritten; now the call fails and the message is only "failed writing output file", without the reason. A device file named as output would be replaced in the same way if the user is root (from reading, not run). *Fix:* when the target exists and is not a regular file, open and write it directly; when the temporary file cannot be created with `EACCES` or `EROFS` and the target exists, write directly too; name the error in the message. *Reach:* `emit-obj`, `emit-wasm` and the other output commands of the small and the complete compiler, for example in scripts that pass the object through a pipe.
+*Further case, confirmed by running:* an output file with a second hard link: before `f296b18f1` both names show the new content, after it only the name that was given. This is the fault of E429 in a second program. By reading, cost not measured: every entry of the compile cache is now flushed to disk with `fsync` (`cache_write_atomic`), which a cache does not need, because a damaged entry is detected by its checksum.
+
+**D604. Low, inferred from reading. `f296b18f1` makes a new executable visible under its name before it can be executed.** `zed/selfhost/zedc_full/os_fs.zed` (`write_bin_c_stdio`). The old code set mode 0755 on the temporary file and then renamed it, so the finished name always was executable. The new code renames first and calls `s1_chmod` afterwards, and ignores a failure of that call. *Failure:* a process that waits for the output file and starts it at once can get "permission denied"; if the change of mode fails, the command still reports success. *Fix:* give `s1_fs_write_file_atomic` the wanted mode and set it on the temporary file before the rename, and return the error. *Reach:* `build` of the complete compiler when the target does not exist yet; with an existing executable target the C function keeps its mode.
+
+**D605. Low, confirmed by running. `zedc fmt` refuses a file in which a law of a struct or an interface has a pattern as parameter.** `zed/selfhost/syntax/format/canon_decl_spec.zed:73-95` (`canon_push_inline_params`).
+The parser accepts a pattern as parameter of a law (`decl_spec.zed:137-147`) and stores it beside the parameter. The formatter for laws at the top level prints it. The one for laws inside a struct or an interface prints only the generated parameter name, which is not valid source text.
+*Failure:* `struct P { x: int, law ok((a, b): (int, int)) = a + b == b + a }` passes `zedc check`. `zedc fmt` stops with "internal formatter check failed: formatted output has 1 syntax error(s)" and leaves the file as it was. Right: formatted, as for `law comm((a, b): (int, int)) = ...;` at the top level.
+*Reach:* `zedc fmt` and formatting in the editor; no file in the repository uses this form.
+*Fix:* print the parameters with the function that is used for top-level laws, which looks up the stored pattern of each parameter. Add one test file with a struct law and an interface law.
+
+**D606. Low, confirmed by reading. The emitted decoder for user grammars gives a signed 8-byte field no sign.**
+`zed/selfhost/stage/grammar_mix_project_emit.zed:167` (`emit_decode_fixed_int`) skips the sign correction with `if !field.signed || field.byte_len >= 8`, while line 70 maps `#i64` to `(8, true)`. ZIR `#int` has arbitrary precision, so no wrap-around makes up for the missing correction. `zed/selfhost/syntax/user_grammar/binary_scalar.zed:90-107` writes `#i64` as signed two's complement. The test `zed/selfhost/stage/tests/cov_b6_grammar_proj_tests.zed` checks only that emission for an `i64` field returns `#ok`.
+*Failure:* an `i64` field whose 8 bytes are all `FF` decodes to 18446744073709551615. Right: -1.
+*Reach:* none today; the only user is `stage/grammar_mix/project.zed:290`, and an import search over the whole tree at `9bcbae193` finds no shipped program.
+*Fix:* apply the correction for 8 bytes too (compare with 2^63, subtract 2^64) and drop the `>= 8` exception. Extend the test to run the emitted code on bytes `FF`*8 and `80 00 .. 00`.
+
+**D607. Low, confirmed by reading. A misspelled `abi:` label is ignored without a message.**
+`zed/selfhost/resolve/scope_graph_foreign.zed:92-99` and `273-291`: an unknown label gives `#none`, which is the same value as "no label given", and the ABI is then guessed from the library name.
+*Failure:* a foreign import with `abi: "stdcal"` from library `m` is treated as C. Right: an error that names the unknown label and lists the accepted ones.
+*Reach:* none today (an import search over the whole tree at `9bcbae193` finds no shipped program).
+*Fix:* keep "label absent" and "label unknown" apart in the return type and report the second.
+
+**D608. Low today, High once connected, confirmed by reading. The digest of exported declarations misses helpers called in method form and local types.**
+`zed/selfhost/driver/incremental_session_eval.zed:193-292` (`collect_reachable_export_decls`) follows only `#name` expressions. The walk in `agent_ast_walk.zed` pushes the receiver and the arguments of `#methodCall` and `#mutMethodCall`, but not the method name, and type names in signatures are not `#name` expressions.
+*Failure:* (1) `local helper(x: int) -> int = x + 1; f(x: int) -> int = x.helper();` (a form that a compiler of `69c9783ca` accepts and runs): changing `x + 1` to `x + 2` leaves both digests equal, so modules that depend on `f` are not recomputed. (2) `local type T = int[0..5]`, used in an exported signature and changed to `int[0..9]`: the same. Right: the digest changes. A driver for this did not build within 60 s, so the result is from reading.
+*Reach:* none today; two non-test users, no shipped program.
+*Fix:* follow method names, infix function names and type names too, or put the digest of every local declaration with a matching name into the set.
+
+**D609. Low, inferred. The semantic digest of an overload may be taken from another overload.**
+`zed/selfhost/driver/agent_query_sem.zed:248-253` looks a digest up by declaration span, then by inner span, then by name. `by_name` keeps only the last lowered function of each name.
+*Failure:* of two overloads of `f`, one without a lowered function gets the digest of the other and is reported as its duplicate. Not checked: whether lowering ever leaves an overload out.
+*Reach:* none today; no user outside tests.
+*Fix:* use the name only when exactly one declaration has it; otherwise report "no digest".
+
+**D610. Low, confirmed by running. The grammar verifier accepts a token rule whose second alternative can never be read back.**
+`zed/selfhost/syntax/user_grammar/verify_disjoint_pf.zed:93` treats every scalar as prefix-free (`#scalar(_) -> (pf, rest, true)`) whether or not white space separates the items. An `int` without separator is not prefix-free: `1` is a prefix of `11`. The sibling test in `verify_disjoint_seq.zed:165` requires `ws && sa == sb`, and line 91 of the same file requires a condition on `ws` for character classes.
+*Failure:* `struct N grammar { n: int }` with `type T = Utf8String matching grammar { N "a" | N "1a" digit with alt(w) };` is accepted. The second alternative with n = 1 and digit 5 writes `11a5`; reading that text, the first alternative takes `11a` with n = 11 and leaves `5`. Right: `#overlappingChoice`. Without the detour over `N` (`int "a" | int "1a"`) the verifier does refuse it.
+*Reach:* none today; 23 modules use `verify_disjoint`, none of them in a shipped program.
+*Fix:* `#scalar(_) -> (pf, rest, ws)`. Add this grammar to `verify_disj_pf_tests.zed` as a refused case.
+
+**D611. Low, confirmed by running. The C library bridge checks the range only for `uint64_t` and `size_t`; `unsigned long` and the 128-bit integers are passed on changed.** `zed/selfhost/codegen/ffi_export/c_lib_bridge.zed:134-147` (`emit_marshal_param`) writes the test "larger than 2^63-1" only for `#u64` and `#sizeT`. The bridge also accepts `#cULong`, `#i128` and `#u128`, and casts those to the 64-bit word without a test. The repair of E146 in `4a6ce791d` left these three types out.
+*Failure:* generated bridge compiled with `gcc -std=c11 -Wall -Werror` and linked with a small C stand-in for the runtime whose entry returns its argument. `unsigned long` 9223372036854775809: the entry receives -9223372036854775807 and no `invalidArgument` is given. `__int128` 18446744073709551623 (2^64+7) and `unsigned __int128` with the same value: the entry receives 7, the result is "ok" with value 7. Right is `invalidArgument` with the index of the parameter, as for `uint64_t` 2^63 (tag 1, index given, confirmed in the same run).
+*Reach:* the exporter is not reached from a shipped command (import search over the whole tree at `9bcbae193`).
+*Fix:* make the unsigned test depend on the width and sign of the C type (all unsigned types of 8 or more bytes, also `cULong`), and for `i128`/`u128` compare the value after the cast to 64 bits and back with the original.
+
+**D612. Medium, confirmed by running. Since `4a5038c65`, one unfinished import line makes the language server forget all imports of the file.** `zed/selfhost/zedc/lsp_workspace.zed:214-215` (`extract_import_module_paths`) and `zed/selfhost/driver/lsp_session/cross_file.zed:152-155` (`collect_imports_from_source`), both `#scanErr(_) -> []`; also `offset_in_import_stmt` in `zed/selfhost/stage1_driver/import_scan.zed`, which returns `false` for every offset after such an error. The scanner stops at the first malformed name, which is right for the compiler but not for an editor, where a half-typed import is normal.
+*Failure:* text `import a.b.{f};`, line break, `import c.;`, line break, `import d.{g};`: `extract_import_module_paths` returns an empty list, and an offset on the first or second line is not recognized as inside an import. Right: at least `a/b` and `d`, and the offset is inside an import. With `import cc;` in the middle the result is `a/b,cc,d`. The function removed by `4a5038c65` worked line by line and gave `a/b`, `c`, `d` (by reading). An exact copy of the new function was run, not the whole language server.
+*Reach:* `lsp_workspace.zed` is part of the released `zedc` (`host_main`, `main`, `boot_main`, `cross_main`) and is called from `cli_stdio_frame.zed:403`, `cli_stdio_rpc_sync.zed:301`, `mcp_lsp_bridge_rpc.zed:139` and `mcp_lsp_queries_util.zed:313`. `cross_file.zed` is in no released program at `be004c278`.
+*Fix:* add a tolerant form of the scanner that, after a malformed name, skips to the next `;` or line break, keeps what was found and goes on; use it in the three editor functions. Keep the strict form for `fs_io.zed`. Add the text above to `audit_s507_s510_import_scan_rtg_tests.zed`, which has no malformed import in its editor part.
+
+**D613. Low, confirmed by running. The Python copy of the import scanner in three scripts accepts malformed imports that the Zed scanner refuses, although its comment says it matches.** Function `_scan_zed_imports` in `scripts/build_all_4_standalone_bins.py:654`, `scripts/check_all_test_suites.sh` and `scripts/check_w105_tree_shake_imports.sh`, at `4a5038c65`. It has no error result and uses `isalpha` and `isalnum`, which accept letters outside ASCII.
+*Failure:* `import a-b; import c;` gives `a, c`, `import a.1b;` gives `a`, `import é;` gives `é`; the Zed scanner refuses all three with "unexpected character". Without a `;`, `import a.b` followed by a line with `import c.d;` gives both names in Python and only `a.b` in Zed. For all 15,685 `.zed` files at `be004c278` the results are equal.
+*Reach:* developers; only for sources that the compiler refuses anyway.
+*Fix:* keep one copy in a module that the three scripts import, test only ASCII letters, and stop with an error at a malformed name.
+
 ### Structure and style of `stage1_driver`
 
 **Y5. Low, by reading. Facts about ranges are kept among the variables (`lower_bce.zed`, `c740d1b6`).**
@@ -17614,6 +18159,8 @@ tail call. `rv_cmp_br_f3` maps the overflow, sign and parity conditions to unrel
 **Status at `4b9aa9dc`: fixed, by reading.** All three places now return `#unsupportedRv64Op`, and the message names the opcode and
 the condition code. Low: `lower_rv_term_op` was added to the production file and only the test calls it.
 
+*Status:* repaired at `c9e53eec2`, confirmed by running in a private copy with `par_copy_sym.zed` repaired: the unused `lower_rv_term_op` is gone and the test passes.
+
 **R2. High, confirmed by reading. `@cryptosafe` functions leave some registers and stack uncleared.**
 `emit_rv_epilogue` skips register 10 in both register banks whatever the return type, so `fa0` keeps its value when an integer
 is returned and `a0` keeps its value when an `f64` is returned. It clears the spill slots but not the outgoing-argument area.
@@ -17622,6 +18169,8 @@ is returned and `a0` keeps its value when an `f64` is returned. It clears the sp
 
 **Status at `4b9aa9dc`: fixed, by reading.** The epilogue knows the result type, keeps only the register that holds the result, and
 clears the outgoing-argument area with the spill slots.
+
+*Status:* repaired at `c9e53eec2`, confirmed by running in the same private copy. The test does not notice when registers 5 to 7 are no longer cleared.
 
 **R3. Medium, confirmed by reading. The tests never check the generated instructions.**
 The six tests check the ELF header, symbols, relocations and rejected inputs. *Failure:* a wrong instruction encoding passes.
@@ -17640,6 +18189,8 @@ Low points in the script, by reading:
 
 **Correction at `2fa17ada`, by reading.** The status at `1b054341` above says that the workflows use `backend/riscv64_full`. That is no longer true: since `9812fb4c`, `zedc --target riscv64-linux` uses the files of this section, so the two workflows that run the result under `qemu-riscv64` do exercise them. See B21.
 
+*Status:* repaired at `c9e53eec2`, confirmed by reading; `c9e53eec2` changes nothing for it. The fixed folder `dist/r3_emit_riscv64_parity` and the stop at the first difference remain (Low).
+
 **R4. Medium, inferred. The ninth and later `f64` arguments do not follow the C calling convention.**
 They go on the stack. The LP64D convention uses a free integer argument register first. *Failure:* a call to or from C code
 with nine `f64` arguments reads the wrong value. To confirm: compile the same signature with `clang --target=riscv64`.
@@ -17647,6 +18198,8 @@ with nine `f64` arguments reads the wrong value. To confirm: compile the same si
 
 **Status at `4b9aa9dc`: fixed, by reading.** An `f64` argument that finds no free `fa` register takes the next free integer register,
 and the stack only after that, for both parameters and calls.
+
+*Status:* repaired at `c9e53eec2`, confirmed by running in the same private copy; a planted fault in the integer argument counter is noticed.
 
 **R5. Medium, confirmed by reading. Lowering conditional branches takes quadratic time.**
 `lower_term_op` builds the offset of every block for each `br_if` but uses one. *Fix:* look up the one target.
@@ -17660,6 +18213,8 @@ array and the new code is slower than the old scan. This is to be measured.
 
 **Measured with the compiler of `ad84cb33`:** no slowdown compared with `82e78518`. For chains of 100, 200 and 400 `if`s that depend on run-time input, `emit-riscv64` takes 132, 346 and 766 ms (before: 135, 362, 1,097 ms). `emit-obj` for x86-64 takes about the same time, so the front end dominates. These programs cause few spills, so they do not test the spill pool under load.
 
+*Status:* repaired at `c9e53eec2` for the spill slots, confirmed by running: 100,000, 400,000 and 1,600,000 values with 20,000 alive at once take 10, 33 and 114 ms. The test misses all four faults planted in the spill pool.
+
 **R6. Low, confirmed by reading. Smaller problems.**
 - The headers say "27-GPR bank"; `scan_bank` uses 24.
 - A jump beyond 1 MiB is reported as "invalid Low-ZIR for RV64". Report the function name and the limit.
@@ -17669,6 +18224,8 @@ array and the new code is slower than the old scan. This is to be measured.
 - `rv_pool_reg` is nested `if`s over bare register numbers, and many public functions have no `///` comment.
 
 *Status at `d4b089ddd`, by running:* the limit of 1 MiB for a jump remains, with a clear refusal ("RV64 jump displacement 1236976 in `f` exceeds +/-1 MiB"). Functions with 170 KB and 1.47 MB of code are right.
+
+*Status:* partly repaired at `c9e53eec2`, confirmed by running for the bounds checks and by reading for the jump limit: the limit of 1 MiB remains, with a clear refusal.
 
 **R7. Low, wrong code confirmed by running the emitter; not reached from a program. `select` with the same spilled value in both arms gives 0.**
 New in `1b054341`. `emit_rv_select` (`riscv64_ops_lower.zed:100`) loads both arms with `rv_reg_or_load2`, which returns the same register twice when the arms are the same value. For a spilled value that register is `t5`, which the next instruction overwrites. The previous version loaded the arms into `t5` and `t6`.
@@ -17680,6 +18237,8 @@ The scalar optimizer replaces such a `select` with its arm, and none of the 96 `
 
 **Later evidence (`930fc682`):** the 427 programs listed under R3 give equal results on both targets. They include spilled values in loops, but the direct probe for this entry was not repeated.
 
+*Status:* repaired at `c9e53eec2`, confirmed by running in the same private copy; the planted fault is noticed. The combined table `RV_CC` is gone from the production files.
+
 **R8. Medium, confirmed by running `check` (compilers of `29cf07be9` and `6c3f3d7e2`). `zed/lib/collections/count_min_hll.zed` does not compile.** `cms_col` ends in `… mod width` with `width: int`, and the checker answers "E_UNHANDLED_FAILURE: unhandled `#divByZero` in `mod` in `cms_col`: divisor `width` is not proven positive".
 
 *Failure:* any program that imports the module is refused.
@@ -17687,6 +18246,8 @@ The scalar optimizer replaces such a `select` with its arm, and none of the 96 `
 *Fix:* give the parameter a type that excludes zero (`width: int[1..]`, with the same type for the field of the sketch), so that the constructor is the only place that has to check it. Handling the failure inside `cms_col` would only hide a sketch of width 0.
 
 *Status at `dc380cca3`, by running:* repaired.
+
+*Status:* repaired at `c9e53eec2` (repair in `dc380cca3`), confirmed by running `check` on `count_min_hll.zed`.
 
 ### Source errors found by the whole-tree check
 
@@ -17993,6 +18554,8 @@ The 324 files by directory: `port_rust_suites` 227, `port_selfhost_kernel_lsp_de
 
 *Status at `400bf8a64`:* open; 1,088 files with a `main` are never run by CI.
 
+*Status:* open at `bb908a550`, confirmed by reading: CI only type-checks the 77 files. The failing tests of `bitmask_imm` and `cert_replay_fast` stayed unnoticed for this reason.
+
 **T15. High, confirmed by running. `check_all_test_suites.sh --run-tests` reports a test file that passes as failed, and one that fails completely as passed.** `scripts/check_all_test_suites.sh:1263-1285` requires exit code 0, and its `main_shim.c` (`:1580`) turns the result of `main` into the exit code. The files use different rules: many return the number of tests that passed, some a fixed number or a total, a few use 0 for success. The help text (`:89`) states the rule "requiring exit 0" but the files do not follow it.
 *Failure:* linked with the script's own `main_shim.c`: `ad_calculus/forward_mode_jvp.zed` passes 10 of 10 and exits with 10 (reported as RUN_FAIL); `loops_gen/frames_lookback.zed` passes 0 of 4 and exits with 0 (reported as PASS). Of 385 linked files 353 return a number other than 0. I ran the same steps as the script, not the script.
 *Fix:* one rule for all test files: `main` returns the number of failed tests. Better: let the compiler generate the runner from the `test_*` functions and the tables, which also covers the 134 files whose tables have no caller. Then use `--run-tests` in CI; no workflow uses it now.
@@ -18000,6 +18563,8 @@ The 324 files by directory: `port_rust_suites` 227, `port_selfhost_kernel_lsp_de
 *Status after commit `ff90ef04e` (checked by running unless it says "by reading"):* repaired, small leftovers. In 157 of 186 files with an exact expected value `main` returns it; in 25 of the other 29 a test really returns false; `frames_lookback` (0 of 4) is now a failure.
 
 *Status at `d4b089ddd`, by running:* applies also to `zed/prelude/containers/tests.zed`, whose success value is 9200.
+
+*Status:* partly repaired at `ff90ef04e`, confirmed by running for `arm64_full/shrink_wrap_test.zed`: it is classified `exit_zero` although its `main` returns 111022 on success, so it would be reported as failed. `x64_full/stlf_test.zed` is classified as ambiguous and never run (classifier run).
 
 **T16. High, confirmed by running. 171 of the 250 reject fixtures do not give the diagnostic that they require.** The numbers are for `check` of an older build of the full compiler; the stage1 compiler of `6c3f3d7e2` gives 78, 56, 115 and 1.
 
@@ -18133,11 +18698,15 @@ Other forms: 233 conditions such as `x.len >= 0` (always true) in 71 tests of 61
 **T23. Low, confirmed by running. A probe returns 1 on success and 0 on failure.** zed/selfhost/num/tests/l0_lockstep_probe.zed:206. *Failure:* `main() -> int` returns 1 when all checks hold, so a runner that reads the exit code reports a failure, and reports success when a check fails.
 *Fix:* exchange the two values.
 
+*Status:* open at `b26ddca82`, confirmed by reading: the same convention (0 means failure) is in `cert_replay_fast_test`, `tcb_parity_audit_test`, `driver_deep_parity_test`, `inflate_parity_test`, `value_into_test` and `resolve_deep_parity_test`.
+
 **T24. High, by reading. CI still runs none of the tests that T14 and T18 name.** .github/workflows/ci.yml:94, 136, 314, 372-375; scripts/build_pure_zed_release.sh:2323-2342. Commit ff90ef04e names T14 and gives the script a usable `--run-tests`, but no workflow calls it. Only the release script does so, with `--full-suites`, which CI does not use. The new contract test itself does run in CI (ci.yml:331-353).
 *Failure:* the 324 files of T14 and the 3,652 files under zed/selfhost of T18 are still only type-checked. The effect is visible: 186 files under zed/tests with an exact expected value were compiled with the lenient compiler and run, and 29 of these fail. Some may be faults of that compiler, but nothing in CI would show a real one.
 *Fix:* call `--run-tests --shard K/N` in the jobs that now only check, with a list of known failures that may only shrink. Do the same for zed/selfhost.
 
 *Status at `400bf8a64`:* open. No workflow uses the new options. The RTG tests do run in `ci.yml:94-103` through another script.
+
+*Status:* open at `bb908a550`, confirmed by reading: no workflow calls `--run-tests`.
 
 **T25. Low, confirmed by running the script's classification functions on their own. The automatic pass rule can take a failure for a pass, and some test files are never run.** scripts/check_all_test_suites.sh:1027-1051 (rule 4), :1451, :1721.
 1. `if A { 0 } else { N }` always means "0 is a pass", whatever A says. `bad = run(); if bad { 0 } else { 5 }` is classified as "exit 0 expected", so a failure (0) is reported as a pass. The same for `if n == 0 { 0 } else { n }` with n = number of tests passed. No existing file with this shape was found among those run.
@@ -18332,6 +18901,10 @@ Of the 999 files that should run, 530 are refused or do not finish compiling wit
 
 *Status at `400bf8a64`:* open; 163 files.
 
+*Status:* repaired at `bb908a550`, confirmed by running: `zed/backend/x64_full/par_copy_sym.zed` passes `check`; the repair came with `e796ca075` (by reading). At `7afe7989d` it was still refused, so `peephole_neon.zed` and both changed ARM64 tests could not be compiled.
+
+*Status:* repaired at `e796ca075` for `check_move_post` in `zed/backend/x64_full/par_copy_sym.zed`, confirmed by running: the function compiles at `bb908a550`.
+
 **T61. Medium, confirmed by running. The suite called "fuzz" for reference counts and closures generates no programs and passes with compilers that have known wrong-code faults.** `zed/tests/v091_fuzz_suites/fuzz_perceus_closures_rtg_tests.zed`. It consists of six fixed functions with fixed random seeds (1337, 4242, 9001, 777, 2026, 98765). Only numbers vary, in the same way at every run; the program text, and so the code that the compiler produces, is always the same. It compares with no second implementation, and several checks are only `> 0` or a length.
 
 *Failure:* two compilers (`72bf7579e` and `c0c2fccb6`, with repairs) pass the suite in normal and strict mode and still give these wrong results:
@@ -18421,6 +18994,8 @@ For the five `num` modules it is a good test: 8 of 8 deliberate faults in copies
 *Status at `400bf8a64`:* open at `400bf8a64`. The same message ("loop update for `bits` may exceed declared range") also refuses `zed/selfhost/codegen/pillar_ffi_abi.zed` and `zed/selfhost/codegen/ffi_call/tests/lower_ssa_tests.zed`. Confirmed by running.
 
 *Status at `400bf8a64`:* open; 233 files stop there first (`zed/selfhost/num/int/bigint.zed:84` alone 125).
+
+*Status:* open at `69c9783ca`, confirmed by running: `nbits` in `bigint.zed:395`, 12 of the 77 files.
 
 **T69. Medium, confirmed by running. The random test for big integers, rationals, vectors and integer sets misses 20 of 23 faults.** `zed/tests/v091_fuzz_suites/fuzz_rt_core_bigint_rat_vec_rtg_tests.zed` and `fuzz_rt_core_bigint_rat_vec_helpers.zed`. Sum, difference, product, negation and bit operations of big integers are compared with the built-in `int`, which is a good independent check. Most other functions are only compared with themselves or with a loose property. The weak lines: helpers 147 (`bi_div` only for division by zero), 174 (hexadecimal text only read back by the same module), 179 (power 3 only), 243-250 (`rt_rat_abs`, `rt_rat_sum`, `rt_rat_cmp`), 253-258 and 275-278 (rounding of rationals), 311-315 (bit counts and rotation), 380 and 388 (`iroot`, `ipow_mod`: only the range); tests 109, 120, 125 (reverse applied twice) and 250-256 (integer sets).
 *Failure:* each of these changes to a copy of the module still gives exit code 0: `rt_vec_reverse` returns its input; `rt_vec_eq` and `rt_iset` equality always true; subset and disjoint always true; insert and remove of a set do nothing; `rt_rat_cmp` always 0; `rt_rat_abs` returns the negative value; `rt_rat_sum` returns the last element; truncation of a rational always 0; rounding to even rounds down; `ipow_mod` always 0; `rt_popcnt` always 32; `rotl` turns right; a wrong bit count for a zero word in `rt_ctz` and `rt_clz`; the integer root of degree 4 and more is 1; a wrong power for exponents from 4; `bi_div` rounds toward zero instead of the documented Euclidean way; one wrong hexadecimal digit. Right: a nonzero exit code for each. Only three faults were found: floor division (47), right shift of negative numbers (48), bit reversal (45). The faults were chosen at checks that looked weak, so the share is not an estimate for random faults.
@@ -19331,13 +19906,19 @@ Reach: the module is imported by one test and by no program.
 *Failure:* a random test that also empties the tree and checks "reachable nodes + free nodes = all nodes" notices four of the six tree faults (the other two change nothing visible, because length and children are always written before they are read).
 *Fix:* add such a random test, with phases that delete everything, and compare with a simple array. For the map, check the longest run of occupied slots for keys `i * 2^k`, for every k.
 
+*Status:* repaired at `9bcee6445`, confirmed by running. Planted faults are noticed, except the one that changes the first mixing step; the test itself is refused by the compiler (T402).
+
 **T176. Low, confirmed by running. The tests for the number formats and for `envsubst`/`getopt` notice two of thirteen planted faults.**
 `zed/backend/approx_quant/tests/audit_d19_Z519_Z527_rtg_tests.zed`, `zed/lib/coreutils/tests/audit_d19_Z531_rtg_tests.zed`. Noticed: a wrong coefficient of `exp`, a plan with moduli that share a factor. Not noticed: `exp` infinite from 709.7826 instead of 709.7827; `gelu` 0 from -20 down; error bound of a range computed at the wrong end, for `rcp` and for `rsqrt`; minimum of `silu` ignored in the bound; one bit too few demanded of a plan; block scale limit 512 instead of 448; sign of -0.0 lost in the 4-bit code; `--help` prints nothing; `-hv` treated as `-v`; equal abbreviations refused in `getopt_long_only` rules.
 *Fix:* compare each kernel with a table of exact values that includes both ends of its range; check each range bound at both ends and at the minimum; compare output text for the help option.
 
+*Status:* partly repaired at `9bcee6445`, confirmed by running. All planted faults are noticed except a missing factor 2 in `min_prod = 2 * k_max * oz_pow2(2 * retention_bits)` (`zed/backend/approx_quant/ozaki_ii.zed:190`).
+
 **T177. Low, confirmed by running. The tests of the three passes changed by `1a4762b9a` notice two of thirteen planted faults.**
 `zed/backend/opt/tests/audit_d19_d369_d378_rtg_tests.zed` and the three older test files, run on a copy that compiles. Noticed: the final check of the escape pass without the test of initial values; `#opPureCall` without the test of the third argument. Not noticed: a parameter given to an outside call still counted as read-only; a store into a parameter's field not counted as escape; marks carried on in one pass only; the final check without the test of register values in calls; a chain of replaced loads followed one step only; in the block before the loop, `#opStore` and `#opRcDrop` not counted as a change, effect calls not counted, the data pointer not cleared; the second and third argument of an effect call not marked; an invalid result returned instead of the input; `chunk_limit` 2 refused.
 *Fix:* compare functions before and after each pass with a small interpreter on random input, and add one case for each fault above.
+
+*Status:* partly repaired at `9bcee6445`, confirmed by running. Three planted faults leave the test green: a parameter given to `#opCallExternal` still counted as read-only, only one pass of the fixpoint loop, and a store that no longer invalidates the data pointer.
 
 **T178. Low, confirmed by running. The tests for the ARM64 and x86-64 memory and dense-array instructions still miss 11 of 19 planted faults; the dense half of T81 and its x86-64 half were not touched.**
 The commit compares complete instruction sequences for one choice of registers and simulates the moves of the system call. All six branch faults named in T81 are now noticed, and so are two faults in the order of the moves. Not noticed:
@@ -19366,12 +19947,16 @@ Reach: no program imports the ARM64 dense module; two modules without users impo
 
 *Status at `1ba71b22b`:* open, by reading. The new test adds no program with `#gamma`, `#theta`, `#parFork`, a nested escape, or a read after an update. The planted faults were not run again.
 
+*Status:* repaired at `cd66a9a0b`, confirmed by running for six planted faults (gamma, theta, loop result, parallel fork, deferred arm, checker). Six more planted faults were not measured because their builds take more than 60 s; the new tests cover them by reading.
+
 **T182. Low, confirmed by running. The tests of the object writers miss 3 of 19 planted faults.** `zed/backend/arm64_full/tests/audit_e204_e210_arm64_macho_win_unwind_rtg_tests.zed` and `audit_arm64_coff_macho_v21_rtg_tests.zed`. All eleven faults that E208 lists are noticed now. Three others are not.
 
 *Failure:* both tests still pass when (1) the one-word record is allowed although floating point registers are saved (`coff64.zed`, `can_pack` without `saved_fp_cnt == 0`), which is the fault of E206 for d registers; (2) the first source register is not checked for x18 in instructions with two source registers (`macho64_emit_helpers.zed`, last line of `arm64_inst_reads_x18`), for example `add x0, x18, x1`; (3) the upper byte of `alloc_m` is wrong for frames of 4,080 bytes.
 
 *Fix:* add a frame with only d8 and d9 saved, the word for `add x0, x18, x1`, and the frame sizes 4,080 and 4,096.
 *Reach:* test code, run in CI by `check_all_test_suites.sh --run-rtg`.
+
+*Status:* repaired at `cd66a9a0b`, confirmed by running. All five planted faults are noticed.
 
 **T183. Medium, confirmed by running. The "optimized" kernels of `e009b4f56` are slower than the baselines they are compared with, and the commit message gives no measurement.** `benchmarks/c_vs_zed/w136_opt_p2_tests/opt_blake3_sha3_kernels.zed:121`, `opt_chacha_poly_kernels.zed:140`, `opt_bwt_mtf_kernels.zed:102`, `opt_zstd_lz4_kernels.zed:234`. The comments promise "2x denser", "zero-alloc" and "direct 64-bit word XOR".
 
@@ -19389,6 +19974,8 @@ Processor cycles show the same order. SHA3-256 needs 3.9e9 instructions for 4 Ki
 
 *Fix:* measure before the name "optimized" is used; keep packed words in signed 64-bit form, or in 32-bit halves; delete the variants that stay slower.
 *Reach:* only the test in the same folder.
+
+*Status:* repaired at `cd66a9a0b`, confirmed by running. User instructions, baseline and optimized: BLAKE3 100,000 blocks 2.521e9 and 0.590e9; ChaCha20 1,500 rounds of 4,096 bytes 0.995e9 and 0.674e9; SHA3-256 200 rounds 3.699e9 and 3.642e9 (before: 39.2e9 for 10 rounds).
 
 **T184. Low, confirmed by running. The kernels of `e009b4f56` are not part of any benchmark.** `benchmarks/c_vs_zed/w136_opt_p2_tests/`. The folder holds no C file; `scripts/bench_c_vs_zed_pmu.sh:676-712` lists pairs of a `.c` and a `.zed` file only; no file outside the folder names it; and no benchmark program was changed. The two test workflow steps read only `zed/`, so the test does not run in CI either.
 
@@ -19643,13 +20230,19 @@ By contrast tnt_al_lattice, tnt_al_maps, tnt_al_slot_forward, tnt_mz_path_mask, 
 *Failure:* a repair of S427 or S428 (secret values leak through generic functions and through local function names that are bound again) can be lost without a failing test. A test that covers one of them without naming it would not be found by this search.
 *Fix:* for each entry two programs, one that must be refused and one that must be accepted, run through `check` of the real compiler: S411, S427, S428, S430, S437, S475 and S480 to S482 first.
 
+*Status:* partly repaired at `6f73a0d93`, confirmed by running. Nine entries have pairs that call the real label pass, but most pairs do not contain the failing program of the entry (see the new Low finding). S429, S457, S476 to S479 and S483 have no pair.
+
 **T210. Low, confirmed by running. Two of the new tests end with exit status 0 for one kind of failure (further cases of B13 and T104).** `zed/selfhost/rt/persist_store/tests/audit_q280_t98_persist_store_rtg_tests.zed:186` (`8c0ad0fc1`) returns a sum in which `test_host_registry_full` has the value 256. `zed/lib/net/tests/w141_24_net_http_tls_edge_rtg_tests.zed:453` (`25527f705`) returns `500 + r5`; with `r5 = 12` this is 512. An exit status keeps 8 bits.
 *Failure:* a program whose `main` returns 256 ends with status 0 (run). So a failure of only `test_host_registry_full`, the check that `8c0ad0fc1` repaired for T98, or of check 12 of group 5 (`tls13_decode_inner_plaintext([])`) counts as passed. `scripts/check_all_test_suites.sh` looks at the exit status.
 *Fix:* print the number and return 1 for every failure. A check in the test runner could refuse a `main` that can return a multiple of 256.
 
+*Status:* repaired at `6f73a0d93`, by reading; both tests return numbers from 1 to 9. The network test was run (status 0); the persist_store test was not built within 60 s.
+
 **T211. Low, confirmed by reading. Several new tests check functions that they define themselves.** `zed/lib/units/tests/w141_29_units_dim_edge_rtg_tests.zed` (`a3e1953ac`): `test_exact_int_to_vs_lossy` and `test_local_scope_shadowing_s332` test `exact_int_to`, `linear_int_ratio` and `lscope_*`, all written in the test. `zed/selfhost/check/pillars/tests/w141_13_opt_hurwitz_algebras_rtg_tests.zed` (`d22a13f7e`): tests 3 to 6 use only `hc_mul`, `hq_mul`, `ho_mul`, `enc_*` and `dec_*` of the test. Same kind of fault as T57, L78 and T180.
 *Failure:* a fault in the unit conversion or in the shadowing rule of the compiler (S332) cannot make these tests fail, although the header names S332. Also, the helpers of `zed/lib/dbsp/tests/w141_27_dbsp_zset_wave_rtg_tests.zed` turn every error into an empty batch, so a law holds when both sides fail; and the random `sort` test in `zed/lib/coreutils/tests/w140_17_opt_blitz_coreutils_gnu_parity_p1_rtg_tests.zed` compares only the order, judged by the tested module, and the byte length, not the lines.
 *Fix:* call the compiler modules (units check, Hurwitz lowering); return a failure for every error; compare the sorted multiset of lines. The Hurwitz test is also described in T203.
+
+*Status:* repaired at `6f73a0d93`, confirmed by running for units, `sort` and dbsp; the Hurwitz test calls `zed/lib/math/hurwitz_packed_kernels.zed` and was only checked. Remark: that test lost its checks of the Fano table, of octonion anticommutation, of the Moufang rule and of `f32`, while its header still names "Fano plane laws".
 
 **T212. Low, confirmed by running. The tests of the commits do not notice 5 of 17 planted faults.** `zed/lib/coreutils/tests/audit_w134_40_coreutils_p1_rtg_tests.zed` (`eceddc1f7`), `zed/lib/coreutils/tests/audit_w134_coreutils_p4_rtg_tests.zed` (`e91512790`), `zed/prelude/rt_kernel_ext/tests/w141_02_fuzz_rtke_dense_hurwitz_rtg_tests.zed` (`e9efe0f0f`).
 *Failure:* each fault below was put into a copy of the module; the test still ended with status 0. Right: a failure.
@@ -19664,6 +20257,8 @@ By contrast tnt_al_lattice, tnt_al_maps, tnt_al_slot_forward, tnt_mz_path_mask, 
 
 *Reach:* a later change can bring these faults back without a failing test.
 *Fix:* add the five cases.
+
+*Status:* repaired at `6f73a0d93`, confirmed by running: all five planted faults and the missing surrogate offset are noticed. Two faults of the same kind are still missed in `zed/lib/coreutils/chmod_mode.zed`: `g=` keeps the set-group-ID bit, `o=` keeps the sticky bit.
 
 **T213. Medium, confirmed by running. The tests of the emitted Verilog that CI runs cannot notice wrong logic, and the simulation scripts never run in CI.** `.github/workflows/ci.yml:338-372` runs only `scripts/tests/test_*.sh`. The scripts zed/lib/fpga/tests/test_rv32i_5stage_softcore_rtl_sim.sh and test_fpga_hdl_sim.sh are in another folder, no job calls them, and they return success when iverilog is missing. The `.zed` tests compare pieces of text.
 *Failure:* faults planted in the emitters, and how many the `.zed` test of the same commit noticed: RV32I core 0 of 8 (operand forwarding, sign of `lb`, `bltu` signed, `sra` as `srl`, `slt` unsigned, no load-use wait and others; the simulation script notices 3 of 8), I2C master 0 of 4, FIR output stage 0 of 3 (tie rule, negative saturation, rounding constant subtracted), FIFO 2 of 4 (unnoticed: read pointer adds 2; memory is written while full).
@@ -19737,12 +20332,16 @@ Not noticed for ARM64 and RISC-V: wrong argument register in the system call, sh
 By reading: the modules test the model written in Zed (`rt_core`), not the arrays the compiler itself makes for a type such as `[oct(f64)]`, although the header says so (compare T67, T70). The integer reference uses the same product formula as the module. The names promise performance, but no time is measured. The test is refused by the current strict compilers (known class) and was run with an old lenient one.
 *Fix:* compare all components of every result with exact values computed elsewhere (for example with Python fractions); add 65504, 65520, 2^-24, 2^-25, 2049 and -0.0 as inputs for f16 and the matching values for f32; read all elements after `set`; add one test that uses the compiler's own `[quat(f32)]` and `[oct(f64)]`.
 
+*Status:* partly repaired at `87bda5db8`, confirmed by running (older compiler; the compiler of `69c9783ca` refuses the tests of `87bda5db8`). Of 24 planted faults 16 are noticed, among them all faults named in the entry. Missed in `zed/prelude/rt_core/rt_packed_hurwitz.zed`: overflow gives the largest number instead of infinity for an input clearly above the range, a negative subnormal number loses its sign, NaN becomes infinity, `from_bytes` returns an empty array, `h_same` ignores the carrier. Missed in `zed/prelude/rt_core/rt_packed_prim.zed`: `packed_set_128` always writes element 0, `bf16` written as `f16`, `i8` without sign extension. There is still no test with arrays made by the compiler (`[quat(f32)]`, `[oct(f64)]`).
+
 **T224. Medium, confirmed by running with six compilers. The test that names S409, S410 and C129 passes while all three faults are still there.**
 `zed/tests/v091_fuzz_suites/fuzz_hof_ops_and_euclidean_div.zed:2-6`, `:183`, `:291`, `:354-380` (commit `5ae16969d`). The operators are tested as lambdas (`f_min: (a, b) -> min(a, b)`), not as `min` or `(-)` themselves; `>< (div)` is used only with positive numbers; the part on overloads passes lambdas and never an overloaded name.
 *Failure:* the test (with its missing `#divByZero` handling added so that it compiles) returns 0 with the compiler of `400bf8a64`. The same compiler, with the inputs of S409, S410 and C129: S409 ends with a segmentation fault; `[k, 2] >< (div)` with k = -7 gives -3 (right -4); C129 is refused with "expected `fn(int) -> _`, got `fn(Utf8String) -> int`" (right: accepted, second overload used).
 *Fix:* use the literal inputs of S409, S410 and C129 as test cases; they must fail until the compiler is repaired.
 
 *Status:* open at `65d038e74`, by reading: `87bda5db8` repaired the renamed file, and `65d038e74` restores the uncorrected copy under the old name. (T397)
+
+*Status:* partly repaired at `87bda5db8`, confirmed by running. The comments are right, and programs for the three compiler faults exist, but nothing starts them and the S410 program cannot pass (see the new Low finding). The added reducer test uses only positive numbers for `>< (div)`.
 
 **T225. Medium, confirmed by reading. Two of the five tests added by `913243b7b`, `0ab4f1d03`, `6b0bb3125`, `5ae16969d` and `30c443db0` are never run by CI, because their file names lack `_rtg_tests.zed`.**
 `zed/tests/v091_fuzz_suites/fuzz_hof_ops_and_euclidean_div.zed` (`5ae16969d`) and `fuzz_zabi_plugins_and_4bins.zed` (`30c443db0`). `scripts/check_all_test_suites.sh` finds tests to run only by the pattern `*_rtg_tests.zed`; its suite `tests` only type-checks the files under `zed/tests`.
@@ -19752,6 +20351,10 @@ By reading: the modules test the model written in Zed (`rt_core`), not the array
 *Another case at `fb58785ee`:* no workflow or script starts `scripts/tests/test_run_bootstrapped_self_fuzz.sh` or `test_self_fuzz_d411_d419.py`.
 
 *Status:* open at `65d038e74`, by reading: same cause as T224.
+
+*Status:* partly repaired at `3fa0fec88`, confirmed by reading. `87bda5db8` renamed the files, so CI runs their content; `65d038e74` and `3fa0fec88` added the old names again (T400).
+
+*Status:* repaired at `87bda5db8`, confirmed by running the listing mode. Both files have names that CI selects. Two remarks: the compiler refuses `zed/prelude/packed_hurwitz_verify/packed_hurwitz_verify_rtg_tests.zed` and `zed/prelude/packed_hurwitz_verify/w153_14_d28_t_rtg_tests.zed` ("array expression violates nested return range"), so the CI step will fail with the compiler; and the new listing counts 566 files under `zed/tests` with a numeric `main` that no runner starts, which it only prints.
 
 **T226. Low, confirmed by running. None of the tests of `913243b7b`, `0ab4f1d03`, `6b0bb3125`, `5ae16969d` and `30c443db0` can be repeated as "1/1 green" with a current compiler, and one contradicts the language rule.**
 - `0ab4f1d03` (`w141_22_math_bigint_rat_edge_rtg_tests.zed:71`, `:100`): refused for `a mod b` without `#divByZero` handling. It expects `imod(i64_min, -1) == 0`, but `mod` with a divisor that is not positive gives `#divByZero`; the test of `5ae16969d` expects exactly that for `7 mod -2`.
@@ -19763,6 +20366,8 @@ By reading: the modules test the model written in Zed (`rt_core`), not the array
 *Fix:* add the missing failure handling, correct the expected value at line 100 (`#divByZero`), split the Perceus test into files that build within a minute, and run each test with the compiler built from the same commit before writing "green".
 
 *Status:* open at `65d038e74`, confirmed by running: a compiler of `24d4cad28` refuses `fuzz_hof_ops_and_euclidean_div_rtg_tests.zed` with `#divByZero` in `mk_cmp_bool_ops`.
+
+*Correction:* the missing failure handling proposed under *Fix* is not needed. The divisions are plain `f64` divisions, which never fail; the compiler refuses them wrongly (S644).
 
 **T227. Low, confirmed by running. An existing test fails since `d20362525`, and nothing reports it.** `zed/selfhost/rt/ffi_arena_rt/tests_dlpack.zed:181-201` (`test_dlpack_import_tensor_validation`) expects `#zeroCopyReadOnlyTransfer` from `import_tensor`, which now always reports `#copiedImmutable` (the repair of Q252). Its only caller, `tests/legacy_smoke_tests.zed:160`, has no `main`, so CI only checks the file and does not run it.
 *Failure:* the three functions of the file return true, true, false; before `d20362525` true, true, true.
@@ -19985,10 +20590,14 @@ Array reads such as `rt.blocks[idx]` and `free_heads[cls]` are stored without ha
 *Failure:* `zedc check rt_exp_wasi_rtg_tests.zed` ends with 1. Right: 0. With these reads handled in a private copy the test compiles and passes.
 *Fix:* handle the reads, and run the script with the compiler built from the same commit before reporting a pass.
 
+*Status:* open at `ba91e0ee9`, confirmed by running: compilers of `6c8ba63bb` and `24d4cad28` refuse `rt_exp_wasi_rtg_tests.zed` because of `wasi_alloc`.
+
 **T254. Medium, confirmed by planted faults. The tests of the WASI stage notice 3 of 11 faults.** `zed/prelude/rt_exports_wasi/rt_exp_wasi_rtg_tests.zed` and the four live runs of `scripts/test_zero_c_shim_wasi_wasm_proof.py`, commit `a86540425`.
 Noticed: a drop that frees a permanent block, a wrong total length of the arguments, and a wrong rounding of the pages in `memory.grow` (only by a live run). Not noticed: block size not rounded in the model; limit 160 instead of 128 for a class; the precision argument of the clock ignored; the list of free blocks lost after one use; limit 4096 instead of 256 for the second list in the emitted module; `s1_rc_dup` of the module that does not count up; a freed block linked behind the head of the other list; block addresses aligned to 8 instead of 16. The last may be harmless.
 *Failure:* a module whose `s1_rc_dup` does nothing passes all tests, although the first drop then frees a block still in use. Right: a test fails.
 *Fix:* call the exported functions of the module from a host program: dup and drop several times, free and reuse blocks of different sizes, and compare addresses and contents with the model.
+
+*Status:* open at `ba91e0ee9`; the added live check notices neither of two planted allocator faults, confirmed by running.
 
 **T255. Medium, confirmed by reading the machine code of the proof program and by planted faults. The proof run of `93e28a87a` executes few of the functions it is said to prove, and the tests notice 4 of 10 faults.** `zed/prelude/rt_exports_s1_ecs/s1_ecs_v091_hw_harness.zed`, `s1_ecs_v091_rtg_tests.zed` in the same folder, `scripts/test_zero_c_shim_ecs_v091_hw.py`.
 The harness object contains its own compiled copies of the modules; only 4 names (`s1_arr_empty`, `s1_arr_from_words_rc`, `s1_arr_get_checked`, `s1_arr_set_checked_rc`) are taken from the archive. Of the 78 functions with a plain name in the linked program, 22 can be reached from `_start` by direct calls; `s1_arr_take_slot`, `s1_arr_put_slot`, `s1_arr_unboxed_push_n`, `s1_arr_f32_set_bits` and the conversions between f32 and f64 cannot. The native test covers more, but does not notice these six faults: `idx > len` instead of `idx >= len` in `s1_arr_f32_set_bits` (`s1_ecs_v091_abi.zed:340`); copying only `idx` elements when a shared f32 array is written; no check of the field number in `unb_cow_mut` (`s1_ecs_v091_unboxed.zed:210`); another element size accepted by `s1_arr_unboxed_push_n`; no check for a second owner in `s1_arr_put_slot` (`s1_ecs_v091_aux.zed:227`); comparison of only 7 bits of the generation of a handle. Noticed: the missing check for a second owner in `s1_arr_take_slot`, a wrong byte length, a drop that keeps the old generation, and a missing drop on restore.
@@ -20078,10 +20687,14 @@ The harness pins each program with `taskset` to 1, 2, 4 and 8 cores and compares
 *Failure:* run the harness on any pair. The four columns are four repetitions of one serial run, and the comparison "same output on all core counts" passes for every serial program. Right: at least one parallel C and Zed pair for each parallel feature, or a title and a report that say "one core". Reach: developers who read the parity report.
 *Fix:* mark each pair as serial or parallel in its `.conf`. Run serial pairs only on one core. For parallel pairs check that the process really had more than one thread (`Threads:` in `/proc/<pid>/status`, or user time greater than wall time), and fail otherwise. Print the number of pairs that were really parallel.
 
+*Status:* partly repaired at `dbaeb976b`. Serial pairs run once at 1 core and the report says so (checked by running). But all 772 pairs of the repository are still serial (no `.conf` of the 121 files names a mode), the one parallel control pair fails with compilers since `d3e26be69`, and a pair with one idle thread passes as parallel.
+
 **T266. Medium, confirmed by running for the empty output, by reading for the time. A pair passes when both programs print nothing, and when Zed is any number of times slower.** `scripts/verify_v091_c_vs_zed_multicore.py` (`8273999b5`)
 The only checks are the exit code and equal output bytes. The time ratio is printed and never compared with a limit, although the title says "Runtime Parity".
 *Failure:* a C file and a Zed file that both do nothing give `PASS`. Right: an error, because an empty output compares nothing. A Zed program that takes far longer than C, but less than the time limit, also gives `PASS`.
 *Fix:* fail when the output is empty. Add a limit for the ratio (from the `.conf`, with a default) and a separate status `SLOW` that makes the exit code non-zero.
+
+*Status:* repaired at `dbaeb976b` for empty output, output of blanks only, exit codes other than 0 and different output (each checked by running), and for the time limit (status `SLOW`, exit code 1). Open remain `MAX_RATIO=nan` and the random result for programs that do nothing with `EXIT_CODE_ONLY=1`.
 
 **T267. Medium, confirmed by running for the start time and by reading for the settings. The times in the C and Zed comparison are not comparable.** `scripts/verify_v091_c_vs_zed_multicore.py` (`8273999b5`)
 1. An empty process already takes 3.7 to 4.9 ms with `taskset`. 648 of the 772 pairs have no run arguments, and 556 of these read their problem size from the arguments, so they run at the small default size. How much of each time is start-up was not measured per pair.
@@ -20195,6 +20808,8 @@ CI does not start the file either: the script runs only names that end in `_rtg_
 **T281. Low, confirmed by running before and after. `d8698399e` makes two older checks fail, and no message mentions it.** `zed/tooling/lsp_core/tests/live_patch_d183_d185_rtg_test.zed` (named `..._rtg_tests.zed` since `66ad57509`) returns 3 at `1e10175fb` and 67 at `8777e192d`.
 *Failure:* `test_live_evolve_slot_ops_and_telemetry` in `live_evolve_pipeline_tests.zed` adds functions with `alpha_hash: 7001`, which does not match the body and is refused since `d8698399e`: 59 of 59 conditions hold before and 42 after. A second part expects `recompiled_count == 2` after a removal; it is now 0 (repair of D394). In both cases the new code is right and the test is out of date. The value 3 at `1e10175fb` comes from B29.
 *Fix:* use the real hash of the body and the new count.
+
+*Status:* repaired at `8d4b63981`, confirmed by running. The new test returns 0 with the compiler; the changed test `live_patch_d183_d185_rtg_tests` returns 2 with the compiler because of the wrong compiler result in B260.
 
 **T282. Low, confirmed by running. The regression test of `713607dd2` cannot be built, so it guards none of the repairs Q299 to Q309.** `zed/selfhost/rt/tests/w143_10_audit_q299_q309_rtg_tests.zed`. It puts nine unrelated modules into one program, and several of them are refused by the compiler of `400bf8a64`: `keypath_fmt.zed` (through `zed/selfhost/num/int/bigint.zed:402`), `heap.zed`, `rope_split.zed`, `dbsp_plan_ops.zed`, `port_fault_wal.zed`, `win_path.zed` and `region_arena.zed`.
 *Failure:* `check` stops with "loop update for `nbits` may exceed declared range" with the compiler of `400bf8a64`, and an older lenient compiler stops with "integer expression outside return range". Also, the part for Q309 only shows the fault when `ZED_RT_STRICT=1` is set, and nothing in the file or its comment makes the runner set it.
@@ -20349,6 +20964,8 @@ This is the general problem S329. It is named here because three of the repairs 
 *Failure:* the first file is refused by the strict compiler: "loop update for rem may exceed declared range" in `zed/tooling/live_evolve/recovery.zed` (S178). With that annotation dropped in a private copy it returns 63: all six tests fail. An older compiler gives 58; with D109 repaired as well, 8, so test 4 fails for one more reason. The second file returns 67 (tests 1, 2 and 7 fail), and 66 with the older compiler: the test expects two recompiled functions after a removal, but the count is 0 since `d8698399e`, which is right (D394), so here the test is out of date. The rest of the difference between the two compilers comes from B29.
 *Fix:* repair D109 and the annotation in `recovery.zed`; expect 0 recompiled functions in the second test; do not use `base` again after `base with {..}` until B29 is repaired.
 *Reach:* tests only; `scripts/check_all_test_suites.sh --run-rtg` reports both files.
+
+*Status:* open at `24d4cad28` for `live_patch_d183_d185_rtg_tests.zed`, confirmed by running (exit 2 instead of 0); the cause is the compiler, not the test.
 
 **T307. Medium, confirmed by running. Two tooling tests repaired for T89 are still refused by the strict compiler.** `zed/tooling/tooling_adversarial_audit_rtg_tests.zed` and `zed/tooling/tests/w145_38_t_rtg_tests.zed` at `457522524`.
 *Failure:* both stop with `E_TYPE_MISMATCH: integer expression b (computed [0..=255]) outside parameter range int[0..=127] in json_str` (`zed/tooling/agent_review/codec.zed:166`, the fault of S412). With an older compiler the first file returns 0; the second did not finish building in 60 s.
@@ -20693,15 +21310,21 @@ By reading, `test_runner.zed` (used only by `wasi_main.zed`, the program shipped
 *Reach:* the benchmark tests only (suite `benchmarks-rtg`).
 *Fix:* `match` on the result at line 138 and return `false` for both atoms; use a constant or proven divisor in lines 132 and 133.
 
+*Status:* partly repaired at `01832bc08`, by reading: the rewritten T185 test no longer tests `lz4_compress_opt`.
+
 **T364. Low, confirmed by running. The tests that came with `737611a87` notice 5 of 14 planted faults.**
 `zed/selfhost/stage1_driver/zero_shim/w150_09_e434_e436_rtg_tests.zed`. The three parts were run on private copies, because the file itself is refused (see the status of E434).
 *Failure:* noticed: both halves of a 128-bit field at the same offset, `i32` loaded without sign, comparison of plan and buffer in the verifier removed, upper bound of a written value one too large, instruction after `ret` accepted. Not noticed: `u32` loaded with sign; `u16` loaded with sign; base offset of a nested struct dropped; check of the total field size removed; owner check not required as the first step; comparison of plan and buffer removed in the execution; unaligned load executed on every target; `ret_word` not counted as an end; check of the sum of the block lengths removed.
 *Fix:* compare every field of each descriptor with a written table, including a struct whose nested member does not start at 0, and add one refused input for each condition.
 
+*Status:* repaired at `01832bc08`, by reading: the test was extended as proposed. The fault was not planted again.
+
 **T365. Low, confirmed by running. The test of the kernels after `1f11e51fd` notices 13 of 23 planted faults.**
 `benchmarks/c_vs_zed/w136_opt_p2_tests/w136_opt_p2_rtg_tests.zed`.
 *Failure:* not noticed: LZ4 decompression with the checks removed for a match that is longer than the output, a cut match length, a cut literal length, a cut distance, and an output that is too short; the carry out of the top limb in the final step of Poly1305; a ChaCha20 counter above 255, and the counter not wrapped at 2^32; the watch list cut off at a conflict in the packed SAT propagation; the sign of an implied literal ignored in the packed SAT propagation (the one formula of the test never implies a negative literal); an even write in `dense32_set` that erases the odd neighbor. The rewritten test also drops the widths 3, 5, 7, 13 and 17 of the general read and write, `dense_tail_zero_ok` and 23 of 24 SAT formulas that the older version had.
 *Fix:* one refused input for each error branch of `lz4_decompress_opt`; a ChaCha20 vector with counter 2^32 - 1 and 128 bytes; a formula with a conflict and one with an implied negative literal, compared in all result fields; put the general widths back.
+
+*Status:* repaired at `01832bc08`, by reading: the test was extended as proposed. The fault was not planted again.
 
 **T366. Low, confirmed by running. The Zed test of the release-script repair cannot notice a change of the release script.** zed/tests/w153_09_d28_p_rtg_tests.zed (`872c596cb`). The test holds its own copy of the option rules, written in Zed, and tests that copy. It never reads or runs scripts/build_pure_zed_release.sh.
 *Failure:* the test passes unchanged with a release script that again allows `--suite` without `--full-suites`. Only the shell test notices this. Three planted faults are noticed by neither test: `--expected-fail-manifest` is not handed on to the test run, the corpus loop runs in every shard, and an empty `--shard ""` is accepted.
@@ -20953,6 +21576,279 @@ This is the same pattern as T136, T227, T230, T50 and T51, now measured over all
 *Fix:* delete the restored file. Before a work branch is landed, compare its new files with files renamed on `main` since the branch began (`git log --diff-filter=RD --name-status`). Let `--report-unrun-mains` in `scripts/check_all_test_suites.sh` fail when a file is not on a list of known exceptions; at `2c353d807` it only prints.
 *Second check:* `git ls-tree` at `2a0921633` lists both files, and the restored one has the same content hash as in `5ae16969d`.
 
+
+**T398. Low, confirmed by running. The test for W51 and W52 does not notice 5 of 12 planted faults, and its Zed half tests only a model.** `scripts/tests/test_w15_zedc_wasm_matrix_rtg.mjs` and `zed/selfhost/zedc_full/tests/w155_03_d30_HIGH_W51_W52_rtg_tests.zed` at `778b6f392`. *Failure:* the 41 programs of the Node test still pass when, in the browser compiler, (1) the failure flag is not set back to 0 at the start of the expression (a handler inside a loop then gives 2987 instead of 1004), (2) the type of the fallback is not compared with the type of the expression (`bool` expression with an `int` fallback is accepted), (3) the look-ahead no longer steps over `loop` (`loop {...}.x else #divByZero -> v` is refused), (4) the result type of a handled `bool` expression is lost (valid programs are refused), (5) the look-ahead does not stop at a handler inside a `then` branch (valid program refused with `E_SYNTAX_ERROR`). The Zed test imports no module of the repository; it checks its own copy of the rules and stays green whatever happens to the compiler. *Fix:* add one program per case to the Node table: a handler inside a loop whose first round fails and second does not, a `bool` expression with an `int` fallback (must be refused), a loop with a handler after it, a handled `bool` expression, and a handler inside a `then` branch. *Reach:* the test only. The Node test does notice the original faults: just before `778b6f392` 12 of the 41 programs fail.
+*Also:* say in the head of the Zed file that it is a model, and run the Node script as part of the release tests; a run of the Zed test suite alone does not notice a return of W51 or W52.
+
+**T399. Low, confirmed by running. The test of `7afe7989d` does not notice 5 of 14 planted faults: it never lets the output overlap the second input, and it never tests the dot kernels.** `zed/backend/arm64_full/tests/audit_d29_e470_e471_e472_rtg_tests.zed:405-439`. *Failure:* the test still exits 0 with each of these faults in a private copy: the ARM64 map kernels have no overlap test for the input `b` (`[1, 2]` becomes `[1]` in `zed/backend/arm64_full/peephole_neon.zed`); the Wasm kernel has no overlap test for `b`; the Wasm overlap test for `b` uses the offset of `a` (both in `zed/backend/wasm_full/wasm_simd128_f32x4.zed`); the strict dot kernel adds lane 0 twice; the word that starts the tail of the dot kernel is wrong. Right: exit code other than 0 for each. The other nine faults, among them the faults of E470, E471 and E472 themselves, are noticed. *Reach:* only tests use the two modules; the kernels themselves are right (see the status of E471 and E472). *Fix:* add one case per kernel with `d = b + 8` and `a` far away, and run `#dotF64` in the strict and the fused form for n = 0, 1, 2, 3, 8 against a scalar loop.
+
+**T400. Low, confirmed by comparing the files. `3fa0fec88` adds a test file that is already in the repository under another name, byte for byte.** `zed/tests/v091_fuzz_suites/fuzz_zabi_plugins_and_4bins.zed` and `zed/tests/v091_fuzz_suites/fuzz_zabi_plugins_and_4bins_rtg_tests.zed` (482 lines each) have the same content. `30c443db0` had added the first name; `87bda5db8` renamed it to the second name for T225, because CI only runs files that end in `_rtg_tests.zed`; `3fa0fec88` adds the first name again. *Failure:* `scripts/check_all_test_suites.sh --report-unrun-mains` lists the new file again as a test that nothing runs, and a later correction of one copy will leave the other as it is. `65d038e74` did the same with `fuzz_hof_ops_and_euclidean_div.zed`. *Reach:* tests only. *Fix:* remove both files without the ending, and let the step that lands a prepared change refuse a file whose content equals, or whose name without `_rtg_tests` equals, that of a file that is already there.
+
+**T401. Low, confirmed by reading. The tests added with `5070835ca`, `95b0ea9ca`, `e796ca075` and `b6335c9e1` never compile and run a Zed program that shows the repaired faults.** `zed/tests/audit_57e_c129_c143_s153_s221_s222_rtg_tests.zed`, `zed/tests/audit_56o_d30_b212_s518_c145_e479_rtg_tests.zed`, `zed/selfhost/stage1_driver/tests/audit_57a_b24_b28_b214_b217_rtg_tests.zed` and the changed tests of `e796ca075`. They import real compiler modules, but give them syntax trees, module tables, IR or machine instructions built by hand and look at the result of one step. *Failure:* the fault of the first paragraph above (tail method calls) was introduced by `b6335c9e1` together with a test for tail calls, and the test does not notice it; the title of `95b0ea9ca` names E479, but the test under that name checks another pass and E479 is still open; the test of `b6335c9e1` uses the numbers B24, B214, B215, B216 and B217 for other subjects than the audit does. *Fix:* for every entry named in a commit, add the program printed in the audit with its right output, compiled by the new compiler and run in strict mode with the leak check. *Reach:* tests only; the wrong labels make open entries look closed.
+
+**T402. Medium, confirmed by running. Five of the seven new tests of `9bcee6445`, `0ad10985e` and `d7b8f21c5` are refused by the compiler, so they check nothing when built with it.**
+*Failure:* `emit-obj` stops for `zed/backend/approx_quant/tests/audit_d19_Z519_Z527_rtg_tests.zed` (`test_z527_fp6_neg_zero`: `#outOfBounds` not handled), `zed/backend/opt/tests/audit_d19_d369_d378_rtg_tests.zed` (`eval_graph`: division by `nd.cols`, which may be 0), `zed/prelude/containers/audit_d19_Z528_Z530_rtg_tests.zed` (`bt_run_random_phase`: `mod m` with `m` not shown positive), `zed/lib/tests/audit_56x_d32_tar_rgmii_rtg_tests.zed` (`has_sub`: `#outOfBounds` not handled) and `zed/prelude/rt_core/audit_56x_d32_dense_rtg_tests.zed` (`test_q435_dense_bit63_pack`: six failure cases not handled). Right: accepted. The first three return 0 with an older compiler. Only `zed/lib/coreutils/tests/audit_d19_Z531_rtg_tests.zed` compiles and returns 0.
+*Fix:* handle the failures in the tests and state the ranges (`m: int where 1 <= m`). Build each new test with the compiler before it is committed.
+
+**T403. Medium, confirmed by running. `cd66a9a0b` deletes the function `lz4_compress_opt`, but two test files still import and call it, so neither can be built.** `benchmarks/c_vs_zed/w136_opt_p2_tests/w150_21_d25_t184_t186_rtg_tests.zed:22, :136` and `benchmarks/c_vs_zed/w136_opt_p2_tests/w150_22_d25_t187_t189_rtg_tests.zed:32, :183`. The repair of T182 removed the unused kernel from `opt_zstd_lz4_kernels` and changed only `w136_opt_p2_rtg_tests.zed`.
+*Failure:* building the first file stops with "unknown imported symbol `lz4_compress_opt` in module `opt_zstd_lz4_kernels`" (by running; the second file has the same import, by reading). Right: both build and return 0. Before `cd66a9a0b` the first one was built by an older compiler and returned 0; the compiler already refused it for another reason (T341, T363). Both imports are still there at `72b16aed3`.
+*Reach:* the tests that were written for T184 to T189 check nothing.
+*Fix:* call `lz4_compress_base` and pass its result through `pack_bytes_to_dense8(rb.data)`, as `w136_opt_p2_rtg_tests.zed` does, and build every file of the folder after a function is deleted.
+
+**T404. Low, by reading. The new test for taint and units does not test the compiler.** `zed/tests/v091_fuzz_suites/w153_fuzz_taint_units_ct_rtg_tests.zed` (`9bb2f4f9c`). It imports no module of the compiler. Suites 2 and 4 check functions written in the test itself (`taint_has_lbl`, `join_lbls`, `check_sec_op` and a model of units).
+*Failure:* undoing the change of `9bb2f4f9c` in `static_ext_elem_aux.zed`, `static_overload_facets.zed` or `static_taint_pure_ext2.zed` leaves the test at 0. Right: it fails.
+*Reach:* the repair of those three functions has no test.
+*Fix:* import the changed functions, or pass small sources with two labels to the static check and expect the refusal.
+
+**T405. Low, confirmed by running. The test for W58 to W61 is refused by the compiler because of its own first function.** `zed/tooling/v091_parity/tests/w155_28_d30_W_W58_W61_rtg_tests.zed:9` (`test_w60_arrays`), new in `d7519bcee`. The other parts of the file test models of the benchmark count and of the link rule that are written in the test itself (by reading), so they would not notice a fault in the scripts they stand for.
+*Failure:* `emit-obj` with the compiler of `24d4cad28` gives "E_UNREACHABLE_MATCH_ARM: bare atom `#empty` cannot match `int | #none`". Right: the test builds and runs.
+*Reach:* the test checks nothing when built with that compiler.
+*Fix:* write the arms with the tags that `first` and `last` return in the compiler that builds the test (`#none`). Read the two counts from the real benchmark list and call the real link check instead of the copies.
+
+**T406. Low, confirmed by running. Since the repair of S465 the test of the order lattice is refused by the compiler.** `zed/selfhost/check/order/tests/lattice_mono_chunk_tests.zed:67` (`test_lattice_a_dirs_and_keys`), changed in `716de488b`. `order_key_surface_lambda_hint` now returns text or `#none`. The three lines for keys without a hint were changed to `is #none`, but the lines before them still compare the result directly with a text (by reading, the likely place of the error).
+*Failure:* `emit-obj` with the compiler of `24d4cad28` gives "E_UNHANDLED_FAILURE: unhandled failure atom `#none` in return value (expected `bool`)". Right: the test builds and runs.
+*Reach:* none of its tests runs when it is built with that compiler, including the corrected test of S463.
+*Fix:* compare through a small helper that turns `#none` into `false`, for example `match order_key_surface_lambda_hint(k) { #none -> false, t -> t == want }`.
+
+**T407. Low, confirmed by running. Four parts of the repair in `e3374490f` are not covered by its tests.** `zed/prelude/rt_exports_s1_coll/audit_57h_d37_q467_q471_rtg_tests.zed`, `s1_coll_rtg_tests.zed`, `zed/prelude/tests/w149_15_d24_q370_q374_rtg_tests.zed`. Fourteen faults were planted one at a time; ten make a test fail, these four do not: a nested set is not released by the dense map module; kind -1 is removed from the owned key kinds; large boxes are not compared by content; the sign of a negative denominator in the rational operations is not moved to the numerator.
+*Failure:* with each of these four faults all three tests end with exit 0; right: a failure.
+*Reach:* tests only.
+*Fix:* add one case for each: a set as value of a dense map with zero live objects afterward, a text key of kind -1, a box with more than the small number of words as key, and a rational operand with denominator below zero.
+
+**T408. Medium, confirmed by linking. Step 8 of the packed-array script cannot link with the sources of `ba91e0ee9`, although its commit message reports it as passed.** `scripts/test_zero_c_shim_ecs_v091_hw.py`, step 8, links `s1_abi_slab_rc.zed` and `s1_abi_arr_str_math.zed` with the machine code from `zed/prelude/rt_unified_pure/rt_unified_elf_stubs.zed`. Since `24d4cad28` the two modules need `__rt_bi_slot` and `__rt_bi_pack`, which that file does not contain.
+*Failure:* the linker reports undefined references to both names. With the two modules as they were before `24d4cad28` it links. Before step 8 the script already stops in step 3 because of S486.
+*Reach:* the script only; no CI workflow was found that runs it.
+*Fix:* add the two functions to `rt_unified_elf_stubs.zed` (or let the script take the machine code from the module that has them), and run the script on a clean checkout before a commit claims it.
+
+**T409. Medium, confirmed by running. The live check that `ba91e0ee9` adds for Q423 does not notice the fault of Q423.** `zed/prelude/rt_exports_wasi/rt_exp_wasi_wasm_emit.zed` (`emit_q423_pair_check`). The check allocates two blocks a and b, frees a, allocates the larger c and writes only the first word of c and the word at `big_n - 4`. If c overlaps b, these two words lie at the offsets 0 and 44 (or 236); the header of b at 16 to 32 and its marked word at 32 (80 for the second pair) are not touched. Related entry: T254.
+*Failure:* with the rounding to 64 bytes removed from the allocator, c again starts at 65552 with b at 65584, and 20,000 random steps give 145 overlaps; the module still ends with exit code 0. The same with the rounding to 256 bytes removed (1,647 overlaps). Right: a failure in both cases.
+*Reach:* the WASI module and `scripts/test_zero_c_shim_wasi_wasm_proof.py`.
+*Fix:* fill the whole block c, then check every word of b.
+
+**T410. Low, confirmed by planted faults. The new tests of `ba91e0ee9` miss most of the repairs they stand for.** `zed/prelude/rt_exports_s1_num/s1_num_abi_rtg_tests.zed` and `zed/prelude/rt_exports_s1_ecs/s1_ecs_v091_rtg_tests.zed`. Fifteen faults were planted one at a time. In the numeric test 7 of 10 are not noticed: text keys compared by address (Q405), big-integer keys compared by address (Q405), wrong sign of the complex square root for a negative imaginary part (Q407), the limit of the greatest common divisor (Q411), the rational converted to `f64` with two roundings (Q411), the negation of the smallest numerator (Q411), a missing reference on a value read from the map (Q405, Q406). In the array test 1 of 5 is not noticed: the missing reference for a big integer in a copied array (Q429 point 2), because the drop function skips numbers that are already gone.
+*Failure:* with each of these eight faults the test ends with exit 0.
+*Reach:* tests only.
+*Fix:* add the failing inputs of the old entries as cases: two equal texts at two addresses as set keys, the square root of (-4, -1), the Fibonacci numbers 91 and 92, 9007199254740993/9007199254740995; and read the big integer from the copy after the first array was dropped.
+
+**T411. Low, confirmed by running. `716de488b` makes an older test uncompilable, and its own new test has the same fault.** `zed/selfhost/check/order/tests/lattice_mono_chunk_tests.zed:108-112` (`test_lattice_a_dirs_and_keys`) compares the result of `order_key_surface_lambda_hint` with a text by `==`. Since `716de488b` this function returns `Utf8String | #none`. The new test `zed/selfhost/check/order/tests/w147_03_d22_s463_s469_rtg_tests.zed` (`test_s465_surface_lambda_hint`) compares with `!=` in the same way.
+*Failure:* the compilers of `6c8ba63bb`, `69c9783ca`, `24d4cad28` and `b26ddca82` refuse the older test: "unhandled failure atom `#none` in return value (expected `bool`)". Right: accepted, as the version before `716de488b` is (compiler of `b26ddca82`).
+*Reach:* tests only.
+*Fix:* compare in a `match`: `match order_key_surface_lambda_hint(k) { #none -> false, h -> h == "x -> x" }`.
+
+**T412. Low, confirmed by running. The new test of `716de488b` cannot be built with the compilers of `6c8ba63bb` to `b26ddca82`, so the "1 native RTGs green" of its message was not reproduced.** `zed/selfhost/check/order/tests/w147_03_d22_s463_s469_rtg_tests.zed`.
+*Failure:* the compilers of `6c8ba63bb`, `69c9783ca` and `24d4cad28` refuse the file because of the known fault in `zed/selfhost/num/int/bigint.zed:402` (T68). With that line and the text comparisons rewritten in a private copy, `check` still does not end for the parts for S464 and S467 (S100). The parts for S463 and for S468/S469, taken out into files of their own, build with a repaired compiler and end with exit 0. They call repository code, not a model. Right: one test that a compiler of the same sources can build.
+*Reach:* tests only.
+*Fix:* repair T68 and S100 first; until then split the test into one file per module.
+
+**T413. Medium, confirmed by running. The test of the fast certificate replay fails with every compiler from `6c8ba63bb` to `b26ddca82`, its exit code 0 looks like success, and since `16a7e1099` the module is also refused.** `zed/selfhost/verify/cert_replay_fast_test.zed:22` (success 42, failure 0) and `:175` (`main`); `zed/selfhost/verify/cert_replay_fast.zed:133-143` (`sha256_u60`) and the loop in `replay_compact_stream`. There are two separate faults.
+*Failure:*
+1. Source of `6088bd354` (before `16a7e1099`): the file compiles, and the five checks for forged certificates (chain and hash, Perceus counts, UMP fusion, bounds hoist, secret taint) return false. The source is right; the compiled program is wrong. `verify_single_entry` gives the right error, but `replay_compact_stream`, which keeps the same error in the loop state `ReplayAcc.err` and returns it after the loop, gives another one. Entry `mk_perceus_rc_entry(0,3,1,2,0,0,false,true)`: right `#rcBalanceMismatch(0)`, given `#secretDowngradeUnwitnessed(0)`. Entry `mk_bounds_hoist_entry(0,10,5,64,1,false)`: right `#boundsInvalidDomain(0)`, given `#secretDowngradeUnwitnessed(0)`. Forged certificates are still refused; only the reason is wrong. Wrong with the compilers built from `6c8ba63bb`, `69c9783ca`, `24d4cad28` and `b26ddca82`; right with a compiler of `d895ce25d` that has the repairs of B29, B30, B61, B62, B73, B74, B76, B81, B179 and B197 to B201. It is also right with the compiler built from `bb908a550`, which contains these repairs (`e796ca075`): the test then gives 42. One of these known faults was therefore the cause; which one was not determined. This part is repaired in the compiler.
+2. Source since `16a7e1099` (also at `9bcbae193`): the compilers built from `69c9783ca`, `b26ddca82` and `bb908a550` refuse the module: "unhandled failure atom `int | #outOfBounds` in loop state `acc'`" in `sha256_u60`. The loop condition is `i < lim` with `lim = if bs.len < 15 then bs.len else 15`, and the compiler does not derive `i < bs.len` from it. With the condition `i < lim && i < bs.len` the module compiles, and the test then fails as in 1 (compiler of `b26ddca82`; the test function returns false; the single checks were not listed again for this source).
+*Reach:* no shipped command uses the module. The wrong compilation in 1 concerned compilers without `e796ca075`.
+*Fix:* write `while i < lim && i < bs.len` in `sha256_u60`. Let `main` return 0 for success and the number of failed checks otherwise, and run the file in CI.
+*The same refusal was found independently with a compiler of `69c9783ca`.* The module is also imported by `zed/selfhost/verify/pipeline_full/inputs.zed` and `stage_opt_core.zed`. The new test of `16a7e1099` is refused too, for an older reason in `zed/selfhost/verify/kernel_gate/bypass_scanner.zed` (loop range, S157). Other possible fix: `bs[i] else #outOfBounds -> 48`.
+
+**T414. Low, confirmed by running. Two of the 77 test files are refused by the compiler for reasons that no entry explains.** Compilers built from `69c9783ca` and `b26ddca82`.
+*Failure:*
+1. `zed/selfhost/codegen/wasm_wat_sourcemap_test.zed`: the imported `zed/selfhost/codegen/wasm_wat_sourcemap.zed` is refused with "unhandled failure atom `#outOfBounds` in array `push`" in `json_escape`. The two `push` calls with `str_from_bytes(bs.slice(run, i)) else #badEncoding -> ..` handle only `#badEncoding`; `slice` can give `#outOfBounds`, and `run <= i` is not visible to the compiler.
+2. `zed/backend/x64_full/fast_rem_bounds_test.zed:104`: `want = if d != 0 { a mod d } else { -1 };` is refused because `d` is not proven positive. The refusal is right: `mod` fails for negative divisors too.
+*Reach:* only tests import the module of 1; 2 is the test itself. The next error behind 2 is T60.
+*Fix:* 1: add `#outOfBounds` to the two handlers, or give `run` the range `int[0..=i]`. 2: `if d > 0`.
+
+**T415. Low, confirmed by running. Many of the 77 test files do not notice a wrong result of the module they test: 20 of 29 planted faults stayed unnoticed.** Each fault was a change of one expression in a private copy, and only the tests from the list of 77 that use the module were run; other tests of the same module (`*_rtg_tests.zed`) were not. The first group ran with the compiler of `b26ddca82` on the sources of `b26ddca82`, the second with an older compiler on the sources of `6088bd354`, because newer compilers refuse those files.
+*Failure:* unnoticed changes, with the test that still passed:
+
+| Module and line | Change | Test that still passes |
+|---|---|---|
+| `zed/backend/mcu_full/rv64_regalloc.zed:350` | the epilogue ignores the slot of `ra`, so `s1` is loaded from the place of `ra` | `rv64_backend_test` |
+| `zed/backend/mcu_rv32/elf_static_link.zed:177` | operands of `sw` exchanged | `elf_static_link_test` (lines 336-339 ask only `> 0`) |
+| `zed/backend/mcu_rv32/elf_static_link.zed:180` | operands of `bge` exchanged | `elf_static_link_test` |
+| `zed/backend/arm64_full/superopt.zed:254` | `min` selects with GT and gives the maximum | `arm64_full/superopt_test` |
+| `zed/backend/arm64_full/superopt.zed:248` | `abs` negates under the opposite condition | `arm64_full/superopt_test` |
+| `zed/backend/arm64_full/fast_rem_bounds.zed:80` | operands of the comparison exchanged | `arm64_full/fast_rem_bounds_test` |
+| `zed/selfhost/opt/closure_defunc_mirror.zed:303` | functions marked `@cryptosafe` are no longer left out | `closure_defunc_mirror_test` |
+| `zed/selfhost/opt/closure_defunc_mirror.zed:478` | the certificate check ignores the limit for captured values | `closure_defunc_mirror_test` |
+| `zed/selfhost/opt/ump_codec_fuse.zed:303` | limit of state slots one too large | `ump_codec_fuse_test` |
+| `zed/lib/random/random.zed:122` | rotation 44 instead of 45 in Xoshiro256** | `random_test` |
+| `zed/lib/random/csprng.zed:223` | block counter does not advance | `random_test` |
+| `zed/lib/clock/clock.zed:286` | an unchanged clock reading is refused | `clock_test` |
+| `zed/lib/clock/clock.zed:338` | a second pause of a stopwatch loses the time before it | `clock_test` |
+| `zed/lib/ml/llama/ops.zed:108`, `:111` | largest allowed length refused; number of layers left out of the size limit | `sec_oom_test` |
+| `zed/lib/ml/llama/num.zed:386` | rounding carry does not raise the exponent of a 16-bit float | `ml_math_codec_audit_test` |
+| `zed/lib/ml/torch/nn.zed:429` | output width of the convolution computed from the kernel height | `torch_test`, `nn_audit_test` |
+| `zed/lib/dataframe/io_tensor.zed:180` | divisor `nr` instead of `nr - 1` | `lib_adversarial_audit_test` |
+| `zed/lib/math.zed:140`, `:371` | square root loop ends one step earlier; one sine coefficient changed in the 13th decimal place | `stdlib_audit_test`, `ml_math_codec_audit_test`, `lib_adversarial_audit_test` |
+
+The two changes in `math.zed` may have no effect on the values tested, or none at all; this was not examined. Noticed were 9 changes: `math.zed:226`, `optim.zed:66` and `:75`, `nn.zed:70`, `ode.zed:53`, `simd128_lower.zed:182` and `:185`, `rv64_regalloc.zed:122`, `closure_defunc_mirror.zed:180`. A 30th change (`resolve/cycles.zed:259`) has no result because the build took over 60 seconds.
+The causes seen by reading: the tests of the machine code modules (`if_convert`, `clever_opt`, `shrink_wrap`, `superopt`, `ump_elide`, `bigint_opt`, `be_fma_audit`, `fast_rem_bounds`, for x86-64 and ARM64) count instructions, bytes or relocations and never run the code or compare operand order; `random_test` has no published test vector; the comparison loop in `x64_full/fast_rem_bounds_test.zed` computes only inside the test; several checks ask only `> 0` or `>= 0`.
+*Reach:* tests. Of the modules in the table only `closure_defunc_mirror` is part of a shipped program.
+*Fix:* compare complete instruction words with the output of an assembler, or run the emitted code (the MCU tests under qemu). Add published vectors for Xoshiro256** and ChaCha20, and one input per table row at the exact limit.
+
+**T416. Low, confirmed by running. `d67a2e853` leaves two existing tests failing.**
+`zed/lib/coreutils/tests/w134_44_coreutils_p5_rtg_tests.zed` (`test_z38_patch_offset_carry`) and `zed/lib/coreutils/tests/w153_13_d28_t_rtg_tests.zed` (`test_t222_patch_offset_and_reversed`).
+*Failure:* the first returns 1, the second 17; right 0. Both return 0 just before `d67a2e853` (built with an older compiler that is less strict, since the strict one refuses the imported modules). Cause: they expect that a hunk `@@ -1,4 +1,12 @@` without context before the change is applied in line 7. GNU patch 2.8.1 says "Hunk #1 FAILED" for that input, so the expectation is wrong and not the new rule.
+*Reach:* the test run.
+*Fix:* give the hunks of both tests equal context before and after the change, and keep the old input as a case that must be refused.
+
+**T417. Low, confirmed by running. The fuzz test of `48d19ed69` does not test the function repaired by the same commit, and the compiler refuses it.** `zed/tests/v091_fuzz_suites/w153_fuzz_bigint_signed_rtg_tests.zed` (`test_signed_divmod_all_quadrants`, `test_signed_pow_boundary`).
+The comment calls the test the regression oracle for `emit_cs_pub_euc_div_mod`. That function is used only inside `@cryptosafe` functions, and the test has none, so it passes with the fault of S258 still in the compiler.
+*Failure:* a compiler built from `69c9783ca`, which still has the fault (`-10 mod 7` gives -3 in a `@cryptosafe` function), returns 0 for all six sub-tests. The file as committed is refused with `E_UNREACHABLE_MATCH_ARM: bare atom #negExp cannot match RtBigInt`, because `bi_pow` returns `RtBigInt` without an atom; the run used a copy without that arm.
+*Reach:* test only.
+*Fix:* compare `bi_pow(bb, e)` directly. Add `@cryptosafe` functions `a mod 7`, `a div 7` and `a div -7` with public operands and dividends -10 and -2^100 (right: 4, -2, 2 for -10), and one call with a default argument `b: int = (a mod 7)`.
+
+**T418. Low, confirmed by running. The test of `16a7e1099` misses 8 of 13 planted faults.** The new test for L128 to L130 of `16a7e1099`; faults planted one at a time in `zed/selfhost/verify/cert_replay_fast.zed` and the Lean scanner, run with an older compiler because the strict one refuses the test.
+Noticed: the old weak hash, the `//` token removed, the UTF-8 character literal, its 2-byte case, and the interpolation without braces. Not noticed: the 3-byte character literal, a recursion depth of 1 instead of 8, a hash without `a4` and the flags, a hash without the previous chain value, a lost sign in the number text, no separator between fields, a digest cut to 4 hexadecimal digits, and a chain hash without the step number.
+*Failure:* with the digest cut to 16 bits the test returns 0. Right: failure.
+*Reach:* tests only. The faults in the hash would let a changed certificate step pass the replay.
+*Fix:* add one pair of entries for each field that differ only in this field and require different hashes; add one fixed expected digest; add a 3-byte and a 4-byte character literal and a string nested three deep.
+
+**T419. Low, confirmed by running. The test for P73 to P75 tests a copy of the script's logic, and the script itself stops in step 1 on a formatting difference.** `zed/tests/w154_12_d29_p_p73_p74_p75_rtg_tests.zed` and `scripts/test_zero_c_shim_windows_pe_proof.py` at `39ab64d2a`.
+The test imports nothing. It holds its own list of allowed names, its own cleanup function and its own scope function, and passes whatever the script does. The script runs `fmt --check` first; `zed/prelude/rt_exports_win/rt_exp_win_kernel32.zed` has one `};` at line 176 where the formatter writes `}`, so the script ends with "format drift" before any proof. The file is unchanged since `eefb76c27`. With the line corrected in a copy, all 7 steps pass with a compiler older than `d3e26be69`; with a newer one step 2 reports all exports as missing, because the names now begin with `zed$entry$` (known, S486).
+*Failure:* `python3 scripts/test_zero_c_shim_windows_pe_proof.py --compiler zedc` ends with exit code 1 with every compiler tried. Right: 0.
+*Reach:* no workflow and no other script starts this script, so nobody sees the failure.
+*Fix:* run `zedc fmt` on the file; accept both name forms in `audit_k32_object_symbols`; start the script from a workflow; replace the Zed test by one that starts the script's own negative controls.
+
+**T420. Low, confirmed by running. The packaging check of `317bf6876` notices the faults named in P70, but still accepts eleven close variants of them, and the Zed test of the same commit tests only its own model.** `scripts/verify_all_16_packaging_channels.py`, `zed/tests/w153_08_d28_p_rtg_tests.zed` at `317bf6876`.
+*Failure:* Each change below was made in a private copy, and the checking functions reported no new error. (1) `packaging/Dockerfile`: `ENTRYPOINT` starts `zedi` instead of `zedc`. (2) `packaging/Dockerfile`: a further `FROM` stage without any `COPY` stands before `ENTRYPOINT`, so the final image is empty. (3) to (5) `.github/workflows/release.yml`: the job `publish_winget` has `if: ${{ 1 == 2 }}`, `if: inputs.dry_run == true` or `continue-on-error: true`. (6) to (8) the same file: `wasm-validate FILE ; true`, `echo wasm-validate FILE`, `if false; then wasm-validate FILE; fi`. (9) `flake.nix`: the file `zedc` is installed under the name of every tool. (10) `flake.nix`: `dontInstall = true`. (11) the scan for the forbidden folder `bin/lib` passes `cp foo "$out/bin"/lib/zed/x`, `D=$out/bin; cp a $D/lib/x`, and any line that also holds a guard, such as `test ! -e "$out/bin/lib" && tar xf a -C "$out/bin/lib"`; `tar` and `rsync` are not in its list of install commands. The test `zed/tests/w153_08_d28_p_rtg_tests.zed` imports no module and reads no file: it holds its own comment stripper and path scanner and compares constants with themselves, so it cannot notice a fault in the packaging files. The compiler refuses this test (`E_UNHANDLED_FAILURE: unhandled failure atom #outOfBounds in return value`, function `has_substr`); an older compiler accepts it and it returns 0.
+*Reach:* developers only. A wrong Docker image, Nix package or skipped channel would be published although the check passes.
+*Fix:* compare the parsed values with the expected values instead of searching for forbidden forms: `ENTRYPOINT` must equal `/usr/local/bin/zedc`; count the `COPY` lines of the last stage only; the job condition must equal the one expected text and `continue-on-error` must be absent; the `wasm-validate` line must equal the expected command. Install the Nix package and the Docker image in a workflow and run `zedc --version`, `zedi --version` and `zedsh --version`. Remove the Zed test or let it read the files.
+
+**T421. Low, confirmed by running. The check mode for S409, S410 and C129 added by `87bda5db8` is started nowhere, and its S410 program can never pass.** `scripts/check_all_test_suites.sh` (`--check-t224-probes`).
+The mode is meant to report when one of these three compiler faults is repaired. No workflow, script or test starts it (searched `.github/`, `scripts/` and `packaging/`). The S410 program does not handle the failure atom of a reduction over an empty array, so the compiler refuses the program itself with "unhandled failure atom `#empty` in return value".
+*Failure:* after a repair of S410 the mode still prints "compiler fault still present". Right: it reports the repair. With a handler added the program compiles and shows the fault (`-3` instead of `-4` for `><` and for `foldl`).
+*Reach:* maintainers only.
+*Fix:* add `else #empty -> 99` to the S410 program and start the mode in the CI job that runs the other test suites.
+
+**T422. Low, confirmed by running. The accept and reject pairs that `6f73a0d93` adds for T209 and T211 mostly use programs that already gave the right answer; the failing programs of the entries are not in the test.** `zed/selfhost/stage1_driver/tests/w151_10_d26_t209_t212_rtg_tests.zed:70-187`. All programs of the test and the programs quoted in the entries were run through `check` of the compiler (sources `69c9783ca`).
+
+| Entry | Program in the test | Program of the entry, same compiler |
+|---|---|---|
+| S411 | right answer | ordinary function called with `m.args.len`: refused, right is accepted |
+| S428 | right answer | `h = (k: (int) -> int) -> k(s)` with an outer `k`: accepted, right is refused (secret leaves) |
+| S430 | right answer | local function `read`, and (b): refused, right is accepted |
+| S437 | right answer (a `@cryptosafe` branch, not the subject of S437) | nested `@declassify`: refused, right is accepted |
+| S480, S481, S482 | right answer | refused, right is accepted |
+| S332 (T211) | right answer in the called function, because the units are written without quotation marks | local `rate` and parameter `rate`: refused, right is accepted |
+
+*Failure:* the header names these entries as covered, and the test passes while every program in the last column gives the wrong answer. Only the pair for S475 and S427 fails with that compiler.
+*Reach:* tests only.
+*Fix:* add the quoted program of each entry with its right answer, and run it through `check_source` or the `check` command, so that the units and label passes both see it.
+
+**T423. Low, confirmed by running. The test of `76e4d9dc6` for E464 to E466 misses 2 of 8 planted faults, and the compiler refuses it.** `zed/selfhost/codegen/wavefront_tiled/tests/w153_04_d28_e_rtg_tests.zed`. It runs the real builders in a simulator, which is good. With a fault planted again in the builders or the interval functions it notices six: the branch for column 0 never taken, the left load at column 0 back at `cur_row - 8`, a wrong next column, only the first row computed by the column 0 kernel, an interval with `lo > hi` kept, and a wrong order of the union.
+*Failure:* two planted faults leave the exit code 0: a wrong column index (parameter 6) at column 0, and a sequence load that reads 2 bytes where the elements have 1 byte. A third change, `a.hi + 1 >= b.lo` without the special case for the largest 64-bit number in `zed/selfhost/zir/interval_set_ops.zed`, also passes, but it is not counted, because with `int` bounds it gives the same result for all 64-bit values. The test never uses the two sequence parameters or the column index. Three more planted faults gave no result because the build did not finish within 60 s. `check` of the compiler of `69c9783ca` stops with "loop update for `nbits` may exceed declared range" (`zed/selfhost/num/int/bigint.zed:395`), which is not a fault of the test; an older compiler accepts and passes it.
+*Reach:* test only.
+*Fix:* give the simulated cell function a value that depends on both sequence elements and on the column index. Repair the loop in `bigint.zed:395`.
+
+**T424. Low, confirmed by running. Three of the six new stress and benchmark tests are refused by the compiler.** `f02e6f195`: `zed/selfhost/stage1_driver/tests/w150_extra_02_bench_sort_graph_trie_hash_rtg_tests.zed`, "unhandled `#divByZero` in `/` in `rem_i`". `95b54d6d6`: `zed/tests/v091_bench_parity/w153_bench_numeric_fft_matmul_rtg_tests.zed`, "unhandled `#divByZero` in `mod` in `fft_shard`". `82dde7ef9`: `zed/tests/v091_fuzz_suites/w153_fuzz_utf8_slice_rtg_tests.zed`, "unhandled `#divByZero` in `mod` in `gen_mixed_cps`".
+*Failure:* `zedc check` with the compiler of `69c9783ca` ends with these messages; right: accepted. The older compiler accepts all three, and they pass there (normal, strict runtime, leak check). The tests of `ccabaab01`, `1de8b4982` and `0ecc001b3` pass with both compilers.
+*Reach:* tests only, but they do not run with the compiler that the repository now builds.
+*Fix:* declare the divisors as `int[1..]`, or handle `#divByZero` at the three places, and run every new test with the compiler before it is committed.
+
+**T425. Low, by reading. The names of two benchmark tests promise more than they check.** The subject of `f02e6f195` names a comparison of C with Zed and a multicore audit. The file has no C program and nothing parallel. Its sort test checks the order and that the sum is positive, not that the values are the same; its Dijkstra test checks only the number of reached nodes, `dist[0] == 0` and a positive sum. `zed/tests/v091_bench_parity/bench_ecs_simd_dense_multicore_rtg_tests.zed` of `ccabaab01` computes its "1/2/4/8-core" results in shards one after the other, and its "SIMD" and "packed-f32" parts are ordinary integer operations.
+*Failure:* a sort that returns `[1, 2, 3, ...]` for every input, or a Dijkstra with wrong distances, passes the test of `f02e6f195` (inferred). Parallel execution and vector code stay untested.
+*Reach:* tests only.
+*Fix:* compare the sorted array with an independent sort of the same input, check `dist[v] <= dist[u] + w` for every edge as `1de8b4982` does, and either use the parallel and vector types of the language or rename the tests.
+
+**T426. Low, confirmed by running. The tests of `f5ef24f3e` and `b26ddca82` do not notice several planted faults.**
+`zed/tests/audit_pi57a_d36_g186_g187_q462_q463_rtg_tests.zed` notices 11 of 17 faults planted in the modules it tests. Not noticed in `zed/backend/gpu_full/tensor_tile_emit.zed`: the shift of loader B taken from the wrong size (`lg_tn` to `lg_tk`), and tile B stored at the address of tile A (`%rd_sb` to `%rd_sa`). Not noticed in `zed/backend/gpu_full/dlpack.zed`: `!=` to `<` in the test of `words.len`, the same in the test of `required_bytes`, `flags` always 0, and the check of `ver_minor` removed.
+The test of `b26ddca82` for L131 (`w154_11_d29_l131_l132_rtg_tests.zed`) still passes when `!vr.dropped` or `rc > 0` is removed from `is_vreg_live` in `zed/selfhost/verify/promise_lanes/fip_inplace_contract.zed`; it notices when the check of `#dropRef` is removed.
+*Failure:* with each of these faults the test ends with 0; right is a failure.
+*Fix:* compare the PTX text of both loaders with the expected addresses for unequal tile sizes. Give the dlpack test one too long message, one too large byte count, one message with flags and one with a wrong minor version. Give the L131 test a value with count 0 that is not marked as dropped, and the reverse.
+
+**T427. High, confirmed by running. The only program that proves "Zed really runs on several cores" fails with every compiler built since `d3e26be69`, so the harness has no working parallel pair.** `scripts/verify_v091_c_vs_zed_multicore.py` (`SELF_TEST_PARALLEL_ZED`, `dbaeb976b`), `scripts/test_verify_v091_c_vs_zed_multicore.py` (`NONDET_4C_ZED`, tests T1, T8, T11)
+The Zed control program starts its threads with `dlsym(0, "par_worker")`. Since `d3e26be69` (an ancestor of `dbaeb976b`; `zed/selfhost/stage1_driver/check.zed:130-131`) functions of the entry file other than `main` get the symbol name `zed$entry$<name>`. `dlsym` therefore returns 0, the program prints `ERR_NO_SYM` and exits with 1.
+*Failure:* `verify_v091_c_vs_zed_multicore.py --self-test` with a compiler of the unmodified sources of `6c8ba63bb`: `SELF-TEST RESULT: 5/6 PASS`, `[FAIL] positive_real_multicore_1_2_4_8c: rc=1 ... zed_thr={'1': 1, '2': 1, '4': 1, '8': 1}`, exit code 1. Tests T1 and T11 of the test file fail for the same reason. T8 passes for the wrong reason: the Zed program crashes at 2 and 4 cores, and only the C program shows the different output it looks for. Right: 6/6; with `cstr("zed$entry$par_worker")` in place of `cstr("par_worker")` the same program prints `PAR_CHECKSUM=133372585` with exit code 0 at 1, 2, 4 and 8 threads, with strict check and leak check. The control only passes with an old compiler such as the one the default path `/tmp/stage2_latest` names.
+*Reach:* developers; nothing in `.github/workflows` runs either file.
+*Fix:* do not look up a Zed function by its symbol text. Give the worker a fixed name with `@export_c("par_worker")`, and run `--self-test` with the compiler built in the same run, not with a file in `/tmp`.
+
+**T428. Medium, confirmed by running. A pair counts as "parallel-verified" at 8 cores when it merely had one extra idle thread for a moment.** `scripts/verify_v091_c_vs_zed_multicore.py` (`is_parallel_observation`, `dbaeb976b`)
+The function returns true as soon as two threads or two processes were seen once, for any core count. It does not ask for more threads at 8 cores than at 2, nor for processor time above wall time.
+*Failure:* a C program and a Zed program that start one thread which only sleeps 20 ms, wait for it, and then do all work in the main thread, with `MODE=parallel` in the `.conf`: status `PASS`, class `parallel-verified`, `truly_parallel=1`, threads `2/2/2/2` at 1/2/4/8 cores. Right: `FAIL`, because no work ran at the same time and the thread count does not follow the core count.
+*Fix:* demand both conditions at each k >= 2: processor time (user) at least 1.15 times wall time, and at least min(k, processors) threads. Demand exactly one thread at 1 core. For pairs too short to measure, demand a larger input instead of accepting the thread count alone.
+
+**T429. Medium, confirmed by running. `dbaeb976b` breaks two of the eight older tests of the harness, among them the one for different output at 4 cores.** `scripts/tests/test_verify_v091_c_vs_zed_multicore.py:154, 283`
+The old file was not changed. Its synthetic pairs have no `.conf` and no thread call, so the harness now treats them as serial and runs them at 1 core only.
+*Failure:* `python3 -m unittest scripts/tests/test_verify_v091_c_vs_zed_multicore.py` just before `dbaeb976b`: 1 failure (`test_real_c_vs_zed_pair_end_to_end`); at `dbaeb976b`: 2 failures and 1 error, new are `test_negative_1byte_multicore_nondeterminism_fails_closed` (`0 == 0 : Expected fail-closed nonzero exit`) and `test_synthetic_bit_identical_pass_across_1_2_4_8_cores`. CI runs only `test_*.sh` and `test_*.mjs` of this folder, so nobody sees it.
+*Fix:* update or remove the old test file, keep one file, and add `test_*.py` to the list in `.github/workflows/ci.yml`.
+
+**T430. Low, confirmed by running. `MAX_RATIO=nan` switches the time limit off, and a program that does nothing can pass as `EXIT_CODE_ONLY`.** `scripts/verify_v091_c_vs_zed_multicore.py` (`_parse_conf_policy`, `main`, `run_binary_for_cores`, `dbaeb976b`)
+*Failure:* (a) a `.conf` with `MAX_RATIO=nan` and a Zed program 230 times slower than C: `PASS`, limit shown as `<=nanx`. `float("nan") <= 0.0` is false and `ratio > nan` is false. Right: "invalid MAX_RATIO". `--max-ratio nan` takes the same path. (b) `int main(void){return 0;}` against `main(m: MainArgs) -> int { 0 }` with `EXIT_CODE_ONLY=1`: `PASS` in 2 of 12 runs, because starting the process sometimes costs measurable user time; the test for this case (T3) fails at random for the same reason. Right: always `FAIL`.
+*Fix:* (a) refuse values for which `math.isfinite` is false. (b) compare with the time of an empty program measured in the same run and demand a multiple of it, or drop the option.
+
+**T431. Medium, confirmed by running. The test of the pure Zed runtime cannot run with the compiler and does not compare results with the C runtime.** `scripts/test_zero_c_shim_s1_tail_hw.py`, `zed/prelude/rt_exports_s1_coll/s1_coll_clo_io_abi.zed:148` (`504cf07e9`, `fc652bd9d`)
+The script stops at its first build step with compilers of `6c8ba63bb` and newer: `s1_coll_clo_io_abi.zed` is refused with `E_UNHANDLED_FAILURE: unhandled failure atom #notFinite`. `rt_s1_tail_rtg_tests.zed` is refused with `E_CAP_GRANT_DENIED`. With an older compiler the script runs, but "437/437" is a comparison of symbol names, and the text the showcase program prints is a constant. The unit test mostly looks at lengths (`tr_ld64(jn) == 1`, `tr_ld64(sjn) == 3`, `tr_ld64(gr + 32) == 2`) and at tiny lists of small integers.
+*Failure:* none of the faults of this folder that show up with ordinary programs (crash of `integrate`, unsorted tuples, no fixpoint, unprintable z-sets) makes the script fail.
+With 14 faults planted one at a time in `zed/prelude/rt_exports_s1_tail/`, the unit test (built with an older compiler) notices 4 and misses 10. Missed: join weight as a sum instead of a product; values of a join swapped; wrong sign in `differentiate_f64`; `integrate_f64` subtracts; sliding windows one element short; sort without taking references to counted elements; group stores the index instead of the element; interval sets from single values one too long; ranges of one number dropped; `integrate` of z-sets without accumulation. No CI job runs the unit test or the script.
+*Fix:* repair the refused files, run the script in CI with the compiler built in the same run, and run the existing programs of `zed/tests` with both runtimes and compare output and exit code.
+
+**T432. Medium, confirmed by running. The test for the RISC-V repairs cannot be built with the compiler, and it misses all faults in the new spill code.** `zed/selfhost/stage1_driver/tests/audit_d18_r1_r8_rv64_rtg_tests.zed`, `riscv64_lp64d_abi.zed:206-226` (`c9e53eec2`)
+The test, `riscv64_bridge.zed`, `riscv64_lp64d_abi.zed` and `riscv64_bridge_helpers.zed` are refused by compilers of `6c8ba63bb` and newer, because they import `zed/backend/x64_full/par_copy_sym.zed` (entry T60). No script and no CI job names the test. With a private copy in which only that file is repaired, the test passes. Then 9 faults were planted one at a time: 3 were noticed, 6 were missed.
+*Failure:* missed are: `rv_spill_link_pool` loses the rest of the list (`slot_next` always -1); a slot is given out again while its value is still in use (`<= s_p + 8` in place of `< s_p`); `fq_tail` is not updated when the last slot is taken; the wrong list of ended slots is read; the epilogue of a `@cryptosafe` function does not clear registers 5 to 7; the inline release subtracts 2 instead of 1. The second and the last give wrong programs. Noticed are: the counter of integer argument registers, the step width of the stack clearing, and the repair of R7.
+*Fix:* repair `par_copy_sym.zed`; test the pool against a simple reference (for random live ranges no two values that overlap may share a slot, and the number of slots must be the maximum overlap); check the cleared registers one by one; run the test in CI.
+*Reach:* the RISC-V back end is used by `zedc` for RISC-V targets; the code itself showed no fault in these runs.
+
+**T433. Low, by reading. `c9e53eec2` names repairs that it does not contain.** `c9e53eec2`
+The title names count-min and HyperLogLog and "R1 to R8", but no file of `zed/lib/collections` changes, and the new test has no case for R3 or R8. R8 was repaired earlier, by `dc380cca3`.
+*Fix:* add a test for `cms_col` and for the comparison script of R3, or name only R1, R2, R4 to R7 in the header of the test.
+
+**T434. Medium, confirmed by running. The new test for G158 to G163 misses 8 of 16 planted faults, mainly in the text emitters.** `zed/backend/tests/w145_14_g158_g163_rtg_tests.zed` (`7cd3698c1`)
+Each fault was planted alone in a private copy in which the lines refused by the compiler were repaired.
+*Failure:* missed are: B read transposed in the CUDA matrix kernel, in the GLSL 4-bit kernel and in the WGSL kernel; the two halves of a byte swapped in the CUDA 4-bit decoder; the sign inverted in the CUDA Ozaki result; the WGSL sum adds the same element twice; `deadlock_free` no longer checks that the consumer finds enough tiles; the CUDA pipeline writes tiles 8 elements apart instead of one tile apart. Noticed are: a wrong FP4 table value; a wrong FP8 exponent; swapped operands of `sub`, swapped values of `select` and swapped loop values in PTX; swapped operands of the f64 operations, swapped values of `select` and swapped loop values in SPIR-V.
+*Reach:* the emitters are used only by tests. The lowering part of the test is useful; the emitter part still searches for pieces of text.
+*Fix:* compile the CUDA text as C++ with a small stub header (this works with g++ for the CUDA preamble plus the Ozaki kernel) and run it on a small matrix that is not symmetric; run the GLSL and WGSL kernels in an interpreter; add plans such as ring 4, produce 1, consume 2.
+
+**T435. Medium, confirmed by running. The test that `5ec3ed9b7` adds for B193 cannot be compiled: it reads a condition code that does not exist.** `zed/backend/x64_full/tests/audit_b193_self_tail_gt6_rtg_tests.zed:29`, `:76`, `:110` (`CC[#eq]`). The table `CC` in `zed/backend/x64_full/inst.zed:28-45` names this code `#e`; no other file in `zed/backend` uses `#eq`.
+*Failure:* `zedc emit-obj backend/x64_full/tests/audit_b193_self_tail_gt6_rtg_tests.zed` stops with "type mismatch in struct `ir::IrFunc` field `a2`: expected `[int]`, got `[int | #notFound]`". The compiler reaches this message only after four other refusals in imported files are removed in a copy (the known T60 in `par_copy_sym.zed`, and three untyped empty lists in `x64_matmul_4x4_48_kernel.zed` and `x64_matmul_4x4_48_unroll.zed`, reported separately). Right: the test compiles and returns 0. With `#eq` replaced by `#e` in the copy, the compiler no longer refuses it, but does not finish within 60 seconds, so whether the test passes is not known.
+*Fix:* write `CC[#e]`. Split the test, so that the part that needs `pipeline.zed` is separate from the part that needs only `ir_validate` and `optimize_self_tailcalls_to_loop`.
+*Reach:* developers; the repair of B193 in the backend has no working test.
+
+**T436. Low, confirmed by reading and by running. The test that `13afdc11f` adds for Q340 and Q345 tests nothing of Q345.** `rt_d21_q340_q345_rtg_tests.zed` imports only the number functions and not `rt_exp_hw_elf_emit.zed`, the only file in which `13afdc11f` repairs Q345. The number functions it does test had been repaired before, by `c12835371`.
+*Failure:* any fault put into the new machine code (for example the old limit of 4,064 bytes, or the old map result) leaves the test at 0. Right: it fails.
+*Fix:* compare the emitted bytes of `rt0_collections` and `rt0_slab_rc` with a stored checksum, and let the test script for these units run a table of cases (string lengths 0, 4,070 and 100,000, array growth past 8 entries, map growth past 24 entries, a missing key next to a stored -1).
+*Reach:* developers.
+
+**T437. Low, confirmed by running. The summary test of the twelve Kintex-7 circuits expects the old resource figures of the I2C master.** `zed/backend/fpga_kintex7/circuits/tests/k7_all_circuits_summary_rtg_tests.zed` (`ck_i2c`, `ck_cross_pipe`) expects 69 LUT6, 66 FDRE and the totals 1605 and 1924. `6fbd84a47` changed the formula in `k7_i2c_master.zed:458-460` but not this test.
+*Failure:* the test returns 105. `k7_i2c_synth_spec` with `clk_div: 250, stretch_timeout: 64` gives 71 and 72. With 71, 72, 1607 and 1930 in the test it returns 0.
+*Fix:* first check the formula against a synthesis run (G41), then change the four numbers.
+*Reach:* test only.
+
+**T438. Low, confirmed by running. The test of `df` and `du` still expects that the block size `1k` is refused.** `zed/lib/coreutils/tests/df_du_human_rtg_tests.zed:398` requires `err_code_scale(parse_block_size("1k")) == 1`. `80ad99512` made the module accept `1k`, which is right: GNU `df -B 1k` accepts it.
+*Failure:* at `bb908a550` the test returns 21; every other condition of the group is true.
+*Fix:* expect 1024 for `1k`, and use a really invalid suffix for the negative case.
+*Reach:* test only.
+
+**T439. Low, confirmed by running. The test of the borrowed output buffer still expects the layout from before the repair of D474.** `zed/tooling/v091_parity/tests/parity_w109_borrowed_outbuf_ffi_rtg_tests.zed` expects `Vec3Val` with 12 and 16 bytes and `zero_copy` for the flattened trie. `d94735acb` changed the module to 24 and 32 bytes and `zero_copy: !is_trie`, but not the test.
+*Failure:* at `bb908a550` the test returns 113 (groups 1, 16, 32 and 64).
+*Fix:* change the three spans and the `zero_copy` expectation.
+*Reach:* test only.
+
+#### What lies behind the eight modules that keep 449 test files from compiling
+
+By running, with the source of `bb908a550`, repairs for the two modules that are still refused (`interner.zed`, `heap.zed`), a compiler of `b26ddca82` and a limit of 60 s for each file. The machine was heavily loaded. "Not judged": the test prints a sum without a stated right value.
+
+| Module | files | pass | fail | another refusal | no result in 60 s | not run | not judged |
+|---|---|---|---|---|---|---|---|
+| `par_copy_sym.zed` | 163 | 72 | 4 | 45 | 41 | 0 | 1 |
+| `bigint.zed` | 125 | 18 | 3 | 31 | 69 | 4 | 0 |
+| `sign.zed` | 50 | 0 | 0 | 0 | 24 | 26 | 0 |
+| `comment_reflow_cursor.zed` | 29 | 0 | 0 | 0 | 0 | 29 | 0 |
+| `tree_shake_cg_scc.zed` | 27 | 0 | 0 | 3 | 6 | 18 | 0 |
+| `lower_ir.zed` | 19 | 12 | 6 | 1 | 0 | 0 | 0 |
+| `line_index.zed` | 18 | 7 | 2 | 6 | 1 | 0 | 2 |
+| `heap.zed` | 18 | 4 | 1 | 13 | 0 | 0 | 0 |
+| all | 449 | 113 | 16 | 99 | 141 | 77 | 3 |
+
+So repairing the eight modules makes about a quarter of the files pass. The next obstacles are other refusals (most often "array expression violates nested parameter range" and "value violates nested union return range") and compile time (S100, S483).
+
+Tests that compile there and fail, cause not known (exit code in parentheses; "both" means that an older compiler without the newer checks gives the same code, so the module or the test is probably wrong, inferred):
+
+- `zed/backend/wasm_full/tests`: `wasm_opt_mem_offset_tests.zed` (7, both), `wasm_trap_ct_parity_tests.zed` (1, both), `perf_wasm_simd128_and_peephole_rtg_tests.zed` (10, both), `wasm_opt_pipeline_tests.zed` (3, both), `w141_18_opt_wasm_simd128_rtg_tests.zed` (30), `p1_rea_wasm_superopt_simd128_clz_tests.zed` (2).
+- `zed/backend/arm64_full/tests`: `arm64_opt_neon_vec_tests.zed` (2, both), `perf_arm64_neon_ldpstp_csel_rtg_tests.zed` (40, both), `arm64_opt_parity_rtg_tests.zed` (1; perhaps E590).
+- `zed/backend/x64_full/tests/x64_peephole_ext_tests.zed` (1), `zed/tests/x64_regalloc_cold_call_and_loop_align_rtg.zed` (16), `zed/backend/gpu_full/tests/gpu_parity_audit17_rtg_tests.zed` (2, both), `zed/selfhost/tests/fuzz_dense_packed_hurwitz_rtg_tests.zed` (101, both).
+- `zed/selfhost/stage1_driver/tests`: `audit_cli_d2_d7_rtg_tests.zed` (12, both), `audit_claude_d2_d7_cli_driver_rtg_tests.zed` (26, both).
+- `zed/lib/coreutils/tests/line_wrap_tests.zed` (3, both).
+- Right values, but objects are left at exit: `zed/tests/port_rust_suites/check_domains_elab/caps_crypto_fuel_units.zed` (5 objects, also at `bb908a550`) and `zed/tests/v091_fuzz_suites/fuzz_packed_primitives_rtg_tests.zed` (70 and 30 objects at `b26ddca82`). A compiler fault that is not in this file is possible.
+- Right only without the strict runtime check: `zed/tests/port_selfhost_rt_collections/t06_pvec_and_pack.zed` and `zed/tests/port_selfhost_kernel_lsp_debug/t02_kernel_pmap_pseq_intervals.zed` (at `b26ddca82`). The same possibility.
 
 ### Runtime modules of `zed/selfhost/rt`
 
@@ -23398,6 +24294,8 @@ Reach: only the module's own test.
 
 *Status:* repaired at `c12835371`, by reading (the file is unchanged since `21a7b2eb8`).
 
+*Status:* repaired since `c12835371`, unchanged and right at `13afdc11f`, confirmed by running (test returns 0).
+
 **Q341. High, confirmed by running. Changing one component of a shared complex number, quaternion or octonion, or of a shared entity table, changes it for all owners.** `zed/prelude/rt_exports_num/rt_exp_bigint_rat_hurwitz.zed:360-366` (`rt_exp_hurwitz_set_lane`), `:468-485` (`rt_exp_ecs_spawn`), `:486-492` (`rt_exp_ecs_despawn`). These functions write into the object without looking at its reference count. The box, array, map and packed array functions of the same runtime copy a shared object first.
 *Failure:* make a complex number (1, 2), take a second reference with `rtk_rc_dup`, set component 0 to 9.0 through the second one. The first owner then reads 9. Right: 1. After `rt_exp_ecs_spawn` through one of two references the other owner sees one live entity. Right: 0. Zed values never change after they are made, so this breaks the meaning of a program.
 *Fix:* before the write, copy when `rtk_rc_get` is above 1 and give up one reference of the original, as `rt_exp_box_set` does. Test each writing function with a reference count of 2.
@@ -23446,6 +24344,8 @@ Also confirmed by running: a text of 9000 bytes crashes (exit 139); 4100 bytes, 
 *Status at `21a7b2eb8`:* open. `zed/prelude/rt_exports_full/rt_exp_hw_elf_emit.zed` and `zed/selfhost/codegen/rt_cutover/cutover_elf_rt_units.zed` still allocate one page of 4,096 bytes in machine code and copy without a length check. `c12835371` names the entry but repaired only `rt_export_elf_glue.zed`, `rt_all_elf_glue.zed` and the zero-shim driver.
 
 *Status:* repaired at `13afdc11f`, confirmed by running the machine code of both units: texts from 1 to 100,000 bytes, a list of 20,000 elements and a map of 20,001 entries are right, a stored -1 differs from a missing key, a negative length gives 0, and 0 objects are left.
+
+*Status:* repaired at `13afdc11f`, confirmed by running: the emitted code was extracted and compared with a C model for 200,000 array operations, 60,000 map operations for each of three kinds of keys, text of 0 to 100,000 bytes and failing `mmap`; no difference, no lost memory. No Zed test covers it.
 
 **Q346. Medium, confirmed by running. The exported map never counts references to the values it stores.** `zed/prelude/rt_exports_full/rt_exp_map_set_dense.zed:289-310` (`rt_exp_map_set`, `rt_exp_map_delete`, `rt_exp_map_drop`).
 *Failure:* store a box under a key, replace it by a number, then drop the map. One object is still live. Right: 0 live objects. The C runtime has `s1_map_set_rc(m, k, v, kkind, kv_rc)` (`rt_shim.c:8216`), which knows whether keys and values are counted. In C the empty map is the null pointer (`rt_shim.c:19447`), while the export refuses pointer 0 with `ERR_INVALID_PTR`. A compiled program that starts with an empty map would therefore fail at its first insert. By reading: `tbl_put` may double the table when it only replaces an existing key, and when enlarging a shared copy fails, the copy is never freed.
@@ -23757,6 +24657,8 @@ Reach: every terminal program built with the driver.
 
 *Status:* partly repaired at `c6fbedee2`, confirmed by running. Lists and maps with 300, 5,000 and 100,000 entries leave 0 objects; records with more than 48 fields still lose the later ones (12 objects for 60 text fields).
 
+*Status:* partly repaired at `95b0ea9ca`, confirmed by running: long lists and maps leave the same number of objects as with the C runtime; objects with more than 48 counted fields still lose the rest (60 text fields leave 12 objects, see Q497).
+
 **Q379. Medium, confirmed by running. The sliding window of the runtime replacement module now returns separate blocks.** `zed/prelude/rt_dropin/dropin_coll_map_set.zed:418` (`s1_arr_sliding_window`) still calls `rt_arr_window` of `zed/prelude/rt_core/rt_coll_hof_sort.zed`. Commit `a466fba6a` changed `rt_arr_window` from overlapping windows to separate blocks, which is right for `s1_arr_window`, and added `rt_arr_sliding_window`, but did not change this caller. The name table `zed/selfhost/codegen/rt_zero_shim/rt_symbol_route_ext.zed:147` also still maps `s1_arr_sliding_window` to `rt_arr_window`.
 *Failure:* `s1_arr_sliding_window([1,2,3,4,5], 2)` gives `[[1,2],[3,4],[5]]`; right is `[[1,2],[2,3],[3,4],[4,5]]`, which the module returned before `a466fba6a` and which a compiled `.sliding_window(2)` returns with the C runtime.
 *Reach:* only tests use the module today. The name table is reached from the compiler's main program, but only for name lookup. Programs would get wrong windows when the C runtime is replaced by this module.
@@ -23877,6 +24779,8 @@ The comments promise Latin-1, U+0100 to U+017E, Greek and U+0400 to U+045F; all 
 The functions themselves gave no wrong result.
 *Fix:* add (a) 1,500 random insertions and deletions on 20 keys, compared after each step with an array of expected values, together with the stored number of deleted slots and the limit `(length + deleted) * 10 < capacity * 7`; (b) three rounds of writes to every packed element, then a write through a shared handle and a comparison of all elements of both arrays; (c) the contents after `rt_exp_arr_concat`, a slice up to the end of the string, width 63, and `rt_exp_pair_fst` on a handle of another type. Parts (a) and (b) were written and run: they pass with the unchanged modules and notice all 7 faults they are meant for (the first five of the table, counted singly, and the two of the packed arrays).
 
+*Status:* partly repaired at `ed4c1ed37`, confirmed by running. Every planted fault is noticed except a rebuild trigger that ignores deleted slots.
+
 **Q396. High once used, confirmed by running. `s1_rc_drop` of the Windows runtime module never frees a block that another allocator made, so every tuple leaks.** `zed/prelude/rt_exports_win/rt_exp_win_kernel32.zed:255-268`.
 Compiled code allocates tuples with `s1_box_alloc`. This module does not define that function, so it comes from `rt_shim.c`, and its blocks do not carry the marker `WIN_HDR_MAGIC`. At count 1 `s1_rc_drop` compares the marker, finds another value and returns 0 without freeing. The function also never releases the values held inside a block, which the C function does.
 *Failure:* the module linked in place of the eight C functions with the same names, `s1_win_utf8_to_utf16le_buf` on 2,000,000 characters: resident memory grows by 106,000 KiB each time (the function itself makes one tuple for each character). With the C `s1_rc_drop` in the same program: 0 KiB. The shipped test does not notice it because the compiler gives the functions of an imported module a prefix (`rt__exp__win__kernel32$s1_rc_drop`), so compiled code in the test program keeps calling the C ones.
@@ -23885,11 +24789,15 @@ Compiled code allocates tuples with `s1_box_alloc`. This module does not define 
 
 *Status at `eefb76c27`:* repaired, by reading: one 32-byte header for all allocating functions, children are released through a work list, an unknown header ends the program with code 134. Not run on Windows. The new Zed test does not touch the module (T373). By reading, still different from `rt_shim.c`: `s1_box_clone` and `s1_box_set` on a pair copy the kind of the block, but `win_box_slot_is_rc` answers false for this kind, so the children get no additional count.
 
+*Status:* repaired at `eefb76c27`, by reading.
+
 **Q397. Medium, confirmed by running. The unwind record of the ARM64 image is wrong.** `zed/prelude/rt_exports_win/rt_exp_win_pe_image.zed:188` (`1048584`, that is 0x00100008).
 The value sets bit 20 (X, "exception handler present") where bit 21 (E, "one epilogue described in the header") was meant, and leaves the number of code words at 0. By the Microsoft description of ARM64 exception handling, a header with epilogue count 0 and code words 0 is followed by an extension word, so the next word is not read as unwind codes, and a handler address is expected after it.
 *Failure:* `llvm-readobj --unwind` prints `ExceptionData: Yes`, `ByteCodeLength: 0`, an empty prologue and `ExceptionHandler Routine: 0x140000000`. Right, with the bytes `08 00 60 08 E1 81 E4 E3`: `ExceptionData: No`, `EpiloguePacked: Yes`, prologue `mov fp, sp; stp x29, x30, [sp, #-16]!; end`, epilogue `ldp x29, x30, [sp], #16; end`. An exception or a stack trace through this function goes wrong on Windows (the effect on Windows is inferred from the description, not run).
 *Reach:* only the ARM64 test image.
 *Fix:* write 0x08600008 followed by the bytes `E1 81 E4 E3`, or use the packed form in `.pdata`. Let the script compare the decoded record.
+
+*Status:* repaired at `ed4c1ed37`, confirmed by running. The bytes are 08 00 60 08 E1 81 E4 E3; the old value planted again is noticed.
 
 **Q398. Medium, confirmed by running. The Windows module reads 32-bit results as 64-bit numbers, so a failed system call can count as success.** `zed/prelude/rt_exports_win/rt_exp_win_kernel32.zed:292`, `:309`, `:325`, `:348-349`, `:359`, `:363`, `:378`, `:396`, `:432-434`.
 `BOOL` and `DWORD` are 32 bits wide. Microsoft documents for x64: "The state of unused bits in the value returned in RAX or XMM0 is undefined." The foreign functions are declared with the result type `int` (64 bits) and compared with 0.
@@ -23933,102 +24841,140 @@ The result word is an `int` that holds the bit pattern as an unsigned number. Fo
 *Reach:* tests only, and only in a repaired copy (Q321).
 *Fix:* return the bits as a signed 64-bit number.
 
+*Status:* repaired at `3729a06dd`, confirmed by running. Sibling copies are Q502.
+
 **Q405. Medium, confirmed by running. The Zed ZSet and `any` functions do not take a reference to the objects they store, and compare string keys by address.** `zed/prelude/rt_exports_s1_num/s1_num_ad_zset_abi.zed:421-430` (`s1_zset_insert`), `:371-418` (`s1_zset_add`, copies keys with `__rt_memcpy` at `:413`), `:351-368` (`s1_zset_weight`), `zed/prelude/rt_exports_s1_num/s1_num_bytes_any_abi.zed:142-147` (`s1_any_push`); C counterparts `zed/selfhost/stage1_driver/rt_shim.c:18725`, `:18754`, `:18511`. *Failure:* (1) insert the string `"ab"` with weight 1, then an equal string `"ab"` that lies at another address with weight 1: the Zed version returns a ZSet with 2 keys, the C version one key with weight 2. (2) After the insert the reference count of the key is still 1; when the caller drops its own reference, the ZSet holds a freed address. The C version raises the count. (3) `s1_any_push(0, obj)` leaves the count of `obj` at 1; dropping the array frees `obj` although the caller still owns it. *Fix:* call `rtk_rc_dup` for each live key or element that is stored (in the insert, in the merge copy, and in the first push), drop them when the set is freed, and order keys with the same comparison as the C function (content for strings, value for boxed integers), not with `<` on the raw word. *Reach:* only the test of `62a020491` and `scripts/test_zero_c_shim_s1_num_prog_hw.py` use the three modules of `zed/prelude/rt_exports_s1_num` at that commit; the fault takes effect when they replace the C functions, which is their purpose.
 
+*Status:* mostly repaired at `ba91e0ee9`, confirmed by running. Equal texts and equal big integers are one key, `s1_any_push` takes a reference. Pairs, boxes and lists as keys are still compared by address (Q509, Q513). Whether a word is an object is still guessed from its value.
 
 **Q406. Medium, confirmed by running. `s1_any_set` on an empty value builds a ZSet where the C function builds a map.** `zed/prelude/rt_exports_s1_num/s1_num_bytes_any_abi.zed:149-150`; C: `zed/selfhost/stage1_driver/rt_shim.c:18530`. *Failure:* `z = any_set(0, 5, 42)`, then `any_set(z, 5, 1)`, then index 5: Zed gives 43 (weights are added), C gives 1 (value replaced). `any_set(0, 5, 0)` gives an empty value of length 0 without an error; C gives a map with one entry. The test of `62a020491` expects the ZSet result as correct. Two smaller differences in the same module: `s1_any_len` of a box with three slots is 3, in C 0 (`:113`, C `:20049`); `s1_any_set` on an array with an index out of range returns error -5, in C an empty array. *Fix:* build the same map object as the C function for `ptr == 0`, or refuse with an error until maps exist; correct the test's expected values; use the C function as the reference in the test. *Reach:* only the test of `62a020491` and `scripts/test_zero_c_shim_s1_num_prog_hw.py` use the three modules of `zed/prelude/rt_exports_s1_num` at that commit; the fault takes effect when they replace the C functions, which is their purpose.
 
+*Status:* repaired at `ba91e0ee9`, confirmed by running (a map is built, the second set replaces the value, 0 can be stored).
 
 **Q407. Medium, confirmed by running. The complex and Hurwitz functions overflow, underflow or lose NaN and the sign of zero where the C functions give the right result.** `zed/prelude/rt_exports_s1_num/s1_num_bigint_alg_abi.zed:310-315` (`ba_sqrt`), `:364-380` (`s1_alg_abs`), `:426-452` (`s1_alg_unary`), `:455-482` (`s1_alg_binary`); C: `zed/selfhost/stage1_driver/rt_shim.c:20322`, `:20430`, `:20508`. *Failure* (Zed result, then C result): inverse of 1e200: 0, 1e-200; inverse of 1e-200: (inf, NaN), 1e200; 1e200/1e200: 0, 1; 1e-200/1e-200: NaN, 1; square root of 1.5e308: inf, 1.22474e154; square root of 2: last bit wrong (bits end in 684, 685); square root of (-4, -0.0): +2i, -2i; square root of infinity: (NaN, NaN), (inf, 0); absolute value of (NaN, NaN): 0, NaN; absolute value of (inf, 1): NaN, inf; inverse of 0 and division by 0: error -8, NaN. Operations 2 and 5 of the unary function (exponential, logarithm) and 3 and 4 of the binary function (powers) return error -12, in C they compute a result. *Fix:* divide by the norm twice instead of forming `1/(n*n)` (or scale by a power of two first), use the hardware square root primitive, test NaN and infinity before the scaling loop, read the sign bit of the imaginary part instead of `im < 0.0`, and add the missing operations or list them as missing in the module header, which calls these functions exports of the C names. *Reach:* only the test of `62a020491` and `scripts/test_zero_c_shim_s1_num_prog_hw.py` use the three modules of `zed/prelude/rt_exports_s1_num` at that commit; the fault takes effect when they replace the C functions, which is their purpose.
 
+*Status:* partly repaired at `ba91e0ee9`, confirmed by running 529 pairs of arguments against C. Overflow, underflow and NaN are right. Open: the square root of (1, -0.0) gives the imaginary part +0.0, C -0.0 (`alg_csqrt_store`, `s1_num_alg_math.zed:260`: `0.0 - v` is +0.0 for v = 0; use `-v` or set the sign bit); the inverse of (1, 0.0) gives +0.0, C -0.0; exponential and power for large angles are wrong (Q512).
 
 **Q408. Medium, confirmed by running. Long decimal conversion silently drops the leading digits.** `zed/prelude/rt_exports_s1_num/s1_num_bigint_alg_abi.zed:287` (`while ml > 0 && step < 4096`); C: `zed/selfhost/stage1_driver/rt_shim.c:13559`. *Failure:* `s1_int_to_dec_bi(2^14000)` returns 4096 digits that start with `523`; the right result has 4215 digits and starts with `262990`. No error is reported. The conversion also divides the whole number by 10 for each digit. *Fix:* use `tot` (the size of the digit buffer) as the limit, return an error if `ml > 0` after the loop, and divide by 10^9 per step. *Reach:* only the test of `62a020491` and `scripts/test_zero_c_shim_s1_num_prog_hw.py` use the three modules of `zed/prelude/rt_exports_s1_num` at that commit; the fault takes effect when they replace the C functions, which is their purpose.
 
+*Status:* repaired at `ba91e0ee9`, confirmed by running (2^14000 gives 4,215 digits; a planted old limit is noticed).
 
 **Q409. Medium, confirmed by running. The limit on shifts refuses legal shifts, also for the value 0.** `zed/prelude/rt_exports_s1_num/s1_num_bigint_alg_abi.zed:226-230`; C: `zed/selfhost/stage1_driver/rt_shim.c:11196`, `:11259`. *Failure:* `shl(1, 70000)` returns error -11; C gives the number with 21073 digits. `shl(0, 70000)` and `shr(0, -2^63)` return error -11; C gives 0. The test of `62a020491` expects the first error as correct. *Fix:* test `sa == 0` before the two range checks and let the allocation fail instead of a fixed limit of 65536; correct the test. *Reach:* only the test of `62a020491` and `scripts/test_zero_c_shim_s1_num_prog_hw.py` use the three modules of `zed/prelude/rt_exports_s1_num` at that commit; the fault takes effect when they replace the C functions, which is their purpose.
 
+*Status:* repaired at `ba91e0ee9`, confirmed by running.
 
 **Q410. Medium, confirmed by running. The derivative functions never call the function they are given.** `zed/prelude/rt_exports_s1_num/s1_num_ad_zset_abi.zed:78-127` (`az_ad_eval`), used by `:130-164`, `:214-285`; C: `zed/selfhost/stage1_driver/rt_shim.c:20635`. The Zed version reads the code word of the closure as a number from 1 to 4 and evaluates one of four built-in polynomials. A real closure has a code address there. *Failure:* `s1_ad_deriv_f64` of a closure with any other code word returns 0.0 without an error; C calls the function and returns its derivative. The test only uses closures with the numbers 1 to 4, so it checks the four polynomials and not differentiation of a user function. *Fix:* call the closure through the kernel's indirect call primitive; until that exists, return an error for an unknown code word and say in the header that only four test polynomials are supported. *Reach:* only the test of `62a020491` and `scripts/test_zero_c_shim_s1_num_prog_hw.py` use the three modules of `zed/prelude/rt_exports_s1_num` at that commit; the fault takes effect when they replace the C functions, which is their purpose.
 
+*Status:* partly repaired at `ba91e0ee9`, confirmed by running: an unknown function now gives NaN or error -13 and the header states the limit; a real closure still cannot be differentiated.
 
 **Q411. Low, confirmed by running. Rational helpers give wrong results for large operands.** `zed/prelude/rt_exports_s1_num/s1_num_bytes_any_abi.zed:167-172` (`s1_rat_gcd`, at most 256 steps), `:234-236` (`s1_rat_to_f64`). *Failure:* the greatest common divisor of the Fibonacci numbers 401 and 402 is returned as 2353412818241252672952597492098, right is 1. 9007199254740993/9007199254740995 as `f64` gives bits ending in 404; the C function (`zed/selfhost/stage1_driver/rt_shim.c:21846`) gives the correctly rounded value ending in 406. The overflow of numerator, denominator, `s1_cd_mul_i64` lanes (`s1_num_bigint_alg_abi.zed:333-339`) and ZSet weights (`s1_num_ad_zset_abi.zed:402`: 2^63-1 plus 2^63-1 gives -2) past 64 bits is the fault of Q340 in further functions. *Fix:* loop until `y == 0` (Euclid's algorithm always ends), and divide exactly in integers with 55 quotient bits before the conversion to `f64`. *Reach:* only the test of `62a020491` and `scripts/test_zero_c_shim_s1_num_prog_hw.py` use the three modules of `zed/prelude/rt_exports_s1_num` at that commit; the fault takes effect when they replace the C functions, which is their purpose.
 
+*Status:* repaired at `ba91e0ee9`, confirmed by running (eight large fractions agree with exact arithmetic, 9007199254740993/9007199254740995 ends in 406; the greatest common divisor of neighboring Fibonacci numbers is 1). The test does not cover it.
 
 **Q412. Medium, confirmed by running (symbol table) and by reading (effect). The module defines `s1_const_cache_get` and `s1_const_cache_put` with other parameters than the calls the compiler inserts.** `zed/prelude/rt_exports_s1_num/s1_num_bytes_any_abi.zed:78`, `:87`; C: `zed/selfhost/stage1_driver/rt_shim.c:2027`, `:2034`. The compiler itself emits calls of these two names with one argument (slot) and two arguments (slot, value) for constant lists and strings. The Zed functions take the memory as an extra first argument. *Failure:* in the object file of `s1_num_bytes_any_abi.zed` the names are both defined and called by compiler-made code, and the objects of the other two modules reference them as well. In a link without the C runtime the call `s1_const_cache_get(slot)` therefore binds to the Zed function, which takes the slot number as its memory argument. The hardware script does not notice, since it links with `-z muldefs`, lists these names as allowed, and its program calls only functions without constants. The Zed cache also has only 128 slots and returns an error above that; the C cache grows. *Fix:* rename the Zed functions (for example `rtk_const_cache_get`) and export the C names only from a wrapper with the C parameter list; let the cache grow. *Reach:* only the test of `62a020491` and `scripts/test_zero_c_shim_s1_num_prog_hw.py` use the three modules of `zed/prelude/rt_exports_s1_num` at that commit; the fault takes effect when they replace the C functions, which is their purpose.
 
+*Status:* repaired at `ba91e0ee9`, confirmed by the symbol table: the object no longer defines `s1_const_cache_get` and `s1_const_cache_put`, and the cache grows. The other functions of the folder with the same problem are Q491.
 
 **Q413. Low, confirmed by reading. The tag for boxed integers in this module differs from the C runtime's tag.** `zed/prelude/rt_exports_s1_num/s1_num_bigint_alg_abi.zed:12` has 6504680287887163392 = 0x5A45444231000000; `zed/selfhost/stage1_driver/rt_shim.c:1058` has 0x5A45444249000000, which compiled code also tests. *Failure:* a boxed integer made by compiled code is taken by the Zed functions as an ordinary 64-bit number, and the reverse. *Fix:* use the one constant of the runtime ABI in both places and add a test that compares them. *Reach:* only the test of `62a020491` and `scripts/test_zero_c_shim_s1_num_prog_hw.py` use the three modules of `zed/prelude/rt_exports_s1_num` at that commit; the fault takes effect when they replace the C functions, which is their purpose.
 
+*Status:* repaired at `ba91e0ee9`, confirmed by running; a planted wrong mark is noticed.
 
 **Q414. Medium, confirmed by reading. The new terminal module cannot run an interactive session: all input must be known before it starts, and all output is returned at the end.** `zed/selfhost/zedc_full/repl_tty_pure.zed:201-204` (`pure_tty_read_byte`), `:420-458` (`run_repl_tty_pure_session`), header `:1-3`. The input is a list `input_bytes` in the state, the output a list in the session. No function reads from or writes to a terminal, and no caller connects the lists to one. The header says that the module eliminates `mcp_tty_bridge.c`, and the message of `0c793fda5` calls it a cutover. *Failure:* a user types `1+1` and Enter; no function in the module can receive these keys or show the `2` before the session ends. *Fix:* give the loop a record of functions (read a byte with a time limit, write, enter and leave raw mode, window size), let the script version supply lists and the real version supply the system calls of `rt_os`; until then say in the header that it is a model for tests. This is the fault of Q196 one level higher. *Reach:* no program imports `repl_tty_pure`; `zedi` and `zedsh` use `zed/selfhost/zedc_full/repl_tty.zed`. The fault takes effect when the module replaces it, which is its purpose.
 
+*Status:* open at `ba91e0ee9`, by reading. The message of `ba91e0ee9` names the entry, but `ba91e0ee9` changes neither `zed/selfhost/zedc_full/repl_tty_pure.zed` nor `repl_tty_pure_os_raw.zed` nor `zed/selfhost/rt_os/os_tty_raw.zed`; their last change is older than the entries.
 
 **Q415. Low, confirmed by running for the restored values, by reading for the call. Leaving raw mode without having entered it replaces the terminal settings by zeros.** `zed/selfhost/zedc_full/repl_tty_pure.zed:195-198` (`pure_tty_leave_raw`), `zed/selfhost/zedc_full/repl_tty_pure_os_raw.zed:322-324` and `:350-354`, and the same lines in `zed/prelude/rt_os/os_tty_raw.zed`. `tty_leave_raw` returns `saved_termios` also when raw mode was never active, and this value is still the empty record. The C function `s1_tty_leave_raw` does nothing in this case. *Failure:* new session for a terminal with `c_lflag` 35387 and `c_iflag` 1280, then `tty_atexit_restore`: the returned settings have `c_lflag` 0, `c_iflag` 0 and console mode 0, and `pure_tty_leave_raw` stores them as the current settings. Right: no change. A caller that writes them to the terminal turns off echo, line input and Ctrl-C. After a preceding `tty_enter_raw` the values are right. *Fix:* return `#none` for the settings when `raw_active` is false, and let the caller keep its settings. *Reach:* no program imports `repl_tty_pure`; `zedi` and `zedsh` use `zed/selfhost/zedc_full/repl_tty.zed`. The fault takes effect when the module replaces it, which is its purpose.
 
+*Status:* open at `ba91e0ee9`, by reading. The message of `ba91e0ee9` names the entry, but `ba91e0ee9` changes neither `zed/selfhost/zedc_full/repl_tty_pure.zed` nor `repl_tty_pure_os_raw.zed` nor `zed/selfhost/rt_os/os_tty_raw.zed`; their last change is older than the entries.
 
 **Q416. Low, confirmed by reading. A single Escape key is not recognized in the new loop.** `zed/selfhost/zedc_full/repl_tty_pure.zed:201-204` and the loop from `:420`. `repl_tty.zed` reads with a time limit and treats the result -2 (nothing arrived within the limit) as the end of a pending Escape. The new version has no such result; it also masks every value with 255, so a -2 in the input list becomes the byte 254. *Failure:* the user presses Escape, waits, then presses `a`: the shipped loop sees Escape and `a`, the new one the combination Alt-a. *Fix:* keep -2 as its own case (`#timeout`) in `pure_tty_read_byte` and use it as in `run_repl_tty_loop`. *Reach:* no program imports `repl_tty_pure`; `zedi` and `zedsh` use `zed/selfhost/zedc_full/repl_tty.zed`. The fault takes effect when the module replaces it, which is its purpose.
 
+*Status:* open at `ba91e0ee9`, by reading. The message of `ba91e0ee9` names the entry, but `ba91e0ee9` changes neither `zed/selfhost/zedc_full/repl_tty_pure.zed` nor `repl_tty_pure_os_raw.zed` nor `zed/selfhost/rt_os/os_tty_raw.zed`; their last change is older than the entries.
 
 **Q417. Medium, confirmed by reading. The adapter for the MCP menu returns the same key for ever and discards all output.** `zed/selfhost/zedc_full/repl_tty_pure.zed:290-301` (`pure_mcp_tty_adapter_for_session`). `read_byte` always returns the parameter `key_byte`, `write_stderr` is `_s -> ()`, `enter_raw` only returns whether there is a terminal, and `leave_raw` does nothing. Its comment says that it replaces the adapter of `os_fs`. *Failure:* with a terminal and `key_byte` = 106 (`j`, down) the menu never gets another key and never shows a line, so it cannot end by a choice of the user. The test of `0c793fda5` calls the menu only with a session without a terminal, where no key is read. *Fix:* build the adapter from the functions proposed in Q414, and test the menu with a list of several keys and a check of the text written. *Reach:* no program imports `repl_tty_pure`; `zedi` and `zedsh` use `zed/selfhost/zedc_full/repl_tty.zed`. The fault takes effect when the module replaces it, which is its purpose.
 
+*Status:* open at `ba91e0ee9`, by reading. The message of `ba91e0ee9` names the entry, but `ba91e0ee9` changes neither `zed/selfhost/zedc_full/repl_tty_pure.zed` nor `repl_tty_pure_os_raw.zed` nor `zed/selfhost/rt_os/os_tty_raw.zed`; their last change is older than the entries.
 
 **Q418. Low, confirmed by comparing the files. `0c793fda5` adds a second copy of the terminal module and a third copy of the read-eval-print logic.** `zed/selfhost/zedc_full/repl_tty_pure_os_raw.zed` equals `zed/prelude/rt_os/os_tty_raw.zed` except for two added header lines, and nothing checks that they stay equal. The faults Q195 (keys lost by the decoder) and Q196 therefore exist twice. `run_repl_session_pure` (`zed/selfhost/zedc_full/repl_tty_pure.zed:364`) and `pure_apply_key` (`:320`) repeat the logic of `repl_tty.zed`, including point 3 of D18 (piped input loses the results before an error). *Failure:* a correction of the decoder in `os_tty_raw.zed` does not reach the editor. *Fix:* import `rt_os.os_tty_raw` (add the package to the manifest) and share the key and session functions with `repl_tty.zed`; if the copy must stay, add a check to CI that compares the two files.
 
+*Status:* open at `ba91e0ee9`, by reading. The message of `ba91e0ee9` names the entry, but `ba91e0ee9` changes neither `zed/selfhost/zedc_full/repl_tty_pure.zed` nor `repl_tty_pure_os_raw.zed` nor `zed/selfhost/rt_os/os_tty_raw.zed`; their last change is older than the entries.
 
 **Q419. Low, confirmed by running. The xz decoder does not enforce the dictionary size that the block declares.** `zed/selfhost/rt/codec_archive/xz.zed:182` (`parse_block_header`) reads the property byte of the LZMA2 filter and checks only its range. The size is never passed to the LZMA2 decoder, so a match may reach back further than the declared dictionary.
 *Failure:* a block that declares a dictionary of 4,096 bytes and contains matches at distance 6,000. The decoder returns 12,000 bytes. The system tool `xz -dc` answers "Compressed data is corrupt", which is right by the format: a decoder may allocate only the declared size. The same bytes therefore have two meanings, depending on the program that reads them.
 *Reach:* `zed/selfhost/rt/vfs/archive_bridge.zed`, the archive layer of the virtual file system, and the codec tests. A text search finds no compiler or tool program that imports that layer, only tests.
 *Fix:* turn the property into a size in `parse_block_header`, pass it to `lzma2_decode`, and return `#corruptData` when a distance is larger than the smaller of that size and the bytes since the last dictionary reset.
 
+*Status:* open at `ba91e0ee9`, by reading. The message of `ba91e0ee9` names the entry, but `xz.zed`, `lzma2.zed` and `bzip2.zed` in `zed/selfhost/rt/codec_archive/` are the same as at `400bf8a64`.
+
 **Q420. Low, confirmed by running. The LZMA2 decoder accepts a compressed chunk without properties after an uncompressed chunk that reset the dictionary.** `zed/selfhost/rt/codec_archive/lzma2.zed:75-88` (`decode_uncomp`). For control byte 0x01 the decoder keeps `has_props` true from an earlier chunk.
 *Failure:* chunks with control bytes 0xE0, 0x01 (12 bytes `hello world\n`) and 0xA0. The decoder returns 540 bytes. `xz -dc` stops with "Compressed data is corrupt" after 276 bytes. liblzma requires new properties after every dictionary reset.
 *Reach:* `zed/selfhost/rt/vfs/archive_bridge.zed`, the archive layer of the virtual file system, and the codec tests. A text search finds no compiler or tool program that imports that layer, only tests.
 *Fix:* set `has_props` to false in the 0x01 case.
+
+*Status:* open at `ba91e0ee9`, by reading. The message of `ba91e0ee9` names the entry, but `xz.zed`, `lzma2.zed` and `bzip2.zed` in `zed/selfhost/rt/codec_archive/` are the same as at `400bf8a64`.
 
 **Q421. Low, confirmed by running. The bzip2 decoder accepts a block that contains no data, and a test requires this.** `zed/selfhost/rt/codec_archive/bzip2.zed:241` (`inverse_bwt_and_rle1`) returns an empty result with checksum 0 for a block of zero symbols. `zed/selfhost/rt/codec_archive/tests/bzip2_tests.zed` (`ok_empty_blk`) asserts it.
 *Failure:* a file with one block that holds only the end-of-block symbol. The decoder returns zero bytes without an error. `bzip2 -dc` answers "Data integrity error", because the start pointer 0 is not smaller than the block length 0.
 *Reach:* `zed/selfhost/rt/vfs/archive_bridge.zed`, the archive layer of the virtual file system, and the codec tests. A text search finds no compiler or tool program that imports that layer, only tests.
 *Fix:* return `#corruptData` when the block length is 0, and change the test to expect the refusal. An empty input is encoded as a stream with no block at all, which stays valid.
 
+*Status:* open at `ba91e0ee9`, by reading. The message of `ba91e0ee9` names the entry, but `xz.zed`, `lzma2.zed` and `bzip2.zed` in `zed/selfhost/rt/codec_archive/` are the same as at `400bf8a64`.
+
 **Q422. Low, confirmed by running. The bzip2 decoder refuses a valid file that is followed by other bytes.** `zed/selfhost/rt/codec_archive/bzip2.zed:348` and `:419` treat everything after the first stream as another stream.
 *Failure:* a valid `.bz2` file followed by ten zero bytes gives `#truncated`; followed by ordinary text it gives `#corruptData`. `bzip2 -dc` writes the data, prints "trailing garbage after EOF ignored" and exits with 0. Files padded with zero bytes come from tapes and block devices. 36 of 750 randomly damaged files differed from the system tool, all for this reason. The same question for gzip is entry Q320.
 *Reach:* `zed/selfhost/rt/vfs/archive_bridge.zed`, the archive layer of the virtual file system, and the codec tests. A text search finds no compiler or tool program that imports that layer, only tests.
 *Fix:* after a complete stream, stop without an error when the next bytes are not `BZh` followed by a digit from 1 to 9, or state in the function comment that the refusal is intended.
+
+*Status:* open at `ba91e0ee9`, by reading. The message of `ba91e0ee9` names the entry, but `xz.zed`, `lzma2.zed` and `bzip2.zed` in `zed/selfhost/rt/codec_archive/` are the same as at `400bf8a64`.
 
 **Q423. Medium, confirmed by running; High as soon as a program uses the allocator, today only the proof modules contain it. WebAssembly without C runtime: the emitted allocator hands out freed blocks that are too small, so a program overwrites its neighbor's memory.** `zed/prelude/rt_exports_wasi/rt_exp_wasi_wasm_emit.zed:193-225` (`body_heap_alloc`) and `:237-256` (`body_rc_drop`), commit `a86540425`.
 A freed block goes into one of two lists: total size up to 64 bytes (head at address 1024) or up to 256 bytes (head at 1028). A new block gets only its own size rounded up to 16, not the largest size of its list. When a block is taken from the list again, its size is not compared with the size wanted. The Zed model in `zed/prelude/rt_exports_wasi/rt_exp_wasi_p1.zed:184` (`wasi_alloc`) rounds up to the size of the class, so the native test cannot see the fault.
 *Failure:* in the emitted module, `a = s1_heap_alloc(8)` gives 65552, `b = s1_heap_alloc(8)` gives 65584, then `s1_rc_drop(a)` and `c = s1_heap_alloc(48)` gives 65552 again. Writing the 48 bytes of `c` (up to 65600) overwrites the header of `b` (from 65568) and its data. Right: `c` gets a block of at least 48 bytes, or a freed block only when it is large enough.
 *Fix:* round the size of a new block up to the largest size of its list (64 or 256), as the model does, and add a live test that frees a small block, asks for a larger one of the same list and checks the neighbor.
 
+*Status:* repaired at `ba91e0ee9`, confirmed by running (20,000 random allocations and releases, no overlap); the added check does not notice the fault (T409).
+
 **Q424. Medium, confirmed by running; reached by the four proof modules, not by compiled programs. WebAssembly without C runtime: long command line arguments overwrite the program's text and the allocator's lists.** `zed/prelude/rt_exports_wasi/rt_exp_wasi_wasm_emit.zed:293-297` (`body_argv_buf_size`), commit `a86540425`.
 `s1_argv_buf_size` calls `args_get(256, 512)` without comparing the number and total length of the arguments with the room there. The text begins at 512, the list heads of the allocator lie at 1024 and 1028, the constant texts at 4096.
 *Failure:* the "ok" module, started with one argument of 4,000 letters "A", prints 20 letters "A" instead of `WASI_P1_ZERO_SHIM_OK` and ends with 0. With 600 bytes of arguments the list heads are overwritten and the next `s1_heap_alloc(8)` stops with "memory access out of bounds". Right: the arguments do not change other data.
 *Fix:* read the sizes first (`args_sizes_get`), allocate a block of that size, and only then call `args_get`.
+
+*Status:* open at `ba91e0ee9`, confirmed by running: an argument of 4,000 letters prints 21 times "A" instead of the text; after an argument of 600 letters the next allocation stops with "memory access out of bounds".
 
 **Q425. Low, confirmed by running for the first two points, by reading for the others. WebAssembly without C runtime: further differences between the emitted module and the model that its tests check.** `zed/prelude/rt_exports_wasi/rt_exp_wasi_wasm_emit.zed`, commit `a86540425`.
 1. `s1_heap_alloc(-1)` returns the address 65616 and the next block begins at 65632, so the caller gets a block without any room. Right: 0. 2. `s1_stdout_write(4096, 20)` calls `fd_write` once; if the host takes 5 bytes, 15 are lost. Right: repeat until all is written. 3. `s1_rc_dup` and `s1_rc_drop` do not look at the mark in the block header, so a wrong address is accepted. 4. Blocks above 256 bytes are never used again after they are freed. 5. The largest memory is 256 pages, in the model up to 65,536. 6. The module exports `s1_argv_buf_size` but no `s1_argv`, so a program cannot read an argument.
 *Failure:* see the inputs in points 1 and 2.
 *Fix:* refuse sizes below 0, repeat short writes, check the mark, keep a list for large blocks and export `s1_argv`.
 
+*Status:* open at `ba91e0ee9`, points 1, 2, 3, 4 and 6 confirmed by running, point 5 by reading. In addition `s1_heap_alloc(-40)` moves the end of the heap 16 bytes back, so the next blocks overlap.
+
 **Q426. Medium, confirmed by running and reading. The WASI proof of `a86540425` shows that four hand-written modules run, not that a compiled Zed program runs without a C runtime.** `zed/prelude/rt_exports_wasi/rt_exp_wasi_wasm_emit.zed`, `zed/prelude/rt_exports_wasi/rt_exp_wasi_p1.zed:371-411`, `scripts/test_zero_c_shim_wasi_wasm_proof.py`.
 The modules are lists of bytes written by hand. Nothing in them comes from the compiler's WebAssembly output or from the module `rt_exp_wasi_p1.zed`. The 14 functions of that module marked `@export_c("s1_...")` take and return the record `WasiRt`, a model with an array of blocks, so a compiled program that calls `s1_heap_alloc(n)` cannot use them (the class of Q337 and E454). No file outside the folder imports it. The four modules (1,241, 1,183, 1,181 and 1,213 bytes) are valid and do what the script expects: results 0, 42, 86 and 0.
 *Failure:* linking a compiled program with these functions passes a number where a record is expected. Right: same parameters and results as the C functions.
 *Fix:* compile a real Zed program for `wasm32-wasi`, link it with the runtime written in Zed, and run that; until then describe the modules as a demonstration.
+
+*Status:* open at `ba91e0ee9`, by reading.
 
 **Q427. Low, confirmed by running; used only in tests. The WebAssembly checker written in Zed accepts modules that a real engine refuses.** `zed/prelude/rt_exports_wasi/rt_exp_wasi_validator.zed` (`validate_wasi_p1_wasm`), commit `a86540425`.
 Flipping the lowest bit of each of the 1,241 bytes of the "ok" module, one at a time, gives 430 modules that `WebAssembly.validate` refuses and the checker accepts: 378 with the change in the code, 17 in the globals, 13 in the exports, 11 in the function list, 5 in the data, 4 in the types, 2 in the memory. 207 are refused by the checker only; that is allowed for a checker of one fixed form.
 *Failure:* a function body with a wrong instruction is reported as valid. Right: refused, or the name and comment say that only the outer form is checked.
 *Fix:* state the limits in the comment and rely on `wasm-validate`, which the script runs as well.
 
+*Status:* open at `ba91e0ee9`, by reading (`rt_exp_wasi_validator.zed` not changed).
+
 **Q428. Medium, confirmed by running. No function of the Zed replacement for the packed-array header can be called where the C function was called, and the script reports "38/38" because it compares names only.** `zed/prelude/rt_exports_s1_ecs/s1_ecs_v091_abi.zed:241` (`s1_arr_f32_new`) and the other exported functions of that folder; `scripts/test_zero_c_shim_ecs_v091_hw.py:399-523`, commit `93e28a87a`.
 Each function has an additional first parameter `mem: RtkMem` and returns a record with memory, value and error. The header `rt_shim_ecs_v091.h` declares plain numbers and pointers. The script compares the output of `nm` with the names of the header. The same class is known from Q337 and E454.
 *Failure:* a C program that calls `s1_arr_f32_new(4)`, `s1_arr_f32_push_bits`, `s1_arr_f32_get_bits` and `s1_arr_f32_backing_bytes` prints `pushed`, `3f800000`, `16` with the C runtime; linked with the Zed archive it ends with a segmentation fault at the first call. Right: the same output.
 *Fix:* add exported functions with exactly the parameters and results of the header around the present ones, and let the script link and run a caller compiled from the header.
 
+*Status:* repaired at `ba91e0ee9` for the parameters and results, confirmed by running a C caller; the script that proves it cannot finish with the sources of the repository (T408, S486).
+
 **Q429. Low, confirmed by reading. Four differences between the Zed functions of `93e28a87a` and the C header they replace, or faults copied from it.** Folder `zed/prelude/rt_exports_s1_ecs/`.
 1. When no memory is left while a shared array is copied, `s1_arr_f32_set_bits` (`s1_ecs_v091_abi.zed:336-370`), `s1_arr_f32_push_bits` (`:378-430`) and `unb_cow_mut` (`s1_ecs_v091_unboxed.zed:190-240`) return an error without releasing the array they own; in all other error cases they release it. 2. The unboxed functions copy and drop fields as plain numbers; the C functions also count references of large integers (`g_s1_bigint_active`), so arrays with integers above 64 bits lose or keep objects as soon as this code serves such a program. 3. `s1_arr_put_slot` (`s1_ecs_v091_aux.zed:206`) keeps the fault of C70 for an array that got a second owner after the take. 4. `s1_ecs_handle_gen` (`s1_ecs_v091_gen_dense.zed:108`) removes bit 63, so a handle with that bit set is accepted as the handle without it.
 *Failure:* for point 4, `s1_ecs_handle_gen(-9223372036854775803)` gives the same generation as for 5. Right: the handle is refused.
 *Fix:* release the array on these two error paths; handle large integers or refuse them; compare the full upper half of the handle.
+
+*Status:* partly repaired at `ba91e0ee9`, confirmed by running. Points 1 and 4 are repaired. Point 2 is repaired only in the `rtk_` functions, the C-callable ones lose the reference. Point 3 is replaced by another fault (Q514, Q517).
 
 **Q430. Low, confirmed by running. A child process can get more write permission than was asked for.** `zed/selfhost/rt/port_cap.zed:380-390` (`narrow_write_path_list`, `2897c535f`)
 
@@ -24059,12 +25005,16 @@ The code is unchanged at `69c9783ca`. *Reach:* tests only today; the module is m
 
 *Status:* repaired by `58ac3c3eb`. `pack_int_stream` and `dense_slice` now cut the low part to 64 bits before it is stored. A list-built array and a pushed array with widths 33 and 7 are equal, and the bit counts are right (31 and 70), with the compiler of `69c9783ca`. The new test notices when the repair in `pack_int_stream` is undone. The other modules that pack bits (`rtke_packed_dense_raw.zed`, `s1_ecs_v091_gen_dense.zed`, `rt_exp_map_set_dense.zed`) mask already, by reading.
 
+*Status:* repaired at `0ad10985e`, confirmed by running with a driver at the boundaries.
+
 **Q436. Low, confirmed by running. The dense array still needs about eight times the promised memory when its words are large.** `zed/prelude/rt_core/rt_packed_dense.zed`, header comment and field `words: [int]`, new form with `ac171e5c4`. The header promises flat 64-bit words with 1x memory and says that `int` is a signed 64-bit number. `int` is unbounded, and a word of 2^62 or more is stored as a separate object.
 *Failure:* 1,000,000 elements of width 32 are 500,000 words, or 4 MB. With the values 1 or 2147483647 the program peaks at 13 MB; with the value 4294967295 it peaks at 43.5 MB. `dense_byte_len` and `dense_compression_ratio` report the promised size in all cases.
 *Reach:* tests only.
 *Fix:* store words of at most 62 bits, or 32-bit halves, or use `Bytes` with an in-place update. Correct the sentence about `int` in the header.
 
 *Status:* still open at `58ac3c3eb`; the header sentence "int is a signed 64-bit number" (`rt_packed_dense.zed:3-4`) and the field `words: [int]` are unchanged.
+
+*Status:* repaired at `0ad10985e`, confirmed by running with a driver at the boundaries; widths 1 to 63 and peak memory were not measured.
 
 **Q437. Low, confirmed by running against MPFR 6.2.2. Three groups of results in the pure-Zed math functions are still not correctly rounded (rest of Q312 and Q313).** `zed/prelude/rt_core/rt_f64_elem_dd.zed:374` (`log1p`), `zed/prelude/rt_core/rt_f64_elem.zed:243` (`rt_f64_expm1`) and `rt_f64_pow`. The comments promise at most 0.5 ulp.
 *Failure:* (1) `rt_f64_log1p(x)` for x above 2^53 returns `dd_log(x)` and drops the added 1. For x = 0x1.7d4d33ae4fafap+53 the result is 37.135213709120514, right is 37.13521370912052. Of 7,000 random arguments each, 81 are wrong between 2^53 and 2^54, 32 up to 2^56, 3 up to 2^60. (2) `rt_f64_expm1(2^-52)` gives 2.220446049250313e-16, right is 2.2204460492503136e-16. (3) `rt_f64_pow` handles exact halfway cases only for whole exponents up to 64. `rt_f64_pow(25.0, 11.5)` gives 1.1920928955078126e+16, right is 1.1920928955078124e+16 (5^23 rounded to even). `rt_f64_pow(81.0, 8.5)`, `(841.0, 5.5)` and `(3721.0, 4.5)` are wrong in the same way; 21 of 1,965 such cases.
@@ -24075,6 +25025,8 @@ The code is unchanged at `69c9783ca`. *Reach:* tests only today; the module is m
 *Failure:* `check` and `emit-obj` on `zed/selfhost/rt/region_arena.zed` at `c12835371` stop with "[rt.region_arena::drop_unused_chunks] E_UNHANDLED_FAILURE: unhandled failure atom `#outOfBounds` in array `push`"; its parent `9c409d830` gives exit code 0 for both. All six strict compilers tried refuse it (from `6c8ba63bb` and older); `check` gives the same message on the module of `69c9783ca`; only an older lenient one accepts it. `mz_mem_obj_c_tests.zed` and `region_arena_pmu_bench.zed` in `zed/selfhost/rt/tests` pass `check` at `9c409d830` and fail at `c12835371` for this reason.
 *Reach:* tests and a benchmark only.
 *Fix:* write `while i < keep && i < chunks.len;`. With this one change the module passes `check` and `emit-obj` (tried in a private copy). Run `check` with the current compiler on every changed module before a commit.
+
+*Status:* repaired at `0ad10985e`, confirmed by running (the module compiles).
 
 **Q439. Low, confirmed by running. A region arena with a budget now refuses legal allocations that it accepted before; new with `713607dd2`.** `zed/selfhost/rt/region_arena.zed:325-335` (`arena_reserve_cursor`). The first chunk is now a quarter of the budget (at most 65,536 bytes) instead of the whole budget. When the next object does not fit into the rest of the chunk, the whole chunk still counts against the budget, although its unused rest can never be used again. Tried in a private copy in which the compile error in `drop_unused_chunks` was corrected.
 *Failure:* budget 4,000 bytes: allocate 10 integers (104 bytes), then 380 integers (3,064 bytes). Together this is 3,168 bytes, but the second allocation is refused with an out-of-memory error; `9c409d830` accepts it. The same with budget 60,000 and 10 and 6,000 integers. In 300 random sequences of 40 steps, the repaired module was the first to refuse something in 181, and the old one in 64. With a budget of 4,000 the old module never refused a request that fitted; the new one did so 513 times.
@@ -24104,6 +25056,8 @@ These five functions use the plain 64-bit machine instructions. They do not test
 
 *Status:* open at `bc3892b8c`, confirmed by running.
 
+*Status:* open at `95b0ea9ca`, confirmed by running (`shl(1, 63)` gives -9223372036854775808, right 9223372036854775808).
+
 **Q444. High, confirmed by running; reach today: only the build script and tests. In the runtime archive of `e8c20b504`, at most 127 big numbers can exist at a time; every further one becomes 0 without an error.** `zed/prelude/rt_unified_pure/rt_unified_bigint_abi.zed:72-93` (`bi_box_mag`), `:64-70` (`bi_lookup`).
 A big number is a reference to one of 127 table places. When no place is free, `bi_box_mag` returns 0 as the value of the number (unchanged at `69c9783ca`).
 *Failure:* a list built with `a.push(2 ^ 70 + i)` for i from 0 to 199 has 126 wrong elements; right: none. The exit code is 0.
@@ -24111,6 +25065,8 @@ A big number is a reference to one of 127 table places. When no place is free, `
 *Reach:* only programs linked by `scripts/build_and_test_unified_libzed_rt_pure.py`.
 
 *Status:* open at `bc3892b8c`, confirmed by running (355358077835940802375474 prints as 37100, 126 objects are left).
+
+*Status:* open at `95b0ea9ca`, confirmed by running (355358077835940802375474 prints as 37100; 126 objects are left).
 
 **Q445. High, confirmed by running; reach today: only the build script and tests. In the runtime archive of `e8c20b504`, copying a list that holds big numbers makes the copies refer to freed numbers.** `zed/prelude/rt_unified_pure/rt_unified_math_str_abi.zed:334` (`s1_arr_reverse`), `:356` (`s1_arr_slice`), `:386` (`s1_arr_concat`); also `s1_map_*` and `s1_box_*` of the older units, which are packed unchanged.
 The copy functions count an additional reference only when the list is marked as holding counted objects. A list of whole numbers is not marked, but its elements can be references to big numbers.
@@ -24125,6 +25081,8 @@ The copy functions count an additional reference only when the list is marked as
 
 *Status:* open at `bc3892b8c`, confirmed by running (the first two characters of `Äößab中 x` are returned as `Ä`).
 
+*Status:* open at `95b0ea9ca`, confirmed by running (`Äö` is returned as `Ä`).
+
 **Q447. High, confirmed by running; reach today: only the build script and tests. With the runtime archive of `e8c20b504`, a program never sees its standard input, and arguments longer than 65,536 bytes are cut without an error.** `zed/prelude/rt_unified_pure/rt_unified_gap_abi.zed:177` (`s1_main_stdin_get`), `:113-122` (`ug_cstr_len`).
 `s1_main_stdin_get` returns an empty list instead of reading. The function that measures an argument stops after 65,536 bytes.
 *Failure:* `printf 'one\ntwo\n' | program`, where the program prints `m.stdin.len`: 0, right 2. With one argument of 70,000 letters the program sees 65,536 bytes; right 70,000 (Linux allows 131,071 bytes in one argument).
@@ -24138,11 +25096,15 @@ The copy functions count an additional reference only when the list is marked as
 
 *Status:* open at `bc3892b8c`, confirmed by running.
 
+*Status:* open at `95b0ea9ca`, confirmed by running (upper case of `Äößab中 x` is `ÄößAB中 X`, right `ÄÖSSAB中 X`; `isqrt` of a large number is wrong).
+
 **Q449. Low, confirmed by running; reach today: only the build script and tests. In the runtime archive of `e8c20b504`, `factorial` above 20 returns the largest 64-bit number and `popcnt` counts the bits of the address of a big number.** `zed/prelude/rt_unified_pure/rt_unified_math_str_abi.zed:193` (`n > 20 { UM_I64_MAX }`).
 *Failure:* `factorial(21)` prints 9223372036854775807, right is 51090942171709440000. `popcnt(2^70)` prints 15, right is 1. Programs with `xs == ys` on lists (`s1_arr_eq`), with a list of a union such as `#ok(T) | #no(int) | #two(T)` (`s1_box_pair_taglist`), or with `.len()` of a text (`s1_str_char_len`) cannot be linked at all: the archive contains 162 of the 437 functions of the C runtime (37.1 percent).
 *Fix:* multiply with `s1_int_mul` from 21 upward; test for the big-number tag in `popcnt` and count the bits of each limb; name the missing functions in the message of the script, and do not call the archive a replacement for the C runtime until they exist.
 
 *Status:* open at `bc3892b8c`, confirmed by running (`factorial(22)`, `popcnt` of a big integer).
+
+*Status:* open at `95b0ea9ca`, confirmed by running (`factorial(21)` gives 9223372036854775807; `popcnt(2^70)` gives 15).
 
 **Q450. Low, confirmed by running. `d895ce25d` removes a trailing backslash from Windows paths.** `zed/prelude/rt_os/os_windows_kernel32.zed:273` (`win_clean_dots`), called from line 298.
 *Failure:* `C:\dir\` becomes `C:\dir` and `\\srv\shr\` becomes `\\srv\shr`; before `d895ce25d` both kept the last backslash. By the Windows documentation (not run on Windows, inferred) `\\srv\shr` without the backslash does not name the root folder of the share, and a trailing backslash says that the name must be a folder, so `C:\file.txt\` would now open the file instead of failing.
@@ -24156,6 +25118,8 @@ The copy functions count an additional reference only when the list is marked as
 *Failure:* (b) a caller that tests only the exit code takes "not ready" for "ready". The value `ready_for_deletion` in the JSON is right. *Reach:* nothing calls the script. *Fix:* print the real counts and "FAIL" or "INCOMPLETE" when symbols are missing, make the exit code 1 the default for "not ready", require the compiler path as an argument, write the output files last.
 
 *Status:* repaired at `a34048941`, by reading, points (a) to (e).
+
+*Status:* repaired at `a34048941`, by reading. All five points are changed as proposed: real counts and "INCOMPLETE", exit code 1 for "not ready", a required `--compiler` with its checksum, output files written after the checks, and a time limit of 120 s per command.
 
 **Q453. Low, confirmed by running. `rt_exp_rat_add` refuses sums that fit in 64 bits when an intermediate value does not.** `zed/prelude/rt_exports_num/rt_exp_bigint_rat_hurwitz.zed:216-233`, as of commit `c12835371`.
 *Failure:* (2^62 + 1)/2 + (2^62 + 1)/2 is 2^62 + 1, but the function returns `EXP_ERR_OVERFLOW`. In 483 random and edge cases compared with Python fractions this was the only difference; no wrong number was returned.
@@ -24191,6 +25155,8 @@ The new test `audit_55s_q353_q357_rtg_tests.zed:113` requires the wrong answer f
 
 *Status:* open at `bc3892b8c`, confirmed by running (`s1_val_eq`, `s1_arr_eq`, `s1_val_hash_typed` and `s1_str_from_any` crash or differ; `s1_iset_from_arr_ints` accepts unsorted input).
 
+*Status:* open at `95b0ea9ca`, confirmed by running (`s1_val_eq` crashes in 43 of 420 calls, `s1_val_hash_typed` in 40 of 89).
+
 **Q456. High, confirmed by running. In the modules of `aa2301e46` the text of a floating-point number is wrong for large, small and ordinary values, and reading numbers from text refuses or changes valid input.** `zed/prelude/rt_exports_s1_gap/s1_gap_f64_trig.zed` (`s1_f64_bits_to_str`), `zed/prelude/rt_exports_s1_gap/s1_gap_str_ops.zed:176` (`s1_str_to_f64`). The writer produces an integer part and at most six decimals; the reader knows no exponent.
 *Failure (C, then new module):* writing 1e16: "1e16", "1.0". 1e300: "1e300", "1.0". 1e-7: "1e-7", "0.0". Pi: "3.141592653589793", "3.141593". 1/3: "0.3333333333333333", "0.333333". 100: "100", "100.0". Reading `1e5`: 100000, refused. `-0`: -0, +0. `123456789012345678`: 1.2345678901234568e17, 1.234567890123457e17. By reading, text after byte 128 is ignored.
 *Reach:* as for the other modules of `aa2301e46`: tests and scripts only.
@@ -24199,6 +25165,8 @@ The new test `audit_55s_q353_q357_rtg_tests.zed:113` requires the wrong answer f
 *Status at `a93e8f327`:* still open, by reading. `s1_str_to_f64` stands in zed/prelude/rt_exports_s1_gap/s1_gap_int_math.zed:176, not in s1_gap_str_ops.zed as the entry says.
 
 *Status:* open at `bc3892b8c`, confirmed by running (0.1 + 0.2 prints 0.3, right 0.30000000000000004; 1.5e-7 prints 0.0).
+
+*Status:* open at `95b0ea9ca`, confirmed by running (0.1 + 0.2 prints 0.3; 1.5e-7 prints 0.0).
 
 **Q457. High, confirmed by running. Integer and floating-point arithmetic in the modules of `aa2301e46` differs from the C runtime.** `zed/prelude/rt_exports_s1_gap/s1_gap_int_math.zed:155-163`, `s1_gap_f64_core.zed:326-398`, `s1_gap_f64_trig.zed:255` (same folder). The saturation test for a negative times a positive factor divides with the rounding of `div`, which is Euclidean, and misses the limit by one; `s1_math_alg_div` uses the same division where C truncates. The power function multiplies by logarithms. Four operation codes of `s1_f64_bits_unary` have no case and return the argument.
 *Failure (C, then new module):* `s1_math_sat_mul(-3074457345618258603, 3)`: -9223372036854775808, 6504680288289816577 (sign wrong). `s1_math_alg_div(-7, 2)`: -3, -4. `s1_f64_pow(10, 15)`: 1000000000000000, 1000000000000006. `s1_f64_pow(-2, 3)`: -8, -7.9999999999999982. `s1_f64_fma(1e300, 1e300, -inf)`: -inf, NaN. `s1_f64_bits_unary` for sin and cos of 1e22: -0.852 and 0.523, both infinity; tan: -1.629, NaN; square root of 5e-324: 2.22e-162, 2.91e-157; rounding to f32, f16, bf16 and tf32 (codes 14, 16, 17, 18) of 0.1: the rounded value, 0.1 unchanged. `s1_f64_bits_round_i64(0, 1e19)`: the integer 10^19, 9223372036854775807.
@@ -24209,6 +25177,8 @@ The new test `audit_55s_q353_q357_rtg_tests.zed:113` requires the wrong answer f
 
 *Status:* open at `bc3892b8c`, confirmed by running (`s1_math_alg_div`, `s1_math_sat_mul`, `s1_f64_pow`, `s1_f64_fma`, `cos(1e15)`).
 
+*Status:* open at `95b0ea9ca`, confirmed by running (`s1_math_alg_div(-7, 64)` gives -1, right 0; `s1_f64_pow(0.5, 3.0)` gives 0.12500000000000003).
+
 **Q458. Medium, confirmed by running. The modules of `aa2301e46` treat the upper end of a range as excluded; the C runtime treats it as included.** `zed/prelude/rt_exports_s1_gap/s1_gap_arr.zed:313-330` (`s1_range_to_arr`), `zed/prelude/rt_exports_s1_gap/s1_gap_misc.zed:411-418` (`s1_interval_count`, `s1_interval_is_empty`). The test of `aa2301e46` asserts the wrong number (`zed/prelude/rt_exports_s1_gap/rt_s1_gap_rtg_tests.zed:305-315`).
 *Failure (C, then new module):* pair (5, 9): `s1_range_to_arr` has 5 elements, 4 elements; `s1_interval_count` 5, 4. Pair (5, 5): `s1_interval_is_empty` 0, 1.
 *Reach:* tests and scripts only.
@@ -24217,6 +25187,8 @@ The new test `audit_55s_q353_q357_rtg_tests.zed:113` requires the wrong answer f
 *Status at `a93e8f327`:* still open, by reading.
 
 *Status:* open at `bc3892b8c`, confirmed by running.
+
+*Status:* open at `95b0ea9ca`, confirmed by running (`s1_range_to_arr` of 1 to 5 gives four numbers, right five).
 
 **Q459. High, confirmed by running. `s1_fs_write_file_atomic` of `aa2301e46` replaces a symbolic link by a new file that everyone can read.** `zed/prelude/rt_exports_s1_gap/s1_gap_fs_dir.zed:359-392`. The C function resolves the link and keeps the permission bits; the new one creates `<path>.tmp.<pid>` with mode 0644 and renames it over the link.
 *Failure:* `link` points to `secret`, mode 0600. After writing "new" through `link`: C leaves the link in place and `secret` holds "new" with mode 0600. The new module leaves `secret` with the old text, and `link` is now an ordinary file with the new text and mode 0644. Writing onto a directory returns the error but leaves `dir.tmp.<pid>` behind. By reading: the temporary file is opened with truncation but without exclusive creation under a name others can predict, and an error of `fsync` is ignored.
@@ -24227,6 +25199,10 @@ The new test `audit_55s_q353_q357_rtg_tests.zed:113` requires the wrong answer f
 
 *Status:* open at `bc3892b8c`, confirmed by running. Writing through a symbolic link to a file with mode 0600: C writes the file and keeps link and mode; Zed replaces the link by an ordinary file with mode 0644 and leaves the old file unchanged. Writing onto a folder leaves a file `<name>.tmp.<process number>`.
 
+*Status:* open at `95b0ea9ca`, confirmed by running (a symbolic link to a file with mode 0600 becomes an ordinary file with mode 0644; the target keeps the old text).
+
+*Status:* open at `f296b18f1`, by reading. `s1_fs_write_file_atomic` in `zed/prelude/rt_exports_s1_gap/s1_gap_fs_dir.zed:359` still creates the file with mode 0644 and renames over a symbolic link, and a failed rename leaves the temporary file behind. `f296b18f1` makes the compiler itself call a function of this name, so the fault reaches the compiler's output files as soon as it is linked with the Zed runtime.
+
 **Q460. Medium, confirmed by running. Reading standard input in the modules of `aa2301e46` cuts long lines and long inputs and reports success.** `zed/prelude/rt_exports_s1_gap/s1_gap_os_proc.zed:284-328`.
 *Failure (C, then new module):* `s1_read_line_word` on a line of 60000 bytes: 60000 bytes, 4095 bytes. On a line with invalid UTF-8: the error tag for UTF-8, accepted with tag 0. `s1_stdin_lines_word` on 5000 lines: 5000, 4096.
 *Reach:* tests and scripts only.
@@ -24235,6 +25211,8 @@ The new test `audit_55s_q353_q357_rtg_tests.zed:113` requires the wrong answer f
 *Status at `a93e8f327`:* still open, by reading.
 
 *Status:* open at `bc3892b8c`, confirmed by running. A line of 60,000 bytes is returned with 4,095 bytes; invalid UTF-8 is accepted (tag 0, right 3); of 5,000 lines 4,096 are returned.
+
+*Status:* open at `95b0ea9ca`, confirmed by running (a line of 60,000 bytes is returned with 4,095; invalid UTF-8 has tag 0, right 3; of 5,000 lines 4,096 are returned).
 
 **Q461. Medium, by reading. Further limits in the modules of `aa2301e46` end in a wrong success.** `zed/prelude/rt_exports_s1_gap/`: `gar_arr_push_rc` (`s1_gap_arr.zed:112`, exported as `zed_s1_arr_push` at line 339) loses the old content of a constant list with reference count -1 (new copy of the fault of Q359), and the same helper is copied into `s1_gap_str.zed`, `s1_gap_str_ops.zed`, `s1_gap_misc.zed`, `s1_gap_os_proc.zed` and `s1_gap_fs_dir.zed`; `gar_rc_drop` frees a list without releasing its elements; `s1_tagged_eq_desc` does not look at the descriptor; `gms_tag_in_list` looks at the first 256 tags only; `s1_box_alloc_big` uses only the first mask word; `gpr_spawn_impl` cuts the argument list at 250; write loops stop after 4096 steps and read loops after 65536 steps with success; `s1_readdir` returns a partial list after an error; `s1_self_exe_path` is cut at 231 bytes; `s1_getenv` sees 4096 variables or 65536 bytes; the end-of-file mark 99 is also a possible tag of the caller; one scratch area is shared by all threads.
 *Failure:* for example, a program started with 300 arguments through `gpr_spawn_impl` receives 250, with no error; the C function passes all.
@@ -24245,13 +25223,19 @@ The new test `audit_55s_q353_q357_rtg_tests.zed:113` requires the wrong answer f
 
 *Status:* open at `bc3892b8c`, pushing onto a constant list confirmed by running (length 1, right 4), the other limits by reading.
 
+*Status:* open at `95b0ea9ca`, pushing onto a constant list confirmed by running (11, right 44), the other limits not repeated.
+
 **Q462. Medium, confirmed by running. The Q300 repair makes `port_fault_wal.zed` impossible to compile.** `zed/selfhost/rt/port_fault_wal.zed:404` (`wal_vfs_simulate_crash`, `1c48238e5`) picks a fault with `opts[st1.value mod opts.len()] else #outOfBounds -> ...`. The remainder has the failure atom `#divByZero`, and nothing handles it; the check `opts.len() == 0` two lines above does not remove it. The compilers of `610a46002` and `400bf8a64` refuse the module: "unhandled `#divByZero` in `mod` in `wal_vfs_simulate_crash`". At `58754982a` the module compiles. Every program that imports the module is refused too: `port_fault_sim.zed`, the tests `mz_port_core_b_tests.zed` and `w122_13_batch_d_rtg_tests.zed`, and the test of `1c48238e5`. *Failure:* compile `mz_port_core_b_tests.zed` with a `main` that calls its test functions: exit 0 at `58754982a`, refused at `1c48238e5`. *Fix:* `opts[st1.value mod max(1, opts.len())]`; with it the same tests pass again.
 
 *Status at `24d4cad28`:* open, confirmed by running a compiler of `69c9783ca` on these sources: `port_fault_wal.zed` and `port_fault_sim.zed` are refused with the same message.
 
+*Status:* repaired at `f5ef24f3e`, confirmed by running (`port_fault_wal.zed` passes `check` and the test runs).
+
 **Q463. Medium, confirmed by running. The Q299 repair changes the result type of `replay_merkle_build` and deletes `replay_merkle_build_checked`, but no caller is changed.** `zed/selfhost/rt/replay_merkle.zed:274` (`1c48238e5`) now returns `ReplayMerkleChain | ReplayMerkleError`. Seven other files use the value as a plain chain: `rt/audit_rt_parity_test.zed:75`, `rt/tests/mirror_117_122_parity_test.zed:270`, `rt/tests/mirror_122_codec_pmu_bench.zed:27`, `rt/tests/mz_misc_b_tests.zed:306,324`, `rt/tests/probe_replay_merkle.zed:26,51` (all under `zed/selfhost`), and `zed/tests/port_selfhost_kernel_lsp_debug/t09_debug_replay_merkle_trace.zed:54,79,98`, `t12_selfhost_pmu_scaling_kernels.zed:63`. `rt/tests/w122_13_batch_a_rtg_tests.zed:13` imports the deleted name. *Failure:* `mirror_122_codec_pmu_bench.zed` compiles and ends with 0 at the parent of `1c48238e5` and is refused at `1c48238e5`; so is `probe_replay_merkle.zed`; `w122_13_batch_a_rtg_tests.zed` gives "unknown imported symbol `replay_merkle_build_checked`". The other files were compared by reading. *Fix:* handle the error in each caller, and compile all files that import a changed module before a commit.
 
 *Status at `24d4cad28`:* partly repaired. `probe_replay_merkle.zed` and `mirror_122_codec_pmu_bench.zed` compile again and no file names `replay_merkle_build_checked` any more (`713607dd2`). `w122_13_batch_a_rtg_tests.zed` is still refused, now for another reason: "loop update for `step` may exceed declared range".
+
+*Status:* repaired at `f5ef24f3e`, confirmed by running `check` on `replay_merkle.zed` and five users; all callers handle the error result (by reading). `mirror_117_122_parity_test.zed`, `rt_root_edge_branches_tests.zed`, `w143_10` and `w145_27_q` are still refused, for other reasons (`heap_retain_live` without a handler; loop ranges of `nbits` and `n`).
 
 **Q464. Medium, confirmed by running. The Q303 repair is only effective after the first application data record.** `zed/selfhost/rt/tls_record.zed:276` refuses a ChangeCipherSpec record when `handshake_finished` is true. The constructors always set it to false (line 120), and only two things set it to true: the first application data record that this layer opens (line 304), and `tls_record_layer_mark_handshake_finished`, which no code outside the test of `1c48238e5` calls. A layer with application keys is a new layer, so after the handshake and after every key update the record is accepted again. *Failure:* open a protected handshake record with a Finished message (type 20), then the record `14 03 03 00 01 01`: accepted; also accepted as the first record of a new layer with application traffic keys. RFC 8446 section 5 allows it only until the peer's Finished message; after that the right result is `#unexpectedMessage`. *Fix:* give the constructor a parameter that says whether the keys are application traffic keys, and set the flag when a decrypted handshake message has type 20. No code outside tests opens records yet.
 
@@ -24267,6 +25251,7 @@ The new test `audit_55s_q353_q357_rtg_tests.zed:113` requires the wrong answer f
 *Reach:* only the tests of the unit; no shipped program imports the module.
 *Fix:* in `tbl_put`, release the incoming key when the slot already holds an equal key, and release the old value whenever a slot is overwritten, without the comparison. In `rc_touch`, call the table drop function when the object behind the pointer has the map or set mark.
 
+*Status:* repaired at `e3374490f`, confirmed by running (both map modules: same key twice, same pointer twice, map and set as value).
 
 **Q468. Low, confirmed by running. The model of WASI `path_open` and `path_filestat_get` still gives other error numbers than the interface.** `zed/prelude/rt_os/os_wasi_preview1.zed:335-372, 428-445`. Starting from a directory that holds the file `a.txt` and no entry `none`:
 *Failure:* open `missing` with the directory flag gives 54 (`notdir`), right 44 (`noent`). Open `none/x` with the create flag succeeds with 0 although the folder `none` does not exist, right 44. Open `a.txt/x` with the create flag succeeds with 0 although `a.txt` is a file, right 54. Open `.` with create and exclusive gives 0, right 20 (`exist`). `path_filestat_get` of `.` gives 44, although `path_open` of `.` succeeds; right 0. The right values are those of the POSIX calls (`ENOENT`, `ENOTDIR`, `EEXIST`) that WASI hosts pass on; that a particular host returns them was not run.
@@ -24281,17 +25266,23 @@ The new test `audit_55s_q353_q357_rtg_tests.zed:113` requires the wrong answer f
 
 *Status:* open at `bc3892b8c`, confirmed by running (`s1_coll_clo_io_abi.zed:153` and `:163` are refused with `E_UNHANDLED_FAILURE`).
 
+*Status:* repaired at `e3374490f`, confirmed by running: `s1_coll_clo_io_abi.zed` of `95b0ea9ca` compiles with a compiler of `b26ddca82`.
+
+*Status:* repaired at `e3374490f`, confirmed by running (the module and both tests build and run with a compiler of `24d4cad28`).
+
 **Q470. Medium, confirmed by running. Maps and sets decide whether they own their entries by guessing from the first entry, so later entries are leaked or a foreign object is freed.** `zed/prelude/rt_exports_s1_coll/s1_coll_map_set_abi.zed:272-277` (`tbl_put`). For the first entry the code asks `is_rc_live(mem, key)` and `is_rc_live(mem, val)`, that is, whether the number happens to be the address of a live object, and keeps the answer for the whole table. The C function `s1_map_set_rc` (`rt_shim.c:8555`) receives the ownership explicitly.
 *Failure:* (1) First value 0, second value a text, map released: 1 object stays allocated, right 0. (2) A map with integer values, first value equal to the address of a live text that the map does not own: releasing the map frees the text (live objects 0, right 1). The owner of the text then holds a freed address. (3) A map as value of a map: after the release of the outer map 2 objects stay allocated, right 0, because the inner table is released with `rtk_rc_drop`, which does not know tables.
 *Reach:* the runtime archive built by the scripts `build_and_test_unified_libzed_rt_pure.py` and the zero-shim tests, and tests.
 *Fix:* give `s1_map_set` and `s1_set_add` the ownership bits from the caller, as in C, and release an inner map or set with the table's own release function.
 
+*Status:* partly repaired at `e3374490f`, confirmed by running. The guess is gone for values and the caller states the ownership with new `_rc` functions; the plain functions now leak keys of kind 2 and more, and a table inside a pair, box or list is not released (Q507, Q508).
 
 **Q471. Low, confirmed by running unless marked. Five results of the closure and key code still differ from the C runtime.** `zed/prelude/rt_exports_s1_coll/s1_coll_clo_io_abi.zed:205-242`, `zed/prelude/rt_exports_s1_coll/s1_coll_map_set_abi.zed:59-77`.
 *Failure:* (1) `min(NaN, 1.0)` and `max(NaN, 1.0)` (operations 19 and 20) give 1.0; C (`s1_f64_min`, `rt_shim.c:12314`) gives NaN. (2) Closures number 21 and 30 (`a0 * env`, `a0 * env + a1`) with 2^62 and 4 return 18446744073709551616 with error 0, a number that no 64-bit register holds; right: an overflow error, as operations 0 to 22 now give. Numbers 20, 40 and 41 have the same unchecked form (by reading). (3) Tuple keys `((text, int), int)` with equal content in different objects compare as -1; right 0, because a nested tuple is compared by address. (4) `prelude/rt_exports_s1_coll/s1_coll_clo_io_abi.zed` does not release the two operands of the rational operations 15 to 18, 21 and 22; the C code (`rt_shim.c:12424-12442`) releases both. After 1/2 + 1/3 the operands are still allocated. (5) By reading: the direct exits `s1_exit` (`zed/prelude/rt_exports_s1_gap/s1_gap_os_cli.zed:184`) and `s1_exit_group` (`zed/prelude/rt_exports_s1_abi/s1_abi_slab_rc.zed:491`) end the process without the terminal restore function that `fc652bd9d` calls only when `main` returns; in C, `exit` runs it.
 *Reach:* as in Q470.
 *Fix:* return the NaN operand first in operations 19 and 20; send every closure result through the range check; compare nested tuples field by field; release the operands; call `zed_tty_atexit_restore` in both exit functions.
 
+*Status:* partly repaired at `e3374490f`, points 1 to 4 confirmed by running, point 5 open by reading: `s1_exit` (`zed/prelude/rt_exports_s1_gap/s1_gap_os_cli.zed:185`) and `s1_exit_group` (`zed/prelude/rt_exports_s1_abi/s1_abi_slab_rc.zed:498`) still end the process without the terminal restore function.
 
 **Q472. Medium, confirmed by running. The built-in function `bin_uleb128_size` returns -1 as a length for every negative number.** `zed/selfhost/stage1_driver/rt_shim.c:19766-19775` (`s1_bin_uleb128_size`), reached through `zed/selfhost/stage1_driver/lower_ad_ext.zed:160`, commit `bcbdf0174`.
 `bcbdf0174` changes the C function and the Zed copy in `zed/prelude/rt_dropin` from 10 to -1. The compiler gives the result to the program as an ordinary number, with no failure atom. The other two definitions were not changed: `zed/prelude/codec_bin.zed:110-111` documents and returns 1 for a number of 0 or less, and `zed/prelude/rt_unified_pure/rt_unified_math_str_abi.zed:223` returns 10. So one function has three results for the same input.
@@ -24314,6 +25305,8 @@ The new test `audit_55s_q353_q357_rtg_tests.zed:113` requires the wrong answer f
 
 *Status:* open at `bc3892b8c`, confirmed by running. 600 lists with one element each, popped in a loop, print `180900 180902` with the C runtime and end with signal 11 with the archive. The same call stands in `zed/prelude/rt_exports_s1_tail`: `s1_tail_arr_sort_abi.zed:125`, `s1_tail_zset_abi.zed:124` and `:289`, `s1_tail_box_any_abi.zed:85`, `s1_tail_ad_ext_abi.zed:93`.
 
+*Status:* open at `95b0ea9ca`, confirmed by running (`sortBy` with text keys and 600 single-element lists end with signal 11). `s1_arr_flat_map` of 1500 elements to two each also ends with signal 11; that this has the same cause is inferred.
+
 **Q475. High, confirmed by running. Seven more functions of the replacement modules of `aa2301e46` differ from the C functions of the same name: two crash, two return a value that is freed too early, one gives a block that is eight times too small, two give wrong answers for lists of numbers and texts.** zed/prelude/rt_exports_s1_gap/ against zed/selfhost/stage1_driver/rt_shim.c, both at `a93e8f327`. Q455 to Q461 name other functions of these modules.
 - s1_gap_misc.zed:243-249, `s1_box_get_rc_word`: the C function returns tag 0 only for a field that is reference counted, and tag 1 for a plain field, a wrong index and address 0. The replacement always returns tag 0, does not test the index, and takes every number above 4096 for an address.
 - s1_gap_arr.zed:289-310, `s1_arr_unbox_tagged_rc`: the C function returns an element unchanged when it is not a pair. The replacement always reads the word at element + 8.
@@ -24326,6 +25319,8 @@ The new test `audit_55s_q353_q357_rtg_tests.zed:113` requires the wrong answer f
 *Second check:* read at `72b16aed3` against rt_shim.c: `s1_box_get_rc_word`, `s1_pair_fst_or`, `s1_pair_snd_or`, `zed_s1_alloc` and the mode numbers of `s1_arr_eq_typed` differ as described. The folder is unchanged since `a93e8f327`. The runs were not repeated.
 
 *Status:* open at `bc3892b8c`, confirmed by running (all seven functions). Examples: `s1_box_get_rc_word` crashes for field 5000 of a large box; `s1_arr_unbox_tagged_rc` crashes for `([5], 0)`; the results of `s1_pair_fst_or` and `s1_pair_snd_or` have a reference count of 1 instead of 2 and are freed while in use; `zed_s1_alloc(1000)` gives too little memory; `s1_arr_contains` compares texts by address and gets NaN and -0.0 wrong.
+
+*Status:* open at `95b0ea9ca`, confirmed by running for `s1_box_get_rc_word` and `s1_arr_unbox_tagged_rc` (both crash); the other five not looked at one by one.
 
 **Q476. Low, confirmed by running. A sequence that is correctly sorted by a key fails the module's own order check.** zed/selfhost/rt/patch_seq/seq_iter.zed:120-148 (`seq_verify_order`) at `a93e8f327`. The function compares neighboring elements with `seq_cmp_int`, also when the order is `#keyOrdered(key_id, ...)`. That order describes the values of a key function, not of the elements. The function has no access to the key function, so it cannot check this order, but it returns an error instead of saying so. `seq_check_invariants_with_order` (line 184) and `seq_with_verified_order` (line 151) rely on it. The functions that append and join treat this case correctly: they drop a key order to `#unordered`.
 *Failure:* sort [3, -2, 1] with `seq_sort_by_key_report` by absolute value, ascending. The result [1, -2, 3] is right and carries `#keyOrdered`. `seq_check_invariants_with_order` returns false (right: true), and `seq_verify_order` returns `#orderViolation` for rank 1 (right: no violation). In the other direction, elements that ascend by value are accepted for any key.
@@ -24348,6 +25343,8 @@ The new test `audit_55s_q353_q357_rtg_tests.zed:113` requires the wrong answer f
 *Reach:* zed/selfhost/stage1_driver/lower_coll_ext.zed:364 and 373 emit calls of both functions; scripts/build_pure_zed_release.sh:1224-1330 puts the replacements into lib/zed/rt/libzed_rt_pure.a. The C runtime is not affected.
 
 *Status:* open at `bc3892b8c`, confirmed by running.
+
+*Status:* open at `95b0ea9ca`, by reading: the file is unchanged since `bc3892b8c`.
 
 **Q480. Medium, confirmed by running. The repair of Q389 makes the TSV writer and every module that imports it refused by compilers of `6c8ba63bb` and later.** `zed/selfhost/rt/codec_text_bin/tsv_encode.zed:155` (new in `202f693ff`).
 *Failure:* `check` of `tsv_encode.zed`, `codec_value_text.zed`, `codec_value.zed` and `facade.zed` in the same folder is ok at `be004c278`. At `202f693ff` and `5c2784aa1` it stops with "[rt.codec_text_bin.tsv_encode::encode_tsv] E_UNHANDLED_FAILURE: unhandled failure atom `#outOfBounds` in array `push`". Right: ok. The element `rows[0]` is passed on without handling `#outOfBounds`.
@@ -24376,6 +25373,7 @@ The new test `audit_55s_q353_q357_rtg_tests.zed:113` requires the wrong answer f
 *Fix:* call `s1_int_dup(base)` before the loop, or export functions with borrowed integer parameters. Check every other exported function that takes an integer which may be big. Add a test that uses the base again after `^`.
 *Second check:* own program with the same base, compiled with a compiler of `24d4cad28` and linked with both runtimes: `x == a * a * a` is true with the C runtime and false with the pure one. `s1_abi_arr_str_math.zed` is unchanged at `a34048941`.
 
+*Status:* open at `72b16aed3`, by reading. `s1_int_pow` (`zed/prelude/rt_exports_s1_abi/s1_abi_arr_str_math.zed:445-459`) is unchanged and has no `s1_int_dup(base)` before its loop.
 
 **Q485. High, confirmed by running. Lists, sets, maps, pairs and union payloads of the pure runtime ignore big integers.** `asm_enqueue_children` and the element functions in `zed/prelude/rt_exports_s1_abi/s1_abi_arr_str_math.zed`, `slab_enqueue_children` in `s1_abi_slab_rc.zed`, and the hash and compare functions in `rt_exports_s1_coll/s1_coll_map_set_abi.zed` decide from the element flag alone. An `int` element has no such flag, but at `24d4cad28` it can be a big-integer handle. `zed/prelude/rt_shim.c` tests `g_s1_bigint_active != 0` at these places.
 *Failure:* with `big(i) = 9223372036854775807 * 4 + i`: `{big(1), big(1)}.len` is right 1, wrong 2. `{big(1), big(2), big(1), big(3)}` has right 3 elements, wrong 4. A map that sets the same big key several times gives a wrong length. A list `[big(1)]`, a list of pairs, a pair with a list, a union with an `[int]` payload, and maps with big values or keys all leave live objects at the end (exit 86 with the leak check; the C runtime ends with no live object). Records, closures and option results are right.
@@ -24383,6 +25381,9 @@ The new test `audit_55s_q353_q357_rtg_tests.zed:113` requires the wrong answer f
 *Fix:* when `g_s1_bigint_active` is not zero, treat unflagged elements like the C runtime does in copy, release, hash and compare. Test each container with one big element and one repeated big key.
 *Second check:* own programs with both runtimes: a set of three different big integers, one of them added twice, has 3 elements with the C runtime; with the pure one the program ends with exit code 1 and no message. The list `[big(1)]` ends with the leak code 86, with the C runtime without a leak.
 
+*Status:* open at `95b0ea9ca`, confirmed by running for the functions of `rt_exports_s1_tail` too. 21 functions are equal to C for all other arguments and differ only with big integers: `s1_alg_im_ci`, `s1_alg_im_vec`, `s1_alg_norm_sq_i64`, `s1_arr_scan_rc`, `s1_arr_scan`, `s1_arr_scan1`, `s1_arr_map`, `s1_arr_map_rc`, `s1_arr_reduce`, `s1_arr_foldl`, `s1_arr_foldr`, `s1_arr_differentiate`, `s1_arr_integrate`, `s1_arr_dedup`, `s1_arr_delay`, `s1_arr_zip`, `s1_arr_sort_by`, `s1_arr_sum_rat`, `s1_wave_advance_checked`, `s1_wave_validate_graph_checked`, `s1_zset_from_arr`. Example: adding 3 to each element of `[5, 5, 2^70+1, 2^70+1]` puts the handle 6504680288289816580 into the result as a plain number.
+
+*Status:* open at `72b16aed3`, by reading of the list of changed files; no container was run again. The archive `libzed_rt_pure.a` still has undefined names (`__rt_bi_slot`, `__rt_bi_pack`; confirmed by linking at `ba91e0ee9`), and `s1_rc_dup_taglist` and `s1_rc_drop_taglist` are still defined twice (`s1_abi_slab_rc.zed:326-332`, `rt_unified_math_str_abi.zed:430-439`).
 
 **Q486. Medium, confirmed by running. The big integers of the pure runtime have small fixed limits, and reaching one ends the program.** `zed/prelude/rt_exports_s1_abi/s1_abi_bigint.zed:48` (174 live numbers), `:56` with `:162, 269` (4096 limbs of 30 bits, 122,880 bits), `:438` (shift count at most 65536).
 *Failure:* a list of 200 big integers: right result with the C runtime, exit 1 here. A recursion that holds 176 big integers: exit 1; 170 works. `v = v * v + 1` 18 times (154,059 bits): exit 1. `shl(1, 65600)` and `shl(1, 70000)`: exit 1. The unified archive has only 127 slots.
@@ -24401,25 +25402,217 @@ The new test `audit_55s_q353_q357_rtg_tests.zed:113` requires the wrong answer f
 
 **Q489. High, confirmed by running. The big-integer module of the Zed runtime calls itself without end when it is built with a compiler of `6c8ba63bb` or later.** `zed/prelude/rt_unified_pure/rt_unified_bigint_abi.zed:34` (`local BI_TAG_VAL = shl(0x5A45444249, 24);`, used in lines 64, 90, 114, 485). The constant is folded to 6504680288289816576, which lies in the range reserved for big-integer handles. The compilers of `6c8ba63bb`, `69c9783ca` and `24d4cad28` therefore emit it as a call of `s1_int_from_lit_str` (75 calls in the object file; an older compiler emits the bare constant and no call). In the archive this module itself implements `s1_int_from_lit_str`. *Failure:* `a = 2 ^ 70` printed with `"${a}"` ends with signal 11; the backtrace repeats `rtu_bi_from_lit_str`, `bi_from_mag`, `s1_int_from_lit_str` until the stack is used up. Right, with the C runtime: 1180591620717411303424. With the same module built by the older compiler the archive gives the right result. *Reach:* every program linked with `libzed_rt_pure.a` that creates a big integer, after the release build has been repaired far enough to finish. *Fix:* never write a constant of the reserved range in a runtime module: compare the upper 40 bits, `shr(v, 24) == 0x5A45444249`, and build the handle in a machine-code helper that uses the same marker. Apply the same change to `rt_exports_s1_tail/s1_tail_rat_abi.zed:46` and `s1_tail_iset_abi.zed:35`, which hold the same constant. Add a build check that the object file has no undefined or own call of `s1_int_from_lit_str` outside the exported function.
 
+*Status:* open at `95b0ea9ca`, confirmed by running, and the effect is larger than stated: every program that is linked in the way of the release script (`ld -static -nostdlib`, `zed_start.o`, archive) ends with signal 11, even `main() -> int = 7`. `_start` passes the result of `main` to `s1_int_return_main`; this calls `rtu_bi_return_main` and `bi_lookup`, which compares with `BI_TAG_VAL`, and that constant is again a call of `s1_int_from_lit_str`, `rtu_bi_from_lit_str`, `bi_from_mag` and so on until the stack is used up. The archive check of the script reports success, because it compares names and runs no program. The archives built with a compiler of `b26ddca82` and with an older compiler behave the same. *Fix in addition:* let the release script link and run `main() -> int = 7` and one program with a big integer before it accepts the archive.
+
 **Q490. High, confirmed by running. The only Zed version of `s1_int_to_lowfloat` calls itself without end, and it is not in the release archive.** `zed/prelude/rt_exports_s1_tail/s1_tail_rat_abi.zed:289-294`: the function contains `f64(iv)`, and compilers up to `24d4cad28` translate `f64` of an `int` into a call of `s1_int_to_lowfloat`. *Failure:* with the archive alone, linking `"${f64(m.args.len)}"` or any program that prints a finite floating-point number stops with an undefined `s1_int_to_lowfloat` (three archive members, among them the text conversion `s1_gap_f64_trig.zed`, call it for their own `f64(..)` conversions). With the modules of `rt_exports_s1_tail` added, `"${3.0}"`, `"${0.1 + 0.2}"`, `"${sqrt(2.0)}"` and `"${f64(m.args.len)}"` end with signal 11; the backtrace shows only `s1_int_to_lowfloat`. Right, with the C runtime: 3, 0.30000000000000004, 1.4142135623730951, 2. With a small machine-code function in its place all four programs run to the end. *Reach:* every program that converts an integer to a floating-point number or prints a finite one. *Fix:* convert a plain word with the machine instruction (`cvtsi2sd`, `scvtf`, `fcvt.d.l`), as a primitive of `z20a_prims`, and use it in this function; add the function to a module that the release script links. A check of the call graph of all archive members for exported functions that reach themselves found this function and the big-integer module of Q489; the other cycles are intended recursions over trees and nested values, by reading.
+
+*Status:* open at `95b0ea9ca`, confirmed by running for the code (machine code still calls itself) and by reading (file unchanged). Since `a34048941` the module is in the archive, so the function is no longer undefined; a conversion of an integer to a floating-point number ends in the recursion.
 
 **Q491. High, confirmed by running. 34 functions of the release archive have the name of a C runtime function but one more parameter in front, so compiled programs crash.** `zed/prelude/rt_exports_s1_num/s1_num_ad_zset_abi.zed` (`s1_ad_grad1_rec`, `s1_ad_grad3`, `s1_ad_vjp2_2`, `s1_zset_add`, `s1_zset_insert`), `s1_num_bigint_alg_abi.zed` (`s1_alg_abs`, `s1_alg_binary`, `s1_alg_eq`, `s1_alg_im_cf`, `s1_alg_re_f64`, `s1_alg_unary`), `s1_num_bytes_any_abi.zed` (`s1_any_field`, `s1_any_index`, `s1_any_len`, `s1_any_push`, `s1_any_set`, `s1_any_slice`, `s1_bytes_empty`, `s1_bytes_from_words`, `s1_bytes_single`, `s1_rat_add`, `s1_rat_cmp`, `s1_rat_div`, `s1_rat_mul`, `s1_rat_neg`, `s1_rat_sub`, `s1_rat_to_f64`), all in the same folder; `zed/prelude/rt_exports_s1_coll/s1_coll_clo_io_abi.zed:272-289` (`s1_op_closure`, `s1_dyn_call0` to `s1_dyn_call3`) and `s1_coll_map_set_abi.zed:390, 396` (`s1_map_new`, `s1_map_set`). They take a record `mem: RtkMem` first and return a record with memory, value and error. The compiler calls the C form, so every argument arrives one place too early. This is the fault that Q412 describes for `s1_const_cache_get` and `s1_const_cache_put` and Q428 for the packed-array functions; the names above are in neither entry. *Failure:* `[1, 2, 3].foldl(0, (+))` gives 6 with the C runtime and a segmentation fault (signal 11) with the archive; `half(3r) + 1r` with `half(x: rat) -> rat = x / 2r;` gives 5/2 and signal 11; `x * x - 1r` for x = 5r gives 24 and signal 11; the comparison `1r / 2r < 3r` gives true and signal 11. *Reach:* every program with rational or algebraic numbers, `#any` values, byte texts built from words, an operator used as a value, or automatic differentiation, once it is linked with the archive; today only the release script and tests build it. *Fix:* give each function a wrapper with exactly the parameters and result of the C function and export the wrapper instead. Let the release script compare parameter counts with the declarations in `rt_shim.c` and link and run one program per function group; the present check compares names only.
 
+*Status:* partly repaired at `a34048941`, confirmed by running at `95b0ea9ca`. `s1_bytes_empty` and `s1_bytes_single` now have the C form. The others are unchanged: `[1, 2, 3].foldl(0, (+))`, `half(3r) + 1r`, `x * x - 1r` and `1r / 2r < 3r` end with signal 11 with the archive and give 6, 5/2, 24 and true with the C runtime. Also confirmed by running: `s1_dyn_call0` to `s1_dyn_call3`, `s1_ad_grad3`, `s1_ad_grad1_rec` and `s1_ad_vjp2_2` return an error object or end with signal 11 instead of calling the function; `{30, 10, 20} >< (+)` (right 60) and `grad(sq, 3r)` with `sq(x) = x * x` (right 6) end with signal 11, while the same reduction with a written function is right.
+
 **Q492. High, confirmed by running. Exported functions of the Zed runtime release a big integer that they only read, so the caller's number is destroyed.** `zed/prelude/rt_unified_pure/rt_unified_math_str_abi.zed:104-190` (`s1_math_clamp`, `s1_math_gcd`, `s1_math_lcm`, `s1_math_isqrt`, `s1_math_midpoint`, `s1_math_popcnt`, `s1_math_ctz`, `s1_math_ilog`, `s1_math_iroot`) and the functions for list, map and set members in `zed/prelude/rt_exports_s1_gap` and `rt_exports_s1_coll`. Q484 describes this for `^` and asks to check the other functions; this is the result of the check. The compiler treats an `int` parameter of an exported function as owned and releases it at the end or before it is overwritten, while compiled callers keep their reference, as they do with the C functions. *Failure:* with a = 2^71 + 9, `"${gcd(a, 7)} ${a}"` prints `1 2361183241434822606857` with the C runtime and `1 6504680288289816578` with the archive. `isqrt(a)` followed by `a` is wrong in the same way. With `b = lcm(a, 6)`, `"${a} ${b}"` prints `2361183241434822606857 14167099448608935641142` with the C runtime and `14167099448608935641142 6504680288289816577` with the archive: the result takes the place of the released `a`. `m.contains(a)` for a map with the key `a`, and `xs.contains(a)` for a list, release the number as well; afterwards the member stored in the list is also invalid. A comparison of the counts of living big integers, with the C function leaving the count unchanged and the Zed function lowering it, shows the same for `s1_arr_drop`, `s1_arr_take`, `s1_arr_slice` (their counts), `s1_arr_contains`, `s1_arr_eq`, `s1_arr_eq_f64`, `s1_arr_eq_typed`, `s1_val_eq`, `s1_map_contains`, `s1_map_get`, `s1_map_set_rc`, `s1_arr_set_checked`, `s1_arr_pop_checked` (the value for an empty list) and `s1_char32_checked`. `s1_map_get` and `s1_map_contains` also do not find a big-integer key that is in the map (this part belongs to Q485). The cause was confirmed apart from the archive: with compilers of `69c9783ca` and `24d4cad28` and the C runtime, an exported `gcd`, `clamp` or `isqrt` lowers the count of living big integers by one per call, and an exported `even(a)` does not. *Reach:* programs with integers beyond 64 bits that are linked with the archive, and any C program that calls an exported Zed function with a big integer. *Fix:* let the compiler treat `int` parameters of `@export_c` functions as borrowed (take a reference on entry), which repairs all of them at once. Add a test that calls every exported function with a big integer and compares the count of living big integers before and after.
 
+*Status:* open at `95b0ea9ca`, confirmed by running. `"${gcd(a, 7)} ${a}"` with a = 2^71 + 9 prints `1 6504680288289816578`; the results for `isqrt`, `lcm` and `contains` are as described.
+
 **Q493. High, confirmed by running. A union value with a big integer inside crashes a program that is linked with the Zed runtime.** `s1_rc_drop_tagged` in `zed/prelude/rt_exports_s1_abi/s1_abi_slab_rc.zed`. The payload of the `int` case is released as if it were always a heap address. *Failure:* with `type T = #big(int) | #txt(Utf8String) | #no;`, a loop that builds `#big(2^71 + i)`, `#txt(…)` and `#no` in turn prints 140 with the C runtime and ends with signal 11 with the archive, in `s1_rc_drop_tagged`. A direct call `s1_rc_drop_tagged(0, handle, mask)` for a big-integer handle with mask 1, 4 or 5 releases the number in C and crashes in the Zed function. Q485 says that lists, maps, pairs and union payloads ignore big integers, so that numbers are lost or used twice; the crash is recorded only here. *Reach:* programs linked with the archive. *Fix:* test for the marker `0x5A45444249` in the upper bits before the word is used as an address, and call `s1_int_drop`, as the C function does. Test a union with a big-integer payload under every mask.
+
+*Status:* partly repaired, confirmed by running at `95b0ea9ca`. The source file is unchanged since `bc3892b8c`, but compiled with a compiler of `b26ddca82` it no longer crashes: the program with `#big`, `#txt` and `#no` prints 140 with both runtimes. The number is still not released: `s1_rc_drop_tagged(0, 2^70 + 1, 1)` lowers the count of living objects by 1 in C and by 0 in Zed, and a loop that makes 10 `#big` values leaves 10 objects (0 with the C runtime). After 127 such values Q444 applies and every further big integer becomes 0.
 
 **Q494. Medium, confirmed by running. Large results of `gcd`, `lcm`, `midpoint`, `sat_sub` and `alg_div` are never released (C runtime, every compiled program).** `zed/selfhost/stage1_driver/rc_meta_syms.zed:220-239` (`RT_INT_SYMS`) and the copy in `zed/selfhost/stage1_driver/rt_abi_spec.zed` list the runtime functions whose result is an owned big integer. `s1_math_gcd`, `s1_math_lcm`, `s1_math_midpoint`, `s1_math_sat_sub` and `s1_math_alg_div` are missing, although the C functions return a new big integer when the result does not fit in 64 bits (`rt_shim.c:19205`, `:19219`, `:19511`, `:19545`, `:19507`). C81 describes the same gap for `s1_val_abs` only. *Failure:* `a = 2 ^ 71 + 9; "${gcd(a, a)}"` prints the right number, but the leak check ends with exit code 86 and 1 living object; `lcm(a, 6)`, `midpoint(a, 3)`, `sat_sub(a, 1)` and `alg_div(a, 3)` do the same. A loop with 3,000,000 calls of `lcm(a, i + 1) > 5` leaves 2,999,999 living objects and reaches 194 MB. There is no leak for `abs`, `isqrt`, `factorial`, `iroot`, `clamp`, `abs_diff`, `sat_add`, `^`, `mod` and `div`. The compilers of `6c8ba63bb`, `69c9783ca` and `24d4cad28` agree. *Reach:* every compiled program that uses these functions with integers beyond 64 bits; the results are right, only memory grows. *Fix:* add the five names to both lists. Add a test that calls every runtime function with an integer result with large arguments and the leak check on, so that a missing name is noticed.
 *Second check:* own program, a loop with `gcd(a * (k + 1), a)` for a multiple of 10^30: the result is right, and the leak check reports one lost object with compilers of `72bf7579e`, `6c8ba63bb` and `24d4cad28`.
 
+*Status:* open at `95b0ea9ca`; confirmed by running with a compiler of `b26ddca82` (`lcm(a, 6)`, `gcd(a, a)` and `midpoint(a, 3)` end with exit code 86 and 1 living object), and by reading (`rc_meta_syms.zed` and `rt_abi_spec.zed` are unchanged up to `95b0ea9ca`).
 
 **Q495. Medium, confirmed by running. More integer functions of the Zed runtime give wrong results for big integers and for some small numbers.** `zed/prelude/rt_unified_pure/rt_unified_math_str_abi.zed:137-223` and `zed/prelude/rt_exports_s1_gap/s1_gap_f64_core.zed:370-398`. *Failure (C runtime, archive):* `sat_sub(63, 64)`: 0, -1, and `sat_sub(3, 7)`: 0, -4, because line 206 saturates at the limits of 64 bits and not at 0 (Q324 names another copy of the function). For a = 2^71 + 9: `ilog2(a)`: 71, 62; `ilog(2, a)`: 71, 64; `midpoint(a, 3)`: 1180591620717411303430, 3252340144144908290; `ctz(2^70)`: 70, 1; `popcnt(2^70)`: 1, 15; `iroot(2, a * a)`: 2361183241434822606857, 4294967295. `floor(2.0e30)`: 2000000000000000039769249677312, -8292815763849347072. `s1_f64_trunc_to_int(1e21)`: 1000000000000000000000, 9223372036854775807, with the tag for success. `s1_bin_zigzag_encode(2^62)`: 9223372036854775808, -9223372036854775808. `s1_bin_zigzag_decode(-1)`: 0, -9223372036854775808. In addition, results in the reserved range 6504680288289816576 to 6504680288306593791 are returned as plain words, for example by `sat_sub(6504680288289816577, 0)`, and are then read as handles of other numbers. *Reach:* programs linked with the archive. *Fix:* test each argument for the big-integer marker and use the operations for big integers; use `if a > b { a - b } else { 0 }` in `s1_math_sat_sub`; pass each result through the function that packs values of the reserved range. Compare with the C function over the values listed here.
 
+*Status:* open at `95b0ea9ca`, confirmed by running: `ilog2(a)` 62 (right 71), `iroot(2, a * a)` 4294967295 (right 2361183241434822606857), `floor(2.0e30)` -8292815763849347072, `sat_sub(3, 7)` -4 (right 0), `ctz(2^70)` and `popcnt(2^70)` 1 and 15 (right 70 and 1). One more function belongs here: `s1_arr_sum_i64([6504680288289816576, 6504680288289816577])` gives 13009360576579633152, right 13009360576579633153, and leaves one object.
+
 **Q496. Medium, confirmed by running. `serializeText` of a map or of its keys prints memory addresses with the Zed runtime.** The function stands only in `zed/prelude/rt_exports_s1_tail`, which the release script does not link; programs were therefore linked with the archive and this folder. *Failure:* `m.keys().serializeText()` and `m.serializeText()` for a map with text keys print the keys and values with the C runtime and decimal addresses with the Zed modules, so the output also changes between runs. The place in the source was not found. *Reach:* at `bc3892b8c` none, because the folder is not linked and such a program does not link; `a34048941` adds the folder to the archive, so from then on every program that prints a map this way (the later state was not run). *Fix:* follow the type description of the map for keys and values, as the C function does, before the module is added to the release script. Test maps with text keys, nested lists and unions.
+
+*Status:* open at `95b0ea9ca`, confirmed by running, and now within reach of the release archive, because `a34048941` links the module: `{a: 1, b: 2, c: 3}` prints as `{{0,0,4195840,1,1,16842753},...}` and its keys as `[4195840,4195872,4195904]`. Probable cause, inferred: maps that the archive builds with text or record keys carry the object kind 5 (box) in their header instead of 4 (map), seen in the comparison of the map functions, so the text conversion walks them as boxes.
 
 **Q497. Low, confirmed by running. A record with more than 48 fields leaks its later fields with the Zed runtime.** `zed/prelude/rt_exports_s1_abi/s1_abi_slab_rc.zed:198`, `s1_abi_arr_str_math.zed:148` (same folder) and `zed/prelude/rt_exports_s1_full/s1_full_gap_exports.zed:118` limit the release of fields to the first 48, although `s1_box_alloc_big` stores a bitmap for the later ones. *Failure:* a box with 60 text fields made with `s1_box_alloc_big` and released once leaves 0 living objects with the C runtime and 12 with the archive; a compiled program with such a record leaves 24. With 47 fields nothing is left. *Reach:* programs linked with the archive that have a record with more than 48 fields. *Fix:* for boxes made by `s1_box_alloc_big`, read the bitmap behind the fields and release every marked field in all three copies.
 
+*Status:* open at `95b0ea9ca`, confirmed by running (a box with 60 text fields leaves 12 objects, 0 with the C runtime).
+
 **Q498. Low, confirmed by running. Smaller differences between the Zed runtime and the C runtime.** (1) Division and remainder by zero stop the program in C (signal 4); the Zed functions return 0. (2) `s1_str_from_codepoint` gives an empty text for 55296, 1114112 and -1 in C and the replacement character U+FFFD in Zed. (3) `s1_rt_strict_enabled` follows the environment variable `ZED_RT_STRICT` in C and is always 1 in Zed (`zed/prelude/rt_unified_pure/rt_unified_gap_abi.zed:192`). (4) `s1_stderr_write` returns 0 in C and the number of bytes in Zed. *Reach:* programs linked with the archive. *Fix:* use the C result in all four; for (1) stop the program with the same signal, because a result of 0 hides a program error.
+
+*Status:* open at `95b0ea9ca`, confirmed by running, all four parts.
+
+**Q499. High, confirmed by running. In the Zed runtime `nested_fix` never looks at the edges: it returns the seeds, ignores the fuel limit, and leaves two objects.** `zed/prelude/rt_exports_s1_tail/s1_tail_wave_memo_abi.zed:370-392` (`s1_nested_fix_checked`). The body copies the list of seeds. The only use of the edges is `_e = if twm_is_map(edges_ptr) { 0 } else { 0 }`. The C function (`rt_shim.c:18179`) computes the reachable nodes for each wave. *Failure:* `nested_fix([zset([(1, 2, 1), (2, 3, 1)])], [zset([(1, 0, 1)])], 16)` as a compiled program: the first result has 3 nodes with the C runtime and `.len` 0 with the archive. With the edges 1 to 2, 2 to 3, 3 to 4 and fuel 1, C returns `#boundary`, the archive returns a list of one wave. Called directly with a set that contains the weights 1:5, 5:1, 7:-1 and no edges, C gives {1:1, 5:1} and the archive gives {1:5, 5:1, 7:-1}. Measured with a compiler of `b26ddca82` and the archive sources of `95b0ea9ca` (export names and Q489, Q490 corrected by hand). The repository test `t30_dbsp_nested_fix_signed_edge_waves.zed` compares only the number of waves and, for the fuel limit, the empty list; the first two of its three checks cannot notice this fault (by reading). *Reach:* every program that calls `nested_fix` and is linked with the archive. *Fix:* write the function: for each wave add the signed edges to the current edge set, start from the nodes with positive total weight, repeat until no node is added or the fuel is used up (`bnd_tag`), and return a set with weight 1 per reached node. Until then leave the name out of the archive, so that linking fails with a clear message. Compare the nodes of each wave in the test. The repair was not built.
+
+**Q500. Low, confirmed by running. Three functions of the Zed runtime silently return an empty or a zero result where the C runtime stops with a message or prints the number.** `zed/prelude/rt_exports_s1_tail/s1_tail_box_any_abi.zed:335-346` (`s1_codec_apply`, `s1_serialize_bytes`) and `zed/prelude/rt_exports_s1_abi/s1_abi_slab_rc.zed:349-367` (`s1_int_return_main`). *Failure:* `s1_serialize_bytes` of anything but a text, and `s1_codec_apply` of anything, return the empty text; the C functions stop with "not supported in compiled programs" (the repair of C71). `s1_int_return_main(2^70)` prints nothing and returns the lowest 8 bits, here 0, so a program whose `main` returns 2^70 looks successful; C prints 1180591620717411303424. Q403 describes the same for another replacement module. *Reach:* programs linked with the archive. *Fix:* stop with the same message as C in the first two; print the decimal text in the third. The repair was not built.
+
+**Q501. Low, confirmed by running. `s1_arr_stream_distinct` and `s1_coll_contains` of the Zed runtime compare addresses or miss texts where C compares contents.** `zed/prelude/rt_exports_s1_tail/s1_tail_arr_stream_abi.zed:281-299` (comparison `== v`) and `s1_tail_coll_abi.zed:215-252` (no case for a collection that is a text). *Failure (direct calls from C; C result, then Zed result):* distinct of `["ab", "", "ab"]` with separately built texts: 2 elements, 3; of `[[1], [1]]`: 1, 2; `s1_coll_contains("abc", "ab")`: 1, 0. *Reach:* small. The compiler calls the first function only for streams of weighted sets, which take another branch, and `"abcdef".contains("cd")` in a compiled program uses another function and is right. Only code that calls these names directly is affected. *Fix:* use the value comparison of the runtime (`s1_val_eq`, after the repair of Q455) in the first function and add the substring case to the second. The repair was not built.
+
+**Q502. Low, confirmed by running. The fault of Q404 is still present for negative numbers in the neighboring exports: the bit pattern of a negative `f64` comes back as a positive number above 2^63.** `zed/prelude/rt_dropin/dropin_num_bigint_rat_ad.zed:275` (`s1_f64_to_bits`), also `:67, :85, :90, :342, :360, :394, :433, :436`, and `zed/prelude/rt_dropin/dropin_text_regex_packed.zed:333, :485`. All of them hand out the result of `rt_f64_to_bits` unchanged, which is the unsigned pattern; the C runtime returns `int64_t`.
+*Failure:* `s1_f64_to_bits(-0.5)` returns a positive integer that needs more than 64 signed bits; right -4620693217682128896. `s1_f64_to_bits(-0.0)` differs from -9223372036854775808. Run for `s1_f64_to_bits`; the other places by reading.
+*Reach:* only tests use the two drop-in modules.
+*Fix:* one local helper that subtracts 2^64 from values of at least 2^63, used by every export that returns a bit pattern.
+
+**Q503. High, confirmed by running. The sine, cosine and tangent written in Zed are wrong for large arguments and exceed 1 without limit.** `zed/prelude/rt_exports_s1_gap/s1_gap_f64_trig.zed` (`gft_trig_k`, `gft_trig_rem`; exported as `s1_f64_sin`, `s1_f64_cos`, `s1_f64_tan` and used by `s1_f64_bits_unary`) and the identical code in `zed/prelude/rt_exports_s1_num/s1_num_alg_math.zed` (`am_trig_k`, `am_trig_rem`; used by `alg_sin`, `alg_cos`, `alg_cexp_store`, `alg_cpow_store`, added by `ba91e0ee9`). The argument is reduced by subtracting k times pi/2 in three parts. This is exact only while k has few enough bits, and from about 1e9 on it has too many. Above 2^63 the conversion of k to an integer also wraps, so the remainder is a huge number that is put into the polynomial.
+*Failure:* results of `s1_f64_sin` and `s1_f64_cos`, compared with the C library: sin(1e9) is 0.54584339950673 (right 0.54584344944870); sin(1e10) is -0.48750586896 (right -0.48750602509); sin(1e15) is 0.88414456 (right 0.85827279); sin(1e19) is 3.9e23 (right -0.92706317); sin(1e22) and cos(1e22) are infinity (right -0.85220085 and 0.52321479). Up to 1e8 the results agree with the C library within 2 units in the last place.
+*Reach:* every program that uses `sin`, `cos` or `tan` and is linked with the runtime without C (by reading of the exports), and complex powers and exponentials with a large imaginary part. The C runtime calls the C library and is right, so the same program gives different results with the two runtimes.
+*Fix:* for |x| above 2^20 reduce with a stored table of about 1200 bits of 2/pi (Payne-Hanek method), or with the integers of arbitrary size that the runtime has; keep one implementation and let the other module import it; add a test with 1e9, 1e10, 1e15, 1e19, 1e22 and 1e300 against values from the C library, and check that infinity and NaN give NaN.
+*Second check:* the reduction and the constants of `gft_trig_k` and `gft_trig_rem`, copied to Python from `9bcbae193`, give the same wrong values for 1e9, 1e10 and 1e15 (0.5458433995, -0.4875058690, 0.8841445621) when the exact sine is taken of the remainder, so the reduction is the cause. For 1e19 the remainder is 175 instead of at most 0.79.
+
+**Q504. Medium, confirmed by running. The Zed versions of `s1_any_push` and `s1_any_set` change the caller's array; the C functions leave it unchanged.** `zed/prelude/rt_exports_s1_num/s1_num_bytes_any_abi.zed` (`s1_any_push`, `s1_any_set`, `ba91e0ee9`). The C functions take their own reference to the array first, so the shared array is copied before the change. The Zed functions hand the caller's reference to `s1_arr_push_rc` and `s1_arr_set`, which write in place when the count is 1, and which drop the array when the index is out of range. For maps the Zed function keeps the old value, so the two kinds of collection also behave differently.
+*Failure:* `a = push(0, 10); b = push(a, 20)`: length of `a` is 1 in C and 2 in Zed, and `a` and `b` have the same address in Zed. `c = set(b, 0, 99)`: `b[0]` is 10 in C and 99 in Zed. `set(c, 7, 5)` with an index out of range: `c[0]` is still 99 in C; in Zed the array has been released and reading it gives an error. A caller written for the C function, which releases both values, releases the array twice.
+*Reach:* no compiled program yet, because these functions have an extra memory parameter and are not under the C name in a released archive; it matters as soon as they replace the C functions, which is their stated purpose.
+*Fix:* call `s1_rc_dup` on the array before the push or the set, as the C functions do, and extend `s1_num_abi_rtg_tests` with the three cases above, checking old and new value.
+
+**Q505. Medium, confirmed by running. The start object of Stage Z17 drops the upper bits of whole numbers above 64 bits without an error, returns 0 for a division by zero, and ends with signal 8 for `-2^63 div -1`.** `zed/prelude/rt_exports_s1_ecs/s1_ecs_v091_elf_glue.zed:431` (`emit_z17_start_rt_obj_packed`), at `9bcbae193`. The 7328 bytes were decoded and disassembled. `s1_int_add_slow`, `_sub_slow`, `_neg_slow` and `_mul_slow` are a plain `lea`, `sub`, `neg` and `imul`; `s1_int_shl` drops the bits that leave the register; `s1_int_div_slow` and `_mod_slow` return 0 for a zero divisor and do not treat `-2^63 div -1`. Compiled code calls these functions exactly when the 64-bit result overflowed. This is the fault of E380, E390 and Q360 in one more start object; the repairs of those entries did not reach it.
+*Failure:* called from C, the decoded `s1_int_add_slow(9223372036854775807, 1)` gives -9223372036854775808, `s1_int_mul_slow(9223372036854775807, 4)` gives -4, `s1_int_shl(1, 70)` gives 0, `s1_int_div_slow(7, 0)` gives 0, and `s1_int_div_slow(-9223372036854775808, -1)` ends with signal 8. Right: the exact large number, or a stop with a message; the C runtime stops at the division by zero.
+*Reach:* only `scripts/test_zero_c_shim_ecs_v091_hw.py`, which links this object with its own test program. `zed/prelude/rt_exports_s1_ecs/s1_ecs_v091_rtg_tests.zed` checks only the header of the object, so it cannot notice the fault.
+*Fix:* use the same code as the repaired `zed/prelude/rt_exports/rt_export_elf_glue.zed`: test the overflow flag and stop with a message, stop at a zero divisor, and treat `-2^63 div -1` separately. Keep the assembly text beside the bytes, so that nobody has to decode them. Add a test that calls the functions with these five inputs.
+
+**Q506. Low, confirmed by running. In the same Stage Z17 start object the comparison function gives wrong answers for three of its six codes.** `zed/prelude/rt_exports_s1_ecs/s1_ecs_v091_elf_glue.zed:431`, function `s1_int_cmp_slow`, at `9bcbae193`. The compiler and the C runtime use 13 for "greater or equal", 14 for "less or equal" and 15 for "greater". The machine code uses `setle` for 13, `setg` for 14 and `setge` for 15. Codes 4, 5 and 12 are right. The start objects of `rt_export_elf_glue.zed`, `rt_all_elf_glue.zed` and `s1_abi_elf_stubs.zed` (Stages Z6, Z12 and Z13) were decoded as well and have all six codes right.
+*Failure:* called from C, `s1_int_cmp_slow(7, 2, 13)` gives 0, right is 1; `s1_int_cmp_slow(7, 2, 14)` gives 1, right is 0; `s1_int_cmp_slow(1, 1, 15)` gives 1, right is 0.
+*Reach:* none today, by reading. Compiled code calls the function only when `g_s1_bigint_active` is not 0, and nothing in this object sets that variable. The fault takes effect as soon as this object is linked with code that creates large numbers.
+*Fix:* `setge` for 13, `setle` for 14, `setg` for 15. Compare all six codes with the C runtime for the pairs (1, 2), (2, 1) and (1, 1) in a test of every start object.
+
+**Q507. Medium, confirmed by running. Since `e3374490f` maps and sets with pair, tuple or record keys leak every key they are given.** `zed/prelude/rt_exports_s1_coll/s1_coll_map_set_abi.zed:386` (`mdkr`), used by `s1_map_set` (`:401`) and `s1_set_add` (`:436`). The repair of Q470 replaces the guess about ownership by a rule for the key kind: only the kinds 1 (text) and -1 (generic) are owned. Kinds of 2 and more (pairs and tuples) are not. The C functions `s1_map_set` and `s1_set_add` pass `kkind != 0 ? 1u : 0u` (`zed/selfhost/stage1_driver/rt_shim.c:8557`), so there every kind except plain integers is owned.
+*Failure:* `s1_map_set(0, pair("a", 7), 5, 2)`, then the map is dropped: 2 objects stay allocated (the pair and its text); the same with `s1_set_add`. C: 0. Before `e3374490f` the guess recognized the pair as a live object and released it.
+*Reach:* no program imports the module; it is compiled into the runtime archive without C by the scripts, and used by tests.
+*Fix:* `if kk != 0 then 1 else 0`. The tests `s1_coll_rtg_tests.zed:114` and `prelude/tests/w149_15_d24_q370_q374_rtg_tests.zed:131` pass pieces of a raw buffer as kind-2 keys; they must pass counted pairs instead. Add a test that drops a map with a pair key and checks for zero live objects.
+
+**Q508. Medium, confirmed by running. A map or set that lies inside a pair, a box or a list is not emptied when the outer object is freed.** `zed/prelude/rt_kernel/rtk_mem_slab.zed:455` (`drop_release_children`), `zed/prelude/rt_exports_s1_coll/s1_coll_map_set_abi.zed` (`drop_opt`), `zed/prelude/rt_exports_full/rt_exp_map_set_dense.zed:118` (`rc_touch`). `e3374490f` releases a map that is directly the value of a map. As soon as another object lies between them, the release goes to the general function of the memory module, and that one does not know the form of a table.
+*Failure:* a map whose value is a pair whose first field is a map with the text "x" as value: after the outer map is dropped 1 object stays allocated, in both map modules. C: 0.
+*Reach:* as above.
+*Fix:* teach `drop_release_children` the two table marks (`MAP_AUX`, `SET_AUX`): walk the entries with the ownership bits stored in the table, then free the entry buffer. Then the special cases in the two map modules can go.
+
+**Q509. Medium, confirmed by running for lists, by reading for sets and maps. Lists, sets and maps as keys are compared by address in the map module of the Zed runtime.** `zed/prelude/rt_exports_s1_coll/s1_coll_map_set_abi.zed:69-90` (`cmp_word_raw`) and `:126-150` (`hash_word_raw`). The functions compare the content of texts, pairs and boxes; every other object goes to `cmp_i64` on the two addresses. Q375 describes the same fault in the module `rt_exports_s1_full`.
+*Failure:* two separate lists `[1, 2]` with key kind -1: `s1_key_cmp` gives -1 and a set of both has length 2. C (`s1_key_cmp`, `rt_shim.c:8118`): 0 and length 1.
+*Reach:* as above.
+*Fix:* add the array case to both functions (compare and hash the elements, then the length), and for sets and maps the comparison of sorted entries that `s1_val_cmp_rc` in C uses.
+
+**Q510. Low, confirmed by running. Key comparison still takes a plain number for a text when the number equals a live address, and gives up at depth 32.** `zed/prelude/rt_exports_s1_coll/s1_coll_map_set_abi.zed:69-71`, `:126`. The pair fields carry no kind, so `is_rc_live` decides. Below 32 levels the comparison falls back to addresses.
+*Failure:* (1) two pairs `(n1, 1)` and `(n2, 1)` with plain integers, where n1 and n2 are the addresses of two different texts "a": compared as equal, set length 1; C: 2. (2) Two equal keys that are nested 40 deep compare as -1; C gives 0, also at depth 200.
+*Reach:* as above.
+*Fix:* use the field mask in the header of the pair (which C sets from the types) instead of the address test; remove the depth limit or report an error there.
+
+**Q511. High as soon as it is used, confirmed by running. Large integers of the numeric Zed runtime are silently wrong once the memory block is larger than 16 MB.** `zed/prelude/rt_exports_s1_num/s1_num_bigint_alg_abi.zed:42` (`p = m.base + bitAnd(v, 16777215)`) and `:78` (`bitOr(S1_BI_TAG_VAL, ar.val - m1.base)`); the module `s1_num_map_tree.zed` added by `ba91e0ee9` stores its keys and values with the same functions. The number that stands for a large integer has 24 bits for the distance from the start of the memory. A larger distance is put into the tag bits with `bitOr`, without a check.
+*Failure:* memory of 64 MB, 20,000,000 bytes already in use: `shl(1, 70)` returns error 0, but the result is not recognized as a large integer and prints as a number with 19 digits; right: 1180591620717411303424 (22 digits). 2^4000 + 1 prints 19 digits; right: 1205.
+*Reach:* no program imports the modules; the script `scripts/test_zero_c_shim_s1_num_prog_hw.py` builds them into the runtime archive.
+*Fix:* number the large integers with a table of slots, as C does, or return the out-of-memory error when `ar.val - m1.base` is above 16777215.
+
+**Q512. Medium, confirmed by running. The complex exponential and power functions of `ba91e0ee9` give wrong or infinite results for large arguments.** `zed/prelude/rt_exports_s1_num/s1_num_alg_math.zed:169-188` (`am_trig_rem`) and `:84-93` (`am_trunc_i64`). The angle is reduced with three constants only, and the number of quarter turns goes through a 64-bit integer; above about 1e9 digits are lost, above 2^63 the shift count is out of range.
+*Failure:* exp(0 + 1e10 i): (0.8731197098, -0.4875058690), C and right (0.8731196227, -0.4875060251). exp(0 - 1e22 i): (1.38e84, 9.98e88), C (0.5232, 0.8522). exp(0 + 1e200 i): (inf, -inf), C (0.7651, -0.6440). (0.1, 0) to the power (3, 1e200): inf, C 8.3e-5. Of 529 pairs of special and ordinary arguments, 10 powers are finite in C and infinite or NaN in Zed.
+*Reach:* as above.
+*Fix:* use the reduction that the scalar functions `s1_f64_sin` and `s1_f64_cos` of the runtime use (with the long table of 2/pi above 2^20), and add the angles 1e10, 1e22 and 1e200 to the test.
+
+**Q513. Low, confirmed by running. The generic map of the numeric Zed runtime compares pairs, boxes and lists as keys by address.** `zed/prelude/rt_exports_s1_num/s1_num_map_tree.zed` (`mt_key_cmp`), new in `ba91e0ee9`. Equal texts are merged, equal pairs are not. This is the class of Q375.
+*Failure:* two separate pairs (1, 2) as keys give a map of length 2; C compares the content and gives 1.
+*Reach:* as above.
+*Fix:* share one content comparison between all map modules of the Zed runtime.
+
+**Q514. High as soon as it is used, confirmed by running. The C-callable functions for unboxed arrays lose the reference of a big integer, so the number is freed while an array still holds it.** `zed/prelude/rt_exports_s1_ecs/s1_ecs_v091_cabi_p2.zed:46, 90-92` (`c2_bi_dup`, `c2_bi_drop`) and `s1_ecs_v091_cabi_p34.zed:65, 85, 91`, new in `ba91e0ee9`. The functions declare the loaded word as `int` and test `bitAnd(v, -16777216) == C2_BI_TAG_VAL`. In compiled code a word with the mark of a big integer already is a big integer: `bitAnd` works on its value and not on the word, the test is always false, and the compiled function releases the value after use. It is the same mistake as in Q492, in other functions.
+*Failure:* push the struct (2^63 + 4, 1) into an unboxed array `u`, call `s1_rc_dup(u)` and then `s1_arr_unboxed_set_field(u, 0, 2, 1, 9, 999)`: 2 live objects, C 3. After `u` is dropped, field 0 of the copy minus (2^63 - 1) gives -2718691748564959230; C and right: 5.
+*Reach:* no Zed module imports the three `cabi` modules; the scripts build them into the runtime archive.
+*Fix:* test the raw word with the machine code function `__rt_bi_slot`, as `rt_exports_s1_abi` does since `24d4cad28`, and add a C caller to the script that puts a big integer into a shared array. The Zed test uses the `rtk_` versions and cannot see this.
+
+**Q515. High as soon as it is used, confirmed by running. The general drop function of the Zed runtime unmaps twice as much memory as a packed `[f32]` array has.** `zed/prelude/rt_exports_s1_abi/s1_abi_slab_rc.zed:194` (`slab_enqueue_children`, kind 1) calls `slab_sys_munmap(data, slab_page_round_up(shl(cap, 3)))` for every array. The buffer of a packed `f32` array has 4 bytes for each element; `s1_ecs_v091_cabi_p1.zed:166-176` maps and frees `shl(cap, 2)`. The memory behind the buffer belongs to something else.
+*Failure:* `f = s1_arr_f32_new(2000)`, one push, `s1_rc_drop(f)`: signal 11. C: runs, 0 live objects. With 4 elements nothing happens, since both sizes round to one page. `s1_arr_f32_drop` is right, but an `f32` array inside a list, record or map is always freed through the general function.
+*Reach:* as above.
+*Fix:* read the packed mark in the header and use `shl(cap, 2)` for it. Add a packed array of 2,000 elements inside a list to the C caller.
+
+**Q516. Medium, confirmed by running. The Zed version of `s1_arr_unboxed_push_n` crashes when an element of the array is pushed to the same array and the buffer grows.** `zed/prelude/rt_exports_s1_ecs/s1_ecs_v091_cabi_p2.zed:184-185`: the old buffer is unmapped before the fields are copied. The same order stands in `s1_ecs_v091_unboxed.zed:197-200`. The C function has the known fault of C70 point 8, but there the old contents are usually still intact; here the page is gone.
+*Failure:* `s1_arr_unboxed_push_n(u, 2, <pointer to element 0 of u>)` with 2, 4, 8 or 16 elements: signal 11. C without strict mode and right: `11, 22`.
+*Reach:* as above.
+*Fix:* copy the fields into the new buffer before the old one is freed, in both files.
+
+**Q517. Medium, confirmed by running. A put after the array got a second owner writes the new value into the array of the other owner.** `zed/prelude/rt_exports_s1_ecs/s1_ecs_v091_aux.zed:246-250` (`rtk_s1_arr_put_slot`, condition `|| __rt_load_u64(mem, slot_a) == 0`) and the C-callable copy in `s1_ecs_v091_cabi_p34.zed`. `ba91e0ee9` replaces the fault of Q429 point 3 by another one. The test puts back the unchanged value, so it cannot see the difference.
+*Failure:* take slot 0 of an array, `s1_rc_dup(outer)`, put the new value 777: the same array comes back and the other owner reads 777. In C a new array comes back and the other owner reads 0. Right: the other owner reads the old value. Lengths 1, 2, 3 and 40 behave the same.
+*Reach:* as above.
+*Fix:* as proposed in C70 point 7: stop with a message when `taken_flag == 1` and the array is shared, or require the caller to restore the old value first. Put a changed value in the test.
+
+**Q518. Low, confirmed by running. The general drop leaves big integers of an unboxed array allocated, and wrong use of the packed-array functions is silent.** `s1_abi_slab_rc.zed:194` (no walk over the fields of an unboxed array) and `s1_ecs_v091_cabi_p1.zed`, `_p2.zed`. (1) `s1_rc_drop` of an unboxed array with one big integer: 1 live object, C 0; `s1_arr_unboxed_drop`: 0. (2) `s1_arr_f32_push_bits` on an ordinary array returns 0, `s1_arr_f32_drop` on an ordinary array returns without doing anything, `s1_arr_unboxed_push_n` with a wrong width returns 0; C stops with a message in the three cases.
+*Failure:* as described; a wrong call by the compiler would lose data without a message.
+*Reach:* as above.
+*Fix:* walk `len * width` words in the general drop; end the process with the messages of the C functions.
+
+**Q519. High, confirmed by running. The new drop helpers of the pure Zed runtime unmap a size class instead of a length, so ordinary list programs crash.** `zed/prelude/rt_exports_s1_tail/s1_tail_ad_ext_abi.zed:93`, `s1_tail_arr_sort_abi.zed:125`, `s1_tail_box_any_abi.zed:85`, `s1_tail_zset_abi.zed:124, 289` (all `504cf07e9`); older copy `zed/prelude/rt_exports_s1_gap/s1_gap_arr.zed:96` (`gar_rc_drop`, `aa2301e46`)
+Since `db4f15ae8` (an ancestor of `504cf07e9`) objects up to 1024 bytes come from slab pages, and the first header word holds the size class plus one (1 to 7), not the length of a mapping. `s1_abi_arr_str_math.zed:177` and `s1_full_gap_exports.zed:78` test for that. The places above call `munmap(p - 32, word)` without the test. If the object is the first of its page, the kernel removes the whole page with all other live objects in it; otherwise the call fails and the block is lost to the free list.
+*Failure:* a program that prints `[3, 1, 2].integrate()`, linked with the pure Zed archives: system calls `munmap(0x...10040, 2) = -1 EINVAL`, `munmap(0x...10000, 2) = 0`, then a segmentation fault. Right (C runtime): `[3,4,6]`. The same crash comes from `.differentiate()`, `.delay(1)`, `.window(2)`, `.sliding_window(..)`, `.partition(..)`, `sortBy` with a text key and `[3, 1, 2].sortBy(x -> [x, 1])`.
+*Reach:* only `scripts/test_zero_c_shim_s1_tail_hw.py` and `scripts/stage_z20d_zero_c_shim_cutover_gate.py` link these units today; no CI job runs them and no shipped build uses them. It becomes a fault of every program as soon as the C runtime is replaced.
+*Fix:* export one release function from `s1_abi_slab_rc.zed` and call it from all units; until then add the test for 1 to 7 at each place. Add `integrate` and `sortBy` programs that allocate enough to use more than one page to the test.
+
+**Q520. High, confirmed by running. Every "is this a heap object" test of the pure Zed runtime reads memory at ordinary numbers.** `zed/prelude/rt_exports_s1_tail/` (`504cf07e9`): `s1_tail_ad_core_abi.zed:59`, `s1_tail_alg_linalg_abi.zed:64`, `s1_tail_arr_fold_abi.zed:71`, `s1_tail_arr_hof_abi.zed:64`, `s1_tail_arr_sort_abi.zed:54`, `s1_tail_arr_stream_abi.zed:77`, `s1_tail_arr_win_abi.zed:58`, `s1_tail_box_any_abi.zed:67`, `s1_tail_coll_abi.zed:29`, `s1_tail_dl_zabi_abi.zed:68`, `s1_tail_iset_abi.zed:65`, `s1_tail_map_abi.zed:49`, `s1_tail_rat_abi.zed:65`, `s1_tail_wave_memo_abi.zed:65`, `s1_tail_zset_abi.zed:52`, `s1_tail_zset_query_abi.zed:63`
+The test is `p > 4096 && bitAnd(p, 7) == 0 && load(p - 24) == MAGIC`. It is applied to values that may be plain integers or the bits of a float.
+*Failure:* `[5, 3, 8].group(x -> x * 8192)`: C prints `{24576:{1:3},40960:{0:5},65536:{2:8}}`, the pure Zed build ends with a segmentation fault. The same crash: `s1_ad_eval(8192, 5)` (C returns 8192) and `s1_coll_contains_typed(8192, 1, 0)` (C returns 0).
+*Reach:* as above.
+*Fix:* decide by the element or key type that the caller passes, never by the value. Where a value of unknown kind must be tested, compare the address with the list of mapped slab pages before reading.
+
+**Q521. High, confirmed by running. Sorting in the pure Zed runtime compares lists, records and nested tuples by address or not at all.** `zed/prelude/rt_exports_s1_tail/s1_tail_arr_sort_abi.zed:144-194, 328` (`tas_cmp_f64`, `tas_cmp_val`, `s1_arr_sort_dir`, `s1_arr_sort_by_dir_rc`, `504cf07e9`)
+`key_spec` is reduced to its low 4 bits; the descriptor form (low 3 bits equal to 6) that the compiler passes for records and tuples is not read. `tas_cmp_val` has no case for arrays and maps, and compares the second word of a pair as a number even when it is a text.
+*Failure (C runtime on the left, pure Zed runtime on the right):* `[[3,1],[2],[1,9]].sort()`: sorted by content / unchanged. `[(2,"b"),(1,"z"),(1,"a")].sort()`: `(1,"a"),(1,"z"),(2,"b")` / `(1,"z"),(1,"a"),(2,"b")`. Records `P(1.0,"z")`, `P(1.0,"a")`: "a" first / "z" first. `sortBy(r -> (r.id, r.tag))`: "a" before "b" / "b" before "a". `[2.5, 0.0, -0.0, 1.0].sort()`: -0.0 before 0.0 / input order kept. The result depends on where objects lie in memory, so the same program can give different output.
+*Reach:* as above.
+*Fix:* port `s1_val_cmp_rc` with descriptors once and use it in sort, group, z-sets and `contains`; stop with an error for a key form that is not known.
+
+**Q522. High, confirmed by running. Z-sets of the pure Zed runtime cannot be printed, and joining or removing duplicates crashes.** `zed/prelude/rt_exports_s1_tail/s1_tail_box_any_abi.zed:190` (`tba_ser_known`), `s1_tail_zset_query_abi.zed`, `s1_tail_arr_stream_abi.zed:282` (`504cf07e9`)
+The text conversion has no case for map nodes and prints the six internal words of the tree node.
+*Failure:* `zset([(1,2,1),(1,2,1)])`: C prints `{{1,2}:2}`, Zed `{0,0,{1,2},2,1,16973825}`; with texts as keys C prints `{{a,b}:2}`, Zed prints two addresses. `a = zset([(1,2,1),(2,3,1)]); a.zset_join(a)`: C prints `[{1,{2,2},1},{2,{3,3},1}]`, Zed crashes. `["a","b","a"].stream_distinct()`: C prints `["a","b"]`, Zed crashes. Two equal list keys, `zset([([1,2],0,1),([1,2],0,1)])`: C has one row of weight 2, Zed two rows of weight 1.
+*Reach:* as above.
+*Fix:* add the map, z-set and interval set cases to the text conversion; compare keys by content.
+
+**Q523. Medium, confirmed by running. Several functions of the pure Zed runtime return other numbers than the C functions they replace.** `zed/prelude/rt_exports_s1_tail/` (`504cf07e9`)
+*Failures (C result, then Zed result):*
+`s1_rat_from_str("0.1234567890123456789")` (`s1_tail_rat_abi.zed:129, 228`): denominator 10^19, then 10^18, so the value is ten times too large; cause: `trat_pow10` stops at 18 places. `s1_rat_from_str("1/0")`: program stops, then the value 0.
+`s1_int_to_lowfloat(2^60 + 2^36 + 1, 14)` (`s1_tail_rat_abi.zed:290`): `0x43b0000020000000`, then `0x43b0000000000000` (rounded twice). `s1_rat_to_lowfloat(3/33554432, 16)`: other bits, because results below the smallest normal number of the target format are not rounded.
+`s1_ad_integral_int(t -> -t, 1, 0)` (`s1_tail_ad_ext_abi.zed:368`): 0, then -1; upper limit 3: -4, then -5. `div` rounds down, the C division cuts off.
+`s1_ad_grad_curry1` applied twice to x^3 at 2 (`s1_tail_ad_curry_abi.zed:145`): 12.0, then 0.0.
+`s1_alg_norm_sq_i64` of a plain two-word box (3, 4) (`s1_tail_alg_linalg_abi.zed:173`): 0, then 25.
+`-0.0 in [0.0, 1.0]` as an ordinary program (`s1_tail_coll_abi.zed:216`, the mode argument is not used): `true`, then `false`.
+*Reach:* as above.
+*Fix:* repair each; add one table test that calls both runtimes with the same arguments and compares, with zero, negative, 2^62, subnormal, NaN and empty inputs.
+
+**Q524. Medium, confirmed by running. The pure Zed runtime rejects a valid nested loop in a wave graph.** `zed/prelude/rt_exports_s1_tail/s1_tail_wave_memo_abi.zed:134` (`twm_kahn_check`, `504cf07e9`)
+Vertices that only lie behind an inner cycle are counted as part of a cycle of the outer level.
+*Failure:* scopes `[0, 1, 1, 0]`, edges 0 to 1 (enter), 1 to 2, 2 to 1 (feedback with delay 1), 2 to 3 (leave): the C function accepts the graph (tag 0), the Zed function returns the "invalid" failure. A cycle without delay is rejected by both, which is right.
+*Reach:* as above.
+*Fix:* use the rule of the C function for which edges and vertices take part at each level, and add this graph to the test.
+
+**Q525. Medium, confirmed by running. The table of remembered calls stops growing at 496 entries, so a fast recursive program becomes exponentially slow.** `zed/prelude/rt_exports_s1_tail/s1_tail_wave_memo_abi.zed:39, 444` (`504cf07e9`)
+*Failure:* `k(n) = (k(n-1) + k(n-2)) mod 1000007`. `k(515)`: same result in 0.07 s in both. `k(540)`: C prints 953918 at once; the pure Zed build has no result after 10 s.
+*Reach:* as above.
+*Fix:* grow the table as the C runtime does.
+
+**Q526. Medium, confirmed by running. Plug-ins get the wrong context pointer from the pure Zed runtime, and no plug-in can be opened.** `zed/prelude/rt_exports_s1_tail/s1_tail_dl_zabi_abi.zed:274, 290` (`504cf07e9`), `zed/prelude/rt_exports_s1_gap/s1_gap_os_cli.zed:277` (`s1_rt_context_ptr`)
+The C runtime passes a pointer to `ZedRtContextV1`: magic number, version, size and a table of functions. The Zed functions pass the address of the runtime's counters.
+*Failure:* `s1_zabi_call_init(f, 0)` where `f` prints the first three words: C `0x5a41424931000001 0x1 0xa0`, Zed `0x0 0x0 0x0`. A plug-in that calls a function of the table jumps to a counter value. By reading: `s1_dl_open` returns 0 for every file and `s1_dl_sym` always 0; the unit says so in a comment, but the coverage report counts the functions as done.
+*Reach:* as above.
+*Fix:* build the same table in the Zed runtime, or return a failure from both `s1_zabi_call_*` functions and count these functions as missing in the coverage report.
+
+**Q527. Medium, confirmed by running. The showcase program of the pure Zed runtime releases an interval set twice.** `zed/prelude/rt_exports_s1_tail/s1_tail_showcase_app.zed:156-158` (`504cf07e9`), `zed/selfhost/stage1_driver/rc_meta_syms.zed` (`RT_RC_PTR_SYMS`)
+`is0 = app_iset_ints(..)` is declared to return `int`. The compiler decides by the symbol name `s1_iset_from_arr_ints` that the result is counted and releases it at the end; the program releases it by hand too.
+*Failure:* built with a compiler of `6c8ba63bb` or newer and the C runtime, `ZED_RT_STRICT=1`: "use-after-free or double-drop (tombstone magic) in s1_rc_drop", exit code 87; with the pure Zed runtime a segmentation fault. Only older compilers build a program that works, so step 5 of `scripts/test_zero_c_shim_s1_tail_hw.py` depends on the compiler in `/tmp/stage2_latest`.
+*Fix:* the compiler should release the result of a `@foreign` function only when its declared type is a counted type. In the program, declare the result with such a type and remove the manual release.
+
+**Q528. Low, by reading. Smaller differences between the pure Zed runtime and the C functions of the same name.** `zed/prelude/rt_exports_s1_tail/` (`504cf07e9`)
+`s1_tail_ad_ext_abi.zed`: more than 5 arguments are silently cut to 5 (C stops). `s1_ad_eval2`, `s1_alg_from_vec`, `s1_alg_re_i64`, `s1_alg_im_ci`, `s1_alg_im_vec` and the `contains` functions do not take a reference to large integers. `s1_arr_dedup_typed` compares only the words of nested boxes. `tah_pair_w1_rc` ignores the pair kinds 6 to 8, so `where_map` and `find_map` do not take a reference to such values. `s1_arr_delay_n` on tuples crashes, where C stops with "delay requires element type with a defined zero" (confirmed by running). Empty interval sets are returned as empty arrays. `s1_codec_apply` always returns an empty text. Texts nested deeper than 16 levels print addresses; integers above 32 digits are cut. Event windows lack the limits at both ends of the 64-bit range. Sorting of interval pairs and windows takes quadratic time. The greatest common divisor stops after 256 steps.
+*Fix:* go through the list against the C source, and make each function stop with the C message where a case is not supported.
+
+**Q529. Low, confirmed by running. In the machine code version of the runtime, `__rt_arr_push`, `__rt_arr_set` and `__rt_map_set` change an object that has a second owner.** `zed/prelude/rt_exports_full/rt_exp_hw_elf_emit.zed` (emitter of `rt0_collections`), at `13afdc11f`. None of the three reads the reference count before writing.
+*Failure:* an array with reference count 2: after `__rt_arr_push(a, 9)` through one owner, the other owner sees length 2 and the new value. Right: a copy is made when the count is above 1, and the other owner keeps its value. The audit has the same kind of fault for another function of the same file as Q341.
+*Fix:* at the start of the three functions compare the reference count with 1; if it is larger, make a copy, lower the count of the old object and write into the copy.
+*Reach:* only programs linked with the machine code runtime; at `13afdc11f` these are `scripts/test_zero_c_shim_collections_hw.py` and the static ELF proof. Released programs use the C runtime.
+
+**Q530. Low, confirmed by running. In the machine code runtime, `__rt_map_set` can fail or double the table when it only replaces the value of a key that is already there.** `zed/prelude/rt_exports_full/rt_exp_hw_elf_emit.zed`, emitted code at offset 0x2C0, at `13afdc11f`. The test "is the table three quarters full" comes before the search for the key.
+*Failure:* table of 32 places with 24 entries, `__rt_map_set` on an existing key: the table grows to 64 places; when `mmap` returns an error, the result is -1 and the value is not replaced. Right: the value is replaced in place, no memory is needed.
+*Fix:* search first; test the fill level only when a new entry has to be written.
+*Reach:* as above for the machine code runtime: the test script and the static ELF proof only.
+
+**Q531. Low, confirmed by running. The hash function of the machine code map puts all keys that are multiples of 2^32 into one place, so that inserting them takes quadratic time.** `zed/prelude/rt_exports_full/rt_exp_hw_elf_emit.zed`, at `13afdc11f`: the place is `(k ^ (k >> 16))` cut to the table size.
+*Failure:* 32,000 insertions of the keys `i << 32`: 0.75 s; of the keys `i`: 0.002 s. Right: about the same time.
+*Fix:* multiply by an odd 64-bit constant and take the upper bits (`(k * 0x9E3779B97F4A7C15) >> (64 - log2(size))`).
+*Reach:* the test script and the static ELF proof only.
+
+**Q532. Low, confirmed by running. `__rt_arr_get` of the machine code runtime still returns -1 both for a stored -1 and for an index outside the array.** `zed/prelude/rt_exports_full/rt_exp_hw_elf_emit.zed`, at `13afdc11f`. That commit gave `__rt_map_get` a second result (found or not, in `rdx`) for exactly this reason; the array function was left as it was.
+*Failure:* array `[-1]`: index 0 gives -1, index 5 gives -1. Right: the caller can tell the two apart.
+*Fix:* return the same second result in `rdx`, and state it in the comment of the function.
+*Reach:* the test script and the static ELF proof only.
 
 ### C runtime (`stage1_driver/rt_shim.c`)
 
@@ -26022,6 +27215,8 @@ Points 1, 3, 4, 5 and 6 and the first half of point 8 are repaired: 3,000 random
 
 *Status at `93e28a87a`:* point 7 (put after the array got a second owner) is copied into `zed/prelude/rt_exports_s1_ecs/s1_ecs_v091_aux.zed:206` by `93e28a87a`, by reading.
 
+*Status:* partly repaired; at `ba91e0ee9` the points 3 (general drop), 7 and 8 also exist in the new Zed functions, confirmed by running.
+
 **C71. High, confirmed by running. `.serializeBytes` and `.parseBytes` of a `struct ... grammar` do nothing useful in a compiled program: one writes printed text, the other returns its input reinterpreted as a struct.** `zed/selfhost/stage1_driver/rt_shim.c:16726` (`s1_serialize_bytes` is `return s1_serialize_text(val);`) and `rt_shim.c:17970` (`s1_codec_apply` ignores the codec and returns `s1_serialize_text(val)`), reached from `lower_builtins_table.zed:297, 307`, `lower_builtins_ext.zed:424` and `lower_zset_ops.zed:137`. No layout from `bits`, `bitorder` or `endian` reaches the code generator, and no error is given.
 *Failure:* `Hdr(ver: 4, size: 5, len: 258).serializeBytes` with fields of 4, 4 and 16 bits gives the 9 bytes `{4,5,258}`; right result: the 3 bytes `45 01 02`. `Hdr.parseBytes("ABCDEFGHIJKLMNOP".bytes())` gives a struct whose fields are the length and the raw bytes of the input in memory (`ver=16`, `size=5208208757389214273`, which is `ABCDEFGH`); right result: `#syntaxError` for the wrong length. Empty input is accepted too. The repo's own test file `zed/tests/port_rust_suites/grammar_codecs/t02_bitfield_tcp_ip_test.zed`, compiled, returns false for all three tests with the compilers built from three different commits.
 *Danger:* the parsed value is a struct that points at foreign memory. The fields after the end of the input are read past the buffer (inferred from the values and from the runtime code; not run under a memory checker).
@@ -26681,6 +27876,8 @@ Reach: every command that compiles a program.
 
 *Status:* open at `65d038e74`, confirmed by running: an overload whose `Utf8String` version is declared first is refused when it is passed as an argument.
 
+*Status:* repaired at `bb908a550`, confirmed by running the main program of the entry (10; refused at `b26ddca82`). The f64, `where`, `whereMap` and map variants were not run.
+
 **C130. High, confirmed by running. A C function that returns `f64 | #lost` gives a wrong number.** `zed/selfhost/stage1_driver/lower_call_args_aux.zed:111-129`: the call to a foreign function uses the form for a floating-point result only if the declared result type is exactly `f64` (`if sig.ret_type is #f64`). For the union `f64 | #lost` the integer form is used, so the program reads the integer result register, while C returns the number in the floating-point register (`xmm0` on x86-64, `fa0` on RISC-V). `check_ext.zed:117` (`ty_is_i32_ret`) looks inside the union for the 32-bit integer case, so the pattern to copy exists.
 Reach: every program with `@foreign("c", ...) g(...) -> f64 | #lost`. This is the form that `design/ZED_AUTHORING_PROMPT.md:425` asks for with isolated libraries. There is no message from the compiler.
 *Failure:* C: `double g(double a) { return a * 2; }`. Zed: `@foreign("c", ...) g(a: f64) -> f64 | #lost`. The calls `g(2.5)`, `g(3.0)` and `g(2.5) * 100` print 1, 2 and 100; right is 5, 6 and 500. A function with 12 float arguments (9.5 * 11.25) gives 0 instead of 106.875. The same on x86-64 and RISC-V, and with three compilers of different commits. Declared `-> f64`, without `#lost`, all results are right.
@@ -26792,6 +27989,8 @@ Who can reach it: every program that computes 63-bit numbers, for example hash v
 
 *Status at `7bb20fb4b`:* repaired for x86-64 machine code, confirmed by running the emitted instructions: 2,275,270 cases, no wrong fast result; 3,163 cases take the slow path without need, which costs only time. The constant folds were read and are safe. The first program of this entry is right on x86-64 with the compiler of `6c8ba63bb`; on ARM64 and RISC-V 64 it is still wrong (C145). The other programs of the table were not run again.
 
+*Status:* repaired at `bb908a550`, confirmed by running: on x86-64, six programs that compute 6504680288289816577 at run time with `+`, `-`, `*`, `bitOr`, `bitXor` and negation, and then create 9223372036854775808, are right.
+
 **C137. High, confirmed by running. `grad` and `jvp` replace a captured local by a module constant of the same name in nine common forms, and return a wrong number without a message.** `zed/selfhost/stage1_driver/lower_ad_sym_memo.zed:428-500` (`push_ad_expr_kids`, `sym_find_enclosing_locals`), used in `zed/selfhost/stage1_driver/lower_ad_sym_diff.zed:327-329, 423`. New in commit `d3e26be69`: the compiler of the earlier commit `610a46002` accepts these programs and gives the right number; the wrong number comes from the changed lifting, run by itself. The function walks the module again to find which names are local at the `grad` call. It knows only simple name patterns, and it does not enter interpolations, field access, indexing, `with`, `o*.push` or loop updates. If it misses a binder, or does not reach the call and returns the empty set, every free name is taken as the module constant. Reach: `build`, `run` and `emit-obj` of any module that uses `grad` or `jvp`.
 *Failure:* in a module with `k: f64 = 3.0;` and a local `k` equal to 7, the derivative of `(x: f64) -> k * x` at 2.0 is 3 (right: 7) when
 - `k` is bound by a tuple pattern, `match p { (k, _) -> grad((x: f64) -> k * x, 2.0) }`, by a constructor pattern `P(k:)`, or by an atom payload `#v(k)`;
@@ -26842,6 +28041,8 @@ Who can reach it: every program that computes 63-bit numbers, for example hash v
 *Failure:* `g(v: (int, int) | (int, Utf8String)) -> Utf8String = match v { (_, 5) -> "five", (_, "q") -> "txt", _ -> "other" };` with `(1, 6)`: segmentation fault, strict mode "invalid or non-heap pointer in s1_as_str (ptr=0x6)". Right: `other`.
 *Fix:* for each literal slot, first test the tag of the tuple members whose slot type can hold the literal, then compare.
 
+*Status:* repaired at `bb908a550`, confirmed by running: `(1, 6)`, `(1, 5)` and `(1, "q")` give other, five and txt; at `b26ddca82` strict mode stopped with "invalid or non-heap pointer in s1_as_str".
+
 **C144. Medium, confirmed by running (number of instructions); cause by reading. Constant-time functions run a different number of instructions when a secret byte is zero.** `zed/selfhost/stage1_driver/rt_shim.c:11247` (`s1_int_shl`) returns early if the value to shift is 0. The compiler from `610a46002` translates `shl` in a `@cryptosafe` function into a call of this function. In `zed/lib/crypto/blake3.zed:96-100`, `load_le32` (`@cryptosafe(#secret)`) shifts bytes 1 to 3 of each key word, so the work depends on how many of these 24 key bytes are zero, about 9 instructions for each. The comments of commit `d5c5359a5` and its test name the functions constant-time. An older compiler emitted the shift as one machine instruction and ran the same number for all keys, so this is a step back in the compiler, not a fault of `blake3.zed`.
 *Failure:* keyed hash of the same 100-byte message, number of instructions in the program built with the compiler from `610a46002`: key of 32 bytes 0x00: 1,082,009; key with mixed bytes: 1,082,426. Right is the same number for both. Only x86-64 was measured. A search of the compiler changes from `610a46002` to `ba8f9a404` found no change to the translation of the shift or to `s1_int_shl`; no compiler built from `ba8f9a404` was measured. That other functions which shift secrets with `shl` are affected in the same way is inferred.
 *Reach:* no program of the repo uses the module; 18 library modules import it. An attacker who can measure the time precisely learns at most how many of the 24 bytes are zero.
@@ -26861,6 +28062,9 @@ The addition gives the word 6504680288289816577 without overflow, so the fast pa
 
 *Fix:* add the test `result >> 24 == 387709157961` with a branch to the slow path to each of these fast paths, as `7bb20fb4b` does for x86-64, and leave it out only where the known range of the result excludes the reserved range. Run the programs of C136 on every target in CI.
 
+*Status:* repaired at `95b0ea9ca`, by reading: the ARM64, RISC-V 64 and Wasm code for add, sub, mul, neg, div and mod now tests the reserved prefix. The program of the entry was not run on those targets.
+
+*Addition, confirmed by running at `bb908a550`:* six programs that create reserved numbers with `+`, `-`, `*`, `bitOr`, `bitXor` and negation are right on ARM64 and RISC-V 64 under qemu. On WebAssembly `bitOr` and `bitXor` stop with a trap (E353), the others are right.
 
 **C146. Low, confirmed by running. A user function named `gcd` silently replaces the built-in `gcd`, while the same with `lcm` or `max` is reported.** `zed/selfhost/stage1_driver/lower_fast_ext_intern.zed:429` (`fast_core_builtin_kind`).
 
@@ -26881,6 +28085,7 @@ The same with the compilers of `6c8ba63bb`, `69c9783ca` and `24d4cad28` and with
 *Fix:* take the flag from the type of the value, as the map literal does: `if s1_type_word_is_rc(me, val_type_of(lv)) then 2 else 0`, and keep that type as the value type of the table in place of `#any`, so that reads are typed. If the type is not known, refuse the program. Line 238 (`ix_mut`) uses the same test on `vreg_rc` and needs the same change; the one program tried there was right. Add tests with text, record and array cells that read one cell three times, under the strict runtime and the leak check.
 *Second check:* own programs with a compiler of `b26ddca82`. The rule form above ends with a memory fault (exit code 139), under the strict runtime with "use-after-free or double-drop" (87). The same table written as `{1 -> f("z", 1), 3 -> f("z", 3)}` prints `1z1z1z` in both modes.
 
+*Status:* open at `bb908a550`, confirmed by running: the program of the entry is still wrong.
 
 **C148. High, confirmed by running. `.map(g -> g.orderedValues)` on groups, maps or sets gives a container whose elements are freed after the first read.** `zed/selfhost/stage1_driver/lam_ret_methods.zed:88-101` (`resolve_builtin_field_ty`). The function that finds the result type of a lambda knows `orderedValues` only for arrays. For a map it knows `keys`, `values` and `entries`, for a set `toArray`; `orderedValues` gives `#any` for both. A group is a map. `lower_map_map_method_typed` (`lower_coll_ext.zed:125-128`) then asks `s1_type_word_is_rc(#any)`, gets "no", and calls `s1_map_map_vals_rc` with 0, although the new values are arrays.
 *Failure:* `mv = [1, 2, 3, 4].group(e -> e mod 2).map(g -> g.orderedValues); a = mv[0] else #notFound -> []; b = mv[0] else #notFound -> []; "${a.len} ${b.len}"` stops with "use-after-free or double-drop", exit code 87; without the strict check the C library ends the program ("free(): double free detected", exit code 134). Right: `2 2`. The same happens for `{0 -> {1, 2}}.map(s -> s.orderedValues)`, `{0 -> {"a" -> 1}}.map(s -> s.orderedValues)`, `[{1, 2}, Z719].map(s -> s.orderedValues)`, for `g.orderedValues.map(x -> x + 1)`, for `g.orderedValues.group(...)`, and when the result has the written type `Map(int, [int])`. With `s.values` in place of `s.orderedValues` the result is right (`2 2 2`). Same result with the compilers of `6c8ba63bb`, `69c9783ca` and `24d4cad28`.
@@ -26888,6 +28093,30 @@ The same with the compilers of `6c8ba63bb`, `69c9783ca` and `24d4cad28` and with
 *Fix:* add `orderedValues` to the map arm (`#array(vt)`) and to the set arm (`#array(et)`), and `sum`, `first`, `last` and the other names that the lowering accepts, so that the two lists agree. S154 records the general cause: `#any` counts as "not counted". The lasting repair is to refuse a lambda whose result type is not known when its result is stored in a container, or to let the runtime decide per value. Add a test that reads one group three times.
 *Second check:* own programs with a compiler of `b26ddca82`. `orderedValues` ends with "free(): double free detected" (exit code 134), under the strict runtime with 87. `values` in its place prints `2 2` in both modes.
 
+*Status:* open at `bb908a550`, confirmed by running: the program of the entry is still wrong.
+
+**C149. Medium, confirmed by running. Since `b6335c9e1` a method call in tail position calls the user's function where the same call elsewhere calls the builtin method, so a program silently changes its result or is refused.** `zed/selfhost/stage1_driver/lower_tco_guard.zed:19-24` (`BUILTIN_METH_NAMES`) and `:74-91` (`can_tail_method_call_core`), `zed/selfhost/stage1_driver/lower_call.zed:242-259` (`finish_tail_mcall_emit`). An ordinary method call tries `try_lower_builtin_method` first and the user's function only afterwards. The new path for tail position goes straight to `call_user_method`; the only protection is a hand-written list of builtin names, which lacks names that the lowering handles, among them `startsWith`, `endsWith`, `window` and `difference` (the list has only `starts_with` and `ends_with`). *Failure:* (1) with `endsWith(a: Utf8String, b: Utf8String) -> bool = a == b;` in the program, `q(s: Utf8String) -> bool = s.endsWith("bc");` gives false for `"abc"`, and so does the call as the last expression of an `if` branch, while `!(!"abc".endsWith("bc"))` in the same program gives true; before `b6335c9e1` all three gave true. (2) With `startsWith(ts: [int], i: int) -> bool = i == 0;`, whose first parameter does not even fit, `q(s: Utf8String) -> bool = s.startsWith("ab");` is refused with "type mismatch in call to `startsWith` arg #0: expected `[int]`, got `Utf8String`"; before, it compiled and gave the right result. *Fix:* in `finish_tail_mcall_emit` call `try_lower_builtin_method` first and go to `call_user_method` only on `#notBuiltinMethod`, exactly as `finish_method_call_full` does; then remove the list. The design (`design/04-type-system-and-verification/03-checking-and-narrowing.md` section 4.1) does not say whether a builtin method or a matching user function wins; decide it there, because the answer must not depend on the position of the call. *Reach:* every program with its own function named like a builtin method missing from the list, when the method is called in tail position. A type alias of an array with a user function `push`, and a struct field of function type with a global function of the same name, were tried too and are right.
+*Second check:* the program with `endsWith` was compiled with a compiler of `bb908a550`: `s.endsWith("bc")` for `"abc"` gives false in tail position and true elsewhere. *Further cases, run separately with the same compiler:* own functions named `sum`, `byte_len`, `startsWith` and `difference`; for example `[1, 2, 3].sum()` in tail position gives 77 (the result of the own function), right 6.
+
+**C150. High, confirmed by running. `csqrt`, `clog` and `inv` return 0 for a complex value that arrives as a function parameter, a closure parameter or a loop element.** `zed/selfhost/stage1_driver/lower_num_alg_check.zed:61-64` (`csqrt`, `clog`) and `:69-70` (`inv`); `zed/selfhost/stage1_driver/s1_type_names.zed:55` (`ComplexF64` is treated as an unknown type, `#any`); `zed/selfhost/stage1_driver/lower_builtins_table.zed:211-212` and `:218` (the real functions that are called instead).
+*Failure:* `local sq(z: ComplexF64) -> ComplexF64 = csqrt(z);` and `alg_abs(sq(complex(3.0, 4.0)))` give 0; right is 2.23606797749979. The same with `clog` gives 0 (right: 1.8574624667295145) and with `inv` 0 (right: 0.2). `f = z -> csqrt(z)` and `for z in zs { alg_abs(csqrt(z)) }` are wrong as well. There is no error message. Called directly on the result of `complex(..)` all three are right. `alg_abs`, `alg_neg`, `conj`, `alg_add`, `alg_sub`, `alg_mul`, `alg_pow`, `cexp`, `cpow`, `normSq` and `alg_eq` give the right value on a parameter. `alg_abs(alg_div(z, w))` on parameters is refused with "`alg_abs` needs float algebra", although it is valid.
+*Cause:* a declared `ComplexF64` has the type `#any` during lowering. For `#any`, `check_hurwitz_op` answers `#notAlg` for these functions. Lowering then goes on to the real function of the same name (`csqrt` is mapped to `sqrt`, `clog` to `log`, `inv` to `1/x`), which computes on the bits of the pointer to the complex value.
+*Reach:* every program compiled by `zedc` that uses these functions on anything but a value whose complex type is known at that place. All compilers tried show it. The existing tests call the functions directly on local values from `complex(..)` and do not notice.
+*Fix:* give the declared types `ComplexF64`, `QuatF64` and `OctF64` the algebra types that `complex(..)`, `quat(..)` and `oct(..)` produce. Until then return `#ok` for `csqrt` and `clog` on `#any`, as `cexp` and `cpow` do, and take `csqrt` and `clog` out of the table of real functions. For `inv` and `alg_div` on `#any`, choose the kind at run time from the object header, or refuse with a message.
+*Second check:* confirmed at `bb908a550`: `csqrt`, `clog` and `inv` of a value that comes in as a parameter print `0 0 0`; the direct call `csqrt(...)` on the same number prints 2.23606797749979.
+
+**C151. Low, confirmed by running. The symbolic derivative of a quotient with zero numerator is 0 where the function is undefined.** `zed/selfhost/stage1_driver/lower_ad_sym_core.zed:212` (`sa_div`: `sa_is_zero(u)` returns `u` without looking at the denominator).
+*Failure:* `g(x: f64) -> f64 = 0.0 / (x - 2.0);` gives `g(2.0)` = NaN, but `grad(g, 2.0)` = 0. `h(x: f64) -> f64 = x * (0.0 / (x - x));` is NaN everywhere, and `grad(h, 1.0)` = 0. Right is NaN in both cases, because the function has no value there.
+*Reach:* `grad`, `derivative` and `integral` in every `zedc`. Only for a numerator that is the constant zero or simplifies to it.
+*Fix:* shorten `0 / v` only if `v` is a constant other than zero. Otherwise keep the quotient.
+
+**C152. High, confirmed by running; the cause by reading. `m::domain` on a map that is not empty never returns and takes memory until none is left.** `zed/selfhost/stage1_driver/lower_rt_coll.zed:447` (case `#map`, name `domain`; line of `b26ddca82`), `zed/selfhost/stage1_driver/lower_builtins_ext.zed:187-188`, `zed/selfhost/stage1_driver/rt_shim.c:13516` (`s1_arr_domain`).
+For a map the compiler calls `s1_arr_domain`, which expects an array and reads its length from the first eight bytes. A map node keeps two 32-bit numbers there, size and height, so the "length" is at least 2^32. The function then builds an array of that many numbers.
+*Failure:* `main() -> int { m = {1 -> 2, 2 -> 3}; m::domain.len }` is accepted by `check` and does not end within 10 s; with a limit of 4 GB of address space it stops after 2.4 s with "out of memory in s1_arr_push_flat_grow_realloc_slow". Right: 2. The same: `if 1 in m::domain then 4 else 5`, `for k in m::domain { k }`, `m::domain.sum`, `m.domain.len`, and `d = m::domain` alone. In addition the element type is always `int`: `"a" in m::domain` with text keys is refused ("expected `int`, got `Utf8String`"). Right results come from `m.keys`, `m::card`, `m::len`, `1 in m`, from an empty map, and from `a::domain` of an array.
+`design/04-type-system-and-verification/04-facets-units-and-security-part2.md` (section 6.1) names `k in m::domain` as an ordinary operation.
+*Fix:* in the case `#map` of both field functions (`lower_rt_coll.zed` and the one that `lower_agg.zed` uses) treat `domain` like `keys`, with the key type `kty`. Tests: length, membership and loop with `int` and text keys.
+*Reach:* every program built by `zedc`; older compilers behave the same.
+*Second check:* confirmed at `bb908a550`: `m::domain.len` does not end within 10 seconds; `m.keys.len` gives 2.
 
 ### Libraries (`zed/lib`)
 
@@ -31559,6 +32788,8 @@ Reach: neither module has a user outside tests.
 
 *Status at `0cd79618b`:* not repaired at `9c409d830`, confirmed by running: `reorder_frames` in `zed/lib/sim/fault_sim.zed` is still refused, because `last = recs[n - 1]` and `prev = recs[target]` are read without handling. Tested repair: write `else #outOfBounds -> []` at both reads; the module then passes. `sim/shrink.zed` and six test files that import the module stay refused until then.
 
+*Status:* open at `b26ddca82`, confirmed by running: `lib/sim/sim_test.zed`.
+
 **Z533. Low, confirmed by running. The parser's error message still leaves out expected tokens when a repeat succeeds under `!`.** `zed/lib/parse/peg_packrat.zed`, `eval_repeat` and `eval_rule`. The repair stores failures under `!` separately (`#failNot`), but a repeat that matches some characters and then stops is stored as a normal success, and the text expected at its end is lost.
 
 *Failure:* `S <- !(a+ "x") a+ "b"` on the input `ac`: the list of expected tokens has only `"b"`; right is `"a"` and `"b"`, as for `S <- a+ "b"`. The same for `S <- !(a* "x") a* "b"` on `c`.
@@ -31990,6 +33221,8 @@ A flat plate with a square hole and target 0 or 4 ends with 7 triangles and area
 
 *Status at `6c8ba63bb`:* repaired at `6c8ba63bb`, confirmed by running. `hurwitz_packed_kernels.zed` and its test are accepted by three compilers that refused them before; the test returns 0 in strict mode without a leak. (The commit's test calls this entry Z598.)
 
+*Status:* repaired at `6088bd354`; confirmed by running.
+
 **Z598. High, confirmed by running. The older quaternion library `div_algebra` is refused as well.** `zed/lib/math/div_algebra.zed:110-112` (`det3_raw`) reads `m[0]` to `m[8]` of a `[f64]` without a handler for `#outOfBounds`. The file was last changed by `ffd5fa80c`.
 *Failure:* `zedc check` on the file, or on a file that imports it, reports an unhandled `#outOfBounds`. Importers are `quaternion_slerp_kinematics.zed`, its two helper files, four files in `zed/lib/math/tests/` and the test of the packed kernels.
 *Reach:* every user of quaternions, octonions or rotation matrices from `zed/lib/math`.
@@ -31997,24 +33230,34 @@ A flat plate with a square hole and target 0 or 4 ends with 7 triangles and area
 
 *Status at `6c8ba63bb`:* partly repaired at `6c8ba63bb`, confirmed by running. `div_algebra.zed` is accepted and `tests/div_algebra_tests.zed` returns 0. Of its importers, five quaternion files are refused at the next fault, `qk_m3`; see Z657.
 
+*Status:* repaired at `6088bd354` as to `div_algebra`; confirmed by running (importers: Z657).
+
 **Z599. Medium, confirmed by running. The functions described as "overflow/underflow-safe" and "zero NaN/Inf" return NaN and infinity for valid small numbers.** `zed/lib/math/hurwitz_packed_kernels_ops.zed:91-94` (`hk_inv_pos_branchless`), used by `hk_q4_norm_fma`, `hk_q4_unit_fma`, `hk_c2_hypot_fma`, `hk_c2_unit_fma` and the octonion versions. Introduced by 987df1bb0. The scale factor `1 / hi` is infinity when `hi` is below about 5.6e-309.
 *Failure:* `packed_complex_norm_batch([3e-310, 4e-310, 5e-324, 0])` gives infinity and NaN, right 5e-310 and 5e-324 (C `hypot`). `packed_complex_normalize_batch` of the same input gives NaN, right (0.6, 0.8) and (1, 0). `packed_quat_normalize_batch([1e-310, 0, 0, 0])` gives NaN, right (1, 0, 0, 0). All arguments pass the module's check for finite input.
 *Reach:* a program that normalizes very small vectors, once the module compiles.
 *Fix:* multiply inputs with `hi < 2^-1000` by `2^600` first (a power of two is exact) and divide the norm by it afterwards.
+
+*Status:* repaired at `6088bd354`; confirmed by running against a 60-digit reference.
 
 **Z600. Low, confirmed by running. The products of the packed kernels give NaN where the ordinary formula gives infinity.** `zed/lib/math/hurwitz_packed_kernels_ops.zed:79-88` (`hk_fma_diff_prod`, `hk_fma_sum_prod`). Introduced by 987df1bb0. The correction term is infinity minus infinity when a product overflows.
 *Failure:* `packed_complex_mul_batch([1, 1e200], [1, 1e200])` has real part NaN, right -infinity. The conjugate product and the `w` part of the quaternion product do the same.
 *Reach:* as for Z599.
 *Fix:* use `a * b - c * d` when the corrected result is NaN, or say in the comment that overflow gives NaN.
 
+*Status:* partly repaired at `6088bd354`; confirmed by running (NaN and infinity are gone; large inputs now lose the correction, see N60).
+
 **Z601. Low, confirmed by running. `packed_quat_slerp_batch` accepts what the function for single quaternions refuses.** `zed/lib/math/hurwitz_packed_kernels.zed:222-262`. Introduced by 987df1bb0.
 *Failure:* a zero quaternion as first argument gives the second argument (0, 1, 0, 0); `quat_slerp` returns `#zeroNorm`. `t = 7.5` is computed; `quat_slerp` returns `#invalidParam`. The octonion version has the same code (by reading). For a dot product just below 1 but above 0.999999 the linear formula is used; the error reaches 6e-11, far above the 1e-15 of the other values.
 *Reach:* as for Z599.
 *Fix:* return the same failure atoms, and move the limit for the linear formula to about `1 - 1e-12`.
 
+*Status:* repaired at `6088bd354`; confirmed by running.
+
 **Z602. Low, confirmed by running. The "SIMD" kernels are scalar code.** `zed/lib/math/hurwitz_packed_kernels.zed`, `zed/lib/math/hurwitz_packed_kernels_ops.zed`. The machine code of a program that calls all functions has no instruction with a 256-bit register and 861 scalar multiplications (`mulsd`). Every element is read and written by a function with a bounds check. The commit title and the comments ("4-way ILP", "8-lane") let the reader expect vector code. `hk_fma` (`_ops.zed:76`) also has a branch `if a != a && a == 1.0` that can never be true and calls the function itself.
 *Reach:* users who choose the module for speed.
 *Fix:* call it batch code in the comments, measure it against the single functions, and remove the dead branch.
+
+*Status:* repaired at `6088bd354`; by reading (the comments still speak of FMA).
 
 **Z603. Medium, confirmed by running. `approx_quant.zed` has not compiled with newer checkers since `5d9a187c3`, so the test of that commit cannot be built.**
 `zed/backend/approx_quant.zed:105-116`, the new function `aq_is_max_prime_pow`. Its loop has `while d * d <= m && found == 0;` and computes `m mod d`. The checker cannot prove that `d` is positive: `E_UNHANDLED_FAILURE: unhandled #divByZero in mod in aq_is_max_prime_pow`. The version before `5d9a187c3` was accepted. The loop in the neighboring function writes `while d > 0 && ...` for this reason. The commit message says that all six tests pass; that is true only for an old compiler that does not make this check.
@@ -32244,6 +33487,8 @@ In two runs of 900 random diffs the module gave a wrong file without an error 8 
 *Reach:* no user outside the tests.
 *Fix:* count the leading and trailing context of the hunk. If leading < trailing, allow only position 0 (while the fuzz has not removed the difference); if trailing < leading, allow only the position where the hunk ends at the end of the file; never let the fuzz place a hunk before line 1. Then repeat the comparison with GNU.
 
+*Status:* partly repaired at `d67a2e853`; confirmed by running (the inputs that were placed wrongly are placed right or refused; the rule for fuzz is wrong, see Z725).
+
 **Z634. Low, confirmed by running against GNU coreutils. The repaired modules still differ from GNU in these cases (all also before `88f06b8cc`).**
 - `sort_key_spec.zed`, key flag `V`: GNU treats `02` and `2` as equal. `sort -s -k1,1V` on `2 b`, `02 a`, `2 a` keeps the order; the module puts `02 a` first. (15 of 6,000 inputs differ, all of this kind; 1,065 before `88f06b8cc`.)
 - `printf_fmt.zed`: `\'` gives `'`, GNU `\'`; `%c` with a multi-byte argument gives the whole character, GNU the first byte; `%f %e %g %a %q %b %*d` are refused.
@@ -32253,12 +33498,16 @@ In two runs of 900 random diffs the module gave a wrong file without an error 8 
 
 *Status:* the point about `sort_key_spec.zed` and key flag `V` is still open at `b36db6020`; `sort_key_cmp.zed` has it too (same function `cmp_ver_span`). The other points were not checked.
 
+*Status:* partly repaired at `d67a2e853`; confirmed by running. Right now: `\'`, `%c`, `%f`, `%e`, `%g`, `%q`, `%b` and `%*d` in the byte functions, `factor " 5"`, `factor +5`, numbers from 2^63 on, `shuf -i 0-18446744073709551615`. Still different from GNU: `%u`, `%x` and `%o` with -18446744073709551616 or less return empty text with success; `\c` and `\u` in the format, `%1$s`, `%ld`, `%'d` and `%d` with `0x1f` are refused; `factor 12 abc 15` returns only an error; ptx with 120 random inputs per option set still differs in 15 cases for plain, `-f`, `-O`, `-R` and `-T`, 94 for `-r` and 99 for `-G`.
+
 **Z635. High, confirmed by running with four compilers, the newest of `400bf8a64`. Since `a9a1aa5e2` `codec/brotli_huff.zed` no longer compiles, and with it `deflate_zlib` and `gzip_crc32`.**
 `zed/lib/codec/brotli_huff.zed:72-86` (`to_bytes`). The new pairwise join reads `c[i * 2]` and `c[i * 2 + 1]` in a `for` body and does not handle `#outOfBounds`.
 *Failure:* `zedc check lib/codec/brotli_huff.zed` ends with "E_UNHANDLED_FAILURE: unhandled failure atom `#outOfBounds` in `for` body" in `to_bytes`; the version before `a9a1aa5e2` is accepted by the same four compilers. `lib/codec/deflate_zlib.zed` and `lib/codec/gzip_crc32.zed` import it and stop with the same error, as do `brotli_huff_tests`, `deflate_zlib_tests` and `gzip_crc32_tests`. The test of `a9a1aa5e2` (`zed/lib/text/tests/opt_blitz_concat_push_rtg_tests.zed:46`, `join_b`) has the same construct and is refused too, although the commit message says it passes.
 *Fix (tested on a copy):* a helper `local cb_at(c: [Bytes], i: int) -> Bytes = c[i] else #outOfBounds -> @sentinel Bytes();`, used for the reads in the loop and for the final `[0]`, in both files. With it the module is accepted by all four compilers, all old tests pass, and 12,080 random inputs give the same results as the version before `a9a1aa5e2` (no failed round trip). The speed gain is real: compress and decompress of 80,000 bytes 0.15 s instead of 12.07 s.
 
 *Status at `573255c38`:* repaired. `cb_at` handles the missing index; `check zed/lib/codec/brotli_huff.zed` is accepted by a compiler of `6c8ba63bb`, confirmed by running. The new test of `573255c38` (`audit_56f_d28_part1_z635_g177_rtg_tests.zed`) is refused by the same compiler because of the known `nbits` message (T68, S157 row 39), so it has not run.
+
+*Status:* repaired at `573255c38`; confirmed by running at `d67a2e853` (`zed/lib/codec/brotli_huff.zed`, `deflate_zlib.zed`, `gzip_crc32.zed` and their three tests pass `check` with the compiler).
 
 **Z636. Low, confirmed by running. Two loops of these files are still quadratic.**
 `zed/lib/text/parse_ini_dotenv.zed:313`, `:355`: `find_ini_idx` searches all entries for every new key (4,000 different keys 0.14 s, 8,000 keys 0.61 s). `zed/lib/text/stemmer_tokenize.zed` (`tok_scan`): `buf ++ enc` copies the word for every character (one word of 20,000 characters 0.31 s, 40,000 characters 1.37 s).
@@ -32272,10 +33521,14 @@ In two runs of 900 random diffs the module gave a wrong file without an error 8 
 *Fix:* refuse an entry whose path, or whose link target, passes through a path that an earlier entry of the archive created as a symbolic link; keep a set of the link paths while listing the headers and check every leading part of path and target. `bin/x -> ../lib/x` (the case of Z542) stays accepted. Add both archives to the test.
 *Reach:* `zed/lib/formats/tests/tar_ustar_codec_tests.zed` and `zed/lib/fpga/tests/w145_45_z_rtg_tests.zed`; no program unpacks files with it yet.
 
+*Status:* repaired at `0ad10985e`, confirmed by running (both attack archives are refused). The new check is too strict for ordinary archives; this is Z724.
+
 **Z638. Medium, confirmed by running. The emitted RGMII transmitter cuts off the longest VLAN frames that its model and its own receiver accept.** `zed/lib/fpga/kintex7_rgmii_eth_mac_rtl.zed`, transmit state 3 (`tx_cnt >= (MAX_FRAME_BYTES - 4)`), new in `7066d50da`. The Zed model (`k7_rgmii_tx_start`, `effective_max_wire` in `zed/lib/fpga/kintex7_rgmii_eth_mac.zed:107-109, 145`) allows 4 more bytes when the frame carries a VLAN tag and the limit is 1518, and the emitted receiver does the same (`eff_max`). The new limit in the emitted transmitter does not.
 *Failure:* default configuration, a frame of 1518 bytes without check sum with `81 00` at offset 12, simulated with Icarus Verilog and simple models of the pin cells, transmitter connected to the receiver. The transmitter raises `tx_er` after 1514 bytes and drops the rest; the receiver reports an error after 1509 bytes. Right: 1522 bytes on the wire and `rx_fcs_ok`, as in the model. A frame with 1514 bytes passes. Before `7066d50da` the transmitter had no limit and sent this frame.
 *Fix:* remember bytes 12 and 13 in the transmitter as the receiver does, and use 1522 as the limit when `VLAN_EN` is set, a tag is present and `MAX_FRAME_BYTES` is 1518. Add a simulation of 1514, 1515, 1518 with tag and 1519 with tag.
 *Reach:* every module written by `k7_rgmii_emit_verilog`.
+
+*Status:* repaired at `0ad10985e`, by reading (`tx_eff_max` is 1522 with a VLAN tag).
 
 **Z639. Low, confirmed by running. A sample that arrives while the emitted FFT is draining puts all later frames out of step, and no output shows that it is draining.** `zed/lib/fpga/fpga_fft_sdf_radix2_rtl.zed` (`fft_sdf_rtl_module`, `flush_rem` and `in_cnt`), new in `7066d50da`. One clock of `flush` now starts N clocks of draining. If `in_valid` rises before the end, `flush_rem` becomes 0 but `in_cnt` keeps its middle value. The same happens after a `flush` in a frame that is not complete.
 *Failure:* N = 16, a cosine with one period, `flush` for one clock, then the same frame again starting 5 clocks later: the second frame and the one after it give 1500,500 / 0,0 / 1500,-500 and so on instead of 0,0 / 3999,0 / 0,0, all with `out_valid` = 1. The fault stays until `rst`. Same after 10 samples and a `flush`. Right: correct frames, or an output that tells the user to wait.
@@ -32362,6 +33615,7 @@ Four older module tests are refused for the same reason: `cu_tr_tests` and `cu_t
 *Reach:* library module; no program in the repository imports it.
 *Fix:* apply the check to routing only: tiles `INT_*` (already done in `has_slice_conflict`), and in `HCLK_*`, `CLK_BUFG_*` and `CLK_HROW_*` tiles only when the first part is a wire name, that is not `ENABLE_BUFFER`, `BUFGCTRL`, `BUFHCE` and the like. Refuse nothing in other tiles. Add the pairs listed here as cases that must be accepted, and run the older tests of a module with every change.
 
+*Status:* open at `778b6f392`, confirmed by running: `zed/lib/fpga/tests/kintex7_fasm_writer_rtg_tests.zed` returns 3.
 
 **Z654. Medium, confirmed by running. The strict compiler refuses all four functions that `9102180ff` added to the FASM writer, so the module, its older tests and the new test do not build.** `zed/lib/fpga/kintex7_fasm_writer.zed`: `sort_ctrls` (`o*.push(if tl { l[i] } else { r[j] })`), `has_async` (`sc[m].key` and `sc[m].bits` go into the loop state `hit'`), `has_sub` (`ok' = sc[i + j] == pc[j]`) and `post_conflicts` (neighbor access in a `for` body). Each gives `E_UNHANDLED_FAILURE ... #outOfBounds`.
 *Failure:* `zedc emit-obj lib/fpga/kintex7_fasm_writer.zed` first stops at `has_tag` in `kintex7_fasm_writer_helpers.zed` (known as Z556). With `has_tag` repaired in a private copy it stops at `sort_ctrls`, and after repairing each one it stops at the next. Right: accepted. The new test `zed/lib/vrooom/tests/w145_47_z_rtg_tests.zed` is refused even earlier, at `sort_half_edges` in `zed/lib/vrooom/mesh_lod_quadric_helpers.zed`, which it also imports. The results below come from an older, lenient compiler.
@@ -32390,12 +33644,14 @@ Four older module tests are refused for the same reason: `cu_tr_tests` and `cu_t
 *Reach:* user programs that read protobuf or columnar data cannot be compiled.
 *Fix:* write `#notFound` in all places; add one test per decoder with an unknown tag, and a search for `.inv[` followed by `#outOfBounds` to the test scripts.
 
+*Status:* open at `b26ddca82`, confirmed by running: `pb_skip_grp`, `lib/formats/protobuf_wire_audit_test.zed`.
 
 **Z659. Medium, confirmed by running. Three library modules changed by `a561d586c` are still refused, for other reasons.** `zed/lib/formats/pickle_safe.zed`, function `pk_step_scalars`: `PK_CONST_KIND[op]` has no handler for `#notFound`. `zed/lib/net/grpc_pb.zed:164-167`, function `grpc_pb_u64`: `mod GP_U64_MOD` with the constant 2^64 is refused as "not proven positive"; `zed/lib/net/grpc.zed` imports it and is refused too. `zed/lib/cluster/zir_verify.zed`: "array expression violates nested parameter range". All three were refused before `a561d586c` as well, so its change of the failure atoms in them has never been compiled strictly.
 *Failure:* `check zed/lib/formats/pickle_safe.zed` reports an unhandled `#notFound`; right is acceptance.
 *Reach:* programs of users that import these library modules; nothing in the repository outside tests imports `pickle_safe.zed` or `grpc_pb.zed`.
 *Fix:* add `else #notFound` with the module's error value in `pk_step_scalars`; find out why the constant loses its value in `grpc_pb_u64` (a compiler fault, since the constant is positive); give the array in `zir_verify.zed` the range the parameter asks for. Run `check` on every library module as part of the tests.
 
+*Status:* open at `b26ddca82`, confirmed by running: `grpc_pb_u64`, `lib/net_audit_test.zed` and `lib/net/protobuf_fast_test.zed`.
 
 **Z660. Medium, confirmed by running. For a binary grammar with `with bits(n)` on a rule reference, `validate` and `parse` accept different inputs.** `zed/selfhost/syntax/user_grammar/verify_binary_width.zed:228-233` takes the number in `bits(n)` as the width of the item, whatever the item is. `zed/selfhost/syntax/user_grammar/compile_binary.zed:441-447` ignores `bits` for a rule reference and reads the rule with its own width. `zed/selfhost/syntax/user_grammar/verify_binary_facets.zed:278-283` accepts the combination. The validator skips rules of fixed width by the first number, the parser reads by the second.
 *Failure:* `struct I grammar { a: u8 }`, `struct M grammar { i: I with bits(16) }`, `struct R grammar { m: M }`. Input `[1]`: `compiled_ug_validate_bytes` reports "syntax error at 0 (expected: binary payload)", `compiled_ug_parse_bytes` succeeds. Input `[1, 2]`: validate succeeds with length 2, parse reports "syntax error at 1 (expected: end of input)". Right: both give the same answer, or the grammar is refused.
@@ -32465,6 +33721,8 @@ Four older module tests are refused for the same reason: `cu_tr_tests` and `cu_t
 *Failure:* all code points below 262144 compared with the Unicode tables of Python 3.15: `is_unit_alpha(0x0966)` (Devanagari digit zero), `is_unit_alpha(0x060C)` (Arabic comma) and `is_unit_alpha(0x0591)` (Hebrew accent) are `true`; right is `false`. Accepted are also 515 code points without any character. `is_unit_alpha(0x0531)` (Armenian capital letter Ayb) and 0x02B0 are `false`; right is `true`.
 *Reach:* names of units and kinds in unit texts read by the full compiler (`parse_unit_name`, `parse_unit_kind`); built-in names are not affected.
 *Fix:* generate the ranges from the Unicode data for category `L`, as is done for the identifier tables, and compare the test with the generated table over all code points.
+
+*Status:* repaired at `01832bc08`, by reading: the 684 ranges of the new table were not compared with the Unicode data.
 
 **Z672. Low, confirmed by running. A quoted logfmt value with the escape `\xff` is returned as empty text without an error.** `zed/lib/coreutils/logfmt_kv_filter_helpers.zed:438` and `:475` (`lf_scan_quoted_u`), new in `20d04c4de`. The escapes `\xHH` and `\NNN` now give single bytes, which need not be valid UTF-8. The end of the scan then does `str_from_bytes(st.acc) else #badEncoding -> ""`.
 *Failure:* the line `k="a\xffb"` gives the value `""` for `k`, with no error. Right: an error, or the text with the character U+FFFD as Go's logfmt readers print it; not a silent loss. At `eefb76c27` the line was refused with `#invalidEscape`.
@@ -32767,6 +34025,35 @@ All other calls were equal (`-e` 725, `-m` 660, `-f` about 700, `--relative-to`,
 *Failure:* degree 2, control points (1,2,3), (2,4,3), (4,2,3), knots [0,0,0,1,1,1], u = 0.5. With three equal weights 1.0 or 1e-14, `nurbs_eval` returns the right point (2.25, 3, 3). With three equal weights 1e-16 it returns (0, 0, 0); equal weights have no effect on the curve, and `nurbs_new` accepts every positive weight. `bspline_eval` with knots [0,0,0,s,s,s] and u = s/2 is right for s = 1e-14 and returns the first control point (1, 2, 3) for s = 1e-16. `catmull_rom_eval` with points (0,0,0), (s,0,0), (s,s,0), (0,s,0), alpha 0.3, u 0.5 is right for s = 1 and s = 1e100; for s = 1e160 the squared distance is infinite, the loop in `ln_pos` halves infinity without end, and the program was stopped after 30 seconds. The points are finite and pass the check of `catmull_rom_new`.
 *Reach:* only `zed/lib/math/b_spline_nurbs.zed` and its test use this file. The compiler of commit `24d4cad28` refuses the module (S329), so the runs used an older compiler that accepts it; the source lines alone explain each result.
 *Fix:* in `safe_div` return 0.0 only for a divisor of exactly 0.0 (the 0/0 rule of the Cox-de Boor recursion needs nothing more). Compute distances with scaling by the largest coordinate difference, and return `#notFinite` when a distance is not finite.
+
+**Z724. Medium, confirmed by running. The repair of Z637 makes the tar writer refuse ordinary archives: a link that points to another link, and a second entry for the same link.** `zed/lib/formats/tar_ustar_codec_helpers.zed:402-489` (`walk_guarded_segs`, `ustar_guard_check_entry`), new in `0ad10985e`.
+*Failure:* `ustar_encode_archive` returns `#unsafePath` for (1) the file `libz.so.1.3` with the links `libz.so.1 -> libz.so.1.3` and `libz.so -> libz.so.1`, in either order, which is how nearly every shared library is installed; (2) the link `cur -> v1` followed by the link `cur -> v2`, which tar allows as a replacement. Right: accepted. Both were accepted at `e65e0513a`, and Python's `tarfile` with the `data` filter unpacks both. One link alone, and `bin -> usr/bin` together with `usr/bin/sh -> bash`, are still accepted.
+*Reach:* only tests import the module; nothing in the repository writes or unpacks files with it.
+*Fix:* in the target of a symbolic link, only the parts before the last one must not be links of the archive. The last part may be a link, because its own target was checked. Let a second link entry with the same path replace the first in the table. Keep the refusal for hard links to a link.
+
+**N60. Low, confirmed by running. `hk_fma_diff_prod` loses the whole result for large inputs since `6088bd354`.**
+`zed/lib/math/hurwitz_packed_kernels_ops.zed` (`hk_fma_diff_prod`; by reading also `hk_fma_sum_prod`). The function no longer uses `fma`. It splits the products after Dekker and drops the correction when an input is larger than 1e140, although the comment still promises at most 1.5 ULP.
+*Failure:* `hk_fma_diff_prod(-1.2526587947778353e151, 9.447541523894852e-151, 2.2476607430523465e151, -5.265272357279437e-151)` gives 0.0; right 7.717911620526564e-16. `packed_complex_mul_batch([1.2526587947778353e151, 2.2476607430523465e151], [9.447541523894852e-151, 5.265272357279437e-151])` gives the real part 0; right -7.717911620526564e-16. The version before `6088bd354` gives the right values.
+*Reach:* the module itself and its tests.
+*Fix:* use `fma` for the error term again (`hk_fma` still exists in the file) and fall back to `p1 - p2` only when the corrected result is NaN; or scale the inputs by a power of two first. Correct the comments that speak of FMA.
+
+**Z725. Medium, confirmed by running against GNU patch 2.8.1. Since `d67a2e853` `patch_unified_apply` refuses ordinary patches whose first change is in line 2 or 3 when lines were added at the top of the file.**
+`zed/lib/coreutils/patch_unified_apply.zed` (`find_hunk_match`, `fuzz_bounds`). The new rule ties a hunk with less context before than after to the start of the file. GNU removes the longer side first (`prefix_fuzz = fuzz + prefix - max(prefix, suffix)`), so for 2 lines before and 3 after the tie ends at fuzz 1. The module removes the same number from both sides, so the difference, and with it the tie, stays. GNU also has the rule for the start only when the hunk starts at line 0 or 1; the module does not check this.
+*Failure:* file `pad0 pad1 pad2 pad3 pad4 d a a bar } a d a a bar } a` (one word per line), hunk `@@ -1,5 +1,6 @@` with ` d`, ` a`, `+new2`, ` a`, ` bar`, ` }`, default options: the module gives `#hunkRejected`; GNU and the version before `d67a2e853` insert `new2` after line 7. In 900 random patches the module refuses 17 that GNU applies (5 before `d67a2e853`). Wrong files without an error fell from 8 to 2.
+*Reach:* no user outside the tests.
+*Fix (tested on a copy):* with `cx = max(lead, trail)` use `tl = max(0, fuzz + lead - cx)` and `tr = max(0, fuzz + trail - cx)`; tie to the start only if `fuzz + lead - cx < 0` and `old_start <= 1`, to the end only if `fuzz + trail - cx < 0`. Two runs of 900 patches: 2 and 2 wrong refusals instead of 17 and 18, 2 and 0 wrong files instead of 2 and 1.
+
+**Z726. Medium, confirmed by running against GNU factor. `factor` reports some composite numbers as prime, with success.** `zed/lib/coreutils/shuf_factor_math.zed:18` (`sf_is_prime`) and `zed/lib/coreutils/shuf_factor_math.zed:98` (`factor_rec`), at `d67a2e853`; the version before gives the same results.
+Two causes. (1) The prime test uses the twelve bases 2 to 37 for every size and calls itself deterministic for arbitrary integers. These bases are only proven below 318665857834031151167461. (2) When the rho method finds no factor within its step limit, `factor_rec` enters the number as a prime.
+*Failure:* `318665857834031151167461` gives itself (right: `399165290221 798330580441`); `3317044064679887385961981` gives itself (right: `1287836182261 2575672364521`); `588090330819903606914786460449` gives itself (right: `694054231308167 847326194829847`).
+*Reach:* library function of `zed/lib/coreutils`; no shipped program calls it.
+*Fix:* above the proven bound use the Baillie-PSW test or add a strong Lucas test. When rho finds no factor for a number known to be composite, continue with further polynomials or return an error atom; never enter the number as a prime. Add the three numbers as tests.
+
+**Z727. Low, confirmed by running. The new `%a` of `printf` prints an inexact value.** `zed/lib/coreutils/printf_fmt_ext.zed:127` and `zed/lib/coreutils/printf_fmt_ext.zed:277` (`pf_dec_to_f64`, `pf_int_to_f64`), new in `d67a2e853`.
+The decimal text is converted by repeated multiplication or division by 10, which rounds at every step. In random tests 60 to 80 percent of the values differ from the correctly rounded number, by up to 13 units in the last place.
+*Failure:* `%a` with `7.444385398234093` gives `0x1.dc70cf740f1p+2`, right is `0x1.dc70cf740f104p+2`; with `7.273022728366563e-289` it gives `0x1.c59e55e13282ap-958`, right is `0x1.c59e55e13287dp-958`.
+*Reach:* library function; no shipped program calls it.
+*Fix:* use the correctly rounded decimal conversion of the standard library, or compute mantissa and exponent with the unbounded `int` arithmetic that `%f` and `%e` already use.
 
 ### Packaging, installation and publishing
 
@@ -33409,11 +34696,15 @@ Reach: anyone who runs the script for this target; no CI step does.
 *Failure:* the function returns passed with no errors; `git ls-tree -r` at `2576c671b` and at `c12835371` contains no `wasi_cross_main.zed`, so the build script reaches `die "missing required wasi_cross_main.zed entry file"`. Right: failed.
 *Fix:* check that every file the build script needs exists, and validate a really built `.wasm` file; restore the entry file (P48).
 
+*Status:* repaired at `317bf6876`; confirmed by running in part. The missing entry file `zed/selfhost/zedc_full/wasi_cross_main.zed` exists, the check now requires it, and an older compiler accepts it in `check` (15876 functions). The compiler did not finish `check` within 58 seconds, so there is no result from it. No release build of `zedc-cross.wasm` was made. The release script stops if the file is missing or if both modules are identical.
+
 **P70. Medium, confirmed by running on a private copy. The packaging checks that read files notice 2 of 14 planted faults, because they search for words anywhere in the text, comments included.**
 Same file, `:100-134`, `:459`, `:631`, `:713`, `:969`, `:986`, `:1011`. Noticed: a wrong plugin name in the Dockerfile, `zedlang.org` in INSTALL.md.
 *Failure:* still "passed" with: every line of `release.yml` commented out; the same for `publish-vscode-extension.yml`, the setup-zed `action.yml` and `flake.nix`; the winget job switched off with `if: false`; `true || wasm-validate`; `zedi` made as a copy of `zedc` in the Dockerfile (the header claims to exclude this); the COPY of `zedsh`, or of the plugins and `rt_shim`, removed; an ENTRYPOINT that names a missing file; `rt_shim.c` in the wrong folder; flake plugins under `$out/bin//lib`. Right: failed in each case.
 `assert_no_forbidden_bin_lib_install` (`:106`) also skips each line that contains a word such as `NEVER`, so `cp foo /usr/bin/lib/zed/x.so  # NEVER` passes, and it does not know `bin//lib`, `bin/./lib` or `${BINDIR}/lib/zed`.
 *Fix:* parse the YAML files and compare jobs, `if:` and steps; drop comments before searching; compare Dockerfile COPY lines with a list of expected files; normalize paths first (`normalize_posix_path` is already in the file).
+
+*Status:* repaired at `317bf6876` for the faults the entry names; confirmed by running. All 14 repeated planted faults were noticed. Eleven close variants still pass; see T420.
 
 **P71. Low, confirmed by reading. Nothing runs the two new check scripts.**
 `scripts/verify_all_16_packaging_channels.py`, `scripts/verify_evergreen_docs_and_examples.py`: no workflow, script or document names them.
@@ -33421,6 +34712,8 @@ Same file, `:100-134`, `:459`, `:631`, `:713`, `:969`, `:986`, `:1011`. Noticed:
 *Fix:* call the docs script in the CI job for documents and the packaging script in the release workflow before upload.
 
 *Status at `a93e8f327`:* still open. No workflow, script or test runs scripts/verify_evergreen_docs_and_examples.py; one Zed test only reads its text.
+
+*Status:* repaired at `317bf6876`; by reading. `.github/workflows/ci.yml` and `.github/workflows/release.yml` start `scripts/verify_all_16_packaging_channels.py`, and `ci.yml` and `.github/workflows/deploy-docs-firebase.yml` start `scripts/verify_evergreen_docs_and_examples.py`. The workflows were not run.
 
 **P72. Low, by reading. New options of the release test script are ignored without a message.** `scripts/build_pure_zed_release.sh` (`59b7aa162`). `--suite` without `--full-suites`, and `--shard` or `--expected-fail-manifest` together with `--skip-rtg`, are accepted and have no effect. `--suite` is not passed to the RTG run either. With `--shard`, every part still runs all smoke loops. `59b7aa162` has no test for the options.
 *Failure:* `test-suite --suite backend --skip-rtg` runs the smoke tests only and ends with success. Right: an error, or the backend tests.
@@ -33439,11 +34732,15 @@ What is right: the 4096-byte x64 image was loaded at a free address on Linux by 
 
 *Status at `eefb76c27`:* repaired as to the wrong claim (comments, `scripts/test_zero_c_shim_windows_pe_proof.py`; `rt_exp_win_pe_image.zed` now says that it writes empty stubs). A run on Windows is still missing.
 
+*Status:* partly repaired at `39ab64d2a`; confirmed by running (the script now says that the programs are empty stubs and that no run on Windows exists). A run on Windows is still missing.
+
 **P74. Medium, confirmed by running. The script reports "0 rt_shim symbols" although the object needs 14 symbols of `rt_shim.c`.** `scripts/test_zero_c_shim_windows_pe_proof.py:330-357` (`audit_k32_object_symbols`).
 The check looks for name parts such as `rt_shim` and `libc`. No function of `rt_shim.c` has that text in its name. The object leaves open `g_s1_bigint_active`, `s1_arr_empty`, `s1_box_alloc`, `s1_const_cache_get`, `s1_const_cache_put`, `s1_int_add_slow`, `s1_int_bitand`, `s1_int_bitor`, `s1_int_cmp_slow`, `s1_int_drop`, `s1_int_dup`, `s1_int_shl`, `s1_int_shr` and `s1_int_sub_slow`, and also the helpers `__rt_load_*`, `__rt_store_*`, `__rt_atomic_add_u64` and `__rt_state_base`, which exist only as C text inside the script. The last step links `rt_shim.o`.
 *Failure:* `nm -u` on the object lists these names; the script prints `0 rt_shim/MSVCRT/libc symbols`. Right: an error that names them.
 *Reach:* everyone who relies on the script.
 *Fix:* compare the set of undefined symbols with the exact list of 12 KERNEL32 names plus an explicit list of helpers that must be supplied, and fail on every other name.
+
+*Status:* repaired at `39ab64d2a`; confirmed by running (step 2 compares all undefined names with an exact list, and step 5 rejects an added name). Steps 1 and 2 fail today for the reasons in T419.
 
 **P75. Low, confirmed by reading. The Windows proof script deletes everything in `/tmp` whose name begins with `z13_win_`, at the start and at the end, and works with fixed names (as in P60).** `scripts/test_zero_c_shim_windows_pe_proof.py:617-645`.
 *Failure:* two runs at the same time delete each other's files; after a failure the files needed to find the cause are gone.
@@ -33451,6 +34748,8 @@ The check looks for name parts such as `rt_shim` and `libc`. No function of `rt_
 *Fix:* `tempfile.mkdtemp(prefix="z13_win_")`, delete only this folder, and keep it when a step fails.
 
 *Status at `1e6f377c9`:* open, by reading (`scripts/test_zero_c_shim_windows_pe_proof.py:618`).
+
+*Status:* repaired at `39ab64d2a`; confirmed by running (the script made and removed only its own folder, and kept it after a failure).
 
 **P76. Medium, confirmed by running. The build script of `e8c20b504` stops with every compiler built from `e8c20b504` or from the two hours before it, so its result of 9 passed steps holds only for an older compiler.** `scripts/build_and_test_unified_libzed_rt_pure.py:534-535` (format and type check), `:714` (duplicate check), `ARCHIVE_ZED_UNITS`; `zed/prelude/rt_unified_pure/zed.manifest`.
 The default compiler is `/tmp/stage2_latest`, an unversioned file outside the repository. With a compiler of `400bf8a64`, an ancestor of `e8c20b504`, four things fail:
@@ -33490,10 +34789,14 @@ With an older compiler all claims of the message of `e8c20b504` hold: 15 members
 
 *Status:* partly repaired at `a34048941`, by reading: the missing symbols are now listed before compiling and linking, and the two byte functions exist; the four real programs still declare `malloc`, `fopen` and others, so `build-native --zero-c-shim` cannot succeed for them, and the test links only `smoke_cross_cli.zed`.
 
+*Status:* partly repaired at `f296b18f1`. The names `s1_dl_open`, `s1_dl_sym`, `s1_dl_close`, `s1_dl_last_error`, `s1_zabi_call_init`, `s1_arr_all`, `s1_arr_any`, `s1_arr_find`, `s1_arr_map_rc` and `s1_int_in_ranges` are in the archive, confirmed by running (symbol table). The object file of the smaller compiler of `b26ddca82` linked with the archive lacks only 18 C library names; `f296b18f1` removes them from that program, by reading. `zedc-cross`, `zedi` and `zedsh` still declare C functions: `malloc`, `free`, `memset` and `memcmp` in `zed/selfhost/zedc_full/os_dynlib.zed` (imported by `cross_main.zed` and `cross_live_loader.zed`), `malloc`, `free`, `memset` and `poll` in `zed/selfhost/zedc_full/repl_tty.zed:28-38` (imported by `zedi_main.zed` and `zedsh_main.zed`), by reading. The archive defines none of them, confirmed by its symbol table, so three of the four release programs still cannot be linked. *Fix:* replace these declarations with the functions that `f296b18f1` uses in `stage1_driver`.
+
 **P81. Medium, confirmed by running. A wrong `--compiler` path is ignored, and another compiler builds the runtime that is shipped.** `scripts/build_pure_zed_release.sh:1002-1016` (`pick_pure_rt_compiler`), commit `69c9783ca`. The function tries the given path, then `ZED_STAGE2_COMPILER`, then `/tmp/stage2_latest`, then `zedc` from the search path, and takes the first one that exists. It does not say which one it took. `scripts/check_all_test_suites.sh` passes its `--compiler` to the same function.
 *Failure:* `pick_pure_rt_compiler /no/such/zedc` prints `/tmp/stage2_latest` and returns 0. Right: an error that names the missing file. With `stage-pure-rt --compiler <mistyped path>`, `libzed_rt_pure.a` and `zed_start.o` of the release are then built with an unknown compiler from a fixed name in a folder that every local user can write to.
 *Reach:* `stage-pure-rt` and `check_all_test_suites.sh --zero-c-shim`. Related: T31 (same default path in other scripts).
 *Fix:* if a path is given, use it or stop. Remove `/tmp/stage2_latest` from the list, and print the chosen compiler with its checksum.
+
+*Status:* repaired at `a34048941`, by reading.
 
 *Status:* repaired at `a34048941`, by reading.
 
@@ -33504,6 +34807,8 @@ With an older compiler all claims of the message of `e8c20b504` hold: 15 members
 
 *Status:* repaired at `a34048941`, by reading.
 
+*Status:* repaired at `a34048941`, by reading.
+
 **P83. Low, by reading. An archive built with `--zero-c-shim` contains a compiler whose plain `zedc build x.zed -o x` cannot link.** `scripts/build_all_4_standalone_bins.py:1965-1966` leaves out `lib/zed/rt_shim.o` and `share/zed/rt_shim.c`. `link_stage1_obj_to_exec` (`zed/selfhost/stage1_driver/stage1_build_link.zed:273-292`) needs one of them and a C compiler, and does not try the pure archive that the package does contain. Only `zedc build --zero-c-shim` uses that archive (`:362-420`).
 *Failure:* unpack such an archive and run `zedc build hello.zed -o hello`. Expected wrong result: an error about the missing runtime shim. Right: the program is linked with the packaged pure runtime.
 *Reach:* users of an archive built with this option. At `69c9783ca` such an archive cannot be produced for the real programs, because the link fails earlier (see P80).
@@ -33511,12 +34816,16 @@ With an older compiler all claims of the message of `e8c20b504` hold: 15 members
 
 *Status:* repaired at `a34048941`, by reading; the fallback described in D542 remains.
 
+*Status:* repaired at `a34048941`, by reading. The repaired file is `zed/selfhost/zedc_full/stage1_build_link.zed`; it is the only file of this name (the path in the entry does not exist).
+
 **P84. Low, by reading. Five smaller faults in the scripts of `69c9783ca`.** (1) The filters `*-libc*`, `*rt_shim*` and `*libc.a*` are compared with the whole path, so a build folder such as `/work/x-libc/` removes or refuses valid inputs. (2) `audit_pure_rt_archive_and_start` can stop with `die` before it removes its temporary folder. (3) `--dry-run` does not say that the given compiler does not exist. (4) `scripts/check_all_test_suites.sh` accepts `--zero-c-shim` together with `--check-only` and ignores it without a message; for aarch64 and riscv64 targets the option is not refused although the runtime units are x86-64. (5) `scripts/test_stage_z20e_release_zero_c_shim.py` is called by no workflow, its default compiler is the fixed path `/tmp/stage2_latest`, and the negative test "4-bin missing archive" (`:710`) names no expected message, so any other error passes it.
 *Failure:* for (5), an unrelated failure such as a missing Python module counts as the expected refusal.
 *Reach:* developers who run these scripts.
 *Fix:* compare file names instead of paths; remove the folder in a `finally` block; check the compiler in `--dry-run`; refuse option pairs that have no effect; add the expected message to the negative test and call the script in CI.
 
 *Status:* partly repaired at `a34048941`, by reading: points (1) to (4) are repaired; for point (5) the expected messages exist and the compiler is required, but no workflow calls the check.
+
+*Status:* partly repaired at `a34048941`, by reading. Points 1 to 4 and, of point 5, the fixed default compiler and the missing expected message are repaired; no workflow or other script calls `scripts/test_stage_z20e_release_zero_c_shim.py`.
 
 **P85. Low, confirmed by reading. The check for "output is the source file" in the shipped host compiler still does nothing when a path contains an apostrophe.** `zed/selfhost/bins/zedc_host/host_build_run.zed:171-184` (`check_same_inode`). `03f0c624b` repaired the same fault (E437) in `compiler_cli_emit.zed` with `same_file_test_cmd` and `shell_quote_posix`, but this copy still builds the command by hand and skips the check for such paths.
 *Failure:* `/home/o'neil/a.zed` and a hard link `/home/o'neil/b` to the same file: `zedc build a.zed -o b`. The check reports "different files", so the build may write over the source. Right: refused with the message for equal files. Effect of the whole command inferred, not run.
@@ -33547,6 +34856,8 @@ With an older compiler all claims of the message of `e8c20b504` hold: 15 members
 *Second check:* the calls, the exports and the missing definitions read at `24d4cad28`. `a34048941` repairs two scripts: `build_pure_zed_release.sh` and `stage_z20d_zero_c_shim_cutover_gate.py` add the helpers as an own archive member and rename the two old tag-list functions (by reading). `build_and_test_unified_libzed_rt_pure.py` has neither change.
 
 *Status:* open at `bc3892b8c`, confirmed by running. A third duplicate definition is `s1_box_pair_taglist` (`zed/prelude/rt_exports_s1_full/s1_full_gap_exports.zed:396` and `zed/prelude/rt_exports_s1_gap/s1_gap_misc.zed:251`), and `s1_int_to_lowfloat` is undefined as well. Even `main() -> int = 7` does not link.
+
+*Status:* partly repaired at `a34048941`, confirmed by running at `95b0ea9ca`. In `scripts/build_pure_zed_release.sh` both machine-code helpers are present and the duplicate names are renamed; with the export names corrected by hand (S486) the archive has 52 members, 1430 global names, no duplicate and no undefined internal name. `scripts/build_and_test_unified_libzed_rt_pure.py` names neither the helpers nor the renaming at `95b0ea9ca`, by reading.
 
 **P90. Medium, confirmed by running. `zedc mcp` of the program `bins/zedc_host` never answers a normal MCP client.** zed/selfhost/bins/zedc_host/host_driver.zed:145-174 (`read_mcp_frame`) and host_mcp.zed:222 (`frame_mcp_reply`). They expect and write `Content-Length` headers, as in the language server protocol. The stdio transport of MCP separates messages by a line feed, and the main server (zed/selfhost/zedc_full/cli_stdio_rpc.zed:235-249) does that.
 *Failure:* the two lines `initialize` and `tools/list`, each a JSON object followed by a line feed, give 0 bytes of output and exit code 0 at the end of the input: each line is taken as an unknown header line and skipped. Right: two answers. With `Content-Length` headers the same requests get both answers (914 bytes). In addition `tools/list` names 3 tools (`skill_prompt`, `zed_fmt`, `patch_apply`), while docs/CLI_REFERENCE.md:714 promises 20. For the run the patch tool was replaced by a stub; the reading loop is a copy of the one in host_driver.zed.
@@ -33581,6 +34892,14 @@ With an older compiler all claims of the message of `e8c20b504` hold: 15 members
 *Failure:* `build-native --target x86_64-linux --tag v0.9.1 --skip-plugins` builds and packs all plugins without a message. Right: no plugins, or an error that the option needs `--zero-c-shim`. `--allow-c-plugins` alone is ignored too, but there the result is what the user asked for.
 *Reach:* a person who types the option; no workflow does.
 *Fix:* refuse `--skip-plugins` when `--zero-c-shim` is absent, as `a34048941` does for other pairs without effect.
+
+**P95. Low, confirmed by a search. `f296b18f1` says that all direct C library calls of the self-hosted compiler are gone, but three modules of it still have them.** `zed/selfhost/zedc_full/repl_tty.zed:28-34` (`malloc`, `free`, `memset`), `zed/selfhost/zedc_full/os_dynlib.zed:51-60` (`malloc`, `free`, `memset`, `memcmp`) and `zed/selfhost/bins/zedc_host/host_os_io.zed:15-54` (fourteen functions, among them `getenv`, `rename`, `remove`, `system`, `read` and `write`). `f296b18f1` also leaves `os_raw_io_ops` in `os_fs.zed:257-267` as a table of functions that always fail; nothing calls it any more. *Failure:* the claim in the title is used as the state of the work, and a link without the C library still needs these names. *Fix:* convert the three modules in the same way, remove `os_raw_io_ops` and its nine helper functions, and let the test search all of `zed/selfhost` outside `tests` for foreign names that do not begin with `s1_`. *Reach:* the plan to drop the C runtime; no wrong result today.
+*Also:* `zed/selfhost/zedc_full` still declares `poll`. `scripts/build_pure_zed_release.sh build-native --zero-c-shim` therefore still stops with a list of missing names (rest of P80). The test of `f296b18f1`, `zed/selfhost/stage1_driver/tests/audit_56l_z20f_zero_libc_selfhost_rtg_tests.zed`, covers only the five changed modules; it should compute the import closure of the five main programs and fail when a C name without a Zed definition is left.
+
+**P96. Low, confirmed by reading. The option `--v21-compiler` of the release script is accepted and checked, but the compiler it names is never used.** `scripts/build_pure_zed_release.sh:1320, 1365-1366, 3721, 3734` (`stage_pure_rt_bundle`), at `9bcbae193`. The value is only tested for "exists and is executable"; no line runs it.
+*Failure:* `stage-pure-rt --v21-compiler <bin>` with any executable file, for example `/bin/true`, gives the same bundle as without the option. Right: the sources are checked with the second compiler, as `scripts/test_zero_c_shim_s1_tail_hw.py:302-303` does, or the option is refused.
+*Reach:* somebody who passes the option believes that the bundle was checked with two compilers.
+*Fix:* run `check` with this compiler on the sources of the bundle and stop on an error, or remove the option from the script and from its usage text.
 
 ### Cross-target emitters and pipeline (`zed/selfhost/zedc_full`)
 
@@ -34417,7 +35736,7 @@ Plain field reads of a record or tuple are right (3 programs).
 *Failure:* one line of 10 MB: 2.6 s (native 0.02 s). 1,000,000 short lines (6.9 MB): stops with `unreachable` (native 0.07 s, 64 MB).
 *Fix:* read blocks of 64 KiB into one buffer that is kept between calls, and cut lines from it.
 
-**Reach of E55 to E95.** Of the modules in these entries only `zed/backend/link/icf` (through `link/dispatch.zed`) and `zed/selfhost/codegen/c_abi` (through `ffi_call`, `ffi_export` and `pipeline_full`) are imported by code that is not a test. All others are imported by tests only, so no user of `zedc` meets these faults today. No user command was traced to the end for the two exceptions. The severities say what happens when a module is connected.
+**Reach of E55 to E95.** Of the modules in these entries only `zed/backend/link/icf` (through `link/dispatch.zed`) and `zed/selfhost/codegen/c_abi` (through `ffi_call`, `ffi_export` and `pipeline_full`) are imported by code that is not a test. `zed/backend/abi/seh_arm64.zed` (E56) and `seh_cfi.zed` are in `zedc` through `pe_coff_tables.zed:265` and `:308`, always called with no saved register, which is not the failing input. All others are imported by tests only, so no user of `zedc` meets these faults today. No user command was traced to the end for the two exceptions. The severities say what happens when a module is connected.
 
 *Status at `4afa06fd8`, from running the new Wasm runtime functions in node:* repaired (1,000,000 lines, one line of 10 MB, `\r\n`, no final newline).
 
@@ -35062,6 +36381,8 @@ Reach: no command.
 *Fix:* add an enum check from the declared values; walk arrays and tagged payloads; use `!(previous < current)`; return `invalidArgument` for an unsigned value above 2^63 - 1, or pass it as a big integer.
 
 *Status at `47542447b`, by running:* partly repaired. Parts (a), (d) and the order of NaN are repaired; elements after the 64th and text in sets and slices are not checked, see E291 and E292.
+
+*Status:* partly repaired at `4a6ce791d`, confirmed by reading.
 
 **E147. High, confirmed by running. The inline map code uses a different hash than the runtime, so every lookup in a runtime-built map fails, and key 0 is never found.**
 `zed/selfhost/codegen/ssa_flat_map_probe.zed`, `emit_flat_probe_loop` and `emit_small_str_hash_ir`; used by `emit_flat_map_get_fast` (`ssa_flat_map.zed:136`), `emit_flat_map_contains_fast` and `emit_flat_map_set_fast`. The emitted code takes an integer key itself as its hash, and `(first byte xor length) or 1` as the hash of a short string. The table it reads is the 40-byte-slot table of `rt/map_fast.zed`, where the hash is a SplitMix64 value (`flat_map_hash_scalar`) and hash 0 marks an empty slot. Two faults follow. First, the start slot and the stored hash never match those of a table built by the runtime. Second, an integer key 0 gets hash 0, which is the mark for "empty", so the slot stays empty after a store. The set path also overwrites the old value of an existing key without releasing it, although the comment limits the path to scalar values. Reach: no command; only the aggregator `shard3` and tests import these modules. The tests count blocks and do not run the code.
@@ -36086,6 +37407,13 @@ The module header states no condition for the count.
 
 *Status at `400bf8a64`:* partly. `dot` (4 wide) and `axpy` are right for n = 0, 2, 4, 8. The multiply kernels (`emit_4x_body`, `emit_2x_body` in `zed/backend/arm64_full/arm64_neon_fma_autovec.zed`) still have no code for remaining elements: n = 2 writes nothing in the 4-wide form, and odd n leaves the last element in the 2-wide form.
 
+*Status:* partly repaired at `c5e358c1e`: the new code makes the module refuse its own output (E590). The numerical results were not run again.
+
+**E590. Low, confirmed by running. The four-wide NEON dot-product and AXPY kernels always report `strict_ieee_ok = false`, because the module's own decoder does not know the instructions that `c5e358c1e` added.** `zed/backend/arm64_full/arm64_neon_fma_autovec.zed:195-228` (`dec_neon_autovec_word`), kernels in `autovec_f64_kernel_4x`. The decoder returns `#invalid` for `eor v.16b`, `ldr d,[x],#8`, `ldr d,[x]`, `str d,[x],#8` and the scalar `fmul d`, `fadd d` and `fmadd d`. `verify_neon_autovec_stream` refuses a stream with one such word, and `finish_emit` stores that as `strict_ieee_ok`.
+*Failure:* `autovec_f64_kernel_4x(is_dot, 0, 1, 4, 2, approx, false, neon_feat_mask())` returns `strict_ieee_ok = false` for all four combinations of `is_dot` and `approx`; right is true. `llvm-mc` decodes every word of the four streams. Refused are, for example, 0x6e241c84 (`eor v4.16b, v4.16b, v4.16b`) and 0x1e620821 (`fmul d1, d1, d2`). At `bb908a550` the test `arm64_neon_fma_autovec_rtg_tests.zed` returns 5 for this reason. By reading, `finish_slp_bridge` (`arm64_opt_pipeline_bridge.zed:179-181`) turns the value into `#strictFpContractForbidden`, so the bridge never uses either kernel.
+*Fix:* give the seven instruction forms their own kinds in `dec_neon_autovec_word`; with them the test returns 0. `fmadd d` must count as a fused operation in `stream_has_fmla_2d`, or a strict stream that contains it would be accepted. Before the kernel is used, replace `v8` in the AXPY kernel (`enc_dup_2d(8, aux_v)`, `:466`) by a register from v16 to v31: `d8` belongs to the caller (the same fault as E37 and E518 in other modules).
+*Reach:* only tests; the bridge is the only other user.
+
 **E282. Low, confirmed by running. `device_abi` gives ROCm `float3` 16 bytes and alignment 16; HIP uses 12 and 4.** `zed/backend/mlir_llvm/device_abi.zed:123-124` (size) and `:142-146` (alignment). Only the module's own test imports it.
 *Failure:* `device_encode_struct(11, [7, 2])` (a `float3`, then an `int`) gives size 32, alignment 16 and the `int` at offset 16. A C++ program compiled with AMD's `hip_vector_types.h` gives size 16, alignment 4 and offset 12. For ROCm 17 of 70 structures differ from clang when `float3` is declared as in that header; all 17 contain a `float3`. A host that fills a buffer by this table hands wrong values to every HIP kernel that reads a `float3` field.
 The value 16 is right for the LLVM type `<3 x float>` on this target, so it fits a kernel whose fields are generated as LLVM vectors, but not HIP C++ source.
@@ -36553,6 +37881,8 @@ Reach: only tests. With a prime `q` and both inputs below `q` the case cannot oc
 
 *Status at `cad0bc57e`:* repaired: 8,191 encodings, for 32 and 64 bits, agree with an independent model in Python.
 
+*Status:* repaired at `cad0bc57e`, confirmed by running: `unpack_bitmask_imm` accepts the encodings; the module's own exhaustive check was not adapted (E583).
+
 **E334. Low, confirmed by running. The flag evaluator gives wrong flags for 64-bit operands that are written as unsigned numbers.** `zed/backend/arm64_full/ccmp_eval.zed:47` (`eval_add_sub_flags`). The 32-bit branch converts its operands to signed numbers; the 64-bit branch does not.
 
 *Failure:* `0 - 0xFFFFFFFFFFFFFFFF` gives flags 1 (overflow). Right: 0. Of 121 pairs of boundary values written as unsigned numbers, 40 are wrong. A model of the function with signed 64-bit operands agrees with the architecture for 194,688 pairs.
@@ -36798,6 +38128,8 @@ Divisors that are not a power of two gave the right result, and so did all these
 
 *Status at `a483280a4`:* partly repaired. Wrong numbers became stops. By reading, the bridge calls `s1_int_shr`, `s1_int_bitand`, `s1_int_bitor` and `s1_int_bitxor` for marked operations. These functions are unchanged and were called directly with 184 operand pairs, 31 right and 153 traps (`unreachable`), no wrong number. Right: `shr` of positive integers, and `and` of a positive big integer (left) with a mask from 0 to 2^32-1 (right). Trap: every `bitOr` and `bitXor` with a big operand, `bitAnd(1, 2^96+5)` (right 1), `(2^96+5) and (2^33-1)` (right 5, so also `v mod 2^33`), and every shift of a negative big integer, so also `v div 2` and `v mod 1024`. *Fix:* use sign and magnitude for these four functions as the native runtime does; for `mod 2^k` and `div 2^k` with a big operand, call the existing big-integer division.
 
+*Status:* open at `bb908a550`, confirmed by running: on WebAssembly `bitOr(9223372036854775808, n)` with n = 1 stops with the trap `unreachable`, right is 9223372036854775809. The same happens for `bitOr`, `bitXor` and `bitAnd` when an operand or the result is an ordinary number in the reserved range from 6504680288289816576 on. Just below and above that range the results are right.
+
 **E354. High, confirmed by running. WebAssembly: `p with { a = f(p.a) }` destroys the text, array or map in the old record. The old record then holds the new value or freed memory, or the program stops with a trap.** `zed/selfhost/stage1_driver/wasm_rt_embed_core.zed:122-127` (`emit_box_ops_rt`): the runtime functions `s1_box_get` and `s1_box_take_field` have the same body, a plain load. For a record update whose new value reads the same field, `try_linear_take_with` in `lower_with.zed:186-240` calls `s1_box_take_field` and treats the result as its own reference. The native function (`rt_shim.c:3042-3073`) fulfills this: if the record has one owner it returns the field and writes 0 into it, otherwise it raises the count of the field. The Wasm function does neither. So the array has one reference too few: `push` sees count 1 and writes into the array that the old record still holds, and later both records release it. The repair of E52 changed `s1_box_clone` and `s1_box_set` in the same file, not this function.
 Reach: every program built with `emit-wasm` or for `wasm32-wasi` that updates a text, array or map field from its old value while the old record is still used, for example a list of records that is mapped to a changed list. No big integer is needed. The file is the same at commit `24792cefb`. The cause is read from the source; the results are from running.
 
@@ -36853,7 +38185,7 @@ Right in WebAssembly: an update that does not read the changed field, `t = p.a` 
 
 *Status at `8175d0a5f`:* repaired in all three places, confirmed by reading.
 
-**E358. Low, confirmed by running. The hoisted bounds test for vector loops writes a constant that is not valid WebAssembly when the limit is 2^31 or more.** `zed/backend/wasm_full/simd128_lower.zed:201-223`, plan in `plan_simd_bounds_hoist` (173-189). `i32.const` takes a signed 32-bit number. The code writes the unsigned value in signed LEB128 form, which then has too many bits. Only tests and one module that no program entry imports use this file.
+**E358. Low, confirmed by running. The hoisted bounds test for vector loops writes a constant that is not valid WebAssembly when the limit is 2^31 or more.** `zed/backend/wasm_full/simd128_lower.zed:201-223`, plan in `plan_simd_bounds_hoist` (173-189). `i32.const` takes a signed 32-bit number. The code writes the unsigned value in signed LEB128 form, which then has too many bits. The file is in `zedc` and stage1 through `lower_ops.zed:20`, but only `Simd128Inst` and `emit_simd128_inst` are used there; only its test calls the faulty functions.
 
 *Failure:* loop with stride 16, offset 2147483632, one round, memory length 4294967295. Actual: bytes `65, 128, 128, 128, 128, 8`; node refuses the module with "extra bits in varint". Right: `65, 128, 128, 128, 128, 120` (the constant -2147483648).
 
@@ -37722,11 +39054,15 @@ Fourteen faults were planted. The six that change a result or remove the read ch
 
 *Status at `573255c38`:* repaired by reading: the load width follows the element size. The test could not be built within 60 seconds.
 
+*Status:* repaired at `573255c38`, confirmed by running with an older compiler (the test added by `411e18ae7` returns 0). The compilers of `24d4cad28` and `b26ddca82` refuse the test file ("loop update for `nbits` may exceed declared range").
+
 **E462. Medium, confirmed by running. The allocator with splitting still returns two wrong forms without an error (rest of E185).** `zed/backend/abi/regalloc_split.zed:262` (`resolve_split_use`, `ks > cp`). An instruction that stands at the position of the call and reads the value is left with the name of the first part, which ends one position earlier.
 *Failure:* call at 4, instruction at 4 that reads value v: both verifiers refuse the result. Two divisions, the second divides the quotient of the first: the dividend gets a stack slot and the verifiers refuse. Right: a valid assignment, or an error. Reach: `backend/abi` modules and tests.
 *Fix:* use `ks >= cp` for readers at the position of the call, and return an error when a fixed operand would get a slot. Run both verifiers at the end of `wimmer_franz_alloc_opt`.
 
 *Status at `573255c38`:* repaired by reading: `ks >= cp`, an error for a fixed operand without a register, and a check of the result at the end. `regalloc_split.zed` and `regalloc_opt.zed` pass `check`.
+
+*Status:* repaired at `573255c38`, confirmed by running with an older compiler, with one limit: the test accepts the error `#reservedRegViolation` as success for the read at a call and for two divisions, so only the plain split must give an assignment. `411e18ae7` itself does not change the allocator, although its message names E462.
 
 **E463. Low, by reading. A kernel that cannot be built leaves a module that calls a function without a body.** `zed/selfhost/codegen/wavefront_tiled/emit_wf.zed:42, 94, 146`. When the tile text returns `#err`, the body is left out, but the name stays declared and is called by the serial and the parallel driver. The caller gets no error.
 *Failure:* a kernel for which `build_tile_loop_kernel` returns `#err("not supported: ...")`. Result: a module with an undefined name; right: the error. Reach: tests only.
@@ -37734,11 +39070,15 @@ Fourteen faults were planted. The six that change a result or remove the read ch
 
 *Status at `573255c38`:* open, by reading, although the title of `573255c38` includes it. `zed/selfhost/codegen/wavefront_tiled/emit_wf.zed` is not changed and still leaves out the body while the name stays declared.
 
+*Status:* repaired at `411e18ae7`, confirmed by running with an older compiler: the three lowering functions return the error before they declare a name.
+
 **E464. Low, confirmed by running. A tile that starts at column 0 reads memory before the row.** `zed/selfhost/codegen/wavefront_tiled/family_ir.zed:210` loads `cur_row - 8`. The kernel for column 0 handles this case, the tile kernel does not check it.
 *Failure:* tiles with first column 0: for two kernels 4 and 5 of about 37 tiles read outside the matrix, 2 and 5 use a value of the row above. Reach: tests only.
 *Fix:* check in the driver that a tile starts at column 1 or later, or take the boundary value in the tile.
 
 *Status at `573255c38`:* repaired by reading: column 0 has its own step.
+
+*Status:* repaired at `573255c38`, confirmed by running at `76e4d9dc6`: the tile kernel at column 0 reads no memory before the row, and the test fails when the old load is planted again.
 
 **E465. Low, by reading. The builder of the column 0 kernel uses 5 parameters, but the declared signature has 2.** `wavefront_col0_cb_sig()` (`zed/selfhost/codegen/wavefront_tiled_ir.zed:121`, used at `zed/selfhost/codegen/wavefront_tiled/emit_wf.zed:93`) declares `(i, env_ptr)`, `family_ir.zed` writes 5 parameters.
 *Failure:* a module with the kernel and its declaration has two different signatures for the same function. Right: one. Reach: tests only.
@@ -37746,11 +39086,15 @@ Fourteen faults were planted. The six that change a result or remove the read ch
 
 *Status at `573255c38`:* repaired in part, by reading. The builder now has two parameters, but it names them `(row_count, env_ptr)` and loops over all rows, while `zed/selfhost/codegen/wavefront_tiled_ir.zed:120` describes the first parameter as the index of one row. A caller that follows the description gets as many rows as the index says. No caller exists in the repository, so this was not run.
 
+*Status:* partly repaired at `76e4d9dc6`, by reading; the column 0 kernel is built with two parameters and its loop over the rows is confirmed by running in the simulator, but the comment of `wavefront_col0_cb_sig()` still calls the first parameter a row index `i`, while the builder uses it as the number of rows.
+
 **E466. Medium, confirmed by running. Four tests of the wavefront generator, and every other program that imports `codegen/s2_core/bits.zed`, are refused by the compilers of `610a46002` and `400bf8a64`.** `zed/selfhost/codegen/s2_core/bits.zed:417-440` (`merge_two_pairs`, from `4498be707`, not from the reviewed commits). The counters `ia` and `ib` have the declared type `int[0..]` and are increased by 1. The checker says "loop update for `ia` may exceed declared range", although the range has no upper end (the checker error is known: S157 row 39, T68; this place is not listed). `zed/selfhost/zir/interval_set_ops.zed:59, 74, 155, 170, 188` has the same form (by reading).
 *Failure:* `check zed/selfhost/codegen/s2_core/bits.zed` with three compilers gives this error. `cg_s5_wavefront_tests`, `dispatch_emit_tests`, `w124_10_e162_e164_rtg_tests` and `w142_14_e304_rtg_tests` cannot be built, so the test for E304 has not run with them. Right: accepted. Reach: the module is imported by the main files of the compiler.
 *Fix:* repair the checker as described in S157 row 39; until then declare the counters as `int`.
 
 *Status at `573255c38`:* repaired for `zed/selfhost/codegen/s2_core/bits.zed`, confirmed by running `check`. `zed/selfhost/zir/interval_set_ops.zed` is still refused by a compiler of `6c8ba63bb`, now because of the same fault in `zed/selfhost/num/int/bigint.zed:395`; with that line changed in a copy it is accepted.
+
+*Status:* repaired at `76e4d9dc6` as far as `zed/selfhost/codegen/s2_core/bits.zed` is concerned, by reading; the counters are plain `int`. The test of the same commit is still refused by the compiler for another reason (`zed/selfhost/num/int/bigint.zed:395`), confirmed by running.
 
 **E467. High once used, confirmed by running. The arm64 constant-time checker loses the secret mark at `and`, `orr`, `eor` with a constant and at `ccmp`/`ccmn`, and so accepts code that reads memory at a secret address.**
 `zed/backend/arm64_full/consts.zed:404-406` (`a64_op_is_ct_alu`), used by `zed/backend/arm64_full/ct_verify.zed:211-213` (`step_ct_inst`).
@@ -37774,10 +39118,14 @@ The existing test `zed/backend/arm64_full/tests/ct_verifier_tests.zed` uses `ccm
 
 *Status at `eefb76c27`:* repaired, confirmed by running (test `zed/tests/audit_56j_d29_4high_q396_p73_e467_l128_rtg_tests.zed`, in a copy without two known refusals).
 
+*Status:* repaired at `eefb76c27`, by reading; `196eb7609` adds the test, which returns 0 with an older compiler.
+
 **E468. Low, confirmed by running. The arm64 feature table and the constant-time checker do not know `smulh`.**
 `zed/backend/arm64_full/isa_tiers.zed` (`op_required_features` and `op_is_dit_whitelisted`): both ranges end at `eor_imm` (90), but `smulh` is opcode 91 (`zed/backend/arm64_full/encode_clever.zed`, `A64_CLEVER_OP`). The encoder and decoder know it, and `zed/backend/arm64_full/lower_bigint.zed:191` emits it for the overflow test of a multiplication.
 *Failure:* `verify_ct_dit` for `msr dit, #1; smulh x1, x3, x4; msr dit, #0; ret` with public operands is refused with `#non_dit`. Arm lists `SMULH` among the instructions with data-independent timing, so it should be accepted. By reading, `op_required_features(91)` returns -1, "unknown opcode". The effect is only a refusal, never a wrong acceptance. Reached only by library code and tests.
 *Fix:* end both ranges at `smulh`, and treat it in `ct_verify.zed` as an operation that reads `rn` and `rm`. This second part is needed: `reads_rm` in `step_ct_alu` does not include opcode 91, so without it a secret in `rm` would be lost.
+
+*Status:* repaired at `196eb7609`, by reading; the test returns 0 with an older compiler.
 
 **E469. Low, confirmed by running. The block layout from a profile can be worse than the original order and is still applied.**
 `zed/backend/arm64_full/pgo_layout_arm64.zed` (`arm64_pgo_layout_blocks`) and its x64 twin `zed/backend/x64_full/pgo_layout.zed:313-378` (`pgo_layout_blocks`). Both compute the weight of the edges that fall through to the next block, for the new order (`fallthrough_weight`) and for the original order (`default_fallthrough_weight`), and do not compare the two numbers. The greedy joining of chains does not guarantee an improvement.
@@ -37794,10 +39142,14 @@ The right result is the original order in both cases. Among 3,000 random graphs 
 
 *Status at `cad0bc57e`:* open, by reading: the block layout still has the fault that E332 describes for functions.
 
+*Status:* repaired at `196eb7609`, by reading; the test returns 0 with an older compiler.
+
 **E470. Low, confirmed by running. The test of the arm64 block layout does not notice 5 of 16 planted faults.**
 `zed/backend/arm64_full/tests/pgo_layout_arm64_tests.zed`.
 *Failure:* all four tests still return true with each of these faults in a private copy of `zed/backend/arm64_full/pgo_layout_arm64.zed`: the check that no edge falls through into the entry block is missing; edges of the profile that are not in the graph are counted; the number of chains is one too high; the default edge of a `switch` is dropped; the total weight holds only the last edge. The part of the test that lowers a whole function (`lower`, `mop_verify`) was left out, because it does not compile within 60 s; it may notice some of them.
 *Fix:* add a graph with a heavy edge back to block 0, a profile with an edge that the graph does not have, a `switch` whose default edge is the heaviest, and compare `num_chains` and the total weight with exact numbers.
+
+*Status:* repaired at `7afe7989d`, confirmed by running. The five faults that went unnoticed were planted again one by one; the test now exits 1 for each.
 
 **E471. Low, confirmed by running. The new overlap test of the four-lane f32 kernel compares wrong addresses for half of all offsets, so the vector loop runs on overlapping arrays.**
 `zed/backend/wasm_full/wasm_simd128_f32x4.zed:279-288` (`bo32`, added by commit `c5e358c1e` for entry E266). The function writes the operand of `i32.const` (byte 0x41) with `u`, which is `wasm_encode_uleb128` (:143). The operand of `i32.const` is signed LEB128. An offset from 64 to 127 or from 8,192 to 16,383 is therefore read by the engine as a negative number (offset 124 becomes `41 7c` = -4). The sibling for two lanes, `zed/backend/wasm_full/wasm_simd128_f64x2_vec.zed:247`, uses the signed encoder and is right. E252 describes the same encoding error in another file.
@@ -37805,11 +39157,15 @@ The right result is the original order in both cases. Among 3,000 random graphs 
 *Reach:* only tests use the module.
 *Fix:* encode the operand with `wasm_encode_sleb128`. Add a test with offset 64 or 124 that runs the module. With this change in a private copy, the same test gave 0 wrong of 100 modules.
 
+*Status:* repaired at `7afe7989d`, confirmed by running. 312 generated modules (8 operations, 13 offsets from 0 to 1,048,576, among them 64, 124 and 8,192), 80 runs each with overlapping and separate arrays: 0 of 24,960 runs wrong. The test does not cover an overlap with the second input (T399).
+
 **E472. Low, confirmed by running. The new overlap test in the ARM64 dot/axpy/map kernels sends overlapping arrays to a tail loop that handles at most one element.**
 `zed/backend/arm64_full/peephole_neon.zed:384-428` (`build_vec2`, changed by commit `c5e358c1e` for entry E273). When the output starts 1 to 15 bytes behind an input, the kernel jumps to the scalar part behind the vector loop. The first word there is `ubfx x5, x3, #0, #1`: the number of remaining elements is taken as `n & 1`, which is right only after the vector loop has run. The kernel for the overlapping case therefore computes no element for even n and one element for odd n.
 *Failure:* `d[i] = a[i] + b[i]` with d = a + 8, n = 2: the kernel returns and has written nothing. Element 0 is 22.0, right is 82.0; element 1 is 23.0, right is 144.0. Before `c5e358c1e` only element 1 was wrong. All 16 runs with this distance and n from 2 to 9 were wrong. The axpy and multiply kernels use the same function. The kernel of `zed/backend/arm64_full/arm64_opt_neon_vec.zed` for the same loop has the test in a right form: 0 of 160 runs wrong, 16 before `c5e358c1e`.
 *Reach:* only tests use the module.
 *Fix:* in the overlapping case, jump to a word that sets x5 to n (`mov x5, x3`) and enter the scalar loop behind the `ubfx`. Test by running the generated words, in an emulator or by a small interpreter in the test, with d = a + 8 and n = 2, 3, 8.
+
+*Status:* repaired at `7afe7989d`, confirmed by running. The generated words of dot, axpy, add and multiply, n from 0 to 19, distances from -40 to 40 bytes and separate arrays, run under `qemu-aarch64`: 0 of 12,000 runs wrong. The test does not cover an overlap with the second input or the dot kernels (T399).
 
 **E473. Low, confirmed by running. The ARM64 early return ignores the values that a branch passes on its "else" edge, because the new check uses the wrong index.**
 `zed/backend/arm64_full/shrink_wrap.zed:266` (commit `c5e358c1e`, entry E278). The check is `gi(fn.edge_len, ti, 0) != 0`, where `ti` is the instruction number of the branch. `edge_len` is indexed by edge number; `zed/backend/arm64_full/lower_step.zed:340-341` takes the two edge numbers of a branch from `fn.imm` and `fn.aux`.
@@ -37836,6 +39192,8 @@ Commit `c5e358c1e` (entry E284) set the hash in the eight plugin modules of `zed
 
 *Status at `1050737f0`:* open, confirmed by reading: `arm64_v11_neon_madd_vec_helpers.zed:144,148` still uses `#fcvtzu_xd` and `#ld1r_2d`.
 
+*Status:* repaired at `bc3892b8c`, confirmed by running with an older compiler. A compiler of `24d4cad28` refuses the module (S329).
+
 **E477. Low, confirmed by reading. The table from host to C calling rules is wrong for macOS and Windows on ARM and guesses for unknown processors; a test requires the wrong answer.** `zed/selfhost/codegen/ffi_call/lower_ssa.zed:184-187` (`c_abi_target_for_host`). Every `aarch64` host gets `#aarch64Aapcs64`, although the type has `#aarch64Apple` and `#aarch64Windows`. `zed/selfhost/codegen/pipeline_full/target_cfg.zed:92` maps `#arm64Macos` to `#aarch64Apple`, so the two tables disagree. Any other processor name gets the rules for x86-64 Linux.
 *Failure:* `("macos", "aarch64")` gives `#aarch64Aapcs64`; right is `#aarch64Apple`, because Apple packs small stack arguments and passes all variadic arguments on the stack. `("linux", "s390x")` gives `#sysVAmd64`; right is an error. `zed/selfhost/codegen/ffi_call/tests/lower_ssa_tests.zed:47` asserts the first wrong value.
 *Reach:* only its own test calls this function today; the code generator uses `target_cfg.zed`.
@@ -37850,6 +39208,8 @@ Commit `c5e358c1e` (entry E284) set the hash in the eight plugin modules of `zed
 `c3c225d2d` refuses `__rt_stack_alloca` when the function has spill slots or stack arguments for its calls, because these are addressed relative to `sp`, which the allocation moves. The saved registers x19/x20, the frame pointer x29 and the return address x30 are restored relative to `sp` too, and `ra_has_stack_slots` (it tests only `spill_slots`, `out_stack_bytes` and values without a register) does not look at them (fields `callee_gprs`, `callee_fps`, `fp_lr_off`, `cold_slots`), nor at parameters that arrive on the stack (`lower_ops.zed:280`). A test case of `c3c225d2d` even requires that a function with saved x19/x20 and a 64-byte frame is accepted.
 *Failure:* a function with saved x19 and x20 and one `__rt_stack_alloca(n)`: after `sub sp, sp, x9` the epilogue is `ldr x19,[sp,#16]; ldr x20,[sp,#24]; ldp x29,x30,[sp],#32; ret`. It loads x19, x20, x29 and the return address out of the new block, so `ret` jumps to whatever the program wrote there. Right: the values stored by the prologue.
 *Fix:* restore `sp` from x29 before the epilogue whenever the function contains `__rt_stack_alloca` (`sub sp, x29, #frame`), and address spill slots, saved registers and stack parameters relative to x29. Then the refusal is not needed at all. Until then refuse every function whose frame is not empty, with an error of its own: `#invalidVreg` names the wrong cause.
+
+*Status:* open at `bb908a550`, by reading. `ra_has_stack_slots` (`zed/backend/arm64_full/arm64_rt_lower_live.zed:419`) and `emit_epilogue_ex` (`lower_ops.zed:199`) are unchanged since `8175d0a5f`, although the title of `95b0ea9ca` names the entry.
 
 **E480. Medium, confirmed by running; only tests reach the function. ARM64: calls into the runtime overwrite registers that hold other live values.** `zed/backend/arm64_full/arm64_rt_lower_live.zed:426` (`marshal_vreg_args`).
 The function loads arguments that live on the stack into a register of x9 to x14 that no argument of the *same call* occupies. Values that are live but are not arguments are not considered, and the caller is not told which registers were overwritten. The register allocator hands out x9 to x15.
@@ -37895,6 +39255,8 @@ The comment calls the simulator exact. Differences:
 4. After 8192 steps it stops; a correct strict dot product of 4096 elements is reported as not ok.
 *Failure:* `a = b = 1.000244140625`, `acc = -1.00048828125`: the simulator gives 0, hardware 2^-24. `ld1 v1; ldr s1; st1 v1` stores 1 2 3 4, hardware 1 0 0 0. `ld1` at byte 1600 of a memory with 4 elements reports ok. Reach: only the tests call this module.
 *Fix:* compute the product and sum exactly in `f64` with a correct final rounding (round to odd before the conversion to `f32`), clear the upper lanes on scalar writes, return an error for an address outside the memory, and derive the step limit from the length.
+
+*Status:* repaired at `72b16aed3`, confirmed by running with an older compiler. A compiler of `24d4cad28` refuses the two modules and the test (S542).
 
 **E487. Medium, confirmed by running. The module that writes the static program and the object files of stage Z7 no longer compiles; new with `697803d98`.** `zed/prelude/rt_exports_full/rt_exp_hw_elf_emit.zed:281` (`build_rel_rela`). `697803d98` added the relocation kind `#relAbs32S` to `LinkRelocKind` in `zed/selfhost/codegen/rt_cutover/cutover_elf_rt_units.zed:24`, but the `match` over the kinds in this module still has two branches. Both files are the same at `29f6a6434`. A second `match` with two branches is in the test `zed/selfhost/codegen/rt_archive/w141_07_fuzz_rt_cutover_archive_rtg_tests.zed:307-310`; the compiler already refuses that file for another reason (`#badExtOff` is not handled).
 *Failure:* `check` or `emit-obj` on `rt_exp_hw_elf_emit.zed` at `c12835371`. Actual: "[rt_exp_hw_elf_emit::build_rel_rela] non-exhaustive `match`: missing pattern coverage", exit 1, with the compilers of `400bf8a64` and `6c8ba63bb`; the module of `69c9783ca` gives the same message. Right: exit 0, as at `65473a52d`, the parent of `697803d98`. Reach: no compiler module imports it. `scripts/test_zero_c_shim_collections_hw.py:668` compiles it for the hardware proof, so that script must stop there (by reading; the script was not run).
@@ -38000,6 +39362,7 @@ Smaller places by reading: `zed/selfhost/stage1_driver/cli_ws_helpers.zed:52` (`
 *Reach:* as in E504.
 *Fix:* add every variant name of every reachable enum to the set and refuse a name that occurs twice.
 
+*Status:* open at `6088bd354`, confirmed by reading: `plan.zed:396`.
 
 **E506. Medium, confirmed by running. Commit `cc7ab4b6c` leaves the runtime archive builder and every program that imports it uncompilable with a strict compiler (for example of `69c9783ca`).** `zed/selfhost/codegen/rt_archive/rt_archive_builder.zed`, function `verify_symtab_map`. `cc7ab4b6c` reads `m = acc.members[mi]` and `acc.sym_offs[i]` inside a loop and uses `m.defined_syms` as the bound of an inner loop. The possible failure `#outOfBounds` of `acc.members[mi]` is not handled, so it reaches the loop state `h`.
 *Failure:* `check zed/selfhost/codegen/rt_archive/rt_archive_builder.zed`. Result at `cc7ab4b6c`: `[codegen.rt_archive.rt_archive_builder::verify_symtab_map] E_UNHANDLED_FAILURE: unhandled failure atom 'bool | #outOfBounds' in loop state 'h''`. Right result, and the result at the parent `267cf6f11`: `ok`. The same message stops `rt_archive_rtg_tests.zed`, `rt_delete_c_shim_gate.zed`, `zed/selfhost/codegen/rt_archive/w146_09_d21_e381_e388_rtg_tests.zed` (the test of `cc7ab4b6c`) and `zed/w146_03_d21_e380_e393_rtg_tests.zed` (the only file of `2d45a7077`). So neither commit has a test that a strict compiler can build. With an older, lenient compiler the test of `cc7ab4b6c` returns 0.
@@ -38025,11 +39388,15 @@ To repair E392 `c9a2ff398` adds the missing names. `s1_str_concat` and `s1_arr_p
 *Reach:* the Stage Z8 linker, its tests and its script; no compiler program imports the module.
 *Fix:* write real bodies (the Stage Z12 object has working ones for text, `push` and comparison), or leave the names undefined so that linking fails. Add the two programs above to the test, run them, and compare the exit codes with the C runtime.
 
+*Status:* repaired at `bb908a550`, by reading: the five functions named in the entry now have real bodies, stored as machine code in hexadecimal text (`hx_rt` in `s1_zero_shim_rt_units.zed`). Only `s1_int_cmp_slow` was decoded by hand.
+
 **E510. High within its stage, confirmed by running. In the Stage Z12 start object the checked list read and the checked list write have no index test and return the result in the wrong register.** `zed/prelude/rt_exports_all/rt_all_elf_glue.zed:279-300` (`emit_z12_start_rt_obj_packed`, machine code of `s1_arr_get_checked` and `s1_arr_set_checked_rc`), commit `c9a2ff398`.
 The C functions (`zed/selfhost/stage1_driver/rt_shim.c:5766`, `:6688`) return two words: the error tag in `rax` and the value in `rdx`. The machine code loads `[data + 8 * index]` into `rax`, does not set `rdx`, and never compares the index with the length. `s1_arr_set_checked_rc` also writes into the array when it has more than one owner.
 *Failure:* `g(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> 7; main() -> int = g([1, 2, 3], 5);` ends with exit code 147, right is 7. A function that calls `xs.set(i, 9)` with a valid index and then reads the result crashes with a segmentation fault (exit code 139). With an index that is out of range, the write goes to memory outside the list.
 *Reach:* the Stage Z12 object, its test and its script; no compiler program imports the module.
 *Fix:* compare the index with the length without sign, return the tag in `rax` and the value in `rdx`, copy the array when its count is above 1, and run the two programs in the test.
+
+*Status:* repaired at `bb908a550`, confirmed by running: `xs[5]` on a list of 3 gives the `else` value, `set` with a valid index changes only the new list, and `set` out of range takes the `else` value.
 
 **E511. Low, confirmed by reading. The Stage Z12 start object is stored only as large integer constants, without its source text.** `zed/prelude/rt_exports_all/rt_all_elf_glue.zed:279-300`, commit `c9a2ff398`.
 4504 bytes of an object file are packed into integers. `c9a2ff398` contains neither an assembly listing nor the script that produced them, so a reader cannot check the code and cannot repeat its production. The faulty list functions of this object are visible only in a disassembly.
@@ -38037,15 +39404,21 @@ The C functions (`zed/selfhost/stage1_driver/rt_shim.c:5766`, `:6688`) return tw
 *Reach:* maintenance of Stage Z12.
 *Fix:* build the object with the x86-64 encoder that Stage Z8 already uses, or commit the assembly source and compare the bytes with it in the test.
 
+*Status:* open at `bb908a550`, by reading: the object of `rt_all_elf_glue.zed` is still stored only as integer constants, now 5,440 bytes; `bb908a550` adds more machine code of this kind in `hx_rt`.
+
 **E512. Medium, confirmed by running. The Stage Z16 runtime uses two memory pages for each small object and does not give most of them back.** `zed/selfhost/stage1_driver/zero_shim_cli/zero_shim_rt_core_abi.zed:91-105` (`s1_heap_alloc`), `:120-131` (`drop_and_reclaim`), `:192-200` (`alloc_flat_arr`), and `s1_rc_drop` in `zed/prelude/rt_exports/rt_export_elf_glue.zed`, commit `022d4989f`. Each allocation is a system call for at least 4,096 bytes. An array takes two allocations. Compiled programs release objects with `s1_rc_drop` from the start object, which only lowers the counter and never frees. Memory is returned only through `drop_and_reclaim`, which is called inside this module, and that function does not release the elements of an array or the fields of a record.
 *Failure:* a loop with 300,000 rounds that builds `from_codepoint(65 + i mod 26) ++ "yz"` and adds its length. With this runtime the program takes 2,399,744 KB of memory and 3.58 s. The same object file with the C runtime takes 2,160 KB and 0.02 s. The results are equal.
 *Reach:* programs built with `scripts/build_zero_c_shim_standalone_zed.py`. No other script or program uses the module.
 *Fix:* take objects from size classes inside larger mapped blocks and keep a free list for each class. Let `s1_rc_drop` call the release function when the counter reaches 0, and release elements and fields there according to the kind and the pointer mask in the header. Add a loop with many short-lived texts to the self-test, with a limit on memory.
 
+*Status:* repaired at `bb908a550`, by reading: objects come from size classes of 64 to 8,192 bytes with free lists, larger ones are given back with `munmap`, and children are released when the count reaches 0. The memory use was not measured.
+
 **E513. Low, confirmed by running. The hash table builder for shared libraries is refused by a compiler of `6c8ba63bb`, and with it seven other files.** `zed/lib/dynlib/zabi_elf_so_emitter_helpers.zed:232-233` (`build_sysv_hash_table`). `chains.set(sym_idx, prev)` and `buckets.set(b, sym_idx)` can fail with `#outOfBounds`, and the failure is not handled.
 *Failure:* `check` at `1e6f377c9` with a compiler built from `6c8ba63bb`: "E_UNHANDLED_FAILURE: unhandled failure atom `[int] | #outOfBounds` in loop state `chains'`". The same message stops `zabi_elf_so_emitter.zed`, `zabi_dynlib_orchestrator.zed`, `target_emit_dylib.zed` and their tests. Right: "ok".
 *Reach:* no shipped program.
 *Fix:* add `else #outOfBounds -> chains` and `else #outOfBounds -> buckets`, or better return an error for the whole table, because a table with a lost entry makes a symbol unfindable.
+
+*Status:* partly repaired at `bb908a550`, confirmed by running `check`: `zabi_elf_so_emitter_helpers.zed` and `zabi_elf_so_emitter.zed` pass. `zed/lib/dynlib/zabi_dynlib_orchestrator.zed` is refused with "E_TYPE_MISMATCH: array expression violates nested parameter range" (the message names no line); `target_emit_dylib.zed` could not be checked (module `crypto.blake3` not found).
 
 **E514. Medium, confirmed by running. The check that secrets are wiped accepts a function that wipes only on one path.** `zed/backend/wasm_full/wasm_trap_ct_parity_ext.zed:256-298` (`body_wipes_local`, used by `has_local_zero_wipe`, `verify_ct_epilogue_wipes` and `enforce_wasm_module_ct`), as rewritten by `3ad07bc89` for E338. The function reads the instructions in file order and keeps one flag `wiped`. A wipe inside an `if` or a `block` sets the flag, and the flag stays set after the matching `end`. `br` and `br_if` are read over without any effect.
 
@@ -38109,15 +39482,21 @@ The NEON part of the same module refuses values that do not fit.
 *Reach:* no shipped program. `arm64_opt_pipeline.zed:306-307` uses the result only for its report, and `arm64_emit_shrinkwrapped_save_block` is called only by tests. Medium once the block is emitted for real programs.
 *Fix:* treat the default target `a1` and `switch_targets[a2 .. a2 + imm)` like the targets of `br_if`, as `arm64_ts_scan_cfg` and `arm64_ts_reaches_fast_exit` in the same file do; best with one shared function that lists the successors of a block. Add the loop above as a test.
 
+*Status:* repaired at `01832bc08`, by reading: the shared `term_succs` includes the targets of a switch.
+
 **E522. Low, confirmed by running at `30c1d56de`. The arm64 branch-to-`csel` analysis does not count `switch` targets as predecessors.** `zed/backend/arm64_full/arm64_opt_branch_csel_helpers.zed:460-481` (`arm64_compute_ir_cfg_spans`) counts only `#jmp` and `#br_if`.
 *Failure:* block 0 `switch p -> [b2, b2] default b1`; block 1 `cmp_eq` and `br_if b2, b3`; blocks 2 and 3 hold the constants 7 and 8 and jump to block 4 with a block parameter. `arm64_analyze_branch_csel_ir` reports one site that skips block 2; right is no site, because block 2 is also entered from the `switch`. With `br_if` in block 0 instead of `switch` the result is 0 sites.
 *Reach:* no shipped program. `arm64_opt_pipeline.zed:323` only counts the sites, and `arm64_lower_branch_csel_site` is called only by tests.
 *Fix:* count the `switch` targets as `arm64_ts_scan_cfg` does (`arm64_opt_tail_shrink_helpers.zed:52-58`), and add this function as a test.
 
+*Status:* repaired at `01832bc08`, by reading: `inc_pred` includes the targets of a switch.
+
 **E523. Low, confirmed by running at `30c1d56de`. The arm64 byte-swap recognizer has a branch that can never be reached and so misses the most common form (missed optimization, no wrong result).** `zed/backend/arm64_full/arm64_opt_bitfield_helpers.zed:236-241` (`match_bswap_leaf`): the branch `ab >= 0 && lb == 0` stands after a branch that always holds when `lb == 0` and the shift is below 64.
 *Failure:* the OR of the eight terms `((x >> 8k) & 0xff) << (56 - 8k)` gives kind 0 (no match); right is kind 6 (`#rev`). The other form, `(x & (0xff << 8k))` shifted into place, gives kind 6 with source 0.
 *Reach:* no shipped program (the arm64_full back end is used by its own tests).
 *Fix:* test the case of an inner right shift by a multiple of 8 (`lb == 0`) first, and add the form above as a test.
+
+*Status:* repaired at `01832bc08`, by reading: the right shift is tested first only when `sk div 8 + d == 7`.
 
 **E524. Low, confirmed by running at `30c1d56de`. The arm64 `@cryptosafe` checker accepts a wiped value that is passed on as a block argument.**
 `zed/backend/arm64_full/ir_cfg_cs.zed:268` (`verify_cryptosafe_cfg`; the use check is `cs_inst_violates` in the same file); called from `zed/backend/arm64_full/ir.zed:335-345`.
@@ -38126,11 +39505,15 @@ The NEON part of the same module refuses values that do not fit.
 *Reach:* no shipped program (the arm64_full back end is used by its own tests).
 *Fix:* pass `edge_start`, `edge_len` and `edge_srcs` to the checker and refuse a wiped source on every edge (`jmp`, `br_if`, `switch`); add the function above to the probes.
 
+*Status:* repaired at `01832bc08`, by reading: `verify_cryptosafe_cfg_edges` was added, and `switch` is refused in `@cryptosafe` functions.
+
 **E525. Low, confirmed by running at `30c1d56de`. The Wasm module `ntt8_spectral` gives a different result than its own reference for large seeds.**
 `zed/backend/wasm_full/corpus_fft.zed:127-173` (module), `:59-105` (`ref_ntt8_spectral`).
 *Failure:* the header promises bit-exact parity. The module computes `seed * (k + 3)` in 64 bits and wraps; the reference uses `int` without a limit. In Node, for seed 2^60 the module gives 365259673263, right is 344126879811; for 2^61 440498151786 instead of 442498152018; for 2^63-1 328413831579 instead of 369865542311; for -2^63 442247133898 instead of 492286954372. Equal for 2^59, -2^59 and the 20,000 seeds from -70000 up. The right values come from the formula of the reference, computed separately with BigInt; the Zed reference itself was compared for 23 small seeds, all equal.
 *Reach:* tests and `facade.zed` only.
 *Fix:* reduce the seed modulo 97 before the multiplication in both versions, or state the valid range of seeds and test its two ends.
+
+*Status:* repaired at `01832bc08`, by reading: both versions reduce the seed modulo 97. The Wasm module was not run with large seeds.
 
 **E526. Low, confirmed by running. The two instruction simulators round a fused multiply-add of f64 twice, the processor rounds once.** `zed/selfhost/opt/simd_packed_blitz/avx2_exec_sim.zed` (`#vfmadd231pd`) and `zed/selfhost/opt/simd_packed_blitz/neon_exec_sim.zed` (`#fmla2d`) compute `a * b + c` with one rounding for the product and one for the sum. The simulators are the only check of the emitted code in `zed/selfhost/opt/simd_packed_blitz/simd_packed_blitz_rtg_tests.zed`, so the test cannot show the result that the machine code gives when fused multiply-add is allowed.
 *Failure:* a `dot` kernel for f64 with 8 elements, `allow_approx: true` and `force_fma: true`, `a = [-1, 0, 0, 0, e, 0, 0, 0]`, `b = [1, 0, 0, 0, e, 0, 0, 0]` with `e = 1 + 2^-27`. The simulator gives 2^-26. The instruction `vfmadd231pd` on the processor gives 2^-26 + 2^-54 for the same operands. The machine code is right; the simulator is wrong.
@@ -38434,6 +39817,48 @@ Also in this file (by reading): `zed_jit_array_slice_owned` promises "bounds cla
 *Fix:* emit the constant -1 for every operand that is not `#i64Reg`.
 Smaller points seen by reading, all in `zed/selfhost/codegen` and without effect on a command: `ssa_fast_loop_2d_soa.zed:46-56`: the bound test ignores the start value and the inclusive form of the inner loop and has no upper limit for the outer start value. `ssa_prim_boxed_f64.zed:136`: `emit_boxed_f64_fast_ir` emits neither the tag test nor the NaN correction that the plan fields `needs_tag_guard` and `needs_nan_canon` ask for. `ssa_theta_fast_loop.zed`: `scan_fast_loop_body` counts `#parBool` neither as a call nor as parallel (confirmed by running). `ssa_fast_loop_opt.zed`: the comment of `resolve_fast_loop_alias` says "up to `aliases.len`", the code stops after 32 steps; the constant for `#maxShiftOffset` is unused. `ssa_fast_loop_opt_emit.zed`: operation name `"icmp_ne"` where the other files use `"icmp"` with `"ne"`. `rt_join_seq_slice.zed`: the comment promises `O(log n + k)`, the code copies the whole collection. `closure_gen_entry.zed` (`load_lambda_params`): the known integer bounds of parameters are lost. `closure_gen.zed` (`emit_lambda_trampoline_clif`): the result of `zed_rt_stack_enter` is never tested. `dense_ffi_lowering.zed` (`pillar_effect_targets_readonly_buf`): true for a buffer that is both `@borrowed` and `@out`. `tier_presets.zed`: Apple settings for every arm64 target. `ssa_select_boxed.zed`: unused constant 0 for the integer tag, which is 2. `restitute_fwd_static_elf_pmu.zed`: a test `(x mod M) < M` that is always true. `shard2.zed`: "all 66 mirrored modules", but fewer are imported. `scripts/check_all_test_suites.sh`: nothing calls `--check-t224-probes`. The lists of units touched by `a34048941` are kept in at least three scripts.
 
+
+**E580. Low today (High once connected), confirmed by running. The stream optimizer merges two separate reads of the same external port, and the independent check accepts the merge.** `zed/selfhost/opt/stream_fuse_cse.zed:213` and `zed/selfhost/zir/stream_ir_hash_ops.zed:176` (`#externalPort(port_id) -> h.write_tag(7).write_u32(port_id)`), `zed/selfhost/verify/stream_fuse_check_replay.zed:144-173`.
+Two arrangements are merged when the digests of everything before them are equal. An arrangement that is itself impure is left alone. A pure arrangement above an impure stage is not: the digest of a `#map` stage with `#externalPort(p)` holds only the operation, the port number, the effect and the input, but not the number of the stage. Two calls of the same port therefore have the same digest, although each call has its own effect and may give its own data. `verify_stream_fuse_cert` computes the same digests and so confirms the merge.
+*Failure:* stage 0 is a source, stages 1 and 2 are two `#map` stages on it with `#externalPort(7)` and effect `#impure(7)`, stages 3 and 4 are pure arrangements of stages 1 and 2, outputs are 3 and 4. `validate_stream_plan` accepts the plan. `run_arrangement_cse` returns `shared = 1` and 4 stages: both outputs now read the first call, and the second call has no reader. Right: `shared = 0` and 5 stages, as for the same plan with the ports 7 and 8.
+*Reach:* no shipped program; only tests import `opt.stream_fuse` and `opt.stream_fuse_cse`.
+*Fix:* in `ops_hash_acyclic_stage` and in the cyclic variant, write the stage number into the digest when the stage is impure (`stream_effect_is_impure(st.effect)`). Everything above it then differs too, and the checker, which uses the same function, refuses the merge. Add the plan given here as a test.
+
+**E581. Low, confirmed by reading. Folding for the target drops ten tables of the module.**
+`zed/selfhost/stage/target_fold.zed:129-145` (`finalize_target_fold`) builds a new `ZirModule` and copies `intrinsics`, `cryptosafe_funcs`, `memoized_funcs`, `cpu_tiers`, `tier_variants`, `foreign_imports`, `c_exports`, `linalg_tags` and `ad_sites`. The fields `keypaths`, `remaps`, `ddg_ranks`, `theta_plans`, `frame_plans`, `patch_plans`, `splice_plans`, `stream_plans`, `par_fork_plans` and `dag_schedules` (`zed/selfhost/zir/ir.zed:145-176`) are left empty. S581, S582 and S227 describe the same kind of loss in other places.
+*Failure:* a module with one entry in `remaps` and an operation that refers to entry 0 comes out with that operation and an empty `remaps` table. Right: the table is kept.
+*Reach:* none today (an import search over the whole tree at `9bcbae193` finds no shipped program).
+*Fix:* build the result with `module with { funcs = ..., ... }` so that every field not named is kept. Add a test that fills all tables and compares them after folding.
+
+**E582. Low, confirmed by reading. When a body is spliced, a result that has no mapped value silently becomes value 0.**
+`zed/selfhost/zir/ad_splice_alloc.zed:213-215` (`map_id_vec`, `else #notFound -> @sentinel 0`), used for the results of a region in `populate_entities`. An input of a node with the same defect goes through `copy_mapped_pool` and gives the error `#valueOutOfBounds`.
+*Failure:* a source module in which a region lists a value as result that belongs to no node or parameter of the spliced part: the copy returns value 0 of the destination module, an unrelated value. Right: `#valueOutOfBounds`. Only an invalid source module leads there; no producer of such a module was found.
+*Reach:* the module is part of the complete compiler and the cross compiler.
+*Fix:* let `map_id_vec` return `[int] | #valueOutOfBounds` and pass the error on, as `copy_mapped_pool` does.
+
+**E583. Low, confirmed by running. The exhaustive self-check of the ARM64 bitmask immediates has given wrong counts since `cad0bc57e`, and its test has failed since then without being noticed.** `zed/backend/arm64_full/bitmask_imm.zed`, `verify_exhaustive_bitmask64` and `verify_exhaustive_bitmask32` (comments: "Exact ARMv8-A invariant: (5334, 0)" and "(1302, 0)"), and `zed/backend/arm64_full/bitmask_imm_test.zed`, `test_exhaustive_bitmask_roundtrips`. `cad0bc57e` rightly let `unpack_bitmask_imm` accept `immr >= esize` (E333). The self-check still counts each encoding whose `immr` is not the smallest one as a failed round trip.
+*Failure:* with the compiler built from `69c9783ca` the functions return `5334 2346` and `1302 2346` instead of `5334 0` and `1302 0`; `main` of the test returns 1. A calculation in Python from the architecture manual gives 7680 valid encodings for 5334 values (64 bit) and 3648 for 1302 (32 bit): 2346 encodings in both cases are second spellings of a value, so the decoder is right and the check is wrong.
+*Reach:* only the test calls the two functions.
+*Fix:* count an encoding as wrong only when `unpack(pack(v))` differs from `v`, or compare with `immr mod esize`; state the number of second spellings (2346) in the comment and test it.
+
+**E584. Low, confirmed by running. WebAssembly output: an array with 2^29 or more elements gets a buffer of a few bytes, and the program writes over all memory behind it.** `zed/selfhost/stage1_driver/wasm_rt_embed_arr.zed:58` at `82dde7ef9`: the runtime function `$rt_arr_alloc` converts the capacity to 32 bits and shifts it left by 3 (`i32WrapI64`, `i32Shl`). The product is taken modulo 2^32, so 2^29 elements give 0 bytes. The allocator itself cannot overflow; it stops at 4096 pages.
+*Failure:* `emit-wasm` of a program with `n = 536870912 + nargs(m); xs = for i in 0..<n { i }`, run with wasmtime: the loop writes from the small buffer to the end of the linear memory and ends with "memory fault at wasm address 0x20000 in linear memory of size 0x20000". Right: the clean stop (`unreachable`) that the same program gives for 2^28 + 2 elements.
+*Reach:* every program compiled with `emit-wasm` that asks for an array of 2^29 or more elements, which can depend on input. A program that fills only the first cells would continue with overwritten memory (inferred, not run).
+*Fix:* in `emit_rt_arr_alloc_body` compare the 64-bit capacity with the limit of the memory (for example 2^25 elements for 256 MiB) before the conversion and execute `unreachable` when it is larger. Add a test with 2^29 elements.
+
+**E585. Low, by reading. The smoke test of `delta_sync.zed` counts a refused wavefront kernel as success, and the kernel builder now always refuses.**
+`zed/selfhost/codegen/delta_sync.zed:265` has `match wf_low { #err(_) -> true, #ok(r) -> r.emitted_parallel_path }`. `build_tile_loop_kernel` (`zed/selfhost/codegen/wavefront_tiled_ir.zed:62`) returns `#err("not supported: ...")` for every input since the repairs of E162 and E304, and since `411e18ae7` the three lowering functions of `zed/selfhost/codegen/wavefront_tiled/emit_wf.zed` pass this on.
+*Failure:* `delta_sync_smoke_checksum()` reports the same value whether the lowering works or always fails. The `#ok` branch of the lowering functions is reached by no test. Right: the test states which of the two results it expects.
+*Reach:* one test, `zed/selfhost/codegen/tests_root/cg_root_ffi_delta_gpu_a_tests.zed:48`.
+*Fix:* expect the "not supported" message explicitly until the kernel exists, so that the test fails when this changes.
+
+**E586. Low, confirmed by running. Differentiated `min` and `max` return the wrong function value when +0.0 and -0.0 are compared.** `zed/selfhost/zir/ad_jvp/minmax.zed:254` (`emit_minmax_tie_or_nan`, results of the tie arm) returns the first operand at a tie; `zed/selfhost/zir/ad_vjp/kink_minmax.zed:310-364` (`emit_primal_minmax`) returns the second operand whenever `a > b` (for `max`) or `a < b` (for `min`) is false. Zeros of different sign compare equal, so both take this path. The rule of the language is IEEE 754-2019 (`design/03-core-calculus-and-semantics/02-values-and-equality.md:217-218`): `max(-0.0, 0.0)` is 0.0 and `min(-0.0, 0.0)` is -0.0 in either order. Failing inputs: forward mode gives `max(-0.0, 0.0) = -0.0` and `min(0.0, -0.0) = 0.0`; reverse mode gives `max(0.0, -0.0) = -0.0` and `min(-0.0, 0.0) = 0.0`. The same happens for `f32`. The two modes therefore disagree with each other and with the undifferentiated function, and `1.0 / max(x, y)` changes from +infinity to -infinity. The derivative itself is right (not differentiable at a tie). Reach: none; the compiler never calls the two differentiation passes (D68). *Fix:* compute the function value with the original `min` or `max` call in both modes, or return `a + b` for `max` and `-((-a) + (-b))` for `min` in the tie arm of floating-point types.
+
+**E587. Low, confirmed by running (type mismatch) and by reading (effect). Forward mode gives the read of the derivative array a type without the failure atom.** `zed/selfhost/zir/ad_jvp/array_ops.zed:131-137` (`emit_array_get_jvp`). `xs[i]` is differentiated into two reads, `xs[i]` and `dxs[i]`, with the same index. The first keeps the type `f64 | #outOfBounds`; the second gets the plain element type `f64`, although it fails for the same index. Example: `xs[5] else #outOfBounds -> 2.0` with `xs = [1.0]`: the second read yields `#outOfBounds` where its type says `f64`. The final result was right in every run, because the handler replaces both values. A later stage that trusts the type may read outside the array before the handler runs; `zed/selfhost/zedc_full/verified_zir_to_lowzir_ops.zed:319` for example translates array reads into reads without a bounds test. Reach: none (D68). *Fix:* add the failure atoms of the first read to the type of the second, or read the derivative only after the first read has succeeded.
+
+**E588. Medium, confirmed by running (optimizer) and by reading (checker). Law 10 (mapReduceFusion) changes the result when the mapped collection contains failure atoms.** `zed/selfhost/opt/laws/group_b2.zed:69-106` (`is_map_reduce_eligible`), used at `:200`; the same condition is missing in the checker, `zed/selfhost/verify/law_replay/group_b2.zed:110-126` (`eligible_map`). The law replaces a scan over mapped values, `prefixScan(reindex(xs, k -> k, g), step, init)`, by a scan over `xs` whose step calls `g` itself. A scan stops at an element that is a failure atom and returns that atom (`zed/selfhost/kernel/scan_prims.zed:210` and `:224`); `reindex` does not stop, it hands the atom to `g` (`zed/selfhost/kernel/family_reindex.zed:94`). If `g` turns atoms into ordinary values, the first form succeeds and the second fails. The law checks that `g` cannot fail, but not that the elements of `xs` are free of atoms. Failing input: `xs = [#none, 5]`, `g = x -> if x == #none then 0 else 7`, step addition, initial value 0. Before the rewrite: `[0, 7]` (right). After it: `#none` (wrong). A constant `g = x -> 1` with initial value 3 gives `[4, 5]` before and `#none` after; an exclusive scan of `[#none]` gives `[0]` before and `#none` after. Without atoms in `xs` no difference was found for arrays and maps. Reach: the optimizer pass runs in the full compiler for the command `opt-audit` and in the pipeline step at `zed/selfhost/zedc_full/pipeline_opt_verify.zed:317` (by reading); the ordinary compilation path does not use these files (D138). The checker accepts the wrong step as proven. *Fix:* in both files, require that the parameter type of `g` and the element type of `xs` admit no failure atoms, as law 24 already does with `is_strict_val_fn` (`zed/selfhost/opt/laws/group_d3_map.zed`), and add the first example above as a test for each file.
+
+**E589. Low, confirmed by running. Laws 26 and 27 accept a `reindex` whose source and result are typed as arrays or sets, and then replace a map by an array or a set.** `zed/selfhost/opt/laws/group_d4.zed:225-262` (`orderPreservingReindex`, the part that moves a sort past a `reindex`) and `zed/selfhost/opt/laws/group_d4_rank.zed` (`try_inverse_reindex_one`, inside `rankPassBijection`). The result of `reindex` is always a map (`design/03-core-calculus-and-semantics/01-kernel-calculus.md:267`; `zed/selfhost/kernel/family_reindex.zed` builds one). Both laws only compare the declared types of source and result. Failing input for law 27: two key shifts, by +5 and then by -5, over the array `[3, 1, 2, 2]`, with result type array. Before: the map `{0: 3, 1: 1, 2: 2, 3: 2}`; after: the array `[3, 1, 2, 2]`. Over the set `E586`: before `{1: 1}`, after the set. Failing input for law 26: ascending sort of `reindex([3, 1, 2, 2], k -> k)`: before the array `[1, 2, 2, 3]`, after the map `{0: 1, 1: 2, 2: 2, 3: 3}`. Law 1 has the needed test (`reindex_identity_preserves_repr`, `zed/selfhost/opt/laws/guards.zed:343`). Over maps law 27 made no difference. Reach: none found for a correctly typed module, because the type checker gives a key change a map type (`zed/selfhost/check/remap_expr.zed:317-345`, by reading); `validate_module` accepts the wrong type. For the same reason this part of law 26, which demands array types on both sides, can never help a correct program. *Fix:* let law 27 require a proven map as law 1 does, remove the `reindex` part of law 26 (or let it work on the ordered values of a map), do the same in `zed/selfhost/verify/law_replay/group_d4.zed:161-240` and `group_d4_ext.zed:154`, and let `validate_module` refuse a `reindex` whose result type is not a map.
 
 ### GPU and microcontroller backends (`zed/backend/{gpu_full,mcu_full}`)
 
@@ -38884,6 +40309,8 @@ Consequence: `k7_pack_clb_sat` then takes the fallback that splits into more sli
 *Second check:* iverilog refuses the emitted text already at the port list.
 
 *Status at `4e721ca87`:* partly repaired by `6fbd84a47`. The emitted Verilog compiles, and 200 random transfers (divider, address, read and write, acknowledgment, stretching, disturbed lines, time limit) equal the Zed model clock by clock, confirmed by running. Open: `k7_i2c_synth_spec` still says "bit-exact ... synthesis budget"; new faults are in G173 and G174.
+
+*Status:* open at `778b6f392` for the resource figures, confirmed by running. For `clk_div: 250, stretch_timeout: 64`, `k7_i2c_synth_spec`, described as "bit-exact", says 71 LUT6, 72 FDRE and 4 CARRY4. The Verilog text that the module emits for this configuration needs 221 LUTs, 82 flip-flops and 13 CARRY4 with yosys `synth_xilinx -family xc7 -flatten`. One cause: the formula counts the divider with the bits of `clk_div`, while the text has a 16-bit register.
 
 **G42. Critical, confirmed by running the pipeline module (not through `zedc-cross`, which was not built). `--target=kintex7` writes a `.bit` file that does not contain the user's program; different programs give byte-identical files.** zed/backend/fpga_kintex7/kintex7_direct_pipeline.zed and kintex7_direct_pipeline_aux.zed, called by `emit_kintex7_from_zir` (zed/selfhost/zedc_full/target_emit_hw.zed:302). README.md:123 and :318 present this as "Direct pure-Zed ZIR-to-silicon `.bit` compilation" with "silicon-exact" geometry, SAT sweeping and "miter formal equivalence checking".
 *Failure:* I built the same `K7KernelSpec` values that `lower_zir_func_to_k7_spec` builds (inputs 0..=15) and compared the emitted bytes. All files are 3,537 bytes:
@@ -39581,6 +41008,8 @@ By reading: shift amounts are cut to 5 bits also for 64-bit values, 32-bit value
 A test that compares an emitted kernel with one of these interpreters can therefore pass or fail for the wrong reason.
 *Fix:* return the error atom for every unknown instruction, parameter and address outside a buffer; mark unwritten shared cells; cut 32-bit results to 32 bits.
 
+*Status:* open at `7cd3698c1`, confirmed by running: many operations were added, but the PTX interpreter still skips `setp.lt.u64` without an error, and `spv_eval_int_op` still ends in `else { 0 }`.
+
 **G134. Medium, confirmed by running. The WGSL check for branches on secret values has gaps.** zed/backend/gpu_full/wgsl_emit.zed:472-475 (keywords), :404 (`wgsl_branch_has_secret`).
 *Failure:* with the secret check on, `while (i < secret_key)`, `if (secret_key == 1u)` and `switch (secret_key)` are refused. These are accepted: `for (var i = 0u; i < secret_key; i++)`, `if (secretKey == 1u)`, `let k = secret_key; if (k == 1u)`, and the table lookup `tbl[secret_key]`. The Metal check does refuse the same `for`.
 *Fix:* add `for`; follow assignments; refuse an index that contains a secret; let the caller give the list of secret names instead of guessing from the spelling.
@@ -39736,11 +41165,15 @@ Reach: only tests import this module.
 
 *Status at `96ec6ec59`:* partly repaired by `96ec6ec59` (by running): `mlir-opt` 23.1.8 now accepts every plan tried, before it accepted none; some accepted plans hang, see G188.
 
+*Status:* partly repaired at `7cd3698c1`, confirmed by running: the emitted CUDA MLIR is accepted by `mlir-opt`; plans that hang are still returned and emitted (G188).
+
 **G159. Medium, confirmed by running. The tests of the lowering to PTX and SPIR-V accept kernels that compute wrong values.** `zed/backend/gpu_full/zir_to_spirv_lower.zed:84, 248, 261, 271`, `zir_to_ptx_lower.zed:158, 187-196, 204, 206, 230`; tests `zir_to_gpu_empirical_rtg_tests.zed:212-243`, `audit_w112_29_gpu_g`, `audit_claude_g14_loop_break`, `audit_claude_g16_spirv_val`, `audit_claude_g16_spv_nested_break_and_cleanup`, `audit_claude_g17_spv_nested_loop_break`, `audit_claude_gpu_spv_polish`, `audit_g14_g13_spv_cuda`, `zir_to_gpu_b12_align`, `audit_claude_g7_g9_g10_g19`.
 These tests check that some instruction names occur and that the project's own checker accepts the module. The checker looks at structure, not at values. Of all tests that call the two lowering functions, only `perf_gpu_ptx_spirv_shuffle_vec_coalesce_rtg_tests.zed:249-268` runs the result, and its one kernel is `x*x + x` (a multiplication and an addition) (by reading).
 *Failure:* nine faults were inserted together into a private copy, four in the SPIR-V module and five in the PTX module. In both, the operands of `sub`, `fsub` and `fdiv` are exchanged, the two values of `select` are exchanged, and the values passed to a block's phi nodes are taken in reverse order. `a - b` then gives `b - a`, and a Fibonacci loop mixes up its two variables. All ten tests above still exit with 0. They must fail.
 *Fix:* run the eight kernels of `zir_to_gpu_empirical` in the interpreters that already exist (`gpu_ptx_interp`, `gpu_spv_interp`) for some inputs and compare with the same function computed in Zed. Extend the interpreters where they lack an operation, and let them refuse unknown operations (G133).
 Reach: only tests import the two modules.
+
+*Status:* partly repaired at `7cd3698c1`, confirmed by running in a private copy: values are now compared for five kernels, and all six faults planted in the lowerings are noticed. The test does not build with the compiler, and the interpreters are wrong for negative and large integers.
 
 **G160. Medium, confirmed by running. The tests of the CUDA, GLSL, WGSL and quantization emitters notice 2 of 24 inserted faults.** Tests `quant_tests.zed:324-363, 400-408`, `ozaki_tests.zed`, `wgsl_emit_rtg_tests.zed:61-108`, `cuda_ozaki_int64_dp4a_rtg_tests.zed`, `cuda_emit_audit18_rtg_tests.zed`, `emit_schedule_tests.zed:218-229, 287, 322-349`, `gpu_parity_audit17_rtg_tests.zed:134-150`, `spirv_val_empirical_rtg_tests.zed:328-385`, `tensor_tile_swizzle_tests.zed:153-213`, `gpu_parity_kernels_tests.zed`.
 The tests look for parts of the emitted text or for a minimum length. The round trip of MXFP4 and MXFP8 checks only that 32 numbers come back (`u.len == 32`), not which numbers.
@@ -39754,17 +41187,23 @@ Only two others were noticed: a lost sign in `ozaki_emulate.zed` and exchanged o
 *Fix:* (1) in `quant_tests`, compare the unpacked numbers with the inputs for values that the format holds exactly, for example 6.0, -6.0, 0.5 and 1.0 mixed in one block. (2) For the emitters, compile the emitted CUDA text as C++ with a small header that supplies `threadIdx`, `__syncthreads` and the other built-in names, run it on matrices whose three sizes differ, and compare with a plain triple loop. (3) Until then, state in the headers that only the text is checked.
 Reach: only tests import these modules.
 
+*Status:* partly repaired at `7cd3698c1`, confirmed by running: unpacked quantized values are now compared, but the checks of the CUDA, GLSL and WGSL texts still look for pieces of text and miss 6 of 7 planted faults.
+
 **G161. Low, confirmed by reading. Seven test files speak of `spirv-val`, `glslc` or `spirv-opt`, but nothing runs these programs.** `spirv_val_empirical_rtg_tests.zed:1-5`, `audit_claude_g16_spirv_val_rtg_tests.zed:1, 207`, `audit_claude_g17_spv_nested_loop_break_rtg_tests.zed:8, 218`, `audit_claude_g14_loop_break_rtg_tests.zed:207`, `audit_claude_g16_spv_nested_break_and_cleanup_rtg_tests.zed:134`, `audit_claude_gpu_spv_polish_rtg_tests.zed:125`, `zir_to_gpu_empirical_rtg_tests.zed:199`.
 The files have functions such as `export_g14_spv` and `export_spv_words` that hand the module to an outside checker. A search of `zed/`, `scripts/` and `.github/` finds no caller of any of them and no script that starts `spirv-val`. This audit has asked for such a step several times.
 *Failure:* a change that makes a module invalid for Vulkan, but still acceptable to `kernel_verify`, passes all seven tests. A header that says "`spirv-val`-clean" makes the reader believe the opposite.
 *Fix:* add a script that builds one small program per file, writes the words to `.spv` files and calls `spirv-val --target-env vulkan1.3`; let it fail, not skip, when the program is missing in CI.
 Evidence (by running): done once by hand for all 40 modules of the six files that have export functions. `spirv-val` accepts all 40. So the modules are valid today; only the repeated check is missing.
 
+*Status:* partly repaired at `7cd3698c1`, confirmed by running: a script for `spirv-val` exists, but it cannot link and nothing calls it.
+
 **G162. Low, confirmed by running. The two CUDA emitters define the same struct in two different ways.** `cuda_ozaki_emit.zed:210-216, 385`; preamble of `cuda_emit.zed`.
 Both texts define `ZedNanOrigin` and `zed_record_nan`. `cuda_ozaki_emit` puts its definition inside `#ifndef ZED_NAN_ORIGIN_DEFINED`, but `cuda_emit` never defines that name. The fields differ too: `cuda_emit` has `block_y`, `thread_y` and a 64-bit `elem_idx`; the other has neither and a 32-bit `elem_idx`.
 *Failure:* a file with the core module followed by the residue kernel does not compile: "redefinition of struct ZedNanOrigin". It should compile. If a user compiles them apart and passes one record to both, the element index is read from the wrong place (inferred from the two layouts).
 *Fix:* emit one shared definition from both modules (the one of `cuda_emit`), inside the same `#ifndef` and `#define`, and drop the cast `(int)c_idx`.
 Reach: only tests import the two modules.
+
+*Status:* repaired at `7cd3698c1`, confirmed by running: the CUDA preamble followed by the Ozaki kernel compiles with g++ and a stub header, both texts have the same struct, and the cast `(int)c_idx` is gone.
 
 **G163. Medium, confirmed by running. The planner for Kintex-7 pins and clocks writes wrong site names, wrong clock regions and a clock region the device does not have.** `zed/backend/fpga_kintex7/k7_iob_clocking.zed:475-487` (`k7_emit_iob_clock_fasm`) computes positions from an internal bank number: column = number div 3, clock region row = number mod 3. This does not match the device. Checked against the Project X-Ray files `package_pins.csv` (xc7k70tfbg676-1) and `tilegrid.json` (xc7k70t). (An older entry, G72 (e), says that the feature names of this function do not exist; the wrong positions are not in it.)
 *Failure:* a design with one clock input and one clock generator (MMCM), 10 ns period:
@@ -39781,6 +41220,8 @@ Reach: only tests import the two modules.
 Pins of bank 13 were added by `e9507e39a`, so the wrong site is new; the rule for clock regions is older. The test `k7_iob_clocking_rtg_tests.zed:247-249` expects the wrong regions (`CMT_X0Y0` for F22, `CMT_X0Y1`).
 *Reach:* only tests use the module.
 *Fix:* keep the column (0 for banks 13 to 16, 1 for banks 33 and 34) in the pin table, take the clock region row as site Y div 50, and write `IOB18`, `IOB18M`, `IOB18S` for banks 33 and 34. Generate the table from the two X-Ray files and test all pins against them.
+
+*Status:* repaired at `7cd3698c1` for the reported pins and clock regions, confirmed by running the test of the module. The table is still written by hand, and no test compares all pins with Project X-Ray.
 
 **G164. High, confirmed by running. The Kintex-7 pipeline refuses most designs with more than 32 nets at LUT inputs, for every output format, since `349c40be8`.** `zed/backend/fpga_kintex7/kintex7_direct_emit.zed:149-159` (`net_ids_fit_emu`), called at line 253 in `k7_emit_netlist_bitstream`; called unconditionally from `zed/backend/fpga_kintex7/kintex7_direct_pipeline.zed:478`. Introduced by `349c40be8`. The configuration frames for the internal emulator have five bits for the number of an input net. The new test returns `#badBit` when a LUT input net is 32 or higher. Before, the number was cut off silently, which made only the emulator frames wrong. The pipeline builds these frames for every design, also when SystemVerilog or FASM text is wanted, and stops when they fail.
 *Failure:* the pipeline now answers "k7_bitstream_verifier rejected emitted .bit stream" for: `a + b` with both inputs 0..=65535 and 0..=131071; sums of two 17-, 20- and 22-bit inputs; `a < b` with 17 bits; `(a + b) + c` with three 8-bit inputs; `(a + b) - 7` with 8 bits; `a * b + c` with 8 bits and a DSP block. All of them compiled before `349c40be8`. A sum of two 16-bit inputs still compiles. Of a set of random designs, 137 were accepted before and 126 are accepted now. The netlists that are accepted gave no wrong value in either version. Right: SystemVerilog and FASM output as before.
@@ -39944,12 +41385,17 @@ The comparison with the start cost (`k7_place_heap`) uses the tracked number, so
 
 *Status at `24d4cad28`:* open, confirmed by running a compiler of `69c9783ca` on these sources (`E_RES_DUPLICATE`), and by reading the lines.
 
+*Status:* repaired at `f5ef24f3e`, confirmed by running (the test of `f5ef24f3e` passes, and four faults planted in the address calculation are noticed).
+
 **G187. Medium, confirmed by running. `dlpack.zed` no longer compiles.** `zed/backend/gpu_full/dlpack.zed` (`dlp_verify_encoded_words`, `96ec6ec59`) now copies the constant table with `w = DLP_WIRE;` and reads `w[#dev_type]`. The compiler loses the proof that the key exists (the cause of G146), so it refuses the function: "unhandled failure atom `#notFound` in return value". *Failure:* `dlpack_tests.zed` ends with 0 at the parent of `96ec6ec59` and is refused at `96ec6ec59` with the compilers of `610a46002` and `400bf8a64`. *Fix:* write `DLP_WIRE[#dev_type]` directly, as before.
 
 *Status at `24d4cad28`:* open, confirmed by running a compiler of `69c9783ca` on these sources: `dlpack.zed` and `dlpack_tests.zed` are refused.
 
+*Status:* repaired at `f5ef24f3e`, confirmed by running (`dlpack.zed` passes `check` and the test runs).
+
 **G188. Medium, confirmed by running the emitter and by a model of the barriers. The G158 repair still accepts pipeline plans that hang or overwrite data.** `zed/backend/mlir_llvm/pipeline.zed` (`96ec6ec59`). The emitted MLIR is now valid, but the phase of a barrier has only one bit. When the producer fills a slot twice before the consumer waits for it, the phase is back at its old value and the wait never ends; when the consumer needs a slot that is never filled, it also waits forever. `deadlock_free` is still the constant `true`. *Failure:* (stages 4, ring 4, produce 2, consume 1), the second example of the test of `96ec6ec59`, waits forever at stage 3: slot 3 was filled with tile 3 and tile 7. The same for (16, 8, 2, 1). (4, 4, 1, 2) and (4, 4, 1, 3) wait forever at stage 0. (8, 4, 1, 1) and (3, 4, 2, 1) are right. The model in the test only checks `fills >= generation + 1`, although its comment says "and not been overwritten". Also: when a tile is not a multiple of 8 elements (72 bytes, so 36 half words), the last copy writes elements 32 to 39, which is 4 elements into the next slot or past the buffer. *Fix:* refuse a plan unless at every stage the slots written but not yet read number between `consume` and `ring`; refuse tile sizes that are not a multiple of 16 bytes; compare the exact phase in the test. Only tests import the module.
 
+*Status:* open at `7cd3698c1`, confirmed by running: (stages 4, ring 4, produce 2, consume 1), (16, 8, 2, 1), (4, 4, 1, 2) and (4, 4, 1, 3) now have `deadlock_free: false`, but `pipeline_verify_and_plan` returns them instead of `#pipelineRejected`, and `pipeline_emit_mlir_schedule` emits them without reading the field. A tile of 72 bytes is still accepted with `deadlock_free: true`.
 
 **G189. Medium, confirmed by running. The new workgroup limit of 128 is missing in the other emitters of the same directory (rest of G141).** `gpu_emit_tiled_gemm_warp_reduce_spv` with its default sizes (16 x 16 x 16) still writes a SPIR-V kernel with `LocalSize 16 16 1`, 256 invocations; 32 x 32 x 16 gives 1,024 (`zed/backend/gpu_full/gpu_tiled_gemm_warp_reduce.zed:166` compares with 1024). Vulkan guarantees only 128. By reading, the same limit of 1024 is used by `tensor_tile_swizzle.zed:23-25`, `kernel_verify.zed:3,25,54`, `kernel_verify_helpers.zed:31,33,237`, `tile_schedule.zed:277,431` and `tile_schedule_helpers.zed:201`, although `tsh_arch_limits(4)` knows the value 128. *Fix:* one shared function for the limits of a target, with the device's own values as an optional input, used by every emitter that writes SPIR-V or WGSL.
 
@@ -40000,6 +41446,41 @@ The comparison with the start cost (`k7_place_heap`) uses the tracked number, so
 *Failure:* three input bits with range 0..=8 allow all eight values, but the check of "input 0 is always 0" answers `#unsatEquiv` (equal). With range 0..=7 it answers correctly with a counterexample.
 *Reach:* the function is part of the full compiler, but its ranges come from the width inference, which gives a width that fits `hi`; so by reading no program triggers it. Tests and direct callers can.
 *Fix:* if `hi >= 2^n`, use `2^n - 1`; if `lo > hi` or `lo >= 2^n`, return an error.
+
+**G199. Low, confirmed by running. The bounded solver for Kintex-7 is refused by the compiler, and with it the bit-width test of `d7b8f21c5`.** `zed/backend/fpga_kintex7/kintex7_sat_sweep_helpers.zed:184` (`sanitize_clause`).
+*Failure:* `emit-obj` of `zed/tests/v091_fuzz_suites/w153_fuzz_kintex7_bitwidth_sat_rtg_tests.zed` ends with "E_UNHANDLED_FAILURE: unhandled failure atom `#outOfBounds` in return value (expected `([int], bool)`)" in this function. Right: accepted.
+*Fix:* handle `#outOfBounds` where `sanitize_clause` reads `cl[i]` and `out[j]`, for example with a `for` over the elements.
+
+**G200. Medium, confirmed by running. `7cd3698c1` makes both GPU interpreters uncompilable with the compiler, so its own new test cannot be built.** `zed/backend/gpu_full/gpu_ptx_interp_ext.zed:277-280` (`ptx_eval_ext_int`), `gpu_spv_interp_ops_aux.zed:275-276` (`spv_eval_int_op`), `zed/backend/tests/w145_14_g158_g163_rtg_tests.zed:55` (`has_sub`)
+The new code writes `if y != 0 then x mod y else 0`. The checker accepts `mod` and `div` only for a divisor that is proven positive, so `y != 0` is not enough.
+*Failure:* `zedc check` on `gpu_ptx_interp.zed`, `gpu_ptx_interp_ext.zed`, `gpu_ptx_interp_ops.zed`, `gpu_spv_interp_ops.zed` and `gpu_spv_interp_ops_aux.zed` ends with "E_UNHANDLED_FAILURE: unhandled `#divByZero` in `mod` in `ptx_eval_ext_int`: divisor `y` is not proven positive" (or the same for `spv_eval_int_op`). Just before `7cd3698c1` all five files pass with the same compiler. The new test is refused too, and also for `n.byte_at(j)` in `has_sub` (unhandled `#outOfBounds`) and because of `par_copy_sym.zed` (T60). Only an older compiler accepts the files.
+*Reach:* only tests import the interpreters; by reading of the imports, `perf_gpu_ptx_spirv_shuffle_vec_coalesce_rtg_tests` and `w141_19_opt_gpu_ptx_spirv_rtg_tests` are refused as well. No script and no CI job names the new test.
+*Fix:* compute the truncated quotient from absolute values with `else #divByZero -> 0`, write the arithmetic shift as `-shr(-x + shl(1, sh) - 1, sh)`, handle `#outOfBounds` in `has_sub`, and run the test in CI.
+
+**G201. Medium, confirmed by running. The two GPU interpreters compute wrong values for negative numbers, large numbers and unsigned comparisons, so they cannot confirm that a kernel is right.** `zed/backend/gpu_full/gpu_ptx_interp_ext.zed:275-290`, `gpu_spv_interp_ops_aux.zed:272-290` (`7cd3698c1`)
+Small kernels (load, one operation with a constant, store) were lowered with the functions of the repository and run in both interpreters, in private copies in which only the lines that the compiler refuses were changed. `spirv-val` accepts all the SPIR-V modules. The inputs were -7, -1, 0, 1, 7, 5, 2, -8. The right values follow from the definitions of the PTX and SPIR-V instructions that the kernels contain.
+*Failure:*
+
+| operation | interpreter result | right result |
+|---|---|---|
+| signed `div 2` (both) | -4 -1 0 0 3 2 1 -4 | -3 0 0 0 3 2 1 -4 |
+| signed `mod 3` (both) | 2 2 0 1 1 2 2 1 | -1 -1 0 1 1 2 2 -2 |
+| `add -3` (both) | about 1.8e19 for every input | -10 -4 -3 -2 4 2 -1 -11 |
+| logical `shr 60` (both) | -1 for negative inputs | 15 for negative inputs |
+| `shl 63`, `mul 2^62` (both) | not reduced to 64 bits, 7 gives 6.4e19 | reduced to 64 bits |
+| signed `< -3` (both) | 1 for every input | 1 only for -7 and -8 |
+| unsigned `< 3`, PTX | 0 for every input | 0 0 1 1 0 0 1 0 |
+| unsigned `< 3`, SPIR-V | 1 for negative inputs | 0 for negative inputs |
+
+Causes: a constant such as `0xfffffffffffffffd` is read as 2^64 - 3; results are never reduced to 64 bits; `div` and `mod` of Zed round differently from `div.s64`, `rem.s64`, `OpSDiv` and `OpSRem`; `setp.lt.u64` is not known to the PTX interpreter, which skips it without an error (G133).
+*Reach:* only tests import the interpreters. The value test for G159 uses five kernels with inputs from 0 to 15 and no `mod`, `xor`, `shr`, bit count or unsigned comparison, so it cannot show these faults.
+*Fix:* reduce each integer result to signed 64 bits, read constants the same way, truncate `div` and `mod` toward zero, compare unsigned values after adding 2^64 to negative ones, return an error for every unknown instruction, and add negative and large inputs to the test.
+
+**G202. Medium, confirmed by running. `scripts/verify_spirv_val.sh` cannot succeed with any compiler tried, and nothing calls it.** `scripts/verify_spirv_val.sh:46-48` (`7cd3698c1`)
+The script calls the exported functions as `zed_export_g14_spv` and so on. Compilers built before `d3e26be69` export the plain name, later ones export `zed$entry$export_g14_spv` (S486); none exports `zed_...`.
+*Failure:* with the compiler the script first stops at `par_copy_sym.zed` (T60). With that file repaired in a private copy it stops with "undefined reference to `zed_export_g14_spv`" (same for the four suites tried). With the names bound by `__asm__("zed$entry$...")` in the private copy, all six suites pass: `spirv-val` accepts 40 of 40 modules, so the modules themselves are valid.
+*Reach:* a developer who runs the script; no workflow and no other script names it.
+*Fix:* bind the three names with `__asm__`, or use the export attribute proposed in S486, and call the script from a CI job that installs `spirv-val`.
 
 ### Proofs and verification (`verify/lean`, `ir_validate`, `mop_verify`)
 
@@ -40446,12 +41927,16 @@ Second check from the command line: a file with `by decide +native` passes when 
 
 **Status at `e7542e59d`:** repaired (by running; the part in the fusion checker by reading).
 
+*Status:* repaired at `bc3892b8c`, by reading: `zed/selfhost/verify/law_replay/group_b2.zed` (`try_map_reduce_one`) requires four operands and the flag for an initial value.
+
 **L57. High, confirmed by running. A certificate that says "identity" is believed for any key function.** `zed/selfhost/verify/law_replay/group_b2.zed:110-125` and `group_a1.zed:95` accept `is_identity_lambda(..) || cert_is_identity(info)`. `zir/remap_validate.zed:289-356` tests a certificate only for internal consistency and never compares it with the key lambda, so nothing connects the two. The optimizer accepts only the identity lambda itself (`opt/laws/group_b2.zed:83-86`, `opt/laws/group_a1.zed:123`).
 *Failure:* `prefixScan(reindex([1,2,3], key x->x+1, value x->x+1), step +, init 0)` with an identity certificate: mapReduceFusion is accepted although the key function is not the identity. The same holds for identityReindex: `reindex({0:5}, key x->x+1)` is {1:5}, the accepted replacement is {0:5} (by reading). The affine laws (famReindexFusion, orderPreservingReindex, inverse reindex in rankPassBijection) read slope and offset from the certificate in the same way, on both sides.
 The fusion checker takes the key mapping from the certificate as well (by reading): `verify/fuse_check/replay_base.zed:165-169` (identity: index and key stay valid), `guards_algebra.zed:111-121`, `replay_high.zed:491-497`, and `emit_stages_ext.zed:315-333`, which leaves the key function out of the fused loop when the certificate says identity and emits the slope and offset of the certificate when it says affine. `analyze_high.zed:86-94` tests the key function only for being pure and total.
 *Fix:* drop `cert_is_identity` in the checker. `verify/rec_fuse_check_reindex_bind.zed:160` `verify_reindex_cert_and_key_fn` already does the needed comparison (identity, affine, permutation, bit swizzle) for recursive fusion; call it from law_replay and fuse_check too, or once from `zir/remap_validate.zed` `validate_remap_entry`. Without it: for affine certificates add one function in `zir/remap_validate.zed` that recomputes `#identity` and `#monotoneIntAffine(s, o)` from the body of the key lambda and refuses the module if they differ; call it from `validate_remap_entry`.S170 is a different fault (the source annotation `@injective`).
 
 **Status at `e7542e59d`:** repaired (by running; the part in the fusion checker by reading).
+
+*Status:* repaired at `bc3892b8c`, by reading: `group_b2.zed` (`eligible_map`) and `group_a1.zed` (`identity_reindex_one`) in `zed/selfhost/verify/law_replay` accept only an actual identity function as key function.
 
 **L58. High, confirmed by running. The checker for disjointUnionDistribution lets a key-dependent filter pass through a concatenation.** `zed/selfhost/verify/law_replay/group_a2_ext.zed:420` `match_union_dist`. A concatenation shifts every index of the right operand by the length of the left one. The optimizer therefore has `position_free` (`opt/laws/group_a3.zed:58-67`); the checker has no such test.
 *Failure:* `discard(arrayConcat([10,11], [20,21]), (k,v) -> k < 2)`. Right: [10,11]. After the accepted rewrite `arrayConcat(discard([10,11], ..), discard([20,21], ..))`: [10,11,20,21]. A filter on the value (valid) is accepted, a filter over another operation is refused.
@@ -40476,6 +41961,8 @@ The fusion checker takes the key mapping from the certificate as well (by readin
 **Status at `e7542e59d`:** repaired (by running): the wrong case is refused or reported, the valid one accepted.
 
 *Status at `e0aad6bf7`:* stays repaired, by reading: optimizer and checker use the same functions `reindex_identity_preserves_repr_raw` and `discard_identity_preserves_repr_raw`.
+
+*Status:* repaired at `bc3892b8c`, by reading, for law 1: `identity_reindex_one` calls `reindex_identity_preserves_repr_raw`. The same kind of fault remains in laws 26 and 27; see E589.
 
 **L61. Low, confirmed by running. The checker for rankPassBijection cancels a reversal against a sort that is marked "do nothing".** `zed/selfhost/verify/law_replay/group_d4_ext.zed:129-133` tests reverseOnly and hasKeyFn but not elideNoop (8); the optimizer excludes elideNoop on both sorts (`opt/laws/group_d4_rank.zed:112-125`). `group_d4.zed:263` `inner_already_sorted` has the same gap (optimizer: `opt/laws/group_d4.zed:331`).
 *Failure:* `seqSort(seqSort([1,2,3], flags 10), flags 2)`. Right by `kernel/seq_sort_prims.zed:176` (elideNoop is tested first and returns the input): [3,2,1]. Accepted rewrite: [1,2,3]. It is accepted only when the step lists the outer node first; with the inner node first the step is refused. The order in the step is not checked, so whoever writes the certificate chooses it.
@@ -40756,6 +42243,8 @@ Reach: `proof --kernel-gate` in the full compiler.
 
 *Status at `1050737f0`:* repaired by `30cd127fd` for all forms of the entry; confirmed against Lean 4.36.0 on 46 texts. Still wrong: the token `//` before `-`, character literals outside ASCII, and interpolated strings without a prefix (L128, L129, L132).
 
+*Status:* the forms named in the entry are repaired in all scanners, confirmed by running; other forms remain (see L148).
+
 **L96. High, confirmed by running. The Lean step of CI now refuses one of the repository's own proof files.**
 `scripts/lean_forbidden_patterns.json` (new entry `macro_rules` in `core_soundness_tokens`), used by `scripts/check_lean_proofs.sh:682`. `verify/lean/Issue18BarePathResolverSound.lean:60` defines a harmless string macro with `macro_rules`. The word was added by `e7542e59d`; the proof file is older.
 *Failure:* `node scripts/lean_audit_common.mjs token-audit verify/lean/Issue18BarePathResolverSound.lean`. At `3035ee8cb`: ``ERROR: forbidden zero-trust token `macro_rules` ... :60``, exit 1. With the script from before `e7542e59d`: `PASS`, exit 0. `check_lean_proofs.sh` runs under `set -e` and passes all files under `verify/lean` to this command, so it stops there and checks no proof at all (this last step by reading).
@@ -40807,6 +42296,8 @@ L102 to L118 concern certificate and contract checkers in `zed/selfhost/verify`.
 *Fix:* hash the canonical bytes of the entry with the BLAKE3 hasher the repository already has, or at least refuse fields outside 0 to 2147483646. Bind each entry to the program node it speaks about. Or delete the module and the unused pipeline stage.
 
 *Status at `1050737f0`:* repaired for the entry's input; the hash now agrees with an independent Python computation on 11 values. A changed certificate is still accepted when a second field is changed to compensate (L130).
+
+*Status:* repaired at `16a7e1099`, confirmed by reading: the hash is SHA-256 over the full values. The compilers of `b26ddca82` and `bb908a550` refuse the changed module (T413).
 
 **L103. Low, confirmed by running. The two checkers in the fast replay file apply different rules, and one accepts a use after drop.** `zed/selfhost/verify/cert_replay_fast.zed:442` (`verify_scalar_step`) against line 349 (`verify_single_entry`). Reach: no command, as for L102.
 *Failure:* over 800,000 combinations (kind, five fields from -1 to 3, 64 flag sets) the two agree on 724,568. `verify_scalar_step` accepts 832 reference count entries that `verify_single_entry` refuses, for example kind 1, all fields 0, flags 2: the value escapes although its count is 0. Right: refused. In the other direction it refuses entries that the entry check accepts: 3,750 fusion entries with unused flag bits set, 9,600 bounds entries with a negative low bound and a guard, and 61,250 secret entries. `replay_zero_alloc_mixed_stream` (line 474) builds the entries that it checks, so it cannot find a wrong certificate.
@@ -40978,10 +42469,16 @@ Lean 4.36.0 with `--trust=0` accepts it with exit status 0 and says that `two_is
 
 *Status at `eefb76c27`:* repaired for all cases of the entry, confirmed by running; the new scan brings two new faults (nesting limit, exponential time, see L141 and L142). `bypass_scanner.zed` itself is refused by compilers of `6c8ba63bb` and later with "loop update for `line` may exceed declared range" (T68), before and after `eefb76c27`, and with it the new test. `scripts/lean_audit_common.mjs` has no list of allowed imports, so script and scanner still differ in this point.
 
+*Status:* repaired at `eefb76c27`; confirmed by running at `16a7e1099`.
+
+*Status:* the forms named in the entry are repaired, confirmed by running; other forms remain (see L148).
+
 **L129. Medium, confirmed by running. The Lean scanner in the audit script has two of the same gaps.**
 `scripts/lean_audit_common.mjs` (`scanSegment`, used by `token-audit`). It starts a comment at the `/-` of `//-`, and it reads a character literal as one 16-bit unit, so `'😀'` (two units) is not recognized. `'α'` is handled.
 *Failure:* a Lean file with `def T := {x : Int //-x = 1}`, then a `run_meta addDecl` that adds a false theorem under `set_option debug.skipKernelTC true`, then a line `-- -/`, passes `token-audit`, although Lean 4.36.0 accepts the file and runs the hidden lines. The same holds with `['😀','"']` before and after the hidden lines. Right: refused. The severity is lower than for the compiler because the continuous integration job also checks the compiled `.olean` file with an external checker.
 *Fix:* add the token `//`, and compare characters by code point.
+
+*Status:* repaired at `eefb76c27`; confirmed by running at `16a7e1099` (`token-audit` refuses samples with `//-x` and with a character literal outside ASCII, and passes a clean file).
 
 **L130. Low, confirmed by running. A replay certificate can still be changed without its hash changing.**
 `zed/selfhost/verify/cert_replay_fast.zed:131-161` (`mix_hash`, `compute_scalar_hash`). The hash repaired for L102 is `acc * m + v` modulo 2147483647 with fixed public multipliers and no key. A change of one field can be compensated in the next one.
@@ -40989,17 +42486,23 @@ Lean 4.36.0 with `--trust=0` accepts it with exit status 0 and says that `two_is
 *Reach:* today only the test program of the file.
 *Fix:* a hash of this kind finds accidental damage only. Recompute the values from the program, or use a cryptographic hash (`sha256` exists in the standard library), and compare `a3` with the value that belongs to the operation.
 
+*Status:* repaired at `16a7e1099`; confirmed by running with an older compiler (the old reproducer ends with `#badEntryHash(2)`). The compiler refuses the changed module (T413). By reading: the digest keeps only 60 bits, so two streams with the same digest can be searched for in about 2^30 steps.
+
 **L131. Low, confirmed by running. The in-place check accepts a second release of the same value and a read of a value that does not exist.**
 `zed/selfhost/verify/promise_lanes/fip_inplace_contract.zed` (`verify_fip_inplace_contract`), after the repair of L105.
 *Failure:* the trace `allocUnique` to register 0, `dropRef(0)`, `dropRef(0)` gives `compiled_ok = true`, and so does `allocUnique` to register 0 followed by `readVal(7)`, where register 7 was never written. Right: both refused; the first is a double free. `retVal(0)` after `dropRef(0)` is refused, as it should be.
 *Reach:* tests only.
 *Fix:* treat a register that is not in the table as dead, and apply the same check to the operand of `dropRef`.
 
+*Status:* repaired at `b26ddca82`, confirmed by running with an older compiler.
+
 **L132. Medium, confirmed by running. The third copy of the Lean scanner was not repaired and misses hidden `sorry`.**
 `zed/tooling/zed_xtask/lean_gate_lex.zed`, used by `zed_xtask check-lean-gate` (`zed/tooling/zed_xtask/lean_gate.zed:347`). `30cd127fd` changes only the copy in `zed/selfhost/verify/kernel_gate`. The copy in `zed_xtask` has no rule for names in `«…»`, none for raw strings without `#`, none for the token `//`, and does not look into unprefixed interpolated strings.
 *Failure:* a line with `sorry` gives 0 hits when it stands between `def «"» := 1` and `def «"b» := 1`, between `def «/-» := 1` and `def «-/» := 1`, or after `{x : Int //-x = 1}`; `dbg_trace "{(sorry : Nat)}"` also gives 0 hits. Right: 1 hit each, as for the same line alone. In the other direction, the valid raw string `r"\"` and a string that contains `{` inside an interpolation are refused with "unterminated Lean string literal".
 *Reach:* `zed_xtask` only; no workflow runs this command.
 *Fix:* keep one scanner and use it from both places.
+
+*Status:* partly repaired at `b26ddca82`, confirmed by running: the forms of the entry are found, but one form that the deleted code refused is now accepted, and the word list is shorter than the shared one (see L149).
 
 **L133. Medium, confirmed by running. The constant-time check of machine code certifies programs that leak a secret through a call or a return.** `zed/backend/mop_verify/ct.zed` (`ct_successors`, `ct_infer_hints`, `call_bad`, `ct_step`), used by `sc_certify_text` in `zed/backend/mop_verify/selfcert_e2e.zed`; the same treatment of calls and returns, by reading, in `check_mem_ctrl_doit` of `zed/backend/mop_verify/cryptosafe_doit.zed`. The module comment promises that two runs which agree on the public registers and memory emit identical traces of (pc, address) when `ct_check` accepts. Four gaps break that promise. (1) For a call only the edge to the following instruction is compared; the claim at the first instruction of the called function (which registers are secret, whether the data-independent-timing mode is on) is compared with nothing. (2) `ct_infer_hints` gives instructions it never reached the claim "no register is secret" and "timing mode on". (3) After a call only the return register is marked secret; other registers and memory written by the called function are not. (4) A return through a register computed from a secret is not refused.
 
@@ -41126,6 +42629,30 @@ As a comparison, 400 functions of the runtime object and 400 functions of the C 
 *Reach:* no program imports these modules; `fixpoint.zed` is used by one test file. `BOOTSTRAP.md:33-36` presents them as the verifiers of the release chain.
 
 *Fix:* keep one limit in one shared constant, well above the present size (for example 1 GiB), and leave the size limits out of `paths_valid` and `stage2_eq`, so that a size problem has its own error code.
+
+**L148. High, confirmed by running. All Lean source scanners still pass files that Lean accepts with `sorry` or with a false theorem: the tokens `\/` and `<-` before `-`, a quote after a name ending in `?`, and the tactic `stop`; the shared scanner also misses quotes after non-ASCII names and code nested nine levels deep.**
+`zed/selfhost/verify/kernel_gate/lean_lex.zed`, `zed/tooling/zed_xtask/lean_gate_lex.zed` (which uses the former since `b26ddca82`) and `scripts/lean_audit_common.mjs` (`scanSegment`). The scanners look for `/-` and `--` at every position, but Lean reads the longest token first. In `1 = 1 \/-(1:Int) = 1` Lean reads `\/` and then `-`; the scanners start a block comment that hides everything up to the next `-/`. In `let x : Int <--(some 1)` Lean reads `<-` and then `-`; the scanners start a line comment.
+Whether a `'` continues a name is decided in the Zed scanners from one byte, which is false after non-ASCII letters, subscripts, `?` and `!`. So the `'"'` in `α'"'"` is read as a character literal and the following code as part of a string.
+Expressions inside interpolated strings are scanned only to depth 8 (`rec_depth >= 8`), and deeper ones are skipped without a message. `stop`, which leaves the rest of a proof unproved, is in no list of forbidden words.
+*Failure:* each file below is accepted by Lean 4.36.0 with "declaration uses `sorry`" (the last one apart). Right: every scanner reports it.
+```
+def P : Prop := (1:Int) = 1 \/-(1:Int) = 1
+theorem bad : (2:Nat) = 3 := by sorry
+-- -/
+def z := 1
+```
+0 hits in the xtask scanner and in the kernel scanner; `token-audit` of the script passes. The same result in all three for `instance : Neg (Option Int) := ⟨id⟩` with `def f : Option Int := do let x : Int <--(some (sorry : Int)); return x`; for a `@[deprecated a?'"'"]` line before the `sorry` line and `def q := "\""` after it; and for `theorem b5 : (2:Nat) = 3 := by` / `stop` / `rfl`. With the name `α'` or `h₁'`, and with nine nested `dbg_trace "{ ... }"` around `(sorry : Nat)`, the two Zed scanners give 0 hits and the script reports it.
+The most harmful form uses the first token to hide `set_option debug.skipKernelTC true in run_meta addDecl ...` with a theorem of type `False`. Lean accepts the file, `theorem worse : (2:Nat) = 3 := False.elim bad` passes, and `#print axioms worse` prints "does not depend on any axioms". The xtask scanner gives 0 hits. The kernel scanner gives one hit, only because of `import Lean`; the script refuses `import`.
+*Reach:* `proof --kernel-gate` uses the kernel scanner, `scripts/check_lean_proofs.sh:748` the script. No workflow calls the xtask command. The continuous integration job also checks the `.olean` files with an external checker and refuses `import`, so there the `sorry` forms are the remaining risk. No file in `verify/lean` contains `\/-` or `<--` followed by a term.
+*Fix:* in all three scanners, match Lean's tokens that end in `/` or `-` (`\/`, `<-`, `//`) before the comment rules. Decide "inside a name" from the whole code point, including non-ASCII letters, subscripts, `!` and `?`. Report an error at the nesting limit instead of skipping. Add `stop` to the list. Refuse user-defined tokens (`notation`, `infix`, `syntax`, `macro`) in every scanner, because they can create further tokens of this kind. Add the files above as tests.
+*Second check:* Lean 4.36.0 accepts the file with `\/-` and exits with 0; its only message is the warning about `sorry`. The scanners themselves were not run a second time.
+
+**L149. Medium, confirmed by running. The repair in `b26ddca82` makes the xtask Lean scanner accept a form that the deleted code refused, and its word list is still shorter than the shared one.**
+`zed/tooling/zed_xtask/lean_gate_lex.zed`, `zed/tooling/zed_xtask/lean_gate_scan.zed`. About 350 lines were replaced by calls of `zed/selfhost/verify/kernel_gate/lean_lex.zed`. After a name that ends in a non-ASCII letter plus `r`, the shared code takes `r"` as the start of a raw string.
+*Failure:* `def αr := 1`, then `@[deprecated αr"\""] def w := 1`, a line `theorem bad : (2:Nat) = 3 := by sorry`, and `def q := "\""`. Lean 4.36.0 accepts it with a `sorry` warning. The xtask scanner of `411e18ae7` gives 1 hit, the one of `b26ddca82` gives 0. Right: 1.
+In addition the xtask scanner gives 0 hits for `by decide +native`, for `import Lean` with `run_meta`, `run_cmd` or `initialize`, and for `ofReduceBool` without its namespace. The kernel scanner reports all of them.
+*Reach:* only the xtask command, which no workflow calls.
+*Fix:* compute "inside a name" in `lean_lex.zed` from the whole code point, and let xtask use the word list of the kernel scanner in place of its own.
 
 **L7. Low, by reading. Style in `mop_verify.zed`.**
 `VerifySt` has 28 fields, seven of them counters, and `step_ct_mop` and `run_mops` take nine parameters each. The long
@@ -41688,10 +43215,14 @@ The following entries on `docs/site/wasm` were found at `1050737f0`. "Small comp
 *Reach:* every user of `zedc.wasm`, `zedc-cross.wasm` and `libzed_be_wasm.wasm` from `docs/site/wasm/build_zedc_wasm.sh`. The playground page does not use this program.
 *Fix:* after `else`, call `zp_parse_block` when the next token is `{`, and `zp_parse_if` when it is `if`; read a whole expression only in the `then` form. Add the four rows to `scripts/tests/test_w15_zedc_wasm_matrix_rtg.mjs`.
 
+*Status:* repaired at `778b6f392`, confirmed by running. The four programs of the entry give 50, 15, 507 and 6; without it they give 10, 10, 407 and 5. `if c > 0 { 10 } else 20` is now refused with `E_SYNTAX_ERROR`, as in the native compiler.
+
 **W52. High, confirmed by running. A failure handler after a larger expression is attached to the last division only.** `docs/site/wasm/zedc_wasm_expr.zed:356-386` (`zp_parse_mul`, call of `zo_consume_else_hash`).
 *Failure:* `f(a: int, b: int) -> int = 1 + a div b else #divByZero -> 7;` with `f(5, 0)` returns 8. Right is 7: the handler replaces the value of the whole expression (release 0.9.0 gives 7). `a div b div 2 else #divByZero -> 7` is refused. The real compiler built from `400bf8a64` accepts the same function and the program then stops with signal 4, so it is wrong as well (see S5).
 *Reach:* every user of `zedc.wasm`, `zedc-cross.wasm` and `libzed_be_wasm.wasm` from `docs/site/wasm/build_zedc_wasm.sh`. The playground page does not use this program.
 *Fix:* parse `else #atom -> value` at the level of the whole expression and compute the value under a "failed" flag. Until then, refuse a handler when the division is not the whole expression.
+
+*Status:* partly repaired at `778b6f392`, confirmed by running. `1 + a div b else #divByZero -> 7` with b = 0 gives 7 (8 without it), and nested handlers, `mod`, chained divisions and handled blocks are right. Open: the rest of the expression still runs with 0 after the failed division, W70.
 
 **W53. Medium, confirmed by running. The small compiler refuses the only form of loop fields that the project's rules allow.** `docs/site/wasm/zedc_wasm_expr.zed:101-116` (`zp_try_bind_stmt` accepts only an identifier) and `:318-335` (`zp_parse_primary` has no case for a leading dot). `design/ZED_AUTHORING_PROMPT.md:48-54`, `:109` and `:303` require `.s`, `.s'` and `while .s < n;` for every `initial .s` and call the form without the dot an error.
 *Failure:* `loop i { initial .s = 0; while i < 5; .s' = .s + 2; }.s` gives `E_SYNTAX_ERROR`; right is 10 (real compiler). The dot is refused in a read, in an update, in `while` and inside `if`. Only `s' = s + 2` is accepted.
@@ -41733,6 +43264,8 @@ The following entries on `docs/site/wasm` were found at `1050737f0`. "Small comp
 *Reach:* `npm test` in the site and release workflows.
 *Fix:* put the measured values in one JSON file, generate the table and the script's text from it, and compare the page with that file in the test.
 
+*Status:* partly repaired at `d7519bcee`, confirmed by running. The page test now compares the table, the strip of figures and the counts, but seven planted changes leave it green: the hero ranges 3.76 to 4.10 and 5.88 to 5.91, "(53x instructions)", "~4x C cycles", "zero programs printed a different result", "(0/191 below C)" (all in `docs/site/benchmarks.html`) and the figures of the `binary_trees` card in `docs/site/benchmarks.js`. Fix: fill these texts from the JSON file, or compare each number in the test.
+
 **W59. Low, confirmed by running. Statements on the benchmarks page that do not fit the repository at `1050737f0`.** `docs/site/benchmarks.html:59-60`, `:80`, `:87`, `:105`, `:110`; `docs/site/benchmarks.js:78-90`.
 - "out of 544 directories now in `benchmarks/c_vs_zed`": there are 712.
 - "currently average": the figures are medians, and they belong to revision `5d930f53`, which the page names.
@@ -41742,6 +43275,8 @@ The following entries on `docs/site/wasm` were found at `1050737f0`. "Small comp
 *Failure:* a reader who counts the directories finds 712, not 544.
 *Reach:* visitors of the page.
 *Fix:* replace "currently average" with "had a median of ... at `5d930f53`", leave out the number of directories, explain the 191, and add the raw results.
+
+*Status:* partly repaired at `d7519bcee`, by reading. The JSON file holds the summary figures only, so a reader cannot check the result of a single program.
 
 **W60. Low, confirmed by running. The prompt's list of methods names forms that the real compiler refuses.** `design/ZED_AUTHORING_PROMPT.md:383`. 31 small programs, one or more per name in that line:
 
@@ -41758,10 +43293,14 @@ The following entries on `docs/site/wasm` were found at `1050737f0`. "Small comp
 *Reach:* every assistant that follows the prompt.
 *Fix:* drop `.fold`, write `.isEmpty()` and `.pop()` (result `([T], T) | #empty`), and test one program per name.
 
+*Status:* repaired at `d7519bcee`, by reading.
+
 **W61. Low, confirmed by running. The link step still changes index expressions in doc text when the character before `[` is not a plain letter, digit, `)` or `]`.** `scripts/build_api_docs.sh:438` (`tok_re`). The repair for W17 covers `xs[i]`, `xs[i][i]` and code in backticks.
 *Failure:* in the documentation of a function with a parameter `i`, `"abc"[i]`, `xs'[i]`, `{ a }[i]` and `café[i]` lose their brackets and become a link: the page shows `"abc"i`. Right is the unchanged text.
 *Reach:* no such text was looked for in the library; the effect was shown with an example module.
 *Fix:* also refuse a match after `'`, `"`, `}`, `?`, `;` (end of an HTML entity) and any letter by Unicode category; use `\w` without the ASCII limit.
+
+*Status:* repaired at `d7519bcee`, confirmed by running. The old pattern planted again is noticed.
 
 **W62. Medium, confirmed by reading. The check for `E_DENSE_ELEM_PTR_BORROW` sees only a plain variable name in a plain call, but the design now says that the misuse is rejected at compile time.** `zed/selfhost/zedc_full/boot_dense_borrow.zed:207-245` (`check_foreign_call_dense`), `:280-340` (`check_expr_dense_borrow`), `:65-89` (`collect_dense_aliases`), `:110-151` (`collect_foreign_typed_slices`). A bit-packed array that reaches a foreign function as `const T *` is read by C with the wrong element layout, so a missed case gives wrong data, not an error.
 *Failure:* with `@foreign sumBools(xs: @borrowed [bool]) -> int` these calls are accepted; right: `E_DENSE_ELEM_PTR_BORROW` for each.
@@ -41775,6 +43314,7 @@ In the other direction, the names are one set for the whole function. A plain `[
 *Reach:* called from `zed/selfhost/zedc_full/boot_type_check.zed`, so from every complete compiler built from `197d0425e` or later. The six forms were not run.
 *Fix:* make the test in the type checker, where each argument has a type: refuse an argument of type `@dense [T]` for a foreign parameter of type `[T]`. Until then, state in sections 5.6 and 5.9 of the design that only direct variable arguments are found.
 
+*Status:* open at `6088bd354`, confirmed by reading: `boot_dense_borrow.zed:261` also skips bodies of nested functions.
 
 **W63. Low, confirmed by running. "Promote Watch Probe" still writes a file that does not parse when the last row of a multi-line test block has no comma at its end.** `zed/tooling/vscode_ext/src/dagMargin.js` (`promoteWatchProbeToTest`, branch `located.existingTest` with `openLine !== closeLine`), after `e5d40d93a`. The new row is put on its own line before the closing brace. The one-line case adds a comma, this case does not.
 *Failure:* the text `sq(x: int) -> int = x * x test {`, `    1 -> 1,`, `    2 -> 4`, `}` with the probe `//> sq(7)` and the value 49. Actual: `ok: true` and a block with `2 -> 4` directly followed by `7 -> 49,`; `check` says "parse error: expected `,` or `}`, found 7". Right: `2 -> 4,` and then `7 -> 49,`.
@@ -41820,6 +43360,11 @@ The text says "bits 1-6 (`0x002..0x040`) = **free**" and rule 2 proposes one of 
 *Reach:* readers of README.md and the benchmark run.
 *Fix:* mark both features in README.md as planned; remove the annotation from the benchmark.
 
+**W70. Medium, confirmed by running. The small browser compiler goes on with the number 0 after a failed division, so programs with an `else #divByZero` handler can run forever or stop with an error instead of taking the handler.** `docs/site/wasm/zedc_wasm_ops.zed` (`zo_emit_div_flagged`), `docs/site/wasm/zedc_wasm_expr.zed` (`zp_parse_expr`), introduced by `778b6f392`, the repair of W52. For a division under a handler the compiler sets a flag, puts 0 on the stack and lets the rest of the expression run; the flag is looked at only at the end. A call or a loop in the rest of the expression therefore runs with the invented 0. *Failure:* `f(a: int, b: int) -> int = g(a div b) else #divByZero -> 7`, called as `f(5, 0)`. With `g(x) = loop { initial .v = 100; initial .n = 0; while v > 1; v' = v - x; n' = n + 1; }.n` the program never ends. With `g(x) = if x == 0 then g(x) else x` it stops with "Maximum call stack size exceeded". With `g(x) = (-9223372036854775807 - 1) + (x - 1)` it stops with `unreachable`. Also `loop { initial .s = 10; while s > 0; s' = s - 10 div z; }.s else #divByZero -> 7` with z = 0 never ends. Right is 7 in all four: `design/04-type-system-and-verification/03-checking-and-narrowing.md` section 2.3 lets the failure of an argument pass the call by, so `g` must not run. A compiler built without `778b6f392` refused all four programs with `E_UNHANDLED_FAILURE`, so the repair turned a refusal into a wrong run. *Fix:* open a Wasm `block` around the handled expression and, when the divisor is 0, branch out of it (`br`) to the fallback. Nothing after the failed division then runs, and the special case in `zo_emit_trap`, which hides later overflows, is no longer needed. Add the four programs to the W52 table of `scripts/tests/test_w15_zedc_wasm_matrix_rtg.mjs`; that table has no call and no loop inside a handled expression. *Reach:* everyone who compiles with `zedc.wasm`, `zedc-cross.wasm` or `libzed_be_wasm.wasm`. The native compiler and the older host driver `zed/selfhost/zedc_full/wasm_compiler_driver.zed` (which refuses every handler) do not have this fault.
+*Further cases, run separately:* `f(a: int, b: int) -> int = big(a div b) else #divByZero -> 7;` with a function `big` that overflows for 0 stops with "unreachable" for `f(10, 0)`; `(a div b) * (9223372036854775807 + a else #divByZero -> 3) else #divByZero -> 7` with 10 and 0 does the same (an inner handler has its own flag). Right: 7 in both.
+
+**W71. Low, confirmed by running. The small browser compiler refuses a handler after an `if ... then ... else ...` with a division in it.** `docs/site/wasm/zedc_wasm_lex.zed` (`zl_has_expr_else_hash`), from `778b6f392`. The look-ahead for `else #` stops at the plain `else` of the `if`, so it does not see the handler that follows. *Failure:* `f(c: bool, a: int, b: int) -> int = if c then a div b else 20 else #divByZero -> 7` and `if a div b > 0 then 1 else 2 else #divByZero -> 7` are refused with `E_UNHANDLED_FAILURE`; the native compiler accepts both. With parentheses around the `if` both work. *Fix:* when the look-ahead meets a plain `else` that belongs to a `then` it has already counted, count it off and go on reading to the end of the expression. *Reach:* a refusal with a message, no wrong number.
+
 ### Documentation
 
 **M1. Medium, confirmed. `BOOTSTRAP.md` contradicts itself about the Rust compiler.**
@@ -41843,6 +43388,8 @@ It calls `rt_shim.c` a "minimal 658-line C99" shim; the file has 13,932 lines. I
 *Status at `d22a13f7e`:* stays repaired after `7c28e5ca2`, except for the wrong file name in `BOOTSTRAP.md` (W49).
 
 ## Appendix A: tested patch for the compiler faults B29, B30, B33 to B37, B39, B61, B62, B67, B73 to B78, B80 to B82, B85, B197 to B201, S133, S134, S139, S146 and S147
+
+*Status:* `e796ca075` applied this patch. Of its 895 added lines, 772 are present word for word at `bb908a550`. By reading, none of the other 123 is a missing part of a repair: the same work is done by code of `a68533401` and `93a2b2151`, or only line breaks and names differ.
 
 This patch replaces the earlier one for `c71e248b1`. **It does not apply to today's main branch.** It applies without a refused hunk from `1173934f5` to `539bde899` (checked with `git apply --check` at `3fd00c30f` and `539bde899`). At `504cf07e9`, 47 of the 55 files apply and hunks are refused in eight: `check_infer_v4_ext.zed`, `check_infer_v4_ext2.zed`, `ir_opt_bigint_elim_facts.zed`, `ir_opt_v2_helpers_ext.zed`, `ir_opt_v5_sroa_unroll_ext.zed`, `lower_surface_ext.zed`, `rc_pass_emit.zed`, `rc_zero_alias_pass.zed`. The main branch has meanwhile received other repairs for some of these faults (`93a2b2151`, `a68533401`, `f02053063`, `1a06b6340`). Compare those first, and use the patch for what is still wrong. Nothing in the repo was changed.
 
