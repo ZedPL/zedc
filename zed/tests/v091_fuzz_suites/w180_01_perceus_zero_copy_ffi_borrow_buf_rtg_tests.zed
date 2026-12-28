@@ -1,0 +1,478 @@
+//! Self-contained deterministic pure-Zed RTG & fuzz suite (`w180_01`, `PortCaps = []`) verifying zero-copy
+//! borrowed buffer/pointer semantics, slice lifetime scoping, non-escaping view mutation guards, CoW
+//! isolation, and zero Perceus leaks across repeated `Bytes`/`Utf8String`/`[int]` slice and subslice passes
+//! under `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`.
+
+PortCaps = [];
+
+local SEED_BASE = 0x18001A5A;
+
+local LCG_MUL = 6364136223846793005;
+
+local LCG_INC = 1442695040888963407;
+
+local LCG_MASK = 0x7FFFFFFFFFFFFFFF;
+
+local PAGE_BASE = 0x100000;
+
+local PAGE_STRIDE = 4096;
+
+/// Borrow access mode for a zero-copy FFI or scoped buffer view.
+local type BorrowMode = #roView | #outMutView;
+
+/// Backing storage layout kind for zero-copy contiguity verification.
+local type BackingKind = #flatBytes | #flatI64 | #flatF32 | #flatUnboxed16 | #nonContigTrie | #rcStructArr;
+
+/// Fail-closed diagnostic error kinds for borrowed buffer, lifetime, and mutation guards.
+local type BorrowErr = #errEscapeFrame
+    | #errRetainPtr
+    | #errDanglingOwner
+    | #errSubsliceOob
+    | #errNullNonEmpty
+    | #errMisalignedPtr
+    | #errNonContiguous
+    | #errWriteReadOnly
+    | #errAliasMutConflict
+    | #errSharedOutMut;
+
+/// Zero-copy borrowed buffer/slice descriptor tracked across nested lexical frames.
+local struct BorrowView {
+    buf_id: int,
+    owner_frame: int,
+    view_frame: int,
+    base_addr: int,
+    byte_off: int,
+    byte_len: int,
+    align: int,
+    mode: BorrowMode,
+    backing: BackingKind,
+    rc_snap: int,
+}
+
+/// Active buffer owner state tracking frame depth, RC count, and active reader/writer borrows.
+local struct BufOwner {
+    buf_id: int,
+    frame_id: int,
+    rc: int,
+    ro_borrows: int,
+    mut_borrows: int,
+    backing: BackingKind,
+}
+
+/// Heap-allocated composite buffer container for real Perceus RC and CoW subslice stress.
+local struct LiveBuf { tag: Utf8String, raw: Bytes, elems: [int] }
+
+/// Deterministic 63-bit LCG step.
+local next_rng(s: int) -> int = bitAnd(s * LCG_MUL + LCG_INC, LCG_MASK);
+
+/// Deterministic bounded non-negative PRNG projection.
+local rand_mod(s: int, m: int) -> int = if m <= 0 { 0 } else {
+    bitAnd(shr(s, 17), 0x7FFFFFFF) mod m else #divByZero -> @sentinel 0
+};
+
+/// Clamps an integer into `[0..=255]` for safe `Bytes` literal construction.
+local clamp_u8(x: int) -> int[0..=255] = if x < 0 then 0 else if x > 255 then 255 else x;
+
+/// Dynamic identity barrier preventing constant folding of runtime-allocated values.
+local dyn_i(n: int) -> int = loop i {
+    initial .acc = n;
+    while i < 1;
+    acc' = acc + 0;
+}.acc;
+
+/// Safe byte lookup in `Bytes` with explicit `#outOfBounds` sentinel.
+local b_at(bs: Bytes, idx: int) -> int = if idx >= 0 && idx < bs.len {
+    bs[idx] else #outOfBounds -> @sentinel 0
+} else { -1 };
+
+/// Safe element lookup in `[int]` with explicit `#outOfBounds` sentinel.
+local i_at(xs: [int], idx: int) -> int = if idx >= 0 && idx < xs.len {
+    xs[idx] else #outOfBounds -> @sentinel -1
+} else { -1 };
+
+/// Safe `Bytes` slice helper guarding out-of-bounds failures.
+local b_slice(bs: Bytes, lo: int, hi: int) -> Bytes = bs.slice(lo, hi) else #outOfBounds -> @sentinel Bytes();
+
+/// Safe `[int]` slice helper guarding out-of-bounds failures.
+local i_slice(xs: [int], lo: int, hi: int) -> [int] = xs.slice(lo, hi) else #outOfBounds -> @sentinel [];
+
+/// Safe `Utf8String` slice helper guarding out-of-bounds failures.
+local s_slice(s: Utf8String, lo: int, hi: int) -> Utf8String = s.slice(lo, hi)
+    else #outOfBounds -> @sentinel "";
+
+/// Builds a deterministic heap-allocated `Bytes` buffer of length `n`.
+local mk_bytes(seed: int, n: int) -> Bytes = loop i {
+    initial .out = Bytes();
+    initial .st = seed;
+    while i < n;
+    st1 = next_rng(st);
+    out' = out ++ Bytes(clamp_u8(bitAnd(shr(st1, 16), 0xFF)));
+    st' = st1;
+}.out;
+
+/// Builds a deterministic heap-allocated `[int]` buffer of length `n`.
+local mk_ints(seed: int, n: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    initial .st = seed;
+    while i < n;
+    st1 = next_rng(st);
+    out*.push(dyn_i(rand_mod(st1, 997) - 400));
+    st' = st1;
+}.out;
+
+/// Builds a deterministic mixed ASCII/UTF-8 `Utf8String` of `n` characters.
+local mk_utf8(seed: int, n: int) -> Utf8String = loop i {
+    initial .out = "";
+    initial .st = seed;
+    while i < n;
+    st1 = next_rng(st);
+    tok = match rand_mod(st1, 6) { 0 -> "a", 1 -> "Z", 2 -> "7", 3 -> "é", 4 -> "€", _ -> "x" };
+    out' = out ++ tok;
+    st' = st1;
+}.out;
+
+/// Returns whether a backing layout is contiguous and RC-free for zero-copy FFI borrowing.
+local is_flat_contiguous(k: BackingKind) -> bool = match k {
+    #flatBytes -> true,
+    #flatI64 -> true,
+    #flatF32 -> true,
+    #flatUnboxed16 -> true,
+    #nonContigTrie -> false,
+    #rcStructArr -> false,
+};
+
+/// Returns the required element alignment in bytes for a backing layout.
+local backing_align(k: BackingKind) -> int = match k {
+    #flatBytes -> 1,
+    #flatF32 -> 4,
+    #flatI64 -> 8,
+    #flatUnboxed16 -> 16,
+    _ -> 1,
+};
+
+/// Validates acquiring a zero-copy borrowed view against owner scope, alignment, and aliasing rules.
+local check_borrow_acquire(owner: BufOwner, v: BorrowView, retains: bool) -> BorrowView | BorrowErr {
+    eff_addr = v.base_addr + v.byte_off;
+    al = if v.align <= 0 { 1 } else { v.align };
+    req_al = backing_align(v.backing);
+    rem_al = eff_addr mod al else #divByZero -> @sentinel 1;
+    rem_req = eff_addr mod req_al else #divByZero -> @sentinel 1;
+    if retains { #errRetainPtr } else if !is_flat_contiguous(v.backing)
+        || !is_flat_contiguous(owner.backing) { #errNonContiguous } else if v.buf_id != owner.buf_id
+        || v.owner_frame < owner.frame_id
+        || v.view_frame < owner.frame_id { #errDanglingOwner } else if v.byte_off < 0 || v.byte_len < 0 {
+        #errSubsliceOob
+    } else if v.byte_len > 0 && eff_addr == 0 { #errNullNonEmpty } else if v.byte_len > 0
+        && (al < req_al || rem_al != 0 || rem_req != 0) { #errMisalignedPtr } else {
+        match v.mode {
+            #roView -> if owner.mut_borrows > 0 { #errAliasMutConflict } else { v },
+            #outMutView -> if owner.rc > 1 || v.rc_snap > 1 { #errSharedOutMut } else if owner.ro_borrows > 0
+                || owner.mut_borrows > 0 { #errAliasMutConflict } else { v },
+        }
+    }
+}
+
+/// Derives a zero-copy subslice from `parent` within `child_frame`, preserving pointer monotonicity.
+local derive_subslice(parent: BorrowView, off: int, slen: int, child_frame: int) -> BorrowView | BorrowErr {
+    req_al = backing_align(parent.backing);
+    if child_frame < parent.view_frame { #errEscapeFrame } else if off < 0
+        || slen < 0
+        || off + slen > parent.byte_len { #errSubsliceOob } else {
+        new_off = parent.byte_off + off;
+        eff = parent.base_addr + new_off;
+        rem = eff mod req_al else #divByZero -> @sentinel 1;
+        if slen > 0 && rem != 0 { #errMisalignedPtr } else {
+            parent with { view_frame = child_frame, byte_off = new_off, byte_len = slen }
+        }
+    }
+}
+
+/// Guards mutation through a non-escaping borrowed view against read-only writes and OOB bounds.
+local check_write_guard(v: BorrowView, off: int, nbytes: int) -> int | BorrowErr = match v.mode {
+    #roView -> #errWriteReadOnly,
+    #outMutView -> if v.rc_snap > 1 { #errSharedOutMut } else if off < 0
+        || nbytes < 0
+        || off + nbytes > v.byte_len { #errSubsliceOob } else { v.base_addr + v.byte_off + off },
+};
+
+/// Guards lexical frame exit so no borrowed view escapes past its owning or acquiring frame.
+local check_frame_exit(v: BorrowView, exiting_frame: int, escapes: bool) -> int | BorrowErr = if escapes {
+    #errEscapeFrame
+} else if exiting_frame < v.owner_frame { #errDanglingOwner } else { v.byte_len };
+
+/// Helper checking that a `BorrowView | BorrowErr` result matches an expected `BorrowErr`.
+local is_borrow_err(res: BorrowView | BorrowErr, exp: BorrowErr) -> bool = match res {
+    (e is BorrowErr) -> e == exp,
+    _ -> false,
+};
+
+/// Helper checking that an `int | BorrowErr` result matches an expected `BorrowErr`.
+local is_int_err(res: int | BorrowErr, exp: BorrowErr) -> bool = match res {
+    (e is BorrowErr) -> e == exp,
+    _ -> false,
+};
+
+/// Non-escaping borrowed inspector summing a `Bytes` slice without mutating or retaining it.
+local inspect_bytes_view(bs: Bytes) -> int = loop i {
+    initial .acc = 0;
+    while i < bs.len;
+    acc' = acc + b_at(bs, i) * (i + 1);
+}.acc;
+
+/// Non-escaping borrowed inspector computing a weighted checksum over an `[int]` slice.
+local inspect_int_view(xs: [int]) -> int = loop i {
+    initial .acc = 0;
+    while i < xs.len;
+    acc' = acc + i_at(xs, i) * (i + 3);
+}.acc;
+
+/// Suite 1: Positive zero-copy borrowed pointer/subslice chain fuzzer (64 rounds, 0 RC mutations).
+local suite_zero_copy_subslice_abi() -> int = loop k {
+    initial .st = SEED_BASE;
+    initial .err = 0;
+    while k < 64 && err == 0;
+    s1 = next_rng(st);
+    s2 = next_rng(s1);
+    s3 = next_rng(s2);
+    bk = match rand_mod(s1, 4) { 0 -> #flatBytes, 1 -> #flatF32, 2 -> #flatI64, _ -> #flatUnboxed16 };
+    al = backing_align(bk);
+    elems = 8 + rand_mod(s2, 32);
+    blen = elems * al;
+    base = PAGE_BASE + (k + 1) * PAGE_STRIDE;
+    rc_init = 1 + rand_mod(s3, 5);
+    own = BufOwner(buf_id: 100 + k, frame_id: 2, rc: rc_init, ro_borrows: 1, mut_borrows: 0, backing: bk);
+    v0 = BorrowView(
+        buf_id: 100 + k,
+        owner_frame: 2,
+        view_frame: 3,
+        base_addr: base,
+        byte_off: 0,
+        byte_len: blen,
+        align: al,
+        mode: #roView,
+        backing: bk,
+        rc_snap: rc_init,
+    );
+    o1 = al * (1 + rand_mod(s1, 3));
+    l1 = blen - o1 - al;
+    o2 = al;
+    l2 = l1 - al * 2;
+    ro_ok = match check_borrow_acquire(own, v0, false) {
+        (e is BorrowErr) -> false,
+        va -> match derive_subslice(va, o1, l1, 4) {
+            (e is BorrowErr) -> false,
+            vs1 -> match derive_subslice(vs1, o2, l2, 5) {
+                (e is BorrowErr) -> false,
+                vs2 -> vs2.base_addr == base
+                    && vs2.byte_off == o1 + o2
+                    && vs2.byte_len == l2
+                    && vs2.rc_snap == rc_init
+                    && match check_frame_exit(vs2, 5, false) { (e is BorrowErr) -> false, n -> n == l2 },
+            },
+        },
+    };
+    own_u = BufOwner(buf_id: 200 + k, frame_id: 2, rc: 1, ro_borrows: 0, mut_borrows: 0, backing: bk);
+    v_mut = v0 with { buf_id = 200 + k, mode = #outMutView, rc_snap = 1 };
+    mut_ok = match check_borrow_acquire(own_u, v_mut, false) {
+        (e is BorrowErr) -> false,
+        vm -> match check_write_guard(vm, al, al) { (e is BorrowErr) -> false, wa -> wa == base + al },
+    };
+    err' = if !ro_ok { 101 } else if !mut_ok { 102 } else { 0 };
+    st' = s3;
+}.err;
+
+/// Suite 2: Negative lifetime-scoping, escape, null, alignment, and non-contiguous fault injection.
+local suite_lifetime_escape_negatives() -> int {
+    own = BufOwner(buf_id: 7, frame_id: 4, rc: 1, ro_borrows: 0, mut_borrows: 0, backing: #flatI64);
+    v_ok = BorrowView(
+        buf_id: 7,
+        owner_frame: 4,
+        view_frame: 5,
+        base_addr: PAGE_BASE,
+        byte_off: 0,
+        byte_len: 64,
+        align: 8,
+        mode: #roView,
+        backing: #flatI64,
+        rc_snap: 1,
+    );
+    v_null_empty = v_ok with { base_addr = 0, byte_off = 0, byte_len = 0 };
+    ok_empty = match check_borrow_acquire(own, v_null_empty, false) {
+        (e is BorrowErr) -> false,
+        v -> v.byte_len == 0 && v.base_addr == 0,
+    };
+    neg_ok = is_borrow_err(check_borrow_acquire(own, v_ok, true), #errRetainPtr)
+        && is_borrow_err(check_borrow_acquire(own, v_ok with { view_frame = 3 }, false), #errDanglingOwner)
+        && is_borrow_err(check_borrow_acquire(own, v_ok with { buf_id = 8 }, false), #errDanglingOwner)
+        && is_borrow_err(check_borrow_acquire(own, v_ok with { base_addr = 0 }, false), #errNullNonEmpty)
+        && is_borrow_err(check_borrow_acquire(own, v_ok with { byte_off = 4 }, false), #errMisalignedPtr)
+        && is_borrow_err(
+            check_borrow_acquire(own, v_ok with { backing = #nonContigTrie }, false),
+            #errNonContiguous,
+        )
+        && is_borrow_err(
+            check_borrow_acquire(own, v_ok with { backing = #rcStructArr }, false),
+            #errNonContiguous,
+        )
+        && is_borrow_err(derive_subslice(v_ok, 0, 16, 4), #errEscapeFrame)
+        && is_borrow_err(derive_subslice(v_ok, -8, 16, 6), #errSubsliceOob)
+        && is_borrow_err(derive_subslice(v_ok, 48, 24, 6), #errSubsliceOob)
+        && is_borrow_err(derive_subslice(v_ok, 3, 8, 6), #errMisalignedPtr)
+        && is_int_err(check_frame_exit(v_ok, 5, true), #errEscapeFrame)
+        && is_int_err(check_frame_exit(v_ok, 3, false), #errDanglingOwner);
+    if !ok_empty { 201 } else if !neg_ok { 202 } else { 0 }
+}
+
+/// Suite 3: Non-escaping view mutation guard fault-injection tests (RO write, alias, shared RC).
+local suite_mutation_guard_negatives() -> int {
+    own_ro = BufOwner(buf_id: 9, frame_id: 2, rc: 1, ro_borrows: 1, mut_borrows: 0, backing: #flatBytes);
+    own_mut = BufOwner(buf_id: 9, frame_id: 2, rc: 1, ro_borrows: 0, mut_borrows: 1, backing: #flatBytes);
+    own_sh = BufOwner(buf_id: 9, frame_id: 2, rc: 3, ro_borrows: 0, mut_borrows: 0, backing: #flatBytes);
+    v_ro = BorrowView(
+        buf_id: 9,
+        owner_frame: 2,
+        view_frame: 3,
+        base_addr: PAGE_BASE,
+        byte_off: 0,
+        byte_len: 32,
+        align: 1,
+        mode: #roView,
+        backing: #flatBytes,
+        rc_snap: 1,
+    );
+    v_mut = v_ro with { mode = #outMutView };
+    ok = is_int_err(check_write_guard(v_ro, 0, 4), #errWriteReadOnly)
+        && is_int_err(check_write_guard(v_mut, -1, 4), #errSubsliceOob)
+        && is_int_err(check_write_guard(v_mut, 28, 8), #errSubsliceOob)
+        && is_int_err(check_write_guard(v_mut with { rc_snap = 2 }, 0, 4), #errSharedOutMut)
+        && is_borrow_err(check_borrow_acquire(own_ro, v_mut, false), #errAliasMutConflict)
+        && is_borrow_err(check_borrow_acquire(own_mut, v_ro, false), #errAliasMutConflict)
+        && is_borrow_err(check_borrow_acquire(own_mut, v_mut, false), #errAliasMutConflict)
+        && is_borrow_err(check_borrow_acquire(own_sh, v_mut, false), #errSharedOutMut);
+    if ok { 0 } else { 301 }
+}
+
+/// Suite 4: Real runtime Perceus `Bytes` and `[int]` chained subslice & CoW isolation fuzzer.
+local suite_runtime_bytes_subslice_cow() -> int = loop k {
+    initial .st = SEED_BASE + 404;
+    initial .err = 0;
+    while k < 48 && err == 0;
+    s1 = next_rng(st);
+    s2 = next_rng(s1);
+    n = 12 + rand_mod(s1, 20);
+    bs = mk_bytes(s1, n);
+    xs = mk_ints(s2, n);
+    lo = 1 + rand_mod(s1, 4);
+    hi = n - 1 - rand_mod(s2, 3);
+    bs1 = b_slice(bs, lo, hi);
+    bs2 = b_slice(bs1, 1, bs1.len - 1);
+    bs_emp = b_slice(bs2, 0, 0);
+    xs1 = i_slice(xs, lo, hi);
+    xs2 = i_slice(xs1, 1, xs1.len - 1);
+    xs_emp = i_slice(xs2, 0, 0);
+    snap_b = inspect_bytes_view(bs2);
+    snap_i = inspect_int_view(xs2);
+    bs_mut = bs ++ Bytes(0xAA, 0x55);
+    xs_mut = loop j {
+        initial .cp = xs;
+        while j < 1;
+        cp*.set(lo + 1, 999999) else #outOfBounds -> @sentinel (());
+        cp*.push(777777);
+    }.cp;
+    oracle_b = loop j {
+        initial .acc = 0;
+        while j < bs2.len;
+        acc' = acc + b_at(bs, lo + 1 + j) * (j + 1);
+    }.acc;
+    oracle_i = loop j {
+        initial .acc = 0;
+        while j < xs2.len;
+        acc' = acc + i_at(xs, lo + 1 + j) * (j + 3);
+    }.acc;
+    ok_b = bs_emp.len == 0
+        && bs1.len == hi - lo
+        && bs2.len == hi - lo - 2
+        && snap_b == oracle_b
+        && inspect_bytes_view(bs2) == oracle_b
+        && bs_mut.len == n + 2
+        && b_at(bs_mut, n) == 0xAA;
+    ok_i = xs_emp.len == 0
+        && xs1.len == hi - lo
+        && xs2.len == hi - lo - 2
+        && snap_i == oracle_i
+        && inspect_int_view(xs2) == oracle_i
+        && xs_mut.len == n + 1
+        && i_at(xs_mut, lo + 1) == 999999
+        && i_at(xs, lo + 1) != 999999;
+    err' = if !ok_b { 401 } else if !ok_i { 402 } else { 0 };
+    st' = s2;
+}.err;
+
+/// Suite 5: Real runtime Perceus `Utf8String` and `LiveBuf` repeated sliding-window subslice stress.
+local suite_runtime_utf8_and_struct_views() -> int = loop k {
+    initial .st = SEED_BASE + 505;
+    initial .err = 0;
+    while k < 40 && err == 0;
+    s1 = next_rng(st);
+    n = 10 + rand_mod(s1, 14);
+    buf = LiveBuf(tag: mk_utf8(s1, n), raw: mk_bytes(s1 + 17, n), elems: mk_ints(s1 + 31, n));
+    win_ok = loop w {
+        initial .ok = true;
+        while w < n - 3 && ok;
+        sub_s = s_slice(buf.tag, w, w + 3);
+        sub_s2 = s_slice(sub_s, 1, 2);
+        sub_b = b_slice(buf.raw, w, w + 3);
+        sub_i = i_slice(buf.elems, w, w + 3);
+        exp_b = b_at(buf.raw, w) + b_at(buf.raw, w + 1) * 2 + b_at(buf.raw, w + 2) * 3;
+        exp_i = i_at(buf.elems, w) * 3 + i_at(buf.elems, w + 1) * 4 + i_at(buf.elems, w + 2) * 5;
+        ok' = sub_s.len == 3
+            && sub_s2.len == 1
+            && inspect_bytes_view(sub_b) == exp_b
+            && inspect_int_view(sub_i) == exp_i;
+    }.ok;
+    buf_cow = buf with { tag = buf.tag ++ "!", raw = buf.raw ++ Bytes(0xFF) };
+    cow_ok = buf.tag.len == n
+        && buf_cow.tag.len == n + 1
+        && buf.raw.len == n
+        && buf_cow.raw.len == n + 1
+        && s_slice(buf.tag, 0, n) == buf.tag
+        && s_slice(buf.tag, n, n) == "";
+    err' = if !win_ok { 501 } else if !cow_ok { 502 } else { 0 };
+    st' = s1;
+}.err;
+
+/// Computes a deterministic borrow-and-subslice digest from `seed` for replay verification.
+local replay_digest(seed: int) -> int = loop k {
+    initial .st = seed;
+    initial .acc = 0;
+    while k < 24;
+    s1 = next_rng(st);
+    n = 8 + rand_mod(s1, 12);
+    bs = mk_bytes(s1, n);
+    xs = mk_ints(s1 + 9, n);
+    lo = 1 + rand_mod(s1, 3);
+    hi = n - 1;
+    acc' = bitAnd(
+        acc * 131 + inspect_bytes_view(b_slice(bs, lo, hi)) + inspect_int_view(i_slice(xs, lo, hi)),
+        0x3FFFFFFF,
+    );
+    st' = s1;
+}.acc;
+
+/// Suite 6: Verifies deterministic replay parity and seed sensitivity across subslice passes.
+local suite_determinism_replay() -> int {
+    d1 = replay_digest(SEED_BASE + 606);
+    d2 = replay_digest(SEED_BASE + 606);
+    d3 = replay_digest(SEED_BASE + 607);
+    if d1 != d2 { 601 } else if d1 == d3 { 602 } else { 0 }
+}
+
+/// Entry point: runs all zero-copy borrow, lifetime, mutation-guard, and Perceus subslice suites.
+main() -> int {
+    r1 = suite_zero_copy_subslice_abi();
+    r2 = if r1 != 0 { r1 } else { suite_lifetime_escape_negatives() };
+    r3 = if r2 != 0 { r2 } else { suite_mutation_guard_negatives() };
+    r4 = if r3 != 0 { r3 } else { suite_runtime_bytes_subslice_cow() };
+    r5 = if r4 != 0 { r4 } else { suite_runtime_utf8_and_struct_views() };
+    if r5 != 0 { r5 } else { suite_determinism_replay() }
+}
