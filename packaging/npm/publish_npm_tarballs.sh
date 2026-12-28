@@ -34,6 +34,48 @@ CLI_TGZS=("${TARBALLS_DIR}/cli"/*.tgz)
 [ ${#PLATFORM_TGZS[@]} -gt 0 ] || die "no platform .tgz tarballs found under ${TARBALLS_DIR}/platforms"
 [ ${#CLI_TGZS[@]} -gt 0 ] || die "no cli .tgz tarballs found under ${TARBALLS_DIR}/cli"
 
+# Verify all packed platform tarballs and @zedpl/cli agree on one valid SemVer version
+# and that @zedpl/cli optionalDependencies pin every platform package to that exact version.
+node -e '
+  const cp = require("node:child_process");
+  const sep = process.argv.indexOf("--");
+  const platTgzs = process.argv.slice(1, sep);
+  const cliTgzs = process.argv.slice(sep + 1);
+  const semverRe = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+  const readPkg = (tgz) => {
+    const raw = cp.execFileSync("tar", ["-xOf", tgz, "package/package.json"], { encoding: "utf8" });
+    const p = JSON.parse(raw);
+    if (!p.name || !p.version || !semverRe.test(p.version)) {
+      throw new Error("invalid name/version in " + tgz + ": " + p.name + "@" + p.version);
+    }
+    return p;
+  };
+  const platPkgs = new Map();
+  let expectedVer = null;
+  for (const tgz of platTgzs) {
+    const p = readPkg(tgz);
+    if (expectedVer === null) expectedVer = p.version;
+    else if (p.version !== expectedVer) {
+      throw new Error("platform tarball version skew: " + p.name + "@" + p.version + " != " + expectedVer);
+    }
+    platPkgs.set(p.name, p.version);
+  }
+  for (const tgz of cliTgzs) {
+    const p = readPkg(tgz);
+    if (p.version !== expectedVer) {
+      throw new Error("cli tarball version skew: " + p.name + "@" + p.version + " != " + expectedVer);
+    }
+    const opt = p.optionalDependencies || {};
+    for (const [depName, depVer] of platPkgs.entries()) {
+      if (opt[depName] !== depVer) {
+        throw new Error(p.name + " optionalDependencies[" + depName + "] = " + opt[depName] + " != " + depVer);
+      }
+    }
+  }
+' "${PLATFORM_TGZS[@]}" -- "${CLI_TGZS[@]}" || die "tarball version consistency check failed"
+
+STAGED_COUNT=0
+
 publish_if_missing() {
   local tgz="$1"
   local mode="$2"
@@ -61,6 +103,7 @@ publish_if_missing() {
 
   if [ "$mode" = "stage" ]; then
     npm stage publish "$tgz" --provenance --access public
+    STAGED_COUNT=$((STAGED_COUNT + 1))
   else
     npm publish "$tgz" --provenance --access public
   fi
@@ -78,7 +121,9 @@ if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
   for tgz in "${CLI_TGZS[@]}"; do
     publish_if_missing "$tgz" stage
   done
-  echo "::notice::npm packages are staged, not public. Approve the platform packages first, then @zedpl/cli."
+  if [ "$DRY_RUN" -eq 0 ] && [ "$STAGED_COUNT" -gt 0 ]; then
+    echo "::notice::npm packages are staged, not public. Approve the platform packages first, then @zedpl/cli."
+  fi
 else
   # OIDC Trusted Publishing mode (no NPM_TOKEN secret, no _authToken in .npmrc, Node 24 / npm 11.5.1+)
   for tgz in "${PLATFORM_TGZS[@]}"; do

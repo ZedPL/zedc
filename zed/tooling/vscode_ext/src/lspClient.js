@@ -1251,7 +1251,7 @@ class ZedMcpClient {
     const initParams = {
       protocolVersion: this.requestedProtocolVersion,
       capabilities: this.clientCapabilities,
-      clientInfo: { name: "zed-vscode", version: "0.9.0" },
+      clientInfo: { name: "zed-vscode", version: require("../package.json").version },
     };
     const p = this._requestOnTarget(child, session, "initialize", initParams).then((res) => {
       if (session && (session.closed || this._session !== session)) {

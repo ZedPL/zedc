@@ -42,6 +42,10 @@ const CANONICAL_BACKEND_STEMS = [
 ];
 
 const version = versionArg.replace(/^v/, "");
+if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(version)) {
+  console.error(`build_npm_packages: ERROR: invalid SemVer version: ${versionArg}`);
+  process.exit(1);
+}
 const PLATFORMS = [
   { pkg: "@zedpl/cli-linux-x64", dir: "x86_64-linux", os: "linux", cpu: "x64", ext: "", dylibExt: ".so" },
   { pkg: "@zedpl/cli-linux-arm64", dir: "aarch64-linux", os: "linux", cpu: "arm64", ext: "", dylibExt: ".so" },
