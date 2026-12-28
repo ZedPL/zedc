@@ -1,0 +1,388 @@
+//! Pure-Zed Low-ZIR checked-integer & `ZEDBI` tag/range elision pass (`w226_03` P1, `PortCaps = []`).
+//!
+//! Propagates sound `[-2^62+1, 2^62-1]` intervals, non-BigInt proofs, dominating branch guards, and guarded
+//! counted-loop IV bounds to strip provably overflow-free `IR_INT_CHECKED`, elide `ZEDBI` tag & `2^40`/range
+//! checks, fold exposed `and`/`br_if` guards, and eliminate dead `s1_int_dup`/`s1_int_drop` guards. Skips
+//! `@cryptosafe` verbatim, preserves `#secret`, honors `-ffp-contract=off`, and fails closed.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc};
+import ir_rep_verify_v4_ext.{ir_dom_unique_entry_preds};
+import ir_validate.{IrValidInfo, ir_validate, ir_validate_with_dom};
+import lower_bigint.{IR_INT_CHECKED, IR_INT_RC_GUARD};
+import opt.lowzir_peep.checked_int_range_helpers.{
+    BrGuard,
+    CIE_K,
+    CieCtx,
+    RngTab,
+    cie_collect_guards,
+    cie_const_i64,
+    cie_eval_bin_rng,
+    cie_eval_inst_rng,
+    cie_eval_static_cmp,
+    cie_ext_at,
+    cie_in_safe,
+    cie_is_sec,
+    cie_query_rng,
+    cie_set_rng,
+};
+import stage1_driver.ir_opt_mem_licm_helpers.{licm_empty_ir};
+import stage1_driver.ir_opt_sccp_eval.{
+    ir_count_live_uses,
+    ir_push_mapped_inst,
+    ir_resolve_chain,
+    sccp_is_dce_pure,
+};
+
+/// Telemetry counters returned by [optimize_checked_int_range_elide_fn] and workspace wrapper.
+struct CheckedIntRangeStats {
+    checks_stripped: int = 0,
+    zedbi_checks_elided: int = 0,
+    range_cmps_folded: int = 0,
+    branches_folded: int = 0,
+    int_rc_elided: int = 0,
+    dead_insts_pruned: int = 0,
+    dead_blocks_pruned: int = 0,
+    fns_skipped_cryptosafe: int = 0,
+}
+
+/// Returns a zeroed [CheckedIntRangeStats] record.
+checked_int_range_stats_zero() -> CheckedIntRangeStats = CheckedIntRangeStats();
+
+/// Sums two [CheckedIntRangeStats] records field-by-field.
+checked_int_range_stats_add(
+    a: CheckedIntRangeStats,
+    b: CheckedIntRangeStats,
+) -> CheckedIntRangeStats = CheckedIntRangeStats(
+    checks_stripped: a.checks_stripped + b.checks_stripped,
+    zedbi_checks_elided: a.zedbi_checks_elided + b.zedbi_checks_elided,
+    range_cmps_folded: a.range_cmps_folded + b.range_cmps_folded,
+    branches_folded: a.branches_folded + b.branches_folded,
+    int_rc_elided: a.int_rc_elided + b.int_rc_elided,
+    dead_insts_pruned: a.dead_insts_pruned + b.dead_insts_pruned,
+    dead_blocks_pruned: a.dead_blocks_pruned + b.dead_blocks_pruned,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+);
+
+/// Returns total active rewrites recorded in [s].
+checked_int_range_total(s: CheckedIntRangeStats) -> int = s.checks_stripped
+    + s.zedbi_checks_elided
+    + s.range_cmps_folded
+    + s.branches_folded
+    + s.int_rc_elided;
+
+local struct RwAcc {
+    ops: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    dead: [int],
+    alias: [int],
+    st: CheckedIntRangeStats,
+}
+
+local match_zedbi_cmp(cx: CieCtx, rt: RngTab, gs: [BrGuard], cb: int, u0: int, u1: int, cc: int) -> int {
+    if cc != CC[#ne] && cc != CC[#e] {
+        return -1;
+    };
+    (c0, v0) = cie_const_i64(cx, u0);
+    (c1, v1) = cie_const_i64(cx, u1);
+    sh_v = if c0 && v0 == CIE_K[#zedbi_hi] then u1 else if c1 && v1 == CIE_K[#zedbi_hi] then u0 else -1;
+    if sh_v < 0 || cie_is_sec(cx, sh_v) || gi(cx.f.imm, sh_v, 0) != 0 {
+        return -1;
+    };
+    sop = gi(cx.f.ops, sh_v, -1);
+    (ck, k24) = cie_const_i64(cx, gi(cx.f.a1, sh_v, -1));
+    if (sop == IR[#sar] || sop == IR[#shr]) && ck && k24 == 24 {
+        (xk, xlo, xhi, _) = cie_query_rng(cx, rt, gs, cb, gi(cx.f.a0, sh_v, -1));
+        if xk && cie_in_safe(xlo, xhi) then if cc == CC[#ne] then 1 else 0 else -1
+    } else { -1 }
+}
+
+local can_strip_checked(cx: CieCtx, rt: RngTab, gs: [BrGuard], cb: int, i: int) -> bool {
+    (op, u0, u1) = (gi(cx.f.ops, i, -1), gi(cx.f.a0, i, -1), gi(cx.f.a1, i, -1));
+    a = cie_query_rng(cx, rt, gs, cb, u0);
+    b = cie_query_rng(cx, rt, gs, cb, u1);
+    (ka, la, ha, nba) = a;
+    (kb, lb, hb, nbb) = b;
+    if op == IR[#cmp] { nba && nbb } else if op == IR[#neg] { ka && cie_in_safe(0 - ha, 0 - la) } else if op
+        == IR[#add]
+        || op == IR[#sub]
+        || op == IR[#mul]
+        || op == IR[#div]
+        || op == IR[#mod]
+        || op == IR[#shl] { cie_eval_bin_rng(op, 0, a, b)[0] } else if op == IR[#sar] {
+        nba && kb && lb >= 0 && hb <= 62
+    } else if op == IR[#and] {
+        (c0, v0) = cie_const_i64(cx, u0);
+        (c1, v1) = cie_const_i64(cx, u1);
+        nba
+            && nbb
+            && (cie_eval_bin_rng(op, 0, a, b)[0]
+                || c1 && bitAnd(shr(v1, 24), CIE_K[#zedbi_hi]) != CIE_K[#zedbi_hi]
+                || c0 && bitAnd(shr(v0, 24), CIE_K[#zedbi_hi]) != CIE_K[#zedbi_hi])
+    } else if op == IR[#or] {
+        (c0, v0) = cie_const_i64(cx, u0);
+        (c1, v1) = cie_const_i64(cx, u1);
+        nba
+            && nbb
+            && (ka && kb && la >= 0 && lb >= 0
+                || c1 && bitAnd(shr(v1, 24), CIE_K[#zedbi_zhi]) != 0
+                || c0 && bitAnd(shr(v0, 24), CIE_K[#zedbi_zhi]) != 0)
+    } else if op == IR[#xor] { nba && nbb && ka && kb && la >= 0 && lb >= 0 } else { false }
+}
+
+local compute_reach(f: IrFunc) -> [int] = loop {
+    initial .r = si(fill_ints(f.num_blocks, 0), 0, 1);
+    initial .stk = si(fill_ints(f.num_blocks, 0), 0, 0);
+    initial .sp = 1;
+    while sp > 0;
+    (u, nb) = (gi(stk, sp - 1, 0), f.num_blocks);
+    bl = gi(f.block_len, u, 0);
+    t = gi(f.block_start, u, 0) + bl - 1;
+    op = if bl > 0 then gi(f.ops, t, -1) else -1;
+    s0 = if op == IR[#jmp] { gi(f.a0, t, -1) } else if op == IR[#br_if] { gi(f.a1, t, -1) } else { -1 };
+    s1 = if op == IR[#br_if] then gi(f.a2, t, -1) else -1;
+    (r1, st1, sp1) = if s0 >= 0 && s0 < nb && gi(r, s0, 1) == 0 {
+        (si(r, s0, 1), si(stk, sp - 1, s0), sp)
+    } else { (r, stk, sp - 1) };
+    (r', stk', sp') = if s1 >= 0 && s1 < nb && gi(r1, s1, 1) == 0 {
+        (si(r1, s1, 1), si(st1, sp1, s1), sp1 + 1)
+    } else { (r1, st1, sp1) };
+}.r;
+
+local compact_and_dce(f: IrFunc, vblk: [int], dead0: [int], alias: [int]) -> (IrFunc, int, int) {
+    (n, nb, reach) = (f.ops.len, f.num_blocks, compute_reach(f));
+    dead_r = for i in 0..<n { if gi(reach, gi(vblk, i, 0), 0) == 0 then 1 else gi(dead0, i, 0) };
+    uses = loop i {
+        initial .u = ir_count_live_uses(f, dead_r, false);
+        while i < n;
+        rt = if gi(alias, i, -1) >= 0 && gi(u, i, 0) > 0 then ir_resolve_chain(alias, i, n + 1) else -1;
+        u' = if rt >= 0 then si(u, rt, gi(u, rt, 0) + 1) else u;
+    }.u;
+    dce = loop i {
+        initial .d = dead_r;
+        initial .dp = 0;
+        while i < n;
+        if gi(d, i, 0) == 0
+            && gi(uses, i, 0) == 0
+            && gi(f.secret, i, 0) == 0
+            && sccp_is_dce_pure(gi(f.ops, i, -1), gi(f.imm, i, 0)) {
+            (d', dp') = (si(d, i, 1), dp + 1);
+        };
+    };
+    dd = dce.d;
+    p = loop b {
+        initial .vm = fill_ints(n, -1);
+        initial .bm = fill_ints(nb, -1);
+        initial .nv = 0;
+        initial .nb2 = 0;
+        initial .pr = 0;
+        while b < nb;
+        if gi(reach, b, 0) == 1 {
+            (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+            inner = loop k {
+                initial .v = vm;
+                initial .c = nv;
+                while k < bl;
+                (v', c') = if gi(dd, bs + k, 0) == 0 then (si(v, bs + k, c), c + 1) else (v, c);
+            };
+            (vm', bm', nv', nb2') = (inner.v, si(bm, b, nb2), inner.c, nb2 + 1);
+        } else {
+            pr' = pr + 1;
+        };
+    };
+    vm2 = for i in 0..<n {
+        rt = if gi(alias, i, -1) >= 0 then ir_resolve_chain(alias, i, n + 1) else -1;
+        if rt >= 0 then gi(p.vm, rt, -1) else gi(p.vm, i, -1)
+    };
+    out = loop b {
+        initial .acc = licm_empty_ir(f);
+        while b < nb;
+        if gi(p.bm, b, -1) >= 0 {
+            (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+            acc2 = loop k {
+                initial .ia = acc;
+                while k < bl;
+                ia' = if gi(dd, bs + k, 0) == 0 then ir_push_mapped_inst(
+                    f,
+                    dd,
+                    vm2,
+                    p.bm,
+                    ia,
+                    bs + k,
+                ) else ia;
+            }.ia;
+            acc' = acc2 with {
+                num_blocks = acc2.num_blocks + 1,
+                block_start = acc2.block_start.push(ns),
+                block_len = acc2.block_len.push(acc2.ops.len - ns),
+            };
+        };
+    }.acc;
+    (out, dce.dp, p.pr)
+}
+
+local set_const(a: RwAcc, i: int, val: int) -> RwAcc = a with {
+    ops = si(a.ops, i, IR[#const_i64]),
+    a0 = si(a.a0, i, 0),
+    a1 = si(a.a1, i, 0),
+    a2 = si(a.a2, i, 0),
+    imm = si(a.imm, i, val),
+};
+
+local is_bool01(rt: RngTab, v: int) -> bool = gi(rt.kn, v, 0) == 1
+    && gi(rt.lo, v, -1) >= 0
+    && gi(rt.hi, v, 2) <= 1;
+
+local step_rewrite_inst(cx: CieCtx, rt: RngTab, gs: [BrGuard], uses: [int], a: RwAcc, i: int) -> RwAcc {
+    (op, im, cb) = (gi(a.ops, i, -1), gi(a.imm, i, 0), gi(cx.vblk, i, 0));
+    if cie_is_sec(cx, i) { a } else if im == IR_INT_CHECKED && can_strip_checked(cx, rt, gs, cb, i) {
+        a with { imm = si(a.imm, i, 0), st = a.st with { checks_stripped = a.st.checks_stripped + 1 } }
+    } else if op == IR[#cmp] && im == 0 {
+        (u0, u1, cc) = (gi(a.a0, i, -1), gi(a.a1, i, -1), gi(a.a2, i, -1));
+        zv = match_zedbi_cmp(cx, rt, gs, cb, u0, u1, cc);
+        (ka, la, ha, _) = if zv < 0 then cie_query_rng(cx, rt, gs, cb, u0) else (false, 0, 0, false);
+        (kb, lb, hb, _) = if zv < 0 then cie_query_rng(cx, rt, gs, cb, u1) else (false, 0, 0, false);
+        rv = if zv >= 0 { zv } else if ka && kb { cie_eval_static_cmp(cc, la, ha, lb, hb) } else { -1 };
+        if rv == 0 || rv == 1 {
+            ns = if zv >= 0 { a.st with { zedbi_checks_elided = a.st.zedbi_checks_elided + 1 } } else {
+                a.st with { range_cmps_folded = a.st.range_cmps_folded + 1 }
+            };
+            set_const(a, i, rv) with { st = ns }
+        } else { a }
+    } else if op == IR[#and] && im == 0 {
+        (u0, u1) = (gi(a.a0, i, -1), gi(a.a1, i, -1));
+        c0 = u0 >= 0 && gi(a.ops, u0, -1) == IR[#const_i64] && !cie_is_sec(cx, u0);
+        c1 = u1 >= 0 && gi(a.ops, u1, -1) == IR[#const_i64] && !cie_is_sec(cx, u1);
+        (v0, v1) = (if c0 then gi(a.imm, u0, -1) else -1, if c1 then gi(a.imm, u1, -1) else -1);
+        if c0 && v0 == 0 || c1 && v1 == 0 { set_const(a, i, 0) } else if c0 && v0 == 1 && c1 && v1 == 1 {
+            set_const(a, i, 1)
+        } else if c0 && v0 == 1 && is_bool01(rt, u1) {
+            a with { dead = si(a.dead, i, 1), alias = si(a.alias, i, u1) }
+        } else if c1 && v1 == 1 && is_bool01(rt, u0) {
+            a with { dead = si(a.dead, i, 1), alias = si(a.alias, i, u0) }
+        } else { a }
+    } else if op == IR[#br_if] {
+        cond = gi(a.a0, i, -1);
+        if cond >= 0 && !cie_is_sec(cx, cond) && gi(a.ops, cond, -1) == IR[#const_i64] {
+            arm = if gi(a.imm, cond, 0) != 0 then gi(a.a1, i, 0) else gi(a.a2, i, 0);
+            a with {
+                ops = si(a.ops, i, IR[#jmp]),
+                a0 = si(a.a0, i, arm),
+                a1 = si(a.a1, i, 0),
+                a2 = si(a.a2, i, 0),
+                st = a.st with { branches_folded = a.st.branches_folded + 1 },
+            }
+        } else { a }
+    } else if op == IR[#call] && gi(a.a2, i, 0) == 1 && gi(uses, i, 1) == 0 {
+        nm = cie_ext_at(cx, gi(a.a0, i, -1));
+        is_irc = im == IR_INT_RC_GUARD && (nm == "" || nm == "s1_int_dup" || nm == "s1_int_drop")
+            || nm == "s1_int_dup"
+            || nm == "s1_int_drop";
+        av = gi(cx.f.call_args, gi(a.a1, i, 0), -1);
+        if is_irc && av >= 0 && cie_query_rng(cx, rt, gs, cb, av)[3] {
+            a with { dead = si(a.dead, i, 1), st = a.st with { int_rc_elided = a.st.int_rc_elided + 1 } }
+        } else { a }
+    } else { a }
+}
+
+local rewrite_fn_pass(cx: CieCtx, rt: RngTab, gs: [BrGuard]) -> (IrFunc, CheckedIntRangeStats) {
+    (f, n) = (cx.f, cx.f.ops.len);
+    uses = ir_count_live_uses(f, fill_ints(n, 0), false);
+    rw = loop i {
+        initial .a = RwAcc(
+            ops: f.ops,
+            a0: f.a0,
+            a1: f.a1,
+            a2: f.a2,
+            imm: f.imm,
+            dead: fill_ints(n, 0),
+            alias: fill_ints(n, -1),
+            st: checked_int_range_stats_zero(),
+        );
+        while i < n;
+        a' = step_rewrite_inst(cx, rt, gs, uses, a, i);
+    }.a;
+    mid = f with { ops = rw.ops, a0 = rw.a0, a1 = rw.a1, a2 = rw.a2, imm = rw.imm };
+    need_cmp = rw.st.branches_folded
+        + rw.st.int_rc_elided
+        + rw.st.zedbi_checks_elided
+        + rw.st.range_cmps_folded
+        > 0;
+    if checked_int_range_total(rw.st) == 0 { (f, checked_int_range_stats_zero()) } else if !need_cmp {
+        if ir_validate(mid) is [int] then (mid, rw.st) else (f, checked_int_range_stats_zero())
+    } else {
+        (cand, di, db) = compact_and_dce(mid, cx.vblk, rw.dead, rw.alias);
+        if ir_validate(cand) is [int] {
+            (cand, rw.st with { dead_insts_pruned = di, dead_blocks_pruned = db })
+        } else { (f, checked_int_range_stats_zero()) }
+    }
+}
+
+/// Runs checked-int & `ZEDBI` tag/range elision on [f], skipping `@cryptosafe` verbatim and failing closed.
+optimize_checked_int_range_elide_fn(f: IrFunc, fn_cnt: int, exts: [Utf8String]) -> (
+    IrFunc,
+    CheckedIntRangeStats,
+) {
+    z = checked_int_range_stats_zero();
+    if f.cryptosafe { (f, z with { fns_skipped_cryptosafe = 1 }) } else if f.ops.len == 0 { (f, z) } else {
+        match ir_validate_with_dom(f) {
+            (vi is IrValidInfo) -> {
+                n = f.ops.len;
+                cx = CieCtx(
+                    f:,
+                    fc: fn_cnt,
+                    exts:,
+                    vblk: vi.vblk,
+                    dom: vi.dom,
+                    taint: vi.taint,
+                    u_pred: ir_dom_unique_entry_preds(f, vi.dom),
+                );
+                rt0 = RngTab(
+                    kn: fill_ints(n, 0),
+                    lo: fill_ints(n, 0),
+                    hi: fill_ints(n, 0),
+                    nb: fill_ints(n, 0),
+                );
+                fp = loop rd {
+                    initial .rt = rt0;
+                    initial .gs: [BrGuard] = [];
+                    initial .go = true;
+                    while rd < CIE_K[#max_rounds] && go;
+                    g1 = cie_collect_guards(cx, rt);
+                    step = loop i {
+                        initial .r = rt;
+                        initial .ch = false;
+                        while i < n;
+                        (r', c1) = cie_set_rng(r, i, cie_eval_inst_rng(cx, r, g1, i));
+                        ch' = ch || c1;
+                    };
+                    (rt', gs', go') = (step.r, g1, step.ch);
+                };
+                rewrite_fn_pass(cx, fp.rt, fp.gs)
+            },
+            _ -> (f, z),
+        }
+    }
+}
+
+/// Runs [optimize_checked_int_range_elide_fn] across every `IrFunc` in [irs].
+optimize_checked_int_range_elide_workspace(irs: [IrFunc], exts: [Utf8String]) -> (
+    [IrFunc],
+    CheckedIntRangeStats,
+) {
+    fc = irs.len;
+    r = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = checked_int_range_stats_zero();
+        while i < fc;
+        (f1, st) = optimize_checked_int_range_elide_fn(irs[i], fc, exts);
+        (out', tot') = (out.push(f1), checked_int_range_stats_add(tot, st));
+    };
+    (r.out, r.tot)
+}

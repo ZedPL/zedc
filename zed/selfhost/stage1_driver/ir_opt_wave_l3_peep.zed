@@ -1,0 +1,414 @@
+//! Wave L3 & L4 Low-ZIR Safe High-ROI Peephole & Code-Size/Perf Pipeline Driver (`PortCaps = []`).
+//!
+//! Composes strictly sound, fail-closed Low-ZIR passes in synergistic order:
+//! 1. Checked-int & `ZEDBI` tag/range elision (`checked_int_range_elide`, `w226_03` P1).
+//! 2. Known-bits mask/zext/sext elision & const-div magic-multiplier SR (`const_div_bitmask`, P6/P11).
+//! 3. `O(N)` dominator-scoped exact-bit const CSE, GVN & same-block RLE/STLF (`local_cse_gvn`, P2).
+//! 4. Copy-chain/trivial-phi collapse & intra-block LASF/RLE/DSE (`copy_dse_lse`, P4).
+//! 5. Perceus loop-invariant borrow-window RC hoisting & elision (`rc_loop_hoist`, P3).
+//! 6. CFG branch folding, trampoline threading & pure small diamond `IR_SELECT` (`cfg_select_thread`, P12).
+//! 7. Cold failure-path/bounds-trap outlining & stub tail-merging (`cold_trap_outline`).
+//! 8. Identical RC-cleanup/tail-block merging & multi-return epilogue canon (`epilogue_tailmerge`, P8).
+//! 9. Optional `--valgrind-slab`-gated slab bump fast path (`slab_bump_fastpath`, OFF by default).
+//! 10. Cascading pure DCE (`wave_l2_pure_dce_fn`).
+//!
+//! Strictly honors `@cryptosafe`, `-ffp-contract=off`, `--valgrind-slab`, Perceus aliasing & `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import ir.{IR, IrFunc, TY, ir_is_call};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_CHECKED, IR_INT_RC_GUARD, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import opt.lowzir_peep.cfg_select_thread.{opt_cfg_select_thread_with_stats};
+import opt.lowzir_peep.checked_int_range_elide.{
+    checked_int_range_stats_zero,
+    checked_int_range_total,
+    optimize_checked_int_range_elide_fn,
+};
+import opt.lowzir_peep.const_div_bitmask.{CdbBound, optimize_const_div_bitmask_fn};
+import opt.lowzir_peep.copy_dse_lse.{optimize_copy_dse_lse_fn};
+import opt.lowzir_peep.epilogue_tailmerge.{TailMergeConfig, optimize_epilogue_tailmerge_fn};
+import opt.lowzir_peep.local_cse_gvn.{local_cse_gvn_total_elided, optimize_local_cse_gvn_fn};
+import opt.lowzir_peep.rc_loop_hoist.{optimize_rc_loop_hoist_fn};
+import opt.lowzir_peep.slab_bump_fastpath.{
+    SlabBumpConfig,
+    optimize_slab_bump_fastpath_fn,
+    slab_bump_total_rewrites,
+};
+import opt.lowzir_prims.cold_trap_outline.{cold_trap_atom_tag, outline_cold_traps_fn};
+import stage1_driver.ir_opt_wave_l2_pushup.{wave_l2_infer_div_bounds, wave_l2_pure_dce_fn};
+
+local WL3_K = { #cold_flag -> 5, #max_slab_bytes -> 1024 };
+
+/// Configuration knobs for [optimize_wave_l3_peep_with_config]. Defaults are strictly safe for
+/// `--valgrind-slab` (`valgrind_slab: true`) and `-ffp-contract=off` (`fp_contract_off: true`).
+struct WaveL3PeepConfig {
+    valgrind_slab: bool = true,
+    fp_contract_off: bool = true,
+    enable_slab_bump: bool = false,
+    min_ret_epilogues: int = 3,
+    max_const_dedup_ops: int = 1024,
+}
+
+/// Returns the default safe Wave L3/L4 config (`--valgrind-slab` safe, `-ffp-contract=off` strict).
+wave_l3_peep_config_default() -> WaveL3PeepConfig = WaveL3PeepConfig();
+
+/// Returns opt-in non-Valgrind slab config (ONLY for builds statically proven NOT to use `--valgrind-slab`).
+wave_l3_peep_config_non_valgrind() -> WaveL3PeepConfig = WaveL3PeepConfig(
+    valgrind_slab: false,
+    enable_slab_bump: true,
+);
+
+/// Aggregate telemetry counters returned by [optimize_wave_l3_peep_fn] and workspace wrappers.
+struct WaveL3PeepStats {
+    fns_transformed: int = 0,
+    checks_stripped: int = 0,
+    zedbi_elided: int = 0,
+    range_cmps_folded: int = 0,
+    int_rc_elided: int = 0,
+    bitmask_div_rewrites: int = 0,
+    gvn_cse_elided: int = 0,
+    copy_dse_lse_elided: int = 0,
+    rc_loop_hoisted: int = 0,
+    rc_loop_elided: int = 0,
+    cfg_rewrites: int = 0,
+    cold_traps_outlined: int = 0,
+    cold_stubs_merged: int = 0,
+    tail_blocks_merged: int = 0,
+    ret_epilogues_merged: int = 0,
+    consts_deduped: int = 0,
+    dce_insts_removed: int = 0,
+    slab_fastpaths_inlined: int = 0,
+    slab_skipped_valgrind: int = 0,
+    total_insts_saved: int = 0,
+    total_blocks_saved: int = 0,
+    fns_skipped_cryptosafe: int = 0,
+}
+
+local struct WaveL3Feat {
+    has_range_cand: bool = false,
+    has_bitmask_div: bool = false,
+    has_mem_phi: bool = false,
+    has_rc_call: bool = false,
+    has_trap_cand: bool = false,
+    has_slab_call: bool = false,
+    ret_cnt: int = 0,
+}
+
+/// Returns a zeroed [WaveL3PeepStats] record.
+wave_l3_peep_stats_zero() -> WaveL3PeepStats = WaveL3PeepStats();
+
+/// Combines two [WaveL3PeepStats] records by summing each telemetry field.
+wave_l3_peep_stats_add(a: WaveL3PeepStats, b: WaveL3PeepStats) -> WaveL3PeepStats = WaveL3PeepStats(
+    fns_transformed: a.fns_transformed + b.fns_transformed,
+    checks_stripped: a.checks_stripped + b.checks_stripped,
+    zedbi_elided: a.zedbi_elided + b.zedbi_elided,
+    range_cmps_folded: a.range_cmps_folded + b.range_cmps_folded,
+    int_rc_elided: a.int_rc_elided + b.int_rc_elided,
+    bitmask_div_rewrites: a.bitmask_div_rewrites + b.bitmask_div_rewrites,
+    gvn_cse_elided: a.gvn_cse_elided + b.gvn_cse_elided,
+    copy_dse_lse_elided: a.copy_dse_lse_elided + b.copy_dse_lse_elided,
+    rc_loop_hoisted: a.rc_loop_hoisted + b.rc_loop_hoisted,
+    rc_loop_elided: a.rc_loop_elided + b.rc_loop_elided,
+    cfg_rewrites: a.cfg_rewrites + b.cfg_rewrites,
+    cold_traps_outlined: a.cold_traps_outlined + b.cold_traps_outlined,
+    cold_stubs_merged: a.cold_stubs_merged + b.cold_stubs_merged,
+    tail_blocks_merged: a.tail_blocks_merged + b.tail_blocks_merged,
+    ret_epilogues_merged: a.ret_epilogues_merged + b.ret_epilogues_merged,
+    consts_deduped: a.consts_deduped + b.consts_deduped,
+    dce_insts_removed: a.dce_insts_removed + b.dce_insts_removed,
+    slab_fastpaths_inlined: a.slab_fastpaths_inlined + b.slab_fastpaths_inlined,
+    slab_skipped_valgrind: a.slab_skipped_valgrind + b.slab_skipped_valgrind,
+    total_insts_saved: a.total_insts_saved + b.total_insts_saved,
+    total_blocks_saved: a.total_blocks_saved + b.total_blocks_saved,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+);
+
+/// Returns total active rewrite actions recorded in [s].
+wave_l3_total_rewrites(s: WaveL3PeepStats) -> int = s.checks_stripped
+    + s.zedbi_elided
+    + s.range_cmps_folded
+    + s.int_rc_elided
+    + s.bitmask_div_rewrites
+    + s.gvn_cse_elided
+    + s.copy_dse_lse_elided
+    + s.rc_loop_hoisted
+    + s.rc_loop_elided
+    + s.cfg_rewrites
+    + s.cold_traps_outlined
+    + s.cold_stubs_merged
+    + s.tail_blocks_merged
+    + s.ret_epilogues_merged
+    + s.consts_deduped
+    + s.dce_insts_removed
+    + s.slab_fastpaths_inlined;
+
+local is_trap_ext(nm: Utf8String) -> bool = nm.starts_with("s1_trap")
+    || nm.starts_with("s1_panic")
+    || nm.starts_with("s1_oob")
+    || nm.starts_with("s1_bounds")
+    || nm.starts_with("s1_div_zero")
+    || nm.starts_with("s1_fail");
+
+local is_slab_ext(nm: Utf8String) -> bool = nm == "slab_alloc_raw"
+    || nm == "slab_alloc_raw_uninit"
+    || nm == "slab_bump_alloc"
+    || nm == "s1_box_alloc"
+    || nm == "slab_rc_drop"
+    || nm == "slab_rc_drop_raw"
+    || nm == "s1_rc_drop";
+
+local is_err_const(f: IrFunc, v: int, tags: [int]) -> bool = v >= 0
+    && v < f.ops.len
+    && gi(f.ops, v, -1) == IR[#const_i64]
+    && tags.contains(gi(f.imm, v, 0));
+
+/// Single-scan `O(N)` applicability pre-check so trivial functions skip inapplicable sub-passes in `O(1)`.
+local scan_wave_l3_feats(f: IrFunc, fc: int, exts: [Utf8String]) -> WaveL3Feat {
+    tags = if f.num_blocks >= 3 {
+        for nm in [
+            "outOfBounds",
+            "notFound",
+            "divByZero",
+            "notFinite",
+            "overflow",
+            "underflow",
+            "invalidArg",
+        ] { cold_trap_atom_tag(nm) }
+    } else { [] };
+    loop i {
+        initial .ft = WaveL3Feat();
+        while i < f.ops.len;
+        (op, im, a0) = (gi(f.ops, i, -1), gi(f.imm, i, 0), gi(f.a0, i, -1));
+        nm = if op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call] {
+            exts[a0 - fc] else #outOfBounds -> @sentinel ""
+        } else { "" };
+        is_rng = im == IR_INT_CHECKED
+            || im == IR_INT_RC_GUARD
+            || op == IR[#cmp]
+            || nm == "s1_int_dup"
+            || nm == "s1_int_drop";
+        is_bm = im == 0
+            && (op >= IR[#add] && op <= IR[#shr] || op == IR[#select])
+            && gi(f.types, i, -1) == TY[#i64];
+        is_mp = op == IR[#block_param]
+            || op == IR[#load_i64]
+            || op == IR[#store_i64]
+            || op == IR[#load_f64]
+            || op == IR[#store_f64]
+            || op >= IR[#rt_load_u8] && op <= IR[#rt_store_u64];
+        is_rc = op == IR[#call]
+            && (im == IR_RC_DUP_INLINE
+                || im == IR_RC_DROP_INLINE
+                || nm == "s1_rc_dup"
+                || nm == "s1_rc_drop"
+                || nm == "s1_int_dup"
+                || nm == "s1_int_drop");
+        is_tr = f.num_blocks >= 3
+            && (ir_is_call(op) && im == WL3_K[#cold_flag]
+                || nm != "" && is_trap_ext(nm)
+                || op == IR[#ret] && is_err_const(f, a0, tags)
+                || op == IR[#ret_word]
+                    && (is_err_const(f, a0, tags) || is_err_const(f, gi(f.a1, i, -1), tags)));
+        is_sl = op == IR[#call] && is_slab_ext(nm);
+        is_rt = op == IR[#ret] || op == IR[#ret_word];
+        ft' = ft with {
+            has_range_cand = ft.has_range_cand || is_rng,
+            has_bitmask_div = ft.has_bitmask_div || is_bm,
+            has_mem_phi = ft.has_mem_phi || is_mp,
+            has_rc_call = ft.has_rc_call || is_rc,
+            has_trap_cand = ft.has_trap_cand || is_tr,
+            has_slab_call = ft.has_slab_call || is_sl,
+            ret_cnt = ft.ret_cnt + (if is_rt then 1 else 0),
+        };
+    }.ft
+}
+
+local run_stage1_value_range(f0: IrFunc, fc: int, exts: [Utf8String], ft: WaveL3Feat) -> (
+    IrFunc,
+    WaveL3PeepStats,
+) {
+    z = wave_l3_peep_stats_zero();
+    (f1, cs) = if ft.has_range_cand {
+        (c1, s1) = optimize_checked_int_range_elide_fn(f0, fc, exts);
+        if checked_int_range_total(s1) > 0 && ir_validate(c1) is [int] { (c1, s1) } else {
+            (f0, checked_int_range_stats_zero())
+        }
+    } else { (f0, checked_int_range_stats_zero()) };
+    (f2, bm_n) = if ft.has_bitmask_div || cs.checks_stripped > 0 {
+        bnds = for b in wave_l2_infer_div_bounds(f1) { CdbBound(vreg: b.vreg, lo: b.lo, hi: b.hi) };
+        (c2, s2) = optimize_const_div_bitmask_fn(f1, bnds);
+        cnt = s2.alg_folded
+            + s2.mask_elided
+            + s2.zext_elided
+            + s2.sext_elided
+            + s2.const_bits_folded
+            + s2.div_unsigned_magic
+            + s2.div_signed_magic
+            + s2.div_pow2_folded;
+        if cnt > 0 && ir_validate(c2) is [int] then (c2, cnt) else (f1, 0)
+    } else { (f1, 0) };
+    (f3, gvn_n) = if f2.ops.len >= 4 {
+        (c3, s3) = optimize_local_cse_gvn_fn(f2);
+        gn = local_cse_gvn_total_elided(s3);
+        if gn > 0 && ir_validate(c3) is [int] then (c3, gn) else (f2, 0)
+    } else { (f2, 0) };
+    (f4, cd_n) = if ft.has_mem_phi || f3.ops.len >= 4 {
+        (c4, s4) = optimize_copy_dse_lse_fn(f3);
+        dn = s4.copies_collapsed
+            + s4.trivial_phis_collapsed
+            + s4.loads_forwarded
+            + s4.redundant_loads_elim
+            + s4.dead_stores_elim
+            + s4.self_stores_elim;
+        if dn > 0 && ir_validate(c4) is [int] then (c4, dn) else (f3, 0)
+    } else { (f3, 0) };
+    st1 = z with {
+        checks_stripped = cs.checks_stripped,
+        zedbi_elided = cs.zedbi_checks_elided,
+        range_cmps_folded = cs.range_cmps_folded,
+        int_rc_elided = cs.int_rc_elided,
+        cfg_rewrites = cs.branches_folded,
+        dce_insts_removed = cs.dead_insts_pruned,
+        bitmask_div_rewrites = bm_n,
+        gvn_cse_elided = gvn_n,
+        copy_dse_lse_elided = cd_n,
+    };
+    (f4, st1)
+}
+
+local run_stage2_rc_cfg(f0: IrFunc, fc: int, exts: [Utf8String], ft: WaveL3Feat, s0: WaveL3PeepStats) -> (
+    IrFunc,
+    WaveL3PeepStats,
+) {
+    (f1, rc_h, rc_e) = if f0.num_blocks >= 3 && ft.has_rc_call {
+        (cr, sr) = optimize_rc_loop_hoist_fn(f0, fc, exts);
+        if sr.pairs_hoisted + sr.pairs_elided > 0 && ir_validate(cr) is [int] {
+            (cr, sr.pairs_hoisted, sr.pairs_elided)
+        } else { (f0, 0, 0) }
+    } else { (f0, 0, 0) };
+    (f2, cfg_n) = if f1.num_blocks >= 2 {
+        (cc, sc) = opt_cfg_select_thread_with_stats(f1);
+        cn = sc.br_same_folded
+            + sc.jumps_threaded
+            + sc.diamonds_selected
+            + sc.blocks_elided
+            + sc.blocks_merged;
+        if cn > 0 && ir_validate(cc) is [int] then (cc, cn) else (f1, 0)
+    } else { (f1, 0) };
+    (
+        f2,
+        s0 with {
+            rc_loop_hoisted = s0.rc_loop_hoisted + rc_h,
+            rc_loop_elided = s0.rc_loop_elided + rc_e,
+            cfg_rewrites = s0.cfg_rewrites + cfg_n,
+        },
+    )
+}
+
+local run_stage3_layout_tail(
+    f0: IrFunc,
+    fc: int,
+    exts: [Utf8String],
+    ft: WaveL3Feat,
+    cfg: WaveL3PeepConfig,
+    s0: WaveL3PeepStats,
+) -> (IrFunc, WaveL3PeepStats) {
+    (f1, ct_out, ct_mrg) = if f0.num_blocks >= 3 && ft.has_trap_cand {
+        (co, cst) = outline_cold_traps_fn(f0, fc, exts);
+        if cst.fns_transformed > 0 && ir_validate(co) is [int] {
+            (co, cst.traps_outlined_from_loops, cst.stubs_tail_merged)
+        } else { (f0, 0, 0) }
+    } else { (f0, 0, 0) };
+    (f2, tm_cd, tm_tb, tm_ep) = if f1.num_blocks >= 2 {
+        tcfg = TailMergeConfig(
+            min_rets: cfg.min_ret_epilogues,
+            enable_const_dedup: f1.ops.len <= cfg.max_const_dedup_ops,
+            enable_tail_merge: true,
+            enable_epilogue_canon: true,
+        );
+        (ct, ts) = optimize_epilogue_tailmerge_fn(f1, tcfg);
+        tn = ts.consts_deduped + ts.tail_blocks_merged + ts.ret_epilogues_merged;
+        if tn > 0 && ir_validate(ct) is [int] {
+            (ct, ts.consts_deduped, ts.tail_blocks_merged, ts.ret_epilogues_merged)
+        } else { (f1, 0, 0, 0) }
+    } else { (f1, 0, 0, 0) };
+    (f3, sb_n, sb_vg) = if ft.has_slab_call {
+        if cfg.valgrind_slab || !cfg.enable_slab_bump { (f2, 0, if cfg.valgrind_slab then 1 else 0) } else {
+            scfg = SlabBumpConfig(
+                valgrind_slab: false,
+                enable_slab_bump: true,
+                enable_rc_drop_outline: true,
+                max_inline_alloc_bytes: WL3_K[#max_slab_bytes],
+            );
+            (csb, ssb) = optimize_slab_bump_fastpath_fn(f2, fc, exts, scfg);
+            sn = slab_bump_total_rewrites(ssb);
+            if sn > 0 && ir_validate(csb) is [int] then (csb, sn, 0) else (f2, 0, 0)
+        }
+    } else { (f2, 0, 0) };
+    s1 = s0 with {
+        cold_traps_outlined = s0.cold_traps_outlined + ct_out,
+        cold_stubs_merged = s0.cold_stubs_merged + ct_mrg,
+        consts_deduped = s0.consts_deduped + tm_cd,
+        tail_blocks_merged = s0.tail_blocks_merged + tm_tb,
+        ret_epilogues_merged = s0.ret_epilogues_merged + tm_ep,
+        slab_fastpaths_inlined = s0.slab_fastpaths_inlined + sb_n,
+        slab_skipped_valgrind = s0.slab_skipped_valgrind + sb_vg,
+    };
+    (f4, dce_n) = if wave_l3_total_rewrites(s1) > 0 then wave_l2_pure_dce_fn(f3) else (f3, 0);
+    (f4, s1 with { dce_insts_removed = s1.dce_insts_removed + dce_n })
+}
+
+/// Runs the Wave L3 & L4 Low-ZIR peephole pipeline on [f] under explicit [cfg], preserving `@cryptosafe`
+/// verbatim, strictly honoring `-ffp-contract=off`, `--valgrind-slab`, and Perceus aliasing, fail-closed.
+optimize_wave_l3_peep_with_config(f: IrFunc, fn_cnt: int, exts: [Utf8String], cfg: WaveL3PeepConfig) -> (
+    IrFunc,
+    WaveL3PeepStats,
+) {
+    z = wave_l3_peep_stats_zero();
+    if f.cryptosafe {
+        return (f, z with { fns_skipped_cryptosafe = 1 });
+    };
+    if f.ops.len == 0 || !(ir_validate(f) is [int]) {
+        return (f, z);
+    };
+    ft = scan_wave_l3_feats(f, fn_cnt, exts);
+    (f1, s1) = run_stage1_value_range(f, fn_cnt, exts, ft);
+    (f2, s2) = run_stage2_rc_cfg(f1, fn_cnt, exts, ft, s1);
+    (f3, s3) = run_stage3_layout_tail(f2, fn_cnt, exts, ft, cfg, s2);
+    insts_saved = if f.ops.len > f3.ops.len then f.ops.len - f3.ops.len else 0;
+    blks_saved = if f.num_blocks > f3.num_blocks then f.num_blocks - f3.num_blocks else 0;
+    raw = s3 with { total_insts_saved = insts_saved, total_blocks_saved = blks_saved };
+    did = wave_l3_total_rewrites(raw) > 0 || insts_saved > 0 || blks_saved > 0;
+    (f3, if did then raw with { fns_transformed = 1 } else raw)
+}
+
+/// Runs Wave L3 & L4 Low-ZIR peephole optimization on [f] with safe defaults (`--valgrind-slab` &
+/// `-ffp-contract=off` strictly honored).
+optimize_wave_l3_peep_fn(f: IrFunc, fn_cnt: int, exts: [Utf8String]) -> (
+    IrFunc,
+    WaveL3PeepStats,
+) = optimize_wave_l3_peep_with_config(f, fn_cnt, exts, wave_l3_peep_config_default());
+
+/// Runs [optimize_wave_l3_peep_with_config] across every `IrFunc` in workspace [irs].
+optimize_wave_l3_peep_workspace_with_config(irs: [IrFunc], exts: [Utf8String], cfg: WaveL3PeepConfig) -> (
+    [IrFunc],
+    WaveL3PeepStats,
+) {
+    fc = irs.len;
+    r = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = wave_l3_peep_stats_zero();
+        while i < fc;
+        (f1, st) = optimize_wave_l3_peep_with_config(irs[i], fc, exts, cfg);
+        (out', tot') = (out.push(f1), wave_l3_peep_stats_add(tot, st));
+    };
+    (r.out, r.tot)
+}
+
+/// Runs [optimize_wave_l3_peep_fn] across every `IrFunc` in workspace [irs] with safe defaults.
+optimize_wave_l3_peep_workspace(irs: [IrFunc], exts: [Utf8String]) -> (
+    [IrFunc],
+    WaveL3PeepStats,
+) = optimize_wave_l3_peep_workspace_with_config(irs, exts, wave_l3_peep_config_default());
