@@ -1,0 +1,488 @@
+//! Adversarial RFC-1035 DNS wire parser & TCP/UDP socket error-path fuzz suite (`PortCaps = []`).
+//!
+//! Covers:
+//! 1. Compression pointer loops (self, 2-cycle, 3-ring, label-back-ptr, hop-limit, RDATA CNAME loop) plus
+//!    valid multi-hop suffix compression negative control across `os_net_dns_wire` and `net.dns_wire`.
+//! 2. Truncated headers/labels/pointers/RRs, OOB pointers, reserved RFC-1035 label tags (`0x40`/`0x80`),
+//!    trailing bytes, and negative/OOB decode offsets.
+//! 3. `>255B` wire names (uncompressed + compression-amplified) & `>63B` labels vs exact 63B/255B bounds.
+//! 4. IPv4 `A` / IPv6 `AAAA` RDATA round-trip, RFC-5952 canonicalization, reverse DNS, malformed lengths.
+//! 5. TCP/UDP socket error paths (`net_error`, `net_deadline`, `net_registry`, TCP framing, net builtins).
+//! 6. 256-packet deterministic PRNG adversarial fuzz campaign across both DNS wire parsers.
+
+PortCaps = [];
+
+import net.dns_wire as dw;
+import net.dns_wire.{DnsMessage, DnsNameOut, DnsRecord};
+import rt_os.os_net_dns_wire as odw;
+import rt.port_io_reason.{IoErrorInfo, monotonic_deadline_after};
+import rt.port_io_retained.net_deadline.{
+    TcpSocketModel,
+    classify_deadline_io_error,
+    decode_tcp_frame_bounded,
+    decode_tcp_frame_len,
+    encode_tcp_frame,
+    remaining_deadline_ns,
+    tcp_socket_new,
+    tcp_socket_write_all,
+};
+import rt.port_io_retained.net_error.{
+    net_check_bounded_len,
+    net_check_budget,
+    net_error_to_atom,
+    net_map_io_err,
+    parse_endpoint_host_port,
+};
+import rt.port_io_retained.net_registry.{
+    net_resource_table_new,
+    net_table_close_handle,
+    net_table_drain_lifo,
+    net_table_get_tcp_listener,
+    net_table_get_tcp_stream,
+    net_table_get_udp_socket,
+    net_table_register_tcp_listener,
+    net_table_register_tcp_stream,
+    net_table_register_udp_socket,
+};
+import stage1_driver.lower_builtins_table.{lookup_net_rt_sym};
+
+local RFL_QR_RD = 0x8100;
+
+local be16(v: int) -> [int] = [bitAnd(shr(v, 8), 255), bitAnd(v, 255)];
+
+local mk_hdr(id: int, fl: int, qd: int, an: int, ns: int, ar: int) -> [int] = be16(id)
+    ++ be16(fl)
+    ++ be16(qd)
+    ++ be16(an)
+    ++ be16(ns)
+    ++ be16(ar);
+
+local to_bytes(xs: [int]) -> Bytes = if xs.len == 0 { Bytes() } else {
+    fin = loop _s {
+        initial .cur = for i in 0..<xs.len { Bytes(bitAnd(xs[i], 255)) };
+        while cur.len > 1;
+        cur' = loop i {
+            initial .nxt: [Bytes] = [];
+            while i * 2 < cur.len;
+            j = i * 2;
+            a = cur[j] else #outOfBounds -> @sentinel Bytes();
+            b = if j + 1 < cur.len { cur[j + 1] else #outOfBounds -> @sentinel Bytes() } else { Bytes() };
+            nxt*.push(if j + 1 < cur.len { a ++ b } else { a });
+        }.nxt;
+    }.cur;
+    if fin.len > 0 { fin[0] } else { Bytes() }
+};
+
+local rep_char(ch: Utf8String, n: int) -> Utf8String = loop i {
+    initial .s = "";
+    while i < n;
+    s' = s ++ ch;
+}.s;
+
+local rep_byte(b: int, n: int) -> [int] = for _i in 0..<n { b };
+
+local mk_ptr_chain(hops: int) -> [int] = mk_hdr(0x100 + hops, 0, 1, 0, 0, 0)
+    ++ loop i {
+        initial .a: [int] = [];
+        while i < hops;
+        a' = a.push(0xC0).push(12 + (i + 1) * 2);
+    }.a
+    ++ [0, 0, 1, 0, 1];
+
+local lcg(s: int) -> int = bitAnd(s * 1103515245 + 12345, 2147483647);
+
+local dw_rr(xs: [DnsRecord], i: int) -> DnsRecord = xs[i] else #outOfBounds -> @sentinel DnsRecord();
+
+local odw_rr(xs: [odw.DnsRR], i: int) -> odw.DnsRR = xs[i]
+    else #outOfBounds -> @sentinel odw.DnsRR(name: "", rtype: 0, rclass: 0, ttl: 0, rdata: #raw([]));
+
+/// T1: Compression pointer loops (self, 2-cycle, 3-ring, label-cycle, hop-limit, RDATA) + valid control.
+local test_t1_compression_pointer_loops() -> int {
+    p_self = mk_hdr(1, 0, 1, 0, 0, 0) ++ [0xC0, 12, 0, 1, 0, 1];
+    p_2cyc = mk_hdr(2, 0, 1, 0, 0, 0) ++ [0xC0, 14, 0xC0, 12, 0, 1, 0, 1];
+    p_3rng = mk_hdr(3, 0, 1, 0, 0, 0) ++ [0xC0, 14, 0xC0, 16, 0xC0, 12, 0, 1, 0, 1];
+    p_lblc = mk_hdr(4, 0, 1, 0, 0, 0) ++ [1, 97, 0xC0, 12, 0, 1, 0, 1];
+    p_hop18 = mk_ptr_chain(18);
+    p_hop66 = mk_ptr_chain(66);
+    // CNAME RR at off 12: owner=[1,'a',0] (3B), type=5, class=1, ttl=60, rdlen=2, rdata=[0xC0, 25].
+    p_rdata_loop = mk_hdr(5, RFL_QR_RD, 0, 1, 0, 0) ++ [1, 97, 0, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xC0, 25];
+    // Valid multi-hop compression negative control: q="api.zedpl.dev" at 12, a1="sub.api.zedpl.dev".
+    p_valid = mk_hdr(6, RFL_QR_RD, 1, 1, 0, 0)
+        ++ [3, 97, 112, 105, 5, 122, 101, 100, 112, 108, 3, 100, 101, 118, 0, 0, 1, 0, 1]
+        ++ [3, 115, 117, 98, 0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34];
+    odw_loops = odw.dns_decode_packet(p_self) is #err(#pointerLoop)
+        && odw.dns_decode_packet(p_2cyc) is #err(#pointerLoop)
+        && odw.dns_decode_packet(p_3rng) is #err(#pointerLoop)
+        && odw.dns_decode_packet(p_lblc) is #err(#pointerLoop)
+        && odw.dns_decode_packet(p_hop18) is #err(#pointerLoop)
+        && odw.dns_decode_packet(p_rdata_loop) is #err(#pointerLoop);
+    dw_loops = dw.dns_decode_message(to_bytes(p_self)) is #compressionLoop
+        && dw.dns_decode_message(to_bytes(p_2cyc)) is #compressionLoop
+        && dw.dns_decode_message(to_bytes(p_3rng)) is #compressionLoop
+        && dw.dns_decode_message(to_bytes(p_lblc)) is #compressionLoop
+        && dw.dns_decode_message(to_bytes(p_hop66)) is #compressionLoop;
+    b_rdl = to_bytes(p_rdata_loop);
+    dw_rd_loop = match dw.dns_decode_message(b_rdl) {
+        (m is DnsMessage) -> m.answers.len == 1
+            && dw.dns_parse_rdata(b_rdl, dw_rr(m.answers, 0)) is #compressionLoop,
+        _ -> false,
+    };
+    odw_ok = match odw.dns_decode_packet(p_valid) {
+        #ok(p) -> p.answers.len == 1 && odw_rr(p.answers, 0).name == "sub.api.zedpl.dev",
+        _ -> false,
+    };
+    dw_ok = match dw.dns_decode_message(to_bytes(p_valid)) {
+        (m is DnsMessage) -> m.answers.len == 1 && dw_rr(m.answers, 0).name == "sub.api.zedpl.dev",
+        _ -> false,
+    };
+    if odw_loops && dw_loops && dw_rd_loop && odw_ok && dw_ok { 0 } else { 10 }
+}
+
+/// T2: Truncated headers/labels/pointers/RRs, reserved RFC-1035 tags, trailing bytes, OOB offsets.
+local test_t2_truncated_labels_and_bad_tags() -> int {
+    p_trunc_lbl = mk_hdr(10, 0, 1, 0, 0, 0) ++ [10, 97, 98];
+    p_trunc_ptr = mk_hdr(11, 0, 1, 0, 0, 0) ++ [0xC0];
+    p_oob_ptr = mk_hdr(12, 0, 1, 0, 0, 0) ++ [0xC0, 250, 0, 1, 0, 1];
+    p_tag_01 = mk_hdr(13, 0, 1, 0, 0, 0) ++ [0x40, 1, 97, 0, 0, 1, 0, 1];
+    p_tag_10 = mk_hdr(14, 0, 1, 0, 0, 0) ++ [0x80, 1, 97, 0, 0, 1, 0, 1];
+    p_trunc_q = mk_hdr(15, 0, 1, 0, 0, 0) ++ [1, 97, 0, 0, 1];
+    p_trunc_rrh = mk_hdr(16, RFL_QR_RD, 0, 1, 0, 0) ++ [1, 97, 0, 0, 1, 0, 1, 0, 0];
+    p_trunc_rd = mk_hdr(17, RFL_QR_RD, 0, 1, 0, 0) ++ [1, 97, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 20, 1, 2];
+    p_trail = mk_hdr(18, 0, 1, 0, 0, 0) ++ [1, 97, 0, 0, 1, 0, 1, 0xFF];
+    odw_ok = odw.dns_decode_header([]) is #err(#truncated)
+        && odw.dns_decode_header(rep_byte(0, 11)) is #err(#truncated)
+        && odw.dns_decode_packet(p_trunc_lbl) is #err(#truncated)
+        && odw.dns_decode_packet(p_trunc_ptr) is #err(#truncated)
+        && odw.dns_decode_packet(p_oob_ptr) is #err(#badPointer)
+        && odw.dns_decode_packet(p_tag_01) is #err(#badPointer)
+        && odw.dns_decode_packet(p_tag_10) is #err(#badPointer)
+        && odw.dns_decode_packet(p_trunc_q) is #err(#truncated)
+        && odw.dns_decode_packet(p_trunc_rrh) is #err(#truncated)
+        && odw.dns_decode_packet(p_trunc_rd) is #err(#truncated)
+        && odw.dns_decode_name(p_trail, -1) is #err(#truncated)
+        && odw.dns_decode_name(p_trail, p_trail.len) is #err(#truncated);
+    dw_ok = dw.dns_decode_header(Bytes()) is #truncated
+        && dw.dns_decode_header(to_bytes(rep_byte(0, 11))) is #truncated
+        && dw.dns_decode_message(to_bytes(p_trunc_lbl)) is #truncated
+        && dw.dns_decode_message(to_bytes(p_trunc_ptr)) is #truncated
+        && dw.dns_decode_message(to_bytes(p_oob_ptr)) is #truncated
+        && dw.dns_decode_message(to_bytes(p_tag_01)) is #invalidLabel
+        && dw.dns_decode_message(to_bytes(p_tag_10)) is #invalidLabel
+        && dw.dns_decode_message(to_bytes(p_trunc_q)) is #truncated
+        && dw.dns_decode_message(to_bytes(p_trunc_rrh)) is #truncated
+        && dw.dns_decode_message(to_bytes(p_trunc_rd)) is #truncated
+        && dw.dns_decode_message(to_bytes(p_trail)) is #trailingBytes
+        && dw.dns_decode_name(to_bytes(p_trail), -1) is #truncated
+        && dw.dns_decode_name(to_bytes(p_trail), p_trail.len + 5) is #truncated;
+    if odw_ok && dw_ok { 0 } else { 20 }
+}
+
+/// T3: >255B wire names (uncompressed + compression-amplified) & >63B labels vs exact 63B/255B bounds.
+local test_t3_gt255b_names_and_label_bounds() -> int {
+    l63 = rep_char("a", 63);
+    l64 = rep_char("z", 64);
+    // 63 + 1 + 63 + 1 + 63 + 1 + 61 = 253 chars -> 255 wire bytes (exact RFC-1035 max).
+    n253 = l63 ++ "." ++ l63 ++ "." ++ l63 ++ "." ++ rep_char("b", 61);
+    // 254 chars -> 256 wire bytes (>255B, must fail closed).
+    n254 = l63 ++ "." ++ l63 ++ "." ++ l63 ++ "." ++ rep_char("b", 62);
+    // Uncompressed 5x60B wire name (306 wire bytes).
+    lbl60 = [60] ++ rep_byte(97, 60);
+    w_uncomp = mk_hdr(20, 0, 1, 0, 0, 0) ++ lbl60 ++ lbl60 ++ lbl60 ++ lbl60 ++ lbl60 ++ [0, 0, 1, 0, 1];
+    // Compression-amplified >255B name: 5 chained 60B labels via acyclic backward pointers (306B wire).
+    a0 = [60] ++ rep_byte(97, 60) ++ [0];
+    a1 = [60] ++ rep_byte(98, 60) ++ [0xC0, 12];
+    a2 = [60] ++ rep_byte(99, 60) ++ [0xC0, 74];
+    a3 = [60] ++ rep_byte(100, 60) ++ [0xC0, 137];
+    a4 = [60] ++ rep_byte(101, 60) ++ [0xC0, 200];
+    w_amp = rep_byte(0, 12) ++ a0 ++ a1 ++ a2 ++ a3 ++ a4;
+    odw_enc_ok = match odw.dns_encode_name(n253) {
+        #ok(bs) -> bs.len == 255
+            && match odw.dns_decode_name(bs, 0) { #ok((nm, nxt)) -> nm == n253 && nxt == 255, _ -> false },
+        _ -> false,
+    };
+    dw_enc_ok = match dw.dns_encode_name(n253) {
+        (bs is Bytes) -> bs.len == 255
+            && match dw.dns_decode_name(bs, 0) {
+                (o is DnsNameOut) -> o.name == n253 && o.next_off == 255,
+                _ -> false,
+            },
+        _ -> false,
+    };
+    odw_rej = odw.dns_encode_name(l64) is #err(#labelTooLong)
+        && odw.dns_encode_name(n254) is #err(#nameTooLong)
+        && odw.dns_encode_name("a..b") is #err(#invalidName)
+        && odw.dns_encode_name(".a") is #err(#invalidName)
+        && odw.dns_decode_packet(w_uncomp) is #err(#nameTooLong)
+        && odw.dns_decode_name(w_amp, 263) is #err(#nameTooLong);
+    dw_rej = dw.dns_encode_name(l64) is #invalidLabel
+        && dw.dns_encode_name(n254) is #invalidName
+        && dw.dns_encode_name("a..b") is #invalidLabel
+        && dw.dns_encode_name(".a") is #invalidLabel
+        && dw.dns_decode_message(to_bytes(w_uncomp)) is #invalidName
+        && dw.dns_decode_name(to_bytes(w_amp), 263) is #invalidName;
+    if odw_enc_ok && dw_enc_ok && odw_rej && dw_rej { 0 } else { 30 }
+}
+
+/// T4: IPv4 A / IPv6 AAAA RDATA round-trip, RFC-5952 canonicalization, reverse DNS, & malformed controls.
+local test_t4_ipv4_ipv6_aaaa_records() -> int {
+    v6_doc = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    v6_lo = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    resp = mk_hdr(0x4444, RFL_QR_RD, 1, 3, 0, 0)
+        ++ [3, 119, 119, 119, 5, 122, 101, 100, 112, 108, 3, 100, 101, 118, 0, 0, 28, 0, 1]
+        ++ [0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34]
+        ++ [0xC0, 12, 0, 28, 0, 1, 0, 0, 0, 120, 0, 16]
+        ++ v6_doc
+        ++ [0xC0, 12, 0, 28, 0, 1, 0, 0, 0, 30, 0, 16]
+        ++ v6_lo;
+    odw_ok = match odw.dns_decode_packet(resp) {
+        #ok(p) -> p.answers.len == 3
+            && match odw_rr(p.answers, 0).rdata { #a(b) -> b == [93, 184, 216, 34], _ -> false }
+            && match odw_rr(p.answers, 1).rdata {
+                #aaaa(b) -> odw.dns_format_ipv6(b) is #ok("2001:db8::1"),
+                _ -> false,
+            }
+            && match odw_rr(p.answers, 2).rdata {
+                #aaaa(b) -> odw.dns_format_ipv6(b) is #ok("::1"),
+                _ -> false,
+            },
+        _ -> false,
+    };
+    bresp = to_bytes(resp);
+    dw_ok = match dw.dns_decode_message(bresp) {
+        (m is DnsMessage) -> m.answers.len == 3
+            && dw.dns_parse_rdata(bresp, dw_rr(m.answers, 0)) is #rrA("93.184.216.34")
+            && dw.dns_parse_rdata(bresp, dw_rr(m.answers, 1)) is #rrAaaa("2001:db8::1")
+            && dw.dns_parse_rdata(bresp, dw_rr(m.answers, 2)) is #rrAaaa("::1"),
+        _ -> false,
+    };
+    canon_ok = odw.dns_canonical_ip("2001:0db8:0000:0000:0000:0000:0000:0001") is #ok("2001:db8::1")
+        && odw.dns_canonical_ip("2001:0:0:1:0:0:0:1") is #ok("2001:0:0:1::1")
+        && odw.dns_canonical_ip("0:0:0:0:0:0:0:0") is #ok("::")
+        && odw.dns_canonical_ip("::ffff:192.0.2.128") is #ok("::ffff:192.0.2.128")
+        && odw.dns_reverse_name("1.2.3.4") is #ok("4.3.2.1.in-addr.arpa")
+        && odw.dns_reverse_name("::1") is #ok(
+            "1.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa",
+        )
+        && odw.dns_parse_host_port("[2001:db8::1]:53") is #ok(_)
+        && odw.dns_parse_host_port("[::1:53") is #err(#invalidHostPort);
+    bad_a3 = mk_hdr(41, RFL_QR_RD, 0, 1, 0, 0) ++ [1, 97, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 3, 1, 2, 3];
+    bad_a5 = mk_hdr(42, RFL_QR_RD, 0, 1, 0, 0) ++ [1, 97, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 5, 1, 2, 3, 4, 5];
+    bad_aaaa4 = mk_hdr(43, RFL_QR_RD, 0, 1, 0, 0) ++ [1, 97, 0, 0, 28, 0, 1, 0, 0, 0, 1, 0, 4, 1, 2, 3, 4];
+    bad_aaaa15 = mk_hdr(44, RFL_QR_RD, 0, 1, 0, 0)
+        ++ [1, 97, 0, 0, 28, 0, 1, 0, 0, 0, 1, 0, 15]
+        ++ rep_byte(1, 15);
+    rr_a3 = DnsRecord(rtype: 1, rdata: to_bytes([1, 2, 3]));
+    rr_aaaa4 = DnsRecord(rtype: 28, rdata: to_bytes([1, 2, 3, 4]));
+    neg_ok = odw.dns_decode_packet(bad_a3) is #err(#formatError)
+        && odw.dns_decode_packet(bad_a5) is #err(#formatError)
+        && odw.dns_decode_packet(bad_aaaa4) is #err(#formatError)
+        && odw.dns_decode_packet(bad_aaaa15) is #err(#formatError)
+        && dw.dns_parse_rdata(Bytes(), rr_a3) is #invalidRdata
+        && dw.dns_parse_rdata(Bytes(), rr_aaaa4) is #invalidRdata
+        && odw.dns_parse_ipv4("01.2.3.4") is #err(#invalidIp)
+        && odw.dns_parse_ipv4("256.0.0.1") is #err(#invalidIp)
+        && odw.dns_parse_ipv6("2001::1::2") is #err(#invalidIp)
+        && odw.dns_parse_ipv6("2001:::1") is #err(#invalidIp)
+        && odw.dns_parse_ipv6("1:2:3:4:5:6:7:8:9") is #err(#invalidIp);
+    if odw_ok && dw_ok && canon_ok && neg_ok { 0 } else { 40 }
+}
+
+/// T5: TCP/UDP socket error paths (`net_error`, `net_deadline`, `net_registry`, TCP framing, net builtins).
+local test_t5_tcp_udp_socket_error_paths() -> int {
+    dl = monotonic_deadline_after(1000, 500);
+    e_intr = IoErrorInfo(raw_os_error: #none, kind: #interrupted);
+    e_wb = IoErrorInfo(raw_os_error: #none, kind: #wouldBlock);
+    e_pipe = IoErrorInfo(raw_os_error: #none, kind: #brokenPipe);
+    e_ref = IoErrorInfo(raw_os_error: #none, kind: #connectionRefused);
+    mapped_ref = net_map_io_err("tcp_connect", "127.0.0.1:53", e_ref, "refused");
+    err_ok = net_check_budget(128, 64) is #ok
+        && net_check_budget(64, 128) is #netBudgetExceeded(128, 64)
+        && net_check_bounded_len(1000, 513, 512) is #netBudgetExceeded(513, 512)
+        && mapped_ref is #netIo(_, _, #refused, _)
+        && net_error_to_atom(#netTimeout("udp_recv", "127.0.0.1:53")).payload == 10
+        && parse_endpoint_host_port("127.0.0.1:53") is ("127.0.0.1", 53)
+        && parse_endpoint_host_port("[::1]:53") is ("::1", 53)
+        && parse_endpoint_host_port("127.0.0.1:65536") is #invalid
+        && parse_endpoint_host_port(":53") is #invalid;
+    dl_ok = remaining_deadline_ns(1200, dl, "tcp_read", "127.0.0.1:53") is 300
+        && remaining_deadline_ns(1600, dl, "tcp_read", "127.0.0.1:53") is #netTimeout(_, _)
+        && classify_deadline_io_error(1200, dl, "tcp_read", "127.0.0.1:53", e_intr, "eintr") is #retry
+        && classify_deadline_io_error(1600, dl, "tcp_read", "127.0.0.1:53", e_intr, "eintr") is #timeout
+        && classify_deadline_io_error(1200, dl, "udp_recv", "127.0.0.1:53", e_wb, "wb") is #timeout
+        && classify_deadline_io_error(1200, dl, "tcp_write", "127.0.0.1:53", e_pipe, "pipe") is #fatal(_);
+    fr_ok = match encode_tcp_frame([1, 2, 3, 4]) {
+        (#netPermissionDenied(_, _)
+        | #netIo(_, _, _, _)
+        | #netTimeout(_, _)
+        | #netBudgetExceeded(_, _)
+        | #netClosedHandle(_)
+        | #netResource(_)) -> false,
+        bs -> decode_tcp_frame_len(bs, 0) is 4
+            && decode_tcp_frame_len([0, 0, 1], 0) is #truncated
+            && match decode_tcp_frame_bounded(bs, 0, 16, 64, "127.0.0.1:53") {
+                (pl, nx) -> pl == [1, 2, 3, 4] && nx == 8,
+                _ -> false,
+            }
+            && decode_tcp_frame_bounded(bs, 0, 2, 64, "127.0.0.1:53") is #netBudgetExceeded(4, 2)
+            && decode_tcp_frame_bounded([0, 0, 0, 10, 1, 2], 0, 64, 64, "127.0.0.1:53") is #netIo(
+                _,
+                _,
+                #lost,
+                _,
+            ),
+    };
+    s_open = tcp_socket_new("127.0.0.1:40000", "127.0.0.1:53");
+    s_wr = tcp_socket_write_all(s_open, [9, 8, 7]);
+    (t0, h_tcp) = net_table_register_tcp_stream(net_resource_table_new(), s_open);
+    (t1, h_lst) = net_table_register_tcp_listener(t0, "127.0.0.1:5353");
+    (t2, h_udp) = net_table_register_udp_socket(t1, "0.0.0.0:5353");
+    reg_ok = s_wr is TcpSocketModel
+        && tcp_socket_write_all(s_open with { shutdown_write = true }, [1]) is #netIo(_, _, #lost, _)
+        && net_table_get_tcp_stream(t2, h_udp) is #netClosedHandle(_)
+        && net_table_get_udp_socket(t2, h_tcp) is #netClosedHandle(_)
+        && {
+            t3 = net_table_close_handle(t2, h_lst);
+            t3b = net_table_close_handle(t3, h_lst);
+            (t4, drained) = net_table_drain_lifo(t3b);
+            net_table_get_tcp_listener(t3, h_lst) is #netClosedHandle(_)
+                && t3b.closed_count == t3.closed_count
+                && t4.open_count == 0
+                && drained == [h_udp.slot, h_tcp.slot]
+        };
+    dns_tcp_ok = odw.dns_tcp_unframe([0]) is #err(#truncated)
+        && odw.dns_tcp_unframe([0, 10, 1, 2, 3]) is #err(#truncated)
+        && match odw.dns_tcp_frame([1, 2, 3]) {
+            #ok(f) -> match odw.dns_tcp_unframe(f ++ [7, 8]) {
+                #ok((bd, rs)) -> bd == [1, 2, 3] && rs == [7, 8],
+                _ -> false,
+            },
+            _ -> false,
+        };
+    abi_ok = lookup_net_rt_sym("netTcpConnect") == "s1_net_tcp_connect"
+        && lookup_net_rt_sym("netUdpBind") == "s1_net_udp_bind"
+        && lookup_net_rt_sym("netUdpRecvFrom") == "s1_net_udp_recv_from"
+        && lookup_net_rt_sym("netPoll") == "s1_net_poll"
+        && lookup_net_rt_sym("netClose") == "s1_net_close"
+        && lookup_net_rt_sym("netNoSuchOp") == "";
+    if !err_ok { 51 } else if !dl_ok { 52 } else if !fr_ok { 53 } else if !reg_ok { 54 } else if !dns_tcp_ok {
+        55
+    } else if !abi_ok { 56 } else { 0 }
+}
+
+local gen_adv_dns_pkt(seed0: int, idx: int) -> ([int], int) {
+    s1 = lcg(seed0 + idx * 37);
+    mode = bitAnd(idx, 3);
+    if mode == 0 {
+        n = 14 + bitAnd(s1, 63);
+        st = loop j {
+            initial .sd = s1;
+            initial .bs = mk_hdr(idx, 0, 1 + bitAnd(s1, 3), bitAnd(shr(s1, 4), 3), 0, 0);
+            while bs.len < n;
+            sd' = lcg(sd);
+            r = bitAnd(shr(sd', 16), 255);
+            b = if bitAnd(j, 1) == 0 {
+                if bitAnd(r, 3) == 0 then 0xC0 else if bitAnd(r, 3) == 1 then 0xC1 else 0x80
+            } else { bitAnd(r, 31) };
+            bs' = bs.push(b);
+        };
+        (st.bs, st.sd)
+    } else if mode == 1 {
+        n = 16 + bitAnd(s1, 127);
+        st = loop j {
+            initial .sd = s1;
+            initial .bs = mk_hdr(idx, RFL_QR_RD, 1, 1, 0, 0);
+            while bs.len < n;
+            sd' = lcg(sd);
+            r = bitAnd(shr(sd', 16), 255);
+            b = if bitAnd(j, 7) == 0 { 60 + bitAnd(r, 7) } else if bitAnd(j, 15) == 3 { 0x40 } else { r };
+            bs' = bs.push(b);
+        };
+        (st.bs, st.sd)
+    } else if mode == 2 {
+        base = mk_hdr(idx, RFL_QR_RD, 1, 2, 0, 0)
+            ++ [1, 97, 3, 100, 101, 118, 0, 0, 1, 0, 1]
+            ++ [0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]
+            ++ [0xC0, 12, 0, 28, 0, 1, 0, 0, 0, 60, 0, 16, 0x20, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+        sd2 = lcg(s1);
+        cut = bitAnd(sd2, 63);
+        lim = if cut < base.len then cut else base.len;
+        pos = if lim > 0 then (bitAnd(shr(sd2, 8), 255) mod lim else #divByZero -> 0) else 0;
+        val = if bitAnd(idx, 4) == 0 then 0xC0 else bitAnd(shr(sd2, 16), 255);
+        out = for k in 0..<lim { if k == pos then val else (base[k] else #outOfBounds -> @sentinel 0) };
+        (out, sd2)
+    } else {
+        n = bitAnd(s1, 95);
+        st = loop _j {
+            initial .sd = s1;
+            initial .bs: [int] = [];
+            while bs.len < n;
+            sd' = lcg(sd);
+            bs' = bs.push(bitAnd(shr(sd', 16), 255));
+        };
+        (st.bs, st.sd)
+    }
+}
+
+/// T6: 256-packet deterministic adversarial PRNG fuzz campaign across both DNS wire parsers.
+local test_t6_adversarial_prng_fuzz_256() -> int {
+    st = loop i {
+        initial .sd = 0x5EED233;
+        initial .odw_ok = 0;
+        initial .odw_err = 0;
+        initial .odw_loop = 0;
+        initial .odw_trunc = 0;
+        initial .dw_ok = 0;
+        initial .dw_err = 0;
+        initial .dw_loop = 0;
+        initial .dw_trunc = 0;
+        while i < 256;
+        (pkt, sd1) = gen_adv_dns_pkt(sd, i);
+        bpkt = to_bytes(pkt);
+        _oh = odw.dns_decode_header(pkt);
+        _on0 = odw.dns_decode_name(pkt, -1);
+        _on1 = odw.dns_decode_name(pkt, if pkt.len > 12 then 12 else 0);
+        _on2 = odw.dns_decode_name(pkt, pkt.len);
+        _ou = odw.dns_tcp_unframe(pkt);
+        _dh = dw.dns_decode_header(bpkt);
+        _dn0 = dw.dns_decode_name(bpkt, -1);
+        _dn1 = dw.dns_decode_name(bpkt, if bpkt.len > 12 then 12 else 0);
+        (oo, oe, ol, ot) = match odw.dns_decode_packet(pkt) {
+            #ok(_) -> (1, 0, 0, 0),
+            #err(#pointerLoop) -> (0, 1, 1, 0),
+            #err(#truncated) -> (0, 1, 0, 1),
+            #err(_) -> (0, 1, 0, 0),
+        };
+        (do_, de, dl_, dt) = match dw.dns_decode_message(bpkt) {
+            #compressionLoop -> (0, 1, 1, 0),
+            #truncated -> (0, 1, 0, 1),
+            (#invalidLabel | #invalidName | #invalidRdata | #trailingBytes) -> (0, 1, 0, 0),
+            m -> {
+                _rr = if m.answers.len > 0 { dw.dns_parse_rdata(bpkt, dw_rr(m.answers, 0)) } else {
+                    #invalidRdata
+                };
+                (1, 0, 0, 0)
+            },
+        };
+        (sd', odw_ok', odw_err') = (sd1, odw_ok + oo, odw_err + oe);
+        (odw_loop', odw_trunc') = (odw_loop + ol, odw_trunc + ot);
+        (dw_ok', dw_err', dw_loop', dw_trunc') = (dw_ok + do_, dw_err + de, dw_loop + dl_, dw_trunc + dt);
+    };
+    ok = st.odw_ok + st.odw_err == 256
+        && st.dw_ok + st.dw_err == 256
+        && st.odw_loop > 0
+        && st.dw_loop > 0
+        && st.odw_trunc > 0
+        && st.dw_trunc > 0
+        && st.odw_err > 150
+        && st.dw_err > 150;
+    if ok { 0 } else { 60 }
+}
+
+main() -> int {
+    r1 = test_t1_compression_pointer_loops();
+    r2 = if r1 != 0 { r1 } else { test_t2_truncated_labels_and_bad_tags() };
+    r3 = if r2 != 0 { r2 } else { test_t3_gt255b_names_and_label_bounds() };
+    r4 = if r3 != 0 { r3 } else { test_t4_ipv4_ipv6_aaaa_records() };
+    r5 = if r4 != 0 { r4 } else { test_t5_tcp_udp_socket_error_paths() };
+    if r5 != 0 { r5 } else { test_t6_adversarial_prng_fuzz_256() }
+}

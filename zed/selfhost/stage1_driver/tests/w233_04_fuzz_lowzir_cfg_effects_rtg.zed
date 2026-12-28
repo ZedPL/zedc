@@ -1,0 +1,483 @@
+//! Adversarial Low-ZIR CFG jump-threading, epilogue tail-merge, and diamond-to-select fuzz suite (`w233_04`,
+//! `PortCaps = []`, 100% pure Zed).
+//!
+//! Proves via deterministic PRNG fuzzing, RED->GREEN pairs, and exhaustive negative controls:
+//! 1. Jump-threading, degenerate `br_if`, dead-block elision, and self-loop preservation.
+//! 2. Pure `i64`/`f64` diamond -> `IR_SELECT` with secret-taint propagation and idempotence.
+//! 3. Traps, memory, calls, atomics, syscalls, `wipe`, checked-int, and `word_ptr` block `IR_SELECT`.
+//! 4. Epilogue tail-merge & const-pool dedup controls + bidirectional pass composition.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_RC_DROP_INLINE};
+import opt.lowzir_peep.cfg_select_thread.{
+    CFG_PEEP_K,
+    classify_diamond_reject,
+    is_pure_select_arm_op,
+    opt_cfg_select_thread,
+    opt_cfg_select_thread_with_stats,
+};
+import opt.lowzir_peep.epilogue_tailmerge.{
+    dedup_const_pool_fn,
+    merge_identical_tail_blocks_fn,
+    optimize_epilogue_tailmerge_fn,
+    optimize_epilogue_tailmerge_workspace,
+    tail_merge_bytes_saved,
+    tail_merge_config_default,
+};
+
+local F_K = {
+    #f64_one -> 4607182418800017408,
+    #f64_two -> 4611686018427387904,
+    #f64_nan_a -> 9221120237041090561,
+    #f64_nan_b -> 9221120237041090562,
+    #big_2p40 -> 1099511627776,
+    #err_oob -> -101,
+    #err_div -> -102,
+};
+
+local rem_pos(a: int, m: int) -> int = a mod m else #divByZero -> 0;
+
+local div_pos(a: int, m: int) -> int = a div m else #divByZero -> 0;
+
+local lcg_next(s: int) -> int = rem_pos(s * 1103515245 + 12345, 2147483647);
+
+local ir_ok(f: IrFunc) -> bool = ir_validate(f) is [int];
+
+local count_op(f: IrFunc, target: int) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    c' = if gi(f.ops, i, -1) == target then c + 1 else c;
+}.c;
+
+local has_secret_op(f: IrFunc, target: int) -> bool = loop i {
+    initial .hit = false;
+    while i < f.ops.len && !hit;
+    hit' = gi(f.ops, i, -1) == target && gi(f.secret, i, 0) != 0;
+}.hit;
+
+local mk_fn(
+    cs: bool,
+    bs: [int],
+    bl: [int],
+    ops: [int],
+    tys: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    sec: [int],
+    ca: [int],
+    pd: [int],
+    ps: [int],
+) -> IrFunc = IrFunc(
+    cryptosafe: cs,
+    host_features: 0,
+    num_blocks: bs.len,
+    block_start: bs,
+    block_len: bl,
+    ops:,
+    types: tys,
+    a0:,
+    a1:,
+    a2:,
+    imm:,
+    secret: sec,
+    call_args: ca,
+    phi_dsts: pd,
+    phi_srcs: ps,
+);
+
+/// Builds a 4-block diamond with 1 op in true arm (idx 4) and 1 op in false arm (idx 6).
+local mk_diam1(cs: bool, ty: int, op_t: int, op_f: int, c_s: int, t_s: int, f_s: int, k_imm: int) -> IrFunc {
+    c_op = if ty == TY[#f64] then IR[#const_f64] else IR[#const_i64];
+    (pm, jm) = (IR[#param], IR[#jmp]);
+    ops = [pm, pm, c_op, IR[#br_if], op_t, jm, op_f, jm, IR[#block_param], IR[#ret]];
+    tys = [TY[#i64], ty, ty, TY[#i64], ty, TY[#i64], ty, TY[#i64], ty, ty];
+    mk_fn(
+        cs,
+        [0, 4, 6, 8],
+        [4, 2, 2, 2],
+        ops,
+        tys,
+        [0, 1, 0, 0, 1, 3, 1, 3, 0, 8],
+        [0, 0, 0, 1, 2, 0, 2, 1, 0, 0],
+        [0, 0, 0, 2, 0, 1, 0, 1, 0, 0],
+        [0, 0, k_imm, 0, 0, 0, 0, 0, 0, 0],
+        [c_s, 0, 0, 0, t_s, 0, f_s, 0, 0, 0],
+        [],
+        [8, 8],
+        [4, 6],
+    )
+}
+
+/// Builds a 4-block i64 diamond placing an adversarial op in slot 0 or slot 1 of true or false arm.
+local mk_adv_diam(
+    in_f: bool,
+    sl1: bool,
+    op: int,
+    im: int,
+    x0: int,
+    x1: int,
+    x2: int,
+    ca: [int],
+    use_r: bool,
+) -> IrFunc {
+    (a_ops, a_a0, a_im, a_a2) = if sl1 {
+        ([IR[#add], op, IR[#jmp]], [1, x0, 3], [0, im, 0], [0, x2, 1])
+    } else { ([op, IR[#jmp]], [x0, 3], [im, 0], [x2, 1]) };
+    (a_a1_0, a_a1_1) = if sl1 then ([2, x1, 0], [2, x1, 1]) else ([x1, 0], [x1, 1]);
+    (t_ops, t_a0, t_a1, t_a2, t_im, t_phi) = if !in_f {
+        (a_ops, a_a0, a_a1_0, a_a2, a_im, if use_r then 4 + (if sl1 then 1 else 0) else if sl1 then 4 else 2)
+    } else { ([IR[#add], IR[#jmp]], [1, 3], [2, 0], [0, 1], [0, 0], 4) };
+    f_st = 4 + t_ops.len;
+    (f_ops, f_a0, f_a1, f_a2, f_im, f_phi) = if in_f {
+        (
+            a_ops,
+            a_a0,
+            a_a1_1,
+            a_a2,
+            a_im,
+            if use_r then f_st + (if sl1 then 1 else 0) else if sl1 then f_st else 2,
+        )
+    } else { ([IR[#sub], IR[#jmp]], [1, 3], [2, 1], [0, 1], [0, 0], f_st) };
+    j_st = f_st + f_ops.len;
+    ops = [IR[#param], IR[#param], IR[#const_i64], IR[#br_if]]
+        ++ t_ops
+        ++ f_ops
+        ++ [IR[#block_param], IR[#ret]];
+    mk_fn(
+        false,
+        [0, 4, f_st, j_st],
+        [4, t_ops.len, f_ops.len, 2],
+        ops,
+        fill_ints(ops.len, TY[#i64]),
+        [0, 1, 0, 0] ++ t_a0 ++ f_a0 ++ [0, j_st],
+        [0, 0, 0, 1] ++ t_a1 ++ f_a1 ++ [0, 0],
+        [0, 0, 0, 2] ++ t_a2 ++ f_a2 ++ [0, 0],
+        [0, 0, 7, 0] ++ t_im ++ f_im ++ [0, 0],
+        fill_ints(ops.len, 0),
+        ca,
+        [j_st, j_st],
+        [t_phi, f_phi],
+    )
+}
+
+local push_tramps(bs: [int], bl: [int], ops: [int], a0: [int], base_b: int, n: int, tgt: int) -> (
+    [int],
+    [int],
+    [int],
+    [int],
+) {
+    r = loop i {
+        initial .bs = bs;
+        initial .bl = bl;
+        initial .ops = ops;
+        initial .a0 = a0;
+        while i < n;
+        nxt = if i + 1 < n then base_b + i + 1 else tgt;
+        (bs', bl', ops', a0') = (bs.push(ops.len), bl.push(1), ops.push(IR[#jmp]), a0.push(nxt));
+    };
+    (r.bs, r.bl, r.ops, r.a0)
+}
+
+local mk_tramp_cfg(n_t: int, n_f: int, same: bool, n_dead: int) -> IrFunc {
+    tgt_t = 1 + n_t + n_f;
+    tgt_f = if same then tgt_t else tgt_t + 1;
+    (t_e, f_e) = (if n_t > 0 then 1 else tgt_t, if n_f > 0 then 1 + n_t else tgt_f);
+    (bs1, bl1, ops1, a0_1) = push_tramps([0], [2], [IR[#param], IR[#br_if]], [0, 0], 1, n_t, tgt_t);
+    (bs2, bl2, ops2, a0_2) = push_tramps(bs1, bl1, ops1, a0_1, 1 + n_t, n_f, tgt_f);
+    rr = loop k {
+        initial .bs = bs2;
+        initial .bl = bl2;
+        initial .ops = ops2;
+        initial .a0 = a0_2;
+        while k < (if same then 1 else 2) + n_dead;
+        idx = ops.len;
+        (bs', bl', ops', a0') = (bs.push(idx), bl.push(2), ops ++ [IR[#const_i64], IR[#ret]], a0 ++ [0, idx]);
+    };
+    z = fill_ints(rr.ops.len, 0);
+    a1 = [0, t_e] ++ fill_ints(rr.ops.len - 2, 0);
+    a2 = [0, f_e] ++ fill_ints(rr.ops.len - 2, 0);
+    mk_fn(false, rr.bs, rr.bl, rr.ops, fill_ints(rr.ops.len, TY[#i64]), rr.a0, a1, a2, z, z, [], [], [])
+}
+
+/// Fuzz Suite 1: 64-case jump-threading, degenerate `br_if`, dead-block elision, plus self-loop control.
+local test_fuzz_jump_threading() -> int {
+    r = loop iter {
+        initial .seed = 1337;
+        initial .ok = true;
+        while iter < 64 && ok;
+        s1 = lcg_next(seed);
+        s2 = lcg_next(s1);
+        s3 = lcg_next(s2);
+        (n_t, n_f, same, n_dead) = (
+            rem_pos(s1, 5),
+            rem_pos(s2, 5),
+            rem_pos(div_pos(s3, 2), 2) == 0,
+            rem_pos(s3, 3),
+        );
+        f = mk_tramp_cfg(n_t, n_f, same, n_dead);
+        (out, st) = opt_cfg_select_thread_with_stats(f);
+        (out2, st2) = opt_cfg_select_thread_with_stats(out);
+        exp_nb = if same then 1 else 3;
+        step_ok = (n_dead > 0 || ir_ok(f))
+            && ir_ok(out)
+            && ir_ok(out2)
+            && out.num_blocks == exp_nb
+            && count_op(out, IR[#jmp]) == 0
+            && st2.rounds == 0
+            && out2.ops.len == out.ops.len
+            && (!same || st.br_same_folded >= 1 && count_op(out, IR[#br_if]) == 0);
+        (seed', ok') = (s3, ok && step_ok);
+    };
+    f_self = mk_fn(
+        false,
+        [0, 2, 3],
+        [2, 1, 2],
+        [IR[#param], IR[#br_if], IR[#jmp], IR[#const_i64], IR[#ret]],
+        fill_ints(5, TY[#i64]),
+        [0, 0, 1, 0, 3],
+        [0, 1, 0, 0, 0],
+        [0, 2, 0, 0, 0],
+        [0, 0, 0, 5, 0],
+        fill_ints(5, 0),
+        [],
+        [],
+        [],
+    );
+    (o_self, _) = opt_cfg_select_thread_with_stats(f_self);
+    if !r.ok { 11 } else if !ir_ok(f_self) || !ir_ok(o_self) || o_self.num_blocks != 3 { 12 } else { 0 }
+}
+
+/// Fuzz Suite 2: 64-case pure `i64`/`f64` diamond -> `IR_SELECT`, taint propagation, and idempotence.
+local test_fuzz_pure_diamonds() -> int {
+    i_ops = [IR[#add], IR[#sub], IR[#mul], IR[#and], IR[#or], IR[#xor], IR[#shl], IR[#sar], IR[#shr]];
+    f_ops = [IR[#fadd], IR[#fsub], IR[#fmul]];
+    r = loop iter {
+        initial .seed = 4242;
+        initial .ok = true;
+        while iter < 64 && ok;
+        s1 = lcg_next(seed);
+        s2 = lcg_next(s1);
+        s3 = lcg_next(s2);
+        is_f64 = rem_pos(s1, 3) == 0;
+        ty = if is_f64 then TY[#f64] else TY[#i64];
+        op_t = if is_f64 then gi(f_ops, rem_pos(s1, f_ops.len), IR[#fadd]) else gi(
+            i_ops,
+            rem_pos(s1, i_ops.len),
+            IR[#add],
+        );
+        op_f = if is_f64 then gi(f_ops, rem_pos(s2, f_ops.len), IR[#fsub]) else gi(
+            i_ops,
+            rem_pos(s2, i_ops.len),
+            IR[#sub],
+        );
+        (c_s, t_s, f_s) = (rem_pos(s3, 2), rem_pos(div_pos(s3, 2), 2), rem_pos(div_pos(s3, 4), 2));
+        k_imm = if is_f64 then F_K[#f64_one] else rem_pos(s2, 97) + 1;
+        f = mk_diam1(false, ty, op_t, op_f, c_s, t_s, f_s, k_imm);
+        (out, st) = opt_cfg_select_thread_with_stats(f);
+        (out2, st2) = opt_cfg_select_thread_with_stats(out);
+        step_ok = ir_ok(f)
+            && ir_ok(out)
+            && ir_ok(out2)
+            && classify_diamond_reject(f, 0) == CFG_PEEP_K[#ok]
+            && st.diamonds_selected == 1
+            && out.num_blocks == 1
+            && count_op(out, IR[#select]) == 1
+            && count_op(out, IR[#br_if]) == 0
+            && (!is_f64 || count_op(out, IR[#f64_to_bits]) == 2 && count_op(out, IR[#f64_from_bits]) == 1)
+            && (c_s + t_s + f_s == 0 || has_secret_op(out, IR[#select]))
+            && st2.rounds == 0
+            && out2.ops.len == out.ops.len;
+        (seed', ok') = (s3, ok && step_ok);
+    };
+    if r.ok then 0 else 20
+}
+
+local check_adv_blocked(f: IrFunc, exp_rej: int) -> bool {
+    rej = classify_diamond_reject(f, 0);
+    (out, st) = opt_cfg_select_thread_with_stats(f);
+    ir_ok(f)
+        && ir_ok(out)
+        && rej == exp_rej
+        && st.diamonds_selected == 0
+        && count_op(out, IR[#select]) == 0
+        && count_op(out, IR[#br_if]) == 1
+}
+
+/// Fuzz Suite 3: Exhaustive traps, memory, calls, atomics, syscalls, wipe, checked-int, and `word_ptr`
+/// negative controls across both arms & both slots, plus RED->GREEN pair.
+local test_fuzz_traps_effects_block_select() -> int {
+    traps = [
+        IR[#div],
+        IR[#mod],
+        IR[#load_i64],
+        IR[#rt_load_u8],
+        IR[#rt_load_u64],
+        IR[#rt_atomic_fetch_add],
+        IR[#rt_rdtsc],
+        IR[#rt_stack_alloca],
+    ];
+    r1 = loop i {
+        initial .ok = true;
+        while i < traps.len * 4 && ok;
+        op = gi(traps, div_pos(i, 4), IR[#div]);
+        (in_f, sl1) = (rem_pos(div_pos(i, 2), 2) == 1, rem_pos(i, 2) == 1);
+        a0 = if op == IR[#rt_rdtsc] then 0 else 1;
+        a1 = if op == IR[#div] || op == IR[#mod] || op == IR[#rt_atomic_fetch_add] then 2 else 0;
+        im = if op == IR[#rt_stack_alloca] then 16 else 0;
+        f = mk_adv_diam(in_f, sl1, op, im, a0, a1, 0, [], true);
+        ok' = ok
+            && !is_pure_select_arm_op(op, TY[#i64], im)
+            && check_adv_blocked(f, CFG_PEEP_K[#rej_side_effect]);
+    };
+    (se, ci) = (CFG_PEEP_K[#rej_side_effect], CFG_PEEP_K[#rej_checked_int]);
+    (o_grn, s_grn) = opt_cfg_select_thread_with_stats(
+        mk_diam1(false, TY[#i64], IR[#add], IR[#sub], 0, 0, 0, 7),
+    );
+    ok2 = check_adv_blocked(mk_adv_diam(false, true, IR[#store_i64], 0, 1, 2, 0, [], false), se)
+        && check_adv_blocked(mk_adv_diam(true, false, IR[#rt_store_u64], 0, 1, 2, 0, [], false), se)
+        && check_adv_blocked(mk_adv_diam(false, true, IR[#call], 0, 0, 0, 1, [1], true), se)
+        && check_adv_blocked(mk_adv_diam(true, true, IR[#wipe], 0, 1, 0, 0, [], false), se)
+        && check_adv_blocked(mk_adv_diam(false, false, IR[#rt_syscall6], 0, 0, 0, 1, [1], true), se)
+        && check_adv_blocked(mk_adv_diam(false, true, IR[#add], 1, 1, 2, 0, [], true), ci)
+        && check_adv_blocked(mk_adv_diam(true, false, IR[#mul], 1, 1, 2, 0, [], true), ci)
+        && check_adv_blocked(mk_diam1(false, TY[#f64], IR[#fdiv], IR[#fsub], 0, 0, 0, F_K[#f64_two]), se)
+        && check_adv_blocked(mk_diam1(false, TY[#f64], IR[#fadd], IR[#fsqrt], 0, 0, 0, F_K[#f64_two]), se)
+        && !is_pure_select_arm_op(IR[#add], TY[#word_ptr], 0)
+        && !is_pure_select_arm_op(IR[#f2i], TY[#i64], 0)
+        && check_adv_blocked(mk_diam1(false, TY[#i64], IR[#div], IR[#sub], 0, 0, 0, 7), se)
+        && s_grn.diamonds_selected == 1
+        && count_op(o_grn, IR[#select]) == 1;
+    if !r1.ok { 31 } else if !ok2 { 32 } else { 0 }
+}
+
+local mk_tail_fn(cs: bool, with_wipe: bool, diff_err: bool, err_base: int) -> IrFunc {
+    e2 = if diff_err then err_base - 1 else err_base;
+    om = if with_wipe then IR[#wipe] else IR[#call];
+    ca = if with_wipe then [] else [1, 1, 1];
+    (c0, c1, c2, c3, im) = if with_wipe then (1, 0, 0, 0, 0) else (0, 1, 2, 1, IR_RC_DROP_INLINE);
+    (pm, bi, ci, rt) = (IR[#param], IR[#br_if], IR[#const_i64], IR[#ret]);
+    ops = [pm, pm, bi, bi, om, ci, rt, om, ci, rt, bi, om, ci, rt, rt];
+    mk_fn(
+        cs,
+        [0, 3, 4, 7, 10, 11, 14],
+        [3, 1, 3, 3, 1, 3, 1],
+        ops,
+        fill_ints(15, TY[#i64]),
+        [0, 1, 0, 1, c0, 0, 5, c0, 0, 8, 0, c0, 0, 12, 1],
+        [0, 0, 1, 2, 0, 0, 0, c1, 0, 0, 5, c2, 0, 0, 0],
+        [0, 0, 3, 4, c3, 0, 0, c3, 0, 0, 6, c3, 0, 0, 0],
+        [0, 0, 0, 0, im, err_base, 0, im, err_base, 0, 0, im, e2, 0, 0],
+        fill_ints(15, 0),
+        ca,
+        [],
+        [],
+    )
+}
+
+/// Fuzz Suite 4: Epilogue tail-merge & const-pool dedup fuzzing + `IR_WIPE`, `@cryptosafe`, IEEE-754, and
+/// `#secret` negative controls.
+local test_fuzz_epilogue_tailmerge() -> int {
+    cfg = tail_merge_config_default();
+    r = loop iter {
+        initial .seed = 9001;
+        initial .ok = true;
+        while iter < 32 && ok;
+        s1 = lcg_next(seed);
+        ec = F_K[#err_oob] - rem_pos(s1, 50);
+        fg = mk_tail_fn(false, false, false, ec);
+        fc = mk_tail_fn(true, false, false, ec);
+        (og, sg) = optimize_epilogue_tailmerge_fn(fg, cfg);
+        (ow, sw) = merge_identical_tail_blocks_fn(mk_tail_fn(false, true, false, ec));
+        (od, sd) = merge_identical_tail_blocks_fn(mk_tail_fn(false, false, true, ec));
+        (oc, sc) = optimize_epilogue_tailmerge_fn(fc, cfg);
+        (_, ws) = optimize_epilogue_tailmerge_workspace([fg, fc], cfg);
+        step_ok = ir_ok(fg)
+            && ir_ok(og)
+            && sg.tail_blocks_merged == 2
+            && tail_merge_bytes_saved(sg) > 0
+            && ir_ok(ow)
+            && sw == 0
+            && ir_ok(od)
+            && sd == 1
+            && ir_ok(oc)
+            && sc.fns_skipped_cryptosafe == 1
+            && oc.ops.len == fc.ops.len
+            && ws.tail_blocks_merged == 2
+            && ws.fns_skipped_cryptosafe == 1;
+        (seed', ok') = (s1, ok && step_ok);
+    };
+    z7 = fill_ints(7, 0);
+    (cf, ci) = (IR[#const_f64], IR[#const_i64]);
+    f_ieee = mk_fn(
+        false,
+        [0],
+        [7],
+        [cf, cf, cf, cf, ci, ci, IR[#ret]],
+        [TY[#f64], TY[#f64], TY[#f64], TY[#f64], TY[#i64], TY[#i64], TY[#i64]],
+        [0, 0, 0, 0, 0, 0, 5],
+        z7,
+        z7,
+        [0, -9223372036854775807 - 1, F_K[#f64_nan_a], F_K[#f64_nan_b], F_K[#big_2p40], F_K[#big_2p40], 0],
+        [0, 0, 0, 0, 0, 1, 0],
+        [],
+        [],
+        [],
+    );
+    (o_ieee, c_ieee) = dedup_const_pool_fn(f_ieee);
+    if !r.ok { 41 } else if !ir_ok(o_ieee) || c_ieee != 0 || o_ieee.ops.len != 7 { 42 } else { 0 }
+}
+
+/// Fuzz Suite 5: Composition fuzzing (`cfg_select_thread` <-> `epilogue_tailmerge`) across both pass orders.
+local test_fuzz_combined_pipeline() -> int {
+    cfg = tail_merge_config_default();
+    r = loop iter {
+        initial .seed = 7777;
+        initial .ok = true;
+        while iter < 32 && ok;
+        s1 = lcg_next(seed);
+        mode = rem_pos(s1, 3);
+        f = if mode == 0 {
+            mk_diam1(false, TY[#i64], IR[#add], IR[#xor], 0, 0, 0, rem_pos(s1, 31) + 1)
+        } else if mode == 1 {
+            mk_diam1(false, TY[#i64], IR[#div], IR[#sub], 0, 0, 0, rem_pos(s1, 31) + 1)
+        } else { mk_tail_fn(false, false, false, F_K[#err_div] - rem_pos(s1, 19)) };
+        a1 = opt_cfg_select_thread(f);
+        (a2, _) = optimize_epilogue_tailmerge_fn(a1, cfg);
+        a3 = opt_cfg_select_thread(a2);
+        (b1, _) = optimize_epilogue_tailmerge_fn(f, cfg);
+        b2 = opt_cfg_select_thread(b1);
+        (b3, _) = optimize_epilogue_tailmerge_fn(b2, cfg);
+        eff_ok = mode != 1 || count_op(a3, IR[#select]) == 0 && count_op(b3, IR[#select]) == 0;
+        sel_ok = mode != 0 || count_op(a3, IR[#select]) == 1 && count_op(b3, IR[#select]) == 1;
+        step_ok = ir_ok(a1)
+            && ir_ok(a2)
+            && ir_ok(a3)
+            && ir_ok(b1)
+            && ir_ok(b2)
+            && ir_ok(b3)
+            && eff_ok
+            && sel_ok;
+        (seed', ok') = (s1, ok && step_ok);
+    };
+    if r.ok then 0 else 50
+}
+
+main() -> int {
+    r1 = test_fuzz_jump_threading();
+    if r1 != 0 { r1 } else {
+        r2 = test_fuzz_pure_diamonds();
+        if r2 != 0 { r2 } else {
+            r3 = test_fuzz_traps_effects_block_select();
+            if r3 != 0 { r3 } else {
+                r4 = test_fuzz_epilogue_tailmerge();
+                if r4 != 0 { r4 } else { test_fuzz_combined_pipeline() }
+            }
+        }
+    }
+}

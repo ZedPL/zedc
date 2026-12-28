@@ -1,0 +1,492 @@
+//! Wave 232 (`w232_25_fw_http_server_mn_socket_rtg`) pure-Zed `libzed-framework::http_arena_server`
+//! integration & RTG suite (`PortCaps = []`, 0 C shims, 0 Python, 0 leaks):
+//! 1. Live loopback TCP sockets + HTTP/1.1 parsing & endpoint dispatch (`http_arena`).
+//! 2. Live TCP malformed-HTTP, path-traversal, bad-ID, DoS header-limit, and invalid-UTF-8 negatives.
+//! 3. M:N park-on-block (`s1_gap_sched_park`, `s1_gap_sched_reactor`, `lower_park_yield`) over live epoll TCP
+//!    sockets + cancel-while-parked + `#nonBlocking` zero-IR elision.
+//! 4. Static & live runtime taint boundaries (`static_taint_pure_ext`, `@sanitizer`) on untrusted HTTP.
+//! 5. Multi-epoch Perceus RC & Valgrind-slab zero-leak churn (`s1_verify_live_zero() == 1`).
+
+PortCaps = [];
+
+import ir.{IR_CALL};
+import ir_validate.{ir_validate};
+import net.http_arena.{arena_handle_http1};
+import net.http_arena_endpoints.{ArenaDb, arena_db_new, arena_router, arena_static_files};
+import net.http_types.{HttpLimits, http_str_bytes};
+import net.router.{Router, StaticEntry};
+import rt_exports_s1_gap.s1_gap_net as g_net;
+import rt_exports_s1_gap.s1_gap_net_aux as g_aux;
+import rt_exports_s1_gap.s1_gap_sched_park as sp;
+import rt_exports_s1_gap.s1_gap_sched_reactor as sr;
+import stage1_driver.ir_build.{irb_emit_ret_checked, irb_finish, irb_new, irb_param};
+import stage1_driver.lower_frames.{ext_pool_new};
+import stage1_driver.lower_park_yield as lpy;
+import stage1_driver.parse_decl.{parse_stage1_module};
+import stage1_driver.static_taint_pure_ext.{check_unit_taint_pure_s11_s23};
+
+local type Str = Utf8String;
+
+local SYS_READ = 0;
+
+local SYS_WRITE = 1;
+
+local IO_PAGE = 16384;
+
+local struct HttpEnv { lfd: int, port: int, ok: bool, router: Router, files: [StaticEntry], db: ArenaDb }
+
+@foreign("c", "__rt_load_u8")
+local rt_ld8: (addr: int) -> int;
+
+@foreign("c", "__rt_store_u8")
+local rt_st8: (addr: int, val: int) -> int;
+
+@foreign("c", "__rt_syscall6")
+local rt_sys6: (nr: int, a0: int, a1: int, a2: int, a3: int, a4: int, a5: int) -> int;
+
+@foreign("c", "s1_heap_alloc")
+local st_heap_alloc: (nbytes: int) -> int;
+
+@foreign("c", "s1_verify_live_zero")
+local st_verify_live_zero: () -> int;
+
+@foreign("c", "s1_heap_live_objects")
+local st_heap_live_objects: () -> int;
+
+@foreign("c", "slab_total_allocs")
+local st_slab_allocs: () -> int;
+
+@foreign("c", "slab_total_frees")
+local st_slab_frees: () -> int;
+
+local check_slab_clean() -> bool = st_verify_live_zero() == 1
+    && st_heap_live_objects() == 0
+    && st_slab_allocs() == st_slab_frees();
+
+/// Sends all bytes of [bs] over live TCP socket [fd] using a page-aligned mmap scratch buffer.
+local tcp_send_bytes(fd: int, bs: [int]) -> int {
+    n = bs.len;
+    if fd < 0 || n <= 0 || n > IO_PAGE { -1 } else {
+        buf = g_aux.gn_mmap_buf(IO_PAGE);
+        if buf == 0 { -1 } else {
+            _w = loop i {
+                initial .k = 0;
+                while i < n;
+                _s = rt_st8(buf + i, bs[i] else #outOfBounds -> 0);
+                k' = k + 1;
+            }.k;
+            sent = loop step {
+                initial .off = 0;
+                while off >= 0 && off < n && step < 64;
+                _p = g_net.s1_net_poll(fd, 4, 1500);
+                r = rt_sys6(SYS_WRITE, fd, buf + off, n - off, 0, 0, 0);
+                if r > 0 {
+                    off' = off + r;
+                } else if r != -11 && r != -4 {
+                    off' = -1;
+                };
+            }.off;
+            _u = g_aux.gn_munmap_buf(buf, IO_PAGE);
+            sent
+        }
+    }
+}
+
+/// Receives up to [max_n] bytes from live TCP socket [fd] after polling for readability.
+local tcp_recv_bytes(fd: int, max_n: int, read_eof: bool) -> ([int], bool) {
+    cap = if max_n > IO_PAGE { IO_PAGE } else { max_n };
+    buf = g_aux.gn_mmap_buf(IO_PAGE);
+    if fd < 0 || buf == 0 {
+        _u = if buf != 0 { g_aux.gn_munmap_buf(buf, IO_PAGE) } else { 0 };
+        ([], false)
+    } else {
+        res = loop step {
+            initial .got = 0;
+            initial .done = false;
+            initial .ok = true;
+            while !done && got < cap && step < 64;
+            w_pl = g_net.s1_net_poll(fd, 1, 1500);
+            if w_pl.tag != 0 || bitAnd(w_pl.val, 1) == 0 {
+                (done', ok') = (true, got > 0);
+            } else {
+                r = rt_sys6(SYS_READ, fd, buf + got, cap - got, 0, 0, 0);
+                if r > 0 {
+                    got' = got + r;
+                    if !read_eof {
+                        done' = true;
+                    };
+                } else if r == 0 {
+                    done' = true;
+                } else if r != -11 && r != -4 {
+                    (done', ok') = (true, false);
+                };
+            };
+        };
+        out = loop i {
+            initial .bs: [int] = [];
+            while i < res.got;
+            bs' = bs.push(rt_ld8(buf + i));
+        }.bs;
+        _u = g_aux.gn_munmap_buf(buf, IO_PAGE);
+        (out, res.ok && res.got > 0)
+    }
+}
+
+local bytes_has_sub(hay: [int], needle: Str) -> bool {
+    nl = needle.byte_len;
+    if nl == 0 { true } else if nl > hay.len { false } else {
+        loop i {
+            initial .found = false;
+            while i < hay.len - nl + 1 && !found;
+            found' = loop j {
+                initial .eq = true;
+                while j < nl && eq;
+                eq' = (hay[i + j] else #outOfBounds -> -1) == (needle.byte_at(j) else #outOfBounds -> -2);
+            }.eq;
+        }.found
+    }
+}
+
+local str_has_sub(hay: Str, needle: Str) -> bool = bytes_has_sub(http_str_bytes(hay), needle);
+
+local req_get(path: Str) -> Str = "GET " ++ path ++ " HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+
+local open_http_env(db_n: int) -> HttpEnv {
+    lfd = sr.s1_reactor_tcp_listen_loopback();
+    port = sr.s1_reactor_sock_port(lfd);
+    HttpEnv(
+        lfd:,
+        port:,
+        ok: lfd >= 0 && port > 0,
+        router: arena_router(),
+        files: arena_static_files(),
+        db: arena_db_new(db_n),
+    )
+}
+
+local close_http_env(env: HttpEnv) -> int = sr.s1_reactor_close_fd(env.lfd);
+
+/// Executes one live TCP loopback HTTP/1.1 exchange of raw bytes [req_bs] via `arena_handle_http1`.
+local live_http_exchange_bytes(env: HttpEnv, req_bs: [int], lim: HttpLimits) -> ([int], bool) {
+    cfd = sr.s1_reactor_tcp_connect_loopback(env.port);
+    _o1 = g_net.s1_net_set_nodelay(cfd, 1);
+    sfd = loop step {
+        initial .fd = -11;
+        while fd < 0 && step < 128;
+        fd' = sr.s1_reactor_tcp_accept_nb(env.lfd);
+    }.fd;
+    sent = tcp_send_bytes(cfd, req_bs);
+    (rx_bs, rx_ok) = tcp_recv_bytes(sfd, 8192, false);
+    resp_bs = if rx_ok { arena_handle_http1(env.router, env.files, env.db, rx_bs, lim) } else { [] };
+    tx = tcp_send_bytes(sfd, resp_bs);
+    _sh = g_net.s1_net_tcp_shutdown(sfd, 1);
+    (out_bs, crx_ok) = tcp_recv_bytes(cfd, 16384, true);
+    _c1 = sr.s1_reactor_close_fd(sfd) + sr.s1_reactor_close_fd(cfd);
+    (out_bs, cfd >= 0 && sfd >= 0 && sent == req_bs.len && rx_ok && tx == resp_bs.len && crx_ok)
+}
+
+local live_http_exchange(env: HttpEnv, req_s: Str, lim: HttpLimits) -> (
+    [int],
+    bool,
+) = live_http_exchange_bytes(env, http_str_bytes(req_s), lim);
+
+local ex_ok(env: HttpEnv, req_s: Str, lim: HttpLimits, s1: Str, s2: Str) -> bool {
+    (b, k) = live_http_exchange(env, req_s, lim);
+    k && bytes_has_sub(b, s1) && bytes_has_sub(b, s2)
+}
+
+/// Suite 1: Live loopback TCP HTTP/1.1 endpoints (`/baseline11`, `/json`, `/db/:id`, `/static/*`, pipeline).
+local suite1_live_tcp_http_endpoints() -> int {
+    env = open_http_env(32);
+    lim = HttpLimits();
+    pipe = "GET /baseline11?a=3&b=4 HTTP/1.1\r\nHost: x\r\nConnection: keep-alive\r\n\r\n"
+        ++ req_get("/json");
+    r = if !env.ok { 101 } else if !ex_ok(env, req_get("/baseline11?a=17&b=25"), lim, "200 OK", "sum=42") {
+        102
+    } else if !ex_ok(env, req_get("/json"), lim, "200 OK", "Hello, World!") { 103 } else if !ex_ok(
+        env,
+        req_get("/db/7"),
+        lim,
+        "200 OK",
+        "\"id\":7",
+    ) { 104 } else if !ex_ok(env, req_get("/static/index.html"), lim, "200 OK", "Zed HttpArena") {
+        105
+    } else if !ex_ok(env, pipe, lim, "sum=7", "Hello, World!") { 106 } else { 0 };
+    _cl = close_http_env(env);
+    r
+}
+
+/// Suite 2: Live TCP negative controls (path traversal, bad DB ID, 404, malformed wire, 431, invalid UTF-8).
+local suite2_live_tcp_http_negatives() -> int {
+    env = open_http_env(16);
+    lim = HttpLimits();
+    (bt, kt) = live_http_exchange(env, req_get("/static/../../etc/passwd"), lim);
+    hdr_req = "GET /json HTTP/1.1\r\nHost: x\r\nX-A: 1\r\nX-B: 2\r\n\r\n";
+    (bu, ku) = live_http_exchange_bytes(env, [255, 254, 0, 66, 13, 10, 13, 10], lim);
+    r = if !kt || bytes_has_sub(bt, "200 OK") { 201 } else if !ex_ok(
+        env,
+        req_get("/db/not_an_int"),
+        lim,
+        "400 Bad Request",
+        "bad db id",
+    ) { 202 } else if !ex_ok(env, req_get("/nope"), lim, "404 Not Found", "") { 203 } else if !ex_ok(
+        env,
+        "GARBAGE_NO_CRLF_AT_ALL",
+        lim,
+        "400 Bad Request",
+        "",
+    ) { 204 } else if !ex_ok(env, hdr_req, HttpLimits(max_headers: 1), "431", "") { 205 } else if !ku
+        || !bytes_has_sub(bu, "400 Bad Request") { 206 } else { 0 };
+    _cl = close_http_env(env);
+    r
+}
+
+local open_loopback_pairs(lfd: int, port: int, n: int) -> ([int], [int], bool) {
+    res = loop i {
+        initial .cfds: [int] = [];
+        initial .sfds: [int] = [];
+        initial .ok = true;
+        while i < n && ok;
+        cfd = sr.s1_reactor_tcp_connect_loopback(port);
+        sfd = loop step {
+            initial .fd = -11;
+            while fd < 0 && step < 128;
+            fd' = sr.s1_reactor_tcp_accept_nb(lfd);
+        }.fd;
+        if cfd < 0 || sfd < 0 {
+            _c0 = sr.s1_reactor_close_fd(cfd) + sr.s1_reactor_close_fd(sfd);
+            ok' = false;
+        } else {
+            (cfds', sfds') = (cfds.push(cfd), sfds.push(sfd));
+        };
+    };
+    (res.cfds, res.sfds, res.ok)
+}
+
+local close_fd_pairs(cfds: [int], sfds: [int]) -> int = loop i {
+    initial .c = 0;
+    while i < cfds.len;
+    _c0 = sr.s1_reactor_close_fd(cfds[i] else #outOfBounds -> -1)
+        + sr.s1_reactor_close_fd(sfds[i] else #outOfBounds -> -1);
+    c' = c + 1;
+}.c;
+
+/// Checks `lower_park_yield` IR emission on `#blocking` `#portIo` vs zero-IR elision on `#nonBlocking`.
+local check_park_yield_ir_gate() -> bool {
+    p_io = lpy.plan_park_point(#blocking, #blocking, #portIo);
+    p_pure = lpy.plan_park_point(#nonBlocking, #blocking, #portIo);
+    (b1, v_sh) = irb_param(irb_new(false), 0, 0);
+    (b2, v_tid) = irb_param(b1, 1, 0);
+    (b3, v_fd) = irb_param(b2, 2, 0);
+    (b_nb, ex_nb, rv_nb) = lpy.emit_park_yield_ir(b3, ext_pool_new(), 1, p_pure, v_sh, v_tid, v_fd);
+    (b4, ex1, rv) = lpy.emit_park_yield_ir(b_nb, ex_nb, 1, p_io, v_sh, v_tid, v_fd);
+    f_io = irb_finish(irb_emit_ret_checked(b4, rv, []));
+    calls = loop i {
+        initial .c = 0;
+        while i < f_io.ops.len;
+        c' = if (f_io.ops[i] else #outOfBounds -> -1) == IR_CALL { c + 1 } else { c };
+    }.c;
+    st = lpy.lower_fn_park_stats(#blocking, [#blocking, #nonBlocking], [#portIo, #portIo]);
+    ok1 = p_io.emit_park && p_io.wait_kind == lpy.PARK_WAIT_PORT_FD && p_io.sym_name == "s1_sched_park";
+    ok2 = !p_pure.emit_park && rv_nb == -1 && b_nb.ops.len == b3.ops.len && ex_nb.names.len == 0;
+    ok3 = calls == 1 && ex1.names.len == 1 && ir_validate(f_io) is [int];
+    ok1 && ok2 && ok3 && st.park_sites_emitted == 1 && st.nonblocking_elided == 1
+}
+
+/// Dispatches live HTTP/1.1 over an already-connected socket pair after M:N epoll wake.
+local mn_sock_http_ok(
+    sh: int,
+    i: int,
+    cfd: int,
+    sfd: int,
+    r: Router,
+    fs: [StaticEntry],
+    db: ArenaDb,
+) -> bool {
+    req_bs = http_str_bytes(req_get("/json"));
+    sent = tcp_send_bytes(cfd, req_bs);
+    (rx_bs, rx_ok) = tcp_recv_bytes(sfd, 4096, false);
+    resp_bs = if rx_ok { arena_handle_http1(r, fs, db, rx_bs, HttpLimits()) } else { [] };
+    tx = tcp_send_bytes(sfd, resp_bs);
+    (cr_bs, cr_ok) = tcp_recv_bytes(cfd, 4096, false);
+    ok1 = sp.s1_sched_task_info(sh, i, 0) == sp.TASK_DONE && sp.s1_sched_task_info(sh, i, 1) == 7000 + i * 11;
+    ok2 = sent == req_bs.len && rx_ok && tx == resp_bs.len && cr_ok;
+    ok1 && ok2 && bytes_has_sub(cr_bs, "200 OK") && bytes_has_sub(cr_bs, "Hello, World!")
+}
+
+/// Suite 3: M:N park-on-block live epoll TCP sockets + cancel-while-parked + HTTP dispatch + IR gate.
+local suite3_mn_park_on_block_live_http() -> int {
+    sh = sp.s1_sched_create(2);
+    lfd = sr.s1_reactor_tcp_listen_loopback();
+    port = sr.s1_reactor_sock_port(lfd);
+    if sh == 0 || lfd < 0 || port <= 0 {
+        _cl = sr.s1_reactor_close_fd(lfd) + sp.s1_sched_destroy(sh);
+        301
+    } else {
+        (cfds, sfds, pok) = open_loopback_pairs(lfd, port, 6);
+        (r, fs, db) = (arena_router(), arena_static_files(), arena_db_new(16));
+        res = if !pok { 302 } else {
+            _si = loop i {
+                initial .c = 0;
+                while i < 6;
+                fd = sfds[i] else #outOfBounds -> -1;
+                _t = sp.s1_sched_spawn(sh, sp.KIND_FD_READ, fd, i, st_heap_alloc(48));
+                c' = c + 1;
+            }.c;
+            _sc = loop i {
+                initial .c = 0;
+                while i < 12;
+                _t = sp.s1_sched_spawn(sh, sp.KIND_COMPUTE, 0, i, st_heap_alloc(48));
+                c' = c + 1;
+            }.c;
+            _r0 = sp.s1_sched_step_carriers(sh, 128, 0);
+            rh = sp.s1_sched_stat(sh, 6);
+            parked_ok = sp.s1_sched_stat(sh, 0) == 12 && sr.s1_reactor_stat(rh, 1) == 6;
+            c_ok = sp.s1_sched_cancel(sh, 1) == 1
+                && sp.s1_sched_cancel(sh, 4) == 1
+                && sr.s1_reactor_stat(rh, 1) == 4
+                && sp.s1_sched_park(0, 0, sp.WAIT_NONE, 0) == -1
+                && sp.s1_sched_cancel(sh, 999) == 0;
+            _snd = loop i {
+                initial .c = 0;
+                while i < 6;
+                if i != 1 && i != 4 {
+                    _w = sr.s1_reactor_try_send_u64(cfds[i] else #outOfBounds -> -1, 7000 + i * 11);
+                };
+                c' = c + 1;
+            }.c;
+            _dr = loop step {
+                initial .c = 0;
+                while sp.s1_sched_stat(sh, 0) < 16 && step < 16;
+                _p = sp.s1_sched_poll_events(sh, 0, 200);
+                _r = sp.s1_sched_step_carriers(sh, 64, 0);
+                c' = c + 1;
+            }.c;
+            http_ok = loop i {
+                initial .ok = true;
+                while i < 6 && ok;
+                cfd = cfds[i] else #outOfBounds -> -1;
+                sfd = sfds[i] else #outOfBounds -> -1;
+                ok' = if i == 1 || i == 4 { sp.s1_sched_task_info(sh, i, 0) == sp.TASK_CANCELLED } else {
+                    mn_sock_http_ok(sh, i, cfd, sfd, r, fs, db)
+                };
+            }.ok;
+            if !parked_ok { 303 } else if !c_ok { 304 } else if !http_ok {
+                305
+            } else if !check_park_yield_ir_gate() { 306 } else { 0 }
+        };
+        _cl = close_fd_pairs(cfds, sfds) + sr.s1_reactor_close_fd(lfd) + sp.s1_sched_destroy(sh);
+        res
+    }
+}
+
+/// Runs stage1 static taint checks on [src], returning `""` on pass or the diagnostic string.
+local chk_taint(src: Str) -> Str = match parse_stage1_module(src) {
+    #err(e) -> "PARSE:" ++ e.msg,
+    (it, arena, decls) -> match check_unit_taint_pure_s11_s23(arena, it, decls) {
+        #ok -> "",
+        #err(e) -> e.msg,
+    },
+};
+
+@sanitizer
+san_http_digits(raw: Str with taint(#untrusted)) -> Str with taint(#clean) {
+    joined = loop i {
+        initial .out: [Str] = [];
+        while i < raw.byte_len;
+        b = raw.byte_at(i) else #outOfBounds -> @sentinel 0;
+        if b >= 48 && b <= 57 {
+            out' = out.push(raw.slice(i, i + 1));
+        };
+    }.out.concat("");
+    if joined.byte_len == 0 { "1" } else { joined }
+}
+
+@sanitizer
+san_http_hdr_val(raw: Str with taint(#untrusted)) -> Str with taint(#clean) = loop i {
+    initial .out: [Str] = [];
+    while i < raw.byte_len;
+    b = raw.byte_at(i) else #outOfBounds -> @sentinel 0;
+    if b >= 32 && b <= 126 && b != 59 {
+        out' = out.push(raw.slice(i, i + 1));
+    };
+}.out.concat("");
+
+local build_clean_db_req(id_c: Str with taint(#clean), hdr_c: Str with taint(#clean)) -> Str = "GET /db/"
+    ++ id_c
+    ++ " HTTP/1.1\r\nHost: x\r\nX-Req: "
+    ++ hdr_c
+    ++ "\r\nConnection: close\r\n\r\n";
+
+local mk_untrusted_http(idx: int) -> Str with taint(#untrusted) = if idx == 0 { "7' OR 1=1--" } else if idx
+    == 1 { "ok\r\nX-Evil: injected" } else { "../../etc/passwd;9" };
+
+/// Suite 4: Static RED->GREEN taint gate + live `@sanitizer` untrusted HTTP boundary over live TCP.
+local suite4_http_taint_boundaries() -> int {
+    ut = "Utf8String with taint(#untrusted)";
+    cl = "Utf8String with taint(#clean)";
+    hdr = "PortCaps = [];\nhttp_sink(v: " ++ cl ++ ") -> int = v.len;\n";
+    r_raw = hdr ++ "f(r: " ++ ut ++ ") -> int = http_sink(r);\nmain() -> int = 0;\n";
+    r_cat = hdr ++ "f(h: " ++ ut ++ ") -> int = http_sink(\"X-A:\" ++ h);\nmain() -> int = 0;\n";
+    r_ret = "PortCaps = [];\nf(u: " ++ ut ++ ") -> " ++ cl ++ " = u;\nmain() -> int = 0;\n";
+    r_fake = hdr
+        ++ "fk(u: Utf8String) -> Utf8String = u;\nf(u: "
+        ++ ut
+        ++ ") -> int = http_sink(fk(u));\nmain() -> int = 0;\n";
+    ok_san = hdr
+        ++ "@sanitizer\nsh(u: "
+        ++ ut
+        ++ ") -> "
+        ++ cl
+        ++ " = u;\nf(u: "
+        ++ ut
+        ++ ") -> int = http_sink(sh(u));\nmain() -> int = 0;\n";
+    prm = "E_TAINT_PARAM_VIOLATION";
+    if !str_has_sub(chk_taint(r_raw), prm) { 401 } else if !str_has_sub(chk_taint(r_cat), prm) {
+        402
+    } else if !str_has_sub(chk_taint(r_ret), "E_TAINT_RETURN_VIOLATION") { 403 } else if !str_has_sub(
+        chk_taint(r_fake),
+        prm,
+    ) { 404 } else if chk_taint(ok_san) != "" { 405 } else {
+        env = open_http_env(32);
+        lim = HttpLimits();
+        hc = san_http_hdr_val(mk_untrusted_http(1));
+        req1 = build_clean_db_req(san_http_digits(mk_untrusted_http(0)), hc);
+        req2 = build_clean_db_req(san_http_digits(mk_untrusted_http(2)), hc);
+        (b1, k1) = live_http_exchange(env, req1, lim);
+        r = if !k1 || !bytes_has_sub(b1, "200 OK") || !bytes_has_sub(b1, "\"id\":711") { 406 } else if !ex_ok(
+            env,
+            req2,
+            lim,
+            "200 OK",
+            "\"id\":9",
+        ) { 407 } else if str_has_sub(req1, "\r\nX-Evil:") || bytes_has_sub(b1, "X-Evil") { 408 } else { 0 };
+        _cl = close_http_env(env);
+        r
+    }
+}
+
+/// Suite 5: Multi-epoch live TCP + HTTP + M:N scheduler churn with strict zero-leak Perceus RC assertion.
+local suite5_zero_leak_churn() -> int {
+    ok = loop ep {
+        initial .all_ok = true;
+        while ep < 6 && all_ok;
+        sh = sp.s1_sched_create(2);
+        env = open_http_env(8);
+        h_ok = ex_ok(env, req_get("/baseline11?a=10&b=5"), HttpLimits(), "200 OK", "sum=15");
+        _t = sp.s1_sched_spawn(sh, sp.KIND_COMPUTE, 0, ep, st_heap_alloc(32));
+        _r = sp.s1_sched_step_carriers(sh, 16, 0);
+        done_ok = sp.s1_sched_stat(sh, 0) == 1;
+        _cl = close_http_env(env) + sp.s1_sched_destroy(sh);
+        all_ok' = sh != 0 && env.ok && h_ok && done_ok;
+    }.all_ok;
+    if !ok { 501 } else if !check_slab_clean() { 502 } else { 0 }
+}
+
+main() -> int {
+    r1 = suite1_live_tcp_http_endpoints();
+    r2 = if r1 != 0 { r1 } else { suite2_live_tcp_http_negatives() };
+    r3 = if r2 != 0 { r2 } else { suite3_mn_park_on_block_live_http() };
+    r4 = if r3 != 0 { r3 } else { suite4_http_taint_boundaries() };
+    if r4 != 0 { r4 } else { suite5_zero_leak_churn() }
+}

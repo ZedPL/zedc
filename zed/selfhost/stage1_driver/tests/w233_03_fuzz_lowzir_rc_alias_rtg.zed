@@ -1,0 +1,494 @@
+//! Adversarial Perceus RC loop-hoist & retain/release peephole aliasing fuzz suite (`PortCaps = []`).
+//!
+//! Proves RED->GREEN hoisting/elision/cancellation on valid borrow windows and strict fail-closed blocking
+//! under aliasing, COW/raw mutation, early-return, unbalanced CFG, non-exclusive exits, secret taint, and
+//! `@cryptosafe` across `opt.lowzir_peep.rc_loop_hoist` and `stage1_driver.low_zir_peephole_final`, plus live
+//! Perceus runtime aliasing/COW/early-return stress with 0 leaks.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import opt.lowzir_peep.rc_loop_hoist.{
+    RcLoopHoistStats,
+    optimize_rc_loop_hoist_fn,
+    optimize_rc_loop_hoist_mode,
+    optimize_rc_loop_hoist_workspace,
+};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_close_block,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_finish,
+    irb_load_i64,
+    irb_new,
+    irb_open_block,
+    irb_param,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+    irb_store_i64,
+};
+import stage1_driver.low_zir_peephole_cfg_rc.{PeepRcCounts, peep_run_rc_pass};
+import stage1_driver.low_zir_peephole_final.{LowZirPeepholeStats, optimize_low_zir_peephole_final_with_stats};
+
+local FN_CNT = 4;
+
+local EXTS = [
+    "s1_rc_dup",
+    "s1_rc_drop",
+    "s1_int_dup",
+    "s1_int_drop",
+    "s1_arr_empty",
+    "s1_arr_len",
+    "s1_arr_get_unchecked",
+    "s1_arr_push",
+    "s1_map_set",
+    "s1_bytes_push",
+    "s1_str_len",
+];
+
+local SYM = {
+    #user_fn -> 1,
+    #rc_dup -> 4,
+    #rc_drop -> 5,
+    #int_dup -> 6,
+    #int_drop -> 7,
+    #arr_empty -> 8,
+    #arr_len -> 9,
+    #arr_get -> 10,
+    #arr_push -> 11,
+    #map_set -> 12,
+    #bytes_push -> 13,
+    #str_len -> 14,
+};
+
+local HZ = {
+    #clean -> 0,
+    #cow_arr_push -> 1,
+    #cow_map_set -> 2,
+    #cow_bytes_push -> 3,
+    #raw_store_ptr -> 4,
+    #raw_store_idx -> 5,
+    #rt_store_u8 -> 6,
+    #select_alias -> 7,
+    #rc_hdr_load -> 8,
+    #ptr_arith_alias -> 9,
+    #other_drop_alias -> 10,
+    #store_escape -> 11,
+    #unknown_call -> 12,
+    #call_indirect -> 13,
+    #drop_before_dup -> 14,
+    #double_dup -> 15,
+    #missing_drop -> 16,
+    #secret_dup -> 17,
+    #secret_drop -> 18,
+    #wipe_in_loop -> 19,
+};
+
+local PHZ = {
+    #clean -> 0,
+    #store_i64 -> 1,
+    #rc_hdr_load -> 2,
+    #ro_call -> 3,
+    #user_call -> 4,
+    #wipe -> 5,
+    #rt_store_u8 -> 6,
+    #rt_load_u8 -> 7,
+    #secret_op -> 8,
+    #secret_dup -> 9,
+    #diff_arg -> 10,
+    #diff_kind -> 11,
+};
+
+local CFG_CASE = { #early_ret -> 0, #early_break_unbal -> 1, #cond_dup_unbal -> 2, #non_excl_exit -> 3 };
+
+local prng_next(s: int) -> int = (s * 48271 + 12345) mod 2147483647;
+
+local emit_call(b: IrBuilder, sym: int, args: [int], imm: int, sec: int) -> (IrBuilder, int) {
+    (b1, cs, cl) = irb_push_call_args(b, args);
+    irb_emit(b1, IR[#call], TY[#i64], sym, cs, cl, imm, sec)
+}
+
+local ir_eq(a: IrFunc, b: IrFunc) -> bool = a.num_blocks == b.num_blocks
+    && a.ops.len == b.ops.len
+    && a.phi_dsts.len == b.phi_dsts.len
+    && loop i {
+        initial .ok = true;
+        while i < a.ops.len && ok;
+        ok' = gi(a.ops, i, -1) == gi(b.ops, i, -1)
+            && gi(a.a0, i, -1) == gi(b.a0, i, -1)
+            && gi(a.a1, i, -1) == gi(b.a1, i, -1)
+            && gi(a.a2, i, -1) == gi(b.a2, i, -1)
+            && gi(a.imm, i, 0) == gi(b.imm, i, 0);
+    }.ok;
+
+local count_sym_blk(f: IrFunc, blk: int, sym: int) -> int {
+    (bs, bl) = (gi(f.block_start, blk, 0), gi(f.block_len, blk, 0));
+    loop k {
+        initial .c = 0;
+        while k < bl;
+        i = bs + k;
+        c' = if gi(f.ops, i, -1) == IR[#call] && gi(f.a0, i, -1) == sym then c + 1 else c;
+    }.c
+}
+
+local inject_loop_hazard(
+    b0: IrBuilder,
+    hz: int,
+    x: int,
+    p1: int,
+    iv: int,
+    one: int,
+    cmp_k: int,
+    v_el: int,
+) -> (IrBuilder, int) = if hz == HZ[#cow_arr_push] { emit_call(b0, SYM[#arr_push], [x, iv], 0, 0) } else if hz
+    == HZ[#cow_map_set] { emit_call(b0, SYM[#map_set], [x, iv, p1], 0, 0) } else if hz
+    == HZ[#cow_bytes_push] { emit_call(b0, SYM[#bytes_push], [x, iv], 0, 0) } else if hz
+    == HZ[#raw_store_ptr] {
+    (t1, dp) = irb_load_i64(b0, x, 16);
+    (irb_store_i64(t1, dp, iv, 0), v_el)
+} else if hz == HZ[#raw_store_idx] {
+    (t1, dp) = irb_load_i64(b0, x, 16);
+    (t2, ep) = irb_emit(t1, IR[#add], TY[#i64], dp, iv, 0, 0, 0);
+    (irb_store_i64(t2, ep, one, 0), v_el)
+} else if hz == HZ[#rt_store_u8] {
+    (t1, _) = irb_emit(b0, IR[#rt_store_u8], TY[#i64], x, iv, 0, 0, 0);
+    (t1, v_el)
+} else if hz == HZ[#select_alias] { irb_emit(b0, IR[#select], TY[#i64], cmp_k, x, p1, 0, 0) } else if hz
+    == HZ[#rc_hdr_load] { irb_load_i64(b0, x, -16) } else if hz == HZ[#ptr_arith_alias] {
+    irb_emit(b0, IR[#add], TY[#i64], x, one, 0, 0, 0)
+} else if hz == HZ[#other_drop_alias] {
+    (t1, _) = emit_call(b0, SYM[#rc_drop], [p1], IR_RC_DROP_INLINE, 0);
+    (t1, v_el)
+} else if hz == HZ[#store_escape] { (irb_store_i64(b0, p1, x, 0), v_el) } else if hz == HZ[#unknown_call] {
+    emit_call(b0, SYM[#user_fn], [x], 0, 0)
+} else if hz == HZ[#call_indirect] {
+    (t1, cs, cl) = irb_push_call_args(b0, [x]);
+    irb_emit(t1, IR[#call_indirect], TY[#i64], p1, cs, cl, 0, 0)
+} else if hz == HZ[#wipe_in_loop] {
+    (t1, _) = irb_emit(b0, IR[#wipe], TY[#i64], p1, 0, 0, 0, 0);
+    (t1, v_el)
+} else { (b0, v_el) };
+
+local build_fuzz_loop(
+    hz: int,
+    use_fresh: bool,
+    exit_drop: bool,
+    use_int_rc: bool,
+    ro_sym: int,
+    cs: bool,
+) -> IrFunc {
+    (dup_s, drp_s) = if use_int_rc then (SYM[#int_dup], SYM[#int_drop]) else (SYM[#rc_dup], SYM[#rc_drop]);
+    (dup_im, drp_im) = if use_int_rc then (0, 0) else (IR_RC_DUP_INLINE, IR_RC_DROP_INLINE);
+    (b1, p0) = irb_param(irb_new(cs), 0, 0);
+    (b2, p1) = irb_param(b1, 1, 0);
+    (b3, nlim) = irb_param(b2, 2, 0);
+    (b4, z0) = irb_const_i64(b3, 0);
+    (b5, one) = irb_const_i64(b4, 1);
+    (b6, x) = if use_fresh then emit_call(b5, SYM[#arr_empty], [], 0, 0) else (b5, p0);
+    (b7, j_pre) = irb_emit_jmp_placeholder(b6);
+    (b8, hdr) = irb_open_block(b7);
+    (b9, iv) = irb_block_param(b8);
+    (b10, acc) = irb_block_param(b9);
+    (b11, cmp_k) = irb_emit(b10, IR[#cmp], TY[#i64], iv, nlim, CC[#l], 0, 0);
+    (b12, br_hdr) = irb_emit_br_placeholder(b11, cmp_k, 2);
+    (b13, _) = irb_open_block(b12);
+    (b14, _) = if hz == HZ[#drop_before_dup] { emit_call(b13, drp_s, [x], drp_im, 0) } else { (b13, -1) };
+    (b15, _) = emit_call(b14, dup_s, [x], dup_im, if hz == HZ[#secret_dup] then 1 else 0);
+    (b16, _) = if hz == HZ[#double_dup] { emit_call(b15, dup_s, [x], dup_im, 0) } else { (b15, -1) };
+    (b17, v_ro) = emit_call(b16, ro_sym, [x], 0, 0);
+    (b18, v_el) = emit_call(b17, SYM[#arr_get], [x, iv], 0, 0);
+    (b19, extra) = inject_loop_hazard(b18, hz, x, p1, iv, one, cmp_k, v_el);
+    (b20, _) = if hz == HZ[#drop_before_dup] || hz == HZ[#missing_drop] { (b19, -1) } else {
+        emit_call(b19, drp_s, [x], drp_im, if hz == HZ[#secret_drop] then 1 else 0)
+    };
+    (b21, s1) = irb_emit(b20, IR[#add], TY[#i64], acc, v_ro, 0, 0, 0);
+    (b22, s2) = irb_emit(b21, IR[#add], TY[#i64], s1, extra, 0, 0, 0);
+    (b23, iv_n) = irb_emit(b22, IR[#add], TY[#i64], iv, one, 0, 0, 0);
+    (b24, j_lat) = irb_emit_jmp_placeholder(b23);
+    (b25, exit_b) = irb_open_block(b24);
+    (b26, _) = if exit_drop { emit_call(b25, drp_s, [x], drp_im, 0) } else { (b25, -1) };
+    (b27, _) = irb_emit(b26, IR[#ret], TY[#i64], acc, 0, 0, 0, 0);
+    b29 = irb_patch_jmp_phi(irb_close_block(b27), j_pre, hdr, [iv, acc], [z0, z0]);
+    b30 = irb_patch_jmp_phi(b29, j_lat, hdr, [iv, acc], [iv_n, s2]);
+    irb_finish(irb_patch_br_else(b30, br_hdr, exit_b))
+}
+
+local build_split_cfg_loop(kind: int) -> IrFunc {
+    (b1, p0) = irb_param(irb_new(false), 0, 0);
+    (b2, nlim) = irb_param(b1, 1, 0);
+    (b3, z0) = irb_const_i64(b2, 0);
+    (b4, one) = irb_const_i64(b3, 1);
+    (b5, br_ent) = if kind == CFG_CASE[#non_excl_exit] {
+        (t1, g) = irb_emit(b4, IR[#cmp], TY[#i64], nlim, z0, CC[#g], 0, 0);
+        (t2, br) = irb_emit_br_placeholder(t1, g, 1);
+        (t3, _) = irb_open_block(t2);
+        (t3, br)
+    } else { (b4, -1) };
+    (b6, j_pre) = irb_emit_jmp_placeholder(b5);
+    (b7, hdr) = irb_open_block(b6);
+    (b8, iv) = irb_block_param(b7);
+    (b9, cmp_k) = irb_emit(b8, IR[#cmp], TY[#i64], iv, nlim, CC[#l], 0, 0);
+    (b10, br_hdr) = irb_emit_br_placeholder(b9, cmp_k, hdr + 1);
+    (b11, _) = irb_open_block(b10);
+    (b12, _) = if kind != CFG_CASE[#cond_dup_unbal] {
+        emit_call(b11, SYM[#rc_dup], [p0], IR_RC_DUP_INLINE, 0)
+    } else { (b11, -1) };
+    (b13, v_len) = emit_call(b12, SYM[#arr_len], [p0], 0, 0);
+    (b14, is_hit) = irb_emit(b13, IR[#cmp], TY[#i64], iv, v_len, CC[#e], 0, 0);
+    (b15, br_mid) = irb_emit_br_placeholder(b14, is_hit, hdr + 2);
+    (b16, _) = irb_open_block(b15);
+    (b17, j_alt) = if kind == CFG_CASE[#early_ret] {
+        (t1, _) = irb_emit(b16, IR[#ret], TY[#i64], iv, 0, 0, 0, 0);
+        (irb_close_block(t1), -1)
+    } else if kind == CFG_CASE[#cond_dup_unbal] {
+        (t1, _) = emit_call(b16, SYM[#rc_dup], [p0], IR_RC_DUP_INLINE, 0);
+        irb_emit_jmp_placeholder(t1)
+    } else { irb_emit_jmp_placeholder(b16) };
+    (b18, norm_b) = irb_open_block(b17);
+    (b19, _) = emit_call(b18, SYM[#rc_drop], [p0], IR_RC_DROP_INLINE, 0);
+    (b20, iv_n) = irb_emit(b19, IR[#add], TY[#i64], iv, one, 0, 0, 0);
+    (b21, j_lat) = irb_emit_jmp_placeholder(b20);
+    (b22, exit_b) = irb_open_block(b21);
+    (b23, _) = irb_emit(b22, IR[#ret], TY[#i64], nlim, 0, 0, 0, 0);
+    b25 = irb_patch_jmp_phi(irb_close_block(b23), j_pre, hdr, [iv], [z0]);
+    b26 = irb_patch_jmp_phi(b25, j_lat, hdr, [iv], [iv_n]);
+    b28 = irb_patch_br_else(irb_patch_br_else(b26, br_hdr, exit_b), br_mid, norm_b);
+    b29 = if kind == CFG_CASE[#early_break_unbal] {
+        irb_patch_jmp_phi(b28, j_alt, exit_b, [], [])
+    } else if kind == CFG_CASE[#cond_dup_unbal] || kind == CFG_CASE[#non_excl_exit] {
+        irb_patch_jmp_phi(b28, j_alt, norm_b, [], [])
+    } else { b28 };
+    irb_finish(if br_ent >= 0 then irb_patch_br_else(b29, br_ent, exit_b) else b29)
+}
+
+local build_peep_rc_fn(phz: int, use_int_rc: bool, cs: bool) -> IrFunc {
+    (dup_s, drp_s) = if use_int_rc then (SYM[#int_dup], SYM[#int_drop]) else (SYM[#rc_dup], SYM[#rc_drop]);
+    (dup_im, drp_im) = if use_int_rc then (0, 0) else (IR_RC_DUP_INLINE, IR_RC_DROP_INLINE);
+    (b1, p0) = irb_param(irb_new(cs), 0, 0);
+    (b2, p1) = irb_param(b1, 1, 0);
+    (b3, c1) = irb_const_i64(b2, 7);
+    (b4, _) = emit_call(b3, dup_s, [p0], dup_im, if phz == PHZ[#secret_dup] then 1 else 0);
+    (b5, mid) = if phz == PHZ[#clean] { irb_emit(b4, IR[#add], TY[#i64], p1, c1, 0, 0, 0) } else if phz
+        == PHZ[#store_i64] { (irb_store_i64(b4, p1, c1, 0), c1) } else if phz == PHZ[#rc_hdr_load] {
+        irb_load_i64(b4, p0, -8)
+    } else if phz == PHZ[#ro_call] { emit_call(b4, SYM[#arr_len], [p0], 0, 0) } else if phz
+        == PHZ[#user_call] { emit_call(b4, SYM[#user_fn], [p0], 0, 0) } else if phz == PHZ[#wipe] {
+        (t1, _) = irb_emit(b4, IR[#wipe], TY[#i64], p1, 0, 0, 0, 0);
+        (t1, c1)
+    } else if phz == PHZ[#rt_store_u8] {
+        (t1, _) = irb_emit(b4, IR[#rt_store_u8], TY[#i64], p1, c1, 0, 0, 0);
+        (t1, c1)
+    } else if phz == PHZ[#rt_load_u8] { irb_emit(b4, IR[#rt_load_u8], TY[#i64], p1, 0, 0, 0, 0) } else if phz
+        == PHZ[#secret_op] { irb_emit(b4, IR[#xor], TY[#i64], p1, c1, 0, 0, 1) } else {
+        irb_emit(b4, IR[#add], TY[#i64], p1, c1, 0, 0, 0)
+    };
+    drop_arg = if phz == PHZ[#diff_arg] then p1 else p0;
+    (d_sym, d_im) = if phz == PHZ[#diff_kind] {
+        if use_int_rc then (SYM[#rc_drop], IR_RC_DROP_INLINE) else (SYM[#int_drop], 0)
+    } else { (drp_s, drp_im) };
+    (b6, _) = emit_call(b5, d_sym, [drop_arg], d_im, 0);
+    (b7, _) = irb_emit(b6, IR[#ret], TY[#i64], mid, 0, 0, 0, 0);
+    irb_finish(irb_close_block(b7))
+}
+
+/// Campaign 1: RED->GREEN loop-hoist elision, preheader/exit hoisting, workspace batching & idempotence.
+local camp_hoist_red_green_matrix() -> int {
+    ok = loop i {
+        initial .st = 1337;
+        initial .good = true;
+        while i < 24 && good;
+        s1 = prng_next(st);
+        (use_fresh, use_int, allow_el) = (s1 mod 2 == 1, s1 div 4 mod 2 == 1, s1 div 8 mod 2 == 1);
+        exit_drop = use_fresh && s1 div 2 mod 2 == 1;
+        ro_sym = if s1 div 16 mod 2 == 0 then SYM[#arr_len] else SYM[#str_len];
+        (dup_s, drp_s) = if use_int then (SYM[#int_dup], SYM[#int_drop]) else (SYM[#rc_dup], SYM[#rc_drop]);
+        f = build_fuzz_loop(HZ[#clean], use_fresh, exit_drop, use_int, ro_sym, false);
+        red_ok = ir_validate(f) is [int]
+            && count_sym_blk(f, 2, dup_s) == 1
+            && count_sym_blk(f, 2, drp_s) == 1;
+        (opt, hs) = optimize_rc_loop_hoist_mode(f, FN_CNT, EXTS, allow_el);
+        exp_el = allow_el && (!use_fresh || exit_drop);
+        exp_ex_d = if exit_drop then 2 else 1;
+        grn_ok = ir_validate(opt) is [int]
+            && hs.loops_scanned == 1
+            && if exp_el {
+                hs.pairs_elided == 1
+                    && hs.pairs_hoisted == 0
+                    && count_sym_blk(opt, 2, dup_s) == 0
+                    && count_sym_blk(opt, 2, drp_s) == 0
+            } else {
+                hs.pairs_hoisted == 1
+                    && hs.pairs_elided == 0
+                    && count_sym_blk(opt, 0, dup_s) == 1
+                    && count_sym_blk(opt, 2, dup_s) == 0
+                    && count_sym_blk(opt, 2, drp_s) == 0
+                    && count_sym_blk(opt, 3, drp_s) == exp_ex_d
+            };
+        (opt2, hs2) = optimize_rc_loop_hoist_mode(opt, FN_CNT, EXTS, allow_el);
+        (st', good') = (
+            s1,
+            red_ok && grn_ok && hs2.pairs_elided == 0 && hs2.pairs_hoisted == 0 && ir_eq(opt, opt2),
+        );
+    }.good;
+    ws_clean = build_fuzz_loop(HZ[#clean], false, false, false, SYM[#arr_len], false);
+    ws_cs = build_fuzz_loop(HZ[#clean], false, false, false, SYM[#arr_len], true);
+    ws_mut = build_fuzz_loop(HZ[#cow_arr_push], false, false, false, SYM[#arr_len], false);
+    (ws_out, ws_st) = optimize_rc_loop_hoist_workspace([ws_clean, ws_cs, ws_mut, ws_cs], EXTS);
+    ws_ok = ws_out.len == 4
+        && ws_st.pairs_elided == 1
+        && ws_st.fns_skipped_cryptosafe == 2
+        && ws_st.rejected_mutation == 1;
+    if ok && ws_ok { 0 } else { 10 }
+}
+
+/// Campaign 2: Adversarial loop-hoist fuzzing of aliasing, mutation/COW, escape & taint hazards.
+local camp_hoist_adversarial_hazards() -> int {
+    ok = loop i {
+        initial .st = 9001;
+        initial .good = true;
+        while i < 38 && good;
+        s1 = prng_next(st);
+        f = build_fuzz_loop(1 + i mod 19, i >= 19 && s1 mod 2 == 1, false, false, SYM[#arr_len], false);
+        (out, hs) = optimize_rc_loop_hoist_fn(f, FN_CNT, EXTS);
+        tot_rej = hs.rejected_aliasing
+            + hs.rejected_mutation
+            + hs.rejected_escape
+            + hs.rejected_unbalanced
+            + hs.fns_skipped_cryptosafe;
+        is_ok = ir_validate(f) is [int]
+            && ir_validate(out) is [int]
+            && hs.pairs_hoisted == 0
+            && hs.pairs_elided == 0
+            && tot_rej == 1
+            && ir_eq(f, out);
+        (st', good') = (s1, is_ok);
+    }.good;
+    if ok { 0 } else { 20 }
+}
+
+/// Campaign 3: Adversarial early-return, unbalanced split-CFG & non-exclusive exit blocking.
+local camp_hoist_early_return_and_cfg() -> int {
+    ok = loop k {
+        initial .good = true;
+        while k < 4 && good;
+        f = build_split_cfg_loop(k);
+        (o, s) = optimize_rc_loop_hoist_fn(f, FN_CNT, EXTS);
+        rej_ok = if k == CFG_CASE[#early_break_unbal] || k == CFG_CASE[#non_excl_exit] {
+            s.rejected_exit_cfg == 1
+        } else { s.rejected_unbalanced == 1 };
+        good' = ir_validate(f) is [int]
+            && s.pairs_hoisted == 0
+            && s.pairs_elided == 0
+            && rej_ok
+            && ir_eq(f, o);
+    }.good;
+    if ok { 0 } else { 30 }
+}
+
+/// Campaign 4: Adversarial `peep_run_rc_pass` & `optimize_low_zir_peephole_final_with_stats` aliasing fuzz.
+local camp_peephole_rc_aliasing_fuzz() -> int {
+    pos_ok = loop i {
+        initial .good = true;
+        while i < 4 && good;
+        f = build_peep_rc_fn(PHZ[#clean], i mod 2 == 1, false);
+        (o1, r1) = peep_run_rc_pass(f, FN_CNT, EXTS);
+        (o2, s2) = optimize_low_zir_peephole_final_with_stats(f, FN_CNT, EXTS);
+        (o3, s3) = optimize_low_zir_peephole_final_with_stats(o2, FN_CNT, EXTS);
+        good' = ir_validate(f) is [int]
+            && ir_validate(o1) is [int]
+            && ir_validate(o2) is [int]
+            && r1.pairs == 1
+            && s2.rc_pairs_elided == 1
+            && s3.rc_pairs_elided == 0
+            && ir_eq(o2, o3);
+    }.good;
+    neg_ok = loop i {
+        initial .good = true;
+        while i < 22 && good;
+        f = build_peep_rc_fn(1 + i mod 11, i >= 11, false);
+        (o1, r1) = peep_run_rc_pass(f, FN_CNT, EXTS);
+        (o2, s2) = optimize_low_zir_peephole_final_with_stats(f, FN_CNT, EXTS);
+        good' = ir_validate(f) is [int]
+            && ir_validate(o1) is [int]
+            && ir_validate(o2) is [int]
+            && r1.pairs == 0
+            && s2.rc_pairs_elided == 0
+            && ir_eq(f, o1);
+    }.good;
+    f_cs = build_peep_rc_fn(PHZ[#clean], false, true);
+    (o_cs, s_cs) = optimize_low_zir_peephole_final_with_stats(f_cs, FN_CNT, EXTS);
+    if pos_ok && neg_ok && s_cs.skipped_cryptosafe == 1 && s_cs.rc_pairs_elided == 0 && ir_eq(f_cs, o_cs) {
+        0
+    } else { 40 }
+}
+
+local early_ret_alias_probe(xs: [int], ys: [int], thresh: int) -> int {
+    loop i {
+        initial .sum = 0;
+        while i < xs.len;
+        v = xs[i] else #outOfBounds -> 0;
+        w = ys[i] else #outOfBounds -> 0;
+        if v + w > thresh {
+            return sum + v * 3 + w;
+        };
+        sum' = sum + v + w;
+    }.sum
+}
+
+/// Campaign 5: Live Perceus runtime aliasing, COW fork mutation & early-return RC stress (0 leaks).
+local camp_live_runtime_alias_early_return() -> int {
+    ok = loop seed_i {
+        initial .st = 424242;
+        initial .good = true;
+        while seed_i < 64 && good;
+        s1 = prng_next(st);
+        n = 6 + s1 mod 10;
+        base = loop k {
+            initial .a: [int] = [];
+            while k < n;
+            a' = a.push((seed_i + k * 7) mod 31);
+        }.a;
+        alias_ro = base;
+        mut_cow = loop k {
+            initial .b = base;
+            while k < n;
+            cur = b[k] else #outOfBounds -> 0;
+            b' = b.set(k, cur + 100) else #outOfBounds -> b;
+        }.b;
+        ro_intact = loop k {
+            initial .eq = alias_ro.len == n && mut_cow.len == n;
+            while k < n && eq;
+            va = alias_ro[k] else #outOfBounds -> -1;
+            vb = mut_cow[k] else #outOfBounds -> -1;
+            eq' = va == (seed_i + k * 7) mod 31 && vb == va + 100;
+        }.eq;
+        er_val = early_ret_alias_probe(alias_ro, mut_cow, 120 + s1 mod 50);
+        nested = [alias_ro, mut_cow, base];
+        (st', good') = (s1, ro_intact && nested.len == 3 && er_val > 0);
+    }.good;
+    if ok { 0 } else { 50 }
+}
+
+/// Runs all 5 adversarial Low-ZIR RC loop-hoist & peephole aliasing fuzz campaigns (`rc = 0` on PASS).
+main() -> int {
+    r1 = camp_hoist_red_green_matrix();
+    if r1 != 0 { r1 } else {
+        r2 = camp_hoist_adversarial_hazards();
+        if r2 != 0 { r2 } else {
+            r3 = camp_hoist_early_return_and_cfg();
+            if r3 != 0 { r3 } else {
+                r4 = camp_peephole_rc_aliasing_fuzz();
+                if r4 != 0 { r4 } else { camp_live_runtime_alias_early_return() }
+            }
+        }
+    }
+}

@@ -1,0 +1,500 @@
+//! Adversarial pure-Zed RTG fuzz suite for `w233_13`: 3-tier library resolver (`dylib -> .zir -> .zed`),
+//! stale mtime permutations, truncated/corrupt `.zed_meta` sections across ELF64/Mach-O/PE/Wasm, missing
+//! `src/` zero-source mode, and fail-closed fallback safety (`PortCaps = []`, zero C shims, zero leaks).
+
+PortCaps = [];
+
+import stage1_driver.lib_tier_resolver.{
+    ArtifactProbe,
+    HostOs,
+    LibSearchEnv,
+    ResolveResult,
+    TierResolution,
+    is_dylib_fresh,
+    is_zir_fresh,
+    plan_module_artifact_paths,
+    resolve_libzed_module,
+    resolve_module_in_root,
+    resolve_tier_from_probes,
+    validate_and_split_mod,
+};
+import stage1_driver.zabi_zed_meta_codec as mc;
+import stage1_driver.zabi_zed_meta_elf as me;
+import stage1_driver.zabi_zed_meta_types as mt;
+
+local type Str = Utf8String;
+
+/// Deterministic LCG PRNG step returning `(next_seed, value_mod_bound)`.
+local lcg_next(seed: int, bound: int) -> (int, int) {
+    ns = (seed * 1103515245 + 12345) mod 2147483648;
+    v = if bound <= 1 then 0 else ns div 16 mod bound;
+    (ns, v)
+}
+
+/// Returns a new byte array with byte at [idx] replaced by `zabi_to_u8(val)`.
+local patch_byte(bs: mt.MetaBytes, idx: int, val: int) -> mt.MetaBytes = loop i {
+    initial .out: mt.MetaBytes = [];
+    while i < bs.len;
+    b = if i == idx then val else mt.zabi_b_at(bs, i);
+    out' = out.push(mt.zabi_to_u8(b));
+}.out;
+
+/// Returns a new byte array with byte at [idx] shifted by [delta] mod 256.
+local flip_byte(bs: mt.MetaBytes, idx: int, delta: int) -> mt.MetaBytes = patch_byte(
+    bs,
+    idx,
+    mt.zabi_b_at(bs, idx) + delta,
+);
+
+/// Locates the byte offset of embedded `ZMET` (`90, 77, 69, 84`) magic inside container [bs], or `-1`.
+local find_zmet_off(bs: mt.MetaBytes) -> int = loop i {
+    initial .pos = -1;
+    while i + 4 <= bs.len && pos < 0;
+    if mt.zabi_b_at(bs, i) == 90
+        && mt.zabi_b_at(bs, i + 1) == 77
+        && mt.zabi_b_at(bs, i + 2) == 69
+        && mt.zabi_b_at(bs, i + 3) == 84 {
+        pos' = i;
+    };
+}.pos;
+
+/// Computes dual-lane 64-bit FNV-1a checksum matching `zabi_zed_meta_codec` for hostile inner-payload tests.
+local fnv_mix_bytes(lo0: int, hi0: int, bs: mt.MetaBytes) -> (int, int) {
+    st = loop i {
+        initial .lo = lo0;
+        initial .hi = hi0;
+        while i < bs.len;
+        b = mt.zabi_b_at(bs, i);
+        lo' = (lo * 16777619 + b + 1) mod 4294967296;
+        hi' = (hi * 16777651 + b * 3 + 7) mod 4294967296;
+    };
+    (st.lo, st.hi)
+}
+
+/// Re-signs a `.zed_meta` frame with valid header length and checksum to reach inner decoder validation.
+local resign_zmet_frame(flags: int, payload: mt.MetaBytes) -> mt.MetaBytes {
+    h0 = mt.zabi_push_str_raw([], "ZMET").push(0).push(1);
+    h12 = mt.zabi_push_u32(mt.zabi_push_u16(h0, flags), payload.len);
+    (lo1, hi1) = fnv_mix_bytes(2166136261, 1469598103, h12);
+    (c_lo, c_hi) = fnv_mix_bytes(lo1, hi1, payload);
+    mt.zabi_append_bytes(mt.zabi_push_u32(mt.zabi_push_u32(h12, c_lo), c_hi), payload)
+}
+
+/// Helper constructing one `MetaFnExport` for fixture modules.
+local mk_fn(
+    name: Str,
+    zsym: Str,
+    vis: mt.MetaVisibility,
+    bmask: int,
+    doc: Str,
+    sp: mt.MetaSpan,
+) -> mt.MetaFnExport {
+    p_x = mt.MetaParam(
+        name: "x",
+        ty_expr: "f64",
+        doc: "input",
+        ty_doc: "f64",
+        taint_labels: [],
+        unit: mt.meta_unit_none(),
+    );
+    at = if vis == #zedNativeHidden {
+        mt.MetaAttrFlags(
+            is_pure: true,
+            is_total: true,
+            is_cryptosafe: false,
+            is_noalloc: true,
+            is_sanitizer: false,
+        )
+    } else { mt.meta_attrs_none() };
+    mt.MetaFnExport(
+        name:,
+        zabi_sym: zsym,
+        visibility: vis,
+        perceus_borrow_mask: bmask,
+        generics: [],
+        params: [p_x],
+        ret_ty: "f64",
+        ret_unit: mt.meta_unit_none(),
+        failure_atoms: [],
+        taint_labels: [],
+        blocking: #nonBlocking,
+        port_caps: [],
+        grants: [],
+        resource: mt.meta_resource_none(),
+        attrs: at,
+        doc:,
+        span: sp,
+    )
+}
+
+/// Builds a rich `ZedMetaModule` fixture with both `#zedNativeHidden` and `#cExport` functions.
+local mk_fixture_mod(with_spans: bool) -> mt.ZedMetaModule {
+    sp = if with_spans {
+        mt.MetaSpan(has_span: true, rel_file: "src/math/vec.zed", line: 10, col: 1, end_line: 14, end_col: 2)
+    } else { mt.meta_span_none() };
+    f_hid = mk_fn("math.vec.dot", "zed$math$vec$dot", #zedNativeHidden, 3, "Computes dot product.", sp);
+    f_cex = mk_fn("math.vec.c_dot", "zed_c_dot", #cExport, 0, "C-exported dot entry.", sp);
+    mt.ZedMetaModule(
+        module_name: "math.vec",
+        abi_version: 1,
+        perceus_layout_hash: 123456789,
+        has_source_spans: with_spans,
+        module_doc: "Vector math library.",
+        port_caps: [],
+        grants: [],
+        fns: [f_hid, f_cex],
+        types: [],
+        structs: [],
+        unions: [],
+        consts: [],
+    )
+}
+
+/// Decodes embedded `.zed_meta` for [os] from raw container bytes [raw].
+local decode_container_for_os(os: HostOs, raw: mt.MetaBytes) -> mt.ZedMetaModule | mt.MetaErr = match os {
+    #osLinux -> me.zabi_read_elf64_zed_meta(raw),
+    #osMacos -> me.zabi_read_macho64_zed_meta(raw),
+    #osWindows -> me.zabi_read_pe_coff_zed_meta(raw),
+    #osWasm -> me.zabi_read_wasm_custom_zed_meta(raw),
+};
+
+/// Emits a valid container carrying `.zed_meta` for [os].
+local emit_container_for_os(os: HostOs, m: mt.ZedMetaModule) -> mt.MetaBytes = match os {
+    #osLinux -> me.zabi_emit_elf64_with_zed_meta(m, [195]),
+    #osMacos -> me.zabi_emit_macho64_zed_meta(m),
+    #osWindows -> me.zabi_emit_pe_coff_zed_meta(m),
+    #osWasm -> me.zabi_emit_wasm_custom_zed_meta(m),
+};
+
+/// Returns true iff [res] is a `MetaErr` (fail-closed rejection, never a decoded `ZedMetaModule`).
+local is_meta_err(res: mt.ZedMetaModule | mt.MetaErr) -> bool = match res {
+    (m is mt.ZedMetaModule) -> false,
+    _ -> true,
+};
+
+/// Safe 3-tier + `.zed_meta`-validated fallback coordinator: drops corrupt dylib and falls back to
+/// `.zir`/`.zed`.
+local resolve_safe_3tier(
+    root: Str,
+    mod_name: Str,
+    os: HostOs,
+    dylib: ArtifactProbe,
+    dylib_bytes: mt.MetaBytes,
+    zir: ArtifactProbe,
+    src: ArtifactProbe,
+) -> (ResolveResult, bool) {
+    dp = root ++ "/lib/libmath_vec.bin";
+    zp = root ++ "/zir/math/vec.zir";
+    sp = root ++ "/src/math/vec.zed";
+    r0 = resolve_tier_from_probes(root, mod_name, dp, dylib, zp, zir, sp, src);
+    match r0 {
+        (tr is TierResolution) -> if tr.tier != #tierDylib { (r0, false) } else {
+            meta_ok = match decode_container_for_os(os, dylib_bytes) {
+                (m is mt.ZedMetaModule) -> m.module_name == mod_name
+                    && (os != #osLinux || me.zabi_verify_elf64_c_symbol_isolation(dylib_bytes, m)),
+                _ -> false,
+            };
+            if meta_ok { (r0, false) } else {
+                ab = ArtifactProbe(exists: false, mtime: 0);
+                (resolve_tier_from_probes(root, mod_name, dp, ab, zp, zir, sp, src), true)
+            }
+        },
+        _ -> (r0, false),
+    }
+}
+
+/// Checks one fuzz iteration of `resolve_tier_from_probes` against the exact freshness & fallback oracle.
+local check_mtime_oracle(d: ArtifactProbe, z: ArtifactProbe, s: ArtifactProbe) -> bool {
+    d_fresh = (!z.exists || d.mtime >= z.mtime) && (!s.exists || d.mtime >= s.mtime);
+    z_fresh = !s.exists || z.mtime >= s.mtime;
+    pred_ok = is_dylib_fresh(d.mtime, z, s) == d_fresh && is_zir_fresh(z.mtime, s) == z_fresh;
+    d_ok = d.exists && d_fresh;
+    z_ok = z.exists && z_fresh;
+    res = resolve_tier_from_probes("/r", "m.k", "/r/lib/m.so", d, "/r/zir/m.zir", z, "/r/src/m.zed", s);
+    pred_ok
+        && match res {
+            (r is TierResolution) -> if d_ok {
+                r.tier == #tierDylib
+                    && r.mtime == d.mtime
+                    && !r.dylib_stale
+                    && r.zir_stale == (z.exists && !z_ok)
+                    && r.zero_source == !s.exists
+                    && r.avoided_recompile
+            } else if z_ok {
+                r.tier == #tierZir
+                    && r.mtime == z.mtime
+                    && r.dylib_stale == d.exists
+                    && !r.zir_stale
+                    && r.zero_source == !s.exists
+                    && !r.avoided_recompile
+            } else if s.exists {
+                r.tier == #tierSrc
+                    && r.mtime == s.mtime
+                    && r.dylib_stale == d.exists
+                    && r.zir_stale == z.exists
+                    && !r.zero_source
+                    && !r.avoided_recompile
+            } else { false },
+            #notFound(mn) -> !d.exists && !z.exists && !s.exists && mn == "m.k",
+            _ -> false,
+        }
+}
+
+/// Group 1: Fuzzes 128 PRNG mtime/existence tuples + 64-bit nanosecond & negative timestamp boundaries.
+local test_fuzz_stale_mtimes() -> int {
+    fuzz_ok = loop i {
+        initial .sd = 23313;
+        initial .ok = true;
+        while i < 128 && ok;
+        (s1, de) = lcg_next(sd, 4);
+        (s2, ze) = lcg_next(s1, 4);
+        (s3, se) = lcg_next(s2, 4);
+        (s4, dm) = lcg_next(s3, 7);
+        (s5, zm) = lcg_next(s4, 7);
+        (s6, sm) = lcg_next(s5, 7);
+        dp = ArtifactProbe(exists: de > 0, mtime: dm - 2);
+        zp = ArtifactProbe(exists: ze > 0, mtime: zm - 2);
+        sp = ArtifactProbe(exists: se > 0, mtime: sm - 2);
+        ok' = check_mtime_oracle(dp, zp, sp);
+        sd' = s6;
+    }.ok;
+    ns = 1700000000000000000;
+    ab = ArtifactProbe(exists: false, mtime: 0);
+    p_lo = ArtifactProbe(exists: true, mtime: ns - 1);
+    p_hi = ArtifactProbe(exists: true, mtime: ns);
+    edge_ok = check_mtime_oracle(p_lo, p_hi, p_lo)
+        && check_mtime_oracle(p_hi, p_hi, p_hi)
+        && check_mtime_oracle(
+            ArtifactProbe(exists: true, mtime: -5),
+            ArtifactProbe(exists: true, mtime: -4),
+            ab,
+        )
+        && check_mtime_oracle(ab, ab, ab);
+    if !fuzz_ok { 10 } else if !edge_ok { 11 } else { 0 }
+}
+
+/// Group 2: Fuzzes `.zed_meta` codec truncations, header/checksum/payload flips, and forged-checksum attacks.
+local test_fuzz_corrupt_meta_codec() -> int {
+    m = mk_fixture_mod(true);
+    raw = mc.zabi_encode_zed_meta(m);
+    rt_ok = match mc.zabi_decode_zed_meta(raw) {
+        (dm is mt.ZedMetaModule) -> mt.meta_module_eq(m, dm),
+        _ -> false,
+    };
+    cuts: [int] = [0, 1, 3, 4, 5, 6, 11, 12, 19, 20, 21, raw.len div 2, raw.len - 1];
+    trunc_ok = loop i {
+        initial .ok = true;
+        while i < cuts.len && ok;
+        ok' = match mc.zabi_decode_zed_meta(mt.zabi_slice_bytes(raw, 0, cuts[i])) {
+            #truncated -> true,
+            _ -> false,
+        };
+    }.ok;
+    hdr_ok = match mc.zabi_decode_zed_meta(flip_byte(raw, 0, 1)) { #badMagic -> true, _ -> false }
+        && match mc.zabi_decode_zed_meta(flip_byte(raw, 3, 7)) { #badMagic -> true, _ -> false }
+        && match mc.zabi_decode_zed_meta(flip_byte(raw, 5, 1)) { #badVersion -> true, _ -> false }
+        && match mc.zabi_decode_zed_meta(flip_byte(raw, 6, 1)) { #badChecksum -> true, _ -> false }
+        && match mc.zabi_decode_zed_meta(flip_byte(raw, 8, 1)) { #truncated -> true, _ -> false }
+        && match mc.zabi_decode_zed_meta(flip_byte(raw, 12, 1)) { #badChecksum -> true, _ -> false }
+        && match mc.zabi_decode_zed_meta(flip_byte(raw, 19, 3)) { #badChecksum -> true, _ -> false };
+    pl_fuzz_ok = loop i {
+        initial .sd = 99173;
+        initial .ok = true;
+        while i < 40 && ok;
+        (s1, off) = lcg_next(sd, raw.len - 20);
+        (s2, dlt) = lcg_next(s1, 254);
+        ok' = match mc.zabi_decode_zed_meta(flip_byte(raw, 20 + off, dlt + 1)) {
+            #badChecksum -> true,
+            _ -> false,
+        };
+        sd' = s2;
+    }.ok;
+    pl = mt.zabi_slice_bytes(raw, 20, raw.len);
+    forged_ok = match mc.zabi_decode_zed_meta(resign_zmet_frame(1, pl.push(0))) {
+        #truncated -> true,
+        _ -> false,
+    }
+        && match mc.zabi_decode_zed_meta(resign_zmet_frame(1, patch_byte(pl, 4, 255))) {
+            #badUtf8 -> true,
+            _ -> false,
+        }
+        && is_meta_err(mc.zabi_decode_zed_meta(resign_zmet_frame(1, patch_byte(pl, pl.len - 1, 9))));
+    if !rt_ok { 20 } else if !trunc_ok { 21 } else if !hdr_ok { 22 } else if !pl_fuzz_ok {
+        23
+    } else if !forged_ok { 24 } else { 0 }
+}
+
+/// Fuzzes one binary container format [os] for clean round-trip, truncations, magic & payload corruption.
+local fuzz_one_container(os: HostOs, m: mt.ZedMetaModule) -> bool {
+    bin = emit_container_for_os(os, m);
+    zoff = find_zmet_off(bin);
+    rt_ok = zoff >= 0
+        && match decode_container_for_os(os, bin) {
+            (dm is mt.ZedMetaModule) -> mt.meta_module_eq(m, dm),
+            _ -> false,
+        };
+    cuts: [int] = [0, 4, 16, 63, bin.len div 2, bin.len - 1];
+    trunc_ok = loop i {
+        initial .ok = true;
+        while i < cuts.len && ok;
+        c = if cuts[i] < bin.len then cuts[i] else bin.len - 1;
+        ok' = is_meta_err(decode_container_for_os(os, mt.zabi_slice_bytes(bin, 0, c)));
+    }.ok;
+    mag_ok = is_meta_err(decode_container_for_os(os, flip_byte(bin, 0, 1)))
+        && is_meta_err(decode_container_for_os(os, flip_byte(bin, zoff, 1)));
+    rand_ok = loop i {
+        initial .sd = 40409;
+        initial .ok = true;
+        while i < 12 && ok;
+        (s1, off) = lcg_next(sd, 32);
+        ok' = is_meta_err(decode_container_for_os(os, flip_byte(bin, zoff + 20 + off, 37)));
+        sd' = s1;
+    }.ok;
+    rt_ok && trunc_ok && mag_ok && rand_ok
+}
+
+/// Group 3: Fuzzes ELF64, Mach-O 64, PE/COFF, and Wasm `.zed_meta` containers + ELF64 C-symbol isolation.
+local test_fuzz_containers_all_4() -> int {
+    m = mk_fixture_mod(false);
+    ok_elf = fuzz_one_container(#osLinux, m);
+    ok_mac = fuzz_one_container(#osMacos, m);
+    ok_pe = fuzz_one_container(#osWindows, m);
+    ok_wasm = fuzz_one_container(#osWasm, m);
+    elf = me.zabi_emit_elf64_with_zed_meta(m, [195]);
+    iso_clean = me.zabi_verify_elf64_c_symbol_isolation(elf, m);
+    raw_meta = me.zabi_read_elf64_zed_meta_raw(elf);
+    doc_ok = match me.zabi_elf64_lookup_doc(elf, "math.vec.dot") {
+        (s is Str) -> s == "Computes dot product.",
+        _ -> false,
+    };
+    fn_ok = match me.zabi_elf64_lookup_fn(elf, "math.vec.c_dot") {
+        (f is mt.MetaFnExport) -> f.visibility == #cExport && f.zabi_sym == "zed_c_dot",
+        _ -> false,
+    };
+    // Tamper ELF64 `.symtab` `STV_HIDDEN` byte (2) -> `STV_DEFAULT` (0) to verify isolation rejects.
+    tampered_elf = loop i {
+        initial .out = elf;
+        initial .hit = false;
+        while i + 24 <= elf.len && !hit;
+        if mt.zabi_b_at(elf, i + 4) == 18 && mt.zabi_b_at(elf, i + 5) == 2 {
+            out' = patch_byte(elf, i + 5, 0);
+            hit' = true;
+        };
+    }.out;
+    iso_tamper_rejected = !me.zabi_verify_elf64_c_symbol_isolation(tampered_elf, m);
+    if !ok_elf { 30 } else if !ok_mac { 31 } else if !ok_pe { 32 } else if !ok_wasm { 33 } else if !iso_clean
+        || raw_meta.len == 0
+        || !doc_ok
+        || !fn_ok { 34 } else if !iso_tamper_rejected { 35 } else { 0 }
+}
+
+/// Verifies missing-`src/` & corrupt-dylib fallback safety for one [os].
+local check_os_fallback_matrix(os: HostOs) -> bool {
+    good = emit_container_for_os(os, mk_fixture_mod(false));
+    corrupt = flip_byte(good, find_zmet_off(good) + 21, 13);
+    trunc = mt.zabi_slice_bytes(good, 0, good.len div 2);
+    ab = ArtifactProbe(exists: false, mtime: 0);
+    p2 = ArtifactProbe(exists: true, mtime: 200);
+    p3 = ArtifactProbe(exists: true, mtime: 300);
+    (ra, fa) = resolve_safe_3tier("/opt/libzed", "math.vec", os, p3, good, p2, ab);
+    ok_a = !fa
+        && match ra {
+            (r is TierResolution) -> r.tier == #tierDylib && r.zero_source && r.avoided_recompile,
+            _ -> false,
+        };
+    (rb, fb) = resolve_safe_3tier("/opt/libzed", "math.vec", os, p3, corrupt, p2, ab);
+    ok_b = fb
+        && match rb {
+            (r is TierResolution) -> r.tier == #tierZir && r.zero_source && !r.avoided_recompile,
+            _ -> false,
+        };
+    (rc, fc) = resolve_safe_3tier("/opt/libzed", "math.vec", os, p3, trunc, ab, ab);
+    ok_c = fc && match rc { #notFound(mn) -> mn == "math.vec", _ -> false };
+    (rd, fd) = resolve_safe_3tier(
+        "/opt/libzed",
+        "math.vec",
+        os,
+        ArtifactProbe(exists: true, mtime: 500),
+        corrupt,
+        ArtifactProbe(exists: true, mtime: 100),
+        ArtifactProbe(exists: true, mtime: 400),
+    );
+    ok_d = fd
+        && match rd {
+            (r is TierResolution) -> r.tier == #tierSrc && r.zir_stale && !r.zero_source,
+            _ -> false,
+        };
+    ok_a && ok_b && ok_c && ok_d
+}
+
+/// Group 4: Tests missing `src/`, corrupt-dylib fallback safety across all 4 OSes, and multi-root shadowing.
+local test_missing_src_and_fallback_safety() -> int {
+    ok_all_os = check_os_fallback_matrix(#osLinux)
+        && check_os_fallback_matrix(#osMacos)
+        && check_os_fallback_matrix(#osWindows)
+        && check_os_fallback_matrix(#osWasm);
+    env = LibSearchEnv(
+        os: #osLinux,
+        env_libzed_dir: "/empty/root:/fallback/root",
+        exe_path: "/opt/zed/bin/zedc",
+    );
+    fs: Map(Str, int) = Map()
+        .set("/fallback/root/lib/libmath_vec.so", 150)
+        .set("/fallback/root/zir/math/vec.zir", 250);
+    ok_multi = match resolve_libzed_module(env, "libzed.math.vec", fs) {
+        (r is TierResolution) -> r.tier == #tierZir
+            && r.root_dir == "/fallback/root"
+            && r.dylib_stale
+            && !r.zir_stale
+            && r.zero_source,
+        _ -> false,
+    };
+    if !ok_all_os { 40 } else if !ok_multi { 41 } else { 0 }
+}
+
+/// Group 5: Fail-closed negative controls for invalid paths, empty FS, missing symbols, and corrupt lookups.
+local test_negative_controls() -> int {
+    ok_empty = match validate_and_split_mod("") { #emptyModuleName -> true, _ -> false };
+    bad_mods: [Str] = ["../evil", "a/b", "a\\b", "a:b", "libzed.", "a..b", ".lead", "trail."];
+    ok_bad_mods = loop i {
+        initial .ok = true;
+        while i < bad_mods.len && ok;
+        ok' = match validate_and_split_mod(bad_mods[i]) { #invalidPath(_) -> true, _ -> false };
+    }.ok;
+    ok_bad_root = match plan_module_artifact_paths("", "math.vec", #osLinux) {
+        #invalidPath(_) -> true,
+        _ -> false,
+    };
+    empty_fs: Map(Str, int) = Map();
+    ok_miss = match resolve_module_in_root("/opt/libzed", "math.vec", #osLinux, empty_fs) {
+        #notFound(mn) -> mn == "math.vec",
+        _ -> false,
+    };
+    elf = me.zabi_emit_elf64_with_zed_meta(mk_fixture_mod(false), [195]);
+    ok_no_sym = match me.zabi_elf64_lookup_fn(elf, "math.vec.ghost") { #notFound -> true, _ -> false }
+        && match me.zabi_elf64_lookup_doc(elf, "math.vec.ghost") { #notFound -> true, _ -> false };
+    trunc_elf = mt.zabi_slice_bytes(elf, 0, 32);
+    ok_bad_lkp = match me.zabi_elf64_lookup_fn(trunc_elf, "math.vec.dot") {
+        #badContainer -> true,
+        _ -> false,
+    }
+        && match me.zabi_elf64_lookup_doc(trunc_elf, "math.vec.dot") { #badContainer -> true, _ -> false }
+        && me.zabi_read_elf64_zed_meta_raw(trunc_elf).len == 0;
+    if !ok_empty { 50 } else if !ok_bad_mods { 51 } else if !ok_bad_root { 52 } else if !ok_miss {
+        53
+    } else if !ok_no_sym { 54 } else if !ok_bad_lkp { 55 } else { 0 }
+}
+
+main() -> int {
+    r1 = test_fuzz_stale_mtimes();
+    if r1 != 0 { r1 } else {
+        r2 = test_fuzz_corrupt_meta_codec();
+        if r2 != 0 { r2 } else {
+            r3 = test_fuzz_containers_all_4();
+            if r3 != 0 { r3 } else {
+                r4 = test_missing_src_and_fallback_safety();
+                if r4 != 0 { r4 } else { test_negative_controls() }
+            }
+        }
+    }
+}

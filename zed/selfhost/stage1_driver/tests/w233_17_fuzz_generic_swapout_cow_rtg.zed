@@ -1,0 +1,492 @@
+//! Wave 233 (`w233_17_fuzz_generic_struct_swapout_cow`) pure-Zed RED->GREEN & `--valgrind-slab` fuzz suite
+//! (`PortCaps = []`, zero C shims, zero libc). Stresses monomorphized generic structs (`Handle(T)`,
+//! `Assets(T)`, `Pool(K, V)`) with nested `cs[c]*.method(...)` auto swap-out `RC == 1` in-place mutation vs
+//! `RC > 1` CoW isolation, ZIR boxed-struct swap-out lowering/sim, negative controls, and LCG slab churn.
+
+PortCaps = [];
+
+import check.swapout.auto_swapout_plan.{SwapOutPlan, plan_auto_swapout_builtin, swapout_elem_is_rc};
+import intern.interner.{SymId, interner_intern, interner_new, sym_id};
+import span.types.{span_synthetic};
+import syntax.ast.{arena_alloc_expr, arena_new};
+import syntax.ast.expr.{ExprIndex, ExprMutMethodCall};
+import syntax.ast.expr_ops.{CallArg};
+import zir.memory_plan.{StaticCard};
+import zir.rc.outcome_disjoint.{OutcomeDisjointSummary, outcome_summary_empty, outcome_summary_from_parts};
+import zir.rc_swapout_lower.{
+    ZIR_SWAPOUT_SENTINEL,
+    ZirSwapOutLowerReq,
+    ZirSwapOutLowered,
+    sim_exec_zir_swapout,
+    swap_sim_alloc,
+    swap_sim_drop,
+    swap_sim_dup,
+    swap_sim_heap_new,
+    swap_sim_live_objects,
+    swap_sim_payload,
+    zir_lower_auto_swapout,
+    zir_verify_swapout_lowered,
+};
+
+local type Str = Utf8String;
+
+local LCG_MOD = 2147483647;
+
+/// Heap-owning payload used to stress deep Perceus RC tracking inside monomorphized generic structs.
+struct Mesh { code: int, mass: f64, blob: Str }
+
+/// 1-parameter monomorphized generational handle.
+struct Handle(T) { id: int, gen: int, payload: T }
+
+/// 1-parameter monomorphized generational asset bank.
+struct Assets(T) { count: int, cap: int, items: [Handle(T)], gens: [int], tag: Str }
+
+/// 2-parameter monomorphized pool combining indexed map and nested `Assets(V)`.
+struct Pool(K, V) { ep: int, idx: Map(K, Handle(V)), assets: Assets(V), tag: Str }
+
+local lcg_next(s: int) -> int = bitAnd(s * 1103515245 + 12345, LCG_MOD);
+
+local smod(a: int, m: int) -> int = if m > 0 { if a < 0 { 0 - a } else { a } mod m } else { 0 };
+
+local mk_key(pfx: Str, n: int) -> Str = pfx ++ "_" ++ Utf8String(n);
+
+local mk_wide(pfx: Str, seed: int, lvl: int) -> Str = loop i {
+    initial .s = pfx ++ "_" ++ Utf8String(seed) ++ "_0123456789abcdef";
+    while i < lvl;
+    s' = s ++ "|" ++ s;
+}.s;
+
+local mk_mesh(c: int, p: Str, l: int) -> Mesh = Mesh(
+    code: c,
+    mass: f64(c) * 0.5 + 1.25,
+    blob: mk_wide(p, c, l),
+);
+
+/// Retags a handle with a new identifier and generation.
+Handle.retag(nid: int, ngen: int) -> Handle(T) = this with { id = nid, gen = ngen };
+
+/// Advances the handle generation by `delta`.
+Handle.bump(delta: int) -> Handle(T) = this with { gen = this.gen + delta };
+
+/// Returns true iff handle matches the expected generation and has a non-negative id.
+Handle.is_live(exp_gen: int) -> bool = this.gen == exp_gen && this.id >= 0;
+
+/// Inserts a handle into `Assets(T)` if capacity and id checks pass.
+Assets.insert_h(h: Handle(T)) -> Assets(T) = if this.cap <= 0 || this.items.len >= this.cap || h.id < 0 {
+    this
+} else { this with { count = this.count + 1, items = this.items.push(h), gens = this.gens.push(h.gen) } };
+
+/// Replaces handle at `i` when generation matches `eg`, bumping generation by 1.
+Assets.replace_h(i: int, eg: int, hn: Handle(T)) -> Assets(T) {
+    g = match this.gens[i] { #outOfBounds -> -1, x -> x };
+    if i < 0 || i >= this.items.len || hn.id < 0 || g != eg { this } else {
+        match this.items[i] {
+            #outOfBounds -> this,
+            h -> {
+                h2 = hn.retag(h.id, h.gen + 1);
+                this with {
+                    items = this.items.set(i, h2) else #outOfBounds -> this.items,
+                    gens = this.gens.set(i, h2.gen) else #outOfBounds -> this.gens,
+                }
+            },
+        }
+    }
+}
+
+/// Invalidates slot `i` by incrementing its generation counter if `eg` matches.
+Assets.invalidate_h(i: int, eg: int) -> Assets(T) {
+    g = match this.gens[i] { #outOfBounds -> -1, x -> x };
+    if i < 0 || i >= this.gens.len || g != eg { this } else {
+        this with { gens = this.gens.set(i, g + 1) else #outOfBounds -> this.gens }
+    }
+}
+
+/// Pops the last handle and generation entry from `Assets(T)`.
+Assets.pop_h -> Assets(T) = if this.items.len <= 0 || this.gens.len <= 0 { this } else {
+    ni = match this.items.pop() { #empty -> this.items, r -> r[0] };
+    ng = match this.gens.pop() { #empty -> this.gens, r -> r[0] };
+    this with { items = ni, gens = ng }
+};
+
+/// Counts live handles whose generation still matches `this.gens`.
+Assets.live_count -> int = loop i {
+    initial .acc = 0;
+    while i < this.items.len && i < this.gens.len;
+    g = match this.gens[i] { #outOfBounds -> -1, x -> x };
+    ok = match this.items[i] { #outOfBounds -> false, h -> h.is_live(g) };
+    acc' = if ok { acc + 1 } else { acc };
+}.acc;
+
+/// Upserts key `k` with handle `h` into `Pool(K, V)` and mirrors it into `assets`.
+Pool.upsert(k: K, h: Handle(V)) -> Pool(K, V) = if h.id < 0 { this } else {
+    this with { ep = this.ep + 1, idx = this.idx.set(k, h), assets = this.assets.insert_h(h) }
+};
+
+/// Evicts key `k` from `Pool(K, V)` and advances epoch.
+Pool.evict(k: K) -> Pool(K, V) = this with { ep = this.ep + 1, idx = this.idx.remove(k) };
+
+local mk_ai(c: int, t: Str) -> Assets(int) = Assets(count: 0, cap: c, items: [], gens: [], tag: t);
+
+local mk_am(c: int, t: Str) -> Assets(Mesh) = Assets(count: 0, cap: c, items: [], gens: [], tag: t);
+
+local mk_pis(c: int, t: Str) -> Pool(int, Str) = Pool(
+    ep: 0,
+    idx: Map(),
+    assets: Assets(count: 0, cap: c, items: [], gens: [], tag: t),
+    tag: t,
+);
+
+local mk_psm(c: int, t: Str) -> Pool(Str, Mesh) = Pool(ep: 0, idx: Map(), assets: mk_am(c, t), tag: t);
+
+local h_code(h: Handle(Mesh)) -> int = h.payload.code + (h.id - h.id);
+
+local b_len(bs: [[Handle(Mesh)]], i: int) -> int = (bs[i] else #outOfBounds -> []).len;
+
+local b_code(bs: [[Handle(Mesh)]], b: int, j: int, def: int) -> int = match (bs[b]
+    else #outOfBounds -> [])[j] {
+    #outOfBounds -> def,
+    h -> h_code(h),
+};
+
+local m_code(m: Map(Str, Handle(Mesh)), k: Str) -> int = match m[k] { #notFound -> -1, h -> h_code(h) };
+
+local extract_from_pool(seed: int) -> Handle(Mesh) {
+    h1 = Handle(id: seed, gen: 1, payload: mk_mesh(seed, "keep", 2));
+    h2 = Handle(id: seed + 1, gen: 1, payload: mk_mesh(seed + 1, "drop", 2));
+    p1 = mk_psm(4, "eph").upsert("k_keep", h1).upsert("k_drop", h2).evict("k_drop");
+    match p1.idx["k_keep"] { #notFound -> h2, h -> h.bump(3) }
+}
+
+local test_c1_monomorph_generic_pool() -> int {
+    m3 = mk_mesh(30, "fin", 2);
+    p0 = mk_psm(4, "p0")
+        .upsert("m1", Handle(id: 1, gen: 1, payload: mk_mesh(10, "hull", 2)))
+        .upsert("m2", Handle(id: 2, gen: 1, payload: mk_mesh(20, "wing", 2)));
+    p_s = p0;
+    p1 = p0.evict("m1").upsert("m3", Handle(id: 3, gen: 1, payload: m3));
+    a1 = p1.assets.replace_h(0, 1, Handle(id: 99, gen: 9, payload: m3));
+    ai = mk_ai(4, "i")
+        .insert_h(Handle(id: 1, gen: 1, payload: 100))
+        .insert_h(Handle(id: 2, gen: 1, payload: 200));
+    pi: Pool(int, Assets(int)) = Pool(
+        ep: 1,
+        idx: Map(),
+        assets: Assets(count: 0, cap: 2, items: [], gens: [], tag: "na"),
+        tag: "pi",
+    ).upsert(7, Handle(id: 7, gen: 2, payload: ai));
+    ps = mk_pis(4, "ps").upsert(1, Handle(id: 1, gen: 1, payload: mk_wide("s", 1, 2)));
+    ho = extract_from_pool(42);
+    s_ok = p_s.ep == 2
+        && m_code(p_s.idx, "m1") == 10
+        && m_code(p1.idx, "m1") == -1
+        && m_code(p1.idx, "m3") == 30;
+    r_ok = match a1.items[0] {
+        #outOfBounds -> false,
+        h -> h_code(h) == 30 && h.gen == 2 && h.payload.mass > 16.0 && h.payload.mass < 16.5,
+    };
+    n_ok = pi.ep == 2 && pi.assets.count == 1 && ai.count == 2 && ai.items.len == 2;
+    o_ok = ho.id == 42 && ho.gen == 4 && h_code(ho) == 42 && ps.assets.live_count() == 1;
+    if !s_ok { 11 } else if !r_ok { 12 } else if !n_ok { 13 } else if !o_ok { 14 } else { 0 }
+}
+
+local test_c2_arr_swapout_cow() -> int {
+    r = loop step {
+        initial .bs: [[Handle(Mesh)]] = [
+            [Handle(id: 1, gen: 1, payload: mk_mesh(11, "b0", 1))],
+            [Handle(id: 2, gen: 1, payload: mk_mesh(22, "b1", 1))],
+        ];
+        initial .as_arr: [Assets(int)] = [mk_ai(8, "a0"), mk_ai(8, "a1")];
+        initial .ok = true;
+        while step < 5;
+        hs = Handle(id: 10 + step, gen: 1, payload: mk_mesh(100 + step, "st", 1));
+        as_arr[step mod 2]*.insert_h(Handle(id: step, gen: 1, payload: step * 7));
+        ok' = if step == 0 {
+            bs[0]*.push(hs);
+            ok && b_len(bs, 0) == 2 && b_code(bs, 0, 1, -1) == 100
+        } else if step == 1 {
+            os = bs;
+            bs[0]*.push(hs);
+            bs[1]*.set(0, Handle(id: 99, gen: 2, payload: mk_mesh(999, "ov", 1)));
+            ok
+                && b_len(os, 0) == 2
+                && b_code(os, 1, 0, -1) == 22
+                && b_len(bs, 0) == 3
+                && b_code(bs, 1, 0, -1) == 999
+        } else if step == 2 {
+            ins = bs[0] else #outOfBounds -> [];
+            bs[0]*.push(hs);
+            ok && ins.len == 3 && b_len(bs, 0) == 4 && b_code(bs, 0, 3, -1) == 102
+        } else if step == 3 {
+            o3 = bs;
+            i3 = bs[0] else #outOfBounds -> [];
+            bs[0]*.pop();
+            ok && b_len(o3, 0) == 4 && i3.len == 4 && b_len(bs, 0) == 3
+        } else {
+            bs[0]*.push(hs);
+            ok && b_len(bs, 0) == 4 && b_code(bs, 0, 3, -1) == 104
+        };
+    };
+    a0_cnt = (r.as_arr[0] else #outOfBounds -> mk_ai(0, "")).count;
+    if !r.ok || a0_cnt != 3 { 21 } else { 0 }
+}
+
+local test_c2_map_pool_swapout_cow() -> int {
+    r = loop i {
+        initial .ms: [Map(Str, Handle(Mesh))] = [Map(), Map()];
+        initial .p = mk_psm(16, "swap_p");
+        initial .ok = true;
+        while i < 8;
+        c = bitAnd(i, 1);
+        k = mk_key("mk", i);
+        h = Handle(id: i, gen: 1, payload: mk_mesh(i * 10 + 1, "mp", 1));
+        ms[c]*.set(k, h);
+        p.assets.items*.push(h);
+        p.assets.gens*.push(1);
+        p.idx*.set(k, h);
+        ok' = if i == 4 {
+            mo = ms;
+            mi = ms[0] else #outOfBounds -> Map();
+            ps = p;
+            ms[0]*.set("ck", Handle(id: 77, gen: 1, payload: mk_mesh(777, "cw", 1)));
+            p.idx*.set("cp", Handle(id: 88, gen: 1, payload: mk_mesh(888, "cp", 1)));
+            p.assets.items*.pop();
+            p.assets.gens*.pop();
+            o0 = mo[0] else #outOfBounds -> Map();
+            c0 = ms[0] else #outOfBounds -> Map();
+            ok
+                && m_code(o0, "ck") == -1
+                && m_code(mi, "ck") == -1
+                && m_code(c0, "ck") == 777
+                && m_code(ps.idx, "cp") == -1
+                && m_code(p.idx, "cp") == 888
+                && ps.assets.items.len == p.assets.items.len + 1
+        } else { ok };
+    };
+    if !r.ok || r.p.assets.items.len != 7 { 22 } else { 0 }
+}
+
+local early_return_swapout(seed: int, stop_at: int) -> int {
+    r = loop i {
+        initial .bs: [[Handle(Mesh)]] = [[], []];
+        initial .p = mk_psm(16, "early");
+        initial .acc = 0;
+        while i < 20;
+        c = bitAnd(i, 1);
+        h = Handle(id: i + seed, gen: 1, payload: mk_mesh(i + seed, "er", 2));
+        bs[c]*.push(h);
+        p.assets.items*.push(h);
+        p.assets.gens*.push(1);
+        if i == stop_at {
+            b_snap = bs;
+            p_snap = p;
+            bs[c]*.push(Handle(id: 999, gen: 1, payload: mk_mesh(999, "ret", 2)));
+            p.idx*.set("ret_k", h);
+            return acc + b_len(b_snap, c) + b_len(bs, c) + p_snap.assets.items.len;
+        };
+        acc' = acc + b_len(bs, c);
+    };
+    r.acc + r.p.assets.items.len
+}
+
+local test_c3_early_ret_and_neg() -> int {
+    h_ok = Handle(id: 1, gen: 1, payload: mk_mesh(10, "ok", 2));
+    h_st = Handle(id: 1, gen: 99, payload: mk_mesh(99, "stale", 2));
+    h_ng = Handle(id: -4, gen: 1, payload: mk_mesh(44, "neg", 2));
+    a0 = mk_am(2, "neg_a").insert_h(h_ok).insert_h(h_ng);
+    a1 = a0.replace_h(0, 99, h_st).replace_h(-1, 1, h_st).replace_h(9, 1, h_st);
+    a2 = a1.invalidate_h(0, 99).invalidate_h(0, 1);
+    a_z = mk_am(0, "cap0").insert_h(h_ok).pop_h();
+    p0 = mk_psm(2, "neg_p").upsert("bad", h_ng).evict("missing");
+    er1 = early_return_swapout(100, 7);
+    er2 = early_return_swapout(200, 99);
+    orig_ok = match a1.items[0] { #outOfBounds -> false, h -> h_code(h) == 10 && h.gen == 1 };
+    if a0.items.len != 1 || !orig_ok { 31 } else if a2.live_count() != 0 || a_z.items.len != 0 {
+        32
+    } else if p0.idx.len != 0 || er1 <= 0 || er2 <= 0 { 33 } else { 0 }
+}
+
+local mk_zreq(
+    pl: SwapOutPlan,
+    card: StaticCard,
+    out: OutcomeDisjointSummary,
+    cov: [SymId],
+    mr: bool,
+) -> ZirSwapOutLowerReq = ZirSwapOutLowerReq(
+    region: 1,
+    node: 10,
+    outer_val: 1,
+    idx_val: 2,
+    elem_val: 3,
+    elem_out_val: 4,
+    taken_flag_val: 5,
+    arg_vals: [6],
+    outer_card: card,
+    plan: pl,
+    outcome: out,
+    covered_atoms: cov,
+    untouched_atoms: [],
+    may_early_return: mr,
+);
+
+local sim_boxed_swapout(lo_u: ZirSwapOutLowered, lo_f: ZirSwapOutLowered) -> int {
+    (h1, e0) = swap_sim_alloc(swap_sim_heap_new(), false, [], 100);
+    (h2, e1) = swap_sim_alloc(h1, false, [], 200);
+    (h3, oid) = swap_sim_alloc(h2, true, [e0, e1], 0);
+    ok_rc1 = match sim_exec_zir_swapout(h3, lo_u, oid, 0, 23, #simNormal) {
+        #outOfBounds -> false,
+        r -> r.used_fast_swapout
+            && r.elem_rc_during_method == 1
+            && r.slot_during_method == ZIR_SWAPOUT_SENTINEL
+            && r.heap.inplace_rc1_hits == 1
+            && r.heap.cow_copies == 0
+            && swap_sim_payload(r.heap, e0) == 123
+            && swap_sim_live_objects(swap_sim_drop(r.heap, r.outer_out_id)) == 0,
+    };
+    ok_err = match sim_exec_zir_swapout(h3, lo_f, oid, 1, 99, #simMethodErr) {
+        #outOfBounds -> false,
+        r -> r.restored_original
+            && r.heap.restores == 1
+            && swap_sim_payload(r.heap, e1) == 200
+            && swap_sim_live_objects(swap_sim_drop(r.heap, r.outer_out_id)) == 0,
+    };
+    ok_out = match sim_exec_zir_swapout(swap_sim_dup(h3, oid), lo_u, oid, 0, 50, #simNormal) {
+        #outOfBounds -> false,
+        r -> r.used_cow_fallback
+            && r.heap.cow_copies >= 2
+            && swap_sim_payload(r.heap, e0) == 100
+            && swap_sim_live_objects(swap_sim_drop(swap_sim_drop(r.heap, oid), r.outer_out_id)) == 0,
+    };
+    ok_in = match sim_exec_zir_swapout(swap_sim_dup(h3, e0), lo_u, oid, 0, 77, #simNormal) {
+        #outOfBounds -> false,
+        r -> r.used_fast_swapout
+            && r.elem_rc_during_method == 2
+            && r.heap.cow_copies == 1
+            && swap_sim_live_objects(swap_sim_drop(swap_sim_drop(r.heap, r.outer_out_id), e0)) == 0,
+    };
+    if !ok_rc1 { 42 } else if !ok_err { 43 } else if !ok_out { 45 } else if !ok_in { 46 } else { 0 }
+}
+
+local test_c4_zir_boxed_plan_and_sim() -> int {
+    sp = span_synthetic();
+    (it1, s_cs) = interner_intern(interner_new(), "cs");
+    (it2, s_c) = interner_intern(it1, "c");
+    (it3, s_x) = interner_intern(it2, "x");
+    (it4, s_push) = interner_intern(it3, "push");
+    (a1, e_cs) = arena_alloc_expr(arena_new(), #name(s_cs), sp);
+    (a2, e_c) = arena_alloc_expr(a1, #name(s_c), sp);
+    (a3, e_x) = arena_alloc_expr(a2, #name(s_x), sp);
+    (a4, e_ix) = arena_alloc_expr(a3, #index(ExprIndex(receiver: e_cs, index: e_c)), sp);
+    (a5, c_ok) = arena_alloc_expr(
+        a4,
+        #mutMethodCall(
+            ExprMutMethodCall(
+                receiver: e_ix,
+                method: s_push,
+                args: [CallArg(label: #none, value: e_x, span: sp)],
+            ),
+        ),
+        sp,
+    );
+    (a6, c_al) = arena_alloc_expr(
+        a5,
+        #mutMethodCall(
+            ExprMutMethodCall(
+                receiver: e_ix,
+                method: s_push,
+                args: [CallArg(label: #none, value: e_cs, span: sp)],
+            ),
+        ),
+        sp,
+    );
+    ls = Set().insert("cs");
+    gl0: Set(Str) = Set();
+    p_box = plan_auto_swapout_builtin(a6, it4, c_ok, ls, gl0, #boxedStruct, #infallible);
+    r_al = plan_auto_swapout_builtin(a6, it4, c_al, ls, gl0, #boxedStruct, #infallible);
+    r_unb = plan_auto_swapout_builtin(a6, it4, c_ok, ls, gl0, #unboxedStruct, #infallible);
+    oob = sym_id(7);
+    lo_u = zir_lower_auto_swapout(mk_zreq(p_box, #unique, outcome_summary_empty(), [], false));
+    pl_f = p_box with { method_name = "set", needs_restore_on_err = true };
+    lo_f = zir_lower_auto_swapout(
+        mk_zreq(pl_f, #dynamic, outcome_summary_from_parts([oob], false), [oob], true),
+    );
+    ok_p = p_box.eligible
+        && swapout_elem_is_rc(#boxedStruct)
+        && !r_al.eligible
+        && r_al.reject_reason is #aliasedArg
+        && !r_unb.eligible
+        && r_unb.reject_reason is #nonRcElem
+        && lo_u.uses_swapout
+        && zir_verify_swapout_lowered(lo_u)
+        && lo_f.has_restore_guard
+        && zir_verify_swapout_lowered(lo_f)
+        && !zir_verify_swapout_lowered(lo_u with { sentinel_val = 99 });
+    if !ok_p { 41 } else { sim_boxed_swapout(lo_u, lo_f) }
+}
+
+local test_c5_lcg_vg_slab_cow_churn() -> int {
+    st = loop i {
+        initial .s = 233179991;
+        initial .bs: [[Handle(Mesh)]] = [[], [], [], []];
+        initial .ms: [Map(Str, Handle(Mesh))] = [Map(), Map(), Map()];
+        initial .pm = mk_psm(128, "churn_m");
+        initial .ps = mk_pis(128, "churn_s");
+        initial .ok = true;
+        initial .chk = 0;
+        while i < 200 && ok;
+        s1 = lcg_next(s);
+        c = smod(s1, 4);
+        mc = smod(s1, 3);
+        lvl = smod(s1, 2) + 1;
+        hm = Handle(id: i + 1, gen: 1, payload: mk_mesh(smod(s1, 997), "ch", lvl));
+        hs = Handle(id: i + 1, gen: 1, payload: mk_wide("cs", i, lvl));
+        bs[c]*.push(hm);
+        if i mod 5 == 0 && b_len(bs, c) > 0 {
+            bs[c]*.set(0, Handle(id: i + 1, gen: 2, payload: mk_mesh(i, "hd", 1)));
+        };
+        if i mod 7 == 0 && b_len(bs, c) > 0 {
+            bs[c]*.pop();
+        };
+        ms[mc]*.set(mk_key("k", i mod 24), hm);
+        if i mod 11 == 0 {
+            ms[mc]*.remove(mk_key("k", (i + 3) mod 24));
+        };
+        pm.assets.items*.push(hm);
+        pm.assets.gens*.push(1);
+        pm.idx*.set(mk_key("pm", i mod 32), hm);
+        ps1 = if i mod 4 == 0 { ps.evict(i mod 16) } else { ps.upsert(i mod 16, hs) };
+        ok' = if i mod 23 == 11 {
+            bs_s = bs;
+            b_in = bs[c] else #outOfBounds -> [];
+            ms_s = ms[mc] else #outOfBounds -> Map();
+            pm_s = pm;
+            old_l = b_len(bs_s, c);
+            pk = mk_key("prb", i);
+            pv = 8000 + i;
+            bs[c]*.push(Handle(id: pv, gen: 1, payload: mk_mesh(pv, "prb", 1)));
+            ms[mc]*.set(pk, Handle(id: pv, gen: 1, payload: mk_mesh(pv, "mp", 1)));
+            pm.idx*.set(pk, hm);
+            cur_m = ms[mc] else #outOfBounds -> Map();
+            ok
+                && b_len(bs_s, c) == old_l
+                && b_in.len == old_l
+                && b_len(bs, c) == old_l + 1
+                && m_code(ms_s, pk) == -1
+                && m_code(cur_m, pk) == pv
+                && m_code(pm_s.idx, pk) == -1
+        } else { ok };
+        ps' = ps1;
+        chk' = chk + b_len(bs, c) + pm.assets.items.len;
+        s' = s1;
+    };
+    if !st.ok { 51 } else if st.chk <= 0 || st.pm.assets.items.len != 200 { 52 } else { 0 }
+}
+
+/// Entrypoint: runs all 5 adversarial monomorphized generic struct + auto swap-out CoW campaigns.
+main() -> int {
+    r1 = test_c1_monomorph_generic_pool();
+    r2 = if r1 != 0 { r1 } else { test_c2_arr_swapout_cow() };
+    r3 = if r2 != 0 { r2 } else { test_c2_map_pool_swapout_cow() };
+    r4 = if r3 != 0 { r3 } else { test_c3_early_ret_and_neg() };
+    r5 = if r4 != 0 { r4 } else { test_c4_zir_boxed_plan_and_sim() };
+    if r5 != 0 { r5 } else { test_c5_lcg_vg_slab_cow_churn() }
+}
