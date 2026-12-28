@@ -5,14 +5,18 @@
 # TextMate/VS Code grammar parity, and zedpl branding checks.
 #
 # Usage:
-#   scripts/check_v091_pre_release_gates.sh [--with-lean] [--with-live-e2e] [--fail-fast] [--self-test] [--help]
+#   scripts/check_v091_pre_release_gates.sh [--dry-run] [--list-gates] [--gate <glob>] [--with-lean] [--with-live-e2e] [--fail-fast] [--self-test] [--help]
 set -euo pipefail
+unset BASH_ENV
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WITH_LEAN=0
 WITH_LIVE_E2E=0
 FAIL_FAST=0
 SELF_TEST=0
+DRY_RUN=0
+LIST_GATES=0
+GATE_FILTER=""
 
 usage() {
   cat <<'EOF'
@@ -35,6 +39,9 @@ Runs all non-network pre-v0.9.1 release invariants and CI packaging-and-scripts 
  11. Fail-closed test discovery manifest, exit-code audit, and script self-tests
 
 Options:
+  --dry-run        Print every gate and validate referenced local files without executing commands (zero network)
+  --list-gates     List every discovered gate name in execution order and exit 0 (zero network)
+  --gate <glob>    Run only gates matching the shell glob pattern (e.g. 'ci:*', 'branding:*')
   --with-lean      Also execute check_lean_proofs.sh, negative Lean test, and test_lean_audit_l2_l3.mjs (requires Lean 4)
   --with-live-e2e  Also execute live-compiler Option-2 E2E harnesses (requires /tmp/stage2_latest)
   --fail-fast      Stop immediately on the first failing gate
@@ -52,6 +59,22 @@ while [ "$#" -gt 0 ]; do
     --with-live-e2e)
       WITH_LIVE_E2E=1
       shift
+      ;;
+    --dry-run)
+      DRY_RUN=1
+      shift
+      ;;
+    --list-gates)
+      LIST_GATES=1
+      shift
+      ;;
+    --gate)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "error: --gate requires a non-empty glob pattern" >&2
+        exit 2
+      fi
+      GATE_FILTER="$2"
+      shift 2
       ;;
     --fail-fast)
       FAIL_FAST=1
@@ -88,12 +111,49 @@ export ZED_OFFLINE=1
 PASS_COUNT=0
 FAIL_COUNT=0
 SKIP_COUNT=0
+MATCHED_COUNT=0
 FAILED_GATES=()
 SKIPPED_GATES=()
 
 run_gate() {
   local name="$1"
   shift
+  if [ -n "$GATE_FILTER" ]; then
+    # shellcheck disable=SC2254
+    case "$name" in
+      $GATE_FILTER) ;;
+      *) return 0 ;;
+    esac
+  fi
+  MATCHED_COUNT=$((MATCHED_COUNT + 1))
+  if [ "$LIST_GATES" -eq 1 ]; then
+    printf '%s\n' "$name"
+    return 0
+  fi
+  if [ "$DRY_RUN" -eq 1 ]; then
+    local arg missing=0
+    for arg in "$@"; do
+      case "$arg" in
+        "${REPO_ROOT}"/*)
+          if [ ! -e "$arg" ]; then
+            echo "    FAIL: ${name} (missing local file: ${arg})" >&2
+            missing=1
+          fi
+          ;;
+      esac
+    done
+    if [ "$missing" -ne 0 ]; then
+      FAIL_COUNT=$((FAIL_COUNT + 1))
+      FAILED_GATES+=("${name} (missing-file)")
+      if [ "$FAIL_FAST" -eq 1 ]; then
+        exit 1
+      fi
+      return 0
+    fi
+    PASS_COUNT=$((PASS_COUNT + 1))
+    echo "==> [DRY-RUN] ${name}: $*"
+    return 0
+  fi
   local log_file="${TMP_LOG_DIR}/$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_').log"
   echo "==> [GATE] ${name}"
   local rc=0
@@ -433,8 +493,12 @@ check_install_sh_prefix_normalization() {
   cmp -s "$inst_ps1" "$site_ps1" || { echo "packaging/install.ps1 differs from docs/site/install.ps1" >&2; return 1; }
 
   # Static check: lexical/trailing-slash normalization + trailing /bin leaf -> dirname prefix (never bin/lib)
-  if ! grep -Fq 'NORM_INSTALL_DIR="$(normalize_path_lexical "$INSTALL_DIR")"' "$inst_sh" \
-    && ! grep -Fq 'NORM_INSTALL_DIR="${NORM_INSTALL_DIR%/}"' "$inst_sh" \
+  if grep -Fq 'NORM_INSTALL_DIR="$(normalize_path_lexical "$INSTALL_DIR")"' "$inst_sh"; then
+    grep -Fq 'normalize_path_lexical()' "$inst_sh" || {
+      echo "install.sh calls normalize_path_lexical but does not define it" >&2
+      return 1
+    }
+  elif ! grep -Fq 'NORM_INSTALL_DIR="${NORM_INSTALL_DIR%/}"' "$inst_sh" \
     && ! grep -Fq 'NORM_INSTALL_DIR="${INSTALL_DIR%/}"' "$inst_sh"; then
     echo "install.sh missing trailing-slash/lexical path normalization" >&2
     return 1
@@ -568,6 +632,81 @@ for jname, job in rel_doc["jobs"].items():
             bash_steps += 1
 
 print(f"verified {len(wf_paths)} workflow YAML files + release.yml ({len(rel_doc['jobs'])} jobs, {bash_steps} bash steps syntax-checked)")
+PY
+}
+
+check_cross_os_isa_workflow() {
+  python3 - "$REPO_ROOT" <<'PY'
+import os, re, subprocess, sys, yaml
+
+repo = sys.argv[1]
+wf_path = os.path.join(repo, ".github/workflows/cross-os-isa-syscalls.yml")
+raw = open(wf_path, "r", encoding="utf-8").read()
+doc = yaml.safe_load(raw)
+assert isinstance(doc, dict) and "jobs" in doc, "invalid cross-os-isa-syscalls.yml"
+assert str((doc.get("env") or {}).get("FORCE_JAVASCRIPT_ACTIONS_TO_NODE24", "")) == "true", \
+    "cross-os-isa-syscalls.yml must set FORCE_JAVASCRIPT_ACTIONS_TO_NODE24='true'"
+
+on_cfg = doc.get("on") or doc.get(True) or {}
+for trig in ("workflow_call", "workflow_dispatch"):
+    trig_cfg = on_cfg.get(trig)
+    assert isinstance(trig_cfg, dict), f"cross-os-isa-syscalls.yml {trig} must define inputs mapping"
+    inputs = trig_cfg.get("inputs") or {}
+    for inp in ("bootstrap_tag", "bootstrap_sha256"):
+        assert inp in inputs, f"cross-os-isa-syscalls.yml {trig}.inputs missing {inp}"
+
+expected_native = {
+    "x86_64-linux": ("ubuntu-latest", ""),
+    "aarch64-linux": ("ubuntu-24.04-arm", ""),
+    "x86_64-macos": ("macos-15-intel", ""),
+    "aarch64-macos": ("macos-26", ""),
+    "x86_64-windows": ("windows-latest", ".exe"),
+    "aarch64-windows": ("windows-11-arm", ".exe"),
+}
+native_job = doc["jobs"]["native-os-isa"]
+matrix_inc = native_job["strategy"]["matrix"]["include"]
+found_native = {entry["target_id"]: (entry["runs_on"], entry["ext"]) for entry in matrix_inc}
+assert found_native == expected_native, f"native-os-isa matrix mismatch: {found_native} != {expected_native}"
+
+qemu_runs = "\n".join(str(st.get("run", "")) for st in doc["jobs"]["qemu-emulated-isa"]["steps"] if isinstance(st, dict))
+wasi_runs = "\n".join(str(st.get("run", "")) for st in doc["jobs"]["wasm32-wasi"]["steps"] if isinstance(st, dict))
+assert "--target riscv64-linux" in qemu_runs, "qemu-emulated-isa missing --target riscv64-linux"
+assert "zedc-wasm32-wasi.wasm" in wasi_runs and "zedc-cross-wasm32-wasi.wasm" in wasi_runs, "wasm32-wasi missing dual WASI binaries"
+assert re.search(r"install_pinned_tool\.sh\s+wasmtime[\s\S]*?--sha256\s+[0-9a-f]{64}", wasi_runs), \
+    "wasm32-wasi missing SHA-256 pinned wasmtime install"
+
+# Verify --zero-c-shim on every build-native, build-stage1, and test-suite call
+joined = re.sub(r"\\\n", " ", raw)
+for m in re.finditer(r"build_pure_zed_release\.sh\s+(?:build-native|build-stage1|test-suite)[^\n]*", joined):
+    blob = m.group(0)
+    assert "--zero-c-shim" in blob, f"cross-os-isa-syscalls.yml call missing --zero-c-shim: {blob}"
+    for bad in ("--cc", "--rt-shim", "--legacy-c-shim"):
+        assert bad not in blob, f"cross-os-isa-syscalls.yml call passes forbidden {bad}: {blob}"
+
+# Verify bootstrap pinning hooks in all 3 jobs
+for jname in ("native-os-isa", "qemu-emulated-isa", "wasm32-wasi"):
+    job = doc["jobs"][jname]
+    jenv = job.get("env") or {}
+    assert "BOOTSTRAP_TAG" in jenv and "BOOTSTRAP_SHA256" in jenv, f"{jname} missing BOOTSTRAP_TAG/BOOTSTRAP_SHA256 env"
+    jruns = "\n".join(str(st.get("run", "")) for st in job["steps"] if isinstance(st, dict))
+    for tok in ("--bootstrap-tag", "--bootstrap-sha256", "ZED_BOOTSTRAP_BIN"):
+        assert tok in jruns, f"{jname} missing bootstrap pinning hook {tok}"
+
+# Verify 40-char SHA pinning on actions and bash -n on all bash steps
+pin_rx = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$")
+bash_steps = 0
+for jname, job in doc["jobs"].items():
+    for idx, step in enumerate(job.get("steps") or []):
+        uses = step.get("uses")
+        if isinstance(uses, str) and not uses.startswith("./"):
+            assert pin_rx.match(uses), f"unpinned action in {jname}[{idx}]: {uses}"
+        if step.get("shell") == "bash" and isinstance(step.get("run"), str):
+            sanitized = re.sub(r"\$\{\{[^}]*\}\}", "GHA_EXPR", step["run"])
+            res = subprocess.run(["bash", "-n"], input=sanitized, text=True, capture_output=True)
+            assert res.returncode == 0, f"cross-os-isa-syscalls.yml bash -n error in {jname}[{idx}]: {res.stderr}"
+            bash_steps += 1
+
+print(f"verified cross-os-isa-syscalls.yml (8 targets: 6 native + riscv64-linux + wasm32-wasi, --zero-c-shim, bootstrap pinning, {bash_steps} bash steps)")
 PY
 }
 
@@ -875,6 +1014,8 @@ run_gate "zero-c-shim:4bin-12plugin-wiring" check_zero_c_shim_4bin_12plugin_wiri
 run_gate "packaging:install.sh-non-bin-lib-prefix" check_install_sh_prefix_normalization
 run_gate "ci:release.yml-yaml-and-two-binary-gates" check_release_workflow_yaml
 run_gate "ci:ci.yml-b11-t11-fail-closed-gates" check_ci_workflow_b11_t11_gates
+run_gate "ci:cross-os-isa-syscalls.yml-8target-matrix-and-pinning" check_cross_os_isa_workflow
+run_gate "packaging:tests/packaging/test_w173_19_ci_workflow_matrix.py" python3 "${REPO_ROOT}/tests/packaging/test_w173_19_ci_workflow_matrix.py"
 run_gate "lean:proof-gates-wiring" check_lean_proof_gates_wiring
 run_gate "parity:1-2-4-8-core-c-vs-zed-wiring" check_c_vs_zed_multicore_parity_wiring
 run_gate "option2-e2e:scripts/tests/test_two_binary_release_e2e.sh" check_option2_two_binary_release_e2e_manifest
@@ -993,7 +1134,27 @@ run_gate "ci:test_corpus_e2e.sh --self-test" bash "${REPO_ROOT}/scripts/test_cor
 run_gate "ci:test_bootstrap_gate.sh --list-gates" bash "${REPO_ROOT}/scripts/test_bootstrap_gate.sh" --list-gates
 run_gate "ci:verify_audit_and_bench_parity.sh --self-test" bash "${REPO_ROOT}/scripts/verify_audit_and_bench_parity.sh" --self-test
 
+if [ -n "$GATE_FILTER" ] && [ "$MATCHED_COUNT" -eq 0 ]; then
+  echo "error: no gates matched --gate '${GATE_FILTER}'" >&2
+  exit 2
+fi
+if [ "$LIST_GATES" -eq 1 ]; then
+  echo "V091_PRE_RELEASE_GATES_LIST_OK: total=${MATCHED_COUNT}"
+  exit 0
+fi
 echo "================================================================"
+if [ "$DRY_RUN" -eq 1 ]; then
+  echo "V091_PRE_RELEASE_GATES_DRY_RUN_SUMMARY: pass=${PASS_COUNT} fail=${FAIL_COUNT} skip=${SKIP_COUNT}"
+  if [ "$FAIL_COUNT" -ne 0 ]; then
+    echo "FAILED DRY-RUN GATES:" >&2
+    for g in "${FAILED_GATES[@]}"; do
+      echo "  - ${g}" >&2
+    done
+    exit 1
+  fi
+  echo "V091_PRE_RELEASE_GATES_DRY_RUN_OK: total=${PASS_COUNT}"
+  exit 0
+fi
 echo "V091_PRE_RELEASE_GATES_SUMMARY: pass=${PASS_COUNT} fail=${FAIL_COUNT} skip=${SKIP_COUNT}"
 if [ "$FAIL_COUNT" -ne 0 ]; then
   echo "FAILED GATES:" >&2
