@@ -1,0 +1,497 @@
+//! Pure-Zed Low-ZIR Wave L3 Multi-Return, Small-Struct Register-Pair Return & `sret` Copy-Elision Pass
+//! (`w232_12`, grounded in `w226_01` P13 & `w226_03` P8; `PortCaps = []`).
+//!
+//! 1. [classify_return_abi]: routes `<= 8B` -> `#scalar_reg`, `9..=16B` non-RC/non-`@cryptosafe` ->
+//!    `#reg_pair` (`IR[#ret_word]`), `> 16B` or RC/secret -> `#sret_mem`.
+//! 2. Promotes non-escaping 16B `IR[#rt_stack_alloca]` returns to `IR[#ret_word](v0, v1)`.
+//! 3. Elides callee NRVO & caller `TIER3_TAG[#sret_call]` temporary `rt_memcpy` copies with alias/escape
+//!    controls, and canonicalizes `>= 3` homogeneous `IR[#ret]`/`IR[#ret_word]` epilogues (`w226_03` P8).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_validate};
+import opt.lowzir_peep.copy_dse_lse_copy.{compact_ir};
+import stage1_driver.ir_opt_sret_and_frame_arena_helpers.{TIER3_TAG};
+
+/// Return ABI class tags (`0` = single scalar reg, `1` = 2-word reg pair, `2` = caller-owned `sret`).
+ABI_CLASS = { #scalar_reg -> 0, #reg_pair -> 1, #sret_mem -> 2 };
+
+local L3_K = { #word_bytes -> 8, #pair_bytes -> 16, #min_epilogue_rets -> 3 };
+
+/// Telemetry counters returned by [optimize_sret_multireturn_fn] and [optimize_sret_multireturn_workspace].
+struct SretMultireturnStats {
+    reg_pairs_promoted: int = 0,
+    sret_nrvo_elided: int = 0,
+    sret_caller_copies_elided: int = 0,
+    epilogue_rets_merged: int = 0,
+    epilogue_retwords_merged: int = 0,
+    insts_saved: int = 0,
+    rejected_escape: int = 0,
+    rejected_alias_barrier: int = 0,
+    rejected_size_mismatch: int = 0,
+    rejected_partial_init: int = 0,
+    fns_skipped_cryptosafe: int = 0,
+    fns_rolled_back: int = 0,
+}
+
+/// Returns a zeroed [SretMultireturnStats] record.
+sret_multireturn_stats_zero() -> SretMultireturnStats = SretMultireturnStats();
+
+/// Sums two [SretMultireturnStats] records field-by-field.
+sret_multireturn_stats_add(
+    a: SretMultireturnStats,
+    b: SretMultireturnStats,
+) -> SretMultireturnStats = SretMultireturnStats(
+    reg_pairs_promoted: a.reg_pairs_promoted + b.reg_pairs_promoted,
+    sret_nrvo_elided: a.sret_nrvo_elided + b.sret_nrvo_elided,
+    sret_caller_copies_elided: a.sret_caller_copies_elided + b.sret_caller_copies_elided,
+    epilogue_rets_merged: a.epilogue_rets_merged + b.epilogue_rets_merged,
+    epilogue_retwords_merged: a.epilogue_retwords_merged + b.epilogue_retwords_merged,
+    insts_saved: a.insts_saved + b.insts_saved,
+    rejected_escape: a.rejected_escape + b.rejected_escape,
+    rejected_alias_barrier: a.rejected_alias_barrier + b.rejected_alias_barrier,
+    rejected_size_mismatch: a.rejected_size_mismatch + b.rejected_size_mismatch,
+    rejected_partial_init: a.rejected_partial_init + b.rejected_partial_init,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+    fns_rolled_back: a.fns_rolled_back + b.fns_rolled_back,
+);
+
+/// Returns total rewrites performed across all Wave L3 sub-passes.
+sret_multireturn_total_rewrites(s: SretMultireturnStats) -> int = s.reg_pairs_promoted
+    + s.sret_nrvo_elided
+    + s.sret_caller_copies_elided
+    + s.epilogue_rets_merged
+    + s.epilogue_retwords_merged;
+
+/// Classifies a return value of [n_bytes] bytes into `ABI_CLASS[#scalar_reg]`, `[#reg_pair]`, or
+/// `[#sret_mem]`.
+classify_return_abi(n_bytes: int, has_rc_child: bool, is_cryptosafe: bool) -> int = if n_bytes
+    <= L3_K[#word_bytes] { ABI_CLASS[#scalar_reg] } else if n_bytes <= L3_K[#pair_bytes]
+    && !has_rc_child
+    && !is_cryptosafe { ABI_CLASS[#reg_pair] } else { ABI_CLASS[#sret_mem] };
+
+local ir_is_valid(f: IrFunc) -> bool = match ir_validate(f) {
+    #invalidIr -> false,
+    #cryptoViolation -> false,
+    _ -> true,
+};
+
+local const_i64_val(f: IrFunc, v: int) -> (bool, int) = if v >= 0
+    && v < f.ops.len
+    && gi(f.ops, v, -1) == IR[#const_i64] { (true, gi(f.imm, v, 0)) } else { (false, 0) };
+
+local alloca_bytes(f: IrFunc, i: int) -> int = if gi(f.ops, i, -1) == IR[#rt_stack_alloca] {
+    (ok, sz) = const_i64_val(f, gi(f.a0, i, -1));
+    if ok && sz > 0 then sz else -1
+} else { -1 };
+
+local is_barrier_op(op: int) -> bool = ir_is_call(op)
+    || op == IR[#wipe]
+    || op == IR[#rt_syscall6]
+    || op >= IR[#rt_atomic_fetch_add] && op <= IR[#rt_memset];
+
+local slice_has(xs: [int], st: int, ln: int, v: int) -> bool = loop k {
+    initial .hit = false;
+    while k < ln && !hit;
+    hit' = gi(xs, st + k, -1) == v;
+}.hit;
+
+local inst_uses_v(f: IrFunc, i: int, v: int) -> bool {
+    (op, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    ir_uses_a0(op) && u0 == v
+        || ir_uses_a1(op) && u1 == v
+        || ir_uses_a2(op) && u2 == v
+        || ir_uses_call_args(op) && slice_has(f.call_args, u1, u2, v)
+        || op == IR[#jmp] && slice_has(f.phi_srcs, u1, u2, v)
+}
+
+local count_uses(f: IrFunc, v: int) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    c' = c + (if inst_uses_v(f, i, v) then 1 else 0);
+}.c;
+
+local is_sret_call_inst(f: IrFunc, i: int) -> bool = gi(f.ops, i, -1) == IR[#call]
+    && gi(f.imm, i, 0) == TIER3_TAG[#sret_call]
+    && gi(f.a2, i, 0) >= 1;
+
+local add_rej(st: SretMultireturnStats, code: int) -> SretMultireturnStats = match code {
+    1 -> st with { rejected_escape = st.rejected_escape + 1 },
+    2 -> st with { rejected_alias_barrier = st.rejected_alias_barrier + 1 },
+    3 -> st with { rejected_size_mismatch = st.rejected_size_mismatch + 1 },
+    4 -> st with { rejected_partial_init = st.rejected_partial_init + 1 },
+    _ -> st,
+};
+
+// --- Pillar 2: Small-Struct 16B Stack-Slot -> Register-Pair (`IR[#ret_word]`) Promotion ---
+
+local scan_pair_block(f: IrFunc, bs: int, bl: int, s: int) -> (bool, int, int, [int], int) {
+    term = bs + bl - 1;
+    (top, ta0, ta1) = (gi(f.ops, term, -1), gi(f.a0, term, -1), gi(f.a1, term, -1));
+    sc = loop i {
+        initial .st = (0, -1, -1, -1, -1);
+        initial .dxs: [int] = [s];
+        while i < term && st[0] == 0;
+        (op, u0, u1, im) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.imm, i, 0));
+        if i <= s {
+            st' = st;
+        } else if is_barrier_op(op) {
+            st' = (2, st[1], st[2], st[3], st[4]);
+        } else if inst_uses_v(f, i, s) {
+            ok_st = op == IR[#store_i64]
+                && u0 == s
+                && u1 != s
+                && (im == 0 || im == 8)
+                && gi(f.secret, u1, 0) == 0
+                && gi(f.types, u1, -1) == TY[#i64];
+            ok_ld = op == IR[#load_i64]
+                && u0 == s
+                && (im == 0 || im == 8)
+                && gi(f.types, i, -1) == TY[#i64]
+                && top == IR[#ret_word];
+            if ok_st {
+                (st', dxs') = (
+                    (0, if im == 0 then u1 else st[1], if im == 8 then u1 else st[2], st[3], st[4]),
+                    dxs.push(i),
+                );
+            } else if ok_ld {
+                (st', dxs') = (
+                    (0, st[1], st[2], if im == 0 then i else st[3], if im == 8 then i else st[4]),
+                    dxs.push(i),
+                );
+            } else {
+                st' = (1, st[1], st[2], st[3], st[4]);
+            };
+        } else if op == IR[#store_i64]
+            || op == IR[#store_f64]
+            || op >= IR[#rt_store_u8] && op <= IR[#rt_store_u64] {
+            st' = (2, st[1], st[2], st[3], st[4]);
+        };
+    };
+    (rej, w0, w1, l0, l1) = sc.st;
+    if rej != 0 { (false, -1, -1, [], rej) } else if w0 < 0 || w1 < 0 { (false, -1, -1, [], 4) } else if top
+        == IR[#ret]
+        && ta0 == s { (true, w0, w1, sc.dxs, 0) } else if top == IR[#ret_word]
+        && l0 == ta0
+        && l1 == ta1
+        && count_uses(f, l0) == 1
+        && count_uses(f, l1) == 1 { (true, w0, w1, sc.dxs, 0) } else { (false, -1, -1, [], 1) }
+}
+
+local try_pair_in_block(f: IrFunc, bs: int, bl: int) -> (bool, int, int, int, [int], int) {
+    term = bs + bl - 1;
+    (top, ta0, ta1) = (gi(f.ops, term, -1), gi(f.a0, term, -1), gi(f.a1, term, -1));
+    cand = if top == IR[#ret] && ta0 >= bs && ta0 < term && gi(f.ops, ta0, -1) == IR[#rt_stack_alloca] {
+        ta0
+    } else if top == IR[#ret_word]
+        && ta0 >= bs
+        && ta1 >= bs
+        && gi(f.ops, ta0, -1) == IR[#load_i64]
+        && gi(f.ops, ta1, -1) == IR[#load_i64] {
+        s0 = gi(f.a0, ta0, -1);
+        if s0 == gi(f.a0, ta1, -1) && s0 >= bs && s0 < term && gi(f.ops, s0, -1) == IR[#rt_stack_alloca] {
+            s0
+        } else { -1 }
+    } else { -1 };
+    if cand < 0 || gi(f.secret, cand, 0) != 0 { (false, -1, -1, -1, [], 0) } else if alloca_bytes(f, cand)
+        != L3_K[#pair_bytes] { (false, -1, -1, -1, [], 3) } else {
+        ext = loop k {
+            initial .bad = false;
+            while k < f.ops.len && !bad;
+            bad' = (k < bs || k >= bs + bl) && inst_uses_v(f, k, cand);
+        }.bad;
+        if ext { (false, -1, -1, -1, [], 1) } else {
+            (ok, v0, v1, dxs, rej) = scan_pair_block(f, bs, bl, cand);
+            (ok, term, v0, v1, dxs, rej)
+        }
+    }
+}
+
+local pass_reg_pair_ret(f: IrFunc) -> (IrFunc, SretMultireturnStats) {
+    res = loop b {
+        initial .hit = (-1, -1, -1);
+        initial .dxs: [int] = [];
+        initial .st = sret_multireturn_stats_zero();
+        while b < f.num_blocks && hit[0] < 0;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        if bl >= 3 {
+            (ok, tm, w0, w1, xs, rej) = try_pair_in_block(f, bs, bl);
+            if ok {
+                (hit', dxs') = ((tm, w0, w1), xs);
+            } else {
+                st' = add_rej(st, rej);
+            };
+        };
+    };
+    if res.hit[0] < 0 { (f, res.st) } else {
+        (tm, v0, v1) = res.hit;
+        f1 = f with {
+            ops = si(f.ops, tm, IR[#ret_word]),
+            a0 = si(f.a0, tm, v0),
+            a1 = si(f.a1, tm, v1),
+            a2 = si(f.a2, tm, 0),
+            imm = si(f.imm, tm, 0),
+        };
+        dead = loop k {
+            initial .d = fill_ints(f.ops.len, 0);
+            while k < res.dxs.len;
+            d' = si(d, gi(res.dxs, k, 0), 1);
+        }.d;
+        f2 = compact_ir(f1, dead, fill_ints(f.ops.len, -1));
+        (f2, res.st with { reg_pairs_promoted = 1, insts_saved = f.ops.len - f2.ops.len })
+    }
+}
+
+// --- Pillar 3: `sret` Copy-Elision (Callee NRVO & Caller Temporary Forwarding) ---
+
+local check_nrvo_window(f: IrFunc, bs: int, bl: int, dst: int, tmp: int, mc: int) -> int {
+    ext = loop i {
+        initial .bad = false;
+        while i < f.ops.len && !bad;
+        bad' = (i < bs || i >= bs + bl || i > mc) && inst_uses_v(f, i, tmp);
+    }.bad;
+    if ext { 1 } else {
+        loop i {
+            initial .rej = 0;
+            while i < mc && rej == 0;
+            if i > tmp {
+                (op, u0) = (gi(f.ops, i, -1), gi(f.a0, i, -1));
+                if inst_uses_v(f, i, dst) {
+                    rej' = 2;
+                } else if inst_uses_v(f, i, tmp) {
+                    ok_st = (op == IR[#store_i64] || op == IR[#store_f64])
+                        && u0 == tmp
+                        && gi(f.a1, i, -1) != tmp;
+                    (cs, cl) = (gi(f.a1, i, 0), gi(f.a2, i, 0));
+                    ok_sc = is_sret_call_inst(f, i)
+                        && gi(f.call_args, cs + cl - 1, -1) == tmp
+                        && !slice_has(f.call_args, cs, cl - 1, tmp);
+                    if !ok_st && !ok_sc {
+                        rej' = 1;
+                    };
+                } else if is_barrier_op(op) {
+                    rej' = 2;
+                };
+            };
+        }.rej
+    }
+}
+
+local check_caller_sret_copy(f: IrFunc, dst: int, tmp: int, mc: int) -> (int, int) {
+    if count_uses(f, tmp) != 2 { (-1, 1) } else {
+        sc = loop i {
+            initial .ci = -1;
+            initial .rej = 0;
+            while i < mc && rej == 0;
+            if i > tmp {
+                if inst_uses_v(f, i, tmp) {
+                    (u1, u2) = (gi(f.a1, i, 0), gi(f.a2, i, 0));
+                    if is_sret_call_inst(f, i)
+                        && gi(f.call_args, u1 + u2 - 1, -1) == tmp
+                        && !slice_has(f.call_args, u1, u2 - 1, tmp) {
+                        if slice_has(f.call_args, u1, u2 - 1, dst) || dst >= i {
+                            rej' = 2;
+                        } else {
+                            ci' = i;
+                        };
+                    } else {
+                        rej' = 1;
+                    };
+                } else if ci >= 0 && (inst_uses_v(f, i, dst) || is_barrier_op(gi(f.ops, i, -1))) {
+                    rej' = 2;
+                };
+            };
+        };
+        if sc.rej != 0 { (-1, sc.rej) } else if sc.ci < 0 { (-1, 1) } else { (sc.ci, 0) }
+    }
+}
+
+local pass_sret_copy(f: IrFunc, is_nrvo: bool) -> (IrFunc, SretMultireturnStats) {
+    res = loop b {
+        initial .hit = (-1, -1, -1, -1);
+        initial .st = sret_multireturn_stats_zero();
+        while b < f.num_blocks && hit[3] < 0;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        sc = loop k {
+            initial .h = (-1, -1, -1, -1);
+            initial .ls = st;
+            while k < bl && h[3] < 0;
+            i = bs + k;
+            if gi(f.ops, i, -1) == IR[#rt_memcpy] && gi(f.secret, i, 0) == 0 {
+                (u0, u1, u2) = (gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+                (ok_n, n_cp) = const_i64_val(f, u2);
+                (t_sz, d_op) = (alloca_bytes(f, u1), gi(f.ops, u0, -1));
+                match_d = if is_nrvo { u0 >= 0 && u0 < u1 && d_op == IR[#param] } else {
+                    u0 >= 0 && u0 != u1 && d_op == IR[#rt_stack_alloca]
+                };
+                if match_d && t_sz > 0 && u1 >= bs && u1 < i {
+                    if !ok_n || n_cp != t_sz || !is_nrvo && alloca_bytes(f, u0) < t_sz {
+                        ls' = add_rej(ls, 3);
+                    } else if is_nrvo {
+                        rc = check_nrvo_window(f, bs, bl, u0, u1, i);
+                        if rc == 0 {
+                            h' = (u0, u1, -1, i);
+                        } else {
+                            ls' = add_rej(ls, rc);
+                        };
+                    } else {
+                        (c_idx, rc) = check_caller_sret_copy(f, u0, u1, i);
+                        if rc == 0 {
+                            h' = (u0, u1, c_idx, i);
+                        } else {
+                            ls' = add_rej(ls, rc);
+                        };
+                    };
+                };
+            };
+        };
+        (hit', st') = (sc.h, sc.ls);
+    };
+    (dst, tmp, ci, mc) = res.hit;
+    if mc < 0 { (f, res.st) } else if is_nrvo {
+        dead = si(si(fill_ints(f.ops.len, 0), tmp, 1), mc, 1);
+        f2 = compact_ir(f, dead, si(fill_ints(f.ops.len, -1), tmp, dst));
+        (f2, res.st with { sret_nrvo_elided = 1, insts_saved = f.ops.len - f2.ops.len })
+    } else {
+        arg_pos = gi(f.a1, ci, 0) + gi(f.a2, ci, 0) - 1;
+        f1 = f with { call_args = si(f.call_args, arg_pos, dst) };
+        dead = si(si(fill_ints(f.ops.len, 0), tmp, 1), mc, 1);
+        f2 = compact_ir(f1, dead, fill_ints(f.ops.len, -1));
+        (f2, res.st with { sret_caller_copies_elided = 1, insts_saved = f.ops.len - f2.ops.len })
+    }
+}
+
+// --- Pillar 4: Multi-Return Epilogue Canonicalization (`w226_03` P8) ---
+
+local collect_homog_rets(f: IrFunc, want_op: int) -> ([int], int) {
+    sc = loop b {
+        initial .sites: [int] = [];
+        initial .ty = -1;
+        initial .bad = false;
+        while b < f.num_blocks && !bad;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        if bl > 0 {
+            tm = bs + bl - 1;
+            if gi(f.ops, tm, -1) == want_op {
+                (u0, u1) = (gi(f.a0, tm, -1), gi(f.a1, tm, -1));
+                t0 = gi(f.types, u0, -1);
+                sec = gi(f.secret, tm, 0) != 0
+                    || gi(f.secret, u0, 0) != 0
+                    || want_op == IR[#ret_word] && gi(f.secret, u1, 0) != 0;
+                if sec || want_op == IR[#ret_word] && (t0 != TY[#i64] || gi(f.types, u1, -1) != TY[#i64]) {
+                    bad' = true;
+                } else if ty < 0 {
+                    (sites', ty') = (sites.push(tm), t0);
+                } else if ty != t0 {
+                    bad' = true;
+                } else {
+                    sites' = sites.push(tm);
+                };
+            };
+        };
+    };
+    if sc.bad || sc.sites.len < L3_K[#min_epilogue_rets] { ([], -1) } else { (sc.sites, sc.ty) }
+}
+
+local push_epi_inst(f: IrFunc, op: int, ty: int, u0: int, u1: int) -> IrFunc = f with {
+    ops = f.ops.push(op),
+    types = f.types.push(ty),
+    a0 = f.a0.push(u0),
+    a1 = f.a1.push(u1),
+    a2 = f.a2.push(0),
+    imm = f.imm.push(0),
+    secret = f.secret.push(0),
+};
+
+local pass_multiret_epilogue_canon(f: IrFunc) -> (IrFunc, SretMultireturnStats) {
+    st0 = sret_multireturn_stats_zero();
+    has_w = loop i {
+        initial .hit = false;
+        while i < f.ops.len && !hit;
+        hit' = gi(f.ops, i, -1) == IR[#wipe];
+    }.hit;
+    if has_w { (f, st0) } else {
+        (rs, rty) = collect_homog_rets(f, IR[#ret]);
+        (rws, _) = if rs.len == 0 then collect_homog_rets(f, IR[#ret_word]) else ([], -1);
+        is_w = rws.len >= L3_K[#min_epilogue_rets];
+        sites = if is_w then rws else rs;
+        if sites.len < L3_K[#min_epilogue_rets] { (f, st0) } else {
+            (epi_blk, p0) = (f.num_blocks, f.ops.len);
+            g0 = push_epi_inst(f, IR[#block_param], if is_w then TY[#i64] else rty, 0, 0);
+            g1 = if is_w {
+                push_epi_inst(
+                    push_epi_inst(g0, IR[#block_param], TY[#i64], 0, 0),
+                    IR[#ret_word],
+                    TY[#i64],
+                    p0,
+                    p0 + 1,
+                )
+            } else { push_epi_inst(g0, IR[#ret], rty, p0, 0) };
+            f1 = g1 with {
+                num_blocks = g1.num_blocks + 1,
+                block_start = g1.block_start.push(p0),
+                block_len = g1.block_len.push(if is_w then 3 else 2),
+            };
+            f2 = loop k {
+                initial .acc = f1;
+                while k < sites.len;
+                tm = gi(sites, k, 0);
+                (v0, v1, ps0) = (gi(acc.a0, tm, 0), gi(acc.a1, tm, 0), acc.phi_dsts.len);
+                (pd2, ps2, pc) = if is_w {
+                    (acc.phi_dsts.push(p0).push(p0 + 1), acc.phi_srcs.push(v0).push(v1), 2)
+                } else { (acc.phi_dsts.push(p0), acc.phi_srcs.push(v0), 1) };
+                acc' = acc with {
+                    ops = si(acc.ops, tm, IR[#jmp]),
+                    a0 = si(acc.a0, tm, epi_blk),
+                    a1 = si(acc.a1, tm, ps0),
+                    a2 = si(acc.a2, tm, pc),
+                    phi_dsts = pd2,
+                    phi_srcs = ps2,
+                };
+            }.acc;
+            (
+                f2,
+                if is_w then st0 with { epilogue_retwords_merged = sites.len } else st0 with {
+                    epilogue_rets_merged = sites.len,
+                },
+            )
+        }
+    }
+}
+
+// --- Public Entrypoints ---
+
+/// Runs Wave L3 multi-return, small-struct register-pair, and `sret` copy-elision on [f]. Skips `@cryptosafe`
+/// functions verbatim and fails closed via `ir_validate`.
+optimize_sret_multireturn_fn(f: IrFunc) -> (IrFunc, SretMultireturnStats) {
+    st0 = sret_multireturn_stats_zero();
+    if f.cryptosafe { (f, st0 with { fns_skipped_cryptosafe = 1 }) } else if !ir_is_valid(f) {
+        (f, st0)
+    } else {
+        (f1, s1) = pass_reg_pair_ret(f);
+        (f2, s2) = pass_sret_copy(f1, true);
+        (f3, s3) = pass_sret_copy(f2, false);
+        (f4, s4) = pass_multiret_epilogue_canon(f3);
+        tot = sret_multireturn_stats_add(
+            sret_multireturn_stats_add(s1, s2),
+            sret_multireturn_stats_add(s3, s4),
+        );
+        if sret_multireturn_total_rewrites(tot) == 0 { (f, tot) } else if ir_is_valid(f4) { (f4, tot) } else {
+            (f, st0 with { fns_rolled_back = 1 })
+        }
+    }
+}
+
+/// Runs [optimize_sret_multireturn_fn] across every function in [irs], aggregating [SretMultireturnStats].
+optimize_sret_multireturn_workspace(irs: [IrFunc]) -> ([IrFunc], SretMultireturnStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .st = sret_multireturn_stats_zero();
+        while i < irs.len;
+        (f2, s2) = optimize_sret_multireturn_fn(irs[i]);
+        (out', st') = (out.push(f2), sret_multireturn_stats_add(st, s2));
+    };
+    (res.out, res.st)
+}

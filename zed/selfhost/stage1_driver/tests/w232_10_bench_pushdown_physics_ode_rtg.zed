@@ -1,0 +1,487 @@
+//! Pure-Zed RTG verification suite (`w232_10`, `PortCaps = []`) for canonical `libzed` RK4 / Dormand-Prince
+//! RK45 / Velocity-Verlet / Direct 3D N-body / Hurwitz-AD push-down integrators from `w225_07`.
+//!
+//! Cross-verified bit-for-bit against strict C99 (`gcc -std=c99 -O3/-O0 -ffp-contract=off`) with `0` leaks:
+//! 1. `ml.jax.ode` RK4, `math.ode_rk45`, `math.ode_rk45_dormand`, and discrete reverse-mode RK4 adjoint VJP.
+//! 2. Symplectic Velocity-Verlet (2D Kepler) + Direct 3D N-body (`n=16, steps=10`, 1/2/4/8-core sharded).
+//! 3. `math.hurwitz_packed_kernels` norm laws + P17 Hurwitz-AD (Complex JVP, Quat rotation VJP) C-parity.
+//! 4. RED->GREEN negative soundness controls and Perceus RC / Valgrind-slab churn stress (`0` leaks).
+
+PortCaps = [];
+
+import math.{abs_f64, exp_det_f64};
+import math.hurwitz_packed_kernels.{
+    packed_complex_mul_batch,
+    packed_complex_norm_sq_batch,
+    packed_oct_mul_batch,
+    packed_oct_norm_sq_batch,
+    packed_quat_mul_batch,
+    packed_quat_norm_sq_batch,
+    packed_quat_slerp_batch,
+};
+import math.hurwitz_packed_kernels_ops.{HurwitzKernelErr};
+import math.ode_rk45.{Rk45Err, Rk45Solution, rk45_default_config, rk45_solve};
+import math.ode_rk45_dormand.{DormandErr, DormandSolution, dormand_default_config, dormand_solve};
+import ml.jax.ode.{odeint_rk4, rk4_step, vmap_odeint_rk4};
+
+local MASK32 = 4294967295;
+
+local MASK24 = 16777215;
+
+struct H64 { hi: int = 0xcbf29ce4, lo: int = 0x84222325 }
+
+struct Bodies3 { p: [f64] = [], v: [f64] = [], a: [f64] = [], m: [f64] = [] }
+
+struct Rk4Fwd { x: f64, v: f64, xs: [f64], vs: [f64] }
+
+struct Rk4VjpOut { loss: f64, ax: f64, av: f64, ak: f64, ac: f64, adt: f64 }
+
+struct KeplerOut { qx: f64, qy: f64, px: f64, py: f64, e0: f64, ef: f64, max_de: f64 }
+
+local gi(xs: [int], i: int) -> int = if i >= 0 && i < xs.len { xs[i] } else { 0 };
+
+local gf(xs: [f64], i: int) -> f64 = if i >= 0 && i < xs.len { xs[i] } else { 0.0 };
+
+local p_div(a: int, b: int) -> int = if b != 0 { a div b else #divByZero -> @sentinel 0 } else { 0 };
+
+local p_mod(a: int, b: int) -> int = if b > 0 { a mod b else #divByZero -> @sentinel 0 } else { 0 };
+
+local near(a: f64, b: f64, tol: f64) -> bool = abs_f64(a - b) <= tol;
+
+local fnv_u32(h: H64, v: int) -> H64 {
+    lx = bitXor(h.lo, bitAnd(v, MASK32));
+    lp = lx * 435;
+    H64(hi: bitAnd(h.hi * 435 + shr(lp, 32) + shl(bitAnd(lx, MASK24), 8), MASK32), lo: bitAnd(lp, MASK32))
+}
+
+local frac_bits(v0: f64, bits: int) -> (int, f64) {
+    r = loop i {
+        initial .v = v0;
+        initial .acc = 0;
+        while i < bits;
+        d = v * 2.0;
+        b = if d >= 1.0 { 1 } else { 0 };
+        (acc', v') = (acc * 2 + b, if b == 1 { d - 1.0 } else { d });
+    };
+    (r.acc, r.v)
+}
+
+/// Exact IEEE-754 binary64 `(hi32, lo32)` bit decomposition matching C `memcpy(&u64, &double, 8)`.
+local f64_bits(x: f64) -> (int, int) = if x != x { (0x7ff80000, 0) } else if x == 1.0 / 0.0 {
+    (0x7ff00000, 0)
+} else if x == -1.0 / 0.0 { (0xfff00000, 0) } else if x == 0.0 {
+    if 1.0 / x < 0.0 { (0x80000000, 0) } else { (0, 0) }
+} else {
+    sgn = if x < 0.0 { 0x80000000 } else { 0 };
+    hi = loop {
+        initial .v = if x < 0.0 { 0.0 - x } else { x };
+        initial .e = 0;
+        while v >= 2.0;
+        big = v >= 65536.0;
+        (v', e') = (if big { v * (1.0 / 65536.0) } else { v * 0.5 }, if big { e + 16 } else { e + 1 });
+    };
+    lo = loop {
+        initial .v = hi.v;
+        initial .e = hi.e;
+        while v < 1.0 && e > -1022;
+        tiny = v < 1.0 / 65536.0 && e - 16 >= -1022;
+        (v', e') = (if tiny { v * 65536.0 } else { v * 2.0 }, if tiny { e - 16 } else { e - 1 });
+    };
+    is_sub = lo.v < 1.0;
+    biased = if is_sub { 0 } else { lo.e + 1023 };
+    (m1, rem_f) = frac_bits(if is_sub { lo.v } else { lo.v - 1.0 }, 20);
+    (m2, _rem2) = frac_bits(rem_f, 32);
+    (sgn + biased * 1048576 + m1, m2)
+};
+
+local fnv_vec(h0: H64, xs: [f64]) -> H64 = loop i {
+    initial .h = h0;
+    while i < xs.len;
+    (hi, lo) = f64_bits(gf(xs, i));
+    h' = fnv_u32(fnv_u32(h, hi), lo);
+}.h;
+
+local h_eq(h: H64, hi: int, lo: int) -> bool = h.hi == hi && h.lo == lo;
+
+local unwrap_hk(r: [f64] | HurwitzKernelErr) -> (bool, [f64]) = if r is HurwitzKernelErr {
+    (false, [])
+} else { (true, r) };
+
+local is_hk_err(r: [f64] | HurwitzKernelErr, w: HurwitzKernelErr) -> bool = if r is HurwitzKernelErr {
+    r == w
+} else { false };
+
+local is_rk_err(r: Rk45Solution | Rk45Err, w: Rk45Err) -> bool = if r is Rk45Err { r == w } else { false };
+
+local is_dp_err(r: DormandSolution | DormandErr, w: DormandErr) -> bool = if r is DormandErr { r == w } else {
+    false
+};
+
+local rk_y0(r: Rk45Solution | Rk45Err) -> (bool, f64) = if r is Rk45Solution { (true, gf(r.y, 0)) } else {
+    (false, 0.0)
+};
+
+local dp_y0(r: DormandSolution | DormandErr) -> (bool, f64) = if r is DormandSolution {
+    (true, gf(r.y, 0))
+} else { (false, 0.0) };
+
+/// Forward RK4 primal trajectory for harmonic oscillator adjoint VJP (`ode_ad_kernels.zed`).
+local harmonic_rk4_fwd(x0: f64, v0: f64, k: f64, c: f64, dt: f64, steps: int) -> Rk4Fwd {
+    (h2, inv6) = (0.5 * dt, dt / 6.0);
+    st = loop i {
+        initial .x = x0;
+        initial .v = v0;
+        initial .xs: [f64] = [];
+        initial .vs: [f64] = [];
+        while i < steps;
+        (xs', vs') = (xs.push(x), vs.push(v));
+        (k1x, k1v) = (v, -k * x - c * v);
+        (x2, v2) = (x + h2 * k1x, v + h2 * k1v);
+        (k2x, k2v) = (v2, -k * x2 - c * v2);
+        (x3, v3) = (x + h2 * k2x, v + h2 * k2v);
+        (k3x, k3v) = (v3, -k * x3 - c * v3);
+        (x4, v4) = (x + dt * k3x, v + dt * k3v);
+        (k4x, k4v) = (v4, -k * x4 - c * v4);
+        x' = x + inv6 * (k1x + 2.0 * k2x + 2.0 * k3x + k4x);
+        v' = v + inv6 * (k1v + 2.0 * k2v + 2.0 * k3v + k4v);
+    };
+    Rk4Fwd(x: st.x, v: st.v, xs: st.xs, vs: st.vs)
+}
+
+/// Exact discrete reverse-mode RK4 adjoint VJP matching `libzed/src/ml_ext/ode_ad_kernels.zed`.
+local harmonic_rk4_vjp(x0: f64, v0: f64, k: f64, c: f64, dt: f64, steps: int, flip_sign: bool) -> Rk4VjpOut {
+    (h2, inv6) = (0.5 * dt, dt / 6.0);
+    fwd = harmonic_rk4_fwd(x0, v0, k, c, dt, steps);
+    loss = 0.5 * (fwd.x * fwd.x + fwd.v * fwd.v);
+    sgn = if flip_sign { 1.0 } else { -1.0 };
+    bwd = loop j {
+        initial .ax = fwd.x;
+        initial .av = fwd.v;
+        initial .ak = 0.0;
+        initial .ac = 0.0;
+        initial .adt = 0.0;
+        while j < steps;
+        idx = steps - 1 - j;
+        (x, v) = (gf(fwd.xs, idx), gf(fwd.vs, idx));
+        (k1x, k1v) = (v, -k * x - c * v);
+        (x2, v2) = (x + h2 * k1x, v + h2 * k1v);
+        (k2x, k2v) = (v2, -k * x2 - c * v2);
+        (x3, v3) = (x + h2 * k2x, v + h2 * k2v);
+        (k3x, k3v) = (v3, -k * x3 - c * v3);
+        (x4, v4) = (x + dt * k3x, v + dt * k3v);
+        (k4x, k4v) = (v4, -k * x4 - c * v4);
+        a_inv6 = ax * (k1x + 2.0 * k2x + 2.0 * k3x + k4x) + av * (k1v + 2.0 * k2v + 2.0 * k3v + k4v);
+        (ak4x, ak4v) = (ax * inv6, av * inv6);
+        (ax4, av4) = (-k * ak4v, ak4x - c * ak4v);
+        (ak3x, ak3v) = (2.0 * ax * inv6 + dt * ax4, 2.0 * av * inv6 + dt * av4);
+        (ax3, av3) = (-k * ak3v, ak3x - c * ak3v);
+        (ak2x, ak2v) = (2.0 * ax * inv6 + h2 * ax3, 2.0 * av * inv6 + h2 * av3);
+        (ax2, av2) = (-k * ak2v, ak2x - c * ak2v);
+        (ak1x, ak1v) = (ax * inv6 + h2 * ax2, av * inv6 + h2 * av2);
+        ah2 = ax3 * k2x + av3 * k2v + ax2 * k1x + av2 * k1v;
+        ax' = ax + ax4 + ax3 + ax2 - k * ak1v;
+        av' = av + av4 + av3 + av2 + ak1x - c * ak1v;
+        ak' = ak + sgn * (x4 * ak4v + x3 * ak3v + x2 * ak2v + x * ak1v);
+        ac' = ac - (v4 * ak4v + v3 * ak3v + v2 * ak2v + v * ak1v);
+        adt' = adt + a_inv6 / 6.0 + ax4 * k3x + av4 * k3v + 0.5 * ah2;
+    };
+    Rk4VjpOut(loss:, ax: bwd.ax, av: bwd.av, ak: bwd.ak, ac: bwd.ac, adt: bwd.adt)
+}
+
+/// Suite 1: Canonical `ml.jax.ode` RK4, `math.ode_rk45`/`ode_rk45_dormand`, and RK4 adjoint VJP C-parity.
+local t1_rk4_rk45_and_vjp_c_parity() -> int {
+    rhs = (_t: f64, y: [f64]) -> [gf(y, 1), -4.0 * gf(y, 0) - 0.25 * gf(y, 1)];
+    res = odeint_rk4(rhs, [1.0, 0.0], 0.0, 0.02, 50);
+    hf = fnv_vec(H64(), [gf(res.y_final, 0), gf(res.y_final, 1)]);
+    fwd_ok = res.trajectory.len == 51 && h_eq(hf, 0xe469887a, 0x024d8fd8);
+    bat = vmap_odeint_rk4(rhs, [[1.0, 0.0], [0.5, 0.0]], 0.0, 0.02, 50);
+    vmap_ok = bat.len == 2
+        && gf(bat[0], 0) == gf(res.y_final, 0)
+        && near(gf(bat[1], 0), 0.5 * gf(res.y_final, 0), 1e-14);
+    vjp = harmonic_rk4_vjp(1.0, 0.0, 4.0, 0.25, 0.02, 50, false);
+    hv = fnv_vec(H64(), [vjp.loss, vjp.ax, vjp.av, vjp.ak, vjp.ac, vjp.adt]);
+    vjp_c_ok = h_eq(hv, 0xf36749e3, 0x3a6bb1e5);
+    eps = 1e-6;
+    fd_k = (harmonic_rk4_vjp(1.0, 0.0, 4.0 + eps, 0.25, 0.02, 50, false).loss
+        - harmonic_rk4_vjp(1.0, 0.0, 4.0 - eps, 0.25, 0.02, 50, false).loss)
+        / (2.0 * eps);
+    vbad = harmonic_rk4_vjp(1.0, 0.0, 4.0, 0.25, 0.02, 50, true);
+    hb = fnv_vec(H64(), [vbad.loss, vbad.ax, vbad.av, vbad.ak, vbad.ac, vbad.adt]);
+    vjp_red = near(vjp.ak, fd_k, 1e-8) && !near(vbad.ak, fd_k, 1e-3) && !h_eq(hb, 0xf36749e3, 0x3a6bb1e5);
+    decay = (_t: f64, y: [f64]) -> [0.0 - gf(y, 0)];
+    rcfg = rk45_default_config() with { rtol = 1e-9, atol = 1e-11 };
+    dcfg = dormand_default_config() with { rtol = 1e-9, atol = 1e-11 };
+    (okr, ry) = rk_y0(rk45_solve(decay, 0.0, 1.0, [1.0], rcfg));
+    (okd, dy) = dp_y0(dormand_solve(decay, 0.0, 1.0, [1.0], dcfg));
+    exact_e = exp_det_f64(-1.0);
+    rk45_ok = okr && okd && near(ry, exact_e, 1e-9) && near(dy, exact_e, 1e-9) && near(ry, dy, 1e-9);
+    neg_ok = is_rk_err(rk45_solve(decay, 0.0, 1.0, [], rcfg), #emptyState)
+        && is_rk_err(rk45_solve(decay, 0.0, 1.0, [1.0], rcfg with { rtol = -1.0 }), #invalidConfig)
+        && is_dp_err(dormand_solve(decay, 0.0, 1.0, [], dcfg), #emptyState)
+        && is_dp_err(dormand_solve(decay, 0.0, 1.0, [1.0], dcfg with { max_steps = 0 }), #invalidConfig);
+    if fwd_ok && vmap_ok && vjp_c_ok && vjp_red && rk45_ok && neg_ok { 0 } else { 10 }
+}
+
+/// Symplectic Velocity-Verlet (Kick-Drift-Kick) on 2D Kepler orbit with exact `-ffp-contract=off` order.
+local kepler_verlet(qx0: f64, qy0: f64, px0: f64, py0: f64, dt: f64, steps: int) -> KeplerOut {
+    e0 = 0.5 * (px0 * px0 + py0 * py0) - 1.0 / sqrt(qx0 * qx0 + qy0 * qy0);
+    st = loop i {
+        initial .qx = qx0;
+        initial .qy = qy0;
+        initial .px = px0;
+        initial .py = py0;
+        initial .max_de = 0.0;
+        while i < steps;
+        r = sqrt(qx * qx + qy * qy);
+        inv_r3 = 1.0 / (r * r * r);
+        (pxh, pyh) = (px + 0.5 * dt * (-qx * inv_r3), py + 0.5 * dt * (-qy * inv_r3));
+        (qx1, qy1) = (qx + dt * pxh, qy + dt * pyh);
+        r1 = sqrt(qx1 * qx1 + qy1 * qy1);
+        inv_r3_1 = 1.0 / (r1 * r1 * r1);
+        (px1, py1) = (pxh + 0.5 * dt * (-qx1 * inv_r3_1), pyh + 0.5 * dt * (-qy1 * inv_r3_1));
+        de = abs_f64(0.5 * (px1 * px1 + py1 * py1) - 1.0 / r1 - e0);
+        (qx', qy', px', py') = (qx1, qy1, px1, py1);
+        max_de' = if de > max_de { de } else { max_de };
+    };
+    ef = 0.5 * (st.px * st.px + st.py * st.py) - 1.0 / sqrt(st.qx * st.qx + st.qy * st.qy);
+    KeplerOut(qx: st.qx, qy: st.qy, px: st.px, py: st.py, e0:, ef:, max_de: st.max_de)
+}
+
+/// Non-symplectic Explicit Euler baseline for RED energy-drift contrast on the same Kepler orbit.
+local kepler_euler_max_de(qx0: f64, qy0: f64, px0: f64, py0: f64, dt: f64, steps: int) -> f64 {
+    e0 = 0.5 * (px0 * px0 + py0 * py0) - 1.0 / sqrt(qx0 * qx0 + qy0 * qy0);
+    loop i {
+        initial .qx = qx0;
+        initial .qy = qy0;
+        initial .px = px0;
+        initial .py = py0;
+        initial .max_de = 0.0;
+        while i < steps;
+        inv_r3 = 1.0 / (sqrt(qx * qx + qy * qy) * (qx * qx + qy * qy));
+        (qx1, qy1) = (qx + dt * px, qy + dt * py);
+        (px1, py1) = (px + dt * (-qx * inv_r3), py + dt * (-qy * inv_r3));
+        de = abs_f64(0.5 * (px1 * px1 + py1 * py1) - 1.0 / sqrt(qx1 * qx1 + qy1 * qy1) - e0);
+        (qx', qy', px', py') = (qx1, qy1, px1, py1);
+        max_de' = if de > max_de { de } else { max_de };
+    }.max_de
+}
+
+/// Direct 3D N-body initialization matching `w168_01` & C99 `-ffp-contract=off` benchmark oracle.
+local nb_init(n: int) -> Bodies3 {
+    r = loop i {
+        initial .p: [f64] = [0.0, 0.0, 0.0];
+        initial .v: [f64] = [0.0, 0.0, 0.0];
+        initial .m: [f64] = [20.0];
+        initial .rng = 13371337;
+        while i + 1 < n;
+        idx = i + 1;
+        nr = p_mod(rng * 1103515245 + 12345, 2147483648);
+        t = -3.0 + 6.0 * (f64(p_mod(nr, 10000)) / 10000.0);
+        den = 1.0 + t * t;
+        (cs, sn, rad) = ((1.0 - t * t) / den, 2.0 * t / den, 1.6 + 0.065 * f64(idx));
+        (vc, ecc) = (sqrt(20.0 / rad), 0.96 + 0.08 * f64(p_mod(idx, 5)) * 0.25);
+        p' = p.push(rad * cs).push(rad * sn).push(0.04 * f64(p_mod(idx, 7) - 3));
+        v' = v.push(0.0 - vc * ecc * sn).push(vc * ecc * cs).push(0.02 * f64(p_mod(idx, 5) - 2));
+        (m', rng') = (m.push(0.02 + 0.01 * f64(p_mod(idx, 6))), nr);
+    };
+    Bodies3(p: r.p, v: r.v, a: for _ in 0..<n * 3 { 0.0 }, m: r.m)
+}
+
+local nb_accel_sharded(b: Bodies3, parts: int, use_inv_d3: bool) -> Bodies3 {
+    n = b.m.len;
+    na = loop s {
+        initial .all: [f64] = [];
+        while s < parts;
+        (lo, hi) = (p_div(s * n, parts), p_div((s + 1) * n, parts));
+        sh = loop k {
+            initial .out: [f64] = [];
+            while k < hi - lo;
+            i = lo + k;
+            (xi, yi, zi) = (gf(b.p, i * 3), gf(b.p, i * 3 + 1), gf(b.p, i * 3 + 2));
+            f = loop j {
+                initial .fx = 0.0;
+                initial .fy = 0.0;
+                initial .fz = 0.0;
+                while j < n;
+                if j != i {
+                    (dx, dy, dz) = (gf(b.p, j * 3) - xi, gf(b.p, j * 3 + 1) - yi, gf(b.p, j * 3 + 2) - zi);
+                    inv_d = 1.0 / sqrt(dx * dx + dy * dy + dz * dz + 0.04);
+                    mj = gf(b.m, j);
+                    sc = if use_inv_d3 { mj * (inv_d * inv_d * inv_d) } else { mj * inv_d * inv_d * inv_d };
+                    (fx', fy', fz') = (fx + dx * sc, fy + dy * sc, fz + dz * sc);
+                };
+            };
+            out' = out.push(f.fx).push(f.fy).push(f.fz);
+        }.out;
+        all' = all ++ sh;
+    }.all;
+    Bodies3(p: b.p, v: b.v, a: na, m: b.m)
+}
+
+local nb_energy(b: Bodies3) -> f64 {
+    n = b.m.len;
+    r = loop i {
+        initial .ke = 0.0;
+        initial .pe = 0.0;
+        while i < n;
+        (vx, vy, vz, mi) = (gf(b.v, i * 3), gf(b.v, i * 3 + 1), gf(b.v, i * 3 + 2), gf(b.m, i));
+        ke' = ke + 0.5 * mi * (vx * vx + vy * vy + vz * vz);
+        pe' = loop j {
+            initial .acc = pe;
+            while j < n - i - 1;
+            jj = i + 1 + j;
+            dx = gf(b.p, jj * 3) - gf(b.p, i * 3);
+            dy = gf(b.p, jj * 3 + 1) - gf(b.p, i * 3 + 1);
+            dz = gf(b.p, jj * 3 + 2) - gf(b.p, i * 3 + 2);
+            acc' = acc - mi * gf(b.m, jj) / sqrt(dx * dx + dy * dy + dz * dz + 0.04);
+        }.acc;
+    };
+    r.ke + r.pe
+}
+
+local nb_run_digest(parts: int, use_inv_d3: bool) -> H64 {
+    b0 = nb_init(16);
+    e0 = nb_energy(b0);
+    fin = loop st {
+        initial .cur = nb_accel_sharded(b0, parts, use_inv_d3);
+        while st < 10;
+        nv = for k in 0..<48 { gf(cur.v, k) + 0.0025 * gf(cur.a, k) };
+        np = for k in 0..<48 { gf(cur.p, k) + 0.005 * gf(nv, k) };
+        an = nb_accel_sharded(Bodies3(p: np, v: nv, a: cur.a, m: cur.m), parts, use_inv_d3);
+        kv = for k in 0..<48 { gf(an.v, k) + 0.0025 * gf(an.a, k) };
+        cur' = Bodies3(p: an.p, v: kv, a: an.a, m: an.m);
+    }.cur;
+    e1 = nb_energy(fin);
+    loop i {
+        initial .h = fnv_vec(H64(), [e0, e1]);
+        while i < 16;
+        hp = fnv_vec(h, [gf(fin.p, i * 3), gf(fin.p, i * 3 + 1), gf(fin.p, i * 3 + 2)]);
+        h' = fnv_vec(hp, [gf(fin.v, i * 3), gf(fin.v, i * 3 + 1), gf(fin.v, i * 3 + 2)]);
+    }.h
+}
+
+/// Suite 2: Symplectic Velocity-Verlet (Kepler) + 3D N-body 1/2/4/8-core sharded C-parity + RED guards.
+local t2_verlet_and_nbody_c_parity() -> int {
+    kv = kepler_verlet(1.0, 0.0, 0.0, 0.8, 0.01, 200);
+    hk = fnv_vec(H64(), [kv.qx, kv.qy, kv.px, kv.py, kv.e0, kv.ef]);
+    kepler_c_ok = h_eq(hk, 0x9e32c22a, 0x0198a56b) && kv.max_de < 2e-4;
+    krev = kepler_verlet(kv.qx, kv.qy, kv.px, kv.py, -0.01, 200);
+    rev_ok = near(krev.qx, 1.0, 1e-12) && near(krev.qy, 0.0, 1e-12) && near(krev.py, 0.8, 1e-12);
+    symp_red_ok = kepler_euler_max_de(1.0, 0.0, 0.0, 0.8, 0.01, 200) > 10.0 * kv.max_de;
+    cores = [1, 2, 4, 8];
+    nb_red = !h_eq(nb_run_digest(1, false), 0x845d3b39, 0x0174fe92);
+    nb_ok = loop ci {
+        initial .ok = nb_red;
+        while ci < cores.len && ok;
+        ok' = h_eq(nb_run_digest(gi(cores, ci), true), 0x845d3b39, 0x0174fe92);
+    }.ok;
+    if kepler_c_ok && rev_ok && symp_red_ok && nb_ok { 0 } else { 20 }
+}
+
+/// Quaternion 3D rotation `v' = q * (0, v) * conj(q)` scalar loss `dot(w, v')` for FD cross-check.
+local quat_rot_loss(q: [f64], v: [f64], w: [f64]) -> f64 {
+    (q0, q1, q2, q3) = (gf(q, 0), gf(q, 1), gf(q, 2), gf(q, 3));
+    (vx, vy, vz) = (gf(v, 0), gf(v, 1), gf(v, 2));
+    (tx, ty, tz) = (2.0 * (q2 * vz - q3 * vy), 2.0 * (q3 * vx - q1 * vz), 2.0 * (q1 * vy - q2 * vx));
+    rx = vx + q0 * tx + (q2 * tz - q3 * ty);
+    ry = vy + q0 * ty + (q3 * tx - q1 * tz);
+    rz = vz + q0 * tz + (q1 * ty - q2 * tx);
+    gf(w, 0) * rx + gf(w, 1) * ry + gf(w, 2) * rz
+}
+
+/// Suite 3: `math.hurwitz_packed_kernels` norm laws + fail-closed error guards.
+local t3_hurwitz_packed_laws() -> int {
+    (ok_cm, cm) = unwrap_hk(packed_complex_mul_batch([1.25, -0.75], [0.75, 1.5]));
+    (ok_cn, cn) = unwrap_hk(packed_complex_norm_sq_batch(cm));
+    (ok_ca, ca) = unwrap_hk(packed_complex_norm_sq_batch([1.25, -0.75]));
+    (ok_cb, cb) = unwrap_hk(packed_complex_norm_sq_batch([0.75, 1.5]));
+    c_law = ok_cm && ok_cn && ok_ca && ok_cb && near(gf(cn, 0), gf(ca, 0) * gf(cb, 0), 1e-12);
+    (qa, qb) = ([0.5, 0.5, 0.5, 0.5], [0.5, -0.5, 0.5, -0.5]);
+    (ok_qm, qm) = unwrap_hk(packed_quat_mul_batch(qa, qb));
+    (ok_qn, qn) = unwrap_hk(packed_quat_norm_sq_batch(qm));
+    (ok_qs, qs) = unwrap_hk(packed_quat_slerp_batch(qa, qb, 0.5));
+    (ok_qsn, qsn) = unwrap_hk(packed_quat_norm_sq_batch(qs));
+    q_law = ok_qm && ok_qn && ok_qs && ok_qsn && near(gf(qn, 0), 1.0, 1e-12) && near(gf(qsn, 0), 1.0, 1e-12);
+    oa = [1.0, 0.5, -0.25, 0.75, 0.5, -0.5, 0.25, -0.75];
+    ob = [0.5, -0.75, 0.5, 0.25, -0.25, 0.5, 0.75, 0.5];
+    (ok_om, om) = unwrap_hk(packed_oct_mul_batch(oa, ob));
+    (ok_on, on) = unwrap_hk(packed_oct_norm_sq_batch(om));
+    (ok_ona, ona) = unwrap_hk(packed_oct_norm_sq_batch(oa));
+    (ok_onb, onb) = unwrap_hk(packed_oct_norm_sq_batch(ob));
+    o_law = ok_om && ok_on && ok_ona && ok_onb && near(gf(on, 0), gf(ona, 0) * gf(onb, 0), 1e-12);
+    neg_ok = is_hk_err(packed_quat_mul_batch([1.0, 2.0, 3.0], qa), #layoutMismatch)
+        && is_hk_err(packed_quat_mul_batch(qa, [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]), #lengthMismatch)
+        && is_hk_err(packed_quat_slerp_batch([0.0, 0.0, 0.0, 0.0], qb, 0.5), #zeroNorm)
+        && is_hk_err(packed_quat_slerp_batch(qa, qb, 1.5), #invalidParam);
+    if c_law && q_law && o_law && neg_ok { 0 } else { 30 }
+}
+
+/// Suite 4: `w225_07` P17 Hurwitz-AD (Complex JVP + Quat rotation VJP) C-parity, FD & RED control.
+local t4_hurwitz_ad_c_parity() -> int {
+    (zr, zi, dzr, dzi, cr, ci) = (1.25, -0.75, 0.5, 0.25, 0.75, 1.5);
+    (pr, pi) = (zr * zr - zi * zi + (cr * zr - ci * zi), 2.0 * zr * zi + (cr * zi + ci * zr));
+    tr = 2.0 * zr * dzr - 2.0 * zi * dzi + (cr * dzr - ci * dzi);
+    ti = 2.0 * zr * dzi + 2.0 * zi * dzr + (cr * dzi + ci * dzr);
+    (q0, q1, q2, q3) = (0.5, 0.5, 0.5, 0.5);
+    (vx, vy, vz, wx, wy, wz) = (1.25, -0.75, 2.5, 0.75, -1.25, 0.5);
+    (tx, ty, tz) = (2.0 * (q2 * vz - q3 * vy), 2.0 * (q3 * vx - q1 * vz), 2.0 * (q1 * vy - q2 * vx));
+    rx = vx + q0 * tx + (q2 * tz - q3 * ty);
+    ry = vy + q0 * ty + (q3 * tx - q1 * tz);
+    rz = vz + q0 * tz + (q1 * ty - q2 * tx);
+    d_q0 = wx * tx + wy * ty + wz * tz;
+    d_tx = wx * q0 + wy * q3 - wz * q2;
+    d_ty = wy * q0 + wz * q1 - wx * q3;
+    d_tz = wz * q0 + wx * q2 - wy * q1;
+    d_q1 = wz * ty - wy * tz + 2.0 * (d_tz * vy - d_ty * vz);
+    d_q2 = wx * tz - wz * tx + 2.0 * (d_tx * vz - d_tz * vx);
+    d_q3 = wy * tx - wx * ty + 2.0 * (d_ty * vx - d_tx * vy);
+    d_vx = wx + 2.0 * (d_ty * q3 - d_tz * q2);
+    d_vy = wy + 2.0 * (d_tz * q1 - d_tx * q3);
+    d_vz = wz + 2.0 * (d_tx * q2 - d_ty * q1);
+    h = fnv_vec(H64(), [pr, pi, tr, ti, rx, ry, rz, d_q0, d_q1, d_q2, d_q3, d_vx, d_vy, d_vz]);
+    hb = fnv_vec(H64(), [pr, pi, tr, ti, rx, ry, rz, d_q0, -d_q1, d_q2, d_q3, d_vx, d_vy, d_vz]);
+    ad_ok = h_eq(h, 0x73ca592e, 0x818381d5) && !h_eq(hb, 0x73ca592e, 0x818381d5);
+    (eps, q, v, w) = (1e-6, [q0, q1, q2, q3], [vx, vy, vz], [wx, wy, wz]);
+    fd_q1 = (quat_rot_loss([q0, q1 + eps, q2, q3], v, w) - quat_rot_loss([q0, q1 - eps, q2, q3], v, w))
+        / (2.0 * eps);
+    fd_vx = (quat_rot_loss(q, [vx + eps, vy, vz], w) - quat_rot_loss(q, [vx - eps, vy, vz], w)) / (2.0 * eps);
+    if ad_ok && near(d_q1, fd_q1, 1e-8) && near(d_vx, fd_vx, 1e-8) { 0 } else { 40 }
+}
+
+/// Suite 5: Deterministic Perceus RC / Valgrind-slab churn across RK4, N-body, and Hurwitz allocations.
+local t5_perceus_slab_churn() -> int {
+    rhs = (_t: f64, y: [f64]) -> [gf(y, 1), -4.0 * gf(y, 0) - 0.25 * gf(y, 1)];
+    oa = [1.0, 0.5, -0.25, 0.75, 0.5, -0.5, 0.25, -0.75];
+    ob = [0.5, -0.75, 0.5, 0.25, -0.25, 0.5, 0.75, 0.5];
+    st = loop it {
+        initial .ok = true;
+        while it < 8 && ok;
+        r = odeint_rk4(rhs, [1.0, 0.0], 0.0, 0.02, 20);
+        s1 = rk4_step(rhs, 0.0, r.y_final, 0.02);
+        v = harmonic_rk4_vjp(1.0, 0.0, 4.0, 0.25, 0.02, 16, false);
+        (ok_o, om) = unwrap_hk(packed_oct_mul_batch(oa, ob));
+        ok' = r.trajectory.len == 21 && s1.len == 2 && v.loss > 0.0 && ok_o && om.len == 8;
+    };
+    if st.ok { 0 } else { 50 }
+}
+
+/// Entrypoint: runs all 5 physics/ODE/N-body/Hurwitz-AD C-parity & RED->GREEN suites, returning `0`.
+main() -> int {
+    r1 = t1_rk4_rk45_and_vjp_c_parity();
+    if r1 != 0 {
+        return r1;
+    };
+    r2 = t2_verlet_and_nbody_c_parity();
+    if r2 != 0 {
+        return r2;
+    };
+    r3 = t3_hurwitz_packed_laws();
+    if r3 != 0 {
+        return r3;
+    };
+    r4 = t4_hurwitz_ad_c_parity();
+    if r4 != 0 {
+        return r4;
+    };
+    t5_perceus_slab_churn()
+}

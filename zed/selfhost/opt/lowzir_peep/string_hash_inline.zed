@@ -1,0 +1,497 @@
+//! Pure-Zed Low-ZIR short-string compare (`len` + 8-byte word equality) and constant-key hash precomputation
+//! pass (`w230_18`, `PortCaps = []`, grounded in `w226_03`, `s1_full_key_cmp.zed`,
+//! `s1_gap_val_hash_iset.zed`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_str_bytes_ext.{
+    str_clear_fn_ops,
+    str_find_ext_sym,
+    str_map_sl,
+    str_push_copy_shift,
+    str_push_i,
+};
+
+/// Key-kind tag for `S1Str` in `s1_map_*` and `s1_full_key_cmp` (`1` = string key).
+STR_KEY_KIND = 1;
+
+/// Compile-time `.rodata` string entry keyed by `IR_RODATA_ADDR` immediate [rodata_id].
+struct RodataStrEntry { rodata_id: int, text: Utf8String, safe_8b_read: bool }
+
+/// Pass configuration controlling short-string compare fast path and constant-key hash precomputation.
+struct StringHashConfig {
+    short_cmp: bool = true,
+    dyn_fast: bool = true,
+    const_hash: bool = true,
+    max_len: int = 8,
+    pad_8b: bool = true,
+}
+
+/// Telemetry counters returned by [optimize_string_hash_inline_fn].
+struct StringHashStats {
+    folded_const: int = 0,
+    word_inlined: int = 0,
+    dyn_fastpath: int = 0,
+    rej_guard: int = 0,
+    hash_folded: int = 0,
+    map_prehashed: int = 0,
+    skip_cs: int = 0,
+    rej_ir: int = 0,
+}
+
+/// Decoded short-string comparison plan (`kind`: 1=eq, 2=cmp, 3=kcmp; `side`: 0=dyn, 1=lhs, 2=rhs, 3=both).
+struct ShortStrPlan {
+    ok: bool = false,
+    kind: int = 0,
+    side: int = 0,
+    a: int = -1,
+    b: int = -1,
+    n: int = -1,
+    w: int = 0,
+    val: int = 0,
+}
+
+/// Decoded constant-key hash plan (`kind`: 4=hash fold, 5=map prehashed rewrite).
+struct ConstHashPlan { ok: bool = false, kind: int = 0, hash: int = 0, target_sym: int = -1 }
+
+/// Logical right shift on 64-bit two's-complement integer [x] by [s] bits.
+sh_u64_shr(x: int, s: int) -> int = if s <= 0 { x } else if s >= 64 { 0 } else {
+    bitAnd(shr(x, s), shr(9223372036854775807, s - 1))
+};
+
+/// Packs unsigned 32-bit halves [lo32] and [hi32] into a signed 64-bit bit-pattern integer.
+sh_u64_pack(lo32: int, hi32: int) -> int {
+    (l, h) = (bitAnd(lo32, 4294967295), bitAnd(hi32, 4294967295));
+    if h >= 2147483648 { bitOr(bitOr(shl(h - 2147483648, 32), l), -9223372036854775808) } else {
+        bitOr(shl(h, 32), l)
+    }
+}
+
+/// Wrapping 64-bit unsigned addition (`(a + b) mod 2^64`).
+sh_u64_add(a: int, b: int) -> int {
+    lo = bitAnd(a, 4294967295) + bitAnd(b, 4294967295);
+    sh_u64_pack(lo, sh_u64_shr(a, 32) + sh_u64_shr(b, 32) + shr(lo, 32))
+}
+
+/// Wrapping 64-bit unsigned multiplication (`(a * b) mod 2^64`) via 16-bit limbs.
+sh_u64_mul(a: int, b: int) -> int {
+    (a0, a1) = (bitAnd(a, 65535), bitAnd(sh_u64_shr(a, 16), 65535));
+    (a2, a3) = (bitAnd(sh_u64_shr(a, 32), 65535), bitAnd(sh_u64_shr(a, 48), 65535));
+    (b0, b1) = (bitAnd(b, 65535), bitAnd(sh_u64_shr(b, 16), 65535));
+    (b2, b3) = (bitAnd(sh_u64_shr(b, 32), 65535), bitAnd(sh_u64_shr(b, 48), 65535));
+    p0 = a0 * b0;
+    p1 = shr(p0, 16) + a0 * b1 + a1 * b0;
+    p2 = shr(p1, 16) + a0 * b2 + a1 * b1 + a2 * b0;
+    p3 = shr(p2, 16) + a0 * b3 + a1 * b2 + a2 * b1 + a3 * b0;
+    sh_u64_pack(
+        bitOr(bitAnd(p0, 65535), shl(bitAnd(p1, 65535), 16)),
+        bitOr(bitAnd(p2, 65535), shl(bitAnd(p3, 65535), 16)),
+    )
+}
+
+/// Bit-exact SplitMix64 finalizer matching `s1_gap_val_hash_iset.zed::gve_mix_u64`.
+sh_mix_u64(x0: int) -> int {
+    x1 = sh_u64_add(x0, sh_u64_pack(2135587861, 2654435769));
+    x2 = sh_u64_mul(bitXor(x1, sh_u64_shr(x1, 30)), sh_u64_pack(484763065, 3210233709));
+    x3 = sh_u64_mul(bitXor(x2, sh_u64_shr(x2, 27)), sh_u64_pack(321982955, 2496678331));
+    bitXor(x3, sh_u64_shr(x3, 31))
+}
+
+local sbyte(s: Utf8String, i: int) -> int = if i >= 0 && i < s.byte_len { bitAnd(s.byte_at(i), 255) } else {
+    0
+};
+
+/// Packs up to 8 UTF-8 bytes of [s] starting at [off] into a little-endian 64-bit word.
+sh_pack_le_word(s: Utf8String, off: int, count: int) -> int {
+    lim = if count > 8 { 8 } else if count < 0 { 0 } else { count };
+    r = loop i {
+        initial .lo = 0;
+        initial .hi = 0;
+        while i < lim;
+        b = sbyte(s, off + i);
+        (lo', hi') = if i < 4 { (bitOr(lo, shl(b, i * 8)), hi) } else {
+            (lo, bitOr(hi, shl(b, (i - 4) * 8)))
+        };
+    };
+    sh_u64_pack(r.lo, r.hi)
+}
+
+/// Returns the low-bit mask covering [len] bytes (`0..=8`), or `0` outside range.
+sh_short_mask(len: int) -> int = if len <= 0 || len > 8 { 0 } else if len == 8 { -1 } else if len <= 4 {
+    shl(1, len * 8) - 1
+} else { sh_u64_pack(4294967295, shl(1, (len - 4) * 8) - 1) };
+
+/// Computes the exact C-parity 64-bit string hash matching `gve_str_hash` / `s1_val_hash`.
+sh_compute_str_hash(s: Utf8String) -> int {
+    (n, pr) = (s.byte_len, 1099511628211);
+    st = loop {
+        initial .i = 0;
+        initial .acc = bitXor(sh_u64_pack(2216829733, 3421674724), n);
+        while i + 8 <= n;
+        (acc', i') = (sh_u64_mul(bitXor(acc, sh_pack_le_word(s, i, 8)), pr), i + 8);
+    };
+    fin = loop {
+        initial .i = st.i;
+        initial .acc = st.acc;
+        while i < n;
+        (acc', i') = (sh_u64_mul(bitXor(acc, sbyte(s, i)), pr), i + 1);
+    }.acc;
+    sh_mix_u64(bitXor(fin, 6004514363145191425))
+}
+
+/// Evaluates fast-path short-string word equality (`len` + masked 8-byte word compare).
+sh_eval_short_eq_words(la: int, wa: int, lb: int, wb: int) -> bool = if la != lb { false } else if la == 0 {
+    true
+} else if la <= 8 { bitAnd(wa, sh_short_mask(la)) == bitAnd(wb, sh_short_mask(la)) } else { false };
+
+/// Lexicographical UTF-8 byte comparison returning `-1`, `0`, or `1` (matches `gap_cmp_str`).
+sh_eval_str_cmp(a: Utf8String, b: Utf8String) -> int {
+    (la, lb) = (a.byte_len, b.byte_len);
+    mn = if la < lb { la } else { lb };
+    d = loop i {
+        initial .c = 0;
+        while i < mn && c == 0;
+        (ba, bb) = (sbyte(a, i), sbyte(b, i));
+        c' = if ba < bb { -1 } else if ba > bb { 1 } else { 0 };
+    }.c;
+    if d != 0 { d } else if la < lb { -1 } else if la > lb { 1 } else { 0 }
+}
+
+local ro_at(ro: [RodataStrEntry], i: int) -> RodataStrEntry = ro[i]
+    else #outOfBounds -> RodataStrEntry(rodata_id: -1, text: "", safe_8b_read: false);
+
+local ext_nm(exts: [Utf8String], fc: int, sym: int) -> Utf8String = if fc >= 0
+    && sym >= fc
+    && sym - fc < exts.len { exts[sym - fc] else #outOfBounds -> "" } else { "" };
+
+local ro_idx(fn: IrFunc, ro: [RodataStrEntry], v: int) -> int = if v >= 0
+    && gi(fn.ops, v, -1) == IR[#rodata_addr] {
+    rid = gi(fn.imm, v, -1);
+    loop i {
+        initial .h = -1;
+        while i < ro.len && h < 0;
+        h' = if ro_at(ro, i).rodata_id == rid { i } else { h };
+    }.h
+} else { -1 };
+
+local ph_name(nm: Utf8String) -> Utf8String = if nm == "s1_map_get" { "s1_map_get_prehashed" } else if nm
+    == "s1_map_contains" { "s1_map_contains_prehashed" } else if nm == "s1_map_index_get" {
+    "s1_map_index_get_prehashed"
+} else if nm == "s1_map_get_borrowed" { "s1_map_get_borrowed_prehashed" } else if nm
+    == "s1_map_index_get_borrowed" { "s1_map_index_get_borrowed_prehashed" } else { "" };
+
+/// Matches a constant-key hash or map-lookup call at instruction [idx] of [fn].
+match_const_hash_call(
+    fn: IrFunc,
+    fc: int,
+    exts: [Utf8String],
+    ro: [RodataStrEntry],
+    idx: int,
+) -> ConstHashPlan {
+    if fn.cryptosafe || gi(fn.ops, idx, -1) != IR[#call] || gi(fn.secret, idx, 0) != 0 {
+        ConstHashPlan()
+    } else {
+        (sym, off, argc) = (gi(fn.a0, idx, -1), gi(fn.a1, idx, 0), gi(fn.a2, idx, 0));
+        nm = ext_nm(exts, fc, sym);
+        ph = ph_name(nm);
+        if nm == "s1_str_hash" && argc == 1 || nm == "s1_val_hash" && (argc == 1 || argc == 2) {
+            (kv, rcv) = (gi(fn.call_args, off, -1), gi(fn.call_args, off + 1, -1));
+            rc_ok = argc == 1 || gi(fn.ops, rcv, -1) == IR[#const_i64] && gi(fn.imm, rcv, 0) == 1;
+            ri = if kv >= 0 && gi(fn.secret, kv, 0) == 0 && rc_ok { ro_idx(fn, ro, kv) } else { -1 };
+            if ri < 0 { ConstHashPlan() } else {
+                h = sh_compute_str_hash(ro_at(ro, ri).text);
+                ConstHashPlan(ok: true, kind: 4, hash: h)
+            }
+        } else if ph.byte_len > 0 && argc >= 3 {
+            (kv, kk) = (gi(fn.call_args, off + 1, -1), gi(fn.call_args, off + 2, -1));
+            ts = str_find_ext_sym(exts, fc, ph);
+            kk_ok = kk >= 0 && gi(fn.ops, kk, -1) == IR[#const_i64] && gi(fn.imm, kk, 0) == STR_KEY_KIND;
+            ri = if kv >= 0 && gi(fn.secret, kv, 0) == 0 && kk_ok && ts >= 0 { ro_idx(fn, ro, kv) } else {
+                -1
+            };
+            if ri < 0 { ConstHashPlan() } else {
+                h = sh_compute_str_hash(ro_at(ro, ri).text);
+                ConstHashPlan(ok: true, kind: 5, hash: h, target_sym: ts)
+            }
+        } else { ConstHashPlan() }
+    }
+}
+
+local str_kind(fn: IrFunc, nm: Utf8String, off: int, argc: int) -> int {
+    kc = nm == "s1_full_key_cmp" || nm == "s1_key_cmp" || nm == "gap_cmp_str";
+    if nm == "s1_str_eq" && argc == 2 { 1 } else if nm == "s1_str_cmp" && argc == 2 { 2 } else if kc
+        && (argc == 2 || argc == 3) {
+        kv = gi(fn.call_args, off + 2, -1);
+        if argc == 2 || gi(fn.ops, kv, -1) == IR[#const_i64] && gi(fn.imm, kv, 0) == STR_KEY_KIND { 3 } else {
+            0
+        }
+    } else { 0 }
+}
+
+/// Matches a short-string equality or `s1_full_key_cmp` call at [idx]; returns `(plan, reject_code)`.
+match_short_str_call(
+    fn: IrFunc,
+    fc: int,
+    exts: [Utf8String],
+    ro: [RodataStrEntry],
+    cfg: StringHashConfig,
+    idx: int,
+) -> (ShortStrPlan, int) {
+    if fn.cryptosafe || gi(fn.ops, idx, -1) != IR[#call] { (ShortStrPlan(), 0) } else {
+        (off, argc) = (gi(fn.a1, idx, 0), gi(fn.a2, idx, 0));
+        k = str_kind(fn, ext_nm(exts, fc, gi(fn.a0, idx, -1)), off, argc);
+        (va, vb) = (gi(fn.call_args, off, -1), gi(fn.call_args, off + 1, -1));
+        sec = gi(fn.secret, idx, 0) + gi(fn.secret, va, 0) + gi(fn.secret, vb, 0);
+        if k == 0 { (ShortStrPlan(), 0) } else if sec != 0 { (ShortStrPlan(), 3) } else {
+            (ra, rb) = (ro_idx(fn, ro, va), ro_idx(fn, ro, vb));
+            ml = if cfg.max_len > 8 { 8 } else if cfg.max_len < 0 { 0 } else { cfg.max_len };
+            if ra >= 0 && rb >= 0 {
+                (ea, eb) = (ro_at(ro, ra), ro_at(ro, rb));
+                fv = if k == 1 { if ea.text == eb.text { 1 } else { 0 } } else {
+                    sh_eval_str_cmp(ea.text, eb.text)
+                };
+                (ShortStrPlan(ok: true, kind: k, side: 3, a: va, b: vb, n: ea.text.byte_len, val: fv), 0)
+            } else if va == vb {
+                fv = if k == 1 { 1 } else { 0 };
+                (ShortStrPlan(ok: true, kind: k, side: 3, a: va, b: vb, n: 0, val: fv), 0)
+            } else if (ra >= 0 || rb >= 0) && k == 1 {
+                e = ro_at(ro, if ra >= 0 { ra } else { rb });
+                n = e.text.byte_len;
+                if n > ml { (ShortStrPlan(), 1) } else if n > 0 && n < 8 && cfg.pad_8b && !e.safe_8b_read {
+                    (ShortStrPlan(), 2)
+                } else {
+                    (sd, wd) = (if ra >= 0 { 1 } else { 2 }, sh_pack_le_word(e.text, 0, n));
+                    (ShortStrPlan(ok: true, kind: k, side: sd, a: va, b: vb, n:, w: wd), 0)
+                }
+            } else if k == 1 && cfg.dyn_fast && ml > 0 {
+                (ShortStrPlan(ok: true, kind: k, side: 0, a: va, b: vb, n: ml), 0)
+            } else { (ShortStrPlan(), 0) }
+        }
+    }
+}
+
+local is_ok_ir(fn: IrFunc) -> bool = match ir_validate(fn) {
+    #invalidIr -> false,
+    #cryptoViolation -> false,
+    _ -> true,
+};
+
+local pi(a: IrFunc, o: int, x: int, y: int, z: int, m: int) -> (IrFunc, int) = (
+    str_push_i(a, o, TY[#i64], x, y, z, m, 0),
+    a.ops.len,
+);
+
+local eblk(a: IrFunc, s: int) -> IrFunc = a with {
+    num_blocks = a.num_blocks + 1,
+    block_start = a.block_start.push(s),
+    block_len = a.block_len.push(a.ops.len - s),
+};
+
+local ejphi(a: IrFunc, t: int, pd: int, ps: int, s: int) -> IrFunc = eblk(
+    str_push_i(a, IR[#jmp], TY[#i64], t, a.phi_dsts.len, 1, 0, 0) with {
+        phi_dsts = a.phi_dsts.push(pd),
+        phi_srcs = a.phi_srcs.push(ps),
+    },
+    s,
+);
+
+local fold_c(f: IrFunc, i: int, v: int) -> IrFunc = f with {
+    ops = si(f.ops, i, IR[#const_i64]),
+    types = si(f.types, i, TY[#i64]),
+    a0 = si(f.a0, i, 0),
+    a1 = si(f.a1, i, 0),
+    a2 = si(f.a2, i, 0),
+    imm = si(f.imm, i, v),
+};
+
+local copy_range(f: IrFunc, a0: IrFunc, m0: [int], s: int, e: int, sb: int, bsh: int) -> (IrFunc, [int]) {
+    r = loop {
+        initial .a = a0;
+        initial .m = m0;
+        initial .idx = s;
+        while idx < e;
+        nv = a.ops.len;
+        (a', m', idx') = (str_push_copy_shift(f, m, a, idx, sb, bsh), si(m, idx, nv), idx + 1);
+    };
+    (r.a, r.m)
+}
+
+local rewrite_map_prehashed(f: IrFunc, cidx: int, p: ConstHashPlan) -> IrFunc = loop b {
+    initial .acc = str_clear_fn_ops(f);
+    initial .vm = fill_ints(f.ops.len, -1);
+    while b < f.num_blocks;
+    (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+    (a2, m2) = if cidx >= bs && cidx < bs + bl {
+        (a0, m0) = copy_range(f, acc, vm, bs, cidx, -1, 0);
+        (a1, hv) = pi(a0, IR[#const_i64], 0, 0, 0, p.hash);
+        (co, argc, cv) = (a1.call_args.len, gi(f.a2, cidx, 0), a1.ops.len);
+        ca = str_map_sl(a1.call_args, f.call_args, m0, gi(f.a1, cidx, 0), argc).push(hv);
+        ac = str_push_i(a1, IR[#call], gi(f.types, cidx, TY[#i64]), p.target_sym, co, argc + 1, 0, 0) with {
+            call_args = ca,
+        };
+        copy_range(f, ac, si(m0, cidx, cv), cidx + 1, bs + bl, -1, 0)
+    } else { copy_range(f, acc, vm, bs, bs + bl, -1, 0) };
+    (acc', vm') = (eblk(a2, ns), m2);
+}.acc;
+
+local emit_const_arms(a0: IrFunc, ns: int, dv: int, p: ShortStrPlan, sb: int) -> IrFunc {
+    (has_w, bl) = (p.n > 0, sb + 1);
+    (bw, bf, bm) = if has_w { (sb + 2, sb + 3, sb + 4) } else { (-1, sb + 2, sb + 3) };
+    (a1, c0) = pi(a0, IR[#const_i64], 0, 0, 0, 0);
+    (a2, nn) = pi(a1, IR[#cmp], dv, c0, CC[#ne], 0);
+    a3 = eblk(str_push_i(a2, IR[#br_if], TY[#i64], nn, bl, bf, 0, 0), ns);
+    sl = a3.ops.len;
+    (a4, lv) = pi(a3, IR[#load_i64], dv, 0, 0, 0);
+    (a5, cl) = pi(a4, IR[#const_i64], 0, 0, 0, p.n);
+    (a6, leq) = pi(a5, IR[#cmp], lv, cl, CC[#e], 0);
+    pid = if has_w { a6.ops.len + 1 + if p.n == 8 { 4 } else { 6 } + 2 } else { a6.ops.len + 3 };
+    a7 = if has_w {
+        b1 = eblk(str_push_i(a6, IR[#br_if], TY[#i64], leq, bw, bf, 0, 0), sl);
+        sw = b1.ops.len;
+        (b2, wv) = pi(b1, IR[#load_i64], dv, 0, 0, 8);
+        (b3, mv) = if p.n == 8 { (b2, wv) } else {
+            (t0, mk) = pi(b2, IR[#const_i64], 0, 0, 0, sh_short_mask(p.n));
+            pi(t0, IR[#and], wv, mk, 0, 0)
+        };
+        (b4, cw) = pi(b3, IR[#const_i64], 0, 0, 0, p.w);
+        (b5, weq) = pi(b4, IR[#cmp], mv, cw, CC[#e], 0);
+        ejphi(b5, bm, pid, weq, sw)
+    } else { ejphi(a6, bm, pid, leq, sl) };
+    sf = a7.ops.len;
+    (a8, fv) = pi(a7, IR[#const_i64], 0, 0, 0, if p.n == 0 { 1 } else { 0 });
+    ejphi(a8, bm, pid, fv, sf)
+}
+
+local emit_dyn_arms(a0: IrFunc, ns: int, va: int, vb: int, sym: int, ml: int, sb: int) -> IrFunc {
+    (bl, bc, bw, bs) = (sb + 1, sb + 2, sb + 3, sb + 4);
+    (bf, bm, pid) = (sb + 5, sb + 6, a0.ops.len + 30);
+    (a1, c0) = pi(a0, IR[#const_i64], 0, 0, 0, 0);
+    (a2, na) = pi(a1, IR[#cmp], va, c0, CC[#ne], 0);
+    (a3, nb) = pi(a2, IR[#cmp], vb, c0, CC[#ne], 0);
+    (a4, bnn) = pi(a3, IR[#and], na, nb, 0, 0);
+    a5 = eblk(str_push_i(a4, IR[#br_if], TY[#i64], bnn, bl, bs, 0, 0), ns);
+    s1 = a5.ops.len;
+    (a6, la) = pi(a5, IR[#load_i64], va, 0, 0, 0);
+    (a7, lb) = pi(a6, IR[#load_i64], vb, 0, 0, 0);
+    (a8, leq) = pi(a7, IR[#cmp], la, lb, CC[#e], 0);
+    a9 = eblk(str_push_i(a8, IR[#br_if], TY[#i64], leq, bc, bf, 0, 0), s1);
+    s2 = a9.ops.len;
+    (b0, cml) = pi(a9, IR[#const_i64], 0, 0, 0, ml);
+    (b1, hi) = pi(b0, IR[#cmp], la, cml, CC[#le], 0);
+    (b2, lo) = pi(b1, IR[#cmp], la, c0, CC[#g], 0);
+    (b3, ish) = pi(b2, IR[#and], hi, lo, 0, 0);
+    b4 = eblk(str_push_i(b3, IR[#br_if], TY[#i64], ish, bw, bs, 0, 0), s2);
+    s3 = b4.ops.len;
+    (c1, wa) = pi(b4, IR[#load_i64], va, 0, 0, 8);
+    (c2, wb) = pi(c1, IR[#load_i64], vb, 0, 0, 8);
+    (c3, c8) = pi(c2, IR[#const_i64], 0, 0, 0, 8);
+    (c4, rem) = pi(c3, IR[#sub], c8, la, 0, 0);
+    (c5, c3k) = pi(c4, IR[#const_i64], 0, 0, 0, 3);
+    (c6, shb) = pi(c5, IR[#shl], rem, c3k, 0, 0);
+    (c7, cm1) = pi(c6, IR[#const_i64], 0, 0, 0, -1);
+    (c8a, msk) = pi(c7, IR[#shr], cm1, shb, 0, 0);
+    (c9, xd) = pi(c8a, IR[#xor], wa, wb, 0, 0);
+    (d0, md) = pi(c9, IR[#and], xd, msk, 0, 0);
+    (d1, weq) = pi(d0, IR[#cmp], md, c0, CC[#e], 0);
+    d2 = ejphi(d1, bm, pid, weq, s3);
+    (s4, co, sv) = (d2.ops.len, d2.call_args.len, d2.ops.len);
+    d3 = str_push_i(d2, IR[#call], TY[#i64], sym, co, 2, 0, 0) with {
+        call_args = d2.call_args.push(va).push(vb),
+    };
+    d4 = ejphi(d3, bm, pid, sv, s4);
+    s5 = d4.ops.len;
+    (d5, fv) = pi(d4, IR[#const_i64], 0, 0, 0, 0);
+    ejphi(d5, bm, pid, fv, s5)
+}
+
+local split_short_cfg(f: IrFunc, sb: int, cidx: int, p: ShortStrPlan) -> IrFunc {
+    is_dyn = p.side == 0;
+    bsh = if is_dyn { 6 } else if p.n > 0 { 4 } else { 3 };
+    loop b {
+        initial .acc = str_clear_fn_ops(f);
+        initial .vm = fill_ints(f.ops.len, -1);
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        if b != sb {
+            (a1, m1) = copy_range(f, acc, vm, bs, bs + bl, sb, bsh);
+            (acc', vm') = (eblk(a1, ns), m1);
+        } else {
+            (ap, mp) = copy_range(f, acc, vm, bs, cidx, sb, bsh);
+            arms = if is_dyn {
+                emit_dyn_arms(ap, ns, gi(mp, p.a, -1), gi(mp, p.b, -1), gi(f.a0, cidx, -1), p.n, sb)
+            } else { emit_const_arms(ap, ns, gi(mp, if p.side == 1 { p.b } else { p.a }, -1), p, sb) };
+            sm = arms.ops.len;
+            a_bp = str_push_i(arms, IR[#block_param], TY[#i64], 0, 0, 0, 0, 0);
+            (af, mf) = copy_range(f, a_bp, si(mp, cidx, sm), cidx + 1, bs + bl, sb, bsh);
+            (acc', vm') = (eblk(af, sm), mf);
+        };
+    }.acc
+}
+
+local bump_st(s: StringHashStats, tag: int) -> StringHashStats = if tag == 4 {
+    s with { hash_folded = s.hash_folded + 1 }
+} else if tag == 5 { s with { map_prehashed = s.map_prehashed + 1 } } else if tag == 3 {
+    s with { folded_const = s.folded_const + 1 }
+} else if tag == 0 { s with { dyn_fastpath = s.dyn_fastpath + 1 } } else {
+    s with { word_inlined = s.word_inlined + 1 }
+};
+
+/// Runs fast-path short-string compare and constant-key hash precomputation on [fn] (fail-closed).
+optimize_string_hash_inline_fn(
+    fn: IrFunc,
+    fn_cnt: int,
+    exts: [Utf8String],
+    ro: [RodataStrEntry],
+    cfg: StringHashConfig,
+) -> (IrFunc, StringHashStats) {
+    z = StringHashStats();
+    if fn.cryptosafe { (fn, z with { skip_cs = 1 }) } else if !is_ok_ir(fn) {
+        (fn, z with { rej_ir = 1 })
+    } else {
+        st = loop round {
+            initial .cur = fn;
+            initial .acc = z;
+            initial .chg = true;
+            initial .dd = false;
+            while round < 16 && chg;
+            vb = match ir_build_block_map(cur) { #invalidIr -> [], m -> m };
+            step = loop i {
+                initial .dn = false;
+                initial .nf = cur;
+                initial .s = acc;
+                initial .d2 = dd;
+                while i < cur.ops.len && !dn;
+                hp = if cfg.const_hash { match_const_hash_call(cur, fn_cnt, exts, ro, i) } else {
+                    ConstHashPlan()
+                };
+                if hp.ok {
+                    c = if hp.kind == 4 { fold_c(cur, i, hp.hash) } else {
+                        rewrite_map_prehashed(cur, i, hp)
+                    };
+                    (dn', nf', s') = if is_ok_ir(c) { (true, c, bump_st(s, hp.kind)) } else {
+                        (true, nf, s with { rej_ir = s.rej_ir + 1 })
+                    };
+                } else if cfg.short_cmp {
+                    (sp, rej) = match_short_str_call(cur, fn_cnt, exts, ro, cfg, i);
+                    sb = gi(vb, i, -1);
+                    if sp.ok && (sp.side != 0 || !d2) {
+                        c = if sp.side == 3 { fold_c(cur, i, sp.val) } else if sb >= 0 {
+                            split_short_cfg(cur, sb, i, sp)
+                        } else { cur };
+                        (dn', nf', s', d2') = if (sp.side == 3 || sb >= 0) && is_ok_ir(c) {
+                            (true, c, bump_st(s, sp.side), d2 || sp.side == 0)
+                        } else { (true, nf, s with { rej_ir = s.rej_ir + 1 }, d2) };
+                    } else if round == 0 && rej > 0 {
+                        s' = s with { rej_guard = s.rej_guard + 1 };
+                    };
+                };
+            };
+            (cur', acc', chg', dd') = (step.nf, step.s, step.dn, step.d2);
+        };
+        (st.cur, st.acc)
+    }
+}

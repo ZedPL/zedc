@@ -1,0 +1,487 @@
+//! Pure-Zed Low-ZIR Wave L3 Tail-Call Recognition, Dead-Frame-Slot Elimination & Leaf Prologue/Epilogue
+//! Shrinking Pass (`PortCaps = []`, `w232_11`).
+//!
+//! Grounded in `w226_01` (P13 unified TCO legality & post-drop verification) and `w226_03` (Category 7 / P8
+//! multi-return epilogue canonicalization & leaf frame shrinking):
+//! 1. Dead-frame-slot elimination: removes provably non-escaping, write-only `IR[#rt_stack_alloca]` slots and
+//!    their dead stores, followed by cascading pure DCE.
+//! 2. Sibling & self tail-call recognition: rewrites `IR[#call]` / `IR[#call_indirect]` + immediate
+//!    `IR[#ret]` into `IR[#tail_call]` / `IR[#tail_call_indirect]` when zero post-call drops/stores/wipes
+//!    intervene, result is single-use and type-matched, SysV arg caps (`<= 6` GPR, `<= 8` XMM) hold, and no
+//!    live stack alloca remains.
+//! 3. Multi-return epilogue canonicalization (`w226_03` P8): merges `>= 3` scalar `IR[#ret]` exits on framed
+//!    functions into one shared `bb_epilogue(v_ret)` block.
+//! 4. Leaf prologue/epilogue frame-plan analysis proving concrete frame-byte shrinkage (`before -> after`).
+//!
+//! Skips `@cryptosafe` functions verbatim and fails closed on every `ir_validate` gate.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_validate};
+import stage1_driver.low_zir_peephole_rules.{peep_compact_ir, peep_count_uses, peep_run_pure_dce};
+
+local TK = {
+    #none -> -1,
+    #ret_conflict -> -2,
+    #sysv_max_gpr -> 6,
+    #sysv_max_xmm -> 8,
+    #red_zone_cap -> 128,
+    #epilogue_merge_min -> 3,
+    #leaf_caller_gpr_cap -> 9,
+};
+
+/// Estimated SysV AMD64 leaf-eligibility and prologue/epilogue byte footprint for one `IrFunc`.
+struct TailcallFramePlan {
+    is_leaf: bool,
+    is_tail_only: bool,
+    has_calls: bool,
+    live_stack_slots: int,
+    live_stack_bytes: int,
+    ret_count: int,
+    tail_call_count: int,
+    needs_frame_ptr: bool,
+    red_zone_eligible: bool,
+    callee_saved_est: int,
+    prologue_bytes: int,
+    epilogue_bytes_total: int,
+    total_frame_bytes: int,
+}
+
+/// Telemetry and size-proof counters produced by [optimize_tailcall_frame_with_stats].
+struct TailcallFrameStats {
+    tailcalls_direct: int = 0,
+    tailcalls_indirect: int = 0,
+    rejected_post_call: int = 0,
+    rejected_arg_overflow: int = 0,
+    rejected_ret_mismatch: int = 0,
+    rejected_live_alloca: int = 0,
+    dead_slots_elided: int = 0,
+    dead_slot_stores_elided: int = 0,
+    epilogues_merged: int = 0,
+    dce_removed: int = 0,
+    frame_bytes_before: int = 0,
+    frame_bytes_after: int = 0,
+    ops_before: int = 0,
+    ops_after: int = 0,
+    leaf_promoted: int = 0,
+    skipped_cryptosafe: int = 0,
+}
+
+/// Combined optimization result: transformed [IrFunc], before/after frame plans, and [TailcallFrameStats].
+struct TailcallFrameResult {
+    func: IrFunc,
+    before_plan: TailcallFramePlan,
+    after_plan: TailcallFramePlan,
+    stats: TailcallFrameStats,
+}
+
+local struct DeadSlotRes { f: IrFunc, slots: int = 0, stores: int = 0, dce: int = 0 }
+
+local struct TailRecogRes {
+    f: IrFunc,
+    dir: int = 0,
+    ind: int = 0,
+    rej_post: int = 0,
+    rej_arg: int = 0,
+    rej_ret: int = 0,
+    rej_alloca: int = 0,
+}
+
+/// Returns a zeroed [TailcallFrameStats] record.
+tailcall_frame_stats_zero() -> TailcallFrameStats = TailcallFrameStats();
+
+/// Combines two [TailcallFrameStats] records by summing each counter.
+tailcall_frame_stats_add(
+    a: TailcallFrameStats,
+    b: TailcallFrameStats,
+) -> TailcallFrameStats = TailcallFrameStats(
+    tailcalls_direct: a.tailcalls_direct + b.tailcalls_direct,
+    tailcalls_indirect: a.tailcalls_indirect + b.tailcalls_indirect,
+    rejected_post_call: a.rejected_post_call + b.rejected_post_call,
+    rejected_arg_overflow: a.rejected_arg_overflow + b.rejected_arg_overflow,
+    rejected_ret_mismatch: a.rejected_ret_mismatch + b.rejected_ret_mismatch,
+    rejected_live_alloca: a.rejected_live_alloca + b.rejected_live_alloca,
+    dead_slots_elided: a.dead_slots_elided + b.dead_slots_elided,
+    dead_slot_stores_elided: a.dead_slot_stores_elided + b.dead_slot_stores_elided,
+    epilogues_merged: a.epilogues_merged + b.epilogues_merged,
+    dce_removed: a.dce_removed + b.dce_removed,
+    frame_bytes_before: a.frame_bytes_before + b.frame_bytes_before,
+    frame_bytes_after: a.frame_bytes_after + b.frame_bytes_after,
+    ops_before: a.ops_before + b.ops_before,
+    ops_after: a.ops_after + b.ops_after,
+    leaf_promoted: a.leaf_promoted + b.leaf_promoted,
+    skipped_cryptosafe: a.skipped_cryptosafe + b.skipped_cryptosafe,
+);
+
+local is_scalar_ret_ty(ty: int) -> bool = ty == TY[#i64] || ty == TY[#f64];
+
+local is_slot_write_op(op: int) -> bool = op == IR[#store_i64]
+    || op == IR[#store_f64]
+    || op >= IR[#rt_store_u8] && op <= IR[#rt_store_u64]
+    || op == IR[#rt_memset];
+
+local has_secret_or_wipe(f: IrFunc) -> bool = loop i {
+    initial .hit = false;
+    while i < f.ops.len && !hit;
+    hit' = gi(f.secret, i, 0) != 0 || gi(f.ops, i, -1) == IR[#wipe];
+}.hit;
+
+local infer_uniform_ret_ty(f: IrFunc) -> int {
+    (none, cf) = (TK[#none], TK[#ret_conflict]);
+    loop b {
+        initial .seen = none;
+        while b < f.num_blocks && seen != cf;
+        ti = gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1;
+        op = gi(f.ops, ti, -1);
+        if op == IR[#ret_word] {
+            seen' = cf;
+        } else if op == IR[#ret] {
+            (rt, vt) = (gi(f.types, ti, none), gi(f.types, gi(f.a0, ti, none), none));
+            seen' = if !is_scalar_ret_ty(rt) || rt != vt { cf } else if seen == none || seen == rt {
+                rt
+            } else { cf };
+        } else if op == IR[#tail_call] || op == IR[#tail_call_indirect] {
+            tt = gi(f.types, ti, none);
+            seen' = if !is_scalar_ret_ty(tt) { cf } else if seen == none || seen == tt { tt } else { cf };
+        };
+    }.seen
+}
+
+local count_call_arg_regs(f: IrFunc, ci: int) -> (int, int) {
+    (st, ln) = (gi(f.a1, ci, 0), gi(f.a2, ci, 0));
+    r = loop k {
+        initial .g = 0;
+        initial .x = 0;
+        while k < ln;
+        is_f = gi(f.types, gi(f.call_args, st + k, -1), TY[#i64]) == TY[#f64];
+        (x', g') = (x + (if is_f then 1 else 0), g + (if is_f then 0 else 1));
+    };
+    (r.g, r.x)
+}
+
+local est_callee_saved(has_calls: bool, gprs: int) -> int = if has_calls {
+    est = gprs div 4 else #divByZero -> 0;
+    if est > 5 then 5 else if est < 1 then 1 else est
+} else if gprs > TK[#leaf_caller_gpr_cap] {
+    ex = (gprs - TK[#leaf_caller_gpr_cap]) div 3 else #divByZero -> 0;
+    if ex > 4 then 4 else if ex < 1 then 1 else ex
+} else { 0 };
+
+/// Analyzes [f] and returns its SysV AMD64 leaf eligibility and prologue/epilogue byte footprint.
+analyze_leaf_frame_plan(f: IrFunc) -> TailcallFramePlan {
+    sc = loop i {
+        initial .calls = 0;
+        initial .tails = 0;
+        initial .rets = 0;
+        initial .slots = 0;
+        initial .sbytes = 0;
+        initial .gprs = 0;
+        while i < f.ops.len;
+        op = gi(f.ops, i, -1);
+        is_c = ir_is_call(op) || op == IR[#rt_syscall6];
+        is_t = op == IR[#tail_call] || op == IR[#tail_call_indirect];
+        is_r = op == IR[#ret] || op == IR[#ret_word];
+        is_a = op == IR[#rt_stack_alloca];
+        sz = if is_a then gi(f.imm, i, 8) else 0;
+        add_b = if is_a then if sz > 0 then sz else 8 else 0;
+        is_g = op != IR[#const_i64]
+            && op != IR[#const_f64]
+            && !is_r
+            && !is_t
+            && gi(f.types, i, -1) == TY[#i64];
+        (calls', tails', rets', slots', sbytes', gprs') = (
+            calls + (if is_c then 1 else 0),
+            tails + (if is_t then 1 else 0),
+            rets + (if is_r then 1 else 0),
+            slots + (if is_a then 1 else 0),
+            sbytes + add_b,
+            gprs + (if is_g then 1 else 0),
+        );
+    };
+    has_calls = sc.calls > 0;
+    is_leaf = !has_calls && !f.cryptosafe;
+    is_tail_only = !has_calls && sc.tails > 0;
+    red_zone_eligible = is_leaf && sc.sbytes <= TK[#red_zone_cap];
+    needs_frame_ptr = has_calls || sc.sbytes > TK[#red_zone_cap] || f.cryptosafe;
+    cs = est_callee_saved(has_calls, sc.gprs);
+    need_sub = needs_frame_ptr && (sc.sbytes > 0 || (cs mod 2 else #divByZero -> 0) == 0);
+    zero_fr = !needs_frame_ptr && cs == 0;
+    pro = if zero_fr then 0 else (if needs_frame_ptr then 4 else 0) + cs * 2 + (if need_sub then 4 else 0);
+    tear = if zero_fr then 0 else (if need_sub then 4 else 0) + cs * 2 + (if needs_frame_ptr then 1 else 0);
+    epi_tot = sc.rets * (tear + 1) + sc.tails * tear;
+    TailcallFramePlan(
+        is_leaf:,
+        is_tail_only:,
+        has_calls:,
+        live_stack_slots: sc.slots,
+        live_stack_bytes: sc.sbytes,
+        ret_count: sc.rets,
+        tail_call_count: sc.tails,
+        needs_frame_ptr:,
+        red_zone_eligible:,
+        callee_saved_est: cs,
+        prologue_bytes: pro,
+        epilogue_bytes_total: epi_tot,
+        total_frame_bytes: pro + epi_tot,
+    )
+}
+
+local clear_cand(cand: [int], v: int) -> [int] = if v >= 0 && v < cand.len && gi(cand, v, 0) != 0 then si(
+    cand,
+    v,
+    0,
+) else cand;
+
+local clear_slice(cand: [int], arr: [int], st: int, ln: int) -> [int] = loop k {
+    initial .c = cand;
+    while k < ln;
+    c' = clear_cand(c, gi(arr, st + k, -1));
+}.c;
+
+local scan_dead_slot_cands(f0: IrFunc, init_c: [int]) -> [int] = loop j {
+    initial .c = init_c;
+    while j < f0.ops.len;
+    (op, u0, u1, u2) = (gi(f0.ops, j, -1), gi(f0.a0, j, -1), gi(f0.a1, j, -1), gi(f0.a2, j, -1));
+    if is_slot_write_op(op) {
+        c1 = if gi(f0.secret, j, 0) != 0 then clear_cand(c, u0) else c;
+        c2 = if ir_uses_a1(op) then clear_cand(c1, u1) else c1;
+        c' = if ir_uses_a2(op) then clear_cand(c2, u2) else c2;
+    } else {
+        c1 = if ir_uses_a0(op) then clear_cand(c, u0) else c;
+        c2 = if ir_uses_a1(op) then clear_cand(c1, u1) else c1;
+        c3 = if ir_uses_a2(op) then clear_cand(c2, u2) else c2;
+        c4 = if ir_uses_call_args(op) then clear_slice(c3, f0.call_args, u1, u2) else c3;
+        c' = if op == IR[#jmp] then clear_slice(c4, f0.phi_srcs, u1, u2) else c4;
+    };
+}.c;
+
+local run_dead_slot_elim(f0: IrFunc) -> DeadSlotRes {
+    n = f0.ops.len;
+    init_c = loop i {
+        initial .c = fill_ints(n, 0);
+        initial .cnt = 0;
+        while i < n;
+        ok = gi(f0.ops, i, -1) == IR[#rt_stack_alloca] && gi(f0.secret, i, 0) == 0;
+        (c', cnt') = (if ok then si(c, i, 1) else c, cnt + (if ok then 1 else 0));
+    };
+    if init_c.cnt == 0 {
+        return DeadSlotRes(f: f0);
+    };
+    cand = scan_dead_slot_cands(f0, init_c.c);
+    mk = loop i {
+        initial .dead = fill_ints(n, 0);
+        initial .ds = 0;
+        initial .dw = 0;
+        while i < n;
+        op = gi(f0.ops, i, -1);
+        if gi(cand, i, 0) != 0 {
+            (dead', ds') = (si(dead, i, 1), ds + 1);
+        } else if is_slot_write_op(op) && gi(cand, gi(f0.a0, i, -1), 0) != 0 {
+            (dead', dw') = (si(dead, i, 1), dw + 1);
+        };
+    };
+    if mk.ds == 0 {
+        return DeadSlotRes(f: f0);
+    };
+    f1 = peep_compact_ir(f0, mk.dead, fill_ints(n, TK[#none]));
+    (f2, ndce) = peep_run_pure_dce(f1);
+    if ir_validate(f2) is [int] {
+        DeadSlotRes(f: f2, slots: mk.ds, stores: mk.dw, dce: ndce)
+    } else if ir_validate(f1) is [int] { DeadSlotRes(f: f1, slots: mk.ds, stores: mk.dw, dce: 0) } else {
+        DeadSlotRes(f: f0)
+    }
+}
+
+local last_call_in_block(f: IrFunc, bs: int, ti: int) -> int = loop k {
+    initial .ci = TK[#none];
+    while bs + k < ti;
+    idx = bs + k;
+    ci' = if ir_is_call(gi(f.ops, idx, -1)) then idx else ci;
+}.ci;
+
+local has_live_stack_alloca(f: IrFunc) -> bool = loop i {
+    initial .hit = false;
+    while i < f.ops.len && !hit;
+    hit' = gi(f.ops, i, -1) == IR[#rt_stack_alloca];
+}.hit;
+
+local call_ret_mismatch(f: IrFunc, uses: [int], fn_rty: int, ci: int, ti: int) -> bool = gi(f.ops, ci, -1)
+    == IR[#call_word]
+    || gi(f.a0, ti, -1) != ci
+    || gi(uses, ci, 0) != 1
+    || gi(f.types, ci, -1) != gi(f.types, ti, -1)
+    || fn_rty < 0
+    || gi(f.types, ti, -1) != fn_rty
+    || gi(f.secret, ci, 0) != 0
+    || gi(f.secret, ti, 0) != 0
+    || gi(f.imm, ci, 0) != 0;
+
+local run_tailcall_recog(f0: IrFunc) -> TailRecogRes {
+    (n, uses, fn_rty) = (f0.ops.len, peep_count_uses(f0), infer_uniform_ret_ty(f0));
+    live_al = has_live_stack_alloca(f0);
+    st = loop b {
+        initial .ops = f0.ops;
+        initial .dead = fill_ints(n, 0);
+        initial .dir = 0;
+        initial .ind = 0;
+        initial .rp = 0;
+        initial .ra = 0;
+        initial .rr = 0;
+        initial .rl = 0;
+        while b < f0.num_blocks;
+        (bs, bl) = (gi(f0.block_start, b, 0), gi(f0.block_len, b, 0));
+        ti = bs + bl - 1;
+        rv = gi(f0.a0, ti, TK[#none]);
+        ret_is_c = gi(f0.ops, ti, -1) == IR[#ret] && rv >= bs && rv < ti && ir_is_call(gi(f0.ops, rv, -1));
+        ci = if ret_is_c then rv else if bl >= 2 then last_call_in_block(f0, bs, ti) else TK[#none];
+        if ci >= 0 {
+            (top, cop) = (gi(f0.ops, ti, -1), gi(f0.ops, ci, -1));
+            if top == IR[#ret_word] {
+                rr' = rr + 1;
+            } else if top == IR[#ret] {
+                if ci != ti - 1 {
+                    rp' = rp + 1;
+                } else if call_ret_mismatch(f0, uses, fn_rty, ci, ti) {
+                    rr' = rr + 1;
+                } else if live_al {
+                    rl' = rl + 1;
+                } else {
+                    (ga, xa) = count_call_arg_regs(f0, ci);
+                    if ga > TK[#sysv_max_gpr] || xa > TK[#sysv_max_xmm] {
+                        ra' = ra + 1;
+                    } else if cop == IR[#call] {
+                        (ops', dead', dir') = (si(ops, ci, IR[#tail_call]), si(dead, ti, 1), dir + 1);
+                    } else if cop == IR[#call_indirect] {
+                        (ops', dead', ind') = (
+                            si(ops, ci, IR[#tail_call_indirect]),
+                            si(dead, ti, 1),
+                            ind + 1,
+                        );
+                    };
+                };
+            };
+        };
+    };
+    base = TailRecogRes(f: f0, rej_post: st.rp, rej_arg: st.ra, rej_ret: st.rr, rej_alloca: st.rl);
+    if st.dir + st.ind == 0 {
+        return base;
+    };
+    f1 = peep_compact_ir(f0 with { ops = st.ops }, st.dead, fill_ints(n, TK[#none]));
+    if ir_validate(f1) is [int] { base with { f = f1, dir = st.dir, ind = st.ind } } else { base }
+}
+
+local run_epilogue_merge(f0: IrFunc) -> (IrFunc, int) {
+    if f0.cryptosafe || has_secret_or_wipe(f0) {
+        return (f0, 0);
+    };
+    (p, rty) = (analyze_leaf_frame_plan(f0), infer_uniform_ret_ty(f0));
+    if !p.needs_frame_ptr || p.ret_count < TK[#epilogue_merge_min] || rty < 0 {
+        return (f0, 0);
+    };
+    (ep_blk, bp_id) = (f0.num_blocks, f0.ops.len);
+    st = loop b {
+        initial .ops = f0.ops;
+        initial .a0 = f0.a0;
+        initial .a1 = f0.a1;
+        initial .a2 = f0.a2;
+        initial .pd = f0.phi_dsts;
+        initial .ps = f0.phi_srcs;
+        initial .merged = 0;
+        while b < ep_blk;
+        ti = gi(f0.block_start, b, 0) + gi(f0.block_len, b, 0) - 1;
+        if gi(ops, ti, -1) == IR[#ret] {
+            (rv, pidx) = (gi(a0, ti, -1), pd.len);
+            (ops', a0', a1', a2', pd', ps', merged') = (
+                si(ops, ti, IR[#jmp]),
+                si(a0, ti, ep_blk),
+                si(a1, ti, pidx),
+                si(a2, ti, 1),
+                pd.push(bp_id),
+                ps.push(rv),
+                merged + 1,
+            );
+        };
+    };
+    if st.merged < TK[#epilogue_merge_min] {
+        return (f0, 0);
+    };
+    cand = f0 with {
+        num_blocks = ep_blk + 1,
+        block_start = f0.block_start.push(bp_id),
+        block_len = f0.block_len.push(2),
+        ops = st.ops.push(IR[#block_param]).push(IR[#ret]),
+        types = f0.types.push(rty).push(rty),
+        a0 = st.a0.push(0).push(bp_id),
+        a1 = st.a1.push(0).push(0),
+        a2 = st.a2.push(0).push(0),
+        imm = f0.imm.push(0).push(0),
+        secret = f0.secret.push(0).push(0),
+        phi_dsts = st.pd,
+        phi_srcs = st.ps,
+    };
+    if ir_validate(cand) is [int] { (cand, st.merged) } else { (f0, 0) }
+}
+
+/// Runs the Wave L3 tail-call recognition, dead-frame-slot elimination, and leaf/epilogue shrinking pass on
+/// [f], returning [TailcallFrameResult]. Skips `@cryptosafe` verbatim and fails closed on `ir_validate`.
+optimize_tailcall_frame_with_stats(f: IrFunc) -> TailcallFrameResult {
+    bp = analyze_leaf_frame_plan(f);
+    unch = TailcallFrameStats(
+        frame_bytes_before: bp.total_frame_bytes,
+        frame_bytes_after: bp.total_frame_bytes,
+        ops_before: f.ops.len,
+        ops_after: f.ops.len,
+    );
+    if f.cryptosafe {
+        return TailcallFrameResult(
+            func: f,
+            before_plan: bp,
+            after_plan: bp,
+            stats: unch with { skipped_cryptosafe = 1 },
+        );
+    };
+    if f.ops.len == 0 || !(ir_validate(f) is [int]) {
+        return TailcallFrameResult(func: f, before_plan: bp, after_plan: bp, stats: unch);
+    };
+    ds = run_dead_slot_elim(f);
+    tc = run_tailcall_recog(ds.f);
+    (f3, ep_m) = run_epilogue_merge(tc.f);
+    ap = analyze_leaf_frame_plan(f3);
+    promoted = if !bp.is_leaf && ap.is_leaf || bp.needs_frame_ptr && !ap.needs_frame_ptr then 1 else 0;
+    stats = TailcallFrameStats(
+        tailcalls_direct: tc.dir,
+        tailcalls_indirect: tc.ind,
+        rejected_post_call: tc.rej_post,
+        rejected_arg_overflow: tc.rej_arg,
+        rejected_ret_mismatch: tc.rej_ret,
+        rejected_live_alloca: tc.rej_alloca,
+        dead_slots_elided: ds.slots,
+        dead_slot_stores_elided: ds.stores,
+        epilogues_merged: ep_m,
+        dce_removed: ds.dce,
+        frame_bytes_before: bp.total_frame_bytes,
+        frame_bytes_after: ap.total_frame_bytes,
+        ops_before: f.ops.len,
+        ops_after: f3.ops.len,
+        leaf_promoted: promoted,
+        skipped_cryptosafe: 0,
+    );
+    TailcallFrameResult(func: f3, before_plan: bp, after_plan: ap, stats:)
+}
+
+/// Runs the Wave L3 tail-call and frame optimization pass on [f], returning the optimized [IrFunc].
+optimize_tailcall_frame_fn(f: IrFunc) -> IrFunc = optimize_tailcall_frame_with_stats(f).func;
+
+/// Runs the Wave L3 tail-call and frame optimization pass across every function in workspace [irs].
+optimize_tailcall_frame_workspace(irs: [IrFunc]) -> ([IrFunc], TailcallFrameStats) {
+    r = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = tailcall_frame_stats_zero();
+        while i < irs.len;
+        res = optimize_tailcall_frame_with_stats(irs[i]);
+        (out', tot') = (out.push(res.func), tailcall_frame_stats_add(tot, res.stats));
+    };
+    (r.out, r.tot)
+}
