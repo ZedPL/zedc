@@ -16,11 +16,8 @@ TEST_ZED="$REPO_ROOT/zed/tests/cross_target_parity/wasm_wasi_e2e_parity_rtg_test
 PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
 PURE_START_OBJ="${ZED_START_OBJ:-}"
 LD_BIN="${ZED_LD:-}"
-RT_SHIM_OBJ="${RT_SHIM_O:-}"
-RT_SHIM_C="$REPO_ROOT/zed/selfhost/stage1_driver/rt_shim.c"
 EXPLICIT_ZERO_C_SHIM=0
 MODE_LEGACY_C_SHIM=0
-USE_PURE_RT=1
 
 die() {
   echo "ERROR: $*" >&2
@@ -39,8 +36,6 @@ Options:
   --pure-start-obj <PATH>  Prebuilt pure-Zed CRT-free zed_start.o (default: auto-probed or staged)
   --ld <PATH>              Pure static ELF linker (default: ld.lld or ld)
   --zero-c-shim            DEFAULT: link against pure-Zed libzed_rt_pure.a + zed_start.o (0 C shims)
-  --legacy-c-shim          Explicitly opt in to legacy rt_shim.c linking while present on disk
-  --rt-shim <PATH>         Optional explicit legacy rt_shim.o object path
   -h, --help               Show this help message
 USAGE
 }
@@ -87,7 +82,6 @@ while [ $# -gt 0 ]; do
       ;;
     --rt-shim)
       [ $# -ge 2 ] || die "--rt-shim requires a path"
-      RT_SHIM_OBJ="$2"
       MODE_LEGACY_C_SHIM=1
       shift 2
       ;;
@@ -99,14 +93,11 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-if [ -n "$RT_SHIM_OBJ" ]; then
-  MODE_LEGACY_C_SHIM=1
-fi
 if [ "$EXPLICIT_ZERO_C_SHIM" -eq 1 ] && [ "$MODE_LEGACY_C_SHIM" -eq 1 ]; then
-  die "--zero-c-shim forbids --legacy-c-shim / --rt-shim"
+  die "--zero-c-shim forbids legacy C-shim flags (legacy C shims have been retired)"
 fi
 if [ "$MODE_LEGACY_C_SHIM" -eq 1 ]; then
-  USE_PURE_RT=0
+  die "legacy C shims have been permanently retired; omit legacy flags to use pure-Zed libzed_rt_pure.a + zed_start.o"
 fi
 
 [ -n "$COMPILER" ] || die "compiler required: pass --compiler <path> or set ZEDC_BIN=<path>"
@@ -124,33 +115,20 @@ fi
 [ -n "$WASM_VALIDATE_BIN" ] || die "wasm-validate not found on PATH: install wabt (wasm-validate) or pass --wasm-validate <path> / set WASM_VALIDATE_BIN=<path>"
 [ -x "$WASM_VALIDATE_BIN" ] || die "wasm-validate not found or not executable: $WASM_VALIDATE_BIN"
 [ -f "$TEST_ZED" ] || die "parity suite not found: $TEST_ZED"
-if [ "$USE_PURE_RT" -eq 0 ] && [ -z "$RT_SHIM_OBJ" ]; then
-  [ -f "$RT_SHIM_C" ] || die "legacy --legacy-c-shim requested, but runtime shim not found: $RT_SHIM_C (omit --legacy-c-shim to use default pure-Zed libzed_rt_pure.a + zed_start.o)"
-fi
+command -v python3 >/dev/null 2>&1 || die "python3 not found on PATH"
 
 COMPILER_VERSION="$("$COMPILER" version 2>/dev/null | head -n 1 || "$COMPILER" --version 2>/dev/null | head -n 1 || echo "unknown")"
 echo "Compiler: $COMPILER ($COMPILER_VERSION)"
 
-if [ "$USE_PURE_RT" -eq 1 ]; then
-  if [ -z "$LD_BIN" ]; then
-    for cand in ld.lld ld; do
-      if command -v "$cand" >/dev/null 2>&1; then
-        LD_BIN="$cand"
-        break
-      fi
-    done
-  fi
-  [ -n "$LD_BIN" ] || die "no pure static ELF linker (ld.lld or ld) found on PATH"
+if [ -z "$LD_BIN" ]; then
+  for cand in ld.lld ld; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      LD_BIN="$cand"
+      break
+    fi
+  done
 fi
-
-CC_BIN=""
-for cand in gcc clang cc; do
-  if command -v "$cand" >/dev/null 2>&1; then
-    CC_BIN="$cand"
-    break
-  fi
-done
-[ -n "$CC_BIN" ] || die "no C99 compiler found (tried gcc, clang, cc)"
+[ -n "$LD_BIN" ] || die "no pure static ELF linker (ld.lld or ld) found on PATH"
 
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/27a_wasi_parity.XXXXXX")"
 cleanup() {
@@ -160,142 +138,185 @@ trap cleanup EXIT
 
 cd "$REPO_ROOT"
 
-if [ "$USE_PURE_RT" -eq 1 ]; then
-  if [ -z "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
-    sib_rt="$(cd "$(dirname "$COMPILER")/.." 2>/dev/null && pwd)/lib/zed/rt"
-    if [ -s "${sib_rt}/libzed_rt_pure.a" ] && [ -s "${sib_rt}/zed_start.o" ]; then
-      PURE_RT_ARCHIVE="${sib_rt}/libzed_rt_pure.a"
-      PURE_START_OBJ="${sib_rt}/zed_start.o"
-    fi
+if [ -z "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+  sib_rt="$(cd "$(dirname "$COMPILER")/.." 2>/dev/null && pwd)/lib/zed/rt"
+  if [ -s "${sib_rt}/libzed_rt_pure.a" ] && [ -s "${sib_rt}/zed_start.o" ]; then
+    PURE_RT_ARCHIVE="${sib_rt}/libzed_rt_pure.a"
+    PURE_START_OBJ="${sib_rt}/zed_start.o"
   fi
-  if [ -n "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+fi
+if [ -n "$PURE_RT_ARCHIVE" ] && [ -z "$PURE_START_OBJ" ]; then
+  if [ -s "$(dirname "$PURE_RT_ARCHIVE")/zed_start.o" ]; then
     PURE_START_OBJ="$(dirname "$PURE_RT_ARCHIVE")/zed_start.o"
-  elif [ -z "$PURE_RT_ARCHIVE" ] && [ -n "$PURE_START_OBJ" ]; then
+  elif [ -s "$(dirname "$PURE_RT_ARCHIVE")/z20a_start.o" ]; then
+    PURE_START_OBJ="$(dirname "$PURE_RT_ARCHIVE")/z20a_start.o"
+  fi
+elif [ -z "$PURE_RT_ARCHIVE" ] && [ -n "$PURE_START_OBJ" ]; then
+  if [ -s "$(dirname "$PURE_START_OBJ")/libzed_rt_pure.a" ]; then
     PURE_RT_ARCHIVE="$(dirname "$PURE_START_OBJ")/libzed_rt_pure.a"
+  elif [ -s "$(dirname "$PURE_START_OBJ")/libzed_rt_pure_full.a" ]; then
+    PURE_RT_ARCHIVE="$(dirname "$PURE_START_OBJ")/libzed_rt_pure_full.a"
   fi
-  if [ -z "$PURE_RT_ARCHIVE" ] || [ -z "$PURE_START_OBJ" ]; then
-    bash "$BUILD_RELEASE_SCRIPT" stage-pure-rt \
-      --stage-dir "$TMP_DIR/pure_rt_stage" \
-      --compiler "$COMPILER"
-    PURE_RT_ARCHIVE="$TMP_DIR/pure_rt_stage/lib/zed/rt/libzed_rt_pure.a"
-    PURE_START_OBJ="$TMP_DIR/pure_rt_stage/lib/zed/rt/zed_start.o"
-  fi
-  [ -s "$PURE_RT_ARCHIVE" ] || die "missing pure-Zed runtime archive: $PURE_RT_ARCHIVE"
-  [ -s "$PURE_START_OBJ" ] || die "missing pure-Zed startup object: $PURE_START_OBJ"
+fi
+if [ -z "$PURE_RT_ARCHIVE" ] || [ -z "$PURE_START_OBJ" ]; then
+  bash "$BUILD_RELEASE_SCRIPT" stage-pure-rt \
+    --stage-dir "$TMP_DIR/pure_rt_stage" \
+    --compiler "$COMPILER"
+  PURE_RT_ARCHIVE="$TMP_DIR/pure_rt_stage/lib/zed/rt/libzed_rt_pure.a"
+  PURE_START_OBJ="$TMP_DIR/pure_rt_stage/lib/zed/rt/zed_start.o"
+fi
+[ -s "$PURE_RT_ARCHIVE" ] || die "missing pure-Zed runtime archive: $PURE_RT_ARCHIVE"
+[ -s "$PURE_START_OBJ" ] || die "missing pure-Zed startup object: $PURE_START_OBJ"
+
+WRAP_FLAGS=()
+if command -v nm >/dev/null 2>&1 && nm -g --defined-only "$PURE_RT_ARCHIVE" 2>/dev/null \
+  | awk '{print $3}' | grep -Fxq '__wrap___rt_sys_mmap'; then
+  WRAP_FLAGS=(--wrap=__rt_sys_mmap --wrap=__rt_sys_munmap)
 fi
 
-echo "[1/5] Compiling WASM32-WASI parity suite to native x86-64..."
+echo "[1/5] Compiling WASM32-WASI parity suite to native x86-64 (pure-Zed static, 0 C shims)..."
 "$COMPILER" emit-obj "$TEST_ZED" "$TMP_DIR/parity.o"
 
-if [ "$USE_PURE_RT" -eq 1 ]; then
-  "$LD_BIN" -static -nostdlib --build-id=none -e _start \
-    "$PURE_START_OBJ" "$TMP_DIR/parity.o" \
-    --start-group "$PURE_RT_ARCHIVE" --end-group \
-    -o "$TMP_DIR/parity_test_bin"
-  chmod 0755 "$TMP_DIR/parity_test_bin"
-else
-  if [ -z "$RT_SHIM_OBJ" ]; then
-    "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$RT_SHIM_C" -o "$TMP_DIR/rt_shim.o"
-    RT_SHIM_OBJ="$TMP_DIR/rt_shim.o"
-  fi
-  cat > "$TMP_DIR/main_shim.c" <<'EOF'
-#include <stdint.h>
-extern void s1_init_argv(int argc, char **argv);
-extern int64_t zed_main(int64_t m);
-int main(int argc, char **argv) {
-    s1_init_argv(argc, argv);
-    return (int)zed_main(0);
-}
-EOF
-  "$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$TMP_DIR/main_shim.c" -o "$TMP_DIR/main_shim.o"
-  "$CC_BIN" -O2 -no-pie -fno-strict-aliasing "$TMP_DIR/main_shim.o" "$RT_SHIM_OBJ" "$TMP_DIR/parity.o" \
-    -o "$TMP_DIR/parity_test_bin"
+if command -v nm >/dev/null 2>&1 && command -v objcopy >/dev/null 2>&1 \
+  && nm -g --defined-only "$TMP_DIR/parity.o" 2>/dev/null | awk '{print $3}' | grep -Fxq 'zed$entry$zed_main'; then
+  objcopy --redefine-sym 'zed$entry$zed_main=zed_main' "$TMP_DIR/parity.o"
 fi
+
+"$LD_BIN" -static -nostdlib --build-id=none -e _start "${WRAP_FLAGS[@]}" \
+  "$PURE_START_OBJ" "$TMP_DIR/parity.o" \
+  --start-group "$PURE_RT_ARCHIVE" --end-group \
+  -o "$TMP_DIR/parity_test_bin"
+chmod 0755 "$TMP_DIR/parity_test_bin"
 
 echo "[2/5] Running native parity suite (non-strict + strict 0-leak)..."
 "$TMP_DIR/parity_test_bin"
 ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$TMP_DIR/parity_test_bin"
 
-cat > "$TMP_DIR/extract.c" <<'EOF'
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-
-extern void s1_init_argv(int argc, char **argv);
-extern int64_t wasi_parity_case_count(void);
-extern int64_t wasi_parity_emit_case(int64_t id);
-extern int64_t wasi_parity_expected_exit(int64_t id);
-extern int64_t wasi_parity_expected_stdout(int64_t id);
-extern int64_t wasi_parity_demo_module(int64_t id);
-extern int64_t s1_any_len(int64_t p);
-extern int64_t s1_arr_get_unchecked(int64_t p, int64_t idx);
-
-static void write_vec(const char *path, int64_t arr) {
-    int64_t n = s1_any_len(arr);
-    FILE *f = fopen(path, "wb");
-    if (!f) {
-        perror(path);
-        exit(2);
-    }
-    for (int64_t i = 0; i < n; i++) {
-        int64_t b = s1_arr_get_unchecked(arr, i);
-        if (b < 0 || b > 255) {
-            fprintf(stderr, "byte out of range at %lld: %lld\n", (long long)i, (long long)b);
-            fclose(f);
-            exit(3);
-        }
-        fputc((unsigned char)b, f);
-    }
-    fclose(f);
-}
-
-int main(int argc, char **argv) {
-    s1_init_argv(argc, argv);
-    if (argc < 2) {
-        fprintf(stderr, "usage: extract <out_dir>\n");
-        return 2;
-    }
-    const char *dir = argv[1];
-    int64_t count = wasi_parity_case_count();
-    char path[512];
-    snprintf(path, sizeof(path), "%s/count.txt", dir);
-    FILE *cf = fopen(path, "w");
-    if (!cf) return 2;
-    fprintf(cf, "%lld\n", (long long)count);
-    fclose(cf);
-
-    for (int64_t id = 0; id < count; id++) {
-        snprintf(path, sizeof(path), "%s/case_%lld.wasm", dir, (long long)id);
-        write_vec(path, wasi_parity_emit_case(id));
-
-        snprintf(path, sizeof(path), "%s/case_%lld.exp_stdout", dir, (long long)id);
-        write_vec(path, wasi_parity_expected_stdout(id));
-
-        snprintf(path, sizeof(path), "%s/case_%lld.exp_exit", dir, (long long)id);
-        FILE *ef = fopen(path, "w");
-        if (!ef) return 2;
-        fprintf(ef, "%lld\n", (long long)wasi_parity_expected_exit(id));
-        fclose(ef);
-    }
-    for (int64_t d = 0; d < 6; d++) {
-        snprintf(path, sizeof(path), "%s/demo_%lld.wasm", dir, (long long)d);
-        write_vec(path, wasi_parity_demo_module(d));
-    }
-    return 0;
-}
-EOF
-"$CC_BIN" -O2 -g0 -Wall -Wextra -Werror -fno-strict-aliasing -c "$TMP_DIR/extract.c" -o "$TMP_DIR/extract.o"
-if [ "$USE_PURE_RT" -eq 1 ]; then
-  "$CC_BIN" -O2 -no-pie -fno-strict-aliasing "$TMP_DIR/extract.o" "$TMP_DIR/parity.o" \
-    -Wl,--start-group "$PURE_RT_ARCHIVE" -Wl,--end-group \
-    -o "$TMP_DIR/extract_bin"
-else
-  "$CC_BIN" -O2 -no-pie -fno-strict-aliasing "$TMP_DIR/extract.o" "$RT_SHIM_OBJ" "$TMP_DIR/parity.o" \
-    -o "$TMP_DIR/extract_bin"
+cp "$TMP_DIR/parity.o" "$TMP_DIR/parity_extract.o"
+if command -v nm >/dev/null 2>&1 && command -v objcopy >/dev/null 2>&1; then
+  EXT_REDEFS=(--redefine-sym 'zed_main=__parity_orig_zed_main')
+  while IFS= read -r sym; do
+    case "$sym" in
+      'zed$entry$wasi_parity_case_count'|'zed$entry$wasi_parity_emit_case'|'zed$entry$wasi_parity_expected_exit'|'zed$entry$wasi_parity_expected_stdout'|'zed$entry$wasi_parity_demo_module')
+        EXT_REDEFS+=(--redefine-sym "${sym}=${sym#zed\$entry\$}")
+        ;;
+    esac
+  done < <(nm -g --defined-only "$TMP_DIR/parity_extract.o" 2>/dev/null | awk '{print $3}')
+  objcopy "${EXT_REDEFS[@]}" "$TMP_DIR/parity_extract.o"
 fi
 
+cat > "$TMP_DIR/extract_drv.zed" <<'EOF'
+PortCaps = [];
+
+@foreign("c", "wasi_parity_case_count")
+local p_case_count: () -> int;
+
+@foreign("c", "wasi_parity_emit_case")
+local p_emit_case: (id: int) -> [int];
+
+@foreign("c", "wasi_parity_expected_exit")
+local p_exp_exit: (id: int) -> int;
+
+@foreign("c", "wasi_parity_expected_stdout")
+local p_exp_stdout: (id: int) -> [int];
+
+@foreign("c", "wasi_parity_demo_module")
+local p_demo_mod: (id: int) -> [int];
+
+local HEX = "0123456789abcdef";
+
+local emit_hex_line(tag: Utf8String, xs: [int]) -> int {
+    _ = writeStdout(tag);
+    n = xs.len;
+    bad = loop {
+        initial .off = 0;
+        initial .err = 0;
+        while off < n && err == 0;
+        end = if off + 256 < n then off + 256 else n;
+        st = loop {
+            initial .i = off;
+            initial .eb = 0;
+            initial .parts: [Utf8String] = [];
+            while i < end && eb == 0;
+            b = xs[i] else #outOfBounds -> -1;
+            if b < 0 || b > 255 {
+                eb' = 1;
+            } else {
+                hi = b div 16;
+                lo = b mod 16;
+                parts' = parts.push(HEX.slice(hi, hi + 1) ++ HEX.slice(lo, lo + 1));
+            }
+            i' = i + 1;
+        };
+        if st.eb != 0 {
+            err' = 1;
+        } else {
+            _ = writeStdout(st.parts.concat(""));
+        }
+        off' = end;
+    }.err;
+    if bad != 0 { 1 } else {
+        _ = writeStdout("\n");
+        0
+    }
+}
+
+main() -> int {
+    cnt = p_case_count();
+    _ = writeStdout("COUNT:${cnt}\n");
+    c_err = loop id {
+        initial .e = 0;
+        while id < cnt && e == 0;
+        r1 = emit_hex_line("CASE_WASM:${id}:", p_emit_case(id));
+        r2 = emit_hex_line("CASE_STDOUT:${id}:", p_exp_stdout(id));
+        ex = p_exp_exit(id);
+        _ = writeStdout("CASE_EXIT:${id}:${ex}\n");
+        e' = if r1 != 0 || r2 != 0 then 1 else 0;
+    }.e;
+    if c_err != 0 { return 3; }
+    d_err = loop d {
+        initial .e = 0;
+        while d < 6 && e == 0;
+        r = emit_hex_line("DEMO_WASM:${d}:", p_demo_mod(d));
+        e' = if r != 0 then 1 else 0;
+    }.e;
+    if d_err != 0 { 4 } else { 0 }
+}
+EOF
+"$COMPILER" emit-obj "$TMP_DIR/extract_drv.zed" "$TMP_DIR/extract_drv.o"
+if command -v nm >/dev/null 2>&1 && command -v objcopy >/dev/null 2>&1 \
+  && nm -g --defined-only "$TMP_DIR/extract_drv.o" 2>/dev/null | awk '{print $3}' | grep -Fxq 'zed$entry$zed_main'; then
+  objcopy --redefine-sym 'zed$entry$zed_main=zed_main' "$TMP_DIR/extract_drv.o"
+fi
+"$LD_BIN" -static -nostdlib --build-id=none -e _start "${WRAP_FLAGS[@]}" \
+  "$PURE_START_OBJ" "$TMP_DIR/extract_drv.o" "$TMP_DIR/parity_extract.o" \
+  --start-group "$PURE_RT_ARCHIVE" --end-group \
+  -o "$TMP_DIR/extract_bin"
+chmod 0755 "$TMP_DIR/extract_bin"
+
 echo "[3/5] Extracting emitted WASM32-WASI binaries & native x86-64 oracles..."
-"$TMP_DIR/extract_bin" "$TMP_DIR"
+ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$TMP_DIR/extract_bin" > "$TMP_DIR/extracted.txt"
+python3 - "$TMP_DIR/extracted.txt" "$TMP_DIR" <<'PY'
+import sys
+from pathlib import Path
+
+in_txt, out_dir = Path(sys.argv[1]), Path(sys.argv[2])
+for line in in_txt.read_text(encoding="utf-8").splitlines():
+    if line.startswith("COUNT:"):
+        (out_dir / "count.txt").write_text(line.split(":", 1)[1] + "\n", encoding="utf-8")
+    elif line.startswith("CASE_WASM:"):
+        _, idx, hx = line.split(":", 2)
+        (out_dir / f"case_{idx}.wasm").write_bytes(bytes.fromhex(hx))
+    elif line.startswith("CASE_STDOUT:"):
+        _, idx, hx = line.split(":", 2)
+        (out_dir / f"case_{idx}.exp_stdout").write_bytes(bytes.fromhex(hx))
+    elif line.startswith("CASE_EXIT:"):
+        _, idx, ex = line.split(":", 2)
+        (out_dir / f"case_{idx}.exp_exit").write_text(ex + "\n", encoding="utf-8")
+    elif line.startswith("DEMO_WASM:"):
+        _, idx, hx = line.split(":", 2)
+        (out_dir / f"demo_{idx}.wasm").write_bytes(bytes.fromhex(hx))
+PY
 CASE_COUNT="$(cat "$TMP_DIR/count.txt")"
 [ "$CASE_COUNT" -ge 10 ] || die "expected >= 10 parity cases, got $CASE_COUNT"
 

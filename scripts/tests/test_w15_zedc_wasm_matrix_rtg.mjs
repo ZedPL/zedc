@@ -134,12 +134,40 @@ function runStandaloneWasmMain(bytes, label) {
   return inst.exports.zed_main();
 }
 
+function normalizeObjSyms(objPath, syms) {
+  const nm = spawnSync('nm', ['-g', '--defined-only', objPath], { encoding: 'utf8' });
+  if (nm.status !== 0) return;
+  const defs = new Set(nm.stdout.split(/\r?\n/).map((l) => l.trim().split(/\s+/)[2]).filter(Boolean));
+  const redefs = [];
+  for (const s of syms) {
+    const m = `zed$entry$${s}`;
+    if (defs.has(m) && !defs.has(s)) {
+      redefs.push('--redefine-sym', `${m}=${s}`);
+    }
+  }
+  if (redefs.length > 0) {
+    mustRun('objcopy', [...redefs, objPath]);
+  }
+}
+
+function getWrapFlags() {
+  if (!PURE_RT_ARCHIVE) return [];
+  const nm = spawnSync('nm', ['-g', '--defined-only', PURE_RT_ARCHIVE], { encoding: 'utf8' });
+  if (nm.status !== 0) return [];
+  const defs = new Set(nm.stdout.split(/\r?\n/).map((l) => l.trim().split(/\s+/)[2]).filter(Boolean));
+  return defs.has('__wrap___rt_sys_mmap') && defs.has('__wrap___rt_sys_munmap')
+    ? ['--wrap=__rt_sys_mmap', '--wrap=__rt_sys_munmap']
+    : [];
+}
+
 function buildDriverSingleHarness(driverObj) {
-  const cPath = path.join(tmpDir, 'driver_single_harness.c');
+  normalizeObjSyms(driverObj, ['compile_zed_source_to_wasm_raw', 'wasm_bytes_len', 'wasm_bytes_at']);
   const binPath = path.join(tmpDir, 'driver_single_harness');
-  fs.writeFileSync(
-    cPath,
-    `#include <stdint.h>
+  if (USE_LEGACY_C_SHIM) {
+    const cPath = path.join(tmpDir, 'driver_single_harness.c');
+    fs.writeFileSync(
+      cPath,
+      `#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -182,12 +210,95 @@ int main(int argc, char **argv) {
     return 0;
 }
 `,
-  );
-  if (USE_LEGACY_C_SHIM) {
+    );
     mustRun(CC, ['-O2', cPath, driverObj, RT_SHIM_OBJ, '-lm', '-ldl', '-lpthread', '-o', binPath]);
-  } else {
-    mustRun(CC, ['-O2', '-no-pie', cPath, driverObj, '-Wl,--start-group', PURE_RT_ARCHIVE, '-Wl,--end-group', '-lm', '-ldl', '-lpthread', '-o', binPath]);
+    return binPath;
   }
+  const zPath = path.join(tmpDir, 'driver_single_harness.zed');
+  const oPath = path.join(tmpDir, 'driver_single_harness.o');
+  fs.writeFileSync(
+    zPath,
+    `@foreign("c", "compile_zed_source_to_wasm_raw")
+local c_single: (src: Utf8String, standalone: bool) -> [int];
+
+@foreign("c", "s1_rc_dup")
+local rc_dup_str: (s: Utf8String) -> int;
+
+local HEX = "0123456789abcdef";
+
+local read_src(path: Utf8String) -> Utf8String | #ioErr = match readFile(path) {
+    (#notFound | #permissionDenied | #invalidUtf8 | #ioError | #timeout) -> #ioErr,
+    s -> s,
+};
+
+local dump_hex(arr: [int]) -> int {
+    n = arr.len;
+    bad = loop {
+        initial .off = 0;
+        initial .err = 0;
+        while off < n && err == 0;
+        end = if off + 256 < n then off + 256 else n;
+        st = loop {
+            initial .i = off;
+            initial .eb = 0;
+            initial .parts: [Utf8String] = [];
+            while i < end && eb == 0;
+            b = arr[i] else #outOfBounds -> -1;
+            if b < 0 || b > 255 {
+                eb' = 1;
+            } else {
+                hi = b div 16;
+                lo = b mod 16;
+                parts' = parts.push(HEX.slice(hi, hi + 1) ++ HEX.slice(lo, lo + 1));
+            }
+            i' = i + 1;
+        };
+        if st.eb != 0 {
+            err' = 1;
+        } else {
+            _ = writeStdout(st.parts.concat(""));
+        }
+        off' = end;
+    }.err;
+    if bad != 0 { 1 } else {
+        _ = writeStdout("\\n");
+        0
+    }
+}
+
+main(m: MainArgs) -> int {
+    if m.args.len < 2 { return 2; }
+    in_path = m.args[1] else #outOfBounds -> "";
+    match read_src(in_path) {
+        #ioErr -> 3,
+        src -> {
+            _d = rc_dup_str(src);
+            arr = c_single(src, true);
+            if arr.len < 8 { 10 } else { dump_hex(arr) }
+        },
+    }
+}
+`,
+  );
+  mustRun(ZEDC, ['emit-obj', zPath, oPath]);
+  normalizeObjSyms(oPath, ['zed_main']);
+  mustRun(LD_BIN, [
+    '-static',
+    '-nostdlib',
+    '--build-id=none',
+    '-e',
+    '_start',
+    ...getWrapFlags(),
+    PURE_START_OBJ,
+    oPath,
+    driverObj,
+    '--start-group',
+    PURE_RT_ARCHIVE,
+    '--end-group',
+    '-o',
+    binPath,
+  ]);
+  fs.chmodSync(binPath, 0o755);
   return binPath;
 }
 
@@ -195,7 +306,7 @@ function compileViaDriverSingle(harnessBin, name, src) {
   const inPath = path.join(tmpDir, `drv_${name}.zed`);
   const outPath = path.join(tmpDir, `drv_${name}.wasm`);
   fs.writeFileSync(inPath, src);
-  const r = spawnSync(harnessBin, [inPath, outPath], {
+  const r = spawnSync(harnessBin, USE_LEGACY_C_SHIM ? [inPath, outPath] : [inPath], {
     cwd: repoRoot,
     encoding: 'utf8',
     env: { ...process.env, ZED_S1_VERIFY_LIVE_ZERO: '1', ZED_RT_STRICT: '1' },
@@ -203,7 +314,8 @@ function compileViaDriverSingle(harnessBin, name, src) {
   if (r.status !== 0) {
     return { ok: false, status: r.status, stderr: r.stderr };
   }
-  return { ok: true, bytes: fs.readFileSync(outPath) };
+  const bytes = USE_LEGACY_C_SHIM ? fs.readFileSync(outPath) : Buffer.from(r.stdout.trim(), 'hex');
+  return { ok: true, bytes };
 }
 
 function runNativeOracle(name, src) {
@@ -216,6 +328,7 @@ function runNativeOracle(name, src) {
     '\nmain(m: MainArgs) { v = __oracle_main(); m.stdout <- "${v}\\n"; }\n';
   fs.writeFileSync(zPath, wrapped);
   mustRun(ZEDC, ['emit-obj', zPath, oPath]);
+  normalizeObjSyms(oPath, ['zed_main']);
   if (USE_LEGACY_C_SHIM) {
     mustRun(CC, [oPath, RT_SHIM_OBJ, MAIN_SHIM_OBJ, '-lm', '-lpthread', '-ldl', '-o', bPath]);
   } else {
@@ -225,6 +338,7 @@ function runNativeOracle(name, src) {
       '--build-id=none',
       '-e',
       '_start',
+      ...getWrapFlags(),
       PURE_START_OBJ,
       oPath,
       '--start-group',
@@ -256,8 +370,10 @@ try {
     ZEDC,
     '--driver-obj',
     driverObj,
-    '--rt-shim-obj',
-    USE_LEGACY_C_SHIM ? RT_SHIM_OBJ : PURE_RT_ARCHIVE,
+    '--pure-rt-archive',
+    PURE_RT_ARCHIVE,
+    '--pure-start-obj',
+    PURE_START_OBJ,
     '--skip-e2e',
     '--out-dir',
     bundleDir,

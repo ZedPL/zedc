@@ -20,10 +20,11 @@ BRIDGE_JS="$REPO_ROOT/docs/site/runtime/playground_wasm.js"
 RELEASE_SH="$REPO_ROOT/scripts/build_pure_zed_release.sh"
 
 ZEDC="${ZEDC:-/tmp/stage2_latest}"
-CC_BIN="${CC:-cc}"
+LD_BIN="${ZED_LD:-}"
 OUT_WASM="$WASM_DIR/zed_playground.wasm"
 PG_OBJ="${ZED_PG_MAIN_OBJ:-}"
-PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-${ZED_RT_SHIM_OBJ:-}}"
+PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
+PURE_START_OBJ="${ZED_START_OBJ:-}"
 PURE_ABI_OUT=""
 SKIP_E2E=0
 CHECK_ONLY=0
@@ -35,16 +36,16 @@ Usage: docs/site/wasm/build_playground_wasm.sh [OPTIONS]
 Checks and compiles docs/site/wasm/playground_main.zed via $ZEDC (default: /tmp/stage2_latest),
 validates the standalone zero-import WebAssembly binary (memory, alloc, dealloc, eval_zed,
 check_zed, format_zed) with wasm-validate and Node.js E2E tests, and promotes the verified
-artifact with chmod 0644.
+artifact with chmod 0644 (ZERO C compiler / ZERO C shims).
 
 Options:
   --zedc <path>               Compiler binary to invoke (default: $ZEDC or /tmp/stage2_latest)
   --out <path>                Output .wasm path (default: docs/site/wasm/zed_playground.wasm)
   --playground-obj <path>     Optional precompiled playground_main.o (skips emit-obj)
   --pure-rt-archive <path>    Optional prebuilt pure-Zed libzed_rt_pure.a (skips stage-pure-rt)
-  --rt-shim-obj <path>        Compat alias for --pure-rt-archive
+  --pure-start-obj <path>     Optional prebuilt pure-Zed CRT-free zed_start.o
+  --ld <path>                 Pure static ELF linker (default: ld.lld or ld)
   --emit-pure-abi-wasm <path> Optional path to also save the pure-Zed linear-mem ABI .wasm
-  --cc <path>                 C compiler for linking bootstrap emit harness (default: $CC or cc)
   --check-only                Only run fmt --check and check across docs/site/wasm/*.zed
   --skip-e2e                  Skip Node.js test_playground_wasm_e2e.mjs verification
   -h, --help                  Show this help message and exit
@@ -73,9 +74,14 @@ while [ "$#" -gt 0 ]; do
       PG_OBJ="$2"
       shift 2
       ;;
-    --pure-rt-archive|--rt-shim-obj)
+    --pure-rt-archive)
       [ "$#" -ge 2 ] || die "$1 requires a file path"
       PURE_RT_ARCHIVE="$2"
+      shift 2
+      ;;
+    --pure-start-obj)
+      [ "$#" -ge 2 ] || die "$1 requires a file path"
+      PURE_START_OBJ="$2"
       shift 2
       ;;
     --emit-pure-abi-wasm)
@@ -83,9 +89,9 @@ while [ "$#" -gt 0 ]; do
       PURE_ABI_OUT="$2"
       shift 2
       ;;
-    --cc)
-      [ "$#" -ge 2 ] || die "--cc requires a compiler path"
-      CC_BIN="$2"
+    --ld)
+      [ "$#" -ge 2 ] || die "--ld requires a linker path"
+      LD_BIN="$2"
       shift 2
       ;;
     --check-only)
@@ -153,88 +159,145 @@ elif rm -f "$STAGED_WASM" \
   && ([ "$SKIP_E2E" -eq 1 ] || node "$E2E_TEST" --wasm "$STAGED_WASM" >/dev/null 2>>"$ERR_EMIT"); then
   BUILT_MODE="emit-wasm"
 else
-  echo "==> Direct wasm32-standalone unavailable on bootstrap $ZEDC; compiling $ENTRY_ZED via emit-obj -> wasm_linear_mem_abi"
-  command -v "$CC_BIN" >/dev/null 2>&1 || die "C compiler not found: $CC_BIN"
+  echo "==> Direct wasm32-standalone unavailable on bootstrap $ZEDC; compiling $ENTRY_ZED via emit-obj -> wasm_linear_mem_abi (pure-Zed static, 0 C shims)"
+  if [ -z "$LD_BIN" ]; then
+    for cand in ld.lld ld; do
+      if command -v "$cand" >/dev/null 2>&1; then
+        LD_BIN="$cand"
+        break
+      fi
+    done
+  fi
+  [ -n "$LD_BIN" ] || die "no pure static ELF linker (ld.lld or ld) found on PATH"
+  command -v python3 >/dev/null 2>&1 || die "python3 is required to decode emitted wasm hex"
   [ -f "$RELEASE_SH" ] || die "missing pure-Zed release script: $RELEASE_SH"
 
+  USE_PG_OBJ="$STAGE_DIR/playground_main.o"
   if [ -n "$PG_OBJ" ]; then
     [ -f "$PG_OBJ" ] || die "precompiled --playground-obj not found: $PG_OBJ"
-    USE_PG_OBJ="$PG_OBJ"
+    cp "$PG_OBJ" "$USE_PG_OBJ"
   else
-    USE_PG_OBJ="$STAGE_DIR/playground_main.o"
     echo "==> Compiling $ENTRY_ZED -> $USE_PG_OBJ via $ZEDC emit-obj"
     "$ZEDC" emit-obj "$ENTRY_ZED" "$USE_PG_OBJ"
   fi
 
+  if command -v nm >/dev/null 2>&1 && command -v objcopy >/dev/null 2>&1; then
+    PG_REDEFS=()
+    while IFS= read -r sym; do
+      case "$sym" in
+        'zed$entry$playground_emit_wasm_raw')
+          PG_REDEFS+=(--redefine-sym 'zed$entry$playground_emit_wasm_raw=playground_emit_wasm_raw')
+          ;;
+        'zed$entry$zed_main')
+          PG_REDEFS+=(--redefine-sym 'zed$entry$zed_main=__pg_orig_zed_main')
+          ;;
+        zed_main)
+          PG_REDEFS+=(--redefine-sym 'zed_main=__pg_orig_zed_main')
+          ;;
+      esac
+    done < <(nm -g --defined-only "$USE_PG_OBJ" 2>/dev/null | awk '{print $3}')
+    if [ "${#PG_REDEFS[@]}" -gt 0 ]; then
+      objcopy "${PG_REDEFS[@]}" "$USE_PG_OBJ"
+    fi
+  fi
+
   if [ -n "$PURE_RT_ARCHIVE" ]; then
-    [ -f "$PURE_RT_ARCHIVE" ] || die "prebuilt pure-Zed runtime archive/object not found: $PURE_RT_ARCHIVE"
+    [ -f "$PURE_RT_ARCHIVE" ] || die "prebuilt pure-Zed runtime archive not found: $PURE_RT_ARCHIVE"
     USE_RT_LIB="$PURE_RT_ARCHIVE"
+    if [ -n "$PURE_START_OBJ" ]; then
+      [ -f "$PURE_START_OBJ" ] || die "prebuilt pure-Zed startup object not found: $PURE_START_OBJ"
+      USE_START_OBJ="$PURE_START_OBJ"
+    elif [ -s "$(dirname "$PURE_RT_ARCHIVE")/zed_start.o" ]; then
+      USE_START_OBJ="$(dirname "$PURE_RT_ARCHIVE")/zed_start.o"
+    elif [ -s "$(dirname "$PURE_RT_ARCHIVE")/z20a_start.o" ]; then
+      USE_START_OBJ="$(dirname "$PURE_RT_ARCHIVE")/z20a_start.o"
+    else
+      die "missing zed_start.o / z20a_start.o beside $PURE_RT_ARCHIVE (pass --pure-start-obj)"
+    fi
   else
     PURE_RT_STAGE="$STAGE_DIR/pure_rt_stage"
     echo "==> Staging pure-Zed runtime archive via $RELEASE_SH stage-pure-rt"
     bash "$RELEASE_SH" stage-pure-rt --compiler "$ZEDC" --stage-dir "$PURE_RT_STAGE"
     USE_RT_LIB="$PURE_RT_STAGE/lib/zed/rt/libzed_rt_pure.a"
+    USE_START_OBJ="$PURE_RT_STAGE/lib/zed/rt/zed_start.o"
     [ -s "$USE_RT_LIB" ] || die "stage-pure-rt did not produce $USE_RT_LIB"
+    [ -s "$USE_START_OBJ" ] || die "stage-pure-rt did not produce $USE_START_OBJ"
   fi
 
-  PG_HARNESS_C="$STAGE_DIR/emit_playground_harness.c"
-  cat > "$PG_HARNESS_C" <<'EOF'
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
+  PG_HARNESS_ZED="$STAGE_DIR/emit_playground_harness.zed"
+  cat > "$PG_HARNESS_ZED" <<'EOF'
+PortCaps = [];
 
-extern void s1_init_argv(int argc, char **argv);
-extern void s1_rc_drop(int64_t p_i64);
-extern int64_t playground_emit_wasm_raw(void);
-extern int64_t playground_wasm_bytes_len(int64_t arr_ptr);
-extern int64_t playground_wasm_bytes_at(int64_t arr_ptr, int64_t idx);
+@foreign("c", "playground_emit_wasm_raw")
+local pg_emit_raw: () -> [int];
 
-int main(int argc, char **argv) {
-    if (argc != 2) {
-        fprintf(stderr, "usage: emit_playground_harness <out.wasm>\n");
-        return 2;
-    }
-    s1_init_argv(argc, argv);
-    int64_t arr = playground_emit_wasm_raw();
-    int64_t len = playground_wasm_bytes_len(arr);
-    if (len < 8) {
-        fprintf(stderr, "error: playground_emit_wasm_raw returned empty binary\n");
-        s1_rc_drop(arr);
-        return 1;
-    }
-    uint8_t *out = (uint8_t *)malloc((size_t)len);
-    if (!out) {
-        s1_rc_drop(arr);
-        return 1;
-    }
-    for (int64_t i = 0; i < len; ++i) {
-        int64_t b = playground_wasm_bytes_at(arr, i);
-        if (b < 0 || b > 255) {
-            fprintf(stderr, "error: emitted playground wasm byte out of range at %lld\n", (long long)i);
-            free(out);
-            s1_rc_drop(arr);
-            return 1;
+local HEX = "0123456789abcdef";
+
+local dump_hex(arr: [int]) -> int {
+    n = arr.len;
+    if n < 8 { return 1; }
+    bad = loop {
+        initial .off = 0;
+        initial .err = 0;
+        while off < n && err == 0;
+        end = if off + 256 < n then off + 256 else n;
+        st = loop {
+            initial .i = off;
+            initial .eb = 0;
+            initial .parts: [Utf8String] = [];
+            while i < end && eb == 0;
+            b = arr[i] else #outOfBounds -> -1;
+            if b < 0 || b > 255 {
+                eb' = 1;
+            } else {
+                hi = b div 16;
+                lo = b mod 16;
+                parts' = parts.push(HEX.slice(hi, hi + 1) ++ HEX.slice(lo, lo + 1));
+            }
+            i' = i + 1;
+        };
+        if st.eb != 0 {
+            err' = 1;
+        } else {
+            _ = writeStdout(st.parts.concat(""));
         }
-        out[i] = (uint8_t)b;
+        off' = end;
+    }.err;
+    if bad != 0 { 1 } else {
+        _ = writeStdout("\n");
+        0
     }
-    FILE *fp = fopen(argv[1], "wb");
-    if (!fp || fwrite(out, 1u, (size_t)len, fp) != (size_t)len) {
-        if (fp) fclose(fp);
-        fprintf(stderr, "error: failed to write %s\n", argv[1]);
-        free(out);
-        s1_rc_drop(arr);
-        return 1;
-    }
-    fclose(fp);
-    free(out);
-    s1_rc_drop(arr);
-    return 0;
 }
+
+main() -> int = dump_hex(pg_emit_raw());
 EOF
 
+  PG_HARNESS_OBJ="$STAGE_DIR/emit_playground_harness.o"
   PG_HARNESS_BIN="$STAGE_DIR/emit_playground_harness"
-  "$CC_BIN" -O2 -no-pie "$PG_HARNESS_C" "$USE_PG_OBJ" -Wl,--start-group "$USE_RT_LIB" -Wl,--end-group -lm -ldl -lpthread -o "$PG_HARNESS_BIN"
-  ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$PG_HARNESS_BIN" "$PURE_ABI_WASM"
+  "$ZEDC" emit-obj "$PG_HARNESS_ZED" "$PG_HARNESS_OBJ"
+  if command -v nm >/dev/null 2>&1 && command -v objcopy >/dev/null 2>&1 \
+    && nm -g --defined-only "$PG_HARNESS_OBJ" 2>/dev/null | awk '{print $3}' | grep -Fxq 'zed$entry$zed_main'; then
+    objcopy --redefine-sym 'zed$entry$zed_main=zed_main' "$PG_HARNESS_OBJ"
+  fi
+
+  WRAP_FLAGS=()
+  if command -v nm >/dev/null 2>&1 && nm -g --defined-only "$USE_RT_LIB" 2>/dev/null \
+    | awk '{print $3}' | grep -Fxq '__wrap___rt_sys_mmap'; then
+    WRAP_FLAGS=(--wrap=__rt_sys_mmap --wrap=__rt_sys_munmap)
+  fi
+
+  "$LD_BIN" -static -nostdlib --build-id=none -e _start "${WRAP_FLAGS[@]}" \
+    "$USE_START_OBJ" "$PG_HARNESS_OBJ" "$USE_PG_OBJ" \
+    --start-group "$USE_RT_LIB" --end-group -o "$PG_HARNESS_BIN"
+  chmod 0755 "$PG_HARNESS_BIN"
+  ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$PG_HARNESS_BIN" > "$STAGE_DIR/pure_abi.hex"
+  python3 - "$STAGE_DIR/pure_abi.hex" "$PURE_ABI_WASM" <<'PY'
+import sys
+hx = open(sys.argv[1], encoding="utf-8").read().strip()
+raw = bytes.fromhex(hx)
+assert len(raw) >= 8, f"emitted playground wasm too short: {len(raw)}"
+open(sys.argv[2], "wb").write(raw)
+PY
   [ -s "$PURE_ABI_WASM" ] || die "failed to emit pure-Zed playground linear-memory ABI WASM"
   echo "==> Emitted pure-Zed playground_main.zed linear-mem ABI WASM ($(wc -c < "$PURE_ABI_WASM" | tr -d ' ') bytes)"
 

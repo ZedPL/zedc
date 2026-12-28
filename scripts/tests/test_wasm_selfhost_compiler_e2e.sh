@@ -14,7 +14,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 ZEDC="${ZEDC:-/tmp/stage2_latest}"
 DRIVER_OBJ="${ZED_WASM_DRIVER_OBJ:-}"
 PG_OBJ="${ZED_PG_MAIN_OBJ:-}"
-RT_SHIM_OBJ="${ZED_RT_SHIM_OBJ:-}"
+PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
+PURE_START_OBJ="${ZED_START_OBJ:-}"
 
 usage() {
   cat <<'EOF'
@@ -28,7 +29,8 @@ Options:
   --zedc <path>            Compiler binary (default: $ZEDC or /tmp/stage2_latest)
   --driver-obj <path>      Optional precompiled wasm_compiler_driver.o
   --playground-obj <path>  Optional precompiled playground_main.o
-  --rt-shim-obj <path>     Optional precompiled rt_shim.o
+  --pure-rt-archive <path> Optional prebuilt pure-Zed libzed_rt_pure.a
+  --pure-start-obj <path>  Optional prebuilt pure-Zed CRT-free zed_start.o
   -h, --help               Show this help message and exit
 EOF
 }
@@ -57,9 +59,14 @@ while [ "$#" -gt 0 ]; do
       PG_OBJ="$2"
       shift 2
       ;;
-    --rt-shim-obj)
-      [ "$#" -ge 2 ] || fail 2 "--rt-shim-obj requires a file path"
-      RT_SHIM_OBJ="$2"
+    --pure-rt-archive)
+      [ "$#" -ge 2 ] || fail 2 "--pure-rt-archive requires a file path"
+      PURE_RT_ARCHIVE="$2"
+      shift 2
+      ;;
+    --pure-start-obj)
+      [ "$#" -ge 2 ] || fail 2 "--pure-start-obj requires a file path"
+      PURE_START_OBJ="$2"
       shift 2
       ;;
     -h|--help)
@@ -99,6 +106,7 @@ ZED_FILES=(
   "$REPO_ROOT/zed/selfhost/zedc_full/wasm_compiler_driver.zed"
   "$REPO_ROOT/docs/site/wasm/zedc_wasm_lex.zed"
   "$REPO_ROOT/docs/site/wasm/zedc_wasm_emit.zed"
+  "$REPO_ROOT/docs/site/wasm/zedc_wasm_ops.zed"
   "$REPO_ROOT/docs/site/wasm/zedc_wasm_expr.zed"
   "$REPO_ROOT/docs/site/wasm/zedc_wasm_parse.zed"
   "$REPO_ROOT/docs/site/wasm/zedc_wasm_target.zed"
@@ -139,7 +147,8 @@ PY
 echo "=== [Gate 2/6] Live build of zedc.wasm + zedc-cross.wasm + 12 modular backend/OS .wasm plugins ==="
 BUILD_ZEDC_ARGS=(--zedc "$ZEDC" --out-dir "$BUNDLE_OUT")
 [ -n "$DRIVER_OBJ" ] && BUILD_ZEDC_ARGS+=(--driver-obj "$DRIVER_OBJ")
-[ -n "$RT_SHIM_OBJ" ] && BUILD_ZEDC_ARGS+=(--rt-shim-obj "$RT_SHIM_OBJ")
+[ -n "$PURE_RT_ARCHIVE" ] && BUILD_ZEDC_ARGS+=(--pure-rt-archive "$PURE_RT_ARCHIVE")
+[ -n "$PURE_START_OBJ" ] && BUILD_ZEDC_ARGS+=(--pure-start-obj "$PURE_START_OBJ")
 bash "$REPO_ROOT/docs/site/wasm/build_zedc_wasm.sh" "${BUILD_ZEDC_ARGS[@]}" || fail 30 "build_zedc_wasm.sh failed"
 
 for req_wasm in \
@@ -365,7 +374,8 @@ NODE
 echo "=== [Gate 5/6] Live build & E2E verification of playground_main.zed and zed_playground.wasm ==="
 BUILD_PG_ARGS=(--zedc "$ZEDC" --out "$PG_OUT" --emit-pure-abi-wasm "$PG_PURE_OUT")
 [ -n "$PG_OBJ" ] && BUILD_PG_ARGS+=(--playground-obj "$PG_OBJ")
-[ -n "$RT_SHIM_OBJ" ] && BUILD_PG_ARGS+=(--rt-shim-obj "$RT_SHIM_OBJ")
+[ -n "$PURE_RT_ARCHIVE" ] && BUILD_PG_ARGS+=(--pure-rt-archive "$PURE_RT_ARCHIVE")
+[ -n "$PURE_START_OBJ" ] && BUILD_PG_ARGS+=(--pure-start-obj "$PURE_START_OBJ")
 bash "$REPO_ROOT/docs/site/wasm/build_playground_wasm.sh" "${BUILD_PG_ARGS[@]}" || fail 50 "build_playground_wasm.sh failed"
 
 wasm-validate "$PG_PURE_OUT" || fail 51 "wasm-validate failed on pure-Zed playground ABI wasm"

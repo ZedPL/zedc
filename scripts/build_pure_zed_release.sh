@@ -3318,7 +3318,7 @@ stage_wasi_bundle() {
     wasm-validate "$wasi_bundle_dir/bin/zedc-cross.wasm"
   fi
 
-  stage_backend_dynlibs_bundle "$wasi_bundle_dir" "wasm32-wasi" "" "$build_dir" "$tag_name" ""
+  stage_backend_dynlibs_bundle "$wasi_bundle_dir" "wasm32-wasi" "" "$build_dir" "$tag_name" "" 1 0 1
   [ -f "$REPO_ROOT/LICENSE" ] && cp "$REPO_ROOT/LICENSE" "$wasi_bundle_dir/"
   [ -f "$REPO_ROOT/README.md" ] && cp "$REPO_ROOT/README.md" "$wasi_bundle_dir/"
   if [ -n "$seed_json" ] && [ -s "$seed_json" ]; then

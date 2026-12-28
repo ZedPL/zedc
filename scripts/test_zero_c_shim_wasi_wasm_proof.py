@@ -80,31 +80,22 @@ FORBIDDEN_WAT_TOKENS: tuple[str, ...] = (
     "__wasm_call_ctors",
 )
 
-MAIN_SHIM_C = """
-extern void s1_init_argv(int, char **);
-extern long long zed_main(void);
-int main(int c, char **v) { s1_init_argv(c, v); return (int)zed_main(); }
-"""
-
 DUMP_WASM_ZED = """PortCaps = [];
 import rt_exp_wasi_wasm_emit.{emit_wasi_p1_bridge_wasm};
 
-@foreign("c", "putchar")
-local put_ch: (c: int) -> int;
-
-local hex_nib(n: int) -> int = if n < 10 { 48 + n } else { 87 + n };
+local HEX = "0123456789abcdef";
 
 local dump_mode(mode: int) -> int {
     bs = emit_wasi_p1_bridge_wasm(mode);
-    _ = loop {
-        initial i = 0;
+    hex = loop i {
+        initial .parts: [Utf8String] = [];
         while i < bs.len;
         b = bs[i] else #outOfBounds -> 0;
-        _ = put_ch(hex_nib(b div 16));
-        _ = put_ch(hex_nib(b mod 16));
-        i' = i + 1;
-    };
-    _ = put_ch(10);
+        hi = b div 16;
+        lo = b mod 16;
+        parts' = parts.push(HEX.slice(hi, hi + 1) ++ HEX.slice(lo, lo + 1));
+    }.parts.concat("");
+    _ = writeStdout(hex ++ "\\n");
     0
 }
 
@@ -174,7 +165,11 @@ def audit_c_exports(repo_root: Path, compiler: Path, tmp_dir: Path) -> None:
     src = repo_root / "zed/prelude/rt_exports_wasi/rt_exp_wasi_p1.zed"
     run_cmd([str(compiler), "emit-obj", str(src), str(obj)], cwd=repo_root)
     nm_out = run_cmd(["nm", str(obj)]).stdout
-    defined = set(re.findall(r"\bT\s+([A-Za-z0-9_]+)", nm_out))
+    raw_defined = set(re.findall(r"\bT\s+([A-Za-z0-9_$]+)", nm_out))
+    defined = {
+        sym[len("zed$entry$") :] if sym.startswith("zed$entry$") else sym
+        for sym in raw_defined
+    }
     bad_s1 = sorted(sym for sym in defined if sym.startswith("s1_"))
     if bad_s1:
         raise RuntimeError(f"rt_exp_wasi_p1.o must not export ABI-incompatible s1_* symbols (Q426): {bad_s1}")
@@ -368,7 +363,7 @@ const assert = (cond, msg) => {
   assert(ex.s1_rc_drop(rm1) === 1 && ex.s1_rc_drop(rm2) === 1, "drop reused med");
   assert(ex.s1_rc_drop(rs1) === 1 && ex.s1_rc_drop(rs2) === 1, "drop reused small");
 
-  // 4. Second free-list upper limit = 256B total (payload <= 240B reused; > 240B NOT reused)
+  // 4. Class-1 slab upper limit (<=240B payload) vs large-block first-fit free list (>240B payload)
   const b240 = ex.s1_heap_alloc(240);
   assert(b240 % 16 === 0, "b240 aligned");
   assert(ex.s1_rc_drop(b240) === 1, "drop b240");
@@ -378,10 +373,15 @@ const assert = (cond, msg) => {
 
   const b241 = ex.s1_heap_alloc(241);
   assert(b241 % 16 === 0, "b241 aligned");
+  assert(b241 !== b240, "241B payload must NOT steal class-1 256B slab");
   assert(ex.s1_rc_drop(b241) === 1, "drop b241");
-  const b241_n = ex.s1_heap_alloc(241);
-  assert(b241_n > b241, `241B payload (total 272B > 256B) must NOT reuse free list: ${b241_n} vs ${b241}`);
-  assert(ex.s1_rc_drop(b241_n) === 1, "drop b241_n");
+  const b512 = ex.s1_heap_alloc(512);
+  assert(b512 % 16 === 0, "b512 aligned");
+  assert(b512 > b241, `512B payload (total 528B) must NOT reuse smaller 272B large block: ${b512} vs ${b241}`);
+  const b241_r = ex.s1_heap_alloc(241);
+  assert(b241_r === b241, `241B payload (total 272B) must reuse matching large-block free list: ${b241_r} vs ${b241}`);
+  assert(ex.s1_rc_drop(b512) === 1, "drop b512");
+  assert(ex.s1_rc_drop(b241_r) === 1, "drop b241_r");
 
   assert(ex.s1_heap_live_objects() === 0 && ex.s1_verify_live_zero() === 1, "final live_zero");
   console.log("HOST_WASM_AUDIT_OK");

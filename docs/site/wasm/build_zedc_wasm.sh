@@ -39,10 +39,11 @@ SELFHOST_MODS=(
 )
 
 ZEDC="${ZEDC:-/tmp/stage2_latest}"
-CC_BIN="${CC:-cc}"
+LD_BIN="${ZED_LD:-}"
 OUT_DIR="${OUT_DIR:-$SCRIPT_DIR/dist/zedc-wasm}"
 DRIVER_OBJ="${ZED_WASM_DRIVER_OBJ:-}"
-PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-${ZED_RT_SHIM_OBJ:-}}"
+PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
+PURE_START_OBJ="${ZED_START_OBJ:-}"
 CHECK_ONLY=0
 SKIP_E2E=0
 
@@ -55,18 +56,18 @@ Builds the real self-hosting `zedc.wasm` + `zedc-cross.wasm` bundle layout
 from pure-Zed sources via `zed/selfhost/zedc_full/wasm_compiler_driver.zed` and
 validates all emitted WebAssembly binaries (plus live Generation-2 WASM32 output
 compiled inside `zedc.wasm` and `zedc-cross.wasm`) with `wasm-validate`,
-Node.js `WebAssembly.instantiate`, and `wasmtime`.
+Node.js `WebAssembly.instantiate`, and `wasmtime` (ZERO C compiler / ZERO C shims).
 
 Options:
-  --zedc <path>        Compiler binary for fmt/check/emit-obj (default: $ZEDC or /tmp/stage2_latest)
-  --out-dir <dir>      Output bundle directory (default: docs/site/wasm/dist/zedc-wasm)
+  --zedc <path>            Compiler binary for fmt/check/emit-obj (default: $ZEDC or /tmp/stage2_latest)
+  --out-dir <dir>          Output bundle directory (default: docs/site/wasm/dist/zedc-wasm)
   --driver-obj <path>      Optional precompiled wasm_compiler_driver.o (skips emit-obj)
   --pure-rt-archive <path> Optional prebuilt pure-Zed libzed_rt_pure.a (skips stage-pure-rt)
-  --rt-shim-obj <path>     Compat alias for --pure-rt-archive
-  --cc <path>              C compiler for linking the bootstrap emitter (default: $CC or cc)
-  --check-only         Only run fmt --check and check on driver + selfhost + RTG test files
-  --skip-e2e           Skip live Node.js / wasmtime WebAssembly verification
-  -h, --help           Show this help message and exit
+  --pure-start-obj <path>  Optional prebuilt pure-Zed CRT-free zed_start.o
+  --ld <path>              Pure static ELF linker (default: ld.lld or ld)
+  --check-only             Only run fmt --check and check on driver + selfhost + RTG test files
+  --skip-e2e               Skip live Node.js / wasmtime WebAssembly verification
+  -h, --help               Show this help message and exit
 EOF
 }
 
@@ -92,14 +93,19 @@ while [ "$#" -gt 0 ]; do
       DRIVER_OBJ="$2"
       shift 2
       ;;
-    --pure-rt-archive|--rt-shim-obj)
+    --pure-rt-archive)
       [ "$#" -ge 2 ] || die "$1 requires a file path"
       PURE_RT_ARCHIVE="$2"
       shift 2
       ;;
-    --cc)
-      [ "$#" -ge 2 ] || die "--cc requires a compiler path"
-      CC_BIN="$2"
+    --pure-start-obj)
+      [ "$#" -ge 2 ] || die "$1 requires a file path"
+      PURE_START_OBJ="$2"
+      shift 2
+      ;;
+    --ld)
+      [ "$#" -ge 2 ] || die "--ld requires a linker path"
+      LD_BIN="$2"
       shift 2
       ;;
     --check-only)
@@ -136,7 +142,16 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
   exit 0
 fi
 
-command -v "$CC_BIN" >/dev/null 2>&1 || die "C compiler not found: $CC_BIN"
+if [ -z "$LD_BIN" ]; then
+  for cand in ld.lld ld; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      LD_BIN="$cand"
+      break
+    fi
+  done
+fi
+[ -n "$LD_BIN" ] || die "no pure static ELF linker (ld.lld or ld) found on PATH"
+command -v python3 >/dev/null 2>&1 || die "python3 is required to decode emitted wasm hex"
 if [ "$SKIP_E2E" -eq 0 ]; then
   command -v node >/dev/null 2>&1 || die "node is required for WebAssembly.validate + execution E2E"
 fi
@@ -154,148 +169,187 @@ SRC_STAGE="$STAGE_DIR/src"
 GEN2_STAGE="$STAGE_DIR/gen2"
 mkdir -p "$BUNDLE_STAGE/bin" "$BUNDLE_STAGE/lib/zed/backends" "$SRC_STAGE" "$GEN2_STAGE"
 
+USE_DRIVER_OBJ="$STAGE_DIR/wasm_compiler_driver.o"
 if [ -n "$DRIVER_OBJ" ]; then
   [ -f "$DRIVER_OBJ" ] || die "precompiled --driver-obj not found: $DRIVER_OBJ"
-  USE_DRIVER_OBJ="$DRIVER_OBJ"
+  cp "$DRIVER_OBJ" "$USE_DRIVER_OBJ"
 else
-  USE_DRIVER_OBJ="$STAGE_DIR/wasm_compiler_driver.o"
   echo "==> Compiling $DRIVER_ZED -> $USE_DRIVER_OBJ via $ZEDC"
   "$ZEDC" emit-obj "$DRIVER_ZED" "$USE_DRIVER_OBJ"
 fi
 
+# Normalize s1_v25's zed$entry$ prefix when compiled by s1_v25 instead of stage2_latest.
+if command -v nm >/dev/null 2>&1 && command -v objcopy >/dev/null 2>&1; then
+  REDEFS=()
+  while IFS= read -r sym; do
+    case "$sym" in
+      'zed$entry$compile_zed_source_to_wasm_raw'|'zed$entry$compile_zed_bundle_to_wasm_raw'|'zed$entry$compile_zed_source_to_wasm_err'|'zed$entry$compile_zed_bundle_to_wasm_err')
+        REDEFS+=(--redefine-sym "${sym}=${sym#zed\$entry\$}")
+        ;;
+    esac
+  done < <(nm -g --defined-only "$USE_DRIVER_OBJ" 2>/dev/null | awk '{print $3}')
+  if [ "${#REDEFS[@]}" -gt 0 ]; then
+    objcopy "${REDEFS[@]}" "$USE_DRIVER_OBJ"
+  fi
+fi
+
 if [ -n "$PURE_RT_ARCHIVE" ]; then
-  [ -f "$PURE_RT_ARCHIVE" ] || die "prebuilt pure-Zed runtime archive/object not found: $PURE_RT_ARCHIVE"
+  [ -f "$PURE_RT_ARCHIVE" ] || die "prebuilt pure-Zed runtime archive not found: $PURE_RT_ARCHIVE"
   USE_RT_LIB="$PURE_RT_ARCHIVE"
+  if [ -n "$PURE_START_OBJ" ]; then
+    [ -f "$PURE_START_OBJ" ] || die "prebuilt pure-Zed startup object not found: $PURE_START_OBJ"
+    USE_START_OBJ="$PURE_START_OBJ"
+  elif [ -s "$(dirname "$PURE_RT_ARCHIVE")/zed_start.o" ]; then
+    USE_START_OBJ="$(dirname "$PURE_RT_ARCHIVE")/zed_start.o"
+  elif [ -s "$(dirname "$PURE_RT_ARCHIVE")/z20a_start.o" ]; then
+    USE_START_OBJ="$(dirname "$PURE_RT_ARCHIVE")/z20a_start.o"
+  else
+    die "missing zed_start.o / z20a_start.o beside $PURE_RT_ARCHIVE (pass --pure-start-obj)"
+  fi
 else
   PURE_RT_STAGE="$STAGE_DIR/pure_rt_stage"
   echo "==> Staging pure-Zed runtime archive via $RELEASE_SH stage-pure-rt"
   bash "$RELEASE_SH" stage-pure-rt --compiler "$ZEDC" --stage-dir "$PURE_RT_STAGE"
   USE_RT_LIB="$PURE_RT_STAGE/lib/zed/rt/libzed_rt_pure.a"
+  USE_START_OBJ="$PURE_RT_STAGE/lib/zed/rt/zed_start.o"
   [ -s "$USE_RT_LIB" ] || die "stage-pure-rt did not produce $USE_RT_LIB"
+  [ -s "$USE_START_OBJ" ] || die "stage-pure-rt did not produce $USE_START_OBJ"
 fi
 
-HARNESS_C="$STAGE_DIR/emit_wasm_harness.c"
-cat > "$HARNESS_C" <<'EOF'
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+HARNESS_ZED="$STAGE_DIR/emit_wasm_harness.zed"
+cat > "$HARNESS_ZED" <<'EOF'
+@foreign("c", "compile_zed_source_to_wasm_raw")
+local c_single: (src: Utf8String, standalone: bool) -> [int];
 
-extern void s1_init_argv(int argc, char **argv);
-extern int64_t s1_cstr_to_utf8(int64_t cstr_ptr);
-extern void s1_rc_drop(int64_t p_i64);
-extern int64_t compile_zed_source_to_wasm_raw(int64_t src_str, int64_t standalone);
-extern int64_t compile_zed_bundle_to_wasm_raw(int64_t bundle_str, int64_t standalone);
-extern int64_t compile_zed_source_to_wasm_err(int64_t src_str, int64_t standalone);
-extern int64_t compile_zed_bundle_to_wasm_err(int64_t bundle_str, int64_t standalone);
-extern int64_t wasm_bytes_len(int64_t arr_ptr);
-extern int64_t wasm_bytes_at(int64_t arr_ptr, int64_t idx);
-extern int64_t wasm_err_byte_len(int64_t msg_str);
-extern int64_t wasm_err_byte_at(int64_t msg_str, int64_t idx);
+@foreign("c", "compile_zed_bundle_to_wasm_raw")
+local c_bundle: (src: Utf8String, standalone: bool) -> [int];
 
-static char *read_all_text(const char *path) {
-    FILE *fp = fopen(path, "rb");
-    if (!fp) return NULL;
-    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return NULL; }
-    long sz = ftell(fp);
-    if (sz < 0) { fclose(fp); return NULL; }
-    if (fseek(fp, 0, SEEK_SET) != 0) { fclose(fp); return NULL; }
-    char *buf = (char *)malloc((size_t)sz + 1u);
-    if (!buf) { fclose(fp); return NULL; }
-    size_t got = fread(buf, 1u, (size_t)sz, fp);
-    fclose(fp);
-    if (got != (size_t)sz) { free(buf); return NULL; }
-    buf[sz] = '\0';
-    return buf;
+@foreign("c", "compile_zed_source_to_wasm_err")
+local e_single: (src: Utf8String, standalone: bool) -> Utf8String;
+
+@foreign("c", "compile_zed_bundle_to_wasm_err")
+local e_bundle: (src: Utf8String, standalone: bool) -> Utf8String;
+
+@foreign("c", "s1_rc_dup")
+local rc_dup_str: (s: Utf8String) -> int;
+
+local HEX = "0123456789abcdef";
+
+local read_src(path: Utf8String) -> Utf8String | #ioErr = match readFile(path) {
+    (#notFound | #permissionDenied | #invalidUtf8 | #ioError | #timeout) -> #ioErr,
+    s -> s,
+};
+
+local dump_hex_arr(arr: [int]) -> int {
+    n = arr.len;
+    bad = loop {
+        initial .off = 0;
+        initial .err = 0;
+        while off < n && err == 0;
+        end = if off + 256 < n then off + 256 else n;
+        st = loop {
+            initial .i = off;
+            initial .eb = 0;
+            initial .parts: [Utf8String] = [];
+            while i < end && eb == 0;
+            b = arr[i] else #outOfBounds -> -1;
+            if b < 0 || b > 255 {
+                eb' = 1;
+            } else {
+                hi = b div 16;
+                lo = b mod 16;
+                parts' = parts.push(HEX.slice(hi, hi + 1) ++ HEX.slice(lo, lo + 1));
+            }
+            i' = i + 1;
+        };
+        if st.eb != 0 {
+            err' = 1;
+        } else {
+            _ = writeStdout(st.parts.concat(""));
+        }
+        off' = end;
+    }.err;
+    if bad != 0 { 1 } else {
+        _ = writeStdout("\n");
+        0
+    }
 }
 
-int main(int argc, char **argv) {
-    if (argc != 5) {
-        fprintf(stderr, "usage: emit_wasm_harness <single|bundle> <standalone|wasi> <in.zed> <out.wasm>\n");
+main(m: MainArgs) -> int {
+    if m.args.len != 4 {
+        m.stderr <- "usage: emit_wasm_harness <single|bundle> <standalone|wasi> <in.zed>\n";
         return 2;
     }
-    s1_init_argv(argc, argv);
-    int is_bundle = (strcmp(argv[1], "bundle") == 0);
-    if (!is_bundle && strcmp(argv[1], "single") != 0) {
-        fprintf(stderr, "error: kind must be 'single' or 'bundle'\n");
+    kind = m.args[1] else #outOfBounds -> "";
+    mode = m.args[2] else #outOfBounds -> "";
+    in_path = m.args[3] else #outOfBounds -> "";
+    is_bundle = kind == "bundle";
+    if !is_bundle && kind != "single" {
+        m.stderr <- "error: kind must be 'single' or 'bundle'\n";
         return 2;
     }
-    int64_t standalone = (strcmp(argv[2], "standalone") == 0) ? 1 : 0;
-    if (!standalone && strcmp(argv[2], "wasi") != 0) {
-        fprintf(stderr, "error: mode must be 'standalone' or 'wasi'\n");
+    sa = mode == "standalone";
+    if !sa && mode != "wasi" {
+        m.stderr <- "error: mode must be 'standalone' or 'wasi'\n";
         return 2;
     }
-    char *src = read_all_text(argv[3]);
-    if (!src) {
-        fprintf(stderr, "error: failed to read %s\n", argv[3]);
-        return 1;
+    match read_src(in_path) {
+        #ioErr -> {
+            m.stderr <- "error: failed to read " ++ in_path ++ "\n";
+            1
+        },
+        src -> {
+            arr = if is_bundle { c_bundle(src, sa) } else {
+                _d = rc_dup_str(src);
+                c_single(src, sa)
+            };
+            if arr.len < 8 {
+                em = if is_bundle { e_bundle(src, sa) } else {
+                    _d2 = rc_dup_str(src);
+                    e_single(src, sa)
+                };
+                m.stderr <- "error: wasm emission failed for " ++ in_path ++ ": " ++ em ++ "\n";
+                1
+            } else { dump_hex_arr(arr) }
+        },
     }
-    int64_t src_s1 = s1_cstr_to_utf8((int64_t)(uintptr_t)src);
-    int64_t arr = 0;
-    if (is_bundle) {
-        /* compile_zed_bundle_to_wasm_raw borrows bundle_str under Perceus RC. */
-        arr = compile_zed_bundle_to_wasm_raw(src_s1, standalone);
-        s1_rc_drop(src_s1);
-    } else {
-        /* compile_zed_source_to_wasm_raw takes ownership of src_s1 under Perceus RC. */
-        arr = compile_zed_source_to_wasm_raw(src_s1, standalone);
-    }
-    int64_t len = wasm_bytes_len(arr);
-    if (len < 8) {
-        int64_t err_in = s1_cstr_to_utf8((int64_t)(uintptr_t)src);
-        int64_t err_msg = is_bundle ? compile_zed_bundle_to_wasm_err(err_in, standalone)
-                                    : compile_zed_source_to_wasm_err(err_in, standalone);
-        if (is_bundle) s1_rc_drop(err_in);
-        int64_t elen = wasm_err_byte_len(err_msg);
-        fprintf(stderr, "error: wasm emission failed for %s: ", argv[3]);
-        for (int64_t i = 0; i < elen; ++i) fputc((int)wasm_err_byte_at(err_msg, i), stderr);
-        fputc('\n', stderr);
-        s1_rc_drop(err_msg);
-        free(src);
-        s1_rc_drop(arr);
-        return 1;
-    }
-    free(src);
-    uint8_t *out = (uint8_t *)malloc((size_t)len);
-    if (!out) {
-        s1_rc_drop(arr);
-        return 1;
-    }
-    for (int64_t i = 0; i < len; ++i) {
-        int64_t b = wasm_bytes_at(arr, i);
-        if (b < 0 || b > 255) {
-            fprintf(stderr, "error: emitted byte out of range at %lld\n", (long long)i);
-            free(out);
-            s1_rc_drop(arr);
-            return 1;
-        }
-        out[i] = (uint8_t)b;
-    }
-    FILE *fp = fopen(argv[4], "wb");
-    if (!fp || fwrite(out, 1u, (size_t)len, fp) != (size_t)len) {
-        if (fp) fclose(fp);
-        fprintf(stderr, "error: failed to write %s\n", argv[4]);
-        free(out);
-        s1_rc_drop(arr);
-        return 1;
-    }
-    fclose(fp);
-    free(out);
-    s1_rc_drop(arr);
-    return 0;
 }
 EOF
 
+HARNESS_OBJ="$STAGE_DIR/emit_wasm_harness.o"
 HARNESS_BIN="$STAGE_DIR/emit_wasm_harness"
-echo "==> Linking self-hosted WASM emitter harness -> $HARNESS_BIN"
-"$CC_BIN" -O2 -no-pie "$HARNESS_C" "$USE_DRIVER_OBJ" -Wl,--start-group "$USE_RT_LIB" -Wl,--end-group -lm -ldl -lpthread -o "$HARNESS_BIN"
+"$ZEDC" emit-obj "$HARNESS_ZED" "$HARNESS_OBJ"
+if command -v nm >/dev/null 2>&1 && command -v objcopy >/dev/null 2>&1 \
+  && nm -g --defined-only "$HARNESS_OBJ" 2>/dev/null | awk '{print $3}' | grep -Fxq 'zed$entry$zed_main'; then
+  objcopy --redefine-sym 'zed$entry$zed_main=zed_main' "$HARNESS_OBJ"
+fi
+
+WRAP_FLAGS=()
+if command -v nm >/dev/null 2>&1 && nm -g --defined-only "$USE_RT_LIB" 2>/dev/null \
+  | awk '{print $3}' | grep -Fxq '__wrap___rt_sys_mmap'; then
+  WRAP_FLAGS=(--wrap=__rt_sys_mmap --wrap=__rt_sys_munmap)
+fi
+
+echo "==> Linking pure-Zed self-hosted WASM emitter harness (0 C shims) -> $HARNESS_BIN"
+"$LD_BIN" -static -nostdlib --build-id=none -e _start "${WRAP_FLAGS[@]}" \
+  "$USE_START_OBJ" "$HARNESS_OBJ" "$USE_DRIVER_OBJ" \
+  --start-group "$USE_RT_LIB" --end-group -o "$HARNESS_BIN"
+chmod 0755 "$HARNESS_BIN"
 
 emit_zed_to_wasm() {
   local kind="$1"
   local mode="$2"
   local src_file="$3"
   local out_wasm="$4"
-  ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$HARNESS_BIN" "$kind" "$mode" "$src_file" "$out_wasm"
+  local hex_out="$STAGE_DIR/emitted.hex"
+  ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$HARNESS_BIN" "$kind" "$mode" "$src_file" > "$hex_out"
+  python3 - "$hex_out" "$out_wasm" <<'PY'
+import sys
+hx = open(sys.argv[1], encoding="utf-8").read().strip()
+raw = bytes.fromhex(hx)
+assert len(raw) >= 8, f"emitted wasm too short: {len(raw)}"
+open(sys.argv[2], "wb").write(raw)
+PY
   [ -s "$out_wasm" ] || die "failed to emit non-empty wasm binary: $out_wasm"
 }
 
