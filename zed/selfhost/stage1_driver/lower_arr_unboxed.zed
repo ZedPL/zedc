@@ -1,0 +1,398 @@
+//! Single-RC flat `@unboxed` struct array lowering (`S1_ARR_META_UNBOXED`, `elem_rc = 0`, 0 per-element
+//! boxes, `O(1)` drop) (`PortCaps = []`) for `zed/selfhost/stage1_driver/`.
+//!
+//! Wires Stage1 array literals, empty arrays, indexing, `.get`, `.push`, `.set`, `.first`/`.last`, and `for`
+//! iteration directly to `s1_arr_unboxed_new`, `s1_arr_unboxed_push_n`, `s1_arr_unboxed_get_field`,
+//! `s1_arr_unboxed_set_elem`, and inline word loads from `[arr_p + 16]`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC};
+import ir.{IR, TY};
+import lower_bigint.{IR_INT_RC_GUARD};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_call_word,
+    irb_emit_jmp_placeholder,
+    irb_load_i64,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+    irb_store_i64,
+};
+import stage1_driver.ir_build_ext.{irb_mark_rc};
+import stage1_driver.lower_box_ext.{lbe_const_of};
+import stage1_driver.lower_frames.{AggVal, Emit, LowerVal, ext_pool_intern};
+import stage1_driver.lower_union.{s1_lookup_struct_layout, s1_struct_is_scalarized_impl};
+import stage1_driver.rc_lower.{
+    emit_alloc_words_rc,
+    emit_load_typed_word,
+    emit_mark_tagged_ty,
+    emit_temp_words_buf,
+};
+import stage1_driver.rc_meta.{RC_KIND, RC_LAYOUT};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_expand_alias, s1_union_merge};
+import stage1_driver.types.{CompileErr, ModuleEnv, StructLayout, err_check};
+
+local UNBOXED_ABI = {
+    #metaOff -> -8,
+    #lenOff -> 0,
+    #dataPtrOff -> 16,
+    #metaUnboxedBit -> 2048,
+    #wordBytes -> 8,
+};
+
+local u_rt_call(fc: int, em: Emit, cn: Utf8String, args: [int]) -> (Emit, int) {
+    (ex2, sym) = ext_pool_intern(em.exts, fc, cn);
+    (b1, cs, cl) = irb_push_call_args(em.b, args);
+    (b2, rv) = irb_emit(b1, IR[#call], TY[#i64], sym, cs, cl, 0, 0);
+    (Emit(b: b2, exts: ex2), rv)
+}
+
+local u_rt_call_word(fc: int, em: Emit, cn: Utf8String, args: [int]) -> (Emit, int, int) {
+    (ex2, sym) = ext_pool_intern(em.exts, fc, cn);
+    (b1, tv, pv) = irb_emit_call_word(em.b, sym, args);
+    (Emit(b: b1, exts: ex2), tv, pv)
+}
+
+local u_int_dup_guard(fc: int, em: Emit, v: int) -> Emit {
+    (ex2, sym) = ext_pool_intern(em.exts, fc, "s1_int_dup");
+    (b1, cs, cl) = irb_push_call_args(em.b, [v]);
+    (b2, _) = irb_emit(b1, IR[#call], TY[#i64], sym, cs, cl, IR_INT_RC_GUARD, 0);
+    Emit(b: b2, exts: ex2)
+}
+
+local u_make_struct_agg(sl: StructLayout, slots: [int]) -> AggVal {
+    st = loop k {
+        initial .fm: Map(Utf8String, int) = Map();
+        initial .ft: Map(Utf8String, S1Type) = Map();
+        while k < sl.fields.len;
+        fnm = sl.fields[k];
+        fty = if k < sl.field_types.len then sl.field_types[k] else #int;
+        (fm', ft') = (fm.set(fnm, gi(slots, k, 0)), ft.set(fnm, fty));
+    };
+    AggVal(
+        fields: st.fm,
+        field_types: st.ft,
+        slot_names: sl.fields,
+        slots:,
+        slot_types: sl.field_types,
+        ty: #struct(sl.name),
+    )
+}
+
+/// Returns the [StructLayout] iff expanded [ety] is an RC-free `@unboxed` struct (`fields.len >= 1`), else
+/// `#none`.
+s1_unboxed_elem_layout(me: ModuleEnv, ety: S1Type) -> StructLayout | #none = match s1_expand_alias(
+    me.aliases,
+    ety,
+) {
+    #struct(sn) -> {
+        sl = s1_lookup_struct_layout(me, sn);
+        if sl.is_unboxed && sl.fields.len > 0 then sl else #none
+    },
+    _ -> #none,
+};
+
+/// Returns `true` iff [me] declares at least one `@unboxed` struct.
+s1_env_has_unboxed_struct(me: ModuleEnv) -> bool = loop k {
+    initial .hit = false;
+    while k < me.structs.len && !hit;
+    hit' = me.structs[k].is_unboxed;
+}.hit;
+
+/// Loads all `sl.fields.len` raw 64-bit word slots from boxed struct pointer [ptr].
+unbox_struct_ptr_to_slots(me: ModuleEnv, em: Emit, ptr: int, sl: StructLayout) -> (Emit, [int]) {
+    ld = loop k {
+        initial .cb = em.b;
+        initial .ws: [int] = [];
+        while k < sl.fields.len;
+        ft = if k < sl.field_types.len then sl.field_types[k] else #any;
+        (bn, wv) = emit_load_typed_word(me, cb, ptr, k * RC_LAYOUT[#wordBytes], ft);
+        (cb', ws') = (bn, ws.push(wv));
+    };
+    (Emit(b: ld.cb, exts: em.exts), ld.ws)
+}
+
+/// Converts a single word vreg [wv] to `TY[#i64]` bits if it happens to carry `TY[#f64]`.
+local u_word_to_i64(fc: int, em: Emit, wv: int) -> (Emit, int) = if wv >= 0
+    && wv < em.b.types.len
+    && gi(em.b.types, wv, TY[#i64]) == TY[#f64] {
+    if !em.b.cryptosafe {
+        (b1, iv) = irb_emit(em.b, IR[#f64_to_bits], TY[#i64], wv, 0, 0, 0, 0);
+        (Emit(b: b1, exts: em.exts), iv)
+    } else { u_rt_call(fc, em, "s1_f64_to_bits", [wv]) }
+} else { (em, wv) };
+
+/// Extracts ordered raw 64-bit field words (`sl.fields.len` words) from `#agg`, `#boxed`, or 1-word [lv].
+extract_unboxed_elem_words(me: ModuleEnv, em: Emit, sl: StructLayout, lv: LowerVal) -> (Emit, [int])
+    | CompileErr {
+    nw = sl.fields.len;
+    fc = me.fns.len;
+    match lv {
+        #agg(ag) -> if ag.slots.len != nw {
+            err_check("field count mismatch storing `@unboxed struct " ++ sl.name ++ "`")
+        } else {
+            st = loop k {
+                initial .cur = em;
+                initial .ws: [int] = [];
+                while k < nw;
+                (e1, iv) = u_word_to_i64(fc, cur, gi(ag.slots, k, 0));
+                (cur', ws') = (e1, ws.push(iv));
+            };
+            (st.cur, st.ws)
+        },
+        #boxed(p, _) -> unbox_struct_ptr_to_slots(me, em, p, sl),
+        #val(w, _) -> if nw == 1 {
+            (e1, iv) = u_word_to_i64(fc, em, w);
+            (e1, [iv])
+        } else { err_check("expected `@unboxed struct " ++ sl.name ++ "` value") },
+        _ -> err_check("expected `@unboxed struct " ++ sl.name ++ "` value"),
+    }
+}
+
+/// Allocates an empty flat `@unboxed` struct array (`S1_ARR_META_UNBOXED`, `elem_rc = 0`, `cap = 0`).
+emit_unboxed_arr_empty(fc: int, em: Emit, sl: StructLayout) -> (Emit, int) {
+    (b1, ew) = irb_const_i64(em.b, sl.fields.len);
+    (b2, z0) = irb_const_i64(b1, 0);
+    u_rt_call(fc, Emit(b: b2, exts: em.exts), "s1_arr_unboxed_new", [ew, z0])
+}
+
+/// Coerces an empty `#any`-element array into a fresh `S1_ARR_META_UNBOXED` array when [we] is `@unboxed`.
+try_coerce_empty_to_unboxed(me: ModuleEnv, em: Emit, ge: S1Type, we: S1Type, sl: int) -> (Emit, LowerVal)
+    | #notUnboxed = if ge is #any && sl <= 0 {
+    match s1_unboxed_elem_layout(me, we) {
+        #none -> #notUnboxed,
+        u_sl -> match emit_unboxed_arr_empty(me.fns.len, em, u_sl) { (e1, up) -> (e1, #arr(up, we, 0)) },
+    }
+} else { #notUnboxed };
+
+/// Computes `data_p + idx_v * (elem_words * 8)` using `IR[#shl]` for power-of-2 word counts.
+local emit_unboxed_elem_addr(b0: IrBuilder, data_p: int, idx_v: int, elem_words: int) -> (IrBuilder, int) {
+    sh = if elem_words == 1 { 3 } else if elem_words == 2 { 4 } else if elem_words == 4 {
+        5
+    } else if elem_words == 8 { 6 } else if elem_words == 16 { 7 } else { -1 };
+    (b2, boff) = if sh >= 0 {
+        (b1, sv) = irb_const_i64(b0, sh);
+        irb_emit(b1, IR[#shl], TY[#i64], idx_v, sv, 0, 0, 0)
+    } else {
+        (b1, stride) = irb_const_i64(b0, elem_words * UNBOXED_ABI[#wordBytes]);
+        irb_emit(b1, IR[#mul], TY[#i64], idx_v, stride, 0, 0, 0)
+    };
+    irb_emit(b2, IR[#add], TY[#i64], data_p, boff, 0, 0, 0)
+}
+
+/// Loads all `sl.fields.len` inline words for element [idx_v] directly from `[arr_p + 16]` (`0` boxes).
+local emit_unboxed_load_inline_words(me: ModuleEnv, em0: Emit, arr_p: int, idx_v: int, sl: StructLayout) -> (
+    Emit,
+    [int],
+) {
+    fc = me.fns.len;
+    nw = sl.fields.len;
+    (b1, data_p) = irb_load_i64(em0.b, arr_p, UNBOXED_ABI[#dataPtrOff]);
+    (b2, eaddr) = emit_unboxed_elem_addr(b1, data_p, idx_v, nw);
+    ld = loop k {
+        initial .cur = Emit(b: b2, exts: em0.exts);
+        initial .ws: [int] = [];
+        while k < nw;
+        (bl, wv) = irb_load_i64(cur.b, eaddr, k * UNBOXED_ABI[#wordBytes]);
+        ft = if k < sl.field_types.len then sl.field_types[k] else #any;
+        cur' = if ft is #int {
+            ed = u_int_dup_guard(fc, Emit(b: bl, exts: cur.exts), wv);
+            Emit(b: irb_mark_rc(ed.b, wv, RC_KIND[#int]), exts: ed.exts)
+        } else { Emit(b: bl, exts: cur.exts) };
+        ws' = ws.push(wv);
+    };
+    // Pin `arr_p` strictly past all data loads so Perceus RC cannot free `data_p` early.
+    (bk0, z0) = irb_const_i64(ld.cur.b, 0);
+    (bk1, _) = irb_emit(bk0, IR[#and], TY[#i64], arr_p, z0, 0, 0, 0);
+    (Emit(b: bk1, exts: ld.cur.exts), ld.ws)
+}
+
+/// Allocates and populates a flat `@unboxed` struct array literal (`s1_arr_unboxed_new` +
+/// `s1_arr_unboxed_push_n`, `0` per-element boxes, `elem_rc = 0`, single collection RC).
+emit_unboxed_arr_lit(me: ModuleEnv, em0: Emit, sl: StructLayout, vals: [LowerVal]) -> (Emit, LowerVal)
+    | CompileErr {
+    fc = me.fns.len;
+    nw = sl.fields.len;
+    (b1, ew) = irb_const_i64(em0.b, nw);
+    (b2, cap_v) = irb_const_i64(b1, vals.len);
+    (em1, arr0) = u_rt_call(fc, Emit(b: b2, exts: em0.exts), "s1_arr_unboxed_new", [ew, cap_v]);
+    (b3, bsz) = irb_const_i64(em1.b, nw * UNBOXED_ABI[#wordBytes]);
+    (em2, tmp_buf) = u_rt_call(fc, Emit(b: b3, exts: em1.exts), "s1_heap_alloc", [bsz]);
+    st = loop k {
+        initial .cur = em2;
+        initial .ap = arr0;
+        initial .err: CompileErr | #none = #none;
+        while k < vals.len && err is #none;
+        match extract_unboxed_elem_words(me, cur, sl, vals[k]) {
+            #err(e) -> {
+                err' = #err(e);
+            },
+            (e1, ws) -> {
+                bs = loop j {
+                    initial .cb = e1.b;
+                    while j < nw;
+                    cb' = irb_store_i64(cb, tmp_buf, gi(ws, j, 0), j * UNBOXED_ABI[#wordBytes]);
+                }.cb;
+                (e2, ap2) = u_rt_call(
+                    fc,
+                    Emit(b: bs, exts: e1.exts),
+                    "s1_arr_unboxed_push_n",
+                    [ap, ew, tmp_buf],
+                );
+                (cur', ap') = (e2, ap2);
+            },
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> (st.cur, #arr(st.ap, #struct(sl.name), vals.len)) }
+}
+
+/// Emits bounds-checked `@unboxed` struct element lookup returning `Struct | #miss_atom`.
+emit_unboxed_arr_checked_get(
+    me: ModuleEnv,
+    em0: Emit,
+    ptr: int,
+    sl: StructLayout,
+    iv: int,
+    miss_atom: Utf8String,
+) -> (Emit, LowerVal) {
+    fc = me.fns.len;
+    nw = sl.fields.len;
+    uty = s1_union_merge(#struct(sl.name), #atom(miss_atom));
+    (b0, t_miss) = irb_const_i64(em0.b, atom_tag_id(miss_atom));
+    if nw == 1 && s1_struct_is_scalarized_impl(sl) {
+        (b1, ew) = irb_const_i64(b0, 1);
+        (b2, f0) = irb_const_i64(b1, 0);
+        (e1, tv, pv) = u_rt_call_word(
+            fc,
+            Emit(b: b2, exts: em0.exts),
+            "s1_arr_unboxed_get_field",
+            [ptr, iv, ew, f0, t_miss],
+        );
+        (Emit(b: emit_mark_tagged_ty(me, e1.b, tv, pv, uty), exts: e1.exts), #tagged(tv, pv, uty))
+    } else {
+        (b1, len_v) = irb_load_i64(b0, ptr, UNBOXED_ABI[#lenOff]);
+        (b2, in_bnd) = irb_emit(b1, IR[#cmp], TY[#i64], iv, len_v, CC[#b], 0, 0);
+        (b3, br_i) = irb_emit_br_placeholder(b2, in_bnd, b2.block_start.len);
+        (b4, _hb) = irb_open_block(b3);
+        (em_ld, ws) = emit_unboxed_load_inline_words(me, Emit(b: b4, exts: em0.exts), ptr, iv, sl);
+        no_rc = for _k in 0..<nw { false };
+        (em_bx, box_p) = emit_alloc_words_rc(fc, em_ld, ws, no_rc);
+        (b5, z_hit) = irb_const_i64(em_bx.b, 0);
+        (b6, j_hit) = irb_emit_jmp_placeholder(b5);
+        (b8, _ob) = irb_open_block(irb_patch_br_else(b6, br_i, b6.block_start.len));
+        (b9, z_oob) = irb_const_i64(b8, 0);
+        (b10, j_oob) = irb_emit_jmp_placeholder(b9);
+        (b11, mblk) = irb_open_block(b10);
+        (b12, out_t) = irb_block_param(b11);
+        (b13, out_p) = irb_block_param(b12);
+        b14 = emit_mark_tagged_ty(me, b13, out_t, out_p, uty);
+        b15 = irb_patch_jmp_phi(b14, j_hit, mblk, [out_t, out_p], [z_hit, box_p]);
+        b16 = irb_patch_jmp_phi(b15, j_oob, mblk, [out_t, out_p], [t_miss, z_oob]);
+        (Emit(b: b16, exts: em_bx.exts), #tagged(out_t, out_p, uty))
+    }
+}
+
+/// Lowers indexing `xs[i]` on flat `@unboxed` struct array [ptr] (inline `#agg` with `0` boxes when
+/// in-bounds).
+emit_unboxed_arr_index(
+    me: ModuleEnv,
+    em0: Emit,
+    cs: Map(int, int),
+    ptr: int,
+    sl: StructLayout,
+    slen: int,
+    iv: int,
+    ib: bool,
+) -> (Emit, LowerVal) {
+    (hk, hv) = if slen >= 0 then lbe_const_of(em0.b, cs, iv) else (false, -999999);
+    const_ok = hk && slen >= 0 && hv >= 0 && hv < slen;
+    if const_ok || ib {
+        (em1, ws) = emit_unboxed_load_inline_words(me, em0, ptr, iv, sl);
+        (em1, #agg(u_make_struct_agg(sl, ws)))
+    } else { emit_unboxed_arr_checked_get(me, em0, ptr, sl, iv, "outOfBounds") }
+}
+
+/// Loads one inline `@unboxed` struct element at [cur_i] for `for x in xs` (`0` boxes, `0` runtime calls).
+emit_unboxed_for_iter_elem(me: ModuleEnv, em0: Emit, ptr: int, cur_i: int, sl: StructLayout) -> (
+    Emit,
+    LowerVal,
+) {
+    (em1, ws) = emit_unboxed_load_inline_words(me, em0, ptr, cur_i, sl);
+    (em1, #agg(u_make_struct_agg(sl, ws)))
+}
+
+/// Upgrades an unannotated empty `s1_arr_empty()` handle to `s1_arr_unboxed_new(nw, 4)` when needed.
+local ensure_unboxed_arr_ptr(fc: int, em0: Emit, ptr: int, nw: int) -> (Emit, int) {
+    (b0, meta) = irb_load_i64(em0.b, ptr, UNBOXED_ABI[#metaOff]);
+    (b1, ubit) = irb_const_i64(b0, UNBOXED_ABI[#metaUnboxedBit]);
+    (b2, m_and) = irb_emit(b1, IR[#and], TY[#i64], meta, ubit, 0, 0, 0);
+    (b3, z0) = irb_const_i64(b2, 0);
+    (b4, is_u) = irb_emit(b3, IR[#cmp], TY[#i64], m_and, z0, CC[#ne], 0, 0);
+    (b5, br_i) = irb_emit_br_placeholder(b4, is_u, b4.block_start.len);
+    (b6, _kb) = irb_open_block(b5);
+    (b7, j_keep) = irb_emit_jmp_placeholder(b6);
+    (b9, _nb) = irb_open_block(irb_patch_br_else(b7, br_i, b7.block_start.len));
+    (b10, ew) = irb_const_i64(b9, nw);
+    (b11, c4) = irb_const_i64(b10, 4);
+    (em_n, np) = u_rt_call(fc, Emit(b: b11, exts: em0.exts), "s1_arr_unboxed_new", [ew, c4]);
+    (b12, j_new) = irb_emit_jmp_placeholder(em_n.b);
+    (b13, mblk) = irb_open_block(b12);
+    (b14a, out_p) = irb_block_param(b13);
+    b14 = irb_mark_rc(b14a, out_p, RC_KIND[#ptr]);
+    b15 = irb_patch_jmp_phi(irb_patch_jmp_phi(b14, j_keep, mblk, [out_p], [ptr]), j_new, mblk, [out_p], [np]);
+    (Emit(b: b15, exts: em_n.exts), out_p)
+}
+
+/// Lowers `xs.push(v)` on a flat `@unboxed` struct array via `s1_arr_unboxed_push_n` (`0` boxes).
+emit_unboxed_arr_push(me: ModuleEnv, em0: Emit, ptr: int, ge: S1Type, sl: StructLayout, av: LowerVal) -> (
+    Emit,
+    LowerVal,
+)
+    | CompileErr {
+    fc = me.fns.len;
+    nw = sl.fields.len;
+    match extract_unboxed_elem_words(me, em0, sl, av) {
+        #err(e) -> #err(e),
+        (em1, ws) -> {
+            _ = ge;
+            (em2, p_in) = ensure_unboxed_arr_ptr(fc, em1, ptr, nw);
+            (em3, buf) = emit_temp_words_buf(fc, em2, ws);
+            (b1, ew) = irb_const_i64(em3.b, nw);
+            (em4, np) = u_rt_call(fc, Emit(b: b1, exts: em3.exts), "s1_arr_unboxed_push_n", [p_in, ew, buf]);
+            (em4, #arr(np, #struct(sl.name), -1))
+        },
+    }
+}
+
+/// Lowers `xs.set(idx, v)` on a flat `@unboxed` struct array via `s1_arr_unboxed_set_elem` (`0` boxes).
+emit_unboxed_arr_set(me: ModuleEnv, em0: Emit, ptr: int, sl: StructLayout, iv: int, av: LowerVal) -> (
+    Emit,
+    LowerVal,
+)
+    | CompileErr {
+    fc = me.fns.len;
+    nw = sl.fields.len;
+    match extract_unboxed_elem_words(me, em0, sl, av) {
+        #err(e) -> #err(e),
+        (em1, ws) -> {
+            (em2, buf) = emit_temp_words_buf(fc, em1, ws);
+            (b1, ew) = irb_const_i64(em2.b, nw);
+            (b2, t_oob) = irb_const_i64(b1, atom_tag_id("outOfBounds"));
+            (em3, tv, np) = u_rt_call_word(
+                fc,
+                Emit(b: b2, exts: em2.exts),
+                "s1_arr_unboxed_set_elem",
+                [ptr, iv, ew, buf, t_oob],
+            );
+            (em3, #tagged(tv, np, #union([#array(#struct(sl.name)), #atom("outOfBounds")])))
+        },
+    }
+}

@@ -1,0 +1,373 @@
+//! Word-aligned bit-packed `@dense [T]` array core lowering (`S1Type.#dense(ety, bw, lo)`) (`PortCaps = []`)
+//! for `zed/selfhost/stage1_driver/`.
+//!
+//! Backs `@dense [bool]`, `@dense [int[0..=7]]`, `@dense [int[0..=15]]`, `@dense [f4]`, and general
+//! `W in 1..=63` arrays with single-RC `S1_ARR_AUX_PACKED_F32` storage via `s1_arr_f32_new((1 + aw) * 2)`:
+//! - `data[0]`: logical element count `N`
+//! - `data[1 .. data_words]`: little-endian bit-packed 64-bit words (`data_words = (N * W + 63) >>> 6`)
+//! - `data[1 + data_words]`: trailing zero guard word (`0`) whenever `!is_pow2_div64(W)` so word loads never
+//!   read unowned memory (`elem_rc = 0`, single collection RC, `O(1)` drop via `s1_rc_drop`).
+
+PortCaps = [];
+
+import inst.{CC};
+import ir.{IR, TY};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_load_i64,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+    irb_store_i64,
+};
+import stage1_driver.lower_frames.{Emit, LowerVal, ext_pool_intern};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_union_merge};
+import stage1_driver.types.{ModuleEnv};
+
+/// Shared ABI offsets and OCP MX FP4 (E2M1) binary64 midpoint constants for `@dense [T]` backing storage.
+DENSE_ABI = {
+    #rcOff -> -16,
+    #capOff -> 8,
+    #dataPtrOff -> 16,
+    #uniqueRc -> 1,
+    #i64Max -> 9223372036854775807,
+    #f64HalfBits -> 4602678819172646912,
+    #fp4T0 -> 4598175219545276416,
+    #fp4T1 -> 4604930618986332160,
+    #fp4T2 -> 4608308318706860032,
+    #fp4T3 -> 4610560118520545280,
+    #fp4T4 -> 4612811918334230528,
+    #fp4T5 -> 4615063718147915776,
+    #fp4T6 -> 4617315517961601024,
+};
+
+/// Internal runtime C-ABI call helper keeping `lower_arr_dense*` strictly below `lower_box.zed`.
+dense_rt_call(fc: int, em: Emit, cn: Utf8String, args: [int]) -> (Emit, int) {
+    (ex2, sym) = ext_pool_intern(em.exts, fc, cn);
+    (b1, cs, cl) = irb_push_call_args(em.b, args);
+    (b2, rv) = irb_emit(b1, IR[#call], TY[#i64], sym, cs, cl, 0, 0);
+    (Emit(b: b2, exts: ex2), rv)
+}
+
+/// Returns `true` iff bit-width [bw] evenly divides 64 (`1, 2, 4, 8, 16, 32`).
+dense_is_pow2(bw: int) -> bool = bw == 1 || bw == 2 || bw == 4 || bw == 8 || bw == 16 || bw == 32;
+
+/// Returns the `bw`-bit unsigned mask (`1 <= bw <= 63`).
+dense_mask(bw: int) -> int = if bw >= 63 then DENSE_ABI[#i64Max] else shl(1, bw) - 1;
+
+local dense_pow2_shift(bw: int) -> int = if bw == 1 { 0 } else if bw == 2 { 1 } else if bw == 4 {
+    2
+} else if bw == 8 { 3 } else if bw == 16 { 4 } else if bw == 32 { 5 } else { -1 };
+
+local is_f4_ty(ety: S1Type, bw: int) -> bool = bw == 4 && ety is #floatW(_);
+
+/// Computes `idx * bw` using `IR[#shl]` for power-of-2 widths and `IR[#mul]` otherwise.
+local emit_bit_pos(b0: IrBuilder, idx_v: int, bw: int) -> (IrBuilder, int) {
+    sh = dense_pow2_shift(bw);
+    if sh == 0 { (b0, idx_v) } else if sh > 0 {
+        (b1, sv) = irb_const_i64(b0, sh);
+        irb_emit(b1, IR[#shl], TY[#i64], idx_v, sv, 0, 0, 0)
+    } else {
+        (b1, bv) = irb_const_i64(b0, bw);
+        irb_emit(b1, IR[#mul], TY[#i64], idx_v, bv, 0, 0, 0)
+    }
+}
+
+/// Computes `data_words = (elem_len * bw + 63) >>> 6` and `alloc_words = data_words + guard_words`.
+emit_dense_word_counts(b0: IrBuilder, len_v: int, bw: int) -> (IrBuilder, int, int) {
+    (b1, tbits) = emit_bit_pos(b0, len_v, bw);
+    (b2, c63) = irb_const_i64(b1, 63);
+    (b3, c6) = irb_const_i64(b2, 6);
+    (b4, p63) = irb_emit(b3, IR[#add], TY[#i64], tbits, c63, 0, 0, 0);
+    (b5, dw) = irb_emit(b4, IR[#shr], TY[#i64], p63, c6, 0, 0, 0);
+    if dense_is_pow2(bw) { (b5, dw, dw) } else {
+        (b6, z0) = irb_const_i64(b5, 0);
+        (b7, one) = irb_const_i64(b6, 1);
+        (b8, ne0) = irb_emit(b7, IR[#cmp], TY[#i64], len_v, z0, CC[#g], 0, 0);
+        (b9, gw) = irb_emit(b8, IR[#select], TY[#i64], ne0, one, z0, 0, 0);
+        (b10, aw) = irb_emit(b9, IR[#add], TY[#i64], dw, gw, 0, 0, 0);
+        (b10, dw, aw)
+    }
+}
+
+/// Branchless OCP MX FP4 E2M1 (`f4`) encoder: 64-bit IEEE `f64` bits -> 4-bit unsigned nibble (`0..15`).
+local emit_f4_encode(b0: IrBuilder, f64_bits: int) -> (IrBuilder, int) {
+    (b1, c63) = irb_const_i64(b0, 63);
+    (b2, c3) = irb_const_i64(b1, 3);
+    (b3, s0) = irb_emit(b2, IR[#shr], TY[#i64], f64_bits, c63, 0, 0, 0);
+    (b4, sbit) = irb_emit(b3, IR[#shl], TY[#i64], s0, c3, 0, 0, 0);
+    (b5, amask) = irb_const_i64(b4, DENSE_ABI[#i64Max]);
+    (b6, ab) = irb_emit(b5, IR[#and], TY[#i64], f64_bits, amask, 0, 0, 0);
+    ts = [
+        (DENSE_ABI[#fp4T0], CC[#g]),
+        (DENSE_ABI[#fp4T1], CC[#ge]),
+        (DENSE_ABI[#fp4T2], CC[#g]),
+        (DENSE_ABI[#fp4T3], CC[#ge]),
+        (DENSE_ABI[#fp4T4], CC[#g]),
+        (DENSE_ABI[#fp4T5], CC[#ge]),
+        (DENSE_ABI[#fp4T6], CC[#g]),
+    ];
+    st = loop k {
+        initial .cb = b6;
+        initial .acc = -1;
+        while k < ts.len;
+        (tv_c, cc) = ts[k];
+        (bn1, tv) = irb_const_i64(cb, tv_c);
+        (bn2, hit) = irb_emit(bn1, IR[#cmp], TY[#i64], ab, tv, cc, 0, 0);
+        (cb', acc') = if acc < 0 then (bn2, hit) else irb_emit(bn2, IR[#add], TY[#i64], acc, hit, 0, 0, 0);
+    };
+    irb_emit(st.cb, IR[#or], TY[#i64], sbit, st.acc, 0, 0, 0)
+}
+
+/// Branchless OCP MX FP4 E2M1 (`f4`) decoder: 4-bit unsigned nibble (`0..15`) -> 64-bit IEEE `f64` bits.
+local emit_f4_decode(b0: IrBuilder, nib: int) -> (IrBuilder, int) {
+    (b1, c8) = irb_const_i64(b0, 8);
+    (b2, c60) = irb_const_i64(b1, 60);
+    (b3, s0) = irb_emit(b2, IR[#and], TY[#i64], nib, c8, 0, 0, 0);
+    (b4, s64) = irb_emit(b3, IR[#shl], TY[#i64], s0, c60, 0, 0, 0);
+    (b5, c7) = irb_const_i64(b4, 7);
+    (b6, mag) = irb_emit(b5, IR[#and], TY[#i64], nib, c7, 0, 0, 0);
+    (b7, c1) = irb_const_i64(b6, 1);
+    (b8, e2) = irb_emit(b7, IR[#shr], TY[#i64], mag, c1, 0, 0, 0);
+    (b9, m1) = irb_emit(b8, IR[#and], TY[#i64], mag, c1, 0, 0, 0);
+    (b10, b1022) = irb_const_i64(b9, 1022);
+    (b11, exp_raw) = irb_emit(b10, IR[#add], TY[#i64], b1022, e2, 0, 0, 0);
+    (b12, c52) = irb_const_i64(b11, 52);
+    (b13, c51) = irb_const_i64(b12, 51);
+    (b14, exp64) = irb_emit(b13, IR[#shl], TY[#i64], exp_raw, c52, 0, 0, 0);
+    (b15, man64) = irb_emit(b14, IR[#shl], TY[#i64], m1, c51, 0, 0, 0);
+    (b16, norm_b) = irb_emit(b15, IR[#or], TY[#i64], exp64, man64, 0, 0, 0);
+    (b17, sub_b) = irb_const_i64(b16, DENSE_ABI[#f64HalfBits]);
+    (b18, z0) = irb_const_i64(b17, 0);
+    (b19, is1) = irb_emit(b18, IR[#cmp], TY[#i64], mag, c1, CC[#e], 0, 0);
+    (b20, m_nz) = irb_emit(b19, IR[#select], TY[#i64], is1, sub_b, norm_b, 0, 0);
+    (b21, is0) = irb_emit(b20, IR[#cmp], TY[#i64], mag, z0, CC[#e], 0, 0);
+    (b22, mag_b) = irb_emit(b21, IR[#select], TY[#i64], is0, z0, m_nz, 0, 0);
+    irb_emit(b22, IR[#or], TY[#i64], s64, mag_b, 0, 0, 0)
+}
+
+/// Encodes a single `TY[#i64]` element word [wv] into `bw` unsigned low bits for `(ety, bw, lo)`.
+emit_dense_encode_word(b0: IrBuilder, wv: int, ety: S1Type, bw: int, lo: int) -> (IrBuilder, int) {
+    if is_f4_ty(ety, bw) { emit_f4_encode(b0, wv) } else {
+        (b1, adj) = if lo == 0 { (b0, wv) } else {
+            (bl, lv) = irb_const_i64(b0, lo);
+            irb_emit(bl, IR[#sub], TY[#i64], wv, lv, 0, 0, 0)
+        };
+        (b2, mv) = irb_const_i64(b1, dense_mask(bw));
+        irb_emit(b2, IR[#and], TY[#i64], adj, mv, 0, 0, 0)
+    }
+}
+
+/// Decodes `bw` unsigned low bits [raw_bits] into its logical `TY[#i64]` value for `(ety, bw, lo)`.
+local emit_dense_decode_word(b0: IrBuilder, raw_bits: int, ety: S1Type, bw: int, lo: int) -> (
+    IrBuilder,
+    int,
+) = if is_f4_ty(ety, bw) { emit_f4_decode(b0, raw_bits) } else if lo == 0 { (b0, raw_bits) } else {
+    (b1, lv) = irb_const_i64(b0, lo);
+    irb_emit(b1, IR[#add], TY[#i64], raw_bits, lv, 0, 0, 0)
+};
+
+/// Allocates a zero-initialized dense backing array (`s1_arr_f32_new((1 + cap_words) * 2)`), setting
+/// `data[0] = len_v` and zeroing `data[1 .. cap_words]` (including any trailing guard word).
+emit_dense_alloc_zeroed(fc: int, em0: Emit, len_v: int, cap_words_v: int) -> (Emit, int, int) {
+    (b1, one) = irb_const_i64(em0.b, 1);
+    (b2, tot_w) = irb_emit(b1, IR[#add], TY[#i64], cap_words_v, one, 0, 0, 0);
+    (b3, cap_u32) = irb_emit(b2, IR[#shl], TY[#i64], tot_w, one, 0, 0, 0);
+    (em1, dp) = dense_rt_call(fc, Emit(b: b3, exts: em0.exts), "s1_arr_f32_new", [cap_u32]);
+    (b4, data_p) = irb_load_i64(em1.b, dp, DENSE_ABI[#dataPtrOff]);
+    b5 = irb_store_i64(b4, data_p, len_v, 0);
+    (b6, z0) = irb_const_i64(b5, 0);
+    (b7, j_in) = irb_emit_jmp_placeholder(b6);
+    (b8, hdr) = irb_open_block(b7);
+    (b9, kv) = irb_block_param(b8);
+    b10 = irb_patch_jmp_phi(b9, j_in, hdr, [kv], [z0]);
+    (b11, cond) = irb_emit(b10, IR[#cmp], TY[#i64], kv, cap_words_v, CC[#l], 0, 0);
+    (b12, br_i) = irb_emit_br_placeholder(b11, cond, b11.block_start.len);
+    (b13, _bb) = irb_open_block(b12);
+    (b14, k1) = irb_emit(b13, IR[#add], TY[#i64], kv, one, 0, 0, 0);
+    (b15, c3) = irb_const_i64(b14, 3);
+    (b16, boff) = irb_emit(b15, IR[#shl], TY[#i64], k1, c3, 0, 0, 0);
+    (b17, waddr) = irb_emit(b16, IR[#add], TY[#i64], data_p, boff, 0, 0, 0);
+    b18 = irb_store_i64(b17, waddr, z0, 0);
+    (b19, j_bk) = irb_emit_jmp_placeholder(b18);
+    b20 = irb_patch_jmp_phi(b19, j_bk, hdr, [kv], [k1]);
+    (b22, _ex) = irb_open_block(irb_patch_br_else(b20, br_i, b20.block_start.len));
+    (b23, _) = irb_emit(b22, IR[#and], TY[#i64], dp, z0, 0, 0, 0);
+    (Emit(b: b23, exts: em1.exts), dp, data_p)
+}
+
+/// Computes `(word_addr, bit_off)` for element [idx_v] inside [data_p] (`data_p[1 + wi]`).
+local emit_dense_addr_bo(b0: IrBuilder, data_p: int, idx_v: int, bw: int) -> (IrBuilder, int, int) {
+    (b1, bp) = emit_bit_pos(b0, idx_v, bw);
+    (b2, c6) = irb_const_i64(b1, 6);
+    (b3, c63) = irb_const_i64(b2, 63);
+    (b4, wi) = irb_emit(b3, IR[#shr], TY[#i64], bp, c6, 0, 0, 0);
+    (b5, bo) = irb_emit(b4, IR[#and], TY[#i64], bp, c63, 0, 0, 0);
+    (b6, one) = irb_const_i64(b5, 1);
+    (b7, wi1) = irb_emit(b6, IR[#add], TY[#i64], wi, one, 0, 0, 0);
+    (b8, c3) = irb_const_i64(b7, 3);
+    (b9, boff) = irb_emit(b8, IR[#shl], TY[#i64], wi1, c3, 0, 0, 0);
+    (b10, waddr) = irb_emit(b9, IR[#add], TY[#i64], data_p, boff, 0, 0, 0);
+    (b10, waddr, bo)
+}
+
+/// Writes `bw` encoded unsigned bits [bits_v] at [idx_v] inside [data_p] (NEVER writes trailing guard word).
+emit_dense_write_bits(b0: IrBuilder, data_p: int, idx_v: int, bits_v: int, bw: int) -> IrBuilder {
+    (b1, waddr, bo) = emit_dense_addr_bo(b0, data_p, idx_v, bw);
+    (b2, mv) = irb_const_i64(b1, dense_mask(bw));
+    (b3, m1) = irb_const_i64(b2, -1);
+    (b4, w0) = irb_load_i64(b3, waddr, 0);
+    (b5, lmask) = irb_emit(b4, IR[#shl], TY[#i64], mv, bo, 0, 0, 0);
+    (b6, lnot) = irb_emit(b5, IR[#xor], TY[#i64], lmask, m1, 0, 0, 0);
+    (b7, w0_c) = irb_emit(b6, IR[#and], TY[#i64], w0, lnot, 0, 0, 0);
+    (b8, b_sh) = irb_emit(b7, IR[#shl], TY[#i64], bits_v, bo, 0, 0, 0);
+    (b9, w0_n) = irb_emit(b8, IR[#or], TY[#i64], w0_c, b_sh, 0, 0, 0);
+    b10 = irb_store_i64(b9, waddr, w0_n, 0);
+    if dense_is_pow2(bw) { b10 } else {
+        (b11, lim) = irb_const_i64(b10, 64 - bw);
+        (b12, spills) = irb_emit(b11, IR[#cmp], TY[#i64], bo, lim, CC[#g], 0, 0);
+        (b13, br_s) = irb_emit_br_placeholder(b12, spills, b12.block_start.len);
+        (b14, _sb) = irb_open_block(b13);
+        (b15, c64) = irb_const_i64(b14, 64);
+        (b16, rem) = irb_emit(b15, IR[#sub], TY[#i64], c64, bo, 0, 0, 0);
+        (b17, w1) = irb_load_i64(b16, waddr, 8);
+        (b18, hmask) = irb_emit(b17, IR[#shr], TY[#i64], mv, rem, 0, 0, 0);
+        (b19, hnot) = irb_emit(b18, IR[#xor], TY[#i64], hmask, m1, 0, 0, 0);
+        (b20, w1_c) = irb_emit(b19, IR[#and], TY[#i64], w1, hnot, 0, 0, 0);
+        (b21, b_hi) = irb_emit(b20, IR[#shr], TY[#i64], bits_v, rem, 0, 0, 0);
+        (b22, w1_n) = irb_emit(b21, IR[#or], TY[#i64], w1_c, b_hi, 0, 0, 0);
+        b23 = irb_store_i64(b22, waddr, w1_n, 8);
+        (b24, j_sp) = irb_emit_jmp_placeholder(b23);
+        (b26, dn) = irb_open_block(irb_patch_br_else(b24, br_s, b24.block_start.len));
+        irb_patch_jmp_phi(b26, j_sp, dn, [], [])
+    }
+}
+
+/// Reads and decodes element [idx_v] from [arr_p]/[data_p] (word-aligned, branchless 2-word combine for
+/// non-pow2 `W` backed by owned `+1` zero guard word).
+emit_dense_read_val(b0: IrBuilder, arr_p: int, data_p: int, idx_v: int, ety: S1Type, bw: int, lo: int) -> (
+    IrBuilder,
+    int,
+) {
+    (b1, waddr, bo) = emit_dense_addr_bo(b0, data_p, idx_v, bw);
+    (b2, w0) = irb_load_i64(b1, waddr, 0);
+    (b3, lo_p) = irb_emit(b2, IR[#shr], TY[#i64], w0, bo, 0, 0, 0);
+    (b4, z0) = irb_const_i64(b3, 0);
+    (b5, comb) = if dense_is_pow2(bw) { (b4, lo_p) } else {
+        (bh1, w1) = irb_load_i64(b4, waddr, 8);
+        (bh2, c64) = irb_const_i64(bh1, 64);
+        (bh3, rem) = irb_emit(bh2, IR[#sub], TY[#i64], c64, bo, 0, 0, 0);
+        (bh4, hi_sh) = irb_emit(bh3, IR[#shl], TY[#i64], w1, rem, 0, 0, 0);
+        (bh5, bo_nz) = irb_emit(bh4, IR[#cmp], TY[#i64], bo, z0, CC[#ne], 0, 0);
+        (bh6, hi_p) = irb_emit(bh5, IR[#select], TY[#i64], bo_nz, hi_sh, z0, 0, 0);
+        irb_emit(bh6, IR[#or], TY[#i64], lo_p, hi_p, 0, 0, 0)
+    };
+    (b6, mv) = irb_const_i64(b5, dense_mask(bw));
+    (b7, raw_bits) = irb_emit(b6, IR[#and], TY[#i64], comb, mv, 0, 0, 0);
+    (b8, _) = irb_emit(b7, IR[#and], TY[#i64], arr_p, z0, 0, 0, 0);
+    emit_dense_decode_word(b8, raw_bits, ety, bw, lo)
+}
+
+/// Loads logical element length `N = data[0]` from dense array handle [ptr].
+emit_dense_len(em0: Emit, ptr: int) -> (Emit, int) {
+    (b1, data_p) = irb_load_i64(em0.b, ptr, DENSE_ABI[#dataPtrOff]);
+    (b2, lv) = irb_load_i64(b1, data_p, 0);
+    (b3, z0) = irb_const_i64(b2, 0);
+    (b4, _) = irb_emit(b3, IR[#and], TY[#i64], ptr, z0, 0, 0, 0);
+    (Emit(b: b4, exts: em0.exts), lv)
+}
+
+/// Emits `.is_empty` for dense array handle [ptr].
+emit_dense_is_empty(em0: Emit, ptr: int) -> (Emit, LowerVal) {
+    (em1, lv) = emit_dense_len(em0, ptr);
+    (b1, z0) = irb_const_i64(em1.b, 0);
+    (b2, eq) = irb_emit(b1, IR[#cmp], TY[#i64], lv, z0, CC[#e], 0, 0);
+    (Emit(b: b2, exts: em1.exts), #val(eq, #bool))
+}
+
+/// Allocates an empty `@dense [T]` backing array (`data[0] = 0`).
+emit_dense_alloc_empty(fc: int, em0: Emit) -> (Emit, int) {
+    (b1, z0) = irb_const_i64(em0.b, 0);
+    (em1, dp, _) = emit_dense_alloc_zeroed(fc, Emit(b: b1, exts: em0.exts), z0, z0);
+    (em1, dp)
+}
+
+/// Packs a standard `[T]` array [src_ptr] into word-aligned bit-packed `@dense [we]` (`bw`, `lo`).
+emit_pack_arr_to_dense(me: ModuleEnv, em0: Emit, src_ptr: int, src_sl: int, we: S1Type, bw: int, lo: int) -> (
+    Emit,
+    LowerVal,
+) {
+    fc = me.fns.len;
+    dty = #dense(we, bw, lo);
+    if src_sl == 0 {
+        (em1, dp) = emit_dense_alloc_empty(fc, em0);
+        (em1, #val(dp, dty))
+    } else {
+        (b1, len_v) = irb_load_i64(em0.b, src_ptr, 0);
+        (b2, _dw, aw) = emit_dense_word_counts(b1, len_v, bw);
+        (em1, dp, data_p) = emit_dense_alloc_zeroed(fc, Emit(b: b2, exts: em0.exts), len_v, aw);
+        (b3, z0) = irb_const_i64(em1.b, 0);
+        (b4, j_in) = irb_emit_jmp_placeholder(b3);
+        (b5, hdr) = irb_open_block(b4);
+        (b6, iv) = irb_block_param(b5);
+        b7 = irb_patch_jmp_phi(b6, j_in, hdr, [iv], [z0]);
+        (b8, cond) = irb_emit(b7, IR[#cmp], TY[#i64], iv, len_v, CC[#l], 0, 0);
+        (b9, br_i) = irb_emit_br_placeholder(b8, cond, b8.block_start.len);
+        (b10, _bb) = irb_open_block(b9);
+        (em_g, raw_w) = dense_rt_call(
+            fc,
+            Emit(b: b10, exts: em1.exts),
+            "s1_arr_get_unchecked",
+            [src_ptr, iv],
+        );
+        (b11, bits_v) = emit_dense_encode_word(em_g.b, raw_w, we, bw, lo);
+        b12 = emit_dense_write_bits(b11, data_p, iv, bits_v, bw);
+        (b13, one) = irb_const_i64(b12, 1);
+        (b14, i1) = irb_emit(b13, IR[#add], TY[#i64], iv, one, 0, 0, 0);
+        (b15, j_bk) = irb_emit_jmp_placeholder(b14);
+        b16 = irb_patch_jmp_phi(b15, j_bk, hdr, [iv], [i1]);
+        (b18, _ex) = irb_open_block(irb_patch_br_else(b16, br_i, b16.block_start.len));
+        (b19, _) = irb_emit(b18, IR[#and], TY[#i64], dp, z0, 0, 0, 0);
+        (Emit(b: b19, exts: em_g.exts), #val(dp, dty))
+    }
+}
+
+/// Lowers indexing `d[i]` / `d.get(i)` on `@dense [T]` (inline unpack when `ib`, else `#outOfBounds`).
+emit_dense_index(em0: Emit, ptr: int, ety: S1Type, bw: int, lo: int, iv: int, ib: bool) -> (Emit, LowerVal) {
+    (b0, data_p) = irb_load_i64(em0.b, ptr, DENSE_ABI[#dataPtrOff]);
+    if ib {
+        (b1, rv) = emit_dense_read_val(b0, ptr, data_p, iv, ety, bw, lo);
+        (Emit(b: b1, exts: em0.exts), #val(rv, ety))
+    } else {
+        (b1, len_v) = irb_load_i64(b0, data_p, 0);
+        (b2, in_bnd) = irb_emit(b1, IR[#cmp], TY[#i64], iv, len_v, CC[#b], 0, 0);
+        (b3, br_i) = irb_emit_br_placeholder(b2, in_bnd, b2.block_start.len);
+        (b4, _hb) = irb_open_block(b3);
+        (b5, rv) = emit_dense_read_val(b4, ptr, data_p, iv, ety, bw, lo);
+        (b6, z_hit) = irb_const_i64(b5, 0);
+        (b7, j_hit) = irb_emit_jmp_placeholder(b6);
+        (b9, _ob) = irb_open_block(irb_patch_br_else(b7, br_i, b7.block_start.len));
+        (b10, t_oob) = irb_const_i64(b9, atom_tag_id("outOfBounds"));
+        (b11, z_oob) = irb_const_i64(b10, 0);
+        (b12, j_oob) = irb_emit_jmp_placeholder(b11);
+        (b13, mblk) = irb_open_block(b12);
+        (b14, out_t) = irb_block_param(b13);
+        (b15, out_v) = irb_block_param(b14);
+        b16 = irb_patch_jmp_phi(b15, j_hit, mblk, [out_t, out_v], [z_hit, rv]);
+        b17 = irb_patch_jmp_phi(b16, j_oob, mblk, [out_t, out_v], [t_oob, z_oob]);
+        (Emit(b: b17, exts: em0.exts), #tagged(out_t, out_v, s1_union_merge(ety, #atom("outOfBounds"))))
+    }
+}
+
+/// Loads one unpacked element at [cur_i] for `for x in dense_arr`.
+emit_dense_for_iter_elem(em0: Emit, ptr: int, cur_i: int, ety: S1Type, bw: int, lo: int) -> (Emit, LowerVal) {
+    (b0, data_p) = irb_load_i64(em0.b, ptr, DENSE_ABI[#dataPtrOff]);
+    (b1, rv) = emit_dense_read_val(b0, ptr, data_p, cur_i, ety, bw, lo);
+    (Emit(b: b1, exts: em0.exts), #val(rv, ety))
+}

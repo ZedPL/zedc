@@ -1,0 +1,475 @@
+//! Lean native RTG suite (`agy62r`, `PortCaps = []`, zero `compiler.zed`/`lower_expr.zed`/`check.zed`)
+//! verifying Tier 1 single-RC flat `@unboxed` struct arrays (`[Quat]`, `[Vec3]`) and word-aligned bit-packed
+//! `@dense` arrays (`@dense [bool]`, `@dense [int[0..=7]]`, `@dense [int[0..=15]]`, `@dense [f4]`):
+//! - `@unboxed [Quat]`/`[Vec3]` lower with `elem_rc = 0`, `s1_arr_unboxed_*`, single collection RC
+//!   (`s1_rc_drop`), `0` per-element boxes, `0` `E_LAYOUT_NOT_IMPLEMENTED`, and `ir_validate` pass.
+//! - `@dense [bool]`, `@dense [int[0..=7]]`, `@dense [int[0..=15]]`, `@dense [f4]` lower cleanly to
+//!   word-aligned bit-packed single-RC backing storage (`s1_arr_f32_new`, `+1` guard word for non-pow2 `W=3`,
+//!   CoW `.set`/`.push`, `for` iteration, word-wise `==`, `0` `E_LAYOUT_NOT_IMPLEMENTED`, `ir_validate`).
+//! - Fail-closed negative controls reject `@unboxed` on RC-containing structs (`Utf8String`/`[int]`/`Map`,
+//!   direct, type-aliased, or transitive nested!), invalid `@dense [T]`, `E_DENSE_ELEM_PTR_BORROW`, and
+//!   unimplemented `@borrowed`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import ir.{IR, IrFunc};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_build.{IrBuilder, irb_const_i64, irb_emit_ret_checked, irb_new, irb_param};
+import stage1_driver.ir_build_ext.{irb_const_f64};
+import stage1_driver.lower_arr_dense.{emit_dense_for_iter_elem, emit_dense_index, emit_dense_is_empty};
+import stage1_driver.lower_arr_dense.{emit_dense_len};
+import stage1_driver.lower_arr_dense_mut.{emit_dense_push, emit_dense_set, try_emit_dense_eq};
+import stage1_driver.lower_arr_unboxed.{emit_unboxed_arr_index, emit_unboxed_arr_lit, emit_unboxed_arr_push};
+import stage1_driver.lower_arr_unboxed.{emit_unboxed_arr_set, emit_unboxed_for_iter_elem};
+import stage1_driver.lower_arr_unboxed.{s1_unboxed_elem_layout};
+import stage1_driver.lower_box.{coerce_val_to_type, make_scalar_struct_agg};
+import stage1_driver.lower_frames.{Emit, ExtPool, LowerVal, ext_pool_new};
+import stage1_driver.parse_decl.{parse_stage1_module};
+import stage1_driver.rc_meta.{s1_type_word_is_rc};
+import stage1_driver.rc_pass_emit.{rc_finish_fn};
+import stage1_driver.rodata.{rodata_pool_new};
+import stage1_driver.rt_abi_spec.{audit_rt_abi_consistency};
+import stage1_driver.s1_dense_surface_check.{E_DENSE_ELEM_PTR_BORROW, E_LAYOUT_NOT_IMPLEMENTED};
+import stage1_driver.s1_dense_surface_check.{S1_ARR_AUX_DENSE, S1_ARR_AUX_PACKED, S1_ARR_AUX_UNBOXED};
+import stage1_driver.s1_dense_surface_check.{check_unit_dense_surface_driver, resolve_surface_array_meta};
+import stage1_driver.s1_dense_surface_meta.{dense_unwrap_decl};
+import stage1_driver.s1_type_res.{resolve_s1_type_with_names};
+import stage1_driver.s1_types.{S1Type};
+import stage1_driver.s1_unboxed_check.{E_DENSE_LAYOUT, E_UNBOXED_NON_VALUE_FIELD, validate_unit_unboxed_all};
+import stage1_driver.types.{ModuleEnv, StructLayout};
+import syntax.ast.{AstArena, arena_decl};
+import syntax.ast.ids.{DeclId};
+
+local type Str = Utf8String;
+
+local F64_ONE = 4607182418800017408;
+
+local mk_struct_layout(nm: Str, fs: [Str], fts: [S1Type], is_unboxed: bool) -> StructLayout {
+    fi = loop k {
+        initial .m: Map(Str, int) = Map();
+        while k < fs.len;
+        m' = m.set(fs[k], k);
+    }.m;
+    StructLayout(
+        name: nm,
+        fields: fs,
+        field_types: fts,
+        field_index: fi,
+        has_defaults: for _ in 0..<fs.len { false },
+        default_atoms: for _ in 0..<fs.len { "" },
+        default_fns: for _ in 0..<fs.len { -1 },
+        is_local: false,
+        is_unboxed:,
+    )
+}
+
+local mk_env(ss: [StructLayout], aliases: Map(Str, S1Type)) -> ModuleEnv {
+    st = loop k {
+        initial .bm: Map(Str, int) = Map();
+        initial .sc: Map(Str, Str) = Map();
+        while k < ss.len;
+        (bm', sc') = (bm.set(ss[k].name, k), sc.set(ss[k].name, ss[k].name));
+    };
+    ModuleEnv(
+        fns: [],
+        fn_by_name: Map(),
+        fn_overloads: Map(),
+        foreigns: Map(),
+        methods: Map(),
+        structs: ss,
+        struct_by_name: st.bm,
+        struct_canon: st.sc,
+        consts: Map(),
+        str_consts: Map(),
+        f64_consts: Map(),
+        const_fns: Map(),
+        aliases:,
+        alias_canon: Map(),
+        alias_int_ranges: Map(),
+        unit_aliases: Set(),
+        atom_fields: Map(),
+        atom_tag_masks: Map(),
+        lambda_syms: Map(),
+        fnref_syms: Map(),
+    )
+}
+
+local cnt_ext(irf: IrFunc, exts: ExtPool, sym_nm: Str) -> int = match exts.by_name.get(sym_nm) {
+    #notFound -> 0,
+    ei -> loop i {
+        initial .n = 0;
+        while i < irf.ops.len;
+        op = gi(irf.ops, i, -1);
+        if (op == IR[#call] || op == IR[#call_word]) && gi(irf.a0, i, -1) == ei {
+            n' = n + 1;
+        };
+    }.n,
+};
+
+local cnt_op(irf: IrFunc, target_op: int) -> int = loop i {
+    initial .n = 0;
+    while i < irf.ops.len;
+    if gi(irf.ops, i, -1) == target_op {
+        n' = n + 1;
+    };
+}.n;
+
+local find_alias_tid(a: AstArena, it: StringInterner, ds: [DeclId], nm: Str) -> int = loop i {
+    initial .hit = -1;
+    while i < ds.len && hit < 0;
+    hit' = match arena_decl(a, ds[i]) {
+        #typeAlias(ta) -> if interner_resolve_or_empty(it, ta.name) == nm then ta.ty else -1,
+        _ -> -1,
+    };
+}.hit;
+
+local finish_rc_validate(me: ModuleEnv, em: Emit, rv: int) -> (IrFunc, ExtPool) | #bad {
+    (irf, ex2, _rd) = rc_finish_fn(irb_emit_ret_checked(em.b, rv, []), me, em.exts, rodata_pool_new());
+    match ir_validate(irf) { (#invalidIr | #cryptoViolation) -> #bad, _ -> (irf, ex2) }
+}
+
+local collect_unit_structs(
+    a: AstArena,
+    it: StringInterner,
+    ds: [DeclId],
+    sc: Map(Str, Str),
+    us: Set(Str),
+    als: Map(Str, S1Type),
+) -> ([StructLayout], Map(Str, int)) {
+    st = loop i {
+        initial .ss: [StructLayout] = [];
+        initial .sbm: Map(Str, int) = Map();
+        while i < ds.len;
+        (in_d, _, _) = dense_unwrap_decl(a, it, ds[i]);
+        match arena_decl(a, in_d) {
+            #struct(sd) -> {
+                sn = interner_resolve_or_empty(it, sd.name);
+                fl = loop k {
+                    initial .fns: [Str] = [];
+                    initial .fts: [S1Type] = [];
+                    while k < sd.fields.len;
+                    match sd.fields[k] {
+                        #typed(tf) -> {
+                            ft = match resolve_s1_type_with_names(a, it, sc, als, Map(), tf.ty) {
+                                #unknownType(_) -> #any,
+                                t -> t,
+                            };
+                            (fns', fts') = (fns.push(interner_resolve_or_empty(it, tf.name)), fts.push(ft));
+                        },
+                        _ -> {},
+                    };
+                };
+                (ss', sbm') = (
+                    ss.push(mk_struct_layout(sn, fl.fns, fl.fts, us.contains(sn))),
+                    sbm.set(sn, ss.len),
+                );
+            },
+            _ -> {},
+        };
+    };
+    (st.ss, st.sbm)
+}
+
+/// Runs `parse_stage1_module` + `check_unit_dense_surface_driver` + struct/alias resolution +
+/// `validate_unit_unboxed_all` without pulling in `check.zed` / `compiler.zed`.
+local check_unit_layout_err(src: Str) -> Str = match parse_stage1_module(src) {
+    #err(e) -> "parse: " ++ e.msg,
+    (it, a, ds) -> match check_unit_dense_surface_driver(a, it, ds) {
+        #err(e) -> e.msg,
+        #ok -> {
+            st0 = loop i {
+                initial .sc: Map(Str, Str) = Map();
+                initial .us: Set(Str) = Set();
+                while i < ds.len;
+                (in_d, _, is_u) = dense_unwrap_decl(a, it, ds[i]);
+                match arena_decl(a, in_d) {
+                    #struct(sd) -> {
+                        sn = interner_resolve_or_empty(it, sd.name);
+                        (sc', us') = (sc.set(sn, sn), if is_u then us.insert(sn) else us);
+                    },
+                    _ -> {},
+                };
+            };
+            als = loop i {
+                initial .m: Map(Str, S1Type) = Map();
+                while i < ds.len;
+                (in_d, _, _) = dense_unwrap_decl(a, it, ds[i]);
+                match arena_decl(a, in_d) {
+                    #typeAlias(ta) -> match resolve_s1_type_with_names(a, it, st0.sc, m, Map(), ta.ty) {
+                        #unknownType(_) -> {},
+                        rt -> {
+                            m' = m.set(interner_resolve_or_empty(it, ta.name), rt);
+                        },
+                    },
+                    _ -> {},
+                };
+            }.m;
+            (ss, sbm) = collect_unit_structs(a, it, ds, st0.sc, st0.us, als);
+            match validate_unit_unboxed_all(a, it, ss, sbm, als) { #ok -> "", #err(e) -> e.msg }
+        },
+    },
+};
+
+/// Lowers and RC-validates one flat `@unboxed` struct array pipeline (lit, empty-coerce, push, set, in-bounds
+/// index, `for`-iter) verifying `s1_arr_unboxed_*`, `s1_rc_drop`, and `0` per-element boxes.
+local lower_unboxed_pipeline(me: ModuleEnv, sl: StructLayout) -> bool {
+    (b0, f1) = irb_const_i64(irb_new(false), F64_ONE);
+    (b1, idx0) = irb_const_i64(b0, 0);
+    el = #agg(make_scalar_struct_agg(sl, for _ in 0..<sl.fields.len { f1 }));
+    em0 = Emit(b: b1, exts: ext_pool_new());
+    match emit_unboxed_arr_lit(me, em0, sl, [el, el]) {
+        #err(_) -> false,
+        (em1, #arr(p1, _, _)) -> match emit_unboxed_arr_push(me, em1, p1, #struct(sl.name), sl, el) {
+            #err(_) -> false,
+            (em2, #arr(p2, _, _)) -> match emit_unboxed_arr_set(me, em2, p2, sl, idx0, el) {
+                #err(_) -> false,
+                (em3, #tagged(_, p3, _)) -> {
+                    (em4, iv1) = emit_unboxed_arr_index(me, em3, Map(), p3, sl, 3, idx0, true);
+                    (em5, iv2) = emit_unboxed_for_iter_elem(me, em4, p3, idx0, sl);
+                    (b2, emp_p) = irb_const_i64(em5.b, 0);
+                    em6 = Emit(b: b2, exts: em5.exts);
+                    c_ok = match coerce_val_to_type(me, em6, #arr(emp_p, #any, 0), #array(#struct(sl.name))) {
+                        #err(_) -> #bad,
+                        (em7, #arr(p_emp, _, _)) -> finish_rc_validate(me, em7, p_emp),
+                        _ -> #bad,
+                    };
+                    iv1 is #agg(_)
+                        && iv2 is #agg(_)
+                        && match c_ok {
+                            #bad -> false,
+                            (irf, ex) -> cnt_ext(irf, ex, "s1_arr_unboxed_new") >= 2
+                                && cnt_ext(irf, ex, "s1_arr_unboxed_push_n") >= 3
+                                && cnt_ext(irf, ex, "s1_arr_unboxed_set_elem") == 1
+                                && cnt_ext(irf, ex, "s1_rc_drop") >= 1
+                                && cnt_ext(irf, ex, "s1_box_alloc") == 0
+                                && cnt_ext(irf, ex, "s1_box_alloc_big") == 0
+                                && cnt_ext(irf, ex, "zed_s1_alloc") == 0
+                                && cnt_ext(irf, ex, "s1_arr_from_words_rc") == 0
+                                && cnt_ext(irf, ex, "s1_arr_push_rc") == 0
+                                && cnt_ext(irf, ex, "s1_arr_set_checked_rc") == 0
+                                && cnt_ext(irf, ex, "s1_arr_get_unchecked") == 0
+                                && cnt_ext(irf, ex, "s1_arr_get_checked") == 0,
+                        }
+                },
+                _ -> false,
+            },
+            _ -> false,
+        },
+        _ -> false,
+    }
+}
+
+/// Test 1: `@unboxed` flat `[Quat]` and `[Vec3]` arrays lower with `elem_rc = 0` (`s1_arr_unboxed_*`, single
+/// collection RC, `0` per-element boxes, `0` `E_LAYOUT_NOT_IMPLEMENTED`).
+local test_unboxed_quat_vec3() -> int {
+    if !(audit_rt_abi_consistency() is #ok) {
+        return 10;
+    };
+    src = "PortCaps = [];\n"
+        ++ "@unboxed struct Vec3 { x: f64, y: f64, z: f64 }\n"
+        ++ "@unboxed struct Quat { w: f64, x: f64, y: f64, z: f64 }\n"
+        ++ "type UQuats = @unboxed [Quat];\ntype UVecs = @unboxed [Vec3];\nmain() -> int = 0;\n";
+    if check_unit_layout_err(src) != "" {
+        return 11;
+    };
+    sl_q = mk_struct_layout("Quat", ["w", "x", "y", "z"], [#f64, #f64, #f64, #f64], true);
+    sl_v = mk_struct_layout("Vec3", ["x", "y", "z"], [#f64, #f64, #f64], true);
+    me = mk_env([sl_q, sl_v], Map());
+    if s1_unboxed_elem_layout(me, #struct("Quat")) is #none
+        || s1_unboxed_elem_layout(me, #struct("Vec3")) is #none {
+        return 12;
+    };
+    if !lower_unboxed_pipeline(me, sl_q) {
+        return 13;
+    };
+    if !lower_unboxed_pipeline(me, sl_v) {
+        return 14;
+    };
+    meta_ok = match parse_stage1_module(src) {
+        #err(_) -> false,
+        (it, a, ds) -> match (
+            resolve_surface_array_meta(a, it, find_alias_tid(a, it, ds, "UQuats"), 8, 64),
+            resolve_surface_array_meta(a, it, find_alias_tid(a, it, ds, "UVecs"), 8, 64),
+        ) {
+            (#err(_), _) -> false,
+            (_, #err(_)) -> false,
+            (mq, mv) -> mq.kind is #surfUnboxed
+                && mv.kind is #surfUnboxed
+                && mq.elem_rc == 0
+                && mv.elem_rc == 0
+                && mq.elem_bytes == 32
+                && mv.elem_bytes == 24
+                && mq.aux_flags == bitOr(S1_ARR_AUX_PACKED, S1_ARR_AUX_UNBOXED)
+                && mv.aux_flags == bitOr(S1_ARR_AUX_PACKED, S1_ARR_AUX_UNBOXED),
+        },
+    };
+    if meta_ok then 0 else 15
+}
+
+/// Lowers and RC-validates one `@dense [T]` pipeline (pack via `coerce_val_to_type`, CoW `.push`, CoW `.set`,
+/// inline + checked indexing, `for`-iter, `.len`/`.is_empty`, and word-wise `==`).
+local lower_dense_pipeline(
+    me: ModuleEnv,
+    ety: S1Type,
+    bw: int,
+    lo: int,
+    sample_lv: IrBuilder -> (IrBuilder, LowerVal),
+    want_sel: bool,
+) -> bool {
+    (b0, src_p) = irb_param(irb_new(false), 0, 0);
+    (b1, idx0) = irb_const_i64(b0, 0);
+    (b2, av) = sample_lv(b1);
+    dty = #dense(ety, bw, lo);
+    em0 = Emit(b: b2, exts: ext_pool_new());
+    match coerce_val_to_type(me, em0, #arr(src_p, ety, 5), dty) {
+        #err(_) -> false,
+        (em1, #val(dp1, _)) -> match emit_dense_push(0, em1, dp1, ety, bw, lo, av) {
+            #err(_) -> false,
+            (em2, #val(dp2, _)) -> match emit_dense_set(0, em2, dp2, ety, bw, lo, idx0, av) {
+                #err(_) -> false,
+                (em3, #tagged(_, dp3, _)) -> {
+                    (em4, _) = emit_dense_index(em3, dp3, ety, bw, lo, idx0, true);
+                    (em5, _) = emit_dense_index(em4, dp3, ety, bw, lo, idx0, false);
+                    (em6, _) = emit_dense_for_iter_elem(em5, dp3, idx0, ety, bw, lo);
+                    (em7, _) = emit_dense_len(em6, dp3);
+                    (em8, _) = emit_dense_is_empty(em7, dp3);
+                    match try_emit_dense_eq(em8, #val(dp3, dty), #val(dp1, dty), false) {
+                        (#notDenseEq | #err(_)) -> false,
+                        (em9, eq_v) -> match finish_rc_validate(me, em9, eq_v) {
+                            #bad -> false,
+                            (irf, ex) -> s1_type_word_is_rc(me, dty)
+                                && cnt_ext(irf, ex, "s1_arr_f32_new") >= 2
+                                && cnt_ext(irf, ex, "s1_rc_drop") >= 1
+                                && cnt_ext(irf, ex, "s1_box_alloc") == 0
+                                && cnt_ext(irf, ex, "s1_arr_push_rc") == 0
+                                && cnt_ext(irf, ex, "s1_arr_set_checked_rc") == 0
+                                && cnt_ext(irf, ex, "s1_val_eq") == 0
+                                && cnt_ext(irf, ex, "s1_arr_eq") == 0
+                                && cnt_op(irf, IR[#shl]) >= 4
+                                && cnt_op(irf, IR[#shr]) >= 4
+                                && cnt_op(irf, IR[#and]) >= 4
+                                && cnt_op(irf, IR[#or]) >= 2
+                                && (!want_sel || cnt_op(irf, IR[#select]) >= 1),
+                        },
+                    }
+                },
+                _ -> false,
+            },
+            _ -> false,
+        },
+        _ -> false,
+    }
+}
+
+/// Test 2: `@dense [bool]`, `@dense [int[0..=7]]`, `@dense [int[0..=15]]`, and `@dense [f4]` lower cleanly to
+/// word-aligned bit-packed single-RC backing storage (`0` `E_LAYOUT_NOT_IMPLEMENTED`, `+1` guard word for
+/// non-pow2 `W=3`, CoW `.set`/`.push`, `for` iteration, word-wise `==`).
+local test_dense_all_four_types() -> int {
+    src = "PortCaps = [];\ntype DBool = @dense [bool];\ntype DU3 = @dense [int[0..=7]];\n"
+        ++ "type DU4 = @dense [int[0..=15]];\ntype DF4 = @dense [f4];\nmain() -> int = 0;\n";
+    if check_unit_layout_err(src) != "" {
+        return 20;
+    };
+    res_meta_ok = match parse_stage1_module(src) {
+        #err(_) -> false,
+        (it, a, ds) -> {
+            specs = [
+                ("DBool", 1, 0, 10, 1, 0),
+                ("DU3", 3, 0, 22, 2, 1),
+                ("DU4", 4, 0, 17, 2, 0),
+                ("DF4", 4, 0, 17, 2, 0),
+            ];
+            loop k {
+                initial .ok = true;
+                while k < specs.len && ok;
+                (nm, bw, lo, ln, dw, gw) = specs[k];
+                tid = find_alias_tid(a, it, ds, nm);
+                ty_ok = match resolve_s1_type_with_names(a, it, Map(), Map(), Map(), tid) {
+                    #dense(_, rbw, rlo) -> rbw == bw && rlo == lo,
+                    _ -> false,
+                };
+                m_ok = match resolve_surface_array_meta(a, it, tid, ln, 64) {
+                    #err(_) -> false,
+                    m -> m.kind is #surfDense
+                        && m.elem_rc == 0
+                        && m.bit_width == bw
+                        && m.aux_flags == bitOr(S1_ARR_AUX_PACKED, S1_ARR_AUX_DENSE)
+                        && match m.dense_geom {
+                            #none -> false,
+                            g -> g.data_words == dw
+                                && g.guard_words == gw
+                                && g.alloc_words == dw + gw
+                                && g.has_guard_word == gw > 0,
+                        },
+                };
+                ok' = ty_ok && m_ok;
+            }.ok
+        },
+    };
+    if !res_meta_ok {
+        return 21;
+    };
+    me = mk_env([], Map());
+    mk_b = (b: IrBuilder) -> match irb_const_i64(b, 1) { (b1, v) -> (b1, #val(v, #bool)) };
+    mk_i = (b: IrBuilder) -> match irb_const_i64(b, 5) { (b1, v) -> (b1, #val(v, #int)) };
+    mk_f = (b: IrBuilder) -> match irb_const_f64(b, F64_ONE) { (b1, v) -> (b1, #val(v, #f64)) };
+    if !lower_dense_pipeline(me, #bool, 1, 0, mk_b, false) {
+        return 22;
+    };
+    if !lower_dense_pipeline(me, #int, 3, 0, mk_i, true) {
+        return 23;
+    };
+    if !lower_dense_pipeline(me, #int, 4, 0, mk_i, false) {
+        return 24;
+    };
+    if lower_dense_pipeline(me, #floatW("f4"), 4, 0, mk_f, true) then 0 else 25
+}
+
+/// Test 3: Fail-closed negative controls reject direct RC fields (`Utf8String`, `[int]`, `Map`), type-aliased
+/// RC fields, transitive nested RC structs (1-level & 2-level), `@unboxed [RcStruct]`, invalid `@dense [T]`,
+/// `E_DENSE_ELEM_PTR_BORROW`, and unimplemented `@borrowed`.
+local test_fail_closed_negative_controls() -> int {
+    unboxed_bads = [
+        "PortCaps = [];\n@unboxed struct BadStr { x: f64, label: Utf8String }\nmain() -> int = 0;\n",
+        "PortCaps = [];\n@unboxed struct BadArr { xs: [int] }\nmain() -> int = 0;\n",
+        "PortCaps = [];\n@unboxed struct BadMap { m: Map(Utf8String, int) }\nmain() -> int = 0;\n",
+        "PortCaps = [];\n@unboxed struct EmptyUnboxed {}\nmain() -> int = 0;\n",
+        "PortCaps = [];\ntype Label = Utf8String;\n"
+            ++ "@unboxed struct BadAlias { lbl: Label }\nmain() -> int = 0;\n",
+        "PortCaps = [];\nstruct InnerRc { s: Utf8String }\n"
+            ++ "@unboxed struct OuterNestedStr { inner: InnerRc }\nmain() -> int = 0;\n",
+        "PortCaps = [];\nstruct LeafArr { xs: [int] }\nstruct MidArr { leaf: LeafArr }\n"
+            ++ "@unboxed struct TopNestedArr { mid: MidArr }\nmain() -> int = 0;\n",
+        "PortCaps = [];\nstruct RcRow { name: Utf8String }\n"
+            ++ "f(xs: @unboxed [RcRow]) -> int = xs.len;\nmain() -> int = 0;\n",
+        "PortCaps = [];\nstruct PlainV { x: f64 }\n"
+            ++ "f(xs: @unboxed [PlainV]) -> int = xs.len;\nmain() -> int = 0;\n",
+    ];
+    bad_u = loop i {
+        initial .fail = -1;
+        while i < unboxed_bads.len && fail < 0;
+        if !check_unit_layout_err(unboxed_bads[i]).contains(E_UNBOXED_NON_VALUE_FIELD) {
+            fail' = i;
+        };
+    }.fail;
+    if bad_u >= 0 { 30 + bad_u } else if !check_unit_layout_err(
+        "PortCaps = [];\nf(d: @dense [Utf8String]) -> int = 0;\nmain() -> int = 0;\n",
+    ).contains(E_DENSE_LAYOUT) { 41 } else if !check_unit_layout_err(
+        "PortCaps = [];\ntype BadPtr = Ptr(@dense [bool]);\nmain() -> int = 0;\n",
+    ).contains(E_DENSE_ELEM_PTR_BORROW) { 42 } else if !check_unit_layout_err(
+        "PortCaps = [];\nbad(d: @dense [int[0..=7]]) -> int = elem_ptr(d, 0);\nmain() -> int = 0;\n",
+    ).contains(E_DENSE_ELEM_PTR_BORROW) { 43 } else if !check_unit_layout_err(
+        "PortCaps = [];\nf(@borrowed xs: [f32]) -> int = 0;\nmain() -> int = 0;\n",
+    ).contains(E_LAYOUT_NOT_IMPLEMENTED) { 44 } else { 0 }
+}
+
+/// Runs all 3 `agy62r` Tier 1 Stage1 `@unboxed` & `@dense` single-RC RTG suites (`0` = pass).
+main() -> int {
+    r1 = test_unboxed_quat_vec3();
+    if r1 != 0 { r1 } else {
+        r2 = test_dense_all_four_types();
+        if r2 != 0 { r2 } else { test_fail_closed_negative_controls() }
+    }
+}
