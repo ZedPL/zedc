@@ -1,0 +1,467 @@
+//! Iterative Low-ZIR emitters (`PortCaps = []`) for `ir_opt_rec_dp`:
+//! 1. 1D unit-lag `(n - 1, n - 2)` two-register scalar loop (`emit_rec_dp_1d`).
+//! 2. 2D unit-lag `(i - 1, j) / (i, j - 1) / (i - 1, j - 1)` `O(m*n)` two-row (`Ring2`) wavefront loop with
+//!    Perceus row-buffer allocation and zero-leak `s1_rc_drop` cleanup before every return
+//!    (`emit_rec_dp_2d`).
+
+PortCaps = [];
+
+import bytes_util.{gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import lower_bigint.{IR_INT_RC_GUARD};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like};
+
+/// Row-buffer allocator strategies for `emit_rec_dp_2d` (all freed via `s1_rc_drop`).
+REC_DP_ALLOC_BOX = 1;
+
+REC_DP_ALLOC_ZED = 2;
+
+REC_DP_ALLOC_HEAP = 3;
+
+REC_DP_ALLOC_ARR_PUSH = 4;
+
+/// Fallback element-read strategies when an input `[int]` is non-flat.
+REC_DP_GET_NONE = 0;
+
+REC_DP_GET_CHECKED = 1;
+
+REC_DP_GET_PLAIN = 2;
+
+local FLAT_META_OFF = -8;
+
+local FLAT_LEN_OFF = 0;
+
+local FLAT_DATA_OFF = 16;
+
+local FLAT_META_BIT = 16384;
+
+/// Plan describing a verified 1D unit-lag recurrence `f(n) -> int`.
+struct RecDp1dPlan {
+    base_mode: int,
+    base0: int,
+    base1: int,
+    bias: int,
+    add_imm: int,
+    int_drop_sym: int,
+    drop_n_on_ret: bool,
+}
+
+/// Plan describing a verified 2D unit-lag recurrence `f(a, b, i, j) -> int`.
+struct RecDp2dPlan {
+    np: int,
+    pa: int,
+    pb: int,
+    pi: int,
+    pj: int,
+    base_i0_is_j: bool,
+    base_i0_const: int,
+    base_j0_is_i: bool,
+    base_j0_const: int,
+    del_cost: int,
+    ins_cost: int,
+    eq_cost: int,
+    neq_cost: int,
+    is_min: bool,
+    oob_a: int,
+    oob_b: int,
+    oob_tag: int,
+    elem_cmp_imm: int,
+    drop_a: bool,
+    drop_b: bool,
+    drop_i: bool,
+    drop_j: bool,
+    alloc_kind: int,
+    alloc_sym: int,
+    arr_push_sym: int,
+    rc_drop_sym: int,
+    arr_get_kind: int,
+    arr_get_sym: int,
+    int_dup_sym: int,
+    int_drop_sym: int,
+}
+
+local struct Bld { f: IrFunc, cur_st: int }
+
+local bld_new(orig: IrFunc) -> Bld = Bld(f: ir_empty_like(orig), cur_st: 0);
+
+local bld_op(b: Bld, op: int, ty: int, x0: int, x1: int, x2: int, im: int) -> (Bld, int) {
+    v = b.f.ops.len;
+    f1 = b.f with {
+        ops = b.f.ops.push(op),
+        types = b.f.types.push(ty),
+        a0 = b.f.a0.push(x0),
+        a1 = b.f.a1.push(x1),
+        a2 = b.f.a2.push(x2),
+        imm = b.f.imm.push(im),
+        secret = b.f.secret.push(0),
+    };
+    (b with { f = f1 }, v)
+}
+
+local bld_c64(b: Bld, k: int) -> (Bld, int) = bld_op(b, IR[#const_i64], TY[#i64], 0, 0, 0, k);
+
+local bld_bp(b: Bld) -> (Bld, int) = bld_op(b, IR[#block_param], TY[#i64], 0, 0, 0, 0);
+
+local bld_call(b: Bld, op: int, sym: int, args: [int], im: int) -> (Bld, int) {
+    cs = b.f.call_args.len;
+    ca = loop k {
+        initial .xs = b.f.call_args;
+        while k < args.len;
+        xs*.push(gi(args, k, 0));
+    }.xs;
+    bld_op(b with { f = b.f with { call_args = ca } }, op, TY[#i64], sym, cs, args.len, im)
+}
+
+local bld_close(b: Bld) -> (Bld, int) {
+    bid = b.f.num_blocks;
+    f1 = b.f with {
+        num_blocks = bid + 1,
+        block_start = b.f.block_start.push(b.cur_st),
+        block_len = b.f.block_len.push(b.f.ops.len - b.cur_st),
+    };
+    (Bld(f: f1, cur_st: f1.ops.len), bid)
+}
+
+local bld_br(b: Bld, cond: int, tb: int, fb: int) -> (Bld, int) {
+    (b1, vi) = bld_op(b, IR[#br_if], TY[#i64], cond, tb, fb, 0);
+    (bld_close(b1)[0], vi)
+}
+
+local push_phis(f: IrFunc, dsts: [int], srcs: [int]) -> IrFunc {
+    pr = loop k {
+        initial .pd = f.phi_dsts;
+        initial .pv = f.phi_srcs;
+        while k < dsts.len;
+        pd*.push(gi(dsts, k, 0));
+        pv*.push(gi(srcs, k, 0));
+    };
+    f with { phi_dsts = pr.pd, phi_srcs = pr.pv }
+}
+
+local bld_jmp(b: Bld, tgt: int, dsts: [int], srcs: [int]) -> (Bld, int) {
+    ps = b.f.phi_dsts.len;
+    (b1, vi) = bld_op(b with { f = push_phis(b.f, dsts, srcs) }, IR[#jmp], TY[#i64], tgt, ps, dsts.len, 0);
+    (bld_close(b1)[0], vi)
+}
+
+local bld_ret(b: Bld, v: int) -> Bld = bld_close(bld_op(b, IR[#ret], TY[#i64], v, 0, 0, 0)[0])[0];
+
+local patch_br(b: Bld, vi: int, tb: int, fb: int) -> Bld = b with {
+    f = b.f with {
+        a1 = if tb >= 0 then si(b.f.a1, vi, tb) else b.f.a1,
+        a2 = if fb >= 0 then si(b.f.a2, vi, fb) else b.f.a2,
+    },
+};
+
+local patch_jmp(b: Bld, vi: int, tgt: int, dsts: [int], srcs: [int]) -> Bld {
+    ps = b.f.phi_dsts.len;
+    f1 = push_phis(b.f, dsts, srcs);
+    b with { f = f1 with { a0 = si(f1.a0, vi, tgt), a1 = si(f1.a1, vi, ps), a2 = si(f1.a2, vi, dsts.len) } }
+}
+
+/// Emits a 6-block, zero-allocation iterative scalar Low-ZIR loop for 1D recurrence [p].
+emit_rec_dp_1d(orig: IrFunc, p: RecDp1dPlan) -> IrFunc {
+    (b1, v_n) = bld_op(bld_new(orig), IR[#param], TY[#i64], 0, 0, 0, 0);
+    (b2, c1) = bld_c64(b1, 1);
+    (b3, le1) = bld_op(b2, IR[#cmp], TY[#i64], v_n, c1, CC[#le], p.add_imm);
+    (b4, br0) = bld_br(b3, le1, -1, -1);
+    b1_id = b4.f.num_blocks;
+    b5 = if p.base_mode == 0 { bld_ret(b4, v_n) } else if p.base_mode == 1 {
+        (ba, k0) = bld_c64(b4, p.base0);
+        bb = if p.drop_n_on_ret && p.int_drop_sym >= 0 {
+            bld_call(ba, IR[#call], p.int_drop_sym, [v_n], IR_INT_RC_GUARD)[0]
+        } else { ba };
+        bld_ret(bb, k0)
+    } else {
+        (ba, c0) = bld_c64(b4, 0);
+        (bb, is0) = bld_op(ba, IR[#cmp], TY[#i64], v_n, c0, CC[#e], p.add_imm);
+        (bc, k0) = bld_c64(bb, p.base0);
+        (bd, k1) = bld_c64(bc, p.base1);
+        (be, res) = bld_op(bd, IR[#select], TY[#i64], is0, k0, k1, 0);
+        bf = if p.drop_n_on_ret && p.int_drop_sym >= 0 {
+            bld_call(be, IR[#call], p.int_drop_sym, [v_n], IR_INT_RC_GUARD)[0]
+        } else { be };
+        bld_ret(bf, res)
+    };
+    b2_id = b5.f.num_blocks;
+    (b6, p2_0) = bld_c64(patch_br(b5, br0, b1_id, b2_id), p.base0);
+    (b7, p1_0) = bld_c64(b6, p.base1);
+    (b8, k2) = bld_c64(b7, 2);
+    (b9, j_pre) = bld_jmp(b8, -1, [], []);
+    b3_id = b9.f.num_blocks;
+    (b10, bp_k) = bld_bp(b9);
+    (b11, bp_p2) = bld_bp(b10);
+    (b12, bp_p1) = bld_bp(b11);
+    (b13, go) = bld_op(b12, IR[#cmp], TY[#i64], bp_k, v_n, CC[#le], p.add_imm);
+    (b14, br_lp) = bld_br(patch_jmp(b13, j_pre, b3_id, [bp_k, bp_p2, bp_p1], [k2, p2_0, p1_0]), go, -1, -1);
+    b4_id = b14.f.num_blocks;
+    (b15, s0) = bld_op(b14, IR[#add], TY[#i64], bp_p1, bp_p2, 0, p.add_imm);
+    (b16, nxt) = if p.bias == 0 { (b15, s0) } else {
+        (ba, vb) = bld_c64(b15, p.bias);
+        bld_op(ba, IR[#add], TY[#i64], s0, vb, 0, p.add_imm)
+    };
+    b17 = if p.add_imm != 0 && p.int_drop_sym >= 0 {
+        bld_call(b16, IR[#call], p.int_drop_sym, [bp_p2], IR_INT_RC_GUARD)[0]
+    } else { b16 };
+    (b18, kn) = bld_op(b17, IR[#add], TY[#i64], bp_k, c1, 0, 0);
+    (b19, _) = bld_jmp(b18, b3_id, [bp_k, bp_p2, bp_p1], [kn, bp_p1, nxt]);
+    b5_id = b19.f.num_blocks;
+    b20 = patch_br(b19, br_lp, b4_id, b5_id);
+    b21 = if p.add_imm != 0 && p.int_drop_sym >= 0 {
+        bld_call(b20, IR[#call], p.int_drop_sym, [bp_p2], IR_INT_RC_GUARD)[0]
+    } else { b20 };
+    b22 = if p.drop_n_on_ret && p.int_drop_sym >= 0 {
+        bld_call(b21, IR[#call], p.int_drop_sym, [v_n], IR_INT_RC_GUARD)[0]
+    } else { b21 };
+    bld_ret(b22, bp_p1).f
+}
+
+local emit_drop_params(b0: Bld, p: RecDp2dPlan, drop_i: bool, drop_j: bool) -> Bld {
+    b1 = if p.drop_a && p.rc_drop_sym >= 0 { bld_call(b0, IR[#call], p.rc_drop_sym, [p.pa], 0)[0] } else {
+        b0
+    };
+    b2 = if p.drop_b && p.rc_drop_sym >= 0 { bld_call(b1, IR[#call], p.rc_drop_sym, [p.pb], 0)[0] } else {
+        b1
+    };
+    b3 = if drop_i && p.int_drop_sym >= 0 {
+        bld_call(b2, IR[#call], p.int_drop_sym, [p.pi], IR_INT_RC_GUARD)[0]
+    } else { b2 };
+    if drop_j && p.int_drop_sym >= 0 {
+        bld_call(b3, IR[#call], p.int_drop_sym, [p.pj], IR_INT_RC_GUARD)[0]
+    } else { b3 }
+}
+
+local emit_probe_flat(b0: Bld, v_arr: int, c0: int) -> (Bld, int, int, int) {
+    (b1, nz) = bld_op(b0, IR[#cmp], TY[#i64], v_arr, c0, CC[#ne], 0);
+    (b2, br_nz) = bld_br(b1, nz, -1, -1);
+    blk_meta = b2.f.num_blocks;
+    (b3, meta) = bld_op(b2, IR[#load_i64], TY[#i64], v_arr, 0, 0, FLAT_META_OFF);
+    (b4, fbit) = bld_c64(b3, FLAT_META_BIT);
+    (b5, msk) = bld_op(b4, IR[#and], TY[#i64], meta, fbit, 0, 0);
+    (b6, is_f) = bld_op(b5, IR[#cmp], TY[#i64], msk, c0, CC[#ne], 0);
+    (b7, br_fl) = bld_br(b6, is_f, -1, -1);
+    blk_ok = b7.f.num_blocks;
+    (b8, alen) = bld_op(b7, IR[#load_i64], TY[#i64], v_arr, 0, 0, FLAT_LEN_OFF);
+    (b9, adat) = bld_op(b8, IR[#load_i64], TY[#i64], v_arr, 0, 0, FLAT_DATA_OFF);
+    (b10, c1_t) = bld_c64(b9, 1);
+    (b11, j_ok) = bld_jmp(b10, -1, [], []);
+    blk_no = b11.f.num_blocks;
+    (b12, j_no) = bld_jmp(b11, -1, [], []);
+    blk_jn = b12.f.num_blocks;
+    (b13, bp_f) = bld_bp(b12);
+    (b14, bp_l) = bld_bp(b13);
+    (b15, bp_d) = bld_bp(b14);
+    b16 = patch_br(patch_br(b15, br_nz, blk_meta, blk_no), br_fl, blk_ok, blk_no);
+    b17 = patch_jmp(b16, j_ok, blk_jn, [bp_f, bp_l, bp_d], [c1_t, alen, adat]);
+    (patch_jmp(b17, j_no, blk_jn, [bp_f, bp_l, bp_d], [c0, c0, c0]), bp_f, bp_l, bp_d)
+}
+
+local emit_alloc_rows(b0: Bld, p: RecDp2dPlan, c0: int, c1: int, c3: int) -> (Bld, int, int, int, int) {
+    (b1, n1) = bld_op(b0, IR[#add], TY[#i64], p.pj, c1, 0, 0);
+    if p.alloc_kind == REC_DP_ALLOC_ARR_PUSH {
+        (b2, e0) = bld_call(b1, IR[#call], p.alloc_sym, [], 0);
+        (b3, e1) = bld_call(b2, IR[#call], p.alloc_sym, [], 0);
+        (b4, j_pre) = bld_jmp(b3, -1, [], []);
+        h_blk = b4.f.num_blocks;
+        (b5, bp_c) = bld_bp(b4);
+        (b6, bp_r0) = bld_bp(b5);
+        (b7, bp_r1) = bld_bp(b6);
+        (b8, go) = bld_op(b7, IR[#cmp], TY[#i64], bp_c, p.pj, CC[#le], 0);
+        (b9, br_i) = bld_br(patch_jmp(b8, j_pre, h_blk, [bp_c, bp_r0, bp_r1], [c0, e0, e1]), go, -1, -1);
+        bd_blk = b9.f.num_blocks;
+        (b10, iv0) = if p.base_i0_is_j then (b9, bp_c) else bld_c64(b9, p.base_i0_const);
+        (b11, nr0) = bld_call(b10, IR[#call], p.arr_push_sym, [bp_r0, iv0, c0], 0);
+        (b12, nr1) = bld_call(b11, IR[#call], p.arr_push_sym, [bp_r1, c0, c0], 0);
+        (b13, cn) = bld_op(b12, IR[#add], TY[#i64], bp_c, c1, 0, 0);
+        (b14, _) = bld_jmp(b13, h_blk, [bp_c, bp_r0, bp_r1], [cn, nr0, nr1]);
+        ex_blk = b14.f.num_blocks;
+        b15 = patch_br(b14, br_i, bd_blk, ex_blk);
+        (b16, d0) = bld_op(b15, IR[#load_i64], TY[#i64], bp_r0, 0, 0, FLAT_DATA_OFF);
+        (b17, d1) = bld_op(b16, IR[#load_i64], TY[#i64], bp_r1, 0, 0, FLAT_DATA_OFF);
+        (b17, bp_r0, bp_r1, d0, d1)
+    } else {
+        (b2, r0, r1) = if p.alloc_kind == REC_DP_ALLOC_BOX {
+            (ba, x0) = bld_call(b1, IR[#call], p.alloc_sym, [n1, c0], 0);
+            (bb, x1) = bld_call(ba, IR[#call], p.alloc_sym, [n1, c0], 0);
+            (bb, x0, x1)
+        } else if p.alloc_kind == REC_DP_ALLOC_ZED {
+            (ba, x0) = bld_call(b1, IR[#call], p.alloc_sym, [n1], 0);
+            (bb, x1) = bld_call(ba, IR[#call], p.alloc_sym, [n1], 0);
+            (bb, x0, x1)
+        } else {
+            (ba, nb) = bld_op(b1, IR[#shl], TY[#i64], n1, c3, 0, 0);
+            (bb, x0) = bld_call(ba, IR[#call], p.alloc_sym, [nb], 0);
+            (bc, x1) = bld_call(bb, IR[#call], p.alloc_sym, [nb], 0);
+            (bc, x0, x1)
+        };
+        (b3, j_pre) = bld_jmp(b2, -1, [], []);
+        h_blk = b3.f.num_blocks;
+        (b4, bp_c) = bld_bp(b3);
+        (b5, go) = bld_op(b4, IR[#cmp], TY[#i64], bp_c, p.pj, CC[#le], 0);
+        (b6, br_i) = bld_br(patch_jmp(b5, j_pre, h_blk, [bp_c], [c0]), go, -1, -1);
+        bd_blk = b6.f.num_blocks;
+        (b7, iv0) = if p.base_i0_is_j then (b6, bp_c) else bld_c64(b6, p.base_i0_const);
+        (b8, off) = bld_op(b7, IR[#shl], TY[#i64], bp_c, c3, 0, 0);
+        (b9, adr) = bld_op(b8, IR[#add], TY[#i64], r0, off, 0, 0);
+        (b10, _) = bld_op(b9, IR[#store_i64], TY[#i64], adr, iv0, 0, 0);
+        (b11, cn) = bld_op(b10, IR[#add], TY[#i64], bp_c, c1, 0, 0);
+        (b12, _) = bld_jmp(b11, h_blk, [bp_c], [cn]);
+        ex_blk = b12.f.num_blocks;
+        (patch_br(b12, br_i, bd_blk, ex_blk), r0, r1, r0, r1)
+    }
+}
+
+local emit_read_elem(
+    b0: Bld,
+    p: RecDp2dPlan,
+    v_arr: int,
+    arr_m: (int, int, int),
+    idx: int,
+    oob_val: int,
+    cs: (int, int),
+    need_dup: bool,
+) -> (Bld, int) {
+    (a_flat, a_len, a_data) = arr_m;
+    (c0, c3) = cs;
+    (b1, is_f) = bld_op(b0, IR[#cmp], TY[#i64], a_flat, c0, CC[#ne], 0);
+    (b2, br_f) = bld_br(b1, is_f, -1, -1);
+    blk_bnd = b2.f.num_blocks;
+    (b3, in_b) = bld_op(b2, IR[#cmp], TY[#i64], idx, a_len, CC[#b], 0);
+    (b4, br_b) = bld_br(b3, in_b, -1, -1);
+    blk_fast = b4.f.num_blocks;
+    (b5, off) = bld_op(b4, IR[#shl], TY[#i64], idx, c3, 0, 0);
+    (b6, adr) = bld_op(b5, IR[#add], TY[#i64], a_data, off, 0, 0);
+    (b7, fval) = bld_op(b6, IR[#load_i64], TY[#i64], adr, 0, 0, 0);
+    b8 = if need_dup && p.int_dup_sym >= 0 {
+        bld_call(b7, IR[#call], p.int_dup_sym, [fval], IR_INT_RC_GUARD)[0]
+    } else { b7 };
+    (b9, j_fast) = bld_jmp(b8, -1, [], []);
+    blk_oob = b9.f.num_blocks;
+    (b10, ov) = bld_c64(b9, oob_val);
+    (b11, j_oob) = bld_jmp(b10, -1, [], []);
+    (b12, blk_slow, j_slow, sres) = if p.arr_get_kind == REC_DP_GET_NONE {
+        (b11, blk_oob, -1, ov)
+    } else if p.arr_get_kind == REC_DP_GET_CHECKED {
+        sb = b11.f.num_blocks;
+        (ba, ot) = bld_c64(b11, p.oob_tag);
+        (bb, tw) = bld_call(ba, IR[#call_word], p.arr_get_sym, [v_arr, idx, ot], 0);
+        (bc, sv) = bld_op(bb, IR[#word_hi], TY[#i64], tw, 0, 0, 0);
+        (bd, is_o) = bld_op(bc, IR[#cmp], TY[#i64], tw, ot, CC[#e], 0);
+        (be, ov2) = bld_c64(bd, oob_val);
+        (bf, sel) = bld_op(be, IR[#select], TY[#i64], is_o, ov2, sv, 0);
+        (bg, js) = bld_jmp(bf, -1, [], []);
+        (bg, sb, js, sel)
+    } else {
+        sb = b11.f.num_blocks;
+        (ba, sv) = bld_call(b11, IR[#call], p.arr_get_sym, [v_arr, idx], 0);
+        (bb, js) = bld_jmp(ba, -1, [], []);
+        (bb, sb, js, sv)
+    };
+    blk_jn = b12.f.num_blocks;
+    (b13, bp_v) = bld_bp(b12);
+    b14 = patch_br(patch_br(b13, br_f, blk_bnd, blk_slow), br_b, blk_fast, blk_oob);
+    b15 = patch_jmp(patch_jmp(b14, j_fast, blk_jn, [bp_v], [fval]), j_oob, blk_jn, [bp_v], [ov]);
+    (if j_slow >= 0 then patch_jmp(b15, j_slow, blk_jn, [bp_v], [sres]) else b15, bp_v)
+}
+
+local emit_2d_inner(
+    b0: Bld,
+    p: RecDp2dPlan,
+    bm: (int, int, int),
+    consts: (int, int, int, int, int, int, int),
+    row_vs: (int, int, int, int, int),
+    need_ed: bool,
+) -> (Bld, int) {
+    (c0, c1, c3, v_del, v_ins, v_eqc, v_neq) = consts;
+    (bp_prev, bp_cur, ai, prev0, cur0) = row_vs;
+    (b1, j_in) = bld_jmp(b0, -1, [], []);
+    blk_ih = b1.f.num_blocks;
+    (b2, bp_c) = bld_bp(b1);
+    (b3, bp_dg) = bld_bp(b2);
+    (b4, bp_lf) = bld_bp(b3);
+    (b5, c_go) = bld_op(b4, IR[#cmp], TY[#i64], bp_c, p.pj, CC[#le], 0);
+    b6 = patch_jmp(b5, j_in, blk_ih, [bp_c, bp_dg, bp_lf], [c1, prev0, cur0]);
+    (b7, br_in) = bld_br(b6, c_go, -1, -1);
+    blk_ib = b7.f.num_blocks;
+    (b8, cm1) = bld_op(b7, IR[#sub], TY[#i64], bp_c, c1, 0, 0);
+    (b9, bj) = emit_read_elem(b8, p, p.pb, bm, cm1, p.oob_b, (c0, c3), need_ed);
+    (b10, eq) = bld_op(b9, IR[#cmp], TY[#i64], ai, bj, CC[#e], p.elem_cmp_imm);
+    b11 = if need_ed { bld_call(b10, IR[#call], p.int_drop_sym, [bj], IR_INT_RC_GUARD)[0] } else { b10 };
+    (b12, sc) = bld_op(b11, IR[#select], TY[#i64], eq, v_eqc, v_neq, 0);
+    (b13, coff) = bld_op(b12, IR[#shl], TY[#i64], bp_c, c3, 0, 0);
+    (b14, padr) = bld_op(b13, IR[#add], TY[#i64], bp_prev, coff, 0, 0);
+    (b15, up) = bld_op(b14, IR[#load_i64], TY[#i64], padr, 0, 0, 0);
+    (b16, dup) = bld_op(b15, IR[#add], TY[#i64], up, v_del, 0, 0);
+    (b17, dlf) = bld_op(b16, IR[#add], TY[#i64], bp_lf, v_ins, 0, 0);
+    (b18, ddg) = bld_op(b17, IR[#add], TY[#i64], bp_dg, sc, 0, 0);
+    cc_m = if p.is_min then CC[#l] else CC[#g];
+    (b19, c_ul) = bld_op(b18, IR[#cmp], TY[#i64], dup, dlf, cc_m, 0);
+    (b20, m1) = bld_op(b19, IR[#select], TY[#i64], c_ul, dup, dlf, 0);
+    (b21, c_md) = bld_op(b20, IR[#cmp], TY[#i64], m1, ddg, cc_m, 0);
+    (b22, best) = bld_op(b21, IR[#select], TY[#i64], c_md, m1, ddg, 0);
+    (b23, cadr) = bld_op(b22, IR[#add], TY[#i64], bp_cur, coff, 0, 0);
+    (b24, _) = bld_op(b23, IR[#store_i64], TY[#i64], cadr, best, 0, 0);
+    (b25, cn) = bld_op(b24, IR[#add], TY[#i64], bp_c, c1, 0, 0);
+    (b26, _) = bld_jmp(b25, blk_ih, [bp_c, bp_dg, bp_lf], [cn, up, best]);
+    blk_ol = b26.f.num_blocks;
+    (patch_br(b26, br_in, blk_ib, blk_ol), blk_ol)
+}
+
+/// Emits the `O(m*n)` two-row (`Ring2`) iterative Low-ZIR body for verified 2D recurrence [p].
+emit_rec_dp_2d(orig: IrFunc, p: RecDp2dPlan) -> IrFunc {
+    b0 = loop k {
+        initial .b = bld_new(orig);
+        while k < p.np;
+        b' = bld_op(b, IR[#param], TY[#i64], 0, 0, 0, k)[0];
+    }.b;
+    (b1, c0) = bld_c64(b0, 0);
+    (b2, c1) = bld_c64(b1, 1);
+    (b3, c3) = bld_c64(b2, 3);
+    (b4, i_le0) = bld_op(b3, IR[#cmp], TY[#i64], p.pi, c0, CC[#le], 0);
+    (b5, br_i0) = bld_br(b4, i_le0, -1, -1);
+    blk_ri0 = b5.f.num_blocks;
+    (b6, ri0) = if p.base_i0_is_j then (b5, p.pj) else bld_c64(b5, p.base_i0_const);
+    b7 = bld_ret(emit_drop_params(b6, p, p.drop_i, p.drop_j && !p.base_i0_is_j), ri0);
+    blk_cj0 = b7.f.num_blocks;
+    (b8, j_le0) = bld_op(patch_br(b7, br_i0, blk_ri0, blk_cj0), IR[#cmp], TY[#i64], p.pj, c0, CC[#le], 0);
+    (b9, br_j0) = bld_br(b8, j_le0, -1, -1);
+    blk_rj0 = b9.f.num_blocks;
+    (b10, rj0) = if p.base_j0_is_i then (b9, p.pi) else bld_c64(b9, p.base_j0_const);
+    b11 = bld_ret(emit_drop_params(b10, p, p.drop_i && !p.base_j0_is_i, p.drop_j), rj0);
+    b12 = patch_br(b11, br_j0, blk_rj0, b11.f.num_blocks);
+    (b13, row0_own, row1_own, data0, data1) = emit_alloc_rows(b12, p, c0, c1, c3);
+    (b14, af, al, ad) = emit_probe_flat(b13, p.pa, c0);
+    (b15, bf, bl, bd) = emit_probe_flat(b14, p.pb, c0);
+    (b16, v_del) = bld_c64(b15, p.del_cost);
+    (b17, v_ins) = bld_c64(b16, p.ins_cost);
+    (b18, v_eqc) = bld_c64(b17, p.eq_cost);
+    (b19, v_neq) = bld_c64(b18, p.neq_cost);
+    (b20, j_out) = bld_jmp(b19, -1, [], []);
+    blk_oh = b20.f.num_blocks;
+    (b21, bp_r) = bld_bp(b20);
+    (b22, bp_prev) = bld_bp(b21);
+    (b23, bp_cur) = bld_bp(b22);
+    (b24, r_go) = bld_op(b23, IR[#cmp], TY[#i64], bp_r, p.pi, CC[#le], 0);
+    b25 = patch_jmp(b24, j_out, blk_oh, [bp_r, bp_prev, bp_cur], [c1, data0, data1]);
+    (b26, br_out) = bld_br(b25, r_go, -1, -1);
+    blk_ob = b26.f.num_blocks;
+    need_ed = p.elem_cmp_imm != 0 && p.int_dup_sym >= 0 && p.int_drop_sym >= 0;
+    (b27, rm1) = bld_op(b26, IR[#sub], TY[#i64], bp_r, c1, 0, 0);
+    (b28, ai) = emit_read_elem(b27, p, p.pa, (af, al, ad), rm1, p.oob_a, (c0, c3), need_ed);
+    (b29, cur0) = if p.base_j0_is_i then (b28, bp_r) else bld_c64(b28, p.base_j0_const);
+    (b30, _) = bld_op(b29, IR[#store_i64], TY[#i64], bp_cur, cur0, 0, 0);
+    (b31, prev0) = bld_op(b30, IR[#load_i64], TY[#i64], bp_prev, 0, 0, 0);
+    cs = (c0, c1, c3, v_del, v_ins, v_eqc, v_neq);
+    (b32, _) = emit_2d_inner(b31, p, (bf, bl, bd), cs, (bp_prev, bp_cur, ai, prev0, cur0), need_ed);
+    b33 = if need_ed { bld_call(b32, IR[#call], p.int_drop_sym, [ai], IR_INT_RC_GUARD)[0] } else { b32 };
+    (b34, rn) = bld_op(b33, IR[#add], TY[#i64], bp_r, c1, 0, 0);
+    (b35, _) = bld_jmp(b34, blk_oh, [bp_r, bp_prev, bp_cur], [rn, bp_cur, bp_prev]);
+    b36 = patch_br(b35, br_out, blk_ob, b35.f.num_blocks);
+    (b37, joff) = bld_op(b36, IR[#shl], TY[#i64], p.pj, c3, 0, 0);
+    (b38, aadr) = bld_op(b37, IR[#add], TY[#i64], bp_prev, joff, 0, 0);
+    (b39, ans) = bld_op(b38, IR[#load_i64], TY[#i64], aadr, 0, 0, 0);
+    (b40, _) = bld_call(b39, IR[#call], p.rc_drop_sym, [row0_own], 0);
+    (b41, _) = bld_call(b40, IR[#call], p.rc_drop_sym, [row1_own], 0);
+    bld_ret(emit_drop_params(b41, p, p.drop_i, p.drop_j), ans).f
+}

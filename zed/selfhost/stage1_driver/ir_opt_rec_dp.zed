@@ -1,0 +1,488 @@
+//! Fail-closed Low-ZIR recursive-to-DP wavefront optimization pass (`PortCaps = []`).
+//!
+//! - `O(1)` skip for `@cryptosafe` functions or functions with `< 2` direct `IR[#call]` self-calls.
+//! - Converts 1D unit-lag `(n - 1, n - 2)` recurrences (`fib` / `stairs`) into a 2-register iterative loop.
+//! - Converts 2D unit-lag `(i - 1, j), (i, j - 1), (i - 1, j - 1)` recurrences (`lev_rec` edit-distance
+//!   family) into an `O(m*n)` two-row (`Ring2`) iterative Low-ZIR loop with Perceus row-buffer cleanup.
+//! - Fails closed (returns original [IrFunc] verbatim) on any effectful, non-matching, or invalid-IR case.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_is_rt_op};
+import ir_validate.{ir_build_block_map, ir_validate};
+import stage1_driver.ir_opt_rec_dp_emit.{
+    REC_DP_GET_NONE,
+    RecDp1dPlan,
+    RecDp2dPlan,
+    emit_rec_dp_1d,
+    emit_rec_dp_2d,
+};
+import stage1_driver.ir_opt_rec_dp_match.{
+    REC_DP_MAX_COST,
+    rec_dp_choose_row_alloc,
+    rec_dp_classify_2d_params,
+    rec_dp_eval_cc,
+    rec_dp_ext_name,
+    rec_dp_ext_sym,
+    rec_dp_has_param_drop,
+    rec_dp_is_c64,
+    rec_dp_match_2d_arr_pair,
+    rec_dp_match_3leaves,
+    rec_dp_match_eq_cost,
+    rec_dp_match_minmax3,
+    rec_dp_match_param_cmp_k,
+    rec_dp_match_sub_k,
+    rec_dp_trace_blk_ret,
+};
+import stage1_driver.lower_frames.{ExtPool};
+
+/// Summary counters returned by [optimize_rec_dp_fn] and [optimize_rec_dp_workspace].
+struct RecDpStats { fns_converted_1d: int, fns_converted_2d: int, fns_skipped_cryptosafe: int }
+
+local mk_st(c1: int, c2: int, cs: int) -> RecDpStats = RecDpStats(
+    fns_converted_1d: c1,
+    fns_converted_2d: c2,
+    fns_skipped_cryptosafe: cs,
+);
+
+/// Returns a zeroed [RecDpStats] record.
+rec_dp_stats_zero() -> RecDpStats = mk_st(0, 0, 0);
+
+local is_allowed_ext(nm: Utf8String, np: int) -> bool = nm == "s1_arr_get_checked"
+    || nm == "s1_arr_get"
+    || nm == "s1_arr_get_unchecked"
+    || nm == "s1_arr_len"
+    || nm == "s1_rc_dup"
+    || nm == "s1_rc_drop"
+    || nm == "s1_int_dup"
+    || nm == "s1_int_drop"
+    || np == 1 && (nm == "s1_memo1_enter" || nm == "s1_memo1_get_exit" || nm == "s1_memo1_store_exit");
+
+/// Fast single-pass scan collecting direct self-calls, verifying purity, zero backedges, and zero secrets.
+local scan_fn_pure(f: IrFunc, self_sym: int, exts: ExtPool, fc: int) -> (bool, int, [int]) {
+    if f.cryptosafe || self_sym < 0 || f.num_blocks < 3 || f.ops.len < 8 {
+        return (false, 0, []);
+    };
+    b0_len = gi(f.block_len, 0, 0);
+    np = loop k {
+        initial .c = 0;
+        while k < b0_len && gi(f.ops, k, -1) == IR[#param];
+        c' = c + 1;
+    }.c;
+    if np != 1 && np != 4 {
+        return (false, 0, []);
+    };
+    sc = loop b {
+        initial .ok = true;
+        initial .calls: [int] = [];
+        while b < f.num_blocks && ok;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        r = loop k {
+            initial .bok = true;
+            initial .cs = calls;
+            while k < bl && bok;
+            i = bs + k;
+            (op, u0, u1, u2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+            bad_op = gi(f.secret, i, 0) != 0
+                || gi(f.types, i, -1) == TY[#f64]
+                || ir_is_rt_op(op)
+                || op == IR[#store_i64]
+                || op == IR[#store_f64]
+                || op == IR[#wipe]
+                || op == IR[#tail_call]
+                || op == IR[#tail_call_indirect]
+                || op == IR[#call_indirect]
+                || op == IR[#ret_word]
+                || op == IR[#jmp] && u0 <= b
+                || op == IR[#br_if] && (u1 <= b || u2 <= b);
+            if bad_op {
+                bok' = false;
+            } else if op == IR[#call] && u0 == self_sym && gi(f.imm, i, 0) == 0 {
+                if u2 != np || cs.len >= 3 {
+                    bok' = false;
+                } else {
+                    cs*.push(i);
+                };
+            } else if ir_is_call(op) {
+                bok' = is_allowed_ext(rec_dp_ext_name(exts, fc, u0), np);
+            };
+        };
+        (ok', calls') = (r.bok, r.cs);
+    };
+    if !sc.ok || sc.calls.len < 2 { (false, 0, []) } else { (true, np, sc.calls) }
+}
+
+local append_tail_blks(base: [int], extra: [int]) -> [int] = loop j {
+    initial .xs = base;
+    while j + 1 < extra.len;
+    xs*.push(gi(extra, j + 1, -1));
+}.xs;
+
+local skip_memo1_entry(f: IrFunc, exts: ExtPool, fc: int) -> int {
+    ti = gi(f.block_start, 0, 0) + gi(f.block_len, 0, 0) - 1;
+    if gi(f.ops, ti, -1) != IR[#br_if] { 0 } else {
+        cv = gi(f.a0, ti, -1);
+        is_m = cv >= 0
+            && gi(f.ops, cv, -1) == IR[#call]
+            && rec_dp_ext_name(exts, fc, gi(f.a0, cv, -1)) == "s1_memo1_enter"
+            && gi(f.a2, cv, 0) == 2
+            && gi(f.call_args, gi(f.a1, cv, 0) + 1, -1) == 0;
+        if is_m then gi(f.a2, ti, 0) else 0
+    }
+}
+
+local unwrap_memo1_ret(f: IrFunc, exts: ExtPool, fc: int, rv: int) -> int {
+    ok = rv >= 0
+        && gi(f.ops, rv, -1) == IR[#call]
+        && rec_dp_ext_name(exts, fc, gi(f.a0, rv, -1)) == "s1_memo1_store_exit"
+        && gi(f.a2, rv, 0) == 3;
+    if ok then gi(f.call_args, gi(f.a1, rv, 0) + 2, -1) else rv
+}
+
+local eval_1d_path(f: IrFunc, sb: int, rb: int, exts: ExtPool, fc: int, nv: int) -> (bool, bool, int, [int]) {
+    st = loop step {
+        initial .b = sb;
+        initial .blks: [int] = [];
+        initial .hit_rec = false;
+        initial .ok = true;
+        initial .done = false;
+        initial .rv = -1;
+        while step < 12 && ok && !done;
+        if b == rb {
+            (hit_rec', done') = (true, true);
+        } else {
+            b_next = blks.push(b);
+            ti = gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1;
+            top = gi(f.ops, ti, -1);
+            if top == IR[#br_if] {
+                (cm_ok, cc, k) = rec_dp_match_param_cmp_k(f, gi(f.a0, ti, -1), 0);
+                if !cm_ok || k < -1 || k > 2 {
+                    (ok', blks') = (false, b_next);
+                } else {
+                    nb = if rec_dp_eval_cc(nv, cc, k) then gi(f.a1, ti, -1) else gi(f.a2, ti, -1);
+                    (b', blks') = (nb, b_next);
+                };
+            } else if top == IR[#jmp] && gi(f.a2, ti, 0) == 0 && gi(f.a0, ti, -1) <= rb {
+                (b', blks') = (gi(f.a0, ti, -1), b_next);
+            } else if top == IR[#jmp] || top == IR[#ret] {
+                (rok, rv0, rblks) = rec_dp_trace_blk_ret(f, b);
+                if !rok {
+                    (ok', blks') = (false, b_next);
+                } else {
+                    (rv', done', blks') = (
+                        unwrap_memo1_ret(f, exts, fc, rv0),
+                        true,
+                        append_tail_blks(b_next, rblks),
+                    );
+                };
+            } else {
+                (ok', blks') = (false, b_next);
+            };
+        };
+    };
+    (st.ok && st.done, st.hit_rec, st.rv, st.blks)
+}
+
+local eval_1d_base_val(f: IrFunc, rv: int, n_val: int) -> (bool, bool, int) {
+    (kc, cv) = rec_dp_is_c64(f, rv);
+    if rv == 0 { (true, true, n_val) } else if kc { (true, false, cv) } else { (false, false, 0) }
+}
+
+local match_1d_combine(f: IrFunc, rret: int, c0: int, c1: int) -> (bool, int, int) {
+    op = gi(f.ops, rret, -1);
+    (x0, x1, im) = (gi(f.a0, rret, -1), gi(f.a1, rret, -1), gi(f.imm, rret, 0));
+    if op == IR[#add] && (x0 == c0 && x1 == c1 || x0 == c1 && x1 == c0) { (true, 0, im) } else {
+        (k0, kv0) = rec_dp_is_c64(f, x0);
+        (k1, kv1) = rec_dp_is_c64(f, x1);
+        sub_v = if op == IR[#add] && k1 then x0 else if op == IR[#add] && k0 then x1 else if op == IR[#sub]
+            && k1 then x0 else -1;
+        b_k = if op == IR[#add] && k1 then kv1 else if op == IR[#add] && k0 then kv0 else if op == IR[#sub]
+            && k1 then 0 - kv1 else 0;
+        lim = REC_DP_MAX_COST;
+        if sub_v >= 0 && gi(f.ops, sub_v, -1) == IR[#add] && b_k >= 0 - lim && b_k <= lim {
+            (s0, s1) = (gi(f.a0, sub_v, -1), gi(f.a1, sub_v, -1));
+            ok2 = s0 == c0 && s1 == c1 || s0 == c1 && s1 == c0;
+            (ok2, b_k, if im != 0 then im else gi(f.imm, sub_v, 0))
+        } else { (false, 0, 0) }
+    }
+}
+
+local match_1d_plan(f: IrFunc, calls: [int], exts: ExtPool, fc: int, vb: [int]) -> RecDp1dPlan | #none {
+    (c0, c1) = (gi(calls, 0, -1), gi(calls, 1, -1));
+    (a0, a1) = (gi(f.call_args, gi(f.a1, c0, 0), -1), gi(f.call_args, gi(f.a1, c1, 0), -1));
+    m01 = rec_dp_match_sub_k(f, a0, 0, 1) && rec_dp_match_sub_k(f, a1, 0, 2);
+    m10 = rec_dp_match_sub_k(f, a1, 0, 1) && rec_dp_match_sub_k(f, a0, 0, 2);
+    rec_blk = gi(vb, c0, -1);
+    if !(m01 || m10) || rec_blk <= 0 || gi(vb, c1, -1) != rec_blk {
+        return #none;
+    };
+    (rok, rret0, _) = rec_dp_trace_blk_ret(f, rec_blk);
+    rret = if rok then unwrap_memo1_ret(f, exts, fc, rret0) else -1;
+    (ok_add, bias, add_imm) = if rok && rret >= 0 then match_1d_combine(f, rret, c0, c1) else (false, 0, 0);
+    if !ok_add {
+        return #none;
+    };
+    ent = skip_memo1_entry(f, exts, fc);
+    (o_neg, h_neg, rv_neg, _) = eval_1d_path(f, ent, rec_blk, exts, fc, -1);
+    (o_0, h_0, rv_0, bl_0) = eval_1d_path(f, ent, rec_blk, exts, fc, 0);
+    (o_1, h_1, rv_1, bl_1) = eval_1d_path(f, ent, rec_blk, exts, fc, 1);
+    (o_2, h_2, _, _) = eval_1d_path(f, ent, rec_blk, exts, fc, 2);
+    (o_hi, h_hi, _, _) = eval_1d_path(f, ent, rec_blk, exts, fc, 100);
+    if !o_0 || h_0 || !o_1 || h_1 || !o_2 || !h_2 || !o_hi || !h_hi {
+        return #none;
+    };
+    (b0_ok, b0_isn, v0) = eval_1d_base_val(f, rv_0, 0);
+    (b1_ok, b1_isn, v1) = eval_1d_base_val(f, rv_1, 1);
+    neg_ok = !o_neg || h_neg || b0_isn && rv_neg == 0 || !b0_isn && eval_1d_base_val(f, rv_neg, -1)[2] == v0;
+    int_drp = rec_dp_ext_sym(exts, fc, "s1_int_drop");
+    if !b0_ok || !b1_ok || !neg_ok || add_imm != 0 && int_drp < 0 {
+        return #none;
+    };
+    bmode = if b0_isn && b1_isn { 0 } else if !b0_isn && !b1_isn && v0 == v1 { 1 } else { 2 };
+    drop_n = rec_dp_has_param_drop(f, bl_0, exts, fc, 0, "s1_int_drop")
+        || rec_dp_has_param_drop(f, bl_1, exts, fc, 0, "s1_int_drop");
+    RecDp1dPlan(
+        base_mode: bmode,
+        base0: v0,
+        base1: v1,
+        bias:,
+        add_imm:,
+        int_drop_sym: int_drp,
+        drop_n_on_ret: drop_n && bmode != 0,
+    )
+}
+
+local step_2d_guard(f: IrFunc, pi: int, pj: int, ti: int, iv: int, jv: int) -> int {
+    cv = gi(f.a0, ti, -1);
+    (oi, cci, ki) = rec_dp_match_param_cmp_k(f, cv, pi);
+    (oj, ccj, kj) = if !oi then rec_dp_match_param_cmp_k(f, cv, pj) else (false, -1, 0);
+    if oi && ki == 0 { if rec_dp_eval_cc(iv, cci, 0) then gi(f.a1, ti, -1) else gi(f.a2, ti, -1) } else if oj
+        && kj == 0 { if rec_dp_eval_cc(jv, ccj, 0) then gi(f.a1, ti, -1) else gi(f.a2, ti, -1) } else { -1 }
+}
+
+local eval_2d_guards(f: IrFunc, pi: int, pj: int, bb: int, iv: int, jv: int) -> (bool, bool, int, [int]) {
+    st = loop step {
+        initial .b = 0;
+        initial .blks: [int] = [];
+        initial .hit_body = false;
+        initial .ok = true;
+        initial .done = false;
+        initial .rv = -1;
+        while step < 8 && ok && !done;
+        if b == bb {
+            (hit_body', done') = (true, true);
+        } else {
+            b_next = blks.push(b);
+            ti = gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1;
+            top = gi(f.ops, ti, -1);
+            if top == IR[#br_if] {
+                nb = step_2d_guard(f, pi, pj, ti, iv, jv);
+                if nb >= 0 {
+                    (b', blks') = (nb, b_next);
+                } else {
+                    (ok', blks') = (false, b_next);
+                };
+            } else if top == IR[#jmp] && gi(f.a2, ti, 0) == 0 && gi(f.a0, ti, -1) <= bb {
+                (b', blks') = (gi(f.a0, ti, -1), b_next);
+            } else if top == IR[#jmp] || top == IR[#ret] {
+                (rok, rv0, rblks) = rec_dp_trace_blk_ret(f, b);
+                if !rok {
+                    (ok', blks') = (false, b_next);
+                } else {
+                    (rv', done', blks') = (rv0, true, append_tail_blks(b_next, rblks));
+                };
+            } else {
+                (ok', blks') = (false, b_next);
+            };
+        };
+    };
+    (st.ok && st.done, st.hit_body, st.rv, st.blks)
+}
+
+local find_body_entry(f: IrFunc, pi: int, pj: int) -> int = loop step {
+    initial .b = 0;
+    initial .done = false;
+    initial .res = -1;
+    while step < 8 && !done;
+    ti = gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1;
+    top = gi(f.ops, ti, -1);
+    nb = if top == IR[#br_if] then step_2d_guard(f, pi, pj, ti, 5, 5) else -1;
+    if nb >= 0 {
+        b' = nb;
+    } else if top == IR[#jmp] && gi(f.a2, ti, 0) == 0 {
+        b' = gi(f.a0, ti, -1);
+    } else {
+        (res', done') = (b, true);
+    };
+}.res;
+
+local finish_2d_plan(
+    f: IrFunc,
+    exts: ExtPool,
+    fc: int,
+    ps: (int, int, int, int),
+    body_ent: int,
+    costs: (int, int, int, int, bool, int),
+    rd: (int, int, int, int, int),
+    al: (int, int, int, int),
+) -> RecDp2dPlan | #none {
+    (pa, pb, pi, pj) = ps;
+    (del_c, ins_c, eq_c, neq_c, is_min, ec_imm) = costs;
+    (oob_a, oob_b, oob_tag, gkind, gsym) = rd;
+    (ak, asym, apsym, rcdrop) = al;
+    (o_i0, h_i0, rv_i0, bl_i0) = eval_2d_guards(f, pi, pj, body_ent, 0, 5);
+    (o_j0, h_j0, rv_j0, bl_j0) = eval_2d_guards(f, pi, pj, body_ent, 5, 0);
+    (o_00, h_00, rv_00, _) = eval_2d_guards(f, pi, pj, body_ent, 0, 0);
+    (o_pp, h_pp, _, _) = eval_2d_guards(f, pi, pj, body_ent, 5, 5);
+    (ki0, ci0) = rec_dp_is_c64(f, rv_i0);
+    (kj0, cj0) = rec_dp_is_c64(f, rv_j0);
+    (i0_j, j0_i) = (rv_i0 == pj, rv_j0 == pi);
+    ok_g = o_i0 && !h_i0 && o_j0 && !h_j0 && o_00 && !h_00 && o_pp && h_pp && (i0_j || ki0) && (j0_i || kj0);
+    (k00, c00) = rec_dp_is_c64(f, rv_00);
+    ok_00 = rv_00 == pj || rv_00 == pi || k00 && c00 == (if i0_j then 0 else ci0);
+    da0 = rec_dp_has_param_drop(f, bl_i0, exts, fc, pa, "s1_rc_drop");
+    da1 = rec_dp_has_param_drop(f, bl_j0, exts, fc, pa, "s1_rc_drop");
+    db0 = rec_dp_has_param_drop(f, bl_i0, exts, fc, pb, "s1_rc_drop");
+    db1 = rec_dp_has_param_drop(f, bl_j0, exts, fc, pb, "s1_rc_drop");
+    if !ok_g || !ok_00 || da0 != da1 || db0 != db1 { #none } else {
+        RecDp2dPlan(
+            np: 4,
+            pa:,
+            pb:,
+            pi:,
+            pj:,
+            base_i0_is_j: i0_j,
+            base_i0_const: if i0_j then 0 else ci0,
+            base_j0_is_i: j0_i,
+            base_j0_const: if j0_i then 0 else cj0,
+            del_cost: del_c,
+            ins_cost: ins_c,
+            eq_cost: eq_c,
+            neq_cost: neq_c,
+            is_min:,
+            oob_a:,
+            oob_b:,
+            oob_tag:,
+            elem_cmp_imm: ec_imm,
+            drop_a: da0,
+            drop_b: db0,
+            drop_i: rec_dp_has_param_drop(f, bl_i0, exts, fc, pi, "s1_int_drop"),
+            drop_j: rec_dp_has_param_drop(f, bl_j0, exts, fc, pj, "s1_int_drop"),
+            alloc_kind: ak,
+            alloc_sym: asym,
+            arr_push_sym: apsym,
+            rc_drop_sym: rcdrop,
+            arr_get_kind: gkind,
+            arr_get_sym: gsym,
+            int_dup_sym: rec_dp_ext_sym(exts, fc, "s1_int_dup"),
+            int_drop_sym: rec_dp_ext_sym(exts, fc, "s1_int_drop"),
+        )
+    }
+}
+
+local match_2d_plan(f: IrFunc, calls: [int], exts: ExtPool, fc: int, vb: [int]) -> RecDp2dPlan | #none {
+    al = rec_dp_choose_row_alloc(exts, fc);
+    no8 = (false, -1, -1, -1, -1, -1, -1, -1);
+    (ok_p, pa0, pb0, pi, pj, c_up, c_lf, c_dg) = if al[0] != 0 then rec_dp_classify_2d_params(
+        f,
+        calls,
+    ) else no8;
+    (bu, bl, bd) = (gi(vb, c_up, -1), gi(vb, c_lf, -1), gi(vb, c_dg, -1));
+    rec_blk = if bu >= bl && bu >= bd then bu else if bl >= bd then bl else bd;
+    if !ok_p || bu <= 0 || bl <= 0 || bd <= 0 {
+        return #none;
+    };
+    (rok, rret, _) = rec_dp_trace_blk_ret(f, rec_blk);
+    (ok_m3, is_min, e0, e1, e2) = if rok && rret >= 0 then rec_dp_match_minmax3(f, vb, rret) else (
+        false,
+        true,
+        -1,
+        -1,
+        -1,
+    );
+    (ok_l, del_c, ins_c, sc_v) = if ok_m3 then rec_dp_match_3leaves(f, [e0, e1, e2], c_up, c_lf, c_dg) else (
+        false,
+        0,
+        0,
+        -1,
+    );
+    (ok_eq, x_a, x_b, eq_c, neq_c, ec_imm) = if ok_l then rec_dp_match_eq_cost(f, vb, sc_v) else (
+        false,
+        -1,
+        -1,
+        0,
+        0,
+        0,
+    );
+    (ok_r, pa, pb, oob_a, oob_b, oob_tag, gkind, gsym) = if ok_eq {
+        rec_dp_match_2d_arr_pair(f, vb, exts, fc, x_a, x_b, (pa0, pb0, pi, pj))
+    } else { (false, -1, -1, 0, 0, 0, REC_DP_GET_NONE, -1) };
+    body_ent = if ok_r then find_body_entry(f, pi, pj) else -1;
+    if !ok_r || body_ent <= 0 || body_ent > bu || body_ent > bl || body_ent > bd { #none } else {
+        finish_2d_plan(
+            f,
+            exts,
+            fc,
+            (pa, pb, pi, pj),
+            body_ent,
+            (del_c, ins_c, eq_c, neq_c, is_min, ec_imm),
+            (oob_a, oob_b, oob_tag, gkind, gsym),
+            al,
+        )
+    }
+}
+
+/// Runs the fail-closed 1D/2D recursive-to-DP wavefront pass on one [IrFunc].
+optimize_rec_dp_fn(f: IrFunc, self_sym: int, exts: ExtPool, fn_cnt: int) -> (IrFunc, RecDpStats) {
+    if f.cryptosafe { (f, mk_st(0, 0, 1)) } else {
+        (ok, np, calls) = scan_fn_pure(f, self_sym, exts, fn_cnt);
+        if !ok { (f, rec_dp_stats_zero()) } else {
+            match ir_build_block_map(f) {
+                #invalidIr -> (f, rec_dp_stats_zero()),
+                vb -> if np == 1 && calls.len == 2 {
+                    match match_1d_plan(f, calls, exts, fn_cnt, vb) {
+                        #none -> (f, rec_dp_stats_zero()),
+                        pl -> {
+                            cand = emit_rec_dp_1d(f, pl);
+                            if ir_validate(cand) is [int] then (cand, mk_st(1, 0, 0)) else (
+                                f,
+                                rec_dp_stats_zero(),
+                            )
+                        },
+                    }
+                } else if np == 4 && calls.len == 3 {
+                    match match_2d_plan(f, calls, exts, fn_cnt, vb) {
+                        #none -> (f, rec_dp_stats_zero()),
+                        pl -> {
+                            cand = emit_rec_dp_2d(f, pl);
+                            if ir_validate(cand) is [int] then (cand, mk_st(0, 1, 0)) else (
+                                f,
+                                rec_dp_stats_zero(),
+                            )
+                        },
+                    }
+                } else { (f, rec_dp_stats_zero()) },
+            }
+        }
+    }
+}
+
+/// Runs [optimize_rec_dp_fn] across every [IrFunc] in [irs] (`self_sym = i`).
+optimize_rec_dp_workspace(irs: [IrFunc], exts: ExtPool) -> ([IrFunc], RecDpStats) {
+    r = loop i {
+        initial .out: [IrFunc] = [];
+        initial .st = rec_dp_stats_zero();
+        while i < irs.len;
+        (f1, s1) = optimize_rec_dp_fn(irs[i], i, exts, irs.len);
+        (out', st') = (
+            out.push(f1),
+            mk_st(
+                st.fns_converted_1d + s1.fns_converted_1d,
+                st.fns_converted_2d + s1.fns_converted_2d,
+                st.fns_skipped_cryptosafe + s1.fns_skipped_cryptosafe,
+            ),
+        );
+    };
+    (r.out, r.st)
+}
