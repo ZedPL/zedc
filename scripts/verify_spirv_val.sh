@@ -83,23 +83,42 @@ for entry in "${SUITES[@]}"; do
     echo "=== [$name] compiling $zfile ($count modules) ==="
     "$ZED_COMPILER" emit-obj "$ROOT_DIR/$zfile" "$TMPD/${name}.o"
 
+    resolve_sym() {
+        local obj="$1" base="$2"
+        local syms
+        syms="$(nm -g --defined-only "$obj" | awk '{print $3}')"
+        if printf '%s\n' "$syms" | grep -Fxq "zed\$entry\$${base}"; then
+            printf 'zed$entry$%s' "$base"
+        elif printf '%s\n' "$syms" | grep -Fxq "${base}"; then
+            printf '%s' "$base"
+        elif printf '%s\n' "$syms" | grep -Fxq "zed_${base}"; then
+            printf 'zed_%s' "$base"
+        else
+            echo "ERROR: symbol $base not found in $obj" >&2
+            return 1
+        fi
+    }
+    exp_sym="$(resolve_sym "$TMPD/${name}.o" "$exp_fn")"
+    len_sym="$(resolve_sym "$TMPD/${name}.o" "$len_fn")"
+    get_sym="$(resolve_sym "$TMPD/${name}.o" "$get_fn")"
+
     cat > "$TMPD/${name}_driver.c" << EOF
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 extern void s1_init_argv(int argc, char **argv);
-extern int64_t zed_${exp_fn}(int64_t idx);
-extern int64_t zed_${len_fn}(int64_t vec);
-extern int64_t zed_${get_fn}(int64_t vec, int64_t i);
+extern int64_t drv_exp(int64_t idx) __asm__("${exp_sym}");
+extern int64_t drv_len(int64_t vec) __asm__("${len_sym}");
+extern int64_t drv_get(int64_t vec, int64_t i) __asm__("${get_sym}");
 
 int main(int argc, char **argv) {
     s1_init_argv(argc, argv);
     if (argc < 2) return 2;
     const char *outdir = argv[1];
     for (int64_t k = 0; k < ${count}; k++) {
-        int64_t vec = zed_${exp_fn}(k);
-        int64_t n = zed_${len_fn}(vec);
+        int64_t vec = drv_exp(k);
+        int64_t n = drv_len(vec);
         if (n < 5) {
             fprintf(stderr, "ERROR: ${name}[%lld] exported empty/short SPIR-V (%lld words)\n",
                     (long long)k, (long long)n);
@@ -110,7 +129,7 @@ int main(int argc, char **argv) {
         FILE *fp = fopen(path, "wb");
         if (!fp) { perror("fopen"); return 1; }
         for (int64_t i = 0; i < n; i++) {
-            uint32_t w = (uint32_t)zed_${get_fn}(vec, i);
+            uint32_t w = (uint32_t)drv_get(vec, i);
             uint8_t le[4] = {
                 (uint8_t)(w & 0xFFu),
                 (uint8_t)((w >> 8) & 0xFFu),
