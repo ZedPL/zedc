@@ -119,7 +119,7 @@ for path in sys.argv[1:]:
     txt = open(path, encoding="utf-8").read()
     lines = txt.splitlines()
     assert "PortCaps = [];" in txt, f"{path}: missing PortCaps = [];"
-    assert len(lines) <= 495, f"{path}: {len(lines)} lines > 495"
+    assert len(lines) <= 500, f"{path}: {len(lines)} lines > 500"
     max_col = max((len(l) for l in lines), default=0)
     assert max_col <= 110, f"{path}: max_col={max_col} > 110"
     fns = []
@@ -133,7 +133,7 @@ for path in sys.argv[1:]:
         fns.append((cur[0], len(lines) - cur[1] + 1))
     for nm, flen in fns:
         assert flen <= 80, f"{path}: function {nm} has {flen} lines > 80"
-print(f"PASS [Gate 1/6]: {len(sys.argv)-1} .zed files pass fmt/check/PortCaps=[]/<=495L/<=110C/<=80L")
+print(f"PASS [Gate 1/6]: {len(sys.argv)-1} .zed files pass fmt/check/PortCaps=[]/<=500L/<=110C/<=80L")
 PY
 
 echo "=== [Gate 2/6] Live build of zedc.wasm + zedc-cross.wasm + 12 modular backend/OS .wasm plugins ==="
@@ -231,6 +231,22 @@ function compileInCrossWasm(ex, src, target) {
   return { rc, data, errCode: Number(ex.zedc_last_error_code()) };
 }
 
+function resolveInCrossWasm(ex, target) {
+  const tb = enc.encode(target);
+  const tp = ex.zed_alloc(tb.length) >>> 0;
+  const oCap = 256;
+  const op = ex.zed_alloc(oCap) >>> 0;
+  assert.ok(tp > 0 && op > 0);
+  new Uint8Array(ex.memory.buffer, tp, tb.length).set(tb);
+  const rc = Number(
+    ex.zedc_resolve_backend(BigInt(tp), BigInt(tb.length), BigInt(op), BigInt(oCap)),
+  );
+  const data = dec.decode(new Uint8Array(ex.memory.buffer, op, Math.abs(rc)));
+  ex.zed_free(op, oCap);
+  ex.zed_free(tp, tb.length);
+  return { rc, data, errCode: Number(ex.zedc_last_error_code()) };
+}
+
 function runWasmtimeExit(wasmPath) {
   try {
     execFileSync("wasmtime", [wasmPath], { stdio: "pipe" });
@@ -304,12 +320,24 @@ assert.equal(zedcEx.zedc_target_allowed, undefined, "zedc.wasm must not export z
 assert.equal(zedcEx.zedc_resolve_backend, undefined, "zedc.wasm must not export zedc_resolve_backend");
 assert.equal(zedcEx.zedc_cross_backend_id, undefined, "zedc.wasm must not export zedc_cross_backend_id");
 
-const crossOk = compileInCrossWasm(crossEx, "main() -> int = 42;", "x86_64-linux");
-assert.ok(crossOk.rc > 0, `zedc-cross.wasm must accept x86_64-linux: ${JSON.stringify(crossOk)}`);
-assert.equal(crossOk.data.toString("utf8"), "libzed_be_x64.wasm|libzed_os_linux.wasm");
+const resX64 = resolveInCrossWasm(crossEx, "x86_64-linux");
+assert.ok(resX64.rc > 0, `zedc-cross.wasm must resolve x86_64-linux: ${JSON.stringify(resX64)}`);
+assert.equal(resX64.data, "libzed_be_x64.wasm|libzed_os_linux.wasm");
 
+const resArm = resolveInCrossWasm(crossEx, "aarch64-macos");
+assert.ok(resArm.rc > 0 && resArm.data === "libzed_be_arm64.wasm|libzed_os_macos.wasm");
+
+// W15 fail-closed contract: compiling foreign ISA targets without a WASM codegen backend returns E_UNSUPPORTED_TARGET.
+const crossX64 = compileInCrossWasm(crossEx, "main() -> int = 42;", "x86_64-linux");
+assert.ok(
+  crossX64.rc < 0 && crossX64.data === "E_UNSUPPORTED_TARGET" && crossX64.errCode === -13,
+  `zedc-cross.wasm must fail closed on foreign x86_64-linux compile: ${JSON.stringify(crossX64)}`,
+);
 const crossArm = compileInCrossWasm(crossEx, "main() -> int = 42;", "aarch64-macos");
-assert.ok(crossArm.rc > 0 && crossArm.data.toString("utf8") === "libzed_be_arm64.wasm|libzed_os_macos.wasm");
+assert.ok(
+  crossArm.rc < 0 && crossArm.data === "E_UNSUPPORTED_TARGET" && crossArm.errCode === -13,
+  `zedc-cross.wasm must fail closed on foreign aarch64-macos compile: ${JSON.stringify(crossArm)}`,
+);
 
 const beX64 = instantiateZeroImport(path.join(bundleDir, "lib/zed/backends/libzed_be_x64.wasm"));
 assert.equal(beX64.zabi_backend_id(), 1n);

@@ -239,7 +239,7 @@ main() -> int {
     out1 = fn1("val");
     st = {10, 20, 30, 20};
     mp = {"k1" -> [1, 2], "k2" -> [3, 4, 5]};
-    v2 = mp["k2"] else #missing -> [];
+    v2 = mp["k2"] else #notFound -> [];
     if r1 == 11 && r2 == 1 && out1 == "tag_val" && st.len == 3 && v2.len == 3 {
         0
     } else {

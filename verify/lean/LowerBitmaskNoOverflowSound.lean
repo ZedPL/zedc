@@ -11,7 +11,9 @@
     - zed/selfhost/stage1_driver/ir_opt_bigint_elim_facts.zed (`BI_K[#safe]`, `BI_K[#i64m]`,
       `FullRange`, `in_safe_i62`, `eval_bitwise`, `eval_arith`)
     - zed/selfhost/stage1_driver/ir_opt_bigint_elim_rewrite.zed (`shl_i64_safe`,
-      `is_safe_mask_val`, `is_mod64_op`, `compute_mod64_safe`, `strip_and_mark_dead_ext`)
+      `strip_and_mark_dead_ext`)
+    - zed/selfhost/stage1_driver/ir_opt_bigint_elim_mod64.zed (`is_safe_mask_val`,
+      `is_mod64_op`, `bi_compute_mod64_safe`)
     - zed/selfhost/stage1_driver/rt_shim.c (`g_s1_bigint_active`, `s1_int_dup`,
       `s1_int_drop`, `s1_int_add_slow`, `s1_int_sub_slow`, `s1_int_mul_slow`,
       `s1_int_neg_slow`, `s1_int_bitand`, `s1_int_bitor`, `s1_int_bitxor`,
@@ -2474,10 +2476,10 @@ theorem lowerBlock_sound (prog : List Stmt) {H H' : BiHeap} {env env' : RegEnv} 
         rw [hLow]
         exact ih hG' hRestChk hExec
 
-/-! ### Modular Low-64-Bit Masked Chains (`compute_mod64_safe` Soundness) -/
+/-! ### Modular Low-64-Bit Masked Chains (`bi_compute_mod64_safe` Soundness) -/
 
 /-- Expression language of modular low-64-bit arithmetic & `0..63` shifts mirroring
-    `is_mod64_op` / `compute_mod64_safe` in `ir_opt_bigint_elim_rewrite.zed`. -/
+    `is_mod64_op` / `bi_compute_mod64_safe` in `ir_opt_bigint_elim_mod64.zed`. -/
 inductive Mod64Expr where
   | var (r : VReg)
   | const (c : Int)
@@ -2526,7 +2528,7 @@ theorem evalMod64Unchecked_mod64Eq (ρ : VReg → Int) (e : Mod64Expr) :
   | shl63 e1 s hs ih1 =>
     exact machShl_mod64_eq ih1 (by omega) (by omega)
 
-/-- Soundness of `compute_mod64_safe`: ANY unchecked 64-bit `Mod64Expr` chain (including
+/-- Soundness of `bi_compute_mod64_safe`: ANY unchecked 64-bit `Mod64Expr` chain (including
     `0xffffffff * 0xffffffff`, `x << 63`, or overflowing `add`/`sub`/`mul`) terminated by a
     non-negative bitmask `0 ≤ m ≤ I64_MAX` (`& 0xffffffff`, `& 63`, etc.) produces the **exact**
     same integer as arbitrary-precision BigInt evaluation followed by `& m`! -/

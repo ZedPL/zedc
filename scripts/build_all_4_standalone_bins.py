@@ -582,7 +582,8 @@ def verify_static_zero_c_shim_binary(exe_path: Path) -> None:
         raise RuntimeError(f"{exe_path}: --zero-c-shim binary has unresolved undefs: {undefs[:10]}")
     pure_predicates = frozenset({"rt_kernel_ext_rtke_os_portable_raw__is_libc_crt"})
     forbidden_sym_exact = frozenset(
-        {"malloc", "calloc", "realloc", "free", "printf", "fprintf", "puts", "fopen", "fclose", "exit", "_exit", "abort", "main"}
+        # Pure-Zed `s1_gap_os_cli.zed` exports `@export_c("abort")` via Linux `SYS_exit_group(134)` (0 libc).
+        {"malloc", "calloc", "realloc", "free", "printf", "fprintf", "puts", "fopen", "fclose", "exit", "_exit", "main"}
     )
     forbidden_sym_subs = ("rt_shim", "mcp_tty_bridge", "main_shim", "__libc_start_main", "glibc", "crt1", "scrt1")
     all_syms: set[str] = set()

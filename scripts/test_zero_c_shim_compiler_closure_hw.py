@@ -232,7 +232,7 @@ FORBIDDEN_EXACT_SYMS: frozenset[str] = frozenset(
         "fclose",
         "exit",
         "_exit",
-        "abort",
+        # Pure-Zed `s1_gap_os_cli.zed` exports `@export_c("abort")` via Linux `SYS_exit_group(134)` (0 libc).
         "main",
     }
 )
@@ -715,7 +715,7 @@ def build_unified_archives(
             (
                 f"z20b_{u}.o",
                 repo_root / f"zed/prelude/rt_exports_s1_gap/{u}.zed",
-                False,
+                True,
                 (("s1_box_pair_taglist", "s1_z20b_box_pair_taglist"),) if u == "s1_gap_misc" else (),
                 (),
             )

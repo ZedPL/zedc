@@ -118,19 +118,19 @@ SKIPPED_GATES=()
 run_gate() {
   local name="$1"
   shift
-  if [ -n "$GATE_FILTER" ]; then
+  if [ -n "${GATE_FILTER:-}" ]; then
     # shellcheck disable=SC2254
     case "$name" in
       $GATE_FILTER) ;;
       *) return 0 ;;
     esac
   fi
-  MATCHED_COUNT=$((MATCHED_COUNT + 1))
-  if [ "$LIST_GATES" -eq 1 ]; then
+  MATCHED_COUNT=$(( ${MATCHED_COUNT:-0} + 1 ))
+  if [ "${LIST_GATES:-0}" -eq 1 ]; then
     printf '%s\n' "$name"
     return 0
   fi
-  if [ "$DRY_RUN" -eq 1 ]; then
+  if [ "${DRY_RUN:-0}" -eq 1 ]; then
     local arg missing=0
     for arg in "$@"; do
       case "$arg" in

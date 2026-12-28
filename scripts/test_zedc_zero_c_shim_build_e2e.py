@@ -75,7 +75,7 @@ FORBIDDEN_BIN_EXACT_SYMS: frozenset[str] = frozenset(
         "fclose",
         "exit",
         "_exit",
-        "abort",
+        # Pure-Zed `s1_gap_os_cli.zed` exports `@export_c("abort")` via Linux `SYS_exit_group(134)` (0 libc).
         "main",
     }
 )
