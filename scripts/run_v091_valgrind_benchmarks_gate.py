@@ -113,12 +113,15 @@ HEAP_RE = re.compile(r"total heap usage:\s+([0-9,]+)\s+allocs,\s+([0-9,]+)\s+fre
 class BenchSpec:
     bench_id: str; domain: str; source_kind: str; rel_path: str
     args: tuple[str, ...] = (); env: tuple[tuple[str, str], ...] = ()
-    smoke: bool = False; modes: tuple[str, ...] = ("legacy", "pure"); needs_libzed: bool = False
+    smoke: bool = False; modes: tuple[str, ...] = ("legacy", "pure")
+    needs_libzed: bool = False; req_stdout: bool = True
 
 
 _T2 = (("ZED_THREADS", "2"), ("ZED_RT_WORKERS", "2"))
 _T4 = (("ZED_THREADS", "4"), ("ZED_RT_WORKERS", "4"))
 _E, _I, _B, _C = "external", "impl", "benchmarks/", "c_vs_zed/"
+_M, _F = _B + "multicore_scaling_16c/zed/", "../zed/tests/v091_fuzz_suites/"
+_LP = ("legacy", "pure")
 _RAW_BATTERY: tuple[tuple[Any, ...], ...] = (
     ("inline_nested_5level_cow", "nested_coll", "inline", "", (), (), True),
     ("bimap_and_queries", "nested_coll", _E, _B + "bimap_and_queries/zed/bimap_and_queries.zed", ("--test",)),
@@ -126,6 +129,9 @@ _RAW_BATTERY: tuple[tuple[Any, ...], ...] = (
     ("bigint_exact_math", "numeric_math", _E, _B + "bigint_exact_math/zed/main.zed", ("120",), (), True),
     ("exact_bigint_rat", "numeric_math", _E, _B + "lang_suite/exact_bigint_rat/exact_bigint_rat.zed", ("1",)),
     ("hurwitz_quat_rotate", "numeric_math", _E, _B + "hurwitz_quat_rotate/zed/main.zed", ("2000",)),
+    ("hurwitz_ad_grad", "numeric_math", _E, _B + "lang_suite/hurwitz_ad_grad/hurwitz_ad_grad.zed", ("1",)),
+    ("sedenion_zero_divisor_rc", "numeric_math", _I,
+     _F + "w184_06_perceus_sedenion_zero_divisor_rc_rtg_tests.zed", (), (), False, _LP, False, False),
     ("subbyte_int_pack", "numeric_math", _E, _B + "subbyte_int_pack/zed/main.zed", ("1024",)),
     ("fft_lu", "numeric_math", _I, _C + "algorithms/fft_lu.zed", ("1",)),
     ("linalg_dense_matmul", "numeric_math", _E, _B + "linalg_dense_matmul/zed/main.zed", ("24",)),
@@ -139,18 +145,19 @@ _RAW_BATTERY: tuple[tuple[Any, ...], ...] = (
     ("ecs_4_pillars", "ecs_nbody_sql", _I, _C + "ecs_min_aws_4_pillars/ecs_min_aws_4_pillars.zed"),
     ("nbody", "ecs_nbody_sql", _I, _C + "nbody/nbody.zed", ("1",)),
     ("zedqlite_vs_sqlite", "ecs_nbody_sql", _E, _B + "zedqlite_vs_sqlite/zed/main.zed",
-     ("--correctness",), (), False, ("legacy", "pure"), True),
+     ("--correctness",), (), False, _LP, True),
     ("par_worksteal_2t", "parallel_mt", _E, _B + "parallel_worksteal_reduce/zed/main.zed",
      ("4000",), _T2, True),
-    ("par_mergesort_4t", "parallel_mt", _E, _B + "multicore_scaling_16c/zed/par_mergesort.zed",
-     ("--test",), _T4),
+    ("par_mergesort_4t", "parallel_mt", _E, _M + "par_mergesort.zed", ("--test",), _T4),
+    ("par_dijkstra_4t", "parallel_mt", _E, _M + "par_dijkstra.zed", ("--test",), _T4),
+    ("par_mapreduce_hash_4t", "parallel_mt", _E, _M + "par_mapreduce_hash.zed", ("--test",), _T4),
     ("binary_trees_pthreads_2t", "parallel_mt", _I, _C + "binary_trees/binary_trees.zed",
      ("1",), _T2, False, ("legacy",)),
 )
 
 
 def build_benchmark_battery() -> tuple[BenchSpec, ...]:
-    """Return 22 curated diverse complex benchmarks across both repos + inline 5-level workload."""
+    """Return 26 curated diverse complex benchmarks across both repos + inline 5-level workload."""
     return tuple(BenchSpec(*row) for row in _RAW_BATTERY)
 
 
@@ -356,7 +363,7 @@ def run_bench_case(
             vg_bin, [str(exe), *spec.args], bdir / f"{spec.bench_id}.{mode}.vg", dict(spec.env), timeout
         )
         vg = r["valgrind"]
-        passed = r["rc"] == 0 and r["stdout_bytes"] > 0 and vg["clean"]
+        passed = r["rc"] == 0 and (not spec.req_stdout or r["stdout_bytes"] > 0) and vg["clean"]
         err_m = "" if passed else (
             f"rc={r['rc']} vg_err={vg['error_count']} lost={_vg_lost_bytes(vg)}B "
             f"outB={r['stdout_bytes']} stderr={r['stderr_preview']}"
@@ -435,19 +442,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     work_dir = Path(tempfile.mkdtemp(prefix="zed_v091_vg_"))
     try:
         shims = compile_legacy_shims(cc_bin, work_dir) if "legacy" in modes else None
-        pure_rt = (
-            resolve_pure_rt(args.pure_archive, args.start_obj, compiler, work_dir)
-            if "pure" in modes else None
-        )
+        pure_rt = (resolve_pure_rt(args.pure_archive, args.start_obj, compiler, work_dir)
+                   if "pure" in modes else None)
         nc = run_negative_control(vg_bin, cc_bin, work_dir, args.timeout)
         print(f"[agy62x] neg_ctrl={'PASS' if nc['passed'] else 'FAIL'} "
               f"(rc={nc['rc']} err={nc['error_count']} lost={nc['definitely_lost_bytes']}B)", flush=True)
         results: list[dict[str, Any]] = []
         for spec in battery:
-            for row in run_bench_case(
-                spec, modes, compiler, vg_bin, cc_bin, ld_bin, shims, pure_rt,
-                impl_root, ext_root, libzed_root, work_dir, args.timeout,
-            ):
+            for row in run_bench_case(spec, modes, compiler, vg_bin, cc_bin, ld_bin, shims, pure_rt,
+                                      impl_root, ext_root, libzed_root, work_dir, args.timeout):
                 results.append(row)
                 vg = row.get("valgrind", {})
                 st = "SKIP" if row.get("skipped") else ("PASS" if row["passed"] else "FAIL")
@@ -480,14 +483,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "runs_failed": sum(1 for r in active if not r["passed"]),
                 "total_vg_errors": sum(max(0, r.get("valgrind", {}).get("error_count", 0)) for r in active),
                 "total_leaked_bytes": sum(_vg_lost_bytes(r.get("valgrind", {})) for r in active),
-            },
-            "results": results,
+            }, "results": results,
         }
         for out_arg, text in ((args.report_json, json.dumps(report, indent=2) + "\n"),
                               (args.report_md, render_markdown(report))):
             if out_arg:
-                Path(out_arg).parent.mkdir(parents=True, exist_ok=True)
-                Path(out_arg).write_text(text, encoding="utf-8")
+                p_out = Path(out_arg); p_out.parent.mkdir(parents=True, exist_ok=True)
+                p_out.write_text(text, encoding="utf-8")
         return 0 if gate_ok else 1
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
