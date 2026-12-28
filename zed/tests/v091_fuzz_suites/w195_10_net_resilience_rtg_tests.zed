@@ -1,0 +1,480 @@
+//! Pre-`v0.9.1` strict native RTG test & stress suite (`w195_10`, `PortCaps = []`).
+//! - Token-bucket rate limiter (milli-token fixed-point refill, burst cap, exact `retry_after_ms`,
+//!   backward-clock monotonicity, saturation, long-run conservation, CoW snapshot isolation).
+//! - Exponential-backoff jitter (`#none`, `#full`, `#equal`, `#decorrelated`, overflow-safe cap, exact
+//!   exhaustion accounting, non-degenerate spread).
+//! - Circuit-breaker state machine (`#closed` / `#open` / `#halfOpen`, failure threshold, cooldown
+//!   short-circuit, probe concurrency cap, re-trip on probe failure, recovery to `#closed`).
+//! - Integrated multi-service resilience pipeline + deterministic LCG fuzz stress (`0` leaks).
+
+PortCaps = [];
+
+local MASK30 = 0x3FFFFFFF;
+
+local SCALE = 1000;
+
+local MAX_SAFE_MS = 1000000000;
+
+struct TokenBucket {
+    capacity_m: int,
+    tokens_m: int,
+    rate_per_sec: int,
+    last_ms: int,
+    allowed: int,
+    rejected: int,
+    label: Utf8String,
+}
+
+type TbDecision = #allow(int) | #deny(int) | #invalidCost(int);
+
+type JitterMode = #none | #full | #equal | #decorrelated;
+
+struct BackoffCfg { base_ms: int, max_ms: int, factor: int, max_attempts: int, mode: JitterMode }
+
+struct BackoffState { attempt: int, prev_delay_ms: int, rng: int, total_sleep_ms: int }
+
+type BackoffStep = #wait(int, BackoffState) | #exhausted(int) | #badCfg(Utf8String);
+
+type CbState = #closed(int) | #open(int) | #halfOpen(int, int);
+
+struct CbCfg { fail_threshold: int, open_timeout_ms: int, half_open_max_probes: int, success_threshold: int }
+
+struct CircuitBreaker {
+    state: CbState,
+    cfg: CbCfg,
+    trips: int,
+    short_circuits: int,
+    completed: int,
+    name: Utf8String,
+}
+
+type CbAllow = #proceed(CircuitBreaker) | #shortCircuit(CircuitBreaker, int);
+
+struct ServicePipe {
+    bucket: TokenBucket,
+    cb: CircuitBreaker,
+    bcfg: BackoffCfg,
+    bst: BackoffState,
+    tag: Utf8String,
+}
+
+local imin(a: int, b: int) -> int = if a < b { a } else { b };
+
+local imax(a: int, b: int) -> int = if a > b { a } else { b };
+
+local lcg(s: int) -> int = bitAnd(s * 6364136223846793005 + 1442695040888963407, 0x7FFFFFFFFFFFFFFF);
+
+local rmod(s: int, m: int) -> int = if m <= 0 { 0 } else {
+    bitAnd(shr(s, 17), 0x7FFFFFFF) mod m else #divByZero -> @sentinel 0
+};
+
+local tb_new(cap_tok: int, rate_ps: int, now_ms: int, label: Utf8String) -> TokenBucket {
+    cap_m = imax(0, cap_tok) * SCALE;
+    TokenBucket(
+        capacity_m: cap_m,
+        tokens_m: cap_m,
+        rate_per_sec: imax(0, rate_ps),
+        last_ms: now_ms,
+        allowed: 0,
+        rejected: 0,
+        label:,
+    )
+}
+
+local tb_refill(b: TokenBucket, now_ms: int) -> TokenBucket {
+    if now_ms <= b.last_ms { b } else {
+        dt = imin(now_ms - b.last_ms, MAX_SAFE_MS);
+        need = b.capacity_m - b.tokens_m;
+        add = if b.rate_per_sec <= 0 || need <= 0 { 0 } else {
+            max_dt = (need / b.rate_per_sec else #divByZero -> @sentinel 0) + 1;
+            if dt >= max_dt { need } else { imin(need, dt * b.rate_per_sec) }
+        };
+        b with { tokens_m = imin(b.capacity_m, b.tokens_m + add), last_ms = now_ms }
+    }
+}
+
+local tb_try_acquire(b: TokenBucket, cost_tok: int, now_ms: int) -> (TokenBucket, TbDecision) {
+    if cost_tok <= 0 { (b, #invalidCost(cost_tok)) } else {
+        r = tb_refill(b, now_ms);
+        cost_m = cost_tok * SCALE;
+        if r.tokens_m >= cost_m {
+            rem = r.tokens_m - cost_m;
+            (r with { tokens_m = rem, allowed = r.allowed + 1 }, #allow(rem))
+        } else {
+            deficit = cost_m - r.tokens_m;
+            wait_ms = if r.rate_per_sec <= 0 || cost_m > r.capacity_m { -1 } else {
+                (deficit + r.rate_per_sec - 1) / r.rate_per_sec else #divByZero -> @sentinel -1
+            };
+            (r with { rejected = r.rejected + 1 }, #deny(wait_ms))
+        }
+    }
+}
+
+local exp_cap_ms(base_ms: int, factor: int, attempt: int, max_ms: int) -> int {
+    loop k {
+        initial .cur = imin(base_ms, max_ms);
+        while k < attempt && cur < max_ms;
+        lim = max_ms / factor else #divByZero -> @sentinel 0;
+        cur' = if cur >= lim { max_ms } else { imin(max_ms, cur * factor) };
+    }.cur
+}
+
+local backoff_init(seed: int) -> BackoffState = BackoffState(
+    attempt: 0,
+    prev_delay_ms: 0,
+    rng: seed,
+    total_sleep_ms: 0,
+);
+
+local backoff_next(cfg: BackoffCfg, st: BackoffState) -> BackoffStep {
+    if cfg.base_ms <= 0 || cfg.max_ms < cfg.base_ms || cfg.factor < 2 || cfg.max_attempts <= 0 {
+        #badCfg("invalid_backoff_cfg")
+    } else if st.attempt >= cfg.max_attempts { #exhausted(st.total_sleep_ms) } else {
+        cap = exp_cap_ms(cfg.base_ms, cfg.factor, st.attempt, cfg.max_ms);
+        s1 = lcg(st.rng);
+        delay = match cfg.mode {
+            #none -> cap,
+            #full -> rmod(s1, cap + 1),
+            #equal -> {
+                half = cap / 2;
+                half + rmod(s1, cap - half + 1)
+            },
+            #decorrelated -> {
+                prev = if st.attempt == 0 { cfg.base_ms } else { imax(cfg.base_ms, st.prev_delay_ms) };
+                lim3 = cfg.max_ms / 3;
+                hi = if prev >= lim3 { cfg.max_ms } else { imin(cfg.max_ms, prev * 3) };
+                lo = imin(cfg.base_ms, hi);
+                lo + rmod(s1, hi - lo + 1)
+            },
+        };
+        nst = BackoffState(
+            attempt: st.attempt + 1,
+            prev_delay_ms: delay,
+            rng: s1,
+            total_sleep_ms: st.total_sleep_ms + delay,
+        );
+        #wait(delay, nst)
+    }
+}
+
+local cb_new(cfg: CbCfg, name: Utf8String) -> CircuitBreaker = CircuitBreaker(
+    state: #closed(0),
+    cfg:,
+    trips: 0,
+    short_circuits: 0,
+    completed: 0,
+    name:,
+);
+
+local cb_allow(cb: CircuitBreaker, now_ms: int) -> CbAllow = match cb.state {
+    #closed(_) -> #proceed(cb),
+    #open(opened_at) -> {
+        elapsed = if now_ms >= opened_at { now_ms - opened_at } else { 0 };
+        if elapsed >= cb.cfg.open_timeout_ms { #proceed(cb with { state = #halfOpen(1, 0) }) } else {
+            #shortCircuit(
+                cb with { short_circuits = cb.short_circuits + 1 },
+                cb.cfg.open_timeout_ms - elapsed,
+            )
+        }
+    },
+    #halfOpen(in_flight, succ) -> {
+        if in_flight < cb.cfg.half_open_max_probes {
+            #proceed(cb with { state = #halfOpen(in_flight + 1, succ) })
+        } else { #shortCircuit(cb with { short_circuits = cb.short_circuits + 1 }, 0) }
+    },
+};
+
+local cb_on_success(cb: CircuitBreaker) -> CircuitBreaker = match cb.state {
+    #closed(_) -> cb with { state = #closed(0), completed = cb.completed + 1 },
+    #open(_) -> cb,
+    #halfOpen(in_flight, succ) -> {
+        nf = imax(0, in_flight - 1);
+        ns = succ + 1;
+        nst = if ns >= cb.cfg.success_threshold { #closed(0) } else { #halfOpen(nf, ns) };
+        cb with { state = nst, completed = cb.completed + 1 }
+    },
+};
+
+local cb_on_failure(cb: CircuitBreaker, now_ms: int) -> CircuitBreaker = match cb.state {
+    #closed(f) -> {
+        f1 = f + 1;
+        if f1 >= cb.cfg.fail_threshold { cb with { state = #open(now_ms), trips = cb.trips + 1 } } else {
+            cb with { state = #closed(f1) }
+        }
+    },
+    #open(_) -> cb,
+    #halfOpen(_, _) -> cb with { state = #open(now_ms), trips = cb.trips + 1 },
+};
+
+local cb_tag(st: CbState) -> int = match st { #closed(_) -> 0, #open(_) -> 1, #halfOpen(_, _) -> 2 };
+
+local suite1_token_bucket() -> (int, int) {
+    b0 = tb_new(5, 10, 1000, "api_gateway");
+    (b1, d1) = tb_try_acquire(b0, 3, 1000);
+    (b2, d2) = tb_try_acquire(b1, 2, 1000);
+    (b3, d3) = tb_try_acquire(b2, 1, 1000);
+    ok_burst = match (d1, d2, d3) {
+        (#allow(r1), #allow(r2), #deny(w3)) -> r1 == 2000 && r2 == 0 && w3 == 100,
+        _ -> false,
+    };
+    (b4, d4) = tb_try_acquire(b3, 1, 1100);
+    ok_exact = match d4 { #allow(r4) -> r4 == 0 && b4.allowed == 3 && b4.rejected == 1, _ -> false };
+    b_back = tb_refill(b4, 500);
+    ok_mono = b_back.tokens_m == b4.tokens_m && b_back.last_ms == 1100;
+    b_sat = tb_refill(b4, 1100 + MAX_SAFE_MS + 99999);
+    ok_sat = b_sat.tokens_m == b4.capacity_m;
+    (b_bad, d_bad) = tb_try_acquire(b4, 0, 1100);
+    ok_bad = match d_bad { #invalidCost(c) -> c == 0 && b_bad.allowed == b4.allowed, _ -> false };
+    (_, d_over) = tb_try_acquire(b_sat, 6, 1100 + MAX_SAFE_MS + 99999);
+    ok_over = match d_over { #deny(w) -> w == -1, _ -> false };
+    ok_cow = b0.tokens_m == 5000 && b0.allowed == 0 && b1.tokens_m == 2000;
+    if ok_burst && ok_exact && ok_mono && ok_sat && ok_bad && ok_over && ok_cow {
+        (0, b4.allowed + b_sat.tokens_m + b0.tokens_m)
+    } else { (1, 0) }
+}
+
+local check_jitter_mode(cfg: BackoffCfg, seed: int, steps: int) -> (bool, int, int, int) {
+    r = loop k {
+        initial .st = backoff_init(seed);
+        initial .ok = true;
+        initial .lo_hit = 0;
+        initial .hi_hit = 0;
+        initial .acc = 0;
+        while ok && k < steps;
+        cap = exp_cap_ms(cfg.base_ms, cfg.factor, k, cfg.max_ms);
+        p = if k == 0 { cfg.base_ms } else { imax(cfg.base_ms, st.prev_delay_ms) };
+        ub_dec = imin(cfg.max_ms, p * 3);
+        (ok', st', lo_hit', hi_hit', acc') = match backoff_next(cfg, st) {
+            #wait(d, nst) -> {
+                good = match cfg.mode {
+                    #none -> d == cap && d <= cfg.max_ms,
+                    #full -> d >= 0 && d <= cap,
+                    #equal -> d >= cap / 2 && d <= cap,
+                    #decorrelated -> d >= cfg.base_ms && d <= ub_dec && d <= cfg.max_ms,
+                };
+                lh = lo_hit + if d < cap / 2 { 1 } else { 0 };
+                hh = hi_hit + if d >= cap / 2 { 1 } else { 0 };
+                (good, nst, lh, hh, bitAnd(acc + d, MASK30))
+            },
+            _ -> (false, st, lo_hit, hi_hit, acc),
+        };
+    };
+    (r.ok, r.lo_hit, r.hi_hit, r.acc)
+}
+
+local suite2_exponential_backoff() -> (int, int) {
+    c_none = BackoffCfg(base_ms: 50, max_ms: 500, factor: 2, max_attempts: 6, mode: #none);
+    r_none = loop k {
+        initial .st = backoff_init(0x19510);
+        initial .ok = true;
+        initial .prev = 0;
+        while ok && k < 6;
+        (ok', st', prev') = match backoff_next(c_none, st) {
+            #wait(d, nst) -> (d == exp_cap_ms(50, 2, k, 500) && d >= prev, nst, d),
+            _ -> (false, st, prev),
+        };
+    };
+    ok_exh = match backoff_next(c_none, r_none.st) { #exhausted(tot) -> tot == 1750, _ -> false };
+    c_full = BackoffCfg(base_ms: 40, max_ms: 1000, factor: 2, max_attempts: 40, mode: #full);
+    (ok_f, lo_f, hi_f, a_f) = check_jitter_mode(c_full, 0xA11CE, 40);
+    c_eq = BackoffCfg(base_ms: 30, max_ms: 900, factor: 2, max_attempts: 32, mode: #equal);
+    (ok_e, _, _, a_e) = check_jitter_mode(c_eq, 0xB0B55, 32);
+    c_dec = BackoffCfg(base_ms: 25, max_ms: 800, factor: 2, max_attempts: 32, mode: #decorrelated);
+    (ok_d, _, _, a_d) = check_jitter_mode(c_dec, 0xC0DEC, 32);
+    ok_ovf = exp_cap_ms(100, 3, 120, 60000) == 60000;
+    c_bad = BackoffCfg(base_ms: 0, max_ms: 100, factor: 2, max_attempts: 3, mode: #none);
+    ok_bad = match backoff_next(c_bad, backoff_init(1)) { #badCfg(_) -> true, _ -> false };
+    all_ok = r_none.ok && ok_exh && ok_f && lo_f > 0 && hi_f > 0 && ok_e && ok_d && ok_ovf && ok_bad;
+    if all_ok { (0, bitAnd(1750 + a_f + a_e + a_d, MASK30)) } else { (2, 0) }
+}
+
+local suite3_circuit_breaker() -> (int, int) {
+    cfg = CbCfg(fail_threshold: 3, open_timeout_ms: 500, half_open_max_probes: 2, success_threshold: 2);
+    c0 = cb_new(cfg, "payments_rpc");
+    c2 = cb_on_success(cb_on_failure(cb_on_failure(c0, 100), 110));
+    ok_reset = match c2.state { #closed(f) -> f == 0 && c2.trips == 0 && c2.completed == 1, _ -> false };
+    c3 = cb_on_failure(cb_on_failure(cb_on_failure(c2, 200), 210), 220);
+    ok_trip = match c3.state { #open(t) -> t == 220 && c3.trips == 1, _ -> false };
+    ok_stale = cb_tag(cb_on_success(c3).state) == 1;
+    (c4, ok_sc) = match cb_allow(c3, 420) {
+        #shortCircuit(ncb, rem) -> (ncb, rem == 300 && ncb.short_circuits == 1),
+        _ -> (c3, false),
+    };
+    (c5, ok_ho1) = match cb_allow(c4, 720) {
+        #proceed(ncb) -> (ncb, match ncb.state { #halfOpen(inf, s) -> inf == 1 && s == 0, _ -> false }),
+        _ -> (c4, false),
+    };
+    (c6, ok_ho2) = match cb_allow(c5, 725) {
+        #proceed(ncb) -> (ncb, match ncb.state { #halfOpen(inf, s) -> inf == 2 && s == 0, _ -> false }),
+        _ -> (c5, false),
+    };
+    (c7, ok_cap) = match cb_allow(c6, 730) {
+        #shortCircuit(ncb, rem) -> (ncb, rem == 0 && ncb.short_circuits == 2),
+        _ -> (c6, false),
+    };
+    c8 = cb_on_failure(c7, 740);
+    ok_retrip = match c8.state { #open(t) -> t == 740 && c8.trips == 2, _ -> false };
+    (c9, ok_ho3) = match cb_allow(c8, 1240) {
+        #proceed(ncb) -> (ncb, cb_tag(ncb.state) == 2),
+        _ -> (c8, false),
+    };
+    c10 = cb_on_success(c9);
+    (c11, ok_ho4) = match cb_allow(c10, 1250) {
+        #proceed(ncb) -> (ncb, cb_tag(ncb.state) == 2),
+        _ -> (c10, false),
+    };
+    c12 = cb_on_success(c11);
+    ok_closed = match c12.state {
+        #closed(f) -> f == 0 && c12.completed == 3 && c12.trips == 2 && c12.short_circuits == 2,
+        _ -> false,
+    };
+    ok_all = ok_reset
+        && ok_trip
+        && ok_stale
+        && ok_sc
+        && ok_ho1
+        && ok_ho2
+        && ok_cap
+        && ok_retrip
+        && ok_ho3
+        && ok_ho4
+        && ok_closed;
+    if ok_all { (0, c12.trips * 17 + c12.short_circuits * 13 + c12.completed * 7 + 1) } else { (4, 0) }
+}
+
+local mk_pipe(name: Utf8String, cap: int, rate: int, seed: int) -> ServicePipe {
+    cb_cfg = CbCfg(fail_threshold: 3, open_timeout_ms: 400, half_open_max_probes: 2, success_threshold: 2);
+    b_cfg = BackoffCfg(base_ms: 20, max_ms: 500, factor: 2, max_attempts: 8, mode: #decorrelated);
+    ServicePipe(
+        bucket: tb_new(cap, rate, 0, name),
+        cb: cb_new(cb_cfg, name),
+        bcfg: b_cfg,
+        bst: backoff_init(seed),
+        tag: name,
+    )
+}
+
+local pipe_step(p: ServicePipe, now_ms: int, upstream_ok: bool) -> (ServicePipe, int) = match cb_allow(
+    p.cb,
+    now_ms,
+) {
+    #shortCircuit(cb1, _) -> (p with { cb = cb1 }, 1),
+    #proceed(cb1) -> {
+        (b1, dec) = tb_try_acquire(p.bucket, 1, now_ms);
+        match dec {
+            #allow(_) -> {
+                cb2 = if upstream_ok { cb_on_success(cb1) } else { cb_on_failure(cb1, now_ms) };
+                bst2 = if upstream_ok { backoff_init(lcg(p.bst.rng)) } else {
+                    match backoff_next(p.bcfg, p.bst) { #wait(_, ns) -> ns, _ -> p.bst }
+                };
+                (p with { bucket = b1, cb = cb2, bst = bst2 }, if upstream_ok { 2 } else { 3 })
+            },
+            _ -> (p with { bucket = b1, cb = cb1 }, 4),
+        }
+    },
+};
+
+local suite4_integrated_pipeline() -> (int, int) {
+    p_def = mk_pipe("fallback", 4, 5, 11);
+    ps0 = [
+        mk_pipe("auth_svc", 4, 10, 101),
+        mk_pipe("order_svc", 6, 8, 202),
+        mk_pipe("search_svc", 3, 12, 303),
+    ];
+    r = loop step {
+        initial .ps = ps0;
+        initial .now = 0;
+        initial .ok = true;
+        initial .acc = 0;
+        while ok && step < 120;
+        idx = step mod 3;
+        cur = ps[idx] else #outOfBounds -> @sentinel p_def;
+        up_ok = (step < 15 || step >= 45) && step mod 7 != 0;
+        (nxt, code) = pipe_step(cur, now, up_ok);
+        inv = nxt.bucket.tokens_m >= 0
+            && nxt.bucket.tokens_m <= nxt.bucket.capacity_m
+            && nxt.cb.trips >= cur.cb.trips
+            && nxt.cb.short_circuits >= cur.cb.short_circuits;
+        ps1 = ps.set(idx, nxt) else #outOfBounds -> @sentinel ps;
+        (ps', now', ok', acc') = (ps1, now + 35, inv, bitAnd(acc + code * 31 + idx + 1, MASK30));
+    };
+    total_ops = loop i {
+        initial .s = 0;
+        while i < r.ps.len;
+        p = r.ps[i] else #outOfBounds -> @sentinel p_def;
+        s' = s + p.cb.trips + p.cb.completed + p.bucket.allowed;
+    }.s;
+    if r.ok && r.acc > 0 && total_ops > 0 { (0, bitAnd(r.acc + total_ops, MASK30)) } else { (8, 0) }
+}
+
+local suite5_lcg_fuzz(seed0: int) -> (int, int) {
+    cap = 12;
+    rate = 25;
+    b0 = tb_new(cap, rate, 0, "fuzz_tb");
+    cb_cfg = CbCfg(fail_threshold: 4, open_timeout_ms: 250, half_open_max_probes: 3, success_threshold: 2);
+    cb0 = cb_new(cb_cfg, "fuzz_cb");
+    b_cfg = BackoffCfg(base_ms: 15, max_ms: 600, factor: 2, max_attempts: 12, mode: #equal);
+    r = loop step {
+        initial .s = seed0;
+        initial .now = 0;
+        initial .tb = b0;
+        initial .cb = cb0;
+        initial .bst = backoff_init(seed0 + 7);
+        initial .acq = 0;
+        initial .snaps = [b0];
+        initial .ok = true;
+        initial .acc = 0;
+        while ok && step < 600;
+        s1 = lcg(s);
+        s2 = lcg(s1);
+        dt = if rmod(s1, 20) == 0 { 0 - rmod(s2, 50) } else { rmod(s2, 90) };
+        t_req = imax(0, now + dt);
+        now1 = imax(now, t_req);
+        cost = 1 + rmod(s1, 4);
+        (tb1, tdec) = tb_try_acquire(tb, cost, t_req);
+        acq1 = acq + match tdec { #allow(_) -> cost, _ -> 0 };
+        max_cons = cap + now1 * rate / SCALE;
+        ok_tb = tb1.tokens_m >= 0 && tb1.tokens_m <= tb1.capacity_m && acq1 <= max_cons;
+        cb1 = match cb_allow(cb, now1) {
+            #shortCircuit(c, rem) -> if rem >= 0 { c } else { cb },
+            #proceed(c) -> if rmod(s2, 5) < 2 { cb_on_failure(c, now1) } else { cb_on_success(c) },
+        };
+        ok_cb = cb1.trips >= cb.trips && cb1.short_circuits >= cb.short_circuits;
+        (bst1, ok_bo) = match backoff_next(b_cfg, bst) {
+            #wait(d, ns) -> (ns, d >= 0 && d <= b_cfg.max_ms),
+            #exhausted(tot) -> (backoff_init(s2), tot > 0),
+            #badCfg(_) -> (bst, false),
+        };
+        snaps1 = if bitAnd(step, 63) == 0 && snaps.len < 8 { snaps.push(tb1) } else { snaps };
+        (s', now', tb', cb', bst', acq', snaps', ok', acc') = (
+            s2,
+            now1,
+            tb1,
+            cb1,
+            bst1,
+            acq1,
+            snaps1,
+            ok_tb && ok_cb && ok_bo,
+            bitAnd(acc + tb1.tokens_m + cb_tag(cb1.state) * 17 + acq1, MASK30),
+        );
+    };
+    snaps_ok = loop k {
+        initial .ok = true;
+        while ok && k < r.snaps.len;
+        sb = r.snaps[k] else #outOfBounds -> @sentinel b0;
+        ok' = sb.tokens_m >= 0 && sb.tokens_m <= sb.capacity_m;
+    }.ok;
+    if r.ok && snaps_ok && r.acc > 0 && r.cb.trips > 0 && r.tb.allowed > 0 {
+        (0, bitAnd(r.acc + r.acq + r.cb.trips, MASK30))
+    } else { (16, 0) }
+}
+
+main() -> int {
+    (c1, d1) = suite1_token_bucket();
+    (c2, d2) = suite2_exponential_backoff();
+    (c3, d3) = suite3_circuit_breaker();
+    (c4, d4) = suite4_integrated_pipeline();
+    (c5, d5) = suite5_lcg_fuzz(0x19510F5);
+    mask = c1 + c2 + c3 + c4 + c5;
+    if mask != 0 { mask } else if bitAnd(d1 + d2 + d3 + d4 + d5, MASK30) > 0 { 0 } else { 32 }
+}

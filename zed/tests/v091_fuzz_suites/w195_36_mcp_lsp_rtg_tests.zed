@@ -1,0 +1,479 @@
+//! Pure-Zed pre-`v0.9.1` RTG fuzz & stress suite (`w195_36_mcp_lsp_rtg_tests`, `PortCaps = []`, 0 leaks).
+//!
+//! Stress-tests `zedc mcp` & `zedc lsp`: (1) JSON-RPC `Content-Length` framing + RFC-3629 UTF-8 + LCG stream
+//! fuzzing, (2) UTF-16 position conversion + incremental edits + live syntax/semantic diagnostics, (3) hover
+//! `SpanLookupIndex` parity, completion catalogs, code actions & JSON-RPC error envelopes, (4) MCP envelope
+//! guard + hash-chained `patch_apply`, (5) malformed JSON & mutation fuzz (`0` leaks).
+
+PortCaps = [];
+
+import diag.text_util.{diag_int_dec, json_quote_str};
+import driver.lsp_session.completion.{dedup_and_rank_completions};
+import driver.lsp_session.completion_builtin.{
+    complete_annotations,
+    complete_dot_builtin_catalog,
+    rank_dot_assign_completions,
+};
+import driver.lsp_session.features_sort.{SpanFactEntry};
+import driver.lsp_span_lookup.{span_lookup_at, span_lookup_build, span_lookup_exact_scan};
+import intern.interner.{interner_new};
+import span.types.{file_id_new};
+import syntax.diag_convert.{syntax_errors_to_diags};
+import syntax.format.text_util.{join_balanced};
+import syntax.parser.{parse_module_with_mode};
+import zedc.core.text.{str_contains, str_replace_range};
+import zedc.lsp_code_action_rpc.{handle_code_action_rpc};
+import zedc.lsp_framing.{
+    MAX_LSP_HEADER_LINES,
+    is_valid_utf8_bytes,
+    read_bounded_line_bytes,
+    read_lsp_frame_bytes,
+    write_lsp_frame_bytes,
+};
+import zedc.lsp_json.{
+    full_doc_end_position,
+    lsp_parse_json,
+    lsp_pos_to_byte_offset,
+    read_lsp_frame_at,
+    scalar_col_to_utf16_col,
+    str_utf16_len,
+    utf16_col_to_scalar_col,
+    write_lsp_frame_str,
+};
+import zedc.lsp_json_lex.{json_get};
+import zedc.lsp_json_parse.{parse_json};
+import zedc.lsp_reflow.{json_rpc_error, json_rpc_null_result};
+import zedc.mcp_envelope_guard.{is_checked_patch_apply_req_json, is_valid_mcp_tools_call_req_json};
+import zedc.mcp_patch_rpc.{handle_mcp_patch_apply, mcp_hash_source_hex, mcp_patch_session_with_root};
+import zedc_full.mcp_patch_check_sem.{collect_semantic_check_diags};
+
+/// Named protocol, PRNG, and fuzz-bound constants.
+local K = {
+    #lcg_mul -> 1103515245,
+    #lcg_inc -> 12345,
+    #lcg_mod -> 2147483647,
+    #lcg_shift -> 65536,
+    #seed_frame -> 19536001,
+    #seed_utf16 -> 19536002,
+    #seed_mut -> 19536003,
+    #fuzz_n -> 16,
+    #fuzz_muts -> 24,
+    #tok_kinds -> 8,
+    #deep_nest -> 96,
+    #hash_len -> 64,
+    #err_parse -> -32700,
+    #err_inv_req -> -32600,
+    #err_no_meth -> -32601,
+};
+
+/// Advances a 31-bit deterministic LCG and returns `(next_state, value_in_0_to_bound)`.
+local lcg_next(state: int, bound: int) -> (int, int) {
+    ns = (state * K[#lcg_mul] + K[#lcg_inc]) mod K[#lcg_mod];
+    (ns, if bound <= 0 then 0 else ns / K[#lcg_shift] mod bound)
+}
+
+/// Deterministic UTF-8 token table spanning ASCII, 2B, 3B BMP, 4B astral, and ZWJ emoji.
+local FUZZ_TOKS = ["a", "id", "é", "λ", "中", "😀", "𐐷", "👨‍👩‍👧"];
+
+/// Generates one deterministic UTF-8 token sequence of length `min_toks..min_toks+max_extra`.
+local gen_fuzz_line(seed: int, min_toks: int, max_extra: int) -> (int, Utf8String) {
+    (r1, nt) = lcg_next(seed, max_extra);
+    st = loop ti {
+        initial .tr = r1;
+        initial .s = "";
+        while ti < nt + min_toks;
+        (tr2, tid) = lcg_next(tr, K[#tok_kinds]);
+        tr' = tr2;
+        s' = s ++ (FUZZ_TOKS[tid] else #outOfBounds -> @sentinel "a");
+    };
+    (st.tr, st.s)
+}
+
+/// Repeats [unit] [n] times.
+local repeat_str(unit: Utf8String, n: int) -> Utf8String = join_balanced(
+    loop i {
+        initial .acc: [Utf8String] = [];
+        while i < n;
+        acc*.push(unit);
+    }.acc,
+);
+
+/// Reads two back-to-back framed bodies from [bs] and verifies `#eof` immediately after.
+local read_two_frames_eof(bs: Bytes, p1: Utf8String, p2: Utf8String) -> bool = match read_lsp_frame_bytes(
+    bs,
+    0,
+) {
+    #ok((b1, n1)) -> b1 == p1
+        && match read_lsp_frame_bytes(bs, n1) {
+            #ok((b2, n2)) -> b2 == p2 && read_lsp_frame_bytes(bs, n2) is #eof,
+            _ -> false,
+        },
+    _ -> false,
+};
+
+/// Applies one LSP UTF-16 range edit `(sl, sc)..(el, ec) -> rep` onto [src].
+local apply_utf16_edit(src: Utf8String, sl: int, sc: int, el: int, ec: int, rep: Utf8String) -> Utf8String {
+    sb = lsp_pos_to_byte_offset(src, sl, sc);
+    eb = lsp_pos_to_byte_offset(src, el, ec);
+    str_replace_range(src, sb, max(eb, sb), rep)
+}
+
+/// Counts combined syntax + semantic diagnostics for [src] under `#dotAssign`.
+local count_diags(src: Utf8String) -> int {
+    (it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
+    if parsed.errors.len > 0 { syntax_errors_to_diags(parsed.errors).len } else {
+        collect_semantic_check_diags(parsed.arena, parsed.top_decls, it).len
+    }
+}
+
+/// Constructs a minimal [SpanFactEntry] for differential hover `SpanLookupIndex` testing.
+local mk_span(sb: int, eb: int, nm: Utf8String, is_def: bool) -> SpanFactEntry = SpanFactEntry(
+    start_byte: sb,
+    end_byte: eb,
+    line: 0,
+    col: sb,
+    name: nm,
+    kind: "function",
+    inferred_type: #none,
+    failure_atoms: [],
+    def_line: 0,
+    def_col: sb,
+    def_start_byte: sb,
+    def_end_byte: eb,
+    is_def:,
+);
+
+/// Builds an MCP `tools/call` `patch_apply` JSON-RPC request.
+local mk_patch(id: int, file: Utf8String, hash_s: Utf8String, body: Utf8String) -> Utf8String {
+    hp = if hash_s == "" then "" else ",\"expect_hash\":" ++ json_quote_str(hash_s);
+    "{\"jsonrpc\":\"2.0\",\"id\":"
+        ++ diag_int_dec(id)
+        ++ ",\"method\":\"tools/call\","
+        ++ "\"params\":{\"name\":\"patch_apply\",\"arguments\":{\"file\":"
+        ++ json_quote_str(file)
+        ++ hp
+        ++ ","
+        ++ body
+        ++ "}}}"
+}
+
+/// Suite 1a: `Content-Length` framing round-trip, header variations, UTF-8 checks, and malformed frames.
+local test_framing_core_and_malformed() -> int {
+    p1 = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":{\"m\":\"aé中😀👨‍👩‍👧\"}}";
+    p2 = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":\"🚀ok\"}";
+    bs = (write_lsp_frame_bytes(p1) ++ write_lsp_frame_bytes(p2)).bytes();
+    mx = "Content-Type: application/vscode-jsonrpc\r\ncOnTeNt-LeNgTh: 2\r\n\r\n{}" ++ "content-length: 0\n\n";
+    if !read_two_frames_eof(bs, p1, p2) || !read_two_frames_eof(mx.bytes(), "{}", "") {
+        return 1;
+    };
+    bad = [
+        "Content-Length: 20\r\n\r\n{}",
+        "Content-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+        "Content-Length: -5\r\n\r\n{}",
+        "Content-Type: text/plain\r\n\r\n{}",
+        "Content-Length: 999999999\r\n\r\n{}",
+    ];
+    bad_ok = loop i {
+        initial .ok = true;
+        while i < bad.len && ok;
+        f = bad[i];
+        ok' = read_lsp_frame_bytes(f.bytes(), 0) is #err(_) && read_lsp_frame_at(f, 0) is #err(_);
+    }.ok;
+    many = repeat_str("X-Pad: 1\r\n", MAX_LSP_HEADER_LINES + 1) ++ "Content-Length: 2\r\n\r\n{}";
+    if !bad_ok
+        || read_lsp_frame_bytes(many.bytes(), 0) is not #err(_)
+        || is_valid_utf8_bytes(Bytes(0xED, 0xA0, 0x80), 0, 3)
+        || is_valid_utf8_bytes(Bytes(0xC0, 0xAF), 0, 2)
+        || read_bounded_line_bytes("01234567890123456789\n".bytes(), 0, K[#fuzz_n]) is not #err(_) {
+        return 2;
+    };
+    0
+}
+
+/// Suite 1b: Deterministic LCG multi-frame Unicode stream framing fuzz.
+local test_framing_lcg_fuzz() -> int {
+    st = loop si {
+        initial .rng = K[#seed_frame];
+        initial .ok = true;
+        while si < K[#fuzz_n] && ok;
+        (r1, nf) = lcg_next(rng, 4);
+        gen = loop fi {
+            initial .gr = r1;
+            initial .bodies: [Utf8String] = [];
+            initial .wire: [Utf8String] = [];
+            while fi < nf + 1;
+            (gr2, ps) = gen_fuzz_line(gr, 1, 6);
+            body = "{\"id\":" ++ diag_int_dec(fi) ++ ",\"v\":" ++ json_quote_str(ps) ++ "}";
+            gr' = gr2;
+            bodies*.push(body);
+            wire*.push(write_lsp_frame_str(body));
+        };
+        full = join_balanced(gen.wire);
+        bs = full.bytes();
+        chk = loop ci {
+            initial .ob = 0;
+            initial .os = 0;
+            initial .cok = true;
+            while ci < gen.bodies.len && cok;
+            exp = gen.bodies[ci];
+            (nb, ok_b) = match read_lsp_frame_bytes(bs, ob) {
+                #ok((g, nxt)) -> (nxt, g == exp),
+                _ -> (ob, false),
+            };
+            (ns, ok_s) = match read_lsp_frame_at(full, os) {
+                #ok((g, nxt)) -> (nxt, g == exp),
+                _ -> (os, false),
+            };
+            ob' = nb;
+            os' = ns;
+            cok' = ok_b && ok_s && nb == ns;
+        };
+        rng' = gen.gr;
+        ok' = chk.cok && read_lsp_frame_bytes(bs, chk.ob) is #eof && read_lsp_frame_at(full, chk.os) is #eof;
+    };
+    if st.ok then 0 else 3
+}
+
+/// Suite 2a: UTF-16 position conversion edges + deterministic LCG monotonicity fuzz.
+local test_utf16_conversion_and_fuzz() -> int {
+    l1 = "aé中😀z";
+    l2 = "👨‍👩‍👧🇺🇸𐐷";
+    doc = l1 ++ "\r\n" ++ l2 ++ "\nend";
+    (el, ec) = full_doc_end_position(doc);
+    if str_utf16_len(l1) != 6
+        || str_utf16_len(l2) != 14
+        || utf16_col_to_scalar_col(l1, 3) != 3
+        || utf16_col_to_scalar_col(l1, 4) != 3
+        || utf16_col_to_scalar_col(l1, 5) != 4
+        || scalar_col_to_utf16_col(l1, 4) != 5
+        || lsp_pos_to_byte_offset(doc, 0, 3) != 6
+        || lsp_pos_to_byte_offset(doc, 0, 4) != 6
+        || lsp_pos_to_byte_offset(doc, 0, 5) != 10
+        || lsp_pos_to_byte_offset(doc, 99, 99) != doc.byte_len
+        || el != 2
+        || ec != 3 {
+        return 4;
+    };
+    fuzz = loop di {
+        initial .rng = K[#seed_utf16];
+        initial .ok = true;
+        while di < K[#fuzz_n] && ok;
+        (s1, nl_raw) = lcg_next(rng, 4);
+        nl = nl_raw + 1;
+        built = loop li {
+            initial .lr = s1;
+            initial .parts: [Utf8String] = [];
+            while li < nl;
+            (r2, ln_s) = gen_fuzz_line(lr, 0, 6);
+            (r3, eol) = lcg_next(r2, 3);
+            sep = if li + 1 >= nl { "" } else if eol == 0 { "\r\n" } else { "\n" };
+            lr' = r3;
+            parts*.push(ln_s ++ sep);
+        };
+        d = join_balanced(built.parts);
+        (end_l, end_c) = full_doc_end_position(d);
+        mono = loop li {
+            initial .prev_off = 0;
+            initial .mok = true;
+            while li <= end_l && mok;
+            row = loop ci {
+                initial .po = prev_off;
+                initial .rok = true;
+                while ci <= 12 && rok;
+                off = lsp_pos_to_byte_offset(d, li, ci);
+                rok' = off >= po && off <= d.byte_len;
+                po' = off;
+            };
+            prev_off' = row.po;
+            mok' = row.rok;
+        }.mok;
+        rng' = built.lr;
+        ok' = mono && lsp_pos_to_byte_offset(d, end_l, end_c) == d.byte_len;
+    };
+    if fuzz.ok then 0 else 5
+}
+
+/// Suite 2b: Incremental UTF-16 document edits verified against live syntax + semantic diagnostics.
+local test_incremental_edits_and_diags() -> int {
+    src0 = "// 😀🚀\nadd(x: int) -> int = x + 1;\n";
+    s1 = apply_utf16_edit(src0, 0, 5, 0, 7, "λ");
+    s2 = apply_utf16_edit(s1, 1, 25, 1, 26, "???");
+    s3 = apply_utf16_edit(s2, 1, 25, 1, 28, "42");
+    s4 = apply_utf16_edit(s3, 1, 21, 1, 27, "\"bad\"");
+    if count_diags(src0) != 0
+        || !str_contains(s2, "// 😀λ\n")
+        || count_diags(s2) == 0
+        || count_diags(s3) != 0
+        || count_diags(s4) == 0 {
+        return 6;
+    };
+    s5 = apply_utf16_edit(s3, 1, 10, 1, 2, "");
+    s6 = apply_utf16_edit(s5, 99, 99, 99, 99, "mul(a: int) -> int = a * 3;\n");
+    if !str_contains(s6, "x + 42;") || count_diags(s6) != 0 {
+        return 7;
+    };
+    ok = loop k {
+        initial .doc = s3;
+        initial .good = true;
+        while k < 10 && good;
+        d_bad = apply_utf16_edit(doc, 1, 25, 1, 27, "");
+        d_fix = apply_utf16_edit(d_bad, 1, 25, 1, 25, "99");
+        good' = count_diags(d_bad) > 0 && count_diags(d_fix) == 0;
+        doc' = d_fix;
+    }.good;
+    if ok then 0 else 8
+}
+
+/// Suite 3: Hover span-lookup parity, completion catalogs, code-action RPC, and JSON-RPC error envelopes.
+local test_hover_completion_and_rpc() -> int {
+    spans = [mk_span(0, 24, "outer", true), mk_span(4, 12, "inner", false), mk_span(16, 22, "leaf", false)];
+    idx = span_lookup_build(spans);
+    hov_ok = loop off {
+        initial .ok = true;
+        while off <= 28 && ok;
+        ok' = match (span_lookup_at(idx, off), span_lookup_exact_scan(spans, off)) {
+            (#none, #none) -> true,
+            ((ea is SpanFactEntry), (eb is SpanFactEntry)) -> ea.name == eb.name && ea.is_def == eb.is_def,
+            _ -> false,
+        };
+    }.ok;
+    comp_ok = dedup_and_rank_completions(
+        rank_dot_assign_completions(complete_dot_builtin_catalog(#collection, "wh")),
+    ).len
+        > 0
+        && complete_annotations("c").len > 0;
+    ca_raw = "{\"textDocument\":{\"uri\":\"file:///ws/a.zed\"},\"context\":{\"diagnostics\":[]}}";
+    ca_ok = match lsp_parse_json(ca_raw) {
+        #ok(d) -> {
+            resp = handle_code_action_rpc(#rpcNum("8"), "file:///ws/a.zed", "f() -> int = 1;\n", d, d.root);
+            fr = write_lsp_frame_str(resp);
+            match read_lsp_frame_at(fr, 0) {
+                #ok((b, n)) -> n == fr.byte_len
+                    && match parse_json(b) {
+                        #ok(rd) -> json_get(rd, rd.root, "result") is not #none,
+                        _ -> false,
+                    },
+                _ -> false,
+            }
+        },
+        _ -> false,
+    };
+    errs = [
+        (json_rpc_error(#rpcNull, K[#err_parse], "parse error"), "-32700"),
+        (json_rpc_error(#rpcNum("3"), K[#err_inv_req], "invalid request"), "-32600"),
+        (json_rpc_error(#rpcStr("k"), K[#err_no_meth], "method not found"), "-32601"),
+        (json_rpc_null_result(#rpcNum("4")), "\"result\":null"),
+    ];
+    rpc_ok = loop i {
+        initial .ok = true;
+        while i < errs.len && ok;
+        (ev, needle) = errs[i];
+        ok' = parse_json(ev) is #ok(_) && str_contains(ev, needle);
+    }.ok;
+    if !hov_ok || !comp_ok || !ca_ok || !rpc_ok then 9 else 0
+}
+
+/// Suite 4: `zedc mcp` envelope guard and incremental hash-chained `patch_apply` resilience.
+local test_mcp_envelope_and_patch() -> int {
+    src_v1 = "/// Computes double 🚀.\ndbl(n: int) -> int = n * 2;\nrun() -> int = dbl(21);\n";
+    ok_call = mk_patch(7, "a.zed", "", "\"edits\":[]");
+    bad_envs = [
+        "{\"jsonrpc\":\"2.0\",\"method\":\"tools/call\",\"params\":{\"name\":\"patch_apply\"}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"tools/call\",\"params\":{}}",
+        "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":[]}",
+        "{not valid json",
+    ];
+    env_ok = is_valid_mcp_tools_call_req_json(ok_call)
+        && is_checked_patch_apply_req_json(ok_call)
+        && loop i {
+            initial .ok = true;
+            while i < bad_envs.len && ok;
+            ok' = !is_valid_mcp_tools_call_req_json(bad_envs[i])
+                && !is_checked_patch_apply_req_json(bad_envs[i]);
+        }.ok;
+    h1 = mcp_hash_source_hex(src_v1);
+    sess = mcp_patch_session_with_root("/ws");
+    fm = Map().set("/ws/a.zed", src_v1);
+    ed1 = "\"edits\":[{\"start\":50,\"end\":51,\"replacement\":\"3\"}]";
+    ed_bad = "\"edits\":[{\"start\":50,\"end\":51,\"replacement\":\"???\"}]";
+    if !env_ok
+        || h1.byte_len != K[#hash_len]
+        || handle_mcp_patch_apply(mk_patch(1, "../etc/passwd", h1, ed1), sess, fm) is not #err(_)
+        || handle_mcp_patch_apply(mk_patch(2, "a.zed", h1, ed_bad), sess, fm) is not #err(_) {
+        return 10;
+    };
+    dry_ok = match handle_mcp_patch_apply(mk_patch(3, "a.zed", h1, "\"dry_run\":true," ++ ed1), sess, fm) {
+        #ok((_, oj, dfm)) -> str_contains(oj, "\"written\":false")
+            && (dfm.get("/ws/a.zed") else #notFound -> @sentinel "") == src_v1,
+        _ -> false,
+    };
+    if !dry_ok {
+        return 11;
+    };
+    match handle_mcp_patch_apply(mk_patch(4, "a.zed", h1, ed1), sess, fm) {
+        #err(_) -> 12,
+        #ok((s2, _, fm2)) -> {
+            h2 = mcp_hash_source_hex(fm2.get("/ws/a.zed") else #notFound -> @sentinel "");
+            ed2 = "\"edits\":[{\"start\":50,\"end\":51,\"replacement\":\"4\"}]";
+            if handle_mcp_patch_apply(mk_patch(5, "a.zed", h1, ed2), s2, fm2) is #err(_)
+                && handle_mcp_patch_apply(mk_patch(6, "a.zed", h2, ed2), s2, fm2) is #ok(_) { 0 } else { 13 }
+        },
+    }
+}
+
+/// Suite 5: Malformed JSON corpus, deep nesting, and deterministic LCG byte-mutation fuzz resilience.
+local test_malformed_json_and_mutation_fuzz() -> int {
+    b1 = ["", " \t\r\n", "{", "[1,2,", "[1,2,]", "01", "1e+", "{} []", "{a:1}"];
+    b2 = ["{\"a\":\"x", "{\"a\":\"\\q\"}", "{\"a\":\"\\u12\"}"];
+    bad_json = b1 ++ b2;
+    b_ok = loop i {
+        initial .ok = true;
+        while i < bad_json.len && ok;
+        raw = bad_json[i];
+        ok' = parse_json(raw) is #err(_)
+            && lsp_parse_json(raw) is #err(_)
+            && !is_valid_mcp_tools_call_req_json(raw);
+    }.ok;
+    deep_ok = repeat_str("[", K[#deep_nest]) ++ "0" ++ repeat_str("]", K[#deep_nest]);
+    deep_bad = repeat_str("{\"a\":", K[#deep_nest]);
+    if !b_ok || parse_json(deep_ok) is not #ok(_) || parse_json(deep_bad) is not #err(_) {
+        return 14;
+    };
+    seed_msg = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+        ++ "\"params\":{\"name\":\"patch_apply\",\"arguments\":{\"file\":\"a.zed\"}}}";
+    mut_ok = loop i {
+        initial .rng = K[#seed_mut];
+        initial .ok = true;
+        while i < K[#fuzz_muts] && ok;
+        (r1, cut) = lcg_next(rng, seed_msg.byte_len);
+        (r2, kind) = lcg_next(r1, 4);
+        pref = seed_msg.slice(0, cut) else #outOfBounds -> @sentinel "";
+        cand = match kind { 0 -> pref, 1 -> pref ++ "\\u00", 2 -> pref ++ "]]}}", _ -> pref ++ "\"extra" };
+        framed = write_lsp_frame_str(cand);
+        f_ok = match read_lsp_frame_at(framed, 0) { #ok((got, _)) -> got == cand, _ -> false };
+        p_ok = match parse_json(cand) { #ok(_) -> true, #err(_) -> true };
+        _ = is_valid_mcp_tools_call_req_json(cand);
+        rng' = r2;
+        ok' = f_ok && p_ok;
+    }.ok;
+    if mut_ok then 0 else 15
+}
+
+/// Runs all `w195_36` MCP & LSP framing, UTF-16, incremental edit, RPC, and malformed JSON stress suites.
+main() -> int {
+    checks = [
+        test_framing_core_and_malformed(),
+        test_framing_lcg_fuzz(),
+        test_utf16_conversion_and_fuzz(),
+        test_incremental_edits_and_diags(),
+        test_hover_completion_and_rpc(),
+        test_mcp_envelope_and_patch(),
+        test_malformed_json_and_mutation_fuzz(),
+    ];
+    loop i {
+        initial .rc = 0;
+        while i < checks.len && rc == 0;
+        rc' = checks[i];
+    }.rc
+}

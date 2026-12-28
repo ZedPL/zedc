@@ -1,0 +1,492 @@
+//! Wave 195 (`w195_37`) pre-`v0.9.1` `zedsh` shell parser/evaluator stress & RTG suite (`PortCaps = []`,
+//! `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`, 0 leaks).
+//!
+//! Stress-tests `zedsh` across 6 deterministic + PRNG fuzz dimensions:
+//! 1. Pipes (`|`, `||`, nested subshells, multi-stage streaming, I/O redirects, CLI routing).
+//! 2. Quoting & word splitting (`'...'`, `"..."`, `\x`, empty/adjacent quotes, fail-closed errors).
+//! 3. Environment variable expansion (`$VAR`, `${VAR:-def}`, `${VAR:+alt}`, `$?`, subshell isolation).
+//! 4. POSIX glob expansion (`*`, `?`, `[a-z]`, `[!a-z]`, `**`, backtracking, dotfiles, sort, fallback).
+//! 5. Exit-code propagation (`0..=255` wrap, POSIX `128 + signo` signals, `pipefail`, `exit`, `kill`).
+//! 6. Job control syntax (`&` vs `&&`/`2>&1`/quoted `&`, `%N`/`%+`/`%-`, `jobs`/`fg`/`bg`/`wait`/`kill`).
+
+PortCaps = [];
+
+import diag.text_util.{diag_int_dec, str_trim};
+import span.source_file.{utf8_byte_slice};
+import zedc_full.zedsh_cli.{parse_zedsh_cli_args, zedsh_argv0_is_login, zedsh_invocation_needs_stdin};
+import zedsh.shell_expand.{
+    zedsh_expand_glob,
+    zedsh_expand_vars_and_quotes,
+    zedsh_glob_is_malformed,
+    zedsh_glob_match,
+    zedsh_split_words,
+};
+import zedsh.shell_semantics.{
+    zedsh_clamp_exit_code,
+    zedsh_decode_signal,
+    zedsh_exec_pipeline,
+    zedsh_exec_stage,
+    zedsh_exec_subshell,
+    zedsh_pipeline_exit_code,
+    zedsh_signal_exit_code,
+    zedsh_signal_number,
+    zedsh_split_shell_pipes,
+    zedsh_state_new,
+};
+
+local SEED_BASE = 0x19537001;
+
+/// Job lifecycle status for `zedsh` job-control syntax stress testing.
+type JobStatus = #jobRun | #jobStop | #jobDone(int[0..=255]) | #jobSig(int[0..=255]);
+
+/// Single parsed job entry from a command list containing background `&` terminators.
+struct ParsedJobCmd { cmd: Utf8String, background: bool }
+
+/// Result of parsing job-control background terminators (`&`) in a shell line.
+type JobParseRes = #ok([ParsedJobCmd]) | #emptyBg | #unterminated;
+
+/// Single tracked job in the in-memory `zedsh` job table.
+struct JobEntry { jid: int, cmd: Utf8String, status: JobStatus, rc: int[0..=255] }
+
+local rng_next(s: int) -> int = bitAnd(s * 6364136223846793005 + 1442695040888963407, 0x7FFFFFFFFFFFFFFF);
+
+local rng_mod(s: int, m: int) -> int = if m <= 0 { 0 } else {
+    bitAnd(shr(s, 17), 0x7FFFFFFF) mod m else #divByZero -> @sentinel 0
+};
+
+local b_at(s: Utf8String, i: int) -> int = s.byte_at(i) else #outOfBounds -> @sentinel 0;
+
+local s_at(xs: [Utf8String], i: int) -> Utf8String = xs[i] else #outOfBounds -> @sentinel "";
+
+local i_at(xs: [int[0..=255]], i: int) -> int = xs[i] else #outOfBounds -> @sentinel -1;
+
+local j_at(xs: [ParsedJobCmd], i: int) -> ParsedJobCmd = xs[i]
+    else #outOfBounds -> @sentinel ParsedJobCmd(cmd: "", background: false);
+
+local e_at(xs: [JobEntry], i: int) -> JobEntry = xs[i]
+    else #outOfBounds -> @sentinel JobEntry(jid: 0, cmd: "", status: #jobDone(0), rc: 0);
+
+local slc(s: Utf8String, lo: int, hi: int) -> Utf8String = if hi <= lo { "" } else {
+    utf8_byte_slice(s, lo, hi) else #none -> @sentinel ""
+};
+
+local f_get(fs: Map(Utf8String, Utf8String), k: Utf8String) -> Utf8String = match fs.get(k) {
+    #notFound -> "",
+    v -> v,
+};
+
+local parse_job_commands(line: Utf8String) -> JobParseRes {
+    n = line.byte_len;
+    st = loop {
+        initial .i = 0;
+        initial .seg = 0;
+        initial .in_sq = false;
+        initial .in_dq = false;
+        initial .pdepth = 0;
+        initial .has_code = false;
+        initial .bad_bg = false;
+        initial .out: [ParsedJobCmd] = [];
+        while i < n && !bad_bg;
+        b = b_at(line, i);
+        b1 = if i + 1 < n then b_at(line, i + 1) else 0;
+        prev = if i > 0 then b_at(line, i - 1) else 0;
+        if in_sq {
+            (in_sq', i') = (b != 39, i + 1);
+        } else if in_dq {
+            if b == 92 && i + 1 < n {
+                i' = i + 2;
+            } else {
+                (in_dq', i') = (b != 34, i + 1);
+            };
+        } else if b == 92 && i + 1 < n {
+            (has_code', i') = (true, i + 2);
+        } else if b == 39 {
+            (in_sq', has_code', i') = (true, true, i + 1);
+        } else if b == 34 {
+            (in_dq', has_code', i') = (true, true, i + 1);
+        } else if b == 40 {
+            (pdepth', has_code', i') = (pdepth + 1, true, i + 1);
+        } else if b == 41 {
+            (pdepth', has_code', i') = (max(0, pdepth - 1), true, i + 1);
+        } else if pdepth == 0 && b == 38 {
+            if b1 == 38 {
+                (has_code', i') = (true, i + 2);
+            } else if prev == 62 {
+                (has_code', i') = (true, i + 1);
+            } else if !has_code {
+                bad_bg' = true;
+            } else {
+                out' = out.push(ParsedJobCmd(cmd: str_trim(slc(line, seg, i)), background: true));
+                (seg', has_code', i') = (i + 1, false, i + 1);
+            };
+        } else {
+            if b > 32 {
+                has_code' = true;
+            };
+            i' = i + 1;
+        };
+    };
+    if st.bad_bg { #emptyBg } else if st.in_sq || st.in_dq || st.pdepth > 0 {
+        #unterminated
+    } else if st.has_code {
+        #ok(st.out.push(ParsedJobCmd(cmd: str_trim(slc(line, st.seg, n)), background: false)))
+    } else { #ok(st.out) }
+}
+
+local resolve_job_spec(spec: Utf8String, jobs: [JobEntry], cur_id: int, prev_id: int) -> int {
+    if spec.byte_len < 2 || b_at(spec, 0) != 37 { -1 } else if spec == "%+" || spec == "%%" {
+        cur_id
+    } else if spec == "%-" { prev_id } else {
+        st = loop i {
+            initial .acc = 0;
+            initial .ok = true;
+            while i + 1 < spec.byte_len && ok;
+            b = b_at(spec, i + 1);
+            if b >= 48 && b <= 57 {
+                acc' = acc * 10 + (b - 48);
+            } else {
+                ok' = false;
+            };
+        };
+        if !st.ok || st.acc <= 0 { -1 } else {
+            loop i {
+                initial .found = -1;
+                while i < jobs.len && found < 0;
+                if e_at(jobs, i).jid == st.acc {
+                    found' = st.acc;
+                };
+            }.found
+        }
+    }
+}
+
+/// 1. Stress-tests shell `|` / `||` pipes, nested subshells, redirects, and CLI argument routing.
+local test_pipes_and_redirects_stress() -> int {
+    st0 = zedsh_state_new(
+        "/ws",
+        Map().set("TAG", "alp"),
+        Map().set("in.txt", "alpha\nbeta\nalpine\nalpaca\n"),
+    );
+    r1 = zedsh_exec_pipeline(st0, "cat < in.txt | grep $TAG | wc", "");
+    r2 = zedsh_exec_pipeline(r1.state, "err warn 2>&1 | grep warn > out.log", "");
+    r3 = zedsh_exec_pipeline(r2.state, "echo tail >> out.log", "");
+    r4 = zedsh_exec_stage(r3.state, "err dropme 2>/dev/null", "");
+    r5 = zedsh_exec_stage(r4.state, "err e1 2> e.log", "");
+    r6 = zedsh_exec_stage(r5.state, "err e2 2>> e.log", "");
+    base_ok = r1.exit_code == 0
+        && r1.stdout == "3\n"
+        && r2.exit_code == 0
+        && f_get(r3.state.files, "out.log") == "warn\ntail\n"
+        && r4.exit_code == 1
+        && r4.stderr == ""
+        && f_get(r6.state.files, "e.log") == "e1\ne2\n";
+    inv_l = parse_zedsh_cli_args(["-zedsh", "--interp"]);
+    inv_c = parse_zedsh_cli_args(["zedsh", "-c", "1", "a.zed"]);
+    inv_s = parse_zedsh_cli_args(["zedsh", "--", "-flag.zed", "arg1"]);
+    cli_ok = zedsh_argv0_is_login(["-zedsh"])
+        && inv_l.login_shell
+        && inv_l.interp
+        && zedsh_invocation_needs_stdin(inv_l)
+        && inv_c.err != ""
+        && inv_s.script_path == "-flag.zed"
+        && inv_s.script_args.len == 1
+        && s_at(inv_s.script_args, 0) == "arg1";
+    if !base_ok { 11 } else if !cli_ok { 12 } else {
+        fuzz = loop i {
+            initial .sd = SEED_BASE + 10;
+            initial .fail = 0;
+            while i < 40 && fail == 0;
+            s1 = rng_next(sd);
+            stages = 2 + rng_mod(s1, 5);
+            line = loop k {
+                initial .acc = "echo 'x|y' || true";
+                while k + 1 < stages;
+                acc' = acc ++ " | " ++ (if k mod 2 == 0 then "cat" else "(cat | cat)");
+            }.acc;
+            sp = match zedsh_split_shell_pipes(line) { #emptyPipe -> [], #unterminated -> [], xs -> xs };
+            if sp.len != stages || s_at(sp, 0) != "echo 'x|y' || true" {
+                fail' = 13;
+            };
+            sd' = rng_next(s1);
+        };
+        neg_ok = match zedsh_split_shell_pipes("| cat") { #emptyPipe -> true, _ -> false }
+            && match zedsh_split_shell_pipes("echo a |") { #emptyPipe -> true, _ -> false }
+            && match zedsh_split_shell_pipes("a | | b") { #emptyPipe -> true, _ -> false }
+            && match zedsh_split_shell_pipes("(a | b") { #unterminated -> true, _ -> false }
+            && zedsh_exec_stage(st0, "cat < missing.txt", "").exit_code == 1
+            && zedsh_exec_stage(st0, "echo hi >", "").exit_code == 2;
+        if fuzz.fail != 0 { fuzz.fail } else if !neg_ok { 14 } else { 0 }
+    }
+}
+
+/// 2. Stress-tests single/double quoting, backslash escapes, empty/adjacent tokens, and error paths.
+local test_quoting_and_words_stress() -> int {
+    env = Map().set("A", "alpha").set("B", "beta").set("EMPTY", "");
+    w1 = zedsh_split_words("cmd '' \"\" 'a b' \"$A \\$B \\\"q\\\" \\\\\" 'x'\"$B\"z foo\\ bar", env, 9);
+    w_ok = match w1 {
+        #ok(ws) -> ws.len == 7
+            && s_at(ws, 0) == "cmd"
+            && s_at(ws, 1) == ""
+            && s_at(ws, 2) == ""
+            && s_at(ws, 3) == "a b"
+            && s_at(ws, 4) == "alpha $B \"q\" \\"
+            && s_at(ws, 5) == "xbetaz"
+            && s_at(ws, 6) == "foo bar",
+        _ -> false,
+    };
+    neg_ok = zedsh_expand_vars_and_quotes("'unclosed", env, 0) is #unterminatedQuote
+        && zedsh_expand_vars_and_quotes("\"unclosed\\\"", env, 0) is #unterminatedQuote
+        && zedsh_expand_vars_and_quotes("$" ++ "{OPEN", env, 0) is #unterminatedVar
+        && zedsh_split_words("echo \"$" ++ "{BAD\"", env, 0) is #unterminatedVar;
+    if !w_ok { 21 } else if !neg_ok { 22 } else {
+        fuzz = loop i {
+            initial .sd = SEED_BASE + 20;
+            initial .fail = 0;
+            while i < 48 && fail == 0;
+            s1 = rng_next(sd);
+            s2 = rng_next(s1);
+            tok = "v" ++ diag_int_dec(rng_mod(s1, 997));
+            res = zedsh_split_words(
+                "'$K\\n' \"$K \\$K\" " ++ tok ++ "\\ tail",
+                env.set("K", tok),
+                rng_mod(s2, 255),
+            );
+            ok = match res {
+                #ok(ws) -> ws.len == 3
+                    && s_at(ws, 0) == "$K\\n"
+                    && s_at(ws, 1) == tok ++ " $K"
+                    && s_at(ws, 2) == tok ++ " tail",
+                _ -> false,
+            };
+            if !ok {
+                fail' = 23;
+            };
+            sd' = s2;
+        };
+        fuzz.fail
+    }
+}
+
+/// 3. Stress-tests env expansion (`$VAR`, `${VAR:-def}`, `${VAR:+alt}`, `$?`) and subshell isolation.
+local test_env_expansion_and_subshell_stress() -> int {
+    env0 = Map().set("SET", "val").set("EMPTY", "");
+    expr = "$"
+        ++ "{SET:-d1}/$"
+        ++ "{EMPTY:-d2}/$"
+        ++ "{MISS:-d3}/$"
+        ++ "{SET:+a1}/$"
+        ++ "{EMPTY:+a2}/$"
+        ++ "{MISS:+a3}/$"
+        ++ "{?}/$?/$1/$";
+    e_ok = match zedsh_expand_vars_and_quotes(expr, env0, 42) {
+        #ok(s) -> s == "val/d2/d3/a1///42/42/$1/$",
+        _ -> false,
+    };
+    st0 = zedsh_state_new("/root", env0, Map()) with { pipefail = true };
+    r_sub = zedsh_exec_subshell(
+        st0,
+        [
+            "cd /tmp/sub",
+            "export SET=child",
+            "export NEWV=only",
+            "unset EMPTY",
+            "echo $SET:$NEWV > f",
+            "exit 17",
+        ],
+        "",
+    );
+    iso_ok = r_sub.exit_code == 17
+        && r_sub.state.last_exit == 17
+        && r_sub.state.cwd == "/root"
+        && r_sub.state.pipefail
+        && f_get(r_sub.state.env, "SET") == "val"
+        && f_get(r_sub.state.env, "NEWV") == ""
+        && match r_sub.state.env.get("EMPTY") { #notFound -> false, v -> v == "" }
+        && f_get(r_sub.state.files, "f") == "child:only\n";
+    if !e_ok { 31 } else if !iso_ok { 32 } else {
+        fuzz = loop i {
+            initial .sd = SEED_BASE + 30;
+            initial .fail = 0;
+            while i < 40 && fail == 0;
+            s1 = rng_next(sd);
+            s2 = rng_next(s1);
+            rc_in = rng_mod(s1, 256);
+            val = "u" ++ diag_int_dec(rng_mod(s2, 1000));
+            env_i = Map().set("X", if i mod 2 == 0 then val else "");
+            q = "$" ++ "{X:-def}:$" ++ "{X:+alt}:$?";
+            want = (if i mod 2 == 0 then val ++ ":alt:" else "def::") ++ diag_int_dec(rc_in);
+            if !match zedsh_expand_vars_and_quotes(q, env_i, rc_in) { #ok(got) -> got == want, _ -> false } {
+                fail' = 33;
+            };
+            sd' = s2;
+        };
+        fuzz.fail
+    }
+}
+
+/// 4. Stress-tests POSIX globs (`*`, `?`, `[...]`, `**`, dotfiles, escapes, backtracking, sort, fallback).
+local test_glob_stress() -> int {
+    entries = ["z.zed", "a.zed", "m.zed", ".dot.zed", "sub/x.zed", "sub/d/y.zed", "a*b.txt", "]q", "-q"];
+    g1 = zedsh_expand_glob("*.zed", entries);
+    g2 = zedsh_expand_glob("sub/**.zed", entries);
+    g3 = zedsh_expand_glob("[]-]q", entries);
+    g4 = zedsh_expand_glob(".*.zed", entries);
+    g5 = zedsh_expand_glob("a\\*b.txt", entries);
+    g6 = zedsh_expand_glob("nomatch_*.rs", entries);
+    ok1 = g1.len == 3
+        && s_at(g1, 0) == "a.zed"
+        && s_at(g1, 2) == "z.zed"
+        && g2.len == 2
+        && s_at(g2, 0) == "sub/d/y.zed"
+        && g3.len == 2
+        && s_at(g3, 0) == "-q"
+        && s_at(g3, 1) == "]q"
+        && g4.len == 1
+        && s_at(g4, 0) == ".dot.zed"
+        && g5.len == 1
+        && s_at(g5, 0) == "a*b.txt"
+        && g6.len == 1
+        && s_at(g6, 0) == "nomatch_*.rs";
+    long_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    bt_ok = !zedsh_glob_match("*a*a*a*a*b", long_a)
+        && zedsh_glob_match("*a*a*a*a*b", long_a ++ "b")
+        && !zedsh_glob_match("*.zed", ".dot.zed")
+        && !zedsh_glob_match("sub/*.zed", "sub/d/y.zed")
+        && !zedsh_glob_match("a?b", "a/b")
+        && zedsh_glob_is_malformed("[abc")
+        && !zedsh_glob_match("[abc", "a");
+    if !ok1 { 41 } else if !bt_ok { 42 } else {
+        fuzz = loop i {
+            initial .sd = SEED_BASE + 40;
+            initial .fail = 0;
+            while i < 32 && fail == 0;
+            s1 = rng_next(sd);
+            pool = loop k {
+                initial .acc: [Utf8String] = [];
+                initial .rs = s1;
+                while k < 10;
+                nr = rng_next(rs);
+                acc' = acc.push(from_codepoint(97 + rng_mod(nr, 26)) ++ diag_int_dec(k) ++ ".zed");
+                rs' = nr;
+            }.acc;
+            exp = zedsh_expand_glob("[a-z]?.zed", pool);
+            sorted_ok = loop k {
+                initial .ok = exp.len == 10;
+                while k + 1 < exp.len && ok;
+                if b_at(s_at(exp, k), 0) > b_at(s_at(exp, k + 1), 0) {
+                    ok' = false;
+                };
+            }.ok;
+            if !sorted_ok {
+                fail' = 43;
+            };
+            sd' = rng_next(s1);
+        };
+        fuzz.fail
+    }
+}
+
+/// 5. Stress-tests exit-code wrapping, POSIX signal encode/decode, `pipefail`, `exit`, and `kill`.
+local test_exit_codes_and_signals_stress() -> int {
+    sig_ok = zedsh_signal_number(#sigHup) == 1
+        && zedsh_signal_exit_code(#sigHup) == 129
+        && zedsh_signal_exit_code(#sigInt) == 130
+        && zedsh_signal_exit_code(#sigQuit) == 131
+        && zedsh_signal_exit_code(#sigKill) == 137
+        && zedsh_signal_exit_code(#sigPipe) == 141
+        && zedsh_signal_exit_code(#sigTerm) == 143
+        && zedsh_decode_signal(129) is #sigHup
+        && zedsh_decode_signal(137) is #sigKill
+        && zedsh_decode_signal(143) is #sigTerm
+        && zedsh_decode_signal(0) is #none
+        && zedsh_decode_signal(255) is #none;
+    st_n = zedsh_state_new("/", Map(), Map());
+    st_p = st_n with { pipefail = true };
+    r_np = zedsh_exec_pipeline(st_n, "kill -PIPE | true", "");
+    r_pf = zedsh_exec_pipeline(st_p, "kill -PIPE | true", "");
+    cmd_ok = r_np.exit_code == 0
+        && r_pf.exit_code == 141
+        && i_at(r_pf.stage_codes, 0) == 141
+        && i_at(r_pf.stage_codes, 1) == 0
+        && zedsh_exec_stage(st_n, "exit -1", "").exit_code == 255
+        && zedsh_exec_stage(st_n, "exit 258", "").exit_code == 2
+        && zedsh_exec_stage(st_n, "exit nope", "").exit_code == 2
+        && zedsh_exec_stage(st_n, "missing_bin_w195", "").exit_code == 127;
+    if !sig_ok { 51 } else if !cmd_ok { 52 } else {
+        fuzz = loop i {
+            initial .sd = SEED_BASE + 50;
+            initial .fail = 0;
+            while i < 64 && fail == 0;
+            s1 = rng_next(sd);
+            s2 = rng_next(s1);
+            raw = rng_mod(s1, 2000) - 1000;
+            c0 = zedsh_clamp_exit_code(rng_mod(s1, 3) * 7);
+            c1 = zedsh_clamp_exit_code(rng_mod(s2, 4) * 5);
+            c2 = zedsh_clamp_exit_code(if i mod 3 == 0 then 0 else 1);
+            want_pf = if c2 != 0 then c2 else if c1 != 0 then c1 else c0;
+            if zedsh_clamp_exit_code(raw) != (raw mod 256 + 256) mod 256
+                || zedsh_pipeline_exit_code([c0, c1, c2], false) != c2
+                || zedsh_pipeline_exit_code([c0, c1, c2], true) != want_pf {
+                fail' = 53;
+            };
+            sd' = s2;
+        };
+        fuzz.fail
+    }
+}
+
+/// 6. Stress-tests job control syntax (`&`, `&&`, `2>&1`, `%N`/`%+`/`%-`, `jobs`/`fg`/`bg`/`wait`/`kill`).
+local test_job_control_syntax_stress() -> int {
+    p_ok = match parse_job_commands("echo bg1 | wc & err e 2>&1 & a && echo fg") {
+        #ok(js) -> js.len == 3
+            && j_at(js, 0).cmd == "echo bg1 | wc"
+            && j_at(js, 0).background
+            && j_at(js, 1).cmd == "err e 2>&1"
+            && j_at(js, 1).background
+            && j_at(js, 2).cmd == "a && echo fg"
+            && !j_at(js, 2).background,
+        _ -> false,
+    };
+    qt_ok = match parse_job_commands("echo 'a & b' \"c & d\" \\& (x & y)") {
+        #ok(js) -> js.len == 1 && !j_at(js, 0).background,
+        _ -> false,
+    };
+    neg_ok = parse_job_commands("& echo bad") is #emptyBg
+        && parse_job_commands("echo a & & echo b") is #emptyBg
+        && parse_job_commands("echo 'open &") is #unterminated
+        && parse_job_commands("(sleep 1 &") is #unterminated;
+    if !p_ok { 61 } else if !qt_ok { 62 } else if !neg_ok { 63 } else {
+        st0 = zedsh_state_new("/jobs", Map(), Map()) with { pipefail = true };
+        r_j1 = zedsh_exec_pipeline(st0, "echo one | wc", "");
+        r_j2 = zedsh_exec_pipeline(r_j1.state, "kill -TERM | true", "");
+        j1 = JobEntry(jid: 1, cmd: "echo one | wc", status: #jobDone(r_j1.exit_code), rc: r_j1.exit_code);
+        j2 = JobEntry(jid: 2, cmd: "kill -TERM | true", status: #jobSig(r_j2.exit_code), rc: r_j2.exit_code);
+        j3 = JobEntry(jid: 3, cmd: "cat", status: #jobStop, rc: 0);
+        tbl = [j1, j2, j3];
+        spec_ok = resolve_job_spec("%1", tbl, 3, 2) == 1
+            && resolve_job_spec("%+", tbl, 3, 2) == 3
+            && resolve_job_spec("%%", tbl, 3, 2) == 3
+            && resolve_job_spec("%-", tbl, 3, 2) == 2
+            && resolve_job_spec("%99", tbl, 3, 2) == -1
+            && resolve_job_spec("1", tbl, 3, 2) == -1
+            && resolve_job_spec("%abc", tbl, 3, 2) == -1;
+        resumed = j3 with { status = #jobRun };
+        st_ok = r_j1.stdout == "1\n"
+            && r_j1.exit_code == 0
+            && r_j2.exit_code == 143
+            && zedsh_decode_signal(j2.rc) is #sigTerm
+            && j1.status is #jobDone(0)
+            && resumed.status is #jobRun;
+        if !spec_ok { 64 } else if !st_ok { 65 } else { 0 }
+    }
+}
+
+/// Runs all Wave 195 (`w195_37`) `zedsh` shell parser/evaluator RTG stress tests (`0` = pass).
+main() -> int {
+    r1 = test_pipes_and_redirects_stress();
+    r2 = if r1 != 0 then r1 else test_quoting_and_words_stress();
+    r3 = if r2 != 0 then r2 else test_env_expansion_and_subshell_stress();
+    r4 = if r3 != 0 then r3 else test_glob_stress();
+    r5 = if r4 != 0 then r4 else test_exit_codes_and_signals_stress();
+    if r5 != 0 then r5 else test_job_control_syntax_stress()
+}

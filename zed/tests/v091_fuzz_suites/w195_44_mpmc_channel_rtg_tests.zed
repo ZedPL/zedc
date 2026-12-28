@@ -1,0 +1,484 @@
+//! Pre-`v0.9.1` strict zero-leak native RTG stress suite (`w195_44`) for pure-RT futex, mutex, condvar, and
+//! MPMC bounded channel correctness under high contention, wake-all storms, and clean channel close.
+//!
+//! 5 deterministic pure-in-memory campaigns (`PortCaps = []`, zero C shims, `0` leaks):
+//! 1. Futex contention, 32-waiter bitset wake-all storms, stale `#mismatch`, macOS ulock, Windows wake-all.
+//! 2. Contended 12-thread FIFO `TicketLock` mutex & 10-waiter condvar broadcast + lost-wakeup immunity.
+//! 3. Bounded MPMC high contention (4Px4C, 6Px6C, 8Px2C, 2Px8C): exact-once, FIFO, balance = 0, 0 waiters.
+//! 4. MPMC wake-all thundering-herd storms (16 parked producers & 16 parked consumers re-parking cleanly).
+//! 5. Clean close under parked producers/consumers, FIFO drain, multi-channel isolation, & negative guards.
+
+PortCaps = [];
+
+import rt_os.os_thread_futex as fx;
+import rt_os.os_thread_futex.{DARWIN_ULOCK_OP, LINUX_FUTEX_ERR, LINUX_FUTEX_OP, WIN_SYNC_ABI};
+
+local CFG = {
+    #maxW -> 1024,
+    #mul -> 1103515245,
+    #add -> 12345,
+    #mod -> 2147483647,
+    #stride -> 1024,
+    #chA -> 4096,
+    #chB -> 4104,
+    #cv -> 4112,
+    #lx -> 8192,
+};
+
+/// Bounded MPMC channel operation status.
+type ChanSt = #ok | #wouldBlock | #closed | #invalidArg;
+
+/// Pure-RT bounded MPMC channel backed by `TicketLock` and two `FutexTable` words (`nf`, `nf + 4`).
+struct MpmcChan {
+    cap: int,
+    head: int,
+    count: int,
+    buf: [int],
+    closed: bool,
+    lock: fx.TicketLock,
+    nf: int,
+    ft: fx.FutexTable,
+}
+
+/// Result of a bounded MPMC send/recv/close operation.
+struct OpRes { ch: MpmcChan, st: ChanSt, val: int, wk: [int] }
+
+/// High-contention MPMC scheduler simulation state.
+struct Sim {
+    ch: MpmcChan,
+    seed: int,
+    ps: [int],
+    pp: [int],
+    cp: [int],
+    seen: [int],
+    pl: [int],
+    got: int,
+    bal: int,
+    ok: bool,
+}
+
+local gi(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> @sentinel -1;
+
+local si(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> @sentinel xs;
+
+local imod(a: int, b: int) -> int = a mod b else #divByZero -> @sentinel 0;
+
+local idiv(a: int, b: int) -> int = a div b else #divByZero -> @sentinel 0;
+
+local fill_arr(n: int, v: int) -> [int] = loop i {
+    initial .o: [int] = [];
+    while i < n;
+    o' = o.push(v);
+}.o;
+
+local fx_ld(ft: fx.FutexTable, a: int) -> int = match fx.futex_load(ft, a) { #badAddr -> -1, v -> v };
+
+local fx_bump(ft: fx.FutexTable, a: int) -> fx.FutexTable = match fx.futex_store(ft, a, fx_ld(ft, a) + 1) {
+    #badAddr -> ft,
+    t -> t,
+};
+
+local fx_we(ft: fx.FutexTable, a: int, exp: int, tid: int) -> fx.FutexWaitRes = fx.linux_futex_wait(
+    ft,
+    a,
+    exp,
+    tid,
+    -1,
+    LINUX_FUTEX_OP[#waitPrivate],
+    LINUX_FUTEX_OP[#bitsetMatchAny],
+);
+
+local fx_wait(ft: fx.FutexTable, a: int, tid: int) -> fx.FutexWaitRes = fx_we(ft, a, fx_ld(ft, a), tid);
+
+local fx_wake(ft: fx.FutexTable, a: int, wall: bool) -> fx.FutexWakeRes = fx.linux_futex_wake(
+    fx_bump(ft, a),
+    a,
+    if wall then CFG[#maxW] else 1,
+    LINUX_FUTEX_OP[#wakePrivate],
+    LINUX_FUTEX_OP[#bitsetMatchAny],
+);
+
+local lock_rel(lk: fx.TicketLock, tid: int) -> fx.TicketLock = match fx.ticket_lock_unlock(lk, tid) {
+    #notLocked -> lk,
+    #notOwner -> lk,
+    nl -> nl,
+};
+
+local op(ch: MpmcChan, st: ChanSt, val: int, wk: [int]) -> OpRes = OpRes(ch:, st:, val:, wk:);
+
+local chan_new(ft: fx.FutexTable, cap: int, nf: int) -> MpmcChan | #invalidArg = if cap < 1 {
+    #invalidArg
+} else {
+    match fx.futex_register(ft, nf, 0) {
+        #badAddr -> #invalidArg,
+        f1 -> match fx.futex_register(f1, nf + 4, 0) {
+            #badAddr -> #invalidArg,
+            f2 -> MpmcChan(
+                cap:,
+                head: 0,
+                count: 0,
+                buf: fill_arr(cap, 0),
+                closed: false,
+                lock: fx.ticket_lock_new(),
+                nf:,
+                ft: f2,
+            ),
+        },
+    }
+};
+
+local chan_send(ch: MpmcChan, tid: int, val: int, wall: bool) -> OpRes = if tid <= 0 {
+    op(ch, #invalidArg, 0, [])
+} else {
+    ar = fx.ticket_lock_acquire(ch.lock, tid);
+    cu = ch with { lock = lock_rel(ar.lock, tid) };
+    if !ar.acquired { op(ch, #wouldBlock, 0, []) } else if ch.closed {
+        op(cu, #closed, 0, [])
+    } else if ch.count >= ch.cap {
+        op(cu with { ft = fx_wait(ch.ft, ch.nf, tid).tbl }, #wouldBlock, 0, [])
+    } else {
+        kr = fx_wake(ch.ft, ch.nf + 4, wall);
+        tl = imod(ch.head + ch.count, ch.cap);
+        op(cu with { count = ch.count + 1, buf = si(ch.buf, tl, val), ft = kr.tbl }, #ok, val, kr.woken_tids)
+    }
+};
+
+local chan_recv(ch: MpmcChan, tid: int, wall: bool) -> OpRes = if tid <= 0 {
+    op(ch, #invalidArg, 0, [])
+} else {
+    ar = fx.ticket_lock_acquire(ch.lock, tid);
+    cu = ch with { lock = lock_rel(ar.lock, tid) };
+    if !ar.acquired { op(ch, #wouldBlock, 0, []) } else if ch.count == 0 {
+        if ch.closed { op(cu, #closed, 0, []) } else {
+            op(cu with { ft = fx_wait(ch.ft, ch.nf + 4, tid).tbl }, #wouldBlock, 0, [])
+        }
+    } else {
+        v = gi(ch.buf, ch.head);
+        kr = fx_wake(ch.ft, ch.nf, wall);
+        op(
+            cu with {
+                head = imod(ch.head + 1, ch.cap),
+                count = ch.count - 1,
+                buf = si(ch.buf, ch.head, 0),
+                ft = kr.tbl,
+            },
+            #ok,
+            v,
+            kr.woken_tids,
+        )
+    }
+};
+
+local chan_close(ch: MpmcChan, tid: int) -> OpRes {
+    ar = fx.ticket_lock_acquire(ch.lock, tid);
+    if !ar.acquired { op(ch, #wouldBlock, 0, []) } else {
+        kp = fx_wake(ch.ft, ch.nf, true);
+        kc = fx_wake(kp.tbl, ch.nf + 4, true);
+        op(
+            ch with { closed = true, lock = lock_rel(ar.lock, tid), ft = kc.tbl },
+            if ch.closed then #closed else #ok,
+            kp.woken_count,
+            kc.woken_tids,
+        )
+    }
+}
+
+local chan_n(ch: MpmcChan, n: int, tid0: int, v0: int, send: bool) -> MpmcChan = loop i {
+    initial .c = ch;
+    while i < n;
+    c' = if send then chan_send(c, tid0 + i, v0 + i, false).ch else chan_recv(c, tid0 + i, false).ch;
+}.c;
+
+/// Campaign 1: Futex contention, 32-waiter bitset wake-all storms, stale mismatch, macOS/Windows wake-all.
+local test_futex_wake_all_storms() -> bool {
+    op_wb = bitOr(LINUX_FUTEX_OP[#waitBitset], LINUX_FUTEX_OP[#waitPrivate]);
+    op_kb = bitOr(LINUX_FUTEX_OP[#wakeBitset], LINUX_FUTEX_OP[#waitPrivate]);
+    f0 = fx.futex_table_new();
+    t0 = match fx.futex_register(f0, CFG[#lx], 7) { #badAddr -> f0, t -> t };
+    pk = loop i {
+        initial .t = t0;
+        initial .ok = true;
+        while i < 32;
+        wr = fx.linux_futex_wait(t, CFG[#lx], 7, 100 + i, -1, op_wb, if imod(i, 2) == 0 then 2 else 1);
+        t' = wr.tbl;
+        ok' = ok && wr.status == #parked && wr.raw_rc == 0;
+    };
+    st = fx_we(pk.t, CFG[#lx], 6, 999);
+    ko = fx.linux_futex_wake(pk.t, CFG[#lx], CFG[#maxW], op_kb, 1);
+    ke = fx.linux_futex_wake(ko.tbl, CFG[#lx], CFG[#maxW], op_kb, 2);
+    fifo = loop i {
+        initial .ok = ko.woken_count == 16 && ke.woken_count == 16;
+        while i < 16;
+        ok' = ok && gi(ko.woken_tids, i) == 100 + i * 2 + 1 && gi(ke.woken_tids, i) == 100 + i * 2;
+    }.ok;
+    t1 = match fx.futex_register(ke.tbl, CFG[#chB], 42) { #badAddr -> ke.tbl, t -> t };
+    t2 = match fx.futex_register(t1, CFG[#chB] + 4, 99) { #badAddr -> t1, t -> t };
+    xos = loop i {
+        initial .t = t2;
+        while i < 16;
+        m = fx.macos_ulock_wait(t, DARWIN_ULOCK_OP[#compareAndWait], CFG[#chB], 42, 200 + i, 0).tbl;
+        t' = fx.win_wait_on_address(m, CFG[#chB] + 4, 99, 4, 300 + i, WIN_SYNC_ABI[#infinite]).tbl;
+    }.t;
+    mc_op = bitOr(DARWIN_ULOCK_OP[#compareAndWait], DARWIN_ULOCK_OP[#wakeAll]);
+    mw = fx.macos_ulock_wake(xos, mc_op, CFG[#chB], 0);
+    ww = fx.win_wake_by_address(mw.tbl, CFG[#chB] + 4, true);
+    w0 = fx.futex_waiter_count(ke.tbl, CFG[#lx])
+        + fx.futex_waiter_count(ww.tbl, CFG[#chB])
+        + fx.futex_waiter_count(ww.tbl, CFG[#chB] + 4);
+    ok1 = pk.ok && fifo && st.status == #mismatch && st.raw_rc == -LINUX_FUTEX_ERR[#eagain];
+    ok1 && mw.woken_count == 16 && ww.woken_count == 16 && w0 == 0
+}
+
+/// Campaign 2: Contended 12-thread FIFO `TicketLock` mutex & 10-waiter condvar broadcast + FIFO reacq.
+local test_mutex_condvar_storms() -> bool {
+    q = loop i {
+        initial .lk = fx.ticket_lock_new();
+        initial .tks: [int] = [];
+        initial .ok = true;
+        while i < 12;
+        ar = fx.ticket_lock_acquire(lk, i + 1);
+        lk' = ar.lock;
+        tks' = tks.push(ar.ticket);
+        ok' = ok && ar.ticket == i && ar.acquired == (i == 0);
+    };
+    neg = !fx.ticket_lock_try_enter(q.lk, 5, gi(q.tks, 4)).acquired
+        && match fx.ticket_lock_unlock(q.lk, 2) { #notOwner -> true, _ -> false };
+    dr = loop i {
+        initial .lk = q.lk;
+        initial .ok = true;
+        while i < 12;
+        li = if i == 0 then lk else fx.ticket_lock_try_enter(lk, i + 1, gi(q.tks, i)).lock;
+        ok' = ok
+            && match fx.ticket_lock_unlock(li, i + 1) { #notLocked -> false, #notOwner -> false, _ -> true };
+        lk' = lock_rel(li, i + 1);
+    };
+    f0 = fx.futex_table_new();
+    ft0 = match fx.futex_register(f0, CFG[#cv], 0) { #badAddr -> f0, t -> t };
+    cp = loop i {
+        initial .ft = ft0;
+        initial .lk = dr.lk;
+        initial .ok = true;
+        while i < 10;
+        ar = fx.ticket_lock_acquire(lk, 50 + i);
+        wr = fx_wait(ft, CFG[#cv], 50 + i);
+        ft' = wr.tbl;
+        lk' = lock_rel(ar.lock, 50 + i);
+        ok' = ok && ar.acquired && wr.status == #parked;
+    };
+    rc = fx_we(fx_bump(cp.ft, CFG[#cv]), CFG[#cv], 0, 99).status == #mismatch;
+    bc = fx_wake(cp.ft, CFG[#cv], true);
+    ra = loop i {
+        initial .lk = cp.lk;
+        initial .ok = bc.woken_count == 10;
+        while i < bc.woken_tids.len;
+        tid = gi(bc.woken_tids, i);
+        ar = fx.ticket_lock_acquire(lk, tid);
+        lk' = lock_rel(ar.lock, tid);
+        ok' = ok && ar.acquired && tid == 50 + i;
+    };
+    ok1 = q.ok && neg && dr.ok && cp.ok && rc && ra.ok;
+    ok1 && ra.lk.acquisitions == 32 && fx.futex_waiter_count(bc.tbl, CFG[#cv]) == 0
+}
+
+local wake_f(fl: [int], tids: [int], base: int) -> [int] = loop i {
+    initial .o = fl;
+    while i < tids.len;
+    idx = gi(tids, i) - base;
+    o' = if idx >= 0 && idx < o.len then si(o, idx, 0) else o;
+}.o;
+
+local pick_r(fl: [int], dn: [int], lim: int, st: int) -> int = loop i {
+    initial .h = -1;
+    while i < fl.len && h < 0;
+    idx = imod(st + i, fl.len);
+    h' = if gi(fl, idx) == 0 && (lim < 0 || gi(dn, idx) < lim) then idx else -1;
+}.h;
+
+local sim_step(s: Sim, np: int, nc: int, cap: int, pp: int, wall: bool) -> Sim {
+    raw = imod(s.seed * CFG[#mul] + CFG[#add], CFG[#mod]);
+    ns = if raw < 0 then raw + CFG[#mod] else raw;
+    pi = pick_r(s.pp, s.ps, pp, imod(idiv(ns, 2), np));
+    ci = pick_r(s.cp, s.cp, -1, imod(idiv(ns, 4), nc));
+    if if imod(ns, 2) == 0 then pi >= 0 else ci < 0 && pi >= 0 {
+        seq = gi(s.ps, pi);
+        msg = pi * CFG[#stride] + seq;
+        sr = chan_send(s.ch, 100 + pi, msg, wall);
+        ok = sr.st == #ok;
+        s with {
+            ch = sr.ch,
+            seed = ns,
+            ps = if ok then si(s.ps, pi, seq + 1) else s.ps,
+            pp = if sr.st == #wouldBlock then si(s.pp, pi, 1) else s.pp,
+            cp = wake_f(s.cp, sr.wk, 200),
+            bal = if ok then s.bal + msg else s.bal,
+            ok = s.ok && sr.ch.count >= 0 && sr.ch.count <= cap,
+        }
+    } else if ci >= 0 {
+        rr = chan_recv(s.ch, 200 + ci, wall);
+        pid = idiv(rr.val, CFG[#stride]);
+        seq = imod(rr.val, CFG[#stride]);
+        slot = pid * pp + seq;
+        ok = rr.st == #ok;
+        f_ok = !ok || pid >= 0 && pid < np && seq == gi(s.pl, pid) + 1 && gi(s.seen, slot) == 0;
+        s with {
+            ch = rr.ch,
+            seed = ns,
+            pp = wake_f(s.pp, rr.wk, 100),
+            cp = if rr.st == #wouldBlock then si(s.cp, ci, 1) else s.cp,
+            seen = if ok then si(s.seen, slot, 1) else s.seen,
+            pl = if ok then si(s.pl, pid, seq) else s.pl,
+            got = if ok then s.got + 1 else s.got,
+            bal = if ok then s.bal - rr.val else s.bal,
+            ok = s.ok && f_ok && rr.ch.count >= 0 && rr.ch.count <= cap,
+        }
+    } else { s with { seed = ns, ok = false } }
+}
+
+local run_mpmc(np: int, nc: int, cap: int, pp: int, seed0: int) -> bool = match chan_new(
+    fx.futex_table_new(),
+    cap,
+    CFG[#chA],
+) {
+    #invalidArg -> false,
+    c0 -> {
+        tot = np * pp;
+        s0 = Sim(
+            ch: c0,
+            seed: seed0,
+            ps: fill_arr(np, 0),
+            pp: fill_arr(np, 0),
+            cp: fill_arr(nc, 0),
+            seen: fill_arr(tot, 0),
+            pl: fill_arr(np, -1),
+            got: 0,
+            bal: 0,
+            ok: true,
+        );
+        fn = loop step {
+            initial .s = s0;
+            while s.got < tot && step < tot * 16;
+            s' = sim_step(s, np, nc, cap, pp, imod(step, 7) == 0);
+        }.s;
+        all = loop i {
+            initial .ok = true;
+            while i < tot;
+            ok' = ok && gi(fn.seen, i) == 1;
+        }.ok;
+        w0 = fx.futex_waiter_count(fn.ch.ft, CFG[#chA]) + fx.futex_waiter_count(fn.ch.ft, CFG[#chA] + 4);
+        fn.ok && all && fn.got == tot && fn.bal == 0 && fn.ch.count == 0 && w0 == 0
+    },
+};
+
+/// Campaign 3: High-contention bounded MPMC conservation across symmetric and asymmetric topologies.
+local test_mpmc_contention() -> bool = run_mpmc(4, 4, 4, 16, 1337)
+    && run_mpmc(6, 6, 8, 12, 4242)
+    && run_mpmc(8, 2, 4, 8, 9001)
+    && run_mpmc(2, 8, 4, 32, 7777);
+
+/// Campaign 4: Thundering-herd wake-all storms on full and empty bounded MPMC channels.
+local test_mpmc_thundering_herd() -> bool {
+    p_ok = match chan_new(fx.futex_table_new(), 4, CFG[#chA]) {
+        #invalidArg -> false,
+        c0 -> {
+            p16 = chan_n(chan_n(c0, 4, 10, 1000, true), 16, 100, 2000, true);
+            r2 = chan_recv(chan_recv(p16, 50, false).ch, 51, true);
+            rp = loop i {
+                initial .c = r2.ch;
+                initial .sn = 0;
+                initial .rk = 0;
+                while i < r2.wk.len;
+                sr = chan_send(c, gi(r2.wk, i), 3000 + i, false);
+                c' = sr.ch;
+                sn' = sn + (if sr.st == #ok then 1 else 0);
+                rk' = rk + (if sr.st == #wouldBlock then 1 else 0);
+            };
+            ok1 = fx.futex_waiter_count(p16.ft, CFG[#chA]) == 16 && r2.wk.len == 15 && rp.sn == 2;
+            ok1 && rp.rk == 13 && fx.futex_waiter_count(rp.c.ft, CFG[#chA]) == 13
+        },
+    };
+    c_ok = match chan_new(fx.futex_table_new(), 4, CFG[#chB]) {
+        #invalidArg -> false,
+        c0 -> {
+            c16 = chan_n(c0, 16, 200, 0, false);
+            s3 = chan_send(chan_send(chan_send(c16, 70, 11, false).ch, 71, 22, false).ch, 72, 33, true);
+            cr = loop i {
+                initial .c = s3.ch;
+                initial .gt = 0;
+                initial .sm = 0;
+                initial .rk = 0;
+                while i < s3.wk.len;
+                rr = chan_recv(c, gi(s3.wk, i), false);
+                c' = rr.ch;
+                gt' = gt + (if rr.st == #ok then 1 else 0);
+                sm' = sm + (if rr.st == #ok then rr.val else 0);
+                rk' = rk + (if rr.st == #wouldBlock then 1 else 0);
+            };
+            ok1 = fx.futex_waiter_count(c16.ft, CFG[#chB] + 4) == 16 && s3.wk.len == 14 && cr.gt == 3;
+            ok1 && cr.sm == 66 && cr.rk == 11 && fx.futex_waiter_count(cr.c.ft, CFG[#chB] + 4) == 11
+        },
+    };
+    p_ok && c_ok
+}
+
+/// Campaign 5: Clean close under parked producers/consumers, FIFO drain, isolation, & negative controls.
+local test_mpmc_clean_close_and_isolation() -> bool {
+    f0 = fx.futex_table_new();
+    neg = match chan_new(f0, 0, CFG[#chA]) { #invalidArg -> true, _ -> false }
+        && match chan_new(f0, 4, 4097) { #invalidArg -> true, _ -> false };
+    both = match chan_new(f0, 4, CFG[#chA]) {
+        #invalidArg -> false,
+        a0 -> match chan_new(a0.ft, 4, CFG[#chB]) {
+            #invalidArg -> false,
+            b0 -> {
+                s_inv = chan_send(a0 with { ft = b0.ft }, 0, 1, false);
+                r_inv = chan_recv(s_inv.ch, -3, false);
+                a_pk = chan_n(chan_n(a0 with { ft = r_inv.ch.ft }, 4, 10, 101, true), 8, 100, 500, true);
+                b_pk = chan_n(b0 with { ft = a_pk.ft }, 12, 300, 0, false);
+                cl1 = chan_close(a_pk with { ft = b_pk.ft }, 1);
+                cl2 = chan_close(cl1.ch, 1);
+                iso_b12 = fx.futex_waiter_count(cl2.ch.ft, CFG[#chB] + 4) == 12;
+                pc = loop i {
+                    initial .c = cl2.ch;
+                    initial .ok = cl1.val == 8 && cl1.st == #ok && cl2.st == #closed;
+                    while i < 8;
+                    sr = chan_send(c, 100 + i, 999, false);
+                    c' = sr.ch;
+                    ok' = ok && sr.st == #closed;
+                };
+                dr = loop i {
+                    initial .c = pc.c;
+                    initial .ok = true;
+                    while i < 4;
+                    rr = chan_recv(c, 200 + i, false);
+                    c' = rr.ch;
+                    ok' = ok && rr.st == #ok && rr.val == 101 + i;
+                };
+                eof = chan_recv(dr.c, 205, false);
+                cl_b = chan_close(b_pk with { ft = eof.ch.ft }, 2);
+                cc = loop i {
+                    initial .c = cl_b.ch;
+                    initial .ok = cl_b.wk.len == 12 && cl_b.st == #ok;
+                    while i < cl_b.wk.len;
+                    rr = chan_recv(c, gi(cl_b.wk, i), false);
+                    c' = rr.ch;
+                    ok' = ok && rr.st == #closed;
+                };
+                w0 = fx.futex_waiter_count(cc.c.ft, CFG[#chA])
+                    + fx.futex_waiter_count(cc.c.ft, CFG[#chA] + 4)
+                    + fx.futex_waiter_count(cc.c.ft, CFG[#chB] + 4);
+                ok1 = s_inv.st == #invalidArg && r_inv.st == #invalidArg && iso_b12 && pc.ok && dr.ok;
+                ok1 && eof.st == #closed && cc.ok && w0 == 0
+            },
+        },
+    };
+    neg && both
+}
+
+/// Entry point returning `0` on full pass or `1..=5` on first failing campaign.
+main() -> int {
+    if !test_futex_wake_all_storms() { 1 } else if !test_mutex_condvar_storms() {
+        2
+    } else if !test_mpmc_contention() { 3 } else if !test_mpmc_thundering_herd() {
+        4
+    } else if !test_mpmc_clean_close_and_isolation() { 5 } else { 0 }
+}

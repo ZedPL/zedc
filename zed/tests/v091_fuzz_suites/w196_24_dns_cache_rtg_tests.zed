@@ -1,0 +1,500 @@
+//! Wave 196 (`w196_24`) pre-`v0.9.1` pure-Zed strict zero-leak native RTG verification suite
+//! (`PortCaps = []`).
+//!
+//! Verifies DNS LRU resolver cache with: (1) capacity-bounded LRU eviction & RFC 1035 case/dot
+//! canonicalization; (2) TTL clamping, exact boundary expiration, and expired-entry sweeping; (3) RFC 2308
+//! negative NXDOMAIN (cross-QType) & NODATA (per-QType) caching; (4) RFC 1794 independent round-robin A/AAAA
+//! RRset rotation; (5) CNAME chain resolution, min-TTL propagation, cycle detection (1/2/3-cycles), and
+//! max-hop cap; (6) Perceus CoW isolation & deterministic LCG fuzz.
+
+PortCaps = [];
+
+local type Str = Utf8String;
+
+local CFG = {
+    #qtA -> 1,
+    #qtCname -> 5,
+    #qtAaaa -> 28,
+    #qtNx -> 255,
+    #maxHops -> 8,
+    #maxTtl -> 86400,
+    #maxNegTtl -> 300,
+    #lcgMul -> 1103515245,
+    #lcgInc -> 12345,
+    #lcgMod -> 2147483647,
+};
+
+type CacheKind = #pos([Str]) | #cname(Str) | #nxdomain(int) | #nodata(int);
+
+struct CacheEntry { key: Str, kind: CacheKind, expires_at: int, last_used: int, rr_cursor: int }
+
+struct DnsCache {
+    cap: int,
+    tick: int,
+    entries: Map(Str, CacheEntry),
+    order: [Str],
+    hits: int,
+    misses: int,
+    evictions: int,
+    neg_hits: int,
+    expirations: int,
+}
+
+type ResolveOutcome = #resolved([Str], int, [Str])
+    | #nxdomain(int)
+    | #nodata(int)
+    | #miss
+    | #cnameLoop([Str])
+    | #cnameCapExceeded([Str]);
+
+struct QueryRes { cache: DnsCache, out: ResolveOutcome }
+
+local lcg_next(s: int) -> int = bitAnd(s * CFG[#lcgMul] + CFG[#lcgInc], CFG[#lcgMod]);
+
+local min_i(a: int, b: int) -> int = if a < b { a } else { b };
+
+local gs(xs: [Str], i: int) -> Str = xs[i] else #outOfBounds -> @sentinel "";
+
+local str_arr_has(xs: [Str], target: Str) -> bool = loop i {
+    initial .hit = false;
+    while i < xs.len && !hit;
+    hit' = gs(xs, i) == target;
+}.hit;
+
+local str_arr_eq(a: [Str], b: [Str]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = gs(a, i) == gs(b, i);
+    }.ok;
+
+local canon_name(name: Str) -> Str = loop step {
+    initial .s = name.lower();
+    while s.byte_len > 0 && s.ends_with(".");
+    s' = s.slice(0, s.byte_len - 1);
+}.s;
+
+local qtype_tag(qt: int) -> Str = if qt == CFG[#qtA] { "A" } else if qt == CFG[#qtAaaa] { "AAAA" } else if qt
+    == CFG[#qtCname] { "CNAME" } else { "NX" };
+
+local make_key(name: Str, qt: int) -> Str = canon_name(name) ++ "|" ++ qtype_tag(qt);
+
+local clamp_ttl(ttl: int, is_neg: bool) -> int {
+    hi = if is_neg { CFG[#maxNegTtl] } else { CFG[#maxTtl] };
+    if ttl <= 0 { 0 } else if ttl > hi { hi } else { ttl }
+}
+
+local cache_new(cap: int) -> DnsCache {
+    empty_m: Map(Str, CacheEntry) = Map();
+    DnsCache(
+        cap: if cap < 1 { 1 } else { cap },
+        tick: 0,
+        entries: empty_m,
+        order: [],
+        hits: 0,
+        misses: 0,
+        evictions: 0,
+        neg_hits: 0,
+        expirations: 0,
+    )
+}
+
+local lru_remove(order: [Str], key: Str) -> [Str] = loop i {
+    initial .out: [Str] = [];
+    while i < order.len;
+    k = gs(order, i);
+    out' = if k == key { out } else { out.push(k) };
+}.out;
+
+local lru_touch(order: [Str], key: Str) -> [Str] = lru_remove(order, key).push(key);
+
+local cache_del_key(c: DnsCache, key: Str, is_exp: bool) -> DnsCache = if !c.entries.contains(key) {
+    c
+} else {
+    c with {
+        entries = c.entries.remove(key),
+        order = lru_remove(c.order, key),
+        expirations = c.expirations + if is_exp { 1 } else { 0 },
+    }
+};
+
+local cache_evict_if_full(c: DnsCache, incoming_key: Str) -> DnsCache {
+    if c.entries.contains(incoming_key) || c.entries.len < c.cap || c.order.len == 0 { c } else {
+        victim = gs(c.order, 0);
+        c with {
+            entries = c.entries.remove(victim),
+            order = lru_remove(c.order, victim),
+            evictions = c.evictions + 1,
+        }
+    }
+}
+
+local cache_upsert(c: DnsCache, key: Str, kind: CacheKind, ttl: int, now: int) -> DnsCache {
+    c1 = cache_evict_if_full(c, key);
+    ntick = c1.tick + 1;
+    ent = CacheEntry(key:, kind:, expires_at: now + ttl, last_used: ntick, rr_cursor: 0);
+    c1 with { tick = ntick, entries = c1.entries.set(key, ent), order = lru_touch(c1.order, key) }
+}
+
+local cache_put_pos(c: DnsCache, name: Str, qt: int, addrs: [Str], ttl: int, now: int) -> DnsCache {
+    key = make_key(name, qt);
+    c0 = cache_del_key(c, make_key(name, CFG[#qtNx]), false);
+    cttl = clamp_ttl(ttl, false);
+    if cttl <= 0 || addrs.len == 0 { cache_del_key(c0, key, false) } else {
+        cache_upsert(c0, key, #pos(addrs), cttl, now)
+    }
+}
+
+local cache_put_cname(c: DnsCache, name: Str, target: Str, ttl: int, now: int) -> DnsCache {
+    key = make_key(name, CFG[#qtCname]);
+    c0 = cache_del_key(c, make_key(name, CFG[#qtNx]), false);
+    cttl = clamp_ttl(ttl, false);
+    if cttl <= 0 { cache_del_key(c0, key, false) } else {
+        cache_upsert(c0, key, #cname(canon_name(target)), cttl, now)
+    }
+}
+
+local cache_put_nxdomain(c: DnsCache, name: Str, soa_min_ttl: int, now: int) -> DnsCache {
+    nx_key = make_key(name, CFG[#qtNx]);
+    c0 = cache_del_key(
+        cache_del_key(c, make_key(name, CFG[#qtA]), false),
+        make_key(name, CFG[#qtAaaa]),
+        false,
+    );
+    cttl = clamp_ttl(soa_min_ttl, true);
+    if cttl <= 0 { cache_del_key(c0, nx_key, false) } else {
+        cache_upsert(c0, nx_key, #nxdomain(cttl), cttl, now)
+    }
+}
+
+local cache_put_nodata(c: DnsCache, name: Str, qt: int, soa_min_ttl: int, now: int) -> DnsCache {
+    key = make_key(name, qt);
+    cttl = clamp_ttl(soa_min_ttl, true);
+    if cttl <= 0 { cache_del_key(c, key, false) } else { cache_upsert(c, key, #nodata(cttl), cttl, now) }
+}
+
+local cache_sweep_expired(c: DnsCache, now: int) -> DnsCache {
+    keys = c.order;
+    loop i {
+        initial .acc = c;
+        while i < keys.len;
+        k = gs(keys, i);
+        acc' = match acc.entries[k] {
+            #notFound -> acc,
+            ent -> if now >= ent.expires_at { cache_del_key(acc, k, true) } else { acc },
+        };
+    }.acc
+}
+
+local rotate_addrs(addrs: [Str], cursor: int) -> [Str] {
+    n = addrs.len;
+    if n <= 1 { addrs } else {
+        off = cursor mod n;
+        loop i {
+            initial .out: [Str] = [];
+            while i < n;
+            out' = out.push(gs(addrs, (off + i) mod n));
+        }.out
+    }
+}
+
+local touch_entry(c: DnsCache, ent: CacheEntry, next_cur: int, is_neg: bool) -> DnsCache {
+    ntick = c.tick + 1;
+    upd = ent with { last_used = ntick, rr_cursor = next_cur };
+    c with {
+        tick = ntick,
+        entries = c.entries.set(ent.key, upd),
+        order = lru_touch(c.order, ent.key),
+        hits = c.hits + if is_neg { 0 } else { 1 },
+        neg_hits = c.neg_hits + if is_neg { 1 } else { 0 },
+    }
+}
+
+local miss_step(c: DnsCache, min_ttl: int) -> (DnsCache, ResolveOutcome, Str, int, bool) = (
+    c with { misses = c.misses + 1 },
+    #miss,
+    "",
+    min_ttl,
+    true,
+);
+
+local resolve_step(c: DnsCache, cur: Str, qt: int, now: int, min_ttl: int, chain: [Str]) -> (
+    DnsCache,
+    ResolveOutcome,
+    Str,
+    int,
+    bool,
+) {
+    nx_k = make_key(cur, CFG[#qtNx]);
+    nx_chk = match c.entries[nx_k] {
+        #notFound -> (c, -1),
+        ent -> if now >= ent.expires_at { (cache_del_key(c, nx_k, true), -1) } else {
+            (touch_entry(c, ent, ent.rr_cursor, true), min_i(min_ttl, ent.expires_at - now))
+        },
+    };
+    if nx_chk[1] >= 0 { (nx_chk[0], #nxdomain(nx_chk[1]), "", min_ttl, true) } else {
+        c1 = nx_chk[0];
+        qk = make_key(cur, qt);
+        match c1.entries[qk] {
+            #notFound -> {
+                ck = make_key(cur, CFG[#qtCname]);
+                match c1.entries[ck] {
+                    #notFound -> miss_step(c1, min_ttl),
+                    cent -> if now >= cent.expires_at {
+                        miss_step(cache_del_key(c1, ck, true), min_ttl)
+                    } else {
+                        match cent.kind {
+                            #cname(tgt) -> {
+                                ntick = c1.tick + 1;
+                                upd = cent with { last_used = ntick };
+                                c2 = c1 with {
+                                    tick = ntick,
+                                    entries = c1.entries.set(ck, upd),
+                                    order = lru_touch(c1.order, ck),
+                                };
+                                (c2, #miss, tgt, min_i(min_ttl, cent.expires_at - now), false)
+                            },
+                            _ -> miss_step(c1, min_ttl),
+                        }
+                    },
+                }
+            },
+            ent -> if now >= ent.expires_at { miss_step(cache_del_key(c1, qk, true), min_ttl) } else {
+                rem = min_i(min_ttl, ent.expires_at - now);
+                match ent.kind {
+                    #pos(addrs) -> {
+                        rot = rotate_addrs(addrs, ent.rr_cursor);
+                        ncur = if addrs.len > 0 { (ent.rr_cursor + 1) mod addrs.len } else { 0 };
+                        (touch_entry(c1, ent, ncur, false), #resolved(rot, rem, chain), "", rem, true)
+                    },
+                    #nodata(_) -> (touch_entry(c1, ent, ent.rr_cursor, true), #nodata(rem), "", rem, true),
+                    _ -> miss_step(c1, min_ttl),
+                }
+            },
+        }
+    }
+}
+
+local cache_resolve(c: DnsCache, name: Str, qt: int, now: int) -> QueryRes {
+    st = loop hops {
+        initial .cache = c;
+        initial .cur = canon_name(name);
+        initial .min_ttl = CFG[#maxTtl];
+        initial .chain: [Str] = [];
+        initial .out: ResolveOutcome = #miss;
+        initial .done = false;
+        while !done;
+        if str_arr_has(chain, cur) {
+            out' = #cnameLoop(chain.push(cur));
+            done' = true;
+        } else if hops > CFG[#maxHops] {
+            out' = #cnameCapExceeded(chain);
+            done' = true;
+        } else {
+            res = resolve_step(cache, cur, qt, now, min_ttl, chain);
+            cache' = res[0];
+            if res[4] {
+                out' = res[1];
+                done' = true;
+            } else {
+                chain' = chain.push(cur);
+                cur' = res[2];
+                min_ttl' = res[3];
+            };
+        };
+    };
+    QueryRes(cache: st.cache, out: st.out)
+}
+
+local rok(q: QueryRes, xs: [Str], ttl: int) -> bool = match q.out {
+    #resolved(addrs, rem, _) -> rem == ttl && str_arr_eq(addrs, xs),
+    _ -> false,
+};
+
+local test_lru_evict_case_canon() -> int {
+    c1 = cache_put_pos(cache_new(3), "A.Example.COM.", CFG[#qtA], ["192.0.2.1"], 60, 100);
+    c2 = cache_put_pos(c1, "b.example.com", CFG[#qtA], ["192.0.2.2"], 60, 101);
+    c3 = cache_put_pos(c2, "C.Example.Com.", CFG[#qtA], ["192.0.2.3"], 60, 102);
+    q_a = cache_resolve(c3, "a.example.com", CFG[#qtA], 105);
+    c4 = cache_put_pos(q_a.cache, "d.example.com", CFG[#qtA], ["192.0.2.4"], 60, 106);
+    q_b = cache_resolve(c4, "B.EXAMPLE.COM.", CFG[#qtA], 107);
+    q_c = cache_resolve(q_b.cache, "c.example.com", CFG[#qtA], 107);
+    c5 = cache_put_pos(q_c.cache, "d.example.com", CFG[#qtA], ["192.0.2.44"], 90, 108);
+    q_d = cache_resolve(c5, "D.Example.COM", CFG[#qtA], 108);
+    if !rok(q_a, ["192.0.2.1"], 55) { 11 } else if !(q_b.out is #miss) || c4.evictions != 1 {
+        12
+    } else if !rok(q_c, ["192.0.2.3"], 55) { 13 } else if !rok(q_d, ["192.0.2.44"], 90) || c5.evictions != 1 {
+        14
+    } else { 0 }
+}
+
+local test_ttl_expire_and_sweep() -> int {
+    c1 = cache_put_pos(cache_new(4), "short.zed", CFG[#qtA], ["10.1.0.1"], 10, 1000);
+    c2 = cache_put_pos(c1, "mid.zed", CFG[#qtA], ["10.1.0.2"], 25, 1000);
+    c3 = cache_put_pos(c2, "long.zed", CFG[#qtA], ["10.1.0.3"], 200000, 1000);
+    c4 = cache_put_pos(c3, "zero.zed", CFG[#qtA], ["10.1.0.4"], 0, 1000);
+    q_ok = cache_resolve(c4, "short.zed", CFG[#qtA], 1009);
+    q_exp = cache_resolve(q_ok.cache, "short.zed", CFG[#qtA], 1010);
+    q_z = cache_resolve(q_exp.cache, "zero.zed", CFG[#qtA], 1000);
+    c5 = cache_sweep_expired(q_z.cache, 1030);
+    q_mid = cache_resolve(c5, "mid.zed", CFG[#qtA], 1030);
+    q_lng = cache_resolve(q_mid.cache, "long.zed", CFG[#qtA], 1030);
+    if !rok(q_ok, ["10.1.0.1"], 1) { 21 } else if !(q_exp.out is #miss) || q_exp.cache.expirations != 1 {
+        22
+    } else if !(q_z.out is #miss) { 23 } else if !(q_mid.out is #miss) || c5.entries.len != 1 {
+        24
+    } else if !rok(q_lng, ["10.1.0.3"], CFG[#maxTtl] - 30) { 25 } else { 0 }
+}
+
+local test_neg_nxdomain_nodata() -> int {
+    c1 = cache_put_nxdomain(cache_new(6), "ghost.zed", 120, 500);
+    q_a = cache_resolve(c1, "GHOST.ZED.", CFG[#qtA], 500);
+    q_aaaa = cache_resolve(q_a.cache, "ghost.zed", CFG[#qtAaaa], 600);
+    q_exp = cache_resolve(q_aaaa.cache, "ghost.zed", CFG[#qtA], 620);
+    c2 = cache_put_nxdomain(q_exp.cache, "clamp.zed", 9999, 700);
+    q_cl = cache_resolve(c2, "clamp.zed", CFG[#qtA], 700);
+    c3 = cache_put_pos(q_cl.cache, "v4only.zed", CFG[#qtA], ["198.51.100.7"], 60, 700);
+    c4 = cache_put_nodata(c3, "v4only.zed", CFG[#qtAaaa], 45, 700);
+    q_nd = cache_resolve(c4, "v4only.zed", CFG[#qtAaaa], 710);
+    q_v4 = cache_resolve(q_nd.cache, "v4only.zed", CFG[#qtA], 710);
+    c5 = cache_put_pos(q_v4.cache, "clamp.zed", CFG[#qtA], ["198.51.100.9"], 50, 710);
+    q_sup = cache_resolve(c5, "clamp.zed", CFG[#qtA], 710);
+    ok_nx = match q_a.out { #nxdomain(t) -> t == 120, _ -> false }
+        && match q_aaaa.out { #nxdomain(t) -> t == 20, _ -> false }
+        && q_exp.out is #miss;
+    ok_cl = match q_cl.out { #nxdomain(t) -> t == CFG[#maxNegTtl], _ -> false };
+    ok_nd = match q_nd.out { #nodata(t) -> t == 35, _ -> false };
+    if !ok_nx { 31 } else if !ok_cl { 32 } else if !ok_nd || !rok(q_v4, ["198.51.100.7"], 50) {
+        33
+    } else if !rok(q_sup, ["198.51.100.9"], 50) { 34 } else { 0 }
+}
+
+local test_round_robin_a_aaaa() -> int {
+    v4s = ["10.0.0.1", "10.0.0.2", "10.0.0.3"];
+    v6s = ["2001:db8::1", "2001:db8::2", "2001:db8::3", "2001:db8::4"];
+    c2 = cache_put_pos(
+        cache_put_pos(cache_new(6), "lb.zed", CFG[#qtA], v4s, 60, 200),
+        "lb.zed",
+        CFG[#qtAaaa],
+        v6s,
+        60,
+        200,
+    );
+    qa1 = cache_resolve(c2, "lb.zed", CFG[#qtA], 201);
+    qa2 = cache_resolve(qa1.cache, "lb.zed", CFG[#qtA], 202);
+    qa3 = cache_resolve(qa2.cache, "lb.zed", CFG[#qtA], 203);
+    qa4 = cache_resolve(qa3.cache, "lb.zed", CFG[#qtA], 204);
+    qb1 = cache_resolve(qa4.cache, "lb.zed", CFG[#qtAaaa], 205);
+    qb2 = cache_resolve(qb1.cache, "lb.zed", CFG[#qtAaaa], 206);
+    qa5 = cache_resolve(qb2.cache, "lb.zed", CFG[#qtA], 207);
+    if !rok(qa1, v4s, 59) { 40 } else if !rok(qa2, ["10.0.0.2", "10.0.0.3", "10.0.0.1"], 58) {
+        41
+    } else if !rok(qa3, ["10.0.0.3", "10.0.0.1", "10.0.0.2"], 57) { 42 } else if !rok(qa4, v4s, 56) {
+        43
+    } else if !rok(qb1, v6s, 55) { 44 } else if !rok(
+        qb2,
+        ["2001:db8::2", "2001:db8::3", "2001:db8::4", "2001:db8::1"],
+        54,
+    ) { 45 } else if !rok(qa5, ["10.0.0.2", "10.0.0.3", "10.0.0.1"], 53) { 46 } else { 0 }
+}
+
+local test_cname_chain_loop_cap() -> int {
+    c1 = cache_put_cname(cache_new(32), "c0.zed", "c1.zed", 60, 300);
+    c2 = cache_put_cname(c1, "c1.zed", "c2.zed", 20, 300);
+    c3 = cache_put_pos(c2, "c2.zed", CFG[#qtA], ["203.0.113.10", "203.0.113.11"], 50, 300);
+    qc = cache_resolve(c3, "C0.ZED.", CFG[#qtA], 305);
+    c4 = cache_put_cname(qc.cache, "s.zed", "s.zed", 60, 305);
+    c5 = cache_put_cname(cache_put_cname(c4, "p.zed", "q.zed", 60, 305), "q.zed", "p.zed", 60, 305);
+    c6 = cache_put_cname(
+        cache_put_cname(cache_put_cname(c5, "x.zed", "y.zed", 60, 305), "y.zed", "z.zed", 60, 305),
+        "z.zed",
+        "x.zed",
+        60,
+        305,
+    );
+    q_s = cache_resolve(c6, "s.zed", CFG[#qtA], 306);
+    q_p = cache_resolve(q_s.cache, "p.zed", CFG[#qtA], 306);
+    q_x = cache_resolve(q_p.cache, "x.zed", CFG[#qtA], 306);
+    c_cap = loop i {
+        initial .acc = q_x.cache;
+        while i < 9;
+        acc' = cache_put_cname(
+            acc,
+            "h" ++ Utf8String(i) ++ ".zed",
+            "h" ++ Utf8String(i + 1) ++ ".zed",
+            60,
+            306,
+        );
+    }.acc;
+    c_cap2 = cache_put_pos(c_cap, "h9.zed", CFG[#qtA], ["203.0.113.99"], 60, 306);
+    q_ok8 = cache_resolve(c_cap2, "h1.zed", CFG[#qtA], 306);
+    q_ex9 = cache_resolve(q_ok8.cache, "h0.zed", CFG[#qtA], 306);
+    q_brk = cache_resolve(q_ex9.cache, "c0.zed", CFG[#qtA], 325);
+    ok_ch = match qc.out {
+        #resolved(as1, rem, ch) -> rem == 15
+            && str_arr_eq(as1, ["203.0.113.10", "203.0.113.11"])
+            && str_arr_eq(ch, ["c0.zed", "c1.zed"]),
+        _ -> false,
+    };
+    if !ok_ch { 51 } else if !(q_s.out is #cnameLoop(_)
+        && q_p.out is #cnameLoop(_)
+        && q_x.out is #cnameLoop(_)) { 52 } else if !rok(q_ok8, ["203.0.113.99"], 60) {
+        53
+    } else if !(q_ex9.out is #cnameCapExceeded(_)) { 54 } else if !(q_brk.out is #miss) { 55 } else { 0 }
+}
+
+local test_lcg_fuzz_and_cow_zero_leak() -> int {
+    base = cache_put_pos(
+        cache_put_pos(cache_new(8), "cow.zed", CFG[#qtA], ["10.9.0.1", "10.9.0.2"], 100, 10),
+        "other.zed",
+        CFG[#qtAaaa],
+        ["2001:db8::a"],
+        100,
+        10,
+    );
+    snap = base;
+    mut2 = cache_put_nxdomain(cache_resolve(base, "cow.zed", CFG[#qtA], 15).cache, "cow.zed", 50, 16);
+    q_snap = cache_resolve(snap, "cow.zed", CFG[#qtA], 15);
+    q_mut = cache_resolve(mut2, "cow.zed", CFG[#qtA], 20);
+    st = loop i {
+        initial .c = cache_new(8);
+        initial .seed = 424242;
+        initial .now = 1000;
+        initial .ok = true;
+        while i < 120 && ok;
+        s1 = lcg_next(seed);
+        s2 = lcg_next(s1);
+        op = s1 mod 5;
+        dom = "d" ++ Utf8String(s2 mod 12) ++ ".zed";
+        qt = if s2 mod 2 == 0 { CFG[#qtA] } else { CFG[#qtAaaa] };
+        t_adv = now + s1 mod 4;
+        nc = if op == 0 {
+            cache_put_pos(
+                c,
+                dom,
+                qt,
+                ["10.0.0." ++ Utf8String(i mod 4), "10.0.1." ++ Utf8String(i mod 4)],
+                15 + s2 mod 30,
+                t_adv,
+            )
+        } else if op == 1 { cache_put_nxdomain(c, dom, 10 + s2 mod 20, t_adv) } else if op == 2 {
+            cache_put_cname(c, dom, "d" ++ Utf8String((s2 + 1) mod 12) ++ ".zed", 20, t_adv)
+        } else if op == 3 { cache_resolve(c, dom, qt, t_adv).cache } else { cache_sweep_expired(c, t_adv) };
+        ok' = nc.entries.len <= nc.cap && nc.order.len == nc.entries.len;
+        c' = nc;
+        seed' = s2;
+        now' = t_adv;
+    };
+    if !rok(q_snap, ["10.9.0.1", "10.9.0.2"], 95) { 61 } else if !(q_mut.out is #nxdomain(_)) {
+        62
+    } else if !st.ok { 63 } else { 0 }
+}
+
+main() -> int {
+    r1 = test_lru_evict_case_canon();
+    r2 = if r1 == 0 { test_ttl_expire_and_sweep() } else { r1 };
+    r3 = if r2 == 0 { test_neg_nxdomain_nodata() } else { r2 };
+    r4 = if r3 == 0 { test_round_robin_a_aaaa() } else { r3 };
+    r5 = if r4 == 0 { test_cname_chain_loop_cap() } else { r4 };
+    if r5 == 0 { test_lcg_fuzz_and_cow_zero_leak() } else { r5 }
+}
