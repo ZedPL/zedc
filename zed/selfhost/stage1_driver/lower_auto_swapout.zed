@@ -1,0 +1,492 @@
+//! Pure-Zed (`PortCaps = []`) Pillar 4 Auto Swap-Out (`RC == 1`) lowering for `stage1_driver/`. Lowers nested
+//! `a[i]...[k]*.method(...)` via `s1_arr_take_slot` -> mutate -> `put_slot`/`restore_slot`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import check.swapout.auto_swapout_plan.{
+    SwapOutElemKind,
+    SwapOutMethodEffect,
+    SwapOutPath,
+    peel_swapout_path,
+    plan_auto_swapout_builtin,
+};
+import inst.{CC_E};
+import intern.interner.{interner_resolve_or_empty, sym_id, sym_id_raw};
+import ir.{IR_CALL, IR_CMP, IR_RT_STACK_ALLOCA, TY_I64};
+import syntax.ast.{arena_expr};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.ir_build.{irb_block_param, irb_const_i64, irb_emit, irb_emit_br_placeholder};
+import stage1_driver.ir_build.{irb_emit_call_word, irb_emit_jmp_placeholder, irb_load_i64, irb_open_block};
+import stage1_driver.ir_build.{irb_patch_br_else, irb_patch_jmp_phi, irb_push_call_args};
+import stage1_driver.ir_build_ext.{irb_mark_rc};
+import stage1_driver.lower_frames.{AfterBindFrame, BlockStepFrame, Emit, LowerFrame, LowerRo, LowerSt};
+import stage1_driver.lower_frames.{LowerVal, Machine, ext_pool_intern};
+import stage1_driver.rc_meta.{RC_KIND, RC_LAYOUT, s1_type_word_is_rc};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_expand_alias};
+import stage1_driver.types.{CompileErr, ModuleEnv, err_check, err_lower};
+
+local type Str = Utf8String;
+
+SWAPOUT_FRAME_TAKE = -12;
+
+SWAPOUT_FRAME_PUT = -13;
+
+SYM_TAKE_SLOT = "s1_arr_take_slot";
+
+SYM_PUT_SLOT = "s1_arr_put_slot";
+
+SYM_RESTORE_SLOT = "s1_arr_restore_slot";
+
+SWAPOUT_SENTINEL = 0;
+
+struct S1AutoSwapOutInfo {
+    path: SwapOutPath,
+    method_name: Str,
+    args: [CallArg],
+    root_sym: int,
+    needs_restore_guard: bool,
+}
+
+struct TakeSlotLevel { outer_ptr: int, idx_v: int, elem_v: int, taken_flag_v: int, elem_ty: S1Type }
+
+local mk_swap_frame(sid: int, slots: [int]) -> LowerFrame = #afterBind(
+    AfterBindFrame(
+        sid:,
+        targets: [],
+        ty: #none,
+        rest: BlockStepFrame(
+            stmts: [],
+            idx: 0,
+            exposed: Map(),
+            exp_types: Map(),
+            exp_names: [],
+            exp_slots: slots,
+            exp_slot_types: [],
+            tail: #none,
+            in_tail: false,
+        ),
+    ),
+);
+
+local sw_call_w(fc: int, em: Emit, cn: Str, args: [int]) -> (Emit, int, int) {
+    (ex2, sym) = ext_pool_intern(em.exts, fc, cn);
+    (b1, lo, hi) = irb_emit_call_word(em.b, sym, args);
+    (Emit(b: b1, exts: ex2), lo, hi)
+}
+
+local ty_at(ts: [S1Type], idx: int) -> S1Type = ts[idx] else #outOfBounds -> #any;
+
+local lv_at(vs: [LowerVal], idx: int) -> LowerVal = vs[idx] else #outOfBounds -> #void;
+
+local tk_at(ls: [TakeSlotLevel], idx: int) -> TakeSlotLevel = ls[idx]
+    else #outOfBounds -> TakeSlotLevel(outer_ptr: 0, idx_v: 0, elem_v: 0, taken_flag_v: 0, elem_ty: #any);
+
+s1_type_to_swapout_elem_kind(me: ModuleEnv, ty: S1Type) -> SwapOutElemKind = match s1_expand_alias(
+    me.aliases,
+    ty,
+) {
+    #array(_) -> #array,
+    #map(_, _) -> #map,
+    #set(_) -> #set,
+    #str -> #utf8String,
+    #bytes -> #bytes,
+    #struct(_) -> #boxedStruct,
+    _ -> #scalar,
+};
+
+peel_nested_arr_types(me: ModuleEnv, root_ty: S1Type, depth: int) -> [S1Type] | #none {
+    st = loop k {
+        initial .cur = root_ty;
+        initial .out: [S1Type] = [];
+        initial .ok = depth > 0;
+        while k < depth && ok;
+        (cur', out', ok') = match s1_expand_alias(me.aliases, cur) {
+            #array(et) -> (et, out.push(et), true),
+            _ -> (cur, out, false),
+        };
+    };
+    if st.ok && st.out.len == depth then st.out else #none
+}
+
+local insert_keys(acc0: Set(Str), ks: [Str]) -> Set(Str) = loop i {
+    initial .acc = acc0;
+    while i < ks.len;
+    k = ks[i] else #outOfBounds -> "";
+    acc' = if k != "" then acc.insert(k) else acc;
+}.acc;
+
+local mod_globals_set(me: ModuleEnv) -> Set(Str) = insert_keys(
+    insert_keys(
+        insert_keys(insert_keys(Set(), me.consts.keys()), me.str_consts.keys()),
+        me.f64_consts.keys(),
+    ),
+    me.const_fns.keys(),
+);
+
+local sw_method_eligible(mname: Str) -> bool = match mname {
+    ("push" | "pop" | "set" | "remove" | "insert" | "clear" | "reverse" | "sort" | "extend" | "swap") -> true,
+    _ -> false,
+};
+
+local push_arg_eids(w0: [int], args: [CallArg]) -> [int] = loop k {
+    initial .w = w0;
+    while k < args.len;
+    w' = match args[k].value { #none -> w, e -> w.push(e) };
+}.w;
+
+local expr_mentions_sym(ro: LowerRo, eid: int, target: int) -> bool = loop step {
+    initial .work: [int] = [eid];
+    initial .hit = false;
+    while work.len > 0 && !hit && step < 4096;
+    cur = gi(work, work.len - 1, -1);
+    rest = work.slice(0, work.len - 1);
+    (work', hit') = match arena_expr(ro.arena, cur) {
+        #name(s) -> (rest, sym_id_raw(s) == target),
+        #index(ix) -> (rest.push(ix.receiver).push(ix.index), false),
+        #field(f) -> (rest.push(f.receiver), false),
+        #unary(u) -> (rest.push(u.operand), false),
+        #binary(b) -> (rest.push(b.lhs).push(b.rhs), false),
+        #call(c) -> (push_arg_eids(rest.push(c.callee), c.args), false),
+        #methodCall(mc) -> (push_arg_eids(rest.push(mc.receiver), mc.args), false),
+        _ -> (rest, false),
+    };
+}.hit;
+
+local indices_alias_root(ro: LowerRo, idxs: [ExprId], root_sym: int) -> bool = loop i {
+    initial .hit = false;
+    while i < idxs.len && !hit;
+    ix = idxs[i] else #outOfBounds -> -1;
+    hit' = expr_mentions_sym(ro, ix, root_sym);
+}.hit;
+
+s1_plan_nested_swapout(ro: LowerRo, st: LowerSt, eid: int) -> S1AutoSwapOutInfo | #none = match arena_expr(
+    ro.arena,
+    eid,
+) {
+    #mutMethodCall(mc) -> {
+        path = peel_swapout_path(ro.arena, ro.it, mc.receiver);
+        rsym = match arena_expr(ro.arena, path.root_eid) { #name(s) -> sym_id_raw(s), _ -> -1 };
+        mname = interner_resolve_or_empty(ro.it, mc.method);
+        lss = insert_keys(Set(), st.loop_vars);
+        gls = mod_globals_set(ro.mod_env);
+        if path.index_depth <= 0
+            || path.has_field_proj
+            || rsym < 0
+            || !st.in_loop
+            || !lss.contains(path.root_name)
+            || gls.contains(path.root_name) { #none } else {
+            match st.env.get(path.root_name) {
+                #arr(_, root_ety, _) -> match peel_nested_arr_types(
+                    ro.mod_env,
+                    #array(root_ety),
+                    path.index_depth,
+                ) {
+                    #none -> #none,
+                    ltys -> {
+                        ek = s1_type_to_swapout_elem_kind(ro.mod_env, ty_at(ltys, ltys.len - 1));
+                        nr = mname == "pop" || mname == "set";
+                        eff: SwapOutMethodEffect = if mname == "pop" then #fallibleRestitutable(
+                            ["empty"],
+                        ) else if mname == "set" then #fallibleRestitutable(["outOfBounds"]) else #infallible;
+                        plan = plan_auto_swapout_builtin(ro.arena, ro.it, eid, lss, gls, ek, eff);
+                        if !plan.eligible
+                            || !sw_method_eligible(mname)
+                            || indices_alias_root(ro, path.index_exprs, rsym) { #none } else {
+                            S1AutoSwapOutInfo(
+                                path:,
+                                method_name: mname,
+                                args: mc.args,
+                                root_sym: rsym,
+                                needs_restore_guard: nr,
+                            )
+                        }
+                    },
+                },
+                _ -> #none,
+            }
+        }
+    },
+    _ -> #none,
+};
+
+try_start_auto_swapout(ro: LowerRo, m: Machine, eid: int, aft: LowerFrame) -> Machine
+    | #none = match s1_plan_nested_swapout(ro, m.st, eid) {
+    #none -> #none,
+    info -> {
+        d = info.path.index_exprs.len;
+        sl = [eid, info.root_sym, d, if info.needs_restore_guard then 1 else 0];
+        fs1 = m.frames
+            .push(aft)
+            .push(mk_swap_frame(SWAPOUT_FRAME_PUT, sl))
+            .push(#mcallRecv(eid, info.method_name, info.args))
+            .push(mk_swap_frame(SWAPOUT_FRAME_TAKE, sl));
+        fs2 = loop k {
+            initial .fs = fs1;
+            while k < d;
+            idx_e = info.path.index_exprs[d - 1 - k] else #outOfBounds -> -1;
+            fs' = fs.push(#eval(idx_e, false));
+        }.fs;
+        m with { frames = fs2 }
+    },
+};
+
+local emit_take_lvl(me: ModuleEnv, em0: Emit, op: int, iv: int, ety: S1Type) -> (Emit, TakeSlotLevel) {
+    (b0, c8) = irb_const_i64(em0.b, 8);
+    (b1, slot_ptr) = irb_emit(b0, IR_RT_STACK_ALLOCA, TY_I64, c8, 0, 0, 16, 0);
+    (b2, oob_v) = irb_const_i64(b1, atom_tag_id("outOfBounds"));
+    (em1, _, elem_v) = sw_call_w(
+        me.fns.len,
+        Emit(b: b2, exts: em0.exts),
+        SYM_TAKE_SLOT,
+        [op, iv, oob_v, slot_ptr],
+    );
+    b3 = if s1_type_word_is_rc(me, ety) then irb_mark_rc(em1.b, elem_v, RC_KIND[#ptr]) else em1.b;
+    (b4, taken_v) = irb_load_i64(b3, slot_ptr, 0);
+    (
+        Emit(b: b4, exts: em1.exts),
+        TakeSlotLevel(outer_ptr: op, idx_v: iv, elem_v:, taken_flag_v: taken_v, elem_ty: ety),
+    )
+}
+
+local emit_put_chain(me: ModuleEnv, em0: Emit, lvls: [TakeSlotLevel], leaf_new_v: int) -> (Emit, int) {
+    res = loop k {
+        initial .em = em0;
+        initial .cur_v = leaf_new_v;
+        while k < lvls.len;
+        lvl = tk_at(lvls, lvls.len - 1 - k);
+        (b1, oob_v) = irb_const_i64(em.b, atom_tag_id("outOfBounds"));
+        (b2, rc_v) = irb_const_i64(b1, if s1_type_word_is_rc(me, lvl.elem_ty) then 1 else 0);
+        (em1, _, next_outer) = sw_call_w(
+            me.fns.len,
+            Emit(b: b2, exts: em.exts),
+            SYM_PUT_SLOT,
+            [lvl.outer_ptr, lvl.idx_v, cur_v, lvl.taken_flag_v, oob_v, rc_v],
+        );
+        b3 = irb_mark_rc(em1.b, next_outer, RC_KIND[#ptr]);
+        (em', cur_v') = (Emit(b: b3, exts: em1.exts), next_outer);
+    };
+    (res.em, res.cur_v)
+}
+
+local emit_restore_chain(me: ModuleEnv, em0: Emit, lvls: [TakeSlotLevel]) -> Emit = loop k {
+    initial .em = em0;
+    while k < lvls.len;
+    l = tk_at(lvls, lvls.len - 1 - k);
+    (ex2, sym) = ext_pool_intern(em.exts, me.fns.len, SYM_RESTORE_SLOT);
+    (b1, a0, al) = irb_push_call_args(em.b, [l.outer_ptr, l.idx_v, l.elem_v, l.taken_flag_v]);
+    (b2, _) = irb_emit(b1, IR_CALL, TY_I64, sym, a0, al, 0, 0);
+    em' = Emit(b: b2, exts: ex2);
+}.em;
+
+local s1_wrap_taken_elem(me: ModuleEnv, elem_v: int, elem_ty: S1Type) -> LowerVal = match s1_expand_alias(
+    me.aliases,
+    elem_ty,
+) {
+    #array(ie) -> #arr(elem_v, ie, -1),
+    #struct(sn) -> #boxed(elem_v, #struct(sn)),
+    other -> #val(elem_v, other),
+};
+
+local extract_int_vregs(vs: [LowerVal], base: int, count: int) -> [int] | CompileErr {
+    st = loop k {
+        initial .out: [int] = [];
+        initial .err: CompileErr | #none = #none;
+        while k < count && err is #none;
+        (out', err') = match lv_at(vs, base + k) {
+            (#val(v, #int) | #val(v, #any)) -> (out.push(v), #none),
+            _ -> (out, err_check("swapout_take: int index")),
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> st.out }
+}
+
+local push_level_words(vs0: [LowerVal], lvls: [TakeSlotLevel]) -> [LowerVal] = loop k {
+    initial .vs = vs0;
+    while k < lvls.len;
+    l = tk_at(lvls, k);
+    vs' = vs
+        .push(#val(l.outer_ptr, #int))
+        .push(#val(l.idx_v, #int))
+        .push(#val(l.elem_v, #int))
+        .push(#val(l.taken_flag_v, #int));
+}.vs;
+
+local pop_level_words(vs: [LowerVal], base: int, ltys: [S1Type]) -> [TakeSlotLevel] | CompileErr {
+    st = loop k {
+        initial .out: [TakeSlotLevel] = [];
+        initial .err: CompileErr | #none = #none;
+        while k < ltys.len && err is #none;
+        o = base + k * 4;
+        (out', err') = match (lv_at(vs, o), lv_at(vs, o + 1), lv_at(vs, o + 2), lv_at(vs, o + 3)) {
+            (#val(op, _), #val(iv, _), #val(ev, _), #val(tf, _)) -> (
+                out.push(
+                    TakeSlotLevel(
+                        outer_ptr: op,
+                        idx_v: iv,
+                        elem_v: ev,
+                        taken_flag_v: tf,
+                        elem_ty: ty_at(ltys, k),
+                    ),
+                ),
+                #none,
+            ),
+            _ -> (out, err_lower("swapout_put: bad stack")),
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> st.out }
+}
+
+/// Executes `SWAPOUT_FRAME_TAKE` (`-12`): outer-to-inner `s1_arr_take_slot` chain.
+step_auto_swapout_take(ro: LowerRo, m: Machine, slots: [int]) -> Machine | CompileErr {
+    (rsym, depth) = (gi(slots, 1, -1), gi(slots, 2, 0));
+    nm = interner_resolve_or_empty(ro.it, sym_id(rsym));
+    if depth <= 0 || m.vals.len < depth { err_lower("swapout_take: underflow") } else {
+        base = m.vals.len - depth;
+        match m.st.env.get(nm) {
+            #arr(ap0, root_ety, _) -> match peel_nested_arr_types(ro.mod_env, #array(root_ety), depth) {
+                #none -> err_check("swapout_take: type mismatch"),
+                ltys -> match extract_int_vregs(m.vals, base, depth) {
+                    #err(e) -> #err(e),
+                    ivs -> {
+                        tk = loop i {
+                            initial .em = Emit(b: m.st.b, exts: m.st.exts);
+                            initial .cur_p = ap0;
+                            initial .lvls: [TakeSlotLevel] = [];
+                            while i < depth;
+                            (em1, lvl) = emit_take_lvl(ro.mod_env, em, cur_p, gi(ivs, i, 0), ty_at(ltys, i));
+                            (em', cur_p', lvls') = (em1, lvl.elem_v, lvls.push(lvl));
+                        };
+                        leaf_lv = s1_wrap_taken_elem(ro.mod_env, tk.cur_p, ty_at(ltys, depth - 1));
+                        vs1 = push_level_words(m.vals.slice(0, base), tk.lvls).push(leaf_lv);
+                        m with { st = m.st with { b = tk.em.b, exts = tk.em.exts }, vals = vs1 }
+                    },
+                },
+            },
+            _ -> err_check("swapout_take: non-array root"),
+        }
+    }
+}
+
+local union_ok_member(me: ModuleEnv, rty: S1Type) -> S1Type = match s1_expand_alias(me.aliases, rty) {
+    #union(ms) -> loop i {
+        initial .hit: S1Type = #any;
+        while i < ms.len && hit is #any;
+        hit' = match s1_expand_alias(me.aliases, ty_at(ms, i)) { (#atom(_) | #atomVal(_, _)) -> hit, m -> m };
+    }.hit,
+    other -> other,
+};
+
+local unpack_swapout_ret(me: ModuleEnv, em0: Emit, rv0: LowerVal) -> (Emit, int, LowerVal)
+    | CompileErr = match rv0 {
+    (#arr(p, _, _) | #val(p, _) | #tagged(_, p, _)) -> (em0, p, #void),
+    #boxed(bp, #tuple(ts)) -> if ts.len < 2 { err_lower("unpack_swapout_ret: expected 2-tuple") } else {
+        (b1, w0) = irb_load_i64(em0.b, bp, 0);
+        b2 = if s1_type_word_is_rc(me, ty_at(ts, 0)) then irb_mark_rc(b1, w0, RC_KIND[#ptr]) else b1;
+        (b3, w1) = irb_load_i64(b2, bp, RC_LAYOUT[#wordBytes]);
+        b4 = if s1_type_word_is_rc(me, ty_at(ts, 1)) then irb_mark_rc(b3, w1, RC_KIND[#ptr]) else b3;
+        (Emit(b: b4, exts: em0.exts), w0, s1_wrap_taken_elem(me, w1, ty_at(ts, 1)))
+    },
+    #boxed(bp, _) -> (em0, bp, #void),
+    #agg(ag) -> match ag.ty {
+        #tuple(ts) -> if ag.slots.len < 2 || ts.len < 2 {
+            err_lower("unpack_swapout_ret: expected 2-tuple agg")
+        } else { (em0, gi(ag.slots, 0, 0), s1_wrap_taken_elem(me, gi(ag.slots, 1, 0), ty_at(ts, 1))) },
+        _ -> err_lower("unpack_swapout_ret: unexpected non-tuple agg"),
+    },
+    _ -> err_lower("unpack_swapout_ret: unexpected method result"),
+};
+
+local emit_fallible_put(me: ModuleEnv, em0: Emit, lvls: [TakeSlotLevel], rt: int, rp: int, ty: S1Type) -> (
+    Emit,
+    int,
+)
+    | CompileErr {
+    ok_ty = union_ok_member(me, ty);
+    ok_lv = match s1_expand_alias(me.aliases, ok_ty) {
+        #tuple(_) -> #boxed(rp, ok_ty),
+        #array(ie) -> #arr(rp, ie, -1),
+        _ -> #val(rp, ok_ty),
+    };
+    (b1, z0) = irb_const_i64(em0.b, 0);
+    (b2, is_ok) = irb_emit(b1, IR_CMP, TY_I64, rt, z0, CC_E, 0, 0);
+    (b3, br_ok) = irb_emit_br_placeholder(b2, is_ok, b2.block_start.len);
+    (b4, _) = irb_open_block(b3);
+    match unpack_swapout_ret(me, Emit(b: b4, exts: em0.exts), ok_lv) {
+        #err(e) -> #err(e),
+        (em_u, nw, _) -> {
+            (em_p, root_ok) = emit_put_chain(me, em_u, lvls, nw);
+            (b5, j_ok) = irb_emit_jmp_placeholder(em_p.b);
+            (b7, _) = irb_open_block(irb_patch_br_else(b5, br_ok, b5.block_start.len));
+            em_r = emit_restore_chain(me, Emit(b: b7, exts: em_p.exts), lvls);
+            (b8, j_err) = irb_emit_jmp_placeholder(em_r.b);
+            (b9, jblk) = irb_open_block(b8);
+            (b10, p_root) = irb_block_param(b9);
+            b12 = irb_patch_jmp_phi(
+                irb_patch_jmp_phi(irb_mark_rc(b10, p_root, RC_KIND[#ptr]), j_ok, jblk, [p_root], [root_ok]),
+                j_err,
+                jblk,
+                [p_root],
+                [tk_at(lvls, 0).outer_ptr],
+            );
+            (Emit(b: b12, exts: em_r.exts), p_root)
+        },
+    }
+}
+
+local put_unpacked(me: ModuleEnv, em0: Emit, lvls: [TakeSlotLevel], rv: LowerVal) -> (Emit, int, LowerVal)
+    | CompileErr = match unpack_swapout_ret(me, em0, rv) {
+    #err(e) -> #err(e),
+    (em1, nw, out) -> {
+        (em2, rp) = emit_put_chain(me, em1, lvls, nw);
+        (em2, rp, out)
+    },
+};
+
+/// Executes `SWAPOUT_FRAME_PUT` (`-13`): inner-to-outer `s1_arr_put_slot` / `restore_slot` write-back.
+step_auto_swapout_put(ro: LowerRo, m: Machine, slots: [int]) -> Machine | CompileErr {
+    (rsym, depth, nr) = (gi(slots, 1, -1), gi(slots, 2, 0), gi(slots, 3, 0));
+    nm = interner_resolve_or_empty(ro.it, sym_id(rsym));
+    need_vs = depth * 4 + 1;
+    if depth <= 0 || m.vals.len < need_vs { err_lower("swapout_put: underflow") } else {
+        base = m.vals.len - need_vs;
+        rv = lv_at(m.vals, m.vals.len - 1);
+        me = ro.mod_env;
+        match m.st.env.get(nm) {
+            #arr(_, root_ety, _) -> match peel_nested_arr_types(me, #array(root_ety), depth) {
+                #none -> err_check("swapout_put: type mismatch"),
+                ltys -> match pop_level_words(m.vals, base, ltys) {
+                    #err(e) -> #err(e),
+                    lvls -> {
+                        em0 = Emit(b: m.st.b, exts: m.st.exts);
+                        res = match rv {
+                            #tagged(rt, rp0, rty) -> if nr != 0 {
+                                match emit_fallible_put(me, em0, lvls, rt, rp0, rty) {
+                                    #err(e) -> #err(e),
+                                    (emf, rp) -> (emf, rp, rv),
+                                }
+                            } else { put_unpacked(me, em0, lvls, rv) },
+                            _ -> put_unpacked(me, em0, lvls, rv),
+                        };
+                        match res {
+                            #err(e) -> #err(e),
+                            (emf, root_p, out) -> {
+                                al = #arr(root_p, root_ety, -1);
+                                s1 = m.st with {
+                                    b = emf.b,
+                                    exts = emf.exts,
+                                    env = m.st.env.set(nm, al),
+                                    primed = m.st.primed.set(nm, al),
+                                    primed_written = m.st.primed_written.insert(nm),
+                                };
+                                m with { st = s1, vals = m.vals.slice(0, base).push(out) }
+                            },
+                        }
+                    },
+                },
+            },
+            _ -> err_check("swapout_put: non-array root"),
+        }
+    }
+}

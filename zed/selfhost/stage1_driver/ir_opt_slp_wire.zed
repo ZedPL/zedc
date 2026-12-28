@@ -1,0 +1,463 @@
+//! Area 3.5 safe pipeline wiring for `stage1_driver.ir_opt_slp_f64` (`PortCaps = []`).
+//!
+//! Wires straight-line `f64` SLP analysis (`SlpBundle`, `SlpDot4Bundle`, `SlpOuter4Bundle`) into
+//! `stage1_driver.ir_opt_pipeline` with strict `@cryptosafe` verbatim skip, conservative alias safety
+//! (`no_alias = false`), exact IEEE-754 left-to-right non-contracting semantics (`allow_approx = false`),
+//! canonical ascending-lane `IR_LOAD_F64`/`IR_STORE_F64` schedule normalization, and fail-closed
+//! `ir_validate` verification.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, fits_i32, gi, si};
+import ir.{IR, IrFunc, TY, ir_is_rt_op, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_validate};
+import simd_avx2.{Avx2EncErr};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_push_mapped_slice};
+import stage1_driver.ir_opt_slp_f64.{
+    SLP_WIDTH_2,
+    SLP_WIDTH_4,
+    SlpBundle,
+    SlpDot4Bundle,
+    SlpOuter4Bundle,
+    detect_slp_f64_bundles_ext,
+    detect_slp_f64_dot4_bundles,
+    detect_slp_f64_outer4_bundles,
+    emit_slp_f64_bundle_bytes,
+    emit_slp_f64_dot4_bytes,
+    emit_slp_f64_outer4_bytes,
+    slp_f64_plan_stats,
+};
+import stage1_driver.ir_opt_summary.{ir_func_struct_eq};
+import x64_fp_lower.{fp_compute_use_counts, fp_ld_raw};
+
+/// Summary counters returned by [slp_wire_analyze_fn], [optimize_slp_f64_wire_fn], and
+/// [optimize_slp_f64_wire_workspace].
+struct SlpWireStats {
+    bundles_4wide: int,
+    bundles_2wide: int,
+    dot4_bundles: int,
+    outer4_bundles: int,
+    bundles_canonicalized: int,
+    lanes_canonicalized: int,
+    saved_mem_ops: int,
+    saved_alu_ops: int,
+    skipped_cryptosafe: int,
+}
+
+/// Complete strict-IEEE-754 SLP plan for one [IrFunc] produced by `ir_opt_slp_f64`.
+struct SlpWirePlan {
+    bundles: [SlpBundle],
+    dot4: [SlpDot4Bundle],
+    outer4: [SlpOuter4Bundle],
+    stats: SlpWireStats,
+}
+
+local struct SpanInfo { ok: bool, lo: int, hi: int, canon: bool, members: [int] }
+
+local struct BlockRewrite { acc: IrFunc, vm: [int], raw_pd: [int] }
+
+/// Returns a zeroed [SlpWireStats] record.
+slp_wire_stats_zero() -> SlpWireStats = SlpWireStats(
+    bundles_4wide: 0,
+    bundles_2wide: 0,
+    dot4_bundles: 0,
+    outer4_bundles: 0,
+    bundles_canonicalized: 0,
+    lanes_canonicalized: 0,
+    saved_mem_ops: 0,
+    saved_alu_ops: 0,
+    skipped_cryptosafe: 0,
+);
+
+/// Sums two [SlpWireStats] records component-wise.
+slp_wire_stats_add(a: SlpWireStats, b: SlpWireStats) -> SlpWireStats = SlpWireStats(
+    bundles_4wide: a.bundles_4wide + b.bundles_4wide,
+    bundles_2wide: a.bundles_2wide + b.bundles_2wide,
+    dot4_bundles: a.dot4_bundles + b.dot4_bundles,
+    outer4_bundles: a.outer4_bundles + b.outer4_bundles,
+    bundles_canonicalized: a.bundles_canonicalized + b.bundles_canonicalized,
+    lanes_canonicalized: a.lanes_canonicalized + b.lanes_canonicalized,
+    saved_mem_ops: a.saved_mem_ops + b.saved_mem_ops,
+    saved_alu_ops: a.saved_alu_ops + b.saved_alu_ops,
+    skipped_cryptosafe: a.skipped_cryptosafe + b.skipped_cryptosafe,
+);
+
+/// Runs conservative (`no_alias = false`) `ir_opt_slp_f64` analysis on [f], skipping `@cryptosafe` functions
+/// verbatim.
+slp_wire_analyze_fn(f: IrFunc) -> SlpWirePlan = if f.cryptosafe || f.num_blocks <= 0 {
+    SlpWirePlan(
+        bundles: [],
+        dot4: [],
+        outer4: [],
+        stats: slp_wire_stats_zero() with { skipped_cryptosafe = if f.cryptosafe then 1 else 0 },
+    )
+} else {
+    bs = detect_slp_f64_bundles_ext(f, false);
+    d4 = detect_slp_f64_dot4_bundles(f);
+    o4 = detect_slp_f64_outer4_bundles(f);
+    ps = slp_f64_plan_stats(bs);
+    SlpWirePlan(
+        bundles: bs,
+        dot4: d4,
+        outer4: o4,
+        stats: SlpWireStats(
+            bundles_4wide: ps.bundles_4wide,
+            bundles_2wide: ps.bundles_2wide,
+            dot4_bundles: d4.len,
+            outer4_bundles: o4.len,
+            bundles_canonicalized: 0,
+            lanes_canonicalized: 0,
+            saved_mem_ops: ps.saved_mem_ops,
+            saved_alu_ops: ps.saved_alu_ops,
+            skipped_cryptosafe: 0,
+        ),
+    )
+};
+
+/// Emits strict IEEE-754 AVX/AVX2 bytes for [b], failing closed under `@cryptosafe` (`cs = true`).
+slp_wire_emit_bundle_strict(b: SlpBundle, dr: int, lr: int, rr: int, hf: int, cs: bool, vz: bool) -> [int]
+    | Avx2EncErr = emit_slp_f64_bundle_bytes(b, dr, lr, rr, hf, cs, vz);
+
+/// Emits strict left-to-right non-contracting IEEE-754 AVX2 bytes for [b] (`ap = false`, zero FMA, zero
+/// horizontal reassociation), failing closed under `@cryptosafe`.
+slp_wire_emit_dot4_strict(b: SlpDot4Bundle, lr: int, rr: int, hf: int, cs: bool, vz: bool) -> [int]
+    | Avx2EncErr = emit_slp_f64_dot4_bytes(b, lr, rr, hf, cs, false, vz);
+
+/// Emits strict non-contracting IEEE-754 AVX2 bytes for [b] (`ap = false`, `vmulpd` + `vaddpd`/`vsubpd`, zero
+/// FMA), failing closed under `@cryptosafe`.
+slp_wire_emit_outer4_strict(b: SlpOuter4Bundle, lr: int, rr: int, hf: int, cs: bool, vz: bool) -> [int]
+    | Avx2EncErr = emit_slp_f64_outer4_bytes(b, lr, rr, hf, cs, false, vz);
+
+local is_rewritable_op(o: int) -> bool = o == IR[#fadd]
+    || o == IR[#fsub]
+    || o == IR[#fmul]
+    || o == IR[#fdiv]
+    || o == IR[#fsqrt];
+
+local is_direct_ld(f: IrFunc, idx: int, base: int, disp: int) -> bool = gi(f.ops, idx, -1) == IR[#load_f64]
+    && gi(f.a0, idx, -1) == base
+    && gi(f.imm, idx, disp + 1) == disp;
+
+local is_direct_st(f: IrFunc, idx: int, base: int, disp: int) -> bool = gi(f.ops, idx, -1) == IR[#store_f64]
+    && gi(f.a0, idx, -1) == base
+    && gi(f.imm, idx, disp + 1) == disp;
+
+local has_rt_op_in_span(f: IrFunc, lo: int, hi: int, ms: [int]) -> bool {
+    mk = loop k {
+        initial .u = fill_ints(f.ops.len, 0);
+        while k < ms.len;
+        u' = si(u, gi(ms, k, 0), 1);
+    }.u;
+    loop i {
+        initial .bad = false;
+        while lo + i <= hi && !bad;
+        cur = lo + i;
+        bad' = gi(mk, cur, 0) == 0 && ir_is_rt_op(gi(f.ops, cur, -1));
+    }.bad
+}
+
+local bundle_shape_ok(bd: SlpBundle, nb: bool) -> bool {
+    w = bd.width;
+    (w == SLP_WIDTH_4 || w == SLP_WIDTH_2)
+        && is_rewritable_op(bd.ir_op)
+        && bd.store_insts.len == w
+        && bd.op_insts.len == w
+        && bd.lhs_load_insts.len == w
+        && (nb || bd.rhs_load_insts.len == w)
+        && fits_i32(bd.dst_disp)
+        && fits_i32(bd.dst_disp + (w - 1) * 8)
+        && fits_i32(bd.lhs_disp)
+        && fits_i32(bd.lhs_disp + (w - 1) * 8)
+        && (nb || fits_i32(bd.rhs_disp) && fits_i32(bd.rhs_disp + (w - 1) * 8))
+}
+
+/// Validates and computes span `[lo, hi]`, member list, and already-canonical flag for one [SlpBundle].
+local analyze_bundle_span(f: IrFunc, uses: [int], bd: SlpBundle) -> SpanInfo {
+    w = bd.width;
+    nb = bd.ir_op == IR[#fsqrt] || bd.rhs_is_broadcast;
+    if !bundle_shape_ok(bd, nb) { SpanInfo(ok: false, lo: 0, hi: 0, canon: true, members: []) } else {
+        bs = gi(f.block_start, bd.block_idx, 0);
+        be = bs + gi(f.block_len, bd.block_idx, 0);
+        sc = loop k {
+            initial .lo = be;
+            initial .hi = bs - 1;
+            initial .canon = true;
+            initial .ok = true;
+            initial .ms: [int] = [];
+            while k < w && ok;
+            (st_i, op_i, ll_i) = (
+                gi(bd.store_insts, k, -1),
+                gi(bd.op_insts, k, -1),
+                gi(bd.lhs_load_insts, k, -1),
+            );
+            rl_i = if nb then -1 else gi(bd.rhs_load_insts, k, -1);
+            r_ll = fp_ld_raw(f, ll_i, bs, op_i, true);
+            r_rl = if nb then -1 else fp_ld_raw(f, rl_i, bs, op_i, true);
+            tb_i = if gi(f.ops, st_i, -1) == IR[#store_i64] then gi(f.a1, st_i, -1) else -1;
+            in_b = st_i >= bs
+                && st_i < be
+                && op_i >= bs
+                && op_i < st_i
+                && ll_i >= bs
+                && ll_i < op_i
+                && r_ll >= bs
+                && (nb || rl_i >= bs && rl_i < op_i && r_rl >= bs);
+            if !in_b {
+                ok' = false;
+            } else {
+                off = k * 8;
+                m1 = ms.push(st_i).push(op_i).push(ll_i);
+                m2 = if r_ll != ll_i && gi(uses, r_ll, 0) == 1 then m1.push(r_ll) else m1;
+                m3 = if nb { m2 } else {
+                    m2a = m2.push(rl_i);
+                    if r_rl != rl_i && gi(uses, r_rl, 0) == 1 then m2a.push(r_rl) else m2a
+                };
+                m4 = if tb_i >= bs && tb_i < st_i then m3.push(tb_i) else m3;
+                l0 = min(lo, min(ll_i, r_ll));
+                l1 = if nb then l0 else min(l0, min(rl_i, r_rl));
+                c_ld = is_direct_ld(f, ll_i, bd.lhs_base, bd.lhs_disp + off)
+                    && (nb || is_direct_ld(f, rl_i, bd.rhs_base, bd.rhs_disp + off));
+                c_st = is_direct_st(f, st_i, bd.dst_base, bd.dst_disp + off);
+                c_ord = if k == 0 { true } else {
+                    gi(bd.lhs_load_insts, k - 1, -1) < ll_i
+                        && (nb || gi(bd.rhs_load_insts, k - 1, -1) < rl_i)
+                        && gi(bd.op_insts, k - 1, -1) < op_i
+                        && gi(bd.store_insts, k - 1, -1) < st_i
+                };
+                (lo', hi', canon', ms') = (l1, max(hi, st_i), canon && c_ld && c_st && c_ord, m4);
+            };
+        };
+        c_sep = sc.canon
+            && gi(bd.lhs_load_insts, w - 1, -1) < gi(bd.op_insts, 0, -1)
+            && (nb || gi(bd.rhs_load_insts, w - 1, -1) < gi(bd.op_insts, 0, -1))
+            && gi(bd.op_insts, w - 1, -1) < gi(bd.store_insts, 0, -1);
+        dom_ok = sc.ok
+            && sc.lo <= sc.hi
+            && bd.dst_base >= 0
+            && bd.dst_base < sc.lo
+            && bd.lhs_base >= 0
+            && bd.lhs_base < sc.lo
+            && (nb || bd.rhs_base >= 0 && bd.rhs_base < sc.lo)
+            && (!bd.rhs_is_broadcast || bd.rhs_scalar_vreg >= 0 && bd.rhs_scalar_vreg < sc.lo)
+            && !has_rt_op_in_span(f, sc.lo, sc.hi, sc.ms);
+        SpanInfo(ok: dom_ok, lo: sc.lo, hi: sc.hi, canon: c_sep, members: sc.ms)
+    }
+}
+
+local push_raw_inst(
+    a: IrFunc,
+    op: int,
+    ty: int,
+    u0: int,
+    u1: int,
+    u2: int,
+    im: int,
+    sc: int,
+) -> IrFunc = a with {
+    ops = a.ops.push(op),
+    types = a.types.push(ty),
+    a0 = a.a0.push(u0),
+    a1 = a.a1.push(u1),
+    a2 = a.a2.push(u2),
+    imm = a.imm.push(im),
+    secret = a.secret.push(sc),
+};
+
+local emit_bundle_head(st: BlockRewrite, bd: SlpBundle) -> BlockRewrite {
+    w = bd.width;
+    un = bd.ir_op == IR[#fsqrt];
+    nb = un || bd.rhs_is_broadcast;
+    lb = gi(st.vm, bd.lhs_base, bd.lhs_base);
+    rb = if nb then -1 else gi(st.vm, bd.rhs_base, bd.rhs_base);
+    sv = if bd.rhs_is_broadcast then gi(st.vm, bd.rhs_scalar_vreg, bd.rhs_scalar_vreg) else -1;
+    r1 = loop k {
+        initial .a = st.acc;
+        initial .m = st.vm;
+        initial .ls: [int] = [];
+        while k < w;
+        nid = a.ops.len;
+        a' = push_raw_inst(a, IR[#load_f64], TY[#f64], lb, 0, 0, bd.lhs_disp + k * 8, 0);
+        m' = si(m, gi(bd.lhs_load_insts, k, 0), nid);
+        ls' = ls.push(nid);
+    };
+    r2 = loop k {
+        initial .a = r1.a;
+        initial .m = r1.m;
+        initial .rs: [int] = [];
+        while !nb && k < w;
+        nid = a.ops.len;
+        a' = push_raw_inst(a, IR[#load_f64], TY[#f64], rb, 0, 0, bd.rhs_disp + k * 8, 0);
+        m' = si(m, gi(bd.rhs_load_insts, k, 0), nid);
+        rs' = rs.push(nid);
+    };
+    r3 = loop k {
+        initial .a = r2.a;
+        initial .m = r2.m;
+        while k < w;
+        nid = a.ops.len;
+        u0 = gi(r1.ls, k, 0);
+        u1 = if un then 0 else if bd.rhs_is_broadcast then sv else gi(r2.rs, k, 0);
+        a' = push_raw_inst(a, bd.ir_op, TY[#f64], u0, u1, 0, 0, 0);
+        m' = si(m, gi(bd.op_insts, k, 0), nid);
+    };
+    BlockRewrite(acc: r3.a, vm: r3.m, raw_pd: st.raw_pd)
+}
+
+local emit_bundle_tail(st: BlockRewrite, bd: SlpBundle) -> BlockRewrite {
+    db = gi(st.vm, bd.dst_base, bd.dst_base);
+    r = loop k {
+        initial .a = st.acc;
+        initial .m = st.vm;
+        while k < bd.width;
+        nid = a.ops.len;
+        ov = gi(m, gi(bd.op_insts, k, 0), 0);
+        a' = push_raw_inst(a, IR[#store_f64], TY[#i64], db, ov, 0, bd.dst_disp + k * 8, 0);
+        m' = si(m, gi(bd.store_insts, k, 0), nid);
+    };
+    BlockRewrite(acc: r.a, vm: r.m, raw_pd: st.raw_pd)
+}
+
+local emit_non_member(f: IrFunc, idx: int, st: BlockRewrite) -> BlockRewrite {
+    (op, u0, u1, u2) = (gi(f.ops, idx, 0), gi(f.a0, idx, 0), gi(f.a1, idx, 0), gi(f.a2, idx, 0));
+    m0 = if ir_uses_a0(op) then gi(st.vm, u0, u0) else u0;
+    m1 = if ir_uses_a1(op) then gi(st.vm, u1, u1) else u1;
+    m2 = if ir_uses_a2(op) then gi(st.vm, u2, u2) else u2;
+    (ca, jm) = (ir_uses_call_args(op), op == IR[#jmp]);
+    nid = st.acc.ops.len;
+    a1 = push_raw_inst(
+        st.acc,
+        op,
+        gi(f.types, idx, 0),
+        m0,
+        if ca then st.acc.call_args.len else if jm then st.raw_pd.len else m1,
+        if ca || jm then u2 else m2,
+        gi(f.imm, idx, 0),
+        gi(f.secret, idx, 0),
+    );
+    a2 = a1 with {
+        call_args = if ca then ir_push_mapped_slice(
+            a1.call_args,
+            f.call_args,
+            st.vm,
+            u1,
+            u2,
+        ) else a1.call_args,
+        phi_srcs = if jm then ir_push_mapped_slice(a1.phi_srcs, f.phi_srcs, st.vm, u1, u2) else a1.phi_srcs,
+    };
+    rpd = if !jm { st.raw_pd } else {
+        loop c {
+            initial .p = st.raw_pd;
+            while c < u2;
+            p*.push(gi(f.phi_dsts, u1 + c, 0));
+        }.p
+    };
+    BlockRewrite(acc: a2, vm: si(st.vm, idx, nid), raw_pd: rpd)
+}
+
+local sp_at(spans: [SpanInfo], i: int) -> SpanInfo = spans[i]
+    else #outOfBounds -> @sentinel SpanInfo(ok: false, lo: 0, hi: 0, canon: true, members: []);
+
+local select_non_overlapping(bs: [SlpBundle], spans: [SpanInfo]) -> ([int], int) {
+    acc = loop i {
+        initial .idxs: [int] = [];
+        while i < bs.len && i < spans.len;
+        sp = spans[i];
+        if sp.ok && !sp.canon {
+            idxs' = idxs.push(i);
+        };
+    }.idxs;
+    ord = loop s {
+        initial .a = acc;
+        while s < a.len;
+        a' = loop j {
+            initial .x = a;
+            while j + 1 < x.len;
+            (p, q) = (gi(x, j, 0), gi(x, j + 1, 0));
+            if sp_at(spans, p).lo > sp_at(spans, q).lo {
+                x1 = si(x, j, q);
+                x' = si(x1, j + 1, p);
+            };
+        }.x;
+    }.a;
+    r = loop k {
+        initial .sel: [int] = [];
+        initial .last_hi = -1;
+        initial .lanes = 0;
+        while k < ord.len;
+        bi = gi(ord, k, 0);
+        sp = sp_at(spans, bi);
+        bw = if bi >= 0 && bi < bs.len then bs[bi].width else 0;
+        if sp.lo > last_hi && bw > 0 {
+            (sel', last_hi', lanes') = (sel.push(bi), sp.hi, lanes + bw);
+        };
+    };
+    (r.sel, r.lanes)
+}
+
+/// Runs `ir_opt_slp_f64` analysis and canonicalizes verified non-overlapping `SlpBundle`s into ascending
+/// direct `IR_LOAD_F64 -> op -> IR_STORE_F64` schedules. Skips `@cryptosafe` verbatim and fails closed via
+/// `ir_validate`.
+optimize_slp_f64_wire_fn(f: IrFunc) -> (IrFunc, SlpWireStats) {
+    plan = slp_wire_analyze_fn(f);
+    if f.cryptosafe || plan.bundles.len == 0 {
+        return (f, plan.stats);
+    };
+    uses = fp_compute_use_counts(f);
+    spans = for i in 0..<plan.bundles.len { analyze_bundle_span(f, uses, plan.bundles[i]) };
+    (sel, lanes) = select_non_overlapping(plan.bundles, spans);
+    if sel.len == 0 {
+        return (f, plan.stats);
+    };
+    n = f.ops.len;
+    mk = loop k {
+        initial .mem = fill_ints(n, 0);
+        initial .hd = fill_ints(n, -1);
+        initial .tl = fill_ints(n, -1);
+        while k < sel.len;
+        bi = gi(sel, k, 0);
+        sp = sp_at(spans, bi);
+        m1 = loop j {
+            initial .u = mem;
+            while j < sp.members.len;
+            u' = si(u, gi(sp.members, j, 0), 1);
+        }.u;
+        (mem', hd', tl') = (m1, si(hd, sp.lo, bi), si(tl, sp.hi, bi));
+    };
+    rw = loop b {
+        initial .st = BlockRewrite(acc: ir_empty_like(f), vm: fill_ints(n, 0), raw_pd: []);
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), st.acc.ops.len);
+        st1 = loop k {
+            initial .cur = st;
+            while k < bl;
+            idx = bs + k;
+            hbi = gi(mk.hd, idx, -1);
+            c1 = if hbi >= 0 && hbi < plan.bundles.len then emit_bundle_head(cur, plan.bundles[hbi]) else cur;
+            c2 = if gi(mk.mem, idx, 0) == 0 then emit_non_member(f, idx, c1) else c1;
+            tbi = gi(mk.tl, idx, -1);
+            cur' = if tbi >= 0 && tbi < plan.bundles.len then emit_bundle_tail(c2, plan.bundles[tbi]) else c2;
+        }.cur;
+        a_blk = st1.acc with {
+            num_blocks = st1.acc.num_blocks + 1,
+            block_start = st1.acc.block_start.push(ns),
+            block_len = st1.acc.block_len.push(st1.acc.ops.len - ns),
+        };
+        st' = BlockRewrite(acc: a_blk, vm: st1.vm, raw_pd: st1.raw_pd);
+    }.st;
+    cand = rw.acc with { phi_dsts = for k in 0..<rw.raw_pd.len { gi(rw.vm, gi(rw.raw_pd, k, 0), 0) } };
+    if ir_func_struct_eq(f, cand) || !(ir_validate(cand) is [int]) { (f, plan.stats) } else {
+        (cand, plan.stats with { bundles_canonicalized = sel.len, lanes_canonicalized = lanes })
+    }
+}
+
+/// Runs [optimize_slp_f64_wire_fn] across every function in [irs] and returns aggregated [SlpWireStats].
+optimize_slp_f64_wire_workspace(irs: [IrFunc]) -> ([IrFunc], SlpWireStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .st = slp_wire_stats_zero();
+        while i < irs.len;
+        (f1, s1) = optimize_slp_f64_wire_fn(irs[i]);
+        (out', st') = (out.push(f1), slp_wire_stats_add(st, s1));
+    };
+    (res.out, res.st)
+}

@@ -1,0 +1,442 @@
+//! End-to-end CALM monotonicity wiring (`PortCaps = []`) bridging `check.calm_verdict` into
+//! `stage1_driver.compiler_static_gate` (`AREA 5.3`).
+//!
+//! Scans `@monotone`-annotated functions and methods across every `ParsedUnit` in a `WorkspaceEnv`, extracts
+//! surface `CalmOpSite` witnesses iteratively, verifies cross-function `@monotone` `#evidence` arrow
+//! composition via `check.calm_verdict`, and fails closed with `E_MONOTONE_EVIDENCE_REQUIRED` on any
+//! non-monotone absence, ordering, choice, final-aggregation, or unverified-callee violation.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import check.calm_verdict.{
+    CalmFnSig,
+    CalmLane,
+    CalmOp,
+    CalmOpSite,
+    CalmVerdict,
+    E_MONOTONE_EVIDENCE_REQUIRED,
+    ExportedMonotoneArrow,
+    TargetKind,
+    build_calm_verdict,
+    check_monotone_fn_export,
+    classify_fn_sig,
+    compose_monotone_arrows,
+    format_calm_verdict,
+    format_inlay_hint,
+};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_pat, arena_stmt};
+import syntax.ast.expr_ops.{BinOp, CallArg, ElseArm, MatchArm};
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+import stage1_driver.types.{CompileErr, err_check};
+
+local type Str = Utf8String;
+
+local type Sym = StringInterner;
+
+local sym(it: Sym, s: SymId) -> Str = interner_resolve_or_empty(it, s);
+
+/// Lightweight parsed compilation unit input for CALM monotonicity checking (zero `mod_graph` coupling).
+struct CalmUnitInput { name: Utf8String, it: StringInterner, arena: AstArena, top_decls: [DeclId] }
+
+/// Collected `@monotone` function/method candidate inside a `CalmUnitInput`.
+local struct MonoDeclInfo {
+    name: Str,
+    module_name: Str,
+    body: ExprId,
+    is_monotone: bool,
+    domain_lattice: Str,
+    codomain_lattice: Str,
+}
+
+/// Result of scanning an expression AST for CALM operator sites and user callee names.
+struct CalmBodyScan { sites: [CalmOpSite], callees: [Str] }
+
+/// Extracts `@monotone` annotation presence and optional `(domain, codomain)` lattice names.
+local unwrap_monotone_decl(a: AstArena, it: Sym, did: DeclId) -> (DeclId, bool, Str, Str) = match arena_decl(
+    a,
+    did,
+) {
+    #annotated(da) -> {
+        (inner, m0, d0, c0) = unwrap_monotone_decl(a, it, da.decl);
+        st = loop k {
+            initial .m = m0;
+            initial .dom = d0;
+            initial .cod = c0;
+            while k < da.annots.len;
+            an = da.annots[k];
+            nm = sym(it, an.name);
+            if nm == "monotone" {
+                m' = true;
+                dom' = if dom == "" then "LVar" else dom;
+                cod' = if cod == "" then "LVar" else cod;
+            };
+        };
+        (inner, st.m, st.dom, st.cod)
+    },
+    _ -> (did, false, "", ""),
+};
+
+/// Returns `true` iff [eid] is a `.len` or `.count` field access or zero-arg method call.
+local is_count_expr(a: AstArena, it: Sym, eid: ExprId) -> bool = match arena_expr(a, eid) {
+    #field(ef) -> {
+        fnm = sym(it, ef.field);
+        fnm == "len" || fnm == "count" || fnm == "byte_len"
+    },
+    #methodCall(mc) -> {
+        mnm = sym(it, mc.method);
+        (mnm == "len" || mnm == "count") && mc.args.len == 0
+    },
+    _ -> false,
+};
+
+/// Returns `true` iff [eid] is a `.contains(...)` method call or `#binary(#in, ...)`.
+local is_contains_expr(a: AstArena, it: Sym, eid: ExprId) -> bool = match arena_expr(a, eid) {
+    #methodCall(mc) -> sym(it, mc.method) == "contains",
+    #binary(b) -> b.op is #in,
+    _ -> false,
+};
+
+/// Returns `true` iff any `else` arm in [arms] matches `#notFound`.
+local else_arms_match_not_found(a: AstArena, it: Sym, arms: [ElseArm]) -> bool = loop i {
+    initial .hit = false;
+    while i < arms.len && !hit;
+    hit' = match arms[i].pat {
+        #none -> false,
+        pid -> match arena_pat(a, pid) { #atom(pa) -> sym(it, pa.name) == "notFound", _ -> false },
+    };
+}.hit;
+
+/// Maps a surface method name to its CALM operator classification (or `#none` if neutral).
+local classify_method_name(mnm: Str) -> CalmOp | #none = match mnm {
+    ("where" | "filter") -> #opWhere,
+    "map" -> #opMap,
+    ("flatMap" | "flat_map") -> #opFlatMap,
+    ("inner_join" | "innerJoin" | "join") -> #opInnerJoin,
+    "any" -> #opAny,
+    ("union" | "insert" | "put") -> #opSemiReduce(#setUnion),
+    "max" -> #opSemiReduce(#max),
+    "min" -> #opSemiReduce(#min),
+    ("threshold_get" | "get") -> #opThresholdGe,
+    "all" -> #opAll,
+    "none" -> #opAll,
+    ("diff" | "difference" | "remove") -> #opSetDiff,
+    ("anti_join" | "antiJoin") -> #opAntiJoin,
+    ("outer_join" | "outerJoin") -> #opOuterJoin,
+    ("first" | "last" | "sort" | "sort_by" | "reverse" | "freeze" | "read_frozen") -> #opFirst,
+    ("top_k" | "topK") -> #opTopK,
+    "sum" -> #opFinalSum,
+    _ -> #none,
+};
+
+/// Maps a known CALM/LVar/lattice builtin call name to its CALM operator (or `#none` if user call).
+local classify_builtin_call_name(cnm: Str) -> CalmOp | #none = match cnm {
+    ("lvar_new" | "lvar_max" | "lvar_min" | "lvar_bool" | "lvar_bits") -> #opSemiReduce(#max),
+    ("lvar_put" | "lvar_join") -> #opSemiReduce(#max),
+    ("lvar_get" | "lvar_threshold_get") -> #opThresholdGe,
+    ("lattice_join" | "lattice_join_max" | "max") -> #opSemiReduce(#max),
+    ("lattice_join_min" | "min") -> #opSemiReduce(#min),
+    ("lattice_join_or" | "lattice_join_bits" | "bitOr") -> #opSemiReduce(#boolOr),
+    ("lattice_leq" | "lattice_leq_min" | "lattice_leq_bits") -> #opThresholdGe,
+    ("lvar_freeze" | "lvar_read_frozen") -> #opFirst,
+    ("Set" | "Map" | "bitAnd" | "bitXor" | "abs" | "int" | "f64") -> #opMap,
+    _ -> #none,
+};
+
+/// Pushes all argument value `ExprId`s from [args] onto [stk].
+local push_call_args(stk0: [ExprId], args: [CallArg]) -> [ExprId] = loop i {
+    initial .stk = stk0;
+    while i < args.len;
+    stk' = match args[i].value { #none -> stk, ev -> stk.push(ev) };
+}.stk;
+
+/// Pushes child `ExprId`s from statement [sid] onto [stk0].
+local push_stmt_exprs(a: AstArena, stk0: [ExprId], sid: StmtId) -> [ExprId] = match arena_stmt(a, sid) {
+    #bind(sb) -> stk0.push(sb.value),
+    #initial(si) -> stk0.push(si.value),
+    #while(e) -> stk0.push(e),
+    #until(e) -> stk0.push(e),
+    #indexedDef(ix) -> stk0.push(ix.value),
+    #return(es) -> loop i {
+        initial .s = stk0;
+        while i < es.len;
+        s' = s.push(es[i]);
+    }.s,
+    #push(sp) -> stk0.push(sp.value),
+    #emit(se) -> stk0.push(se.value),
+    #expr(e) -> stk0.push(e),
+    _ -> stk0,
+};
+
+/// Pushes child `ExprId`s of compound expression [eid] onto [stk0] for iterative traversal.
+local push_child_exprs(a: AstArena, stk0: [ExprId], eid: ExprId) -> [ExprId] = match arena_expr(a, eid) {
+    #unary(u) -> stk0.push(u.operand),
+    #binary(b) -> stk0.push(b.lhs).push(b.rhs),
+    #is(ie) -> stk0.push(ie.expr),
+    #call(c) -> push_call_args(stk0.push(c.callee), c.args),
+    #methodCall(mc) -> push_call_args(stk0.push(mc.receiver), mc.args),
+    #mutMethodCall(mc) -> push_call_args(stk0.push(mc.receiver), mc.args),
+    #field(ef) -> stk0.push(ef.receiver),
+    #safeField(sf) -> stk0.push(sf.receiver),
+    #index(ix) -> stk0.push(ix.receiver).push(ix.index),
+    #tuple(es) -> loop i {
+        initial .s = stk0;
+        while i < es.len;
+        s' = s.push(es[i]);
+    }.s,
+    #array(es) -> loop i {
+        initial .s = stk0;
+        while i < es.len;
+        s' = s.push(es[i]);
+    }.s,
+    #block(blk) -> {
+        s1 = loop i {
+            initial .s = stk0;
+            while i < blk.stmts.len;
+            s' = push_stmt_exprs(a, s, gi(blk.stmts, i, -1));
+        }.s;
+        match blk.tail { #none -> s1, te -> s1.push(te) }
+    },
+    #lambda(lam) -> stk0.push(lam.body),
+    #if(fi) -> {
+        s1 = stk0.push(fi.cond).push(fi.then_branch);
+        match fi.else_branch { #none -> s1, eb -> s1.push(eb) }
+    },
+    #else(el) -> loop i {
+        initial .s = stk0.push(el.expr);
+        while i < el.arms.len;
+        s' = s.push(el.arms[i].body);
+    }.s,
+    #match(me) -> loop i {
+        initial .s = stk0.push(me.scrutinee);
+        while i < me.arms.len;
+        arm: MatchArm = me.arms[i];
+        s1 = match arm.guard { #none -> s, g -> s.push(g) };
+        s' = s1.push(arm.body);
+    }.s,
+    #with(ew) -> loop i {
+        initial .s = stk0.push(ew.base);
+        while i < ew.updates.len;
+        s' = s.push(ew.updates[i].value);
+    }.s,
+    #for(ef) -> {
+        s1 = match ef.guard { #none -> stk0, g -> stk0.push(g) };
+        s1.push(ef.body)
+    },
+    #loop(lp) -> stk0.push(lp.body),
+    #annotated(ea) -> stk0.push(ea.expr),
+    _ -> stk0,
+};
+
+/// Helper wrapper to avoid nested `CalmOpSite | #none` ambiguity during node inspection.
+local type OptSite = #none | #some_site(CalmOpSite);
+
+/// Inspects one AST expression node [eid] and returns any classified `CalmOpSite` and user callee name.
+local inspect_expr_calm_node(a: AstArena, it: Sym, eid: ExprId) -> (OptSite, Str) = match arena_expr(a, eid) {
+    #unary(u) -> if u.op is #not && is_contains_expr(a, it, u.operand) {
+        (#some_site(CalmOpSite(op: #opNotContains, site_expr: "!contains(...)")), "")
+    } else { (#none, "") },
+    #binary(b) -> match b.op {
+        #notIn -> (#some_site(CalmOpSite(op: #opNotContains, site_expr: "not in")), ""),
+        #eq -> if is_count_expr(a, it, b.lhs) || is_count_expr(a, it, b.rhs) {
+            (#some_site(CalmOpSite(op: #opCountEq, site_expr: "len == k")), "")
+        } else { (#none, "") },
+        (#lt | #le) -> if is_count_expr(a, it, b.lhs) {
+            (#some_site(CalmOpSite(op: #opCountLt, site_expr: "len < k")), "")
+        } else { (#none, "") },
+        (#ge | #gt) -> (#some_site(CalmOpSite(op: #opThresholdGe, site_expr: ">=")), ""),
+        #or -> (#some_site(CalmOpSite(op: #opSemiReduce(#boolOr), site_expr: "||")), ""),
+        _ -> (#none, ""),
+    },
+    #methodCall(mc) -> {
+        mnm = sym(it, mc.method);
+        match classify_method_name(mnm) {
+            #none -> (#none, ""),
+            op -> (#some_site(CalmOpSite(op:, site_expr: "." ++ mnm ++ "()")), ""),
+        }
+    },
+    #field(ef) -> {
+        fnm = sym(it, ef.field);
+        if fnm == "first" || fnm == "last" {
+            (#some_site(CalmOpSite(op: #opFirst, site_expr: "." ++ fnm)), "")
+        } else { (#none, "") }
+    },
+    #else(el) -> if else_arms_match_not_found(a, it, el.arms) {
+        (#some_site(CalmOpSite(op: #opElseNotFound, site_expr: "else #notFound")), "")
+    } else { (#none, "") },
+    #call(c) -> match arena_expr(a, c.callee) {
+        #name(s) -> {
+            cnm = sym(it, s);
+            match classify_builtin_call_name(cnm) {
+                #none -> (#none, cnm),
+                op -> (#some_site(CalmOpSite(op:, site_expr: cnm ++ "()")), ""),
+            }
+        },
+        _ -> (#none, ""),
+    },
+    _ -> (#none, ""),
+};
+
+/// Iteratively walks expression [root] in [a] collecting all `CalmOpSite`s and user callee names.
+scan_expr_calm_ops(a: AstArena, it: Sym, root: ExprId) -> CalmBodyScan {
+    st = loop {
+        initial .stk: [ExprId] = [root];
+        initial .sites: [CalmOpSite] = [];
+        initial .callees: [Str] = [];
+        initial .steps = 0;
+        while stk.len > 0 && steps < 4096;
+        top_idx = stk.len - 1;
+        eid = gi(stk, top_idx, -1);
+        stk1 = stk.slice(0, top_idx);
+        (opt_site, callee_nm) = inspect_expr_calm_node(a, it, eid);
+        sites' = match opt_site { #none -> sites, #some_site(cs) -> sites.push(cs) };
+        callees' = if callee_nm != "" then callees.push(callee_nm) else callees;
+        stk' = push_child_exprs(a, stk1, eid);
+        steps' = steps + 1;
+    };
+    CalmBodyScan(sites: st.sites, callees: st.callees)
+}
+
+/// Collects all `@monotone`-annotated function and method declarations in unit [u].
+local collect_unit_monotone_decls(u: CalmUnitInput) -> [MonoDeclInfo] = loop d {
+    initial .out: [MonoDeclInfo] = [];
+    while d < u.top_decls.len;
+    did = gi(u.top_decls, d, -1);
+    (inner, is_m, dom, cod) = unwrap_monotone_decl(u.arena, u.it, did);
+    out' = if !is_m { out } else {
+        match arena_decl(u.arena, inner) {
+            #function(f) -> out.push(
+                MonoDeclInfo(
+                    name: sym(u.it, f.name),
+                    module_name: u.name,
+                    body: f.body,
+                    is_monotone: true,
+                    domain_lattice: dom,
+                    codomain_lattice: cod,
+                ),
+            ),
+            #method(dm) -> out.push(
+                MonoDeclInfo(
+                    name: sym(u.it, dm.receiver) ++ "." ++ sym(u.it, dm.name),
+                    module_name: u.name,
+                    body: dm.body,
+                    is_monotone: true,
+                    domain_lattice: dom,
+                    codomain_lattice: cod,
+                ),
+            ),
+            _ -> out,
+        }
+    };
+}.out;
+
+/// Resolves callee names in [names] against verified [arrows], marking unverified callees fail-closed.
+local resolve_callee_arrows(
+    mod_nm: Str,
+    names: [Str],
+    arrows: Map(Str, ExportedMonotoneArrow),
+    self_nm: Str,
+) -> [ExportedMonotoneArrow] = loop i {
+    initial .out: [ExportedMonotoneArrow] = [];
+    while i < names.len;
+    cnm = names[i];
+    out' = if cnm == self_nm { out } else {
+        match arrows.get(cnm) {
+            #notFound -> out.push(
+                ExportedMonotoneArrow(
+                    module_name: mod_nm,
+                    fn_name: cnm,
+                    domain_lattice: "",
+                    codomain_lattice: "",
+                    grade: #unverified,
+                    is_evidence_facet: false,
+                ),
+            ),
+            arr -> out.push(arr),
+        }
+    };
+}.out;
+
+/// Builds a [CalmFnSig] for declaration [decl] against previously verified [arrows].
+local build_decl_calm_sig(
+    u: CalmUnitInput,
+    decl: MonoDeclInfo,
+    arrows: Map(Str, ExportedMonotoneArrow),
+) -> CalmFnSig {
+    scan = scan_expr_calm_ops(u.arena, u.it, decl.body);
+    callees = resolve_callee_arrows(u.name, scan.callees, arrows, decl.name);
+    CalmFnSig(
+        name: decl.name,
+        module_name: decl.module_name,
+        annotated_monotone: decl.is_monotone,
+        declared_grade: #proofGrade,
+        body_ops: scan.sites,
+        callees:,
+    )
+}
+
+/// Checks all `@monotone` declarations in [ws] via `check.calm_verdict`, failing closed on any non-monotone
+/// absence, ordering, choice, final-aggregation, or unverified-callee violation.
+check_units_calm_monotonicity(units: [CalmUnitInput]) -> #ok | CompileErr {
+    st = loop ui {
+        initial .arrows: Map(Str, ExportedMonotoneArrow) = Map();
+        initial .err: CompileErr | #none = #none;
+        while ui < units.len && err is #none;
+        u = units[ui];
+        decls = collect_unit_monotone_decls(u);
+        ust = loop di {
+            initial .am = arrows;
+            initial .uerr: CompileErr | #none = #none;
+            while di < decls.len && uerr is #none;
+            decl = decls[di];
+            sig = build_decl_calm_sig(u, decl, am);
+            lane = classify_fn_sig(sig);
+            match check_monotone_fn_export(sig, decl.domain_lattice, decl.codomain_lattice) {
+                #err(#monotoneEvidenceRequired) -> {
+                    vd = build_calm_verdict(u.name ++ "::" ++ decl.name, lane, #local, #none);
+                    uerr' = err_check(E_MONOTONE_EVIDENCE_REQUIRED ++ ": " ++ format_calm_verdict(vd));
+                },
+                #ok(exp_arrow) -> {
+                    am' = am.set(decl.name, exp_arrow);
+                },
+            };
+        };
+        (arrows', err') = (ust.am, ust.uerr);
+    };
+    match st.err { #err(e) -> #err(e), #none -> #ok }
+}
+
+/// Produces structured [CalmVerdict] entries for every `@monotone` declaration in [ws] for `opt-audit` and
+/// LSP inlay hint inspection (without aborting on the first `#commitGen` violation).
+audit_units_calm_verdicts(units: [CalmUnitInput], target: TargetKind) -> [CalmVerdict] = loop ui {
+    initial .arrows: Map(Str, ExportedMonotoneArrow) = Map();
+    initial .out: [CalmVerdict] = [];
+    while ui < units.len;
+    u = units[ui];
+    decls = collect_unit_monotone_decls(u);
+    ust = loop di {
+        initial .am = arrows;
+        initial .vo = out;
+        while di < decls.len;
+        decl = decls[di];
+        sig = build_decl_calm_sig(u, decl, am);
+        lane = classify_fn_sig(sig);
+        vd = build_calm_verdict(u.name ++ "::" ++ decl.name, lane, target, #none);
+        vo' = vo.push(vd);
+        am' = match check_monotone_fn_export(sig, decl.domain_lattice, decl.codomain_lattice) {
+            #ok(exp_arrow) -> am.set(decl.name, exp_arrow),
+            _ -> am,
+        };
+    };
+    (arrows', out') = (ust.am, ust.vo);
+}.out;
+
+/// Formats a [CalmVerdict] into both `opt-audit` and LSP inlay strings via `check.calm_verdict`.
+format_wired_calm_summary(v: CalmVerdict) -> (Str, Str) = (format_calm_verdict(v), format_inlay_hint(v));
+
+/// Composes two verified cross-module `@monotone` arrows via `check.calm_verdict.compose_monotone_arrows`.
+compose_wired_monotone_arrows(f: ExportedMonotoneArrow, g: ExportedMonotoneArrow) -> #ok(
+    ExportedMonotoneArrow,
+)
+    | #err(#monotoneEvidenceRequired) = compose_monotone_arrows(f, g);

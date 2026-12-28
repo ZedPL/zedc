@@ -1,0 +1,496 @@
+//! Pure-Zed (`PortCaps = []`) live GPU (`--target ptx` / `--target spirv`) compilation and ZABI v1 plugin
+//! dispatch bridge for `zedc-cross` (`zed/selfhost/bins/zedc_cross/cross_emit_gpu.zed`).
+//!
+//! Bridges `zedc_full.gpu_emit_dispatch.emit_gpu_artifact`, ZABI v1 `libzed_be_ptx` / `libzed_be_spirv`
+//! manifest/frame dispatch (`plugins.be_ptx_plugin`, `plugins.be_spirv_plugin`), and `gpu_full` Low-ZIR ->
+//! PTX 8.0 text (`zir_lower_to_ptx_named`) & binary Vulkan SPIR-V 1.6 (`0x07230203`,
+//! `zir_lower_to_spirv_words`) emitters.
+
+PortCaps = [];
+
+import codegen.s1_core.str_util.{str_contains};
+import gpu_full.zir_to_gpu_helpers.{ZirGpuError};
+import gpu_full.zir_to_ptx_lower.{zir_lower_to_ptx_named};
+import gpu_full.zir_to_spirv_lower.{zir_lower_to_spirv_words};
+import num.float.{f64_to_bits};
+import plugins.be_ptx_plugin as ptx_plug;
+import plugins.be_spirv_plugin as spv_plug;
+import stage1_driver.types.{CompileErr, err_backend};
+import x64_full.bytes_util.{fill_ints};
+import x64_full.ir.{IR, IrFunc, TY};
+import zedc_full.gpu_emit_dispatch.{emit_gpu_artifact};
+import zedc_full.target_types.{
+    FullTarget,
+    TargetArtifact,
+    TargetEmitOptions,
+    format_target_dispatch_error,
+    target_slug,
+};
+import zir.ir.{ZirModule};
+import zir.rc_model.{ModuleRcPlan};
+
+/// Canonical SPIR-V magic (`0x07230203`), header floor, byte mask, and workgroup defaults.
+local GPU_K = {
+    #spv_magic -> 119734787,
+    #spv_min_w -> 5,
+    #u8_mask -> 255,
+    #cta -> 64,
+    #ssbo_sets -> 1,
+    #stride -> 8,
+};
+
+/// Emitted PTX text or binary SPIR-V (`0x07230203`) GPU module with verified ZABI v1 plugin metadata.
+struct GpuEmitBundle {
+    target: FullTarget,
+    plugin_stem: Utf8String,
+    entry_name: Utf8String,
+    bytes: [int[0..=255]],
+    ptx_text: Utf8String,
+    spirv_words: [int],
+    plugin_digest: int,
+}
+
+/// Verified ZIR-level GPU artifact bridged through `zedc_full.gpu_emit_dispatch.emit_gpu_artifact`.
+struct GpuZirBridgeResult { plugin_stem: Utf8String, artifact: TargetArtifact }
+
+local struct GpuIrB {
+    ops: [int],
+    types: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    is_f64: bool,
+    pname: Utf8String,
+}
+
+/// Returns `true` iff [target] is a GPU accelerator target (`#gpuCuda` / `#gpuSpirv`).
+is_gpu_target(target: FullTarget) -> bool = target is #gpuCuda || target is #gpuSpirv;
+
+/// Returns the default output filename for `zedc-cross build` on GPU target [target].
+gpu_default_output_path(target: FullTarget) -> Utf8String = if target is #gpuCuda {
+    "a.ptx"
+} else if target is #gpuSpirv { "a.spv" } else { "a.o" };
+
+/// Returns the canonical ZABI v1 backend plugin stem for GPU target [target].
+gpu_plugin_stem(target: FullTarget) -> Utf8String = if target is #gpuCuda {
+    "libzed_be_ptx"
+} else if target is #gpuSpirv { "libzed_be_spirv" } else { "" };
+
+local format_zir_gpu_err(err: ZirGpuError) -> Utf8String = match err {
+    #invalidIr -> "invalid Low-ZIR for GPU lowering",
+    #cryptoViolation -> "@cryptosafe function cannot be offloaded to GPU",
+    #unsupportedHostCall -> "GPU kernel contains unsupported host call",
+    #unsupportedHostSymbol -> "GPU kernel references unsupported host symbol",
+    #unsupportedGpuOp -> "GPU kernel contains unsupported Low-ZIR opcode",
+    #invalidKernelParams -> "GPU kernel requires valid scalar or buffer pointer parameters",
+    #invalidBufferBase -> "GPU kernel memory access has invalid buffer provenance",
+    #unalignedAccess -> "GPU kernel memory access is not 8-byte aligned",
+    #irreducibleOrUnsupportedCfg -> "GPU kernel CFG is irreducible or unsupported for SPIR-V",
+    #postEmitVerifyFailed -> "GPU post-emit verifier rejected emitted module",
+};
+
+local utf8_to_u8_bytes(s: Utf8String) -> [int[0..=255]] {
+    bs = s.bytes();
+    for i in 0..<bs.len { bitAnd(bs[i] else #outOfBounds -> @sentinel 0, GPU_K[#u8_mask]) }
+}
+
+local spirv_words_to_le_bytes(words: [int]) -> [int[0..=255]] = loop i {
+    initial .out: [int[0..=255]] = [];
+    while i < words.len;
+    w = words[i] else #outOfBounds -> @sentinel 0;
+    m = GPU_K[#u8_mask];
+    out' = out
+        .push(bitAnd(w, m))
+        .push(bitAnd(shr(w, 8), m))
+        .push(bitAnd(shr(w, 16), m))
+        .push(bitAnd(shr(w, 24), m));
+}.out;
+
+local dispatch_zabi_ptx_plugin(kernel_name: Utf8String, ir_words: [int]) -> #ok(int) | #err(Utf8String) {
+    man = ptx_plug.__zed_zabi_v1_manifest();
+    if ptx_plug.os_required() || man.dylib_stem != "libzed_be_ptx" || man.abi_major != 1 {
+        #err("ZABI v1 libzed_be_ptx manifest handshake failed")
+    } else {
+        req = ptx_plug.PtxCompileRequest(
+            abi_major: man.abi_major,
+            abi_minor: man.abi_minor,
+            perceus_layout_hash: man.perceus_layout_hash,
+            isa: #ptx,
+            os: #none,
+            sm_arch: #sm80,
+            requested_features: man.default_features,
+            cta_threads: GPU_K[#cta],
+            static_smem_bytes: 0,
+            dynamic_smem_bytes: 0,
+            kernel_name:,
+            ir_words:,
+        );
+        match ptx_plug.ptx_encode_request_frame(req) {
+            (frame is [int]) -> match ptx_plug.ptx_dispatch_frame(frame, kernel_name) {
+                (meta is ptx_plug.PtxArtifactMeta) -> #ok(meta.content_hash),
+                _ -> #err("ZABI v1 libzed_be_ptx frame dispatch rejected request"),
+            },
+            _ -> #err("ZABI v1 libzed_be_ptx request frame encoding failed"),
+        }
+    }
+}
+
+local dispatch_zabi_spirv_plugin(entry_name: Utf8String, ir_word_count: int) -> #ok(int) | #err(Utf8String) {
+    man = spv_plug.__zed_zabi_v1_manifest();
+    if spv_plug.os_required() || man.dylib_stem != "libzed_be_spirv" || man.abi_major != 1 {
+        #err("ZABI v1 libzed_be_spirv manifest handshake failed")
+    } else {
+        st = GPU_K[#stride];
+        bindings = [
+            spv_plug.SpvDescriptorBinding(set_idx: 0, binding_idx: 0, kind_code: 0, word_stride: st),
+            spv_plug.SpvDescriptorBinding(set_idx: 0, binding_idx: 1, kind_code: 0, word_stride: st),
+        ];
+        abi = spv_plug.SpvAbiContract(
+            stage: #compute,
+            spirv_version: spv_plug.SPV_VER_1_6,
+            descriptor_sets: GPU_K[#ssbo_sets],
+            push_constant_bytes: 0,
+            wg_x: GPU_K[#cta],
+            wg_y: 1,
+            wg_z: 1,
+            shared_mem_bytes: 0,
+            bindings:,
+        );
+        req = spv_plug.SpvCompileRequest(
+            abi_major: man.abi_major,
+            abi_minor: man.abi_minor,
+            perceus_layout_hash: man.perceus_layout_hash,
+            isa: #spirv,
+            os: #none,
+            requested_features: man.default_features,
+            entry_name:,
+            ir_word_count:,
+            abi:,
+        );
+        frame = spv_plug.encode_request_frame(req);
+        match spv_plug.dispatch_compile_frame(frame, entry_name, bindings) {
+            (meta is spv_plug.SpvArtifactMetadata) -> if meta.spv_magic != GPU_K[#spv_magic] {
+                #err("ZABI v1 libzed_be_spirv magic mismatch")
+            } else { #ok(meta.metadata_digest) },
+            _ -> #err("ZABI v1 libzed_be_spirv frame dispatch rejected request"),
+        }
+    }
+}
+
+/// Bridges ZIR-level GPU emission via `zedc_full.gpu_emit_dispatch.emit_gpu_artifact` after verifying the
+/// target's ZABI v1 (`libzed_be_ptx` / `libzed_be_spirv`) manifest handshake.
+dispatch_gpu_zir_artifact(
+    zir: ZirModule,
+    rc: ModuleRcPlan,
+    fid: int,
+    target: FullTarget,
+    opts: TargetEmitOptions,
+) -> #ok(GpuZirBridgeResult) | #err(Utf8String) = if !is_gpu_target(target) {
+    #err("target `" ++ target_slug(target) ++ "` is not a GPU target")
+} else {
+    hs_ok = if target is #gpuCuda {
+        m = ptx_plug.__zed_zabi_v1_manifest();
+        !ptx_plug.os_required() && m.dylib_stem == "libzed_be_ptx" && m.abi_major == 1
+    } else {
+        m = spv_plug.__zed_zabi_v1_manifest();
+        !spv_plug.os_required() && m.dylib_stem == "libzed_be_spirv" && m.abi_major == 1
+    };
+    if !hs_ok { #err("ZABI v1 GPU plugin manifest verification failed") } else {
+        match emit_gpu_artifact(zir, rc, fid, target, opts) {
+            #err(de) -> #err(format_target_dispatch_error(de)),
+            #ok(art) -> #ok(GpuZirBridgeResult(plugin_stem: gpu_plugin_stem(target), artifact: art)),
+        }
+    }
+};
+
+/// Lowers one Low-ZIR [irf] kernel through ZABI v1 `libzed_be_ptx` or `libzed_be_spirv` plugin dispatch into
+/// verified PTX 8.0 text or binary SPIR-V 1.6 (`0x07230203`) bytes.
+emit_gpu_ir_func(irf: IrFunc, kernel_name: Utf8String, target: FullTarget) -> #ok(GpuEmitBundle)
+    | #err(Utf8String) = if irf.cryptosafe {
+    #err("cryptosafe error: GPU backend forbids offloading @cryptosafe functions")
+} else if target is #gpuCuda {
+    match dispatch_zabi_ptx_plugin(kernel_name, irf.ops) {
+        #err(msg) -> #err(msg),
+        #ok(digest) -> match zir_lower_to_ptx_named(irf, kernel_name) {
+            (ptx is Utf8String) -> #ok(
+                GpuEmitBundle(
+                    target:,
+                    plugin_stem: "libzed_be_ptx",
+                    entry_name: kernel_name,
+                    bytes: utf8_to_u8_bytes(ptx),
+                    ptx_text: ptx,
+                    spirv_words: [],
+                    plugin_digest: digest,
+                ),
+            ),
+            (err is ZirGpuError) -> #err(format_zir_gpu_err(err)),
+        },
+    }
+} else if target is #gpuSpirv {
+    match dispatch_zabi_spirv_plugin("main", irf.ops.len) {
+        #err(msg) -> #err(msg),
+        #ok(digest) -> match zir_lower_to_spirv_words(irf) {
+            (words is [int]) -> {
+                w0 = words[0] else #outOfBounds -> @sentinel 0;
+                if words.len < GPU_K[#spv_min_w] || w0 != GPU_K[#spv_magic] {
+                    #err("emitted SPIR-V module missing 0x07230203 magic header")
+                } else {
+                    #ok(
+                        GpuEmitBundle(
+                            target:,
+                            plugin_stem: "libzed_be_spirv",
+                            entry_name: kernel_name,
+                            bytes: spirv_words_to_le_bytes(words),
+                            ptx_text: "",
+                            spirv_words: words,
+                            plugin_digest: digest,
+                        ),
+                    )
+                }
+            },
+            (err is ZirGpuError) -> #err(format_zir_gpu_err(err)),
+        },
+    }
+} else { #err("target `" ++ target_slug(target) ++ "` is not a GPU target") };
+
+local ch_at(s: Utf8String, i: int) -> int = s.byte_at(i) else #outOfBounds -> @sentinel -1;
+
+local is_ws(c: int) -> bool = c == 32 || c == 9 || c == 10 || c == 13;
+
+local is_ident_c(c: int) -> bool = c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 95;
+
+local is_digit(c: int) -> bool = c >= 48 && c <= 57;
+
+local sslice(s: Utf8String, lo: int, hi: int) -> Utf8String = if lo >= hi || lo < 0 || hi > s.byte_len {
+    ""
+} else { str_from_bytes(s.bytes().slice(lo, hi)) else #badEncoding -> @sentinel "" };
+
+local skip_ws(s: Utf8String, i0: int) -> int = loop {
+    initial .i = i0;
+    while i < s.byte_len && (is_ws(ch_at(s, i)) || ch_at(s, i) == 47 && ch_at(s, i + 1) == 47);
+    i' = if ch_at(s, i) == 47 && ch_at(s, i + 1) == 47 {
+        loop {
+            initial .j = i + 2;
+            while j < s.byte_len && ch_at(s, j) != 10;
+            j' = j + 1;
+        }.j
+    } else { i + 1 };
+}.i;
+
+local scan_ident(s: Utf8String, i0: int) -> (Utf8String, int) {
+    i1 = skip_ws(s, i0);
+    end = loop {
+        initial .j = i1;
+        while j < s.byte_len && is_ident_c(ch_at(s, j));
+        j' = j + 1;
+    }.j;
+    (sslice(s, i1, end), end)
+}
+
+local push_ir(b: GpuIrB, op: int, ty: int, u0: int, u1: int, im: int) -> (GpuIrB, int) = (
+    b with {
+        ops = b.ops.push(op),
+        types = b.types.push(ty),
+        a0 = b.a0.push(u0),
+        a1 = b.a1.push(u1),
+        a2 = b.a2.push(0),
+        imm = b.imm.push(im),
+    },
+    b.ops.len,
+);
+
+local parse_num_lit(s: Utf8String, i0: int, is_f64: bool) -> #ok((int, int)) | #err(Utf8String) {
+    st = loop {
+        initial .j = i0;
+        initial .iv = 0;
+        initial .fv = 0.0;
+        initial .sc = 0.1;
+        initial .frac = false;
+        while j < s.byte_len && (is_digit(ch_at(s, j)) || ch_at(s, j) == 46 && !frac);
+        c = ch_at(s, j);
+        if c == 46 {
+            frac' = true;
+        } else {
+            d = c - 48;
+            if frac {
+                fv' = fv + f64(d) * sc;
+                sc' = sc * 0.1;
+            } else {
+                iv' = iv * 10 + d;
+                fv' = fv * 10.0 + f64(d);
+            };
+        };
+        j' = j + 1;
+    };
+    if st.j == i0 { #err("expected numeric literal in GPU kernel") } else if is_f64 {
+        #ok((f64_to_bits(st.fv), st.j))
+    } else if st.frac { #err("float literal not allowed in i64 GPU kernel") } else { #ok((st.iv, st.j)) }
+}
+
+local parse_atom(s: Utf8String, i0: int, b: GpuIrB) -> #ok((GpuIrB, int, int)) | #err(Utf8String) {
+    i = skip_ws(s, i0);
+    c = ch_at(s, i);
+    ty = if b.is_f64 then TY[#f64] else TY[#i64];
+    if c == 40 {
+        match parse_bin(s, i + 1, b, false) {
+            #err(e) -> #err(e),
+            #ok((b1, vid, i1)) -> {
+                i2 = skip_ws(s, i1);
+                if ch_at(s, i2) == 41 { #ok((b1, vid, i2 + 1)) } else { #err("missing ')' in GPU kernel") }
+            },
+        }
+    } else if is_digit(c) {
+        match parse_num_lit(s, i, b.is_f64) {
+            #err(e) -> #err(e),
+            #ok((bits, i1)) -> {
+                (b1, vid) = push_ir(b, if b.is_f64 then IR[#const_f64] else IR[#const_i64], ty, 0, 0, bits);
+                #ok((b1, vid, i1))
+            },
+        }
+    } else if is_ident_c(c) {
+        (nm, i1) = scan_ident(s, i);
+        if nm == b.pname { #ok((b, 0, i1)) } else { #err("unknown identifier `" ++ nm ++ "` in GPU kernel") }
+    } else { #err("unexpected token in GPU kernel expression") }
+}
+
+local parse_bin(s: Utf8String, i0: int, b: GpuIrB, is_mul: bool) -> #ok((GpuIrB, int, int))
+    | #err(Utf8String) = match if is_mul then parse_atom(s, i0, b) else parse_bin(s, i0, b, true) {
+    #err(e) -> #err(e),
+    #ok((b0, v0, i1)) -> {
+        ty = if b0.is_f64 then TY[#f64] else TY[#i64];
+        (c1, c2) = if is_mul then (42, 47) else (43, 45);
+        st = loop {
+            initial .cb = b0;
+            initial .lv = v0;
+            initial .pos = skip_ws(s, i1);
+            initial .err = "";
+            while err == "" && (ch_at(s, pos) == c1 || ch_at(s, pos) == c2);
+            op_c = ch_at(s, pos);
+            rhs = if is_mul then parse_atom(s, pos + 1, cb) else parse_bin(s, pos + 1, cb, true);
+            match rhs {
+                #err(e) -> {
+                    err' = e;
+                },
+                #ok((nb, rv, npos)) -> {
+                    ir_op = if is_mul {
+                        if op_c == 42 { if nb.is_f64 then IR[#fmul] else IR[#mul] } else if nb.is_f64 {
+                            IR[#fdiv]
+                        } else { IR[#div] }
+                    } else if op_c == 43 { if nb.is_f64 then IR[#fadd] else IR[#add] } else if nb.is_f64 {
+                        IR[#fsub]
+                    } else { IR[#sub] };
+                    (nb2, ov) = push_ir(nb, ir_op, ty, lv, rv, 0);
+                    (cb', lv', pos') = (nb2, ov, skip_ws(s, npos));
+                },
+            };
+        };
+        if st.err != "" { #err(st.err) } else { #ok((st.cb, st.lv, st.pos)) }
+    },
+};
+
+local parse_zed_gpu_kernel_source(src: Utf8String) -> #ok((Utf8String, IrFunc))
+    | #err(Utf8String) = if str_contains(src, "@cryptosafe") {
+    #err("cryptosafe error: GPU backend forbids offloading @cryptosafe modules")
+} else {
+    (fn_name, i1) = scan_ident(src, 0);
+    i2 = skip_ws(src, i1);
+    if fn_name == "" || ch_at(src, i2) != 40 {
+        #err("expected Zed GPU kernel signature `name(x: f64|i64) -> f64|i64 = <expr>;`")
+    } else {
+        (pname, i3) = scan_ident(src, i2 + 1);
+        i4 = skip_ws(src, i3);
+        if pname == "" || ch_at(src, i4) != 58 {
+            #err("GPU kernel requires typed scalar parameter `(x: f64)` or `(x: i64)`")
+        } else {
+            (p_ty, i5) = scan_ident(src, i4 + 1);
+            i6 = skip_ws(src, i5);
+            i7 = skip_ws(src, i6 + 1);
+            if ch_at(src, i6) != 41 || ch_at(src, i7) != 45 || ch_at(src, i7 + 1) != 62 {
+                #err("expected `-> <ret_ty>` in GPU kernel signature")
+            } else {
+                (r_ty, i8) = scan_ident(src, i7 + 2);
+                i9 = skip_ws(src, i8);
+                is_f64 = p_ty == "f64" && r_ty == "f64";
+                is_i64 = p_ty == "i64" && r_ty == "i64";
+                if !is_f64 && !is_i64 || ch_at(src, i9) != 61 {
+                    #err("GPU kernel requires matching `f64` or `i64` scalar types and `= <expr>;`")
+                } else {
+                    ty = if is_f64 then TY[#f64] else TY[#i64];
+                    b0 = GpuIrB(
+                        ops: [IR[#param]],
+                        types: [ty],
+                        a0: [0],
+                        a1: [0],
+                        a2: [0],
+                        imm: [0],
+                        is_f64:,
+                        pname:,
+                    );
+                    match parse_bin(src, i9 + 1, b0, false) {
+                        #err(e) -> #err(e),
+                        #ok((b1, res_v, i10)) -> if ch_at(src, skip_ws(src, i10)) != 59 {
+                            #err("expected `;` terminating GPU kernel expression")
+                        } else {
+                            (b2, _) = push_ir(b1, IR[#ret], TY[#i64], res_v, 0, 0);
+                            #ok(
+                                (
+                                    fn_name,
+                                    IrFunc(
+                                        cryptosafe: false,
+                                        host_features: 0,
+                                        num_blocks: 1,
+                                        block_start: [0],
+                                        block_len: [b2.ops.len],
+                                        ops: b2.ops,
+                                        types: b2.types,
+                                        a0: b2.a0,
+                                        a1: b2.a1,
+                                        a2: b2.a2,
+                                        imm: b2.imm,
+                                        secret: fill_ints(b2.ops.len, 0),
+                                        call_args: [],
+                                        phi_dsts: [],
+                                        phi_srcs: [],
+                                    ),
+                                ),
+                            )
+                        },
+                    }
+                }
+            }
+        }
+    }
+};
+
+/// Compiles a single UTF-8 Zed GPU kernel module [src] into a verified PTX or SPIR-V [GpuEmitBundle].
+compile_source_gpu_bundle(src: Utf8String, target: FullTarget) -> #ok(GpuEmitBundle)
+    | #err(Utf8String) = if !is_gpu_target(target) {
+    #err("target `" ++ target_slug(target) ++ "` is not a GPU target")
+} else {
+    match parse_zed_gpu_kernel_source(src) {
+        #err(e) -> #err(e),
+        #ok((kname, irf)) -> emit_gpu_ir_func(irf, kname, target),
+    }
+};
+
+/// Compiles a workspace [sources] from [entry_name] into raw GPU PTX text or SPIR-V (`0x07230203`) binary
+/// bytes for live `zedc-cross build/emit-obj --target ptx|spirv`.
+compile_workspace_gpu_target(
+    sources: Map(Utf8String, Utf8String),
+    entry_name: Utf8String,
+    target: FullTarget,
+) -> #ok([int[0..=255]]) | #err(Utf8String) = match sources.get(entry_name) {
+    #notFound -> #err("missing entry module `" ++ entry_name ++ "` for GPU compilation"),
+    src -> match compile_source_gpu_bundle(src, target) { #err(e) -> #err(e), #ok(b) -> #ok(b.bytes) },
+};
+
+/// Compiles [sources] from [entry_name] into GPU PTX/SPIR-V bytes or `CompileErr` for `cross_driver`.
+compile_workspace_gpu_or_err(
+    sources: Map(Utf8String, Utf8String),
+    entry_name: Utf8String,
+    target: FullTarget,
+) -> [int[0..=255]] | CompileErr = match compile_workspace_gpu_target(sources, entry_name, target) {
+    #err(msg) -> err_backend(msg),
+    #ok(bs) -> bs,
+};

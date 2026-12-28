@@ -1,0 +1,497 @@
+//! Hygienic `@macro` / `quote` / `unquote` AST expansion pass (`PortCaps = []`) for `stage1_driver`.
+//! Zero-allocation fast path when no `@macro` exists; alpha-renames local binders (`__zed_hyg_<id>_<name>`),
+//! splices caller arguments via `unquote(...)`, and enforces arity, depth, and node budgets fail-closed.
+
+PortCaps = [];
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_resolve_or_empty};
+import span.types.{Span, span_int_to_dec, span_synthetic};
+import syntax.ast as ast;
+import syntax.ast.{AstArena};
+import syntax.ast.decl.{Stmt};
+import syntax.ast.decl_annot.{Annot, BindTarget};
+import syntax.ast.decl_item.{Decl};
+import syntax.ast.expr as ax;
+import syntax.ast.expr.{Expr, ExprBlock, ExprCall, ExprMatch};
+import syntax.ast.expr_ops.{CallArg, MatchArm, Param};
+import syntax.ast.ids.{DeclId, ExprId, PatId, StmtId};
+import stage1_driver.types.{CompileErr, err_check};
+
+local MACRO_LIMITS = { #maxDepth -> 32, #maxNodes -> 16384 };
+
+local MACRO_TAGS = { #annot -> "macro", #quote -> "quote", #unquote -> "unquote", #hyg -> "__zed_hyg_" };
+
+/// Parsed `@macro` definition captured before expansion strips it from `top_decls`.
+struct MacroDef { name: Utf8String, params: [Utf8String], body: ExprId, is_quoted: bool }
+
+/// Output of hygienic macro expansion for one module.
+struct MacroExpandOut {
+    it: StringInterner,
+    arena: AstArena,
+    top_decls: [DeclId],
+    macro_count: int,
+    expanded_calls: int,
+}
+
+local struct MacroSt {
+    it: StringInterner,
+    arena: AstArena,
+    macros: Map(Utf8String, MacroDef),
+    gid: int,
+    calls: int,
+    budget: int,
+    err: CompileErr | #none,
+}
+
+local struct MacroCtx {
+    subst: Map(Utf8String, ExprId),
+    renames: Map(Utf8String, SymId),
+    qdepth: int,
+    depth: int,
+}
+
+local sym_str(it: StringInterner, s: SymId) -> Utf8String = interner_resolve_or_empty(it, s);
+
+local sp_or(sp: Span | #none) -> Span = match sp { #none -> span_synthetic(), s -> s };
+
+local st_ok(st: MacroSt) -> bool = match st.err { #none -> true, _ -> false };
+
+local set_err(st: MacroSt, msg: Utf8String) -> MacroSt = if st_ok(st) then st with {
+    err = err_check(msg),
+} else st;
+
+local has_macro_annot(it: StringInterner, annots: [Annot]) -> bool = loop i {
+    initial .hit = false;
+    while i < annots.len && !hit;
+    hit' = sym_str(it, annots[i].name) == MACRO_TAGS[#annot];
+}.hit;
+
+local unwrap_quote(it: StringInterner, a: AstArena, eid: ExprId) -> (ExprId, bool) = match ast.arena_expr(
+    a,
+    eid,
+) {
+    #call(ec) -> match ast.arena_expr(a, ec.callee) {
+        #name(cs) -> if sym_str(it, cs) == MACRO_TAGS[#quote] && ec.args.len == 1 {
+            match ec.args[0].value { #none -> (eid, false), inner -> (inner, true) }
+        } else { (eid, false) },
+        _ -> (eid, false),
+    },
+    _ -> (eid, false),
+};
+
+local collect_macros(it: StringInterner, a: AstArena, top_decls: [DeclId]) -> (
+    Map(Utf8String, MacroDef),
+    [DeclId],
+)
+    | CompileErr {
+    st = loop i {
+        initial .ms: Map(Utf8String, MacroDef) = Map();
+        initial .kept: [DeclId] = [];
+        initial .err: CompileErr | #none = #none;
+        while i < top_decls.len && match err { #none -> true, _ -> false };
+        did = top_decls[i];
+        match ast.arena_decl(a, did) {
+            #annotated(da) -> if !has_macro_annot(it, da.annots) {
+                kept' = kept.push(did);
+            } else {
+                match ast.arena_decl(a, da.decl) {
+                    #function(df) -> {
+                        mn = sym_str(it, df.name);
+                        if ms.contains(mn) {
+                            err' = err_check("duplicate @macro `" ++ mn ++ "`");
+                        } else {
+                            (bid, is_q) = unwrap_quote(it, a, df.body);
+                            ps = for p in df.params { sym_str(it, p.name) };
+                            ms' = ms.set(mn, MacroDef(name: mn, params: ps, body: bid, is_quoted: is_q));
+                        };
+                    },
+                    _ -> {
+                        err' = err_check("@macro may only annotate a function declaration");
+                    },
+                };
+            },
+            _ -> {
+                kept' = kept.push(did);
+            },
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> (st.ms, st.kept) }
+}
+
+local gensym_fresh(st: MacroSt, orig: SymId) -> (MacroSt, SymId) {
+    gid = st.gid + 1;
+    (it1, fs) = interner_intern(
+        st.it,
+        MACRO_TAGS[#hyg] ++ span_int_to_dec(gid) ++ "_" ++ sym_str(st.it, orig),
+    );
+    (st with { it = it1, gid = gid }, fs)
+}
+
+local alloc_ex(st: MacroSt, node: Expr, sp: Span, fb: ExprId) -> (MacroSt, ExprId) = if !st_ok(st) {
+    (st, fb)
+} else if st.budget <= 0 { (set_err(st, "macro expansion node budget exceeded"), fb) } else {
+    (a1, id) = ast.arena_alloc_expr(st.arena, node, sp);
+    (st with { arena = a1, budget = st.budget - 1 }, id)
+};
+
+local alloc_st(st: MacroSt, node: Stmt, sp: Span, fb: StmtId) -> (MacroSt, StmtId) = if !st_ok(st) {
+    (st, fb)
+} else if st.budget <= 0 { (set_err(st, "macro expansion node budget exceeded"), fb) } else {
+    (a1, id) = ast.arena_alloc_stmt(st.arena, node, sp);
+    (st with { arena = a1, budget = st.budget - 1 }, id)
+};
+
+local rename_pat(st0: MacroSt, pid: PatId, ren0: Map(Utf8String, SymId), depth: int) -> (
+    MacroSt,
+    PatId,
+    Map(Utf8String, SymId),
+) = if depth <= 0 || !st_ok(st0) { (st0, pid, ren0) } else {
+    sp = sp_or(ast.arena_pat_span(st0.arena, pid));
+    match ast.arena_pat(st0.arena, pid) {
+        #name(s) -> {
+            (s1, fs) = gensym_fresh(st0, s);
+            (a1, np) = ast.arena_alloc_pat(s1.arena, #name(fs), sp);
+            (s1 with { arena = a1 }, np, ren0.set(sym_str(st0.it, s), fs))
+        },
+        (#tuple(_) | #atom(_)) -> {
+            raw = ast.arena_pat(st0.arena, pid);
+            its = match raw { #atom(pa) -> pa.ordered, #tuple(xs) -> xs, _ -> [] };
+            lp = loop i {
+                initial .st = st0;
+                initial .ren = ren0;
+                initial .out: [PatId] = [];
+                while i < its.len;
+                (s1, np, r1) = rename_pat(st, its[i], ren, depth);
+                (st', ren', out') = (s1, r1, out.push(np));
+            };
+            pat_n = match raw { #atom(pa) -> #atom(pa with { ordered = lp.out }), _ -> #tuple(lp.out) };
+            (a1, np) = ast.arena_alloc_pat(lp.st.arena, pat_n, sp);
+            (lp.st with { arena = a1 }, np, lp.ren)
+        },
+        _ -> (st0, pid, ren0),
+    }
+};
+
+local expand_exprs(st0: MacroSt, ids: [ExprId], ctx: MacroCtx) -> (MacroSt, [ExprId]) {
+    lp = loop i {
+        initial .st = st0;
+        initial .out: [ExprId] = [];
+        while i < ids.len && st_ok(st);
+        (s1, eid) = expand_expr(st, ids[i], ctx);
+        (st', out') = (s1, out.push(eid));
+    };
+    (lp.st, lp.out)
+}
+
+local expand_args(st0: MacroSt, args: [CallArg], ctx: MacroCtx) -> (MacroSt, [CallArg]) {
+    lp = loop i {
+        initial .st = st0;
+        initial .out: [CallArg] = [];
+        while i < args.len && st_ok(st);
+        a = args[i];
+        (st', out') = match a.value {
+            #none -> (st, out.push(a)),
+            ve -> {
+                (s1, nv) = expand_expr(st, ve, ctx);
+                (s1, out.push(a with { value = nv }))
+            },
+        };
+    };
+    (lp.st, lp.out)
+}
+
+local invoke_macro(st0: MacroSt, eid: ExprId, md: MacroDef, ec: ExprCall, ctx: MacroCtx) -> (
+    MacroSt,
+    ExprId,
+) = if ctx.depth >= MACRO_LIMITS[#maxDepth] {
+    (set_err(st0, "macro expansion depth exceeded for `" ++ md.name ++ "`"), eid)
+} else if ec.args.len != md.params.len {
+    msg = "macro `" ++ md.name ++ "` expects " ++ span_int_to_dec(md.params.len) ++ " args";
+    (set_err(st0, msg), eid)
+} else {
+    lp = loop i {
+        initial .st = st0;
+        initial .sub: Map(Utf8String, ExprId) = Map();
+        while i < ec.args.len && st_ok(st);
+        match ec.args[i].value {
+            #none -> {
+                st' = set_err(st, "macro `" ++ md.name ++ "` requires explicit argument expressions");
+            },
+            av -> {
+                (s1, ev) = expand_expr(st, av, ctx);
+                (st', sub') = (s1, sub.set(md.params[i], ev));
+            },
+        };
+    };
+    if !st_ok(lp.st) { (lp.st, eid) } else {
+        mc = MacroCtx(
+            subst: lp.sub,
+            renames: Map(),
+            qdepth: if md.is_quoted then 1 else 0,
+            depth: ctx.depth + 1,
+        );
+        (s2, ex) = expand_expr(lp.st with { calls = lp.st.calls + 1 }, md.body, mc);
+        expand_expr(s2, ex, MacroCtx(subst: Map(), renames: Map(), qdepth: 0, depth: ctx.depth + 1))
+    }
+};
+
+local expand_qq(st0: MacroSt, eid: ExprId, is_q: bool, ec: ExprCall, sp: Span, ctx: MacroCtx) -> (
+    MacroSt,
+    ExprId,
+) = if !is_q && ctx.qdepth <= 0 {
+    (set_err(st0, "unquote(...) is only valid inside quote(...)"), eid)
+} else if ec.args.len != 1 {
+    (set_err(st0, (if is_q then "quote" else "unquote") ++ "(...) expects 1 argument"), eid)
+} else {
+    match ec.args[0].value {
+        #none -> (set_err(st0, "quote/unquote expects an expression argument"), eid),
+        inner -> if is_q && ctx.qdepth == 0 { expand_expr(st0, inner, ctx with { qdepth = 1 }) } else if !is_q
+            && ctx.qdepth == 1 {
+            match ast.arena_expr(st0.arena, inner) {
+                #name(ps) -> {
+                    pn = sym_str(st0.it, ps);
+                    if ctx.subst.contains(pn) then (st0, ctx.subst[pn]) else expand_expr(
+                        st0,
+                        inner,
+                        ctx with { qdepth = 0 },
+                    )
+                },
+                _ -> expand_expr(st0, inner, ctx with { qdepth = 0 }),
+            }
+        } else {
+            (s1, ni) = expand_expr(
+                st0,
+                inner,
+                ctx with { qdepth = if is_q then ctx.qdepth + 1 else ctx.qdepth - 1 },
+            );
+            alloc_ex(s1, #call(ExprCall(callee: ec.callee, args: [ec.args[0] with { value = ni }])), sp, eid)
+        },
+    }
+};
+
+local expand_stmt(st0: MacroSt, sid: StmtId, ctx: MacroCtx) -> (MacroSt, StmtId, MacroCtx) {
+    ssp = sp_or(ast.arena_stmt_span(st0.arena, sid));
+    match ast.arena_stmt(st0.arena, sid) {
+        #bind(sb) -> {
+            (s1, nv) = expand_expr(st0, sb.value, ctx);
+            bp = loop k {
+                initial .bst = s1;
+                initial .ren = ctx.renames;
+                initial .ts: [BindTarget] = [];
+                while k < sb.targets.len;
+                (bst', ren', ts') = match sb.targets[k] {
+                    #wild -> (bst, ren, ts.push(#wild)),
+                    #name(bs) -> if ctx.depth > 0 {
+                        (b1, fs) = gensym_fresh(bst, bs);
+                        (b1, ren.set(sym_str(bst.it, bs), fs), ts.push(#name(fs)))
+                    } else { (bst, ren, ts.push(#name(bs))) },
+                };
+            };
+            (s2, ns) = alloc_st(bp.bst, #bind(sb with { targets = bp.ts, value = nv }), ssp, sid);
+            (s2, ns, ctx with { renames = bp.ren })
+        },
+        (#expr(e) | #while(e)) -> {
+            (s1, ne) = expand_expr(st0, e, ctx);
+            nd = match ast.arena_stmt(st0.arena, sid) { #while(_) -> #while(ne), _ -> #expr(ne) };
+            (s2, ns) = alloc_st(s1, nd, ssp, sid);
+            (s2, ns, ctx)
+        },
+        #return(es) -> {
+            (s1, nes) = expand_exprs(st0, es, ctx);
+            (s2, ns) = alloc_st(s1, #return(nes), ssp, sid);
+            (s2, ns, ctx)
+        },
+        #initial(si) -> {
+            (s1, nv) = expand_expr(st0, si.value, ctx);
+            (s2, ns) = alloc_st(s1, #initial(si with { value = nv }), ssp, sid);
+            (s2, ns, ctx)
+        },
+        _ -> (st0, sid, ctx),
+    }
+}
+
+local expand_ctrl(st0: MacroSt, eid: ExprId, sp: Span, ctx: MacroCtx) -> (
+    MacroSt,
+    ExprId,
+) = match ast.arena_expr(st0.arena, eid) {
+    #block(eb) -> {
+        lp = loop i {
+            initial .st = st0;
+            initial .c = ctx;
+            initial .out: [StmtId] = [];
+            while i < eb.stmts.len && st_ok(st);
+            (s1, ns, c1) = expand_stmt(st, eb.stmts[i], c);
+            (st', c', out') = (s1, c1, out.push(ns));
+        };
+        match eb.tail {
+            #none -> alloc_ex(lp.st, #block(ExprBlock(stmts: lp.out, tail: #none)), sp, eid),
+            te -> {
+                (s2, nt) = expand_expr(lp.st, te, lp.c);
+                alloc_ex(s2, #block(ExprBlock(stmts: lp.out, tail: nt)), sp, eid)
+            },
+        }
+    },
+    #match(em) -> {
+        (s1, ns) = expand_expr(st0, em.scrutinee, ctx);
+        lp = loop i {
+            initial .st = s1;
+            initial .arms: [MatchArm] = [];
+            while i < em.arms.len && st_ok(st);
+            arm = em.arms[i];
+            (s2, np, r1) = rename_pat(st, arm.pat, ctx.renames, ctx.depth);
+            (s3, nb) = expand_expr(s2, arm.body, ctx with { renames = r1 });
+            (st', arms') = (s3, arms.push(arm with { pat = np, body = nb }));
+        };
+        alloc_ex(lp.st, #match(ExprMatch(scrutinee: ns, arms: lp.arms)), sp, eid)
+    },
+    #if(ei) -> {
+        (s1, nc) = expand_expr(st0, ei.cond, ctx);
+        (s2, nt) = expand_expr(s1, ei.then_branch, ctx);
+        match ei.else_branch {
+            #none -> alloc_ex(s2, #if(ax.ExprIf(cond: nc, then_branch: nt, else_branch: #none)), sp, eid),
+            eb -> {
+                (s3, ne) = expand_expr(s2, eb, ctx);
+                alloc_ex(s3, #if(ax.ExprIf(cond: nc, then_branch: nt, else_branch: ne)), sp, eid)
+            },
+        }
+    },
+    #lambda(el) -> {
+        lp = loop i {
+            initial .st = st0;
+            initial .ren = ctx.renames;
+            initial .ps: [Param] = [];
+            while i < el.params.len;
+            p = el.params[i];
+            (st', ren', ps') = if ctx.depth > 0 {
+                (s1, fs) = gensym_fresh(st, p.name);
+                (s1, ren.set(sym_str(st.it, p.name), fs), ps.push(p with { name = fs }))
+            } else { (st, ren, ps.push(p)) };
+        };
+        (s2, nb) = expand_expr(lp.st, el.body, ctx with { renames = lp.ren });
+        alloc_ex(s2, #lambda(ax.ExprLambda(params: lp.ps, body: nb)), sp, eid)
+    },
+    #loop(el) -> {
+        (s1, nv, r1) = match el.step_var {
+            #none -> (st0, #none, ctx.renames),
+            sv -> if ctx.depth > 0 {
+                (sa, fs) = gensym_fresh(st0, sv);
+                (sa, fs, ctx.renames.set(sym_str(st0.it, sv), fs))
+            } else { (st0, sv, ctx.renames) },
+        };
+        (s2, nb) = expand_expr(s1, el.body, ctx with { renames = r1 });
+        alloc_ex(s2, #loop(ax.ExprLoop(step_var: nv, body: nb)), sp, eid)
+    },
+    _ -> (st0, eid),
+};
+
+local expand_expr(st0: MacroSt, eid: ExprId, ctx: MacroCtx) -> (MacroSt, ExprId) = if !st_ok(st0) {
+    (st0, eid)
+} else {
+    sp = sp_or(ast.arena_expr_span(st0.arena, eid));
+    match ast.arena_expr(st0.arena, eid) {
+        #name(s) -> {
+            nm = sym_str(st0.it, s);
+            if ctx.renames.contains(nm) { alloc_ex(st0, #name(ctx.renames[nm]), sp, eid) } else if ctx.qdepth
+                == 0
+                && ctx.subst.contains(nm) { (st0, ctx.subst[nm]) } else { (st0, eid) }
+        },
+        #call(ec) -> {
+            cn = match ast.arena_expr(st0.arena, ec.callee) { #name(s) -> sym_str(st0.it, s), _ -> "" };
+            if ctx.depth > 0 && (cn == MACRO_TAGS[#quote] || cn == MACRO_TAGS[#unquote]) {
+                expand_qq(st0, eid, cn == MACRO_TAGS[#quote], ec, sp, ctx)
+            } else if ctx.qdepth == 0 && st0.macros.contains(cn) {
+                invoke_macro(st0, eid, st0.macros[cn], ec, ctx)
+            } else {
+                (s1, nc) = expand_expr(st0, ec.callee, ctx);
+                (s2, na) = expand_args(s1, ec.args, ctx);
+                alloc_ex(s2, #call(ExprCall(callee: nc, args: na)), sp, eid)
+            }
+        },
+        (#block(_) | #match(_) | #if(_) | #lambda(_) | #loop(_)) -> expand_ctrl(st0, eid, sp, ctx),
+        #unary(eu) -> {
+            (s1, no) = expand_expr(st0, eu.operand, ctx);
+            alloc_ex(s1, #unary(eu with { operand = no }), sp, eid)
+        },
+        #binary(eb) -> {
+            (s1, nl) = expand_expr(st0, eb.lhs, ctx);
+            (s2, nr) = expand_expr(s1, eb.rhs, ctx);
+            alloc_ex(s2, #binary(eb with { lhs = nl, rhs = nr }), sp, eid)
+        },
+        (#tuple(es) | #array(es)) -> {
+            (s1, ns) = expand_exprs(st0, es, ctx);
+            nd = match ast.arena_expr(st0.arena, eid) { #tuple(_) -> #tuple(ns), _ -> #array(ns) };
+            alloc_ex(s1, nd, sp, eid)
+        },
+        #methodCall(em) -> {
+            (s1, nr) = expand_expr(st0, em.receiver, ctx);
+            (s2, na) = expand_args(s1, em.args, ctx);
+            alloc_ex(s2, #methodCall(em with { receiver = nr, args = na }), sp, eid)
+        },
+        #field(ef) -> {
+            (s1, nr) = expand_expr(st0, ef.receiver, ctx);
+            alloc_ex(s1, #field(ef with { receiver = nr }), sp, eid)
+        },
+        #index(ex) -> {
+            (s1, nr) = expand_expr(st0, ex.receiver, ctx);
+            (s2, ni) = expand_expr(s1, ex.index, ctx);
+            alloc_ex(s2, #index(ax.ExprIndex(receiver: nr, index: ni)), sp, eid)
+        },
+        _ -> (st0, eid),
+    }
+};
+
+local expand_decl(st0: MacroSt, did: DeclId) -> (MacroSt, DeclId) {
+    rc = MacroCtx(subst: Map(), renames: Map(), qdepth: 0, depth: 0);
+    sp = sp_or(ast.arena_decl_span(st0.arena, did));
+    (s1, nd) = match ast.arena_decl(st0.arena, did) {
+        #function(df) -> {
+            (sa, nb) = expand_expr(st0, df.body, rc);
+            (sa, #function(df with { body = nb }))
+        },
+        #method(dm) -> {
+            (sa, nb) = expand_expr(st0, dm.body, rc);
+            (sa, #method(dm with { body = nb }))
+        },
+        #bind(db) -> {
+            (sa, nv) = expand_expr(st0, db.value, rc);
+            (sa, #bind(db with { value = nv }))
+        },
+        #annotated(da) -> {
+            (sa, n0) = expand_decl(st0, da.decl);
+            (sa, #annotated(da with { decl = n0 }))
+        },
+        _ -> (st0, #error),
+    };
+    if match nd { #error -> true, _ -> !st_ok(s1) } { (s1, did) } else {
+        (a1, id) = ast.arena_alloc_decl(s1.arena, nd, sp);
+        (s1 with { arena = a1 }, id)
+    }
+}
+
+/// Expands all `@macro` / `quote` / `unquote` forms in a parsed module hygienically.
+expand_module_macros(it: StringInterner, arena: AstArena, top_decls: [DeclId]) -> MacroExpandOut
+    | CompileErr = match collect_macros(it, arena, top_decls) {
+    #err(e) -> #err(e),
+    (macros, kept) -> if macros.len == 0 {
+        MacroExpandOut(it:, arena:, top_decls:, macro_count: 0, expanded_calls: 0)
+    } else {
+        st0 = MacroSt(it:, arena:, macros:, gid: 0, calls: 0, budget: MACRO_LIMITS[#maxNodes], err: #none);
+        lp = loop i {
+            initial .st = st0;
+            initial .out: [DeclId] = [];
+            while i < kept.len && st_ok(st);
+            (s1, nd) = expand_decl(st, kept[i]);
+            (st', out') = (s1, out.push(nd));
+        };
+        match lp.st.err {
+            #err(e) -> #err(e),
+            #none -> MacroExpandOut(
+                it: lp.st.it,
+                arena: lp.st.arena,
+                top_decls: lp.out,
+                macro_count: macros.len,
+                expanded_calls: lp.st.calls,
+            ),
+        }
+    },
+};

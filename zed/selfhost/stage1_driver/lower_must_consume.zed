@@ -1,0 +1,497 @@
+//! Runtime `onAbort(fn)` lowering for `mustConsume` & `onAbort` bindings (`PortCaps = []`): tracks active
+//! abort-cleanup bindings across `LowerSt.abort_stack` and emits LIFO cleanup calls before static or
+//! runtime-tagged abort returns while preserving zero overhead when no `onAbort` is present.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC_E};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import ir.{IR_CMP, IR_OR, TY_I64};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+import syntax.ast.decl_annot.{BindTarget};
+import syntax.ast.expr_ops.{CallArg, Param};
+import syntax.ast.ids.{ExprId, StmtId};
+import stage1_driver.ir_build.{
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.lower_call_args.{marshal_checked_args};
+import stage1_driver.lower_call_tco_aux.{emit_resolved_fn_call_raw};
+import stage1_driver.lower_expr_fast_ext.{emit_fn_return_fast};
+import stage1_driver.lower_frames.{AbortEntry, Emit, LowerRo, LowerSt, LowerVal, UnitView};
+import stage1_driver.s1_dual_atom.{s1_bare_atom_tag_id};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_expand_alias, s1_union_members_env};
+import stage1_driver.static_must_consume_meta.{
+    AbortBind,
+    McRegistry,
+    McSpec,
+    extract_mc_from_decl,
+    extract_mc_from_expr_facets,
+    extract_mc_from_type_id,
+    it_has_mc_tokens,
+    mc_registry_empty,
+    mc_spec_empty,
+    mc_spec_has_consumer,
+    mc_spec_is_abort_fn,
+    mc_spec_merge,
+    param_is_borrowed,
+    unwrap_mc_expr,
+};
+import stage1_driver.static_must_consume_reg.{collect_arena_mc_registry};
+import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, err_lower};
+
+local type Str = Utf8String;
+
+local sym(it: StringInterner, s: SymId) -> Str = interner_resolve_or_empty(it, s);
+
+/// Collects a merged `McRegistry` across [uviews] and `(arena, it)` with an `O(1)` token fast gate.
+build_fn_mc_reg(arena: AstArena, it: StringInterner, uviews: [UnitView]) -> McRegistry {
+    any_tok = it_has_mc_tokens(it)
+        || loop i {
+            initial .h = false;
+            while i < uviews.len && !h;
+            h' = it_has_mc_tokens(uviews[i].it);
+        }.h;
+    if !any_tok { mc_registry_empty() } else {
+        r0 = loop i {
+            initial .acc = mc_registry_empty();
+            while i < uviews.len;
+            acc' = collect_arena_mc_registry(uviews[i].arena, uviews[i].it, acc);
+        }.acc;
+        collect_arena_mc_registry(arena, it, r0) with { has_any = true }
+    }
+}
+
+local drop_abort_bind(stk: [AbortEntry], vnm: Str) -> [AbortEntry] = loop i {
+    initial .out: [AbortEntry] = [];
+    while i < stk.len;
+    if stk[i].bind.var_name != vnm {
+        out' = out.push(stk[i]);
+    };
+}.out;
+
+local push_abort_bind(stk: [AbortEntry], ae: AbortEntry) -> [AbortEntry] = drop_abort_bind(
+    stk,
+    ae.bind.var_name,
+).push(ae);
+
+local remove_abort_bind(stk: [AbortEntry], vnm: Str) -> ([AbortEntry], AbortEntry | #none) {
+    st = loop i {
+        initial .out: [AbortEntry] = [];
+        initial .hit: AbortEntry | #none = #none;
+        while i < stk.len;
+        e = stk[i];
+        if e.bind.var_name == vnm {
+            hit' = e;
+        } else {
+            out' = out.push(e);
+        };
+    };
+    (st.out, st.hit)
+}
+
+local find_abort_bind(stk: [AbortEntry], vnm: Str) -> AbortBind | #none = loop i {
+    initial .hit: AbortBind | #none = #none;
+    while i < stk.len && hit is #none;
+    if stk[i].bind.var_name == vnm {
+        hit' = stk[i].bind;
+    };
+}.hit;
+
+local spec_to_abort_entry(vnm: Str, sp: McSpec, lv: LowerVal) -> AbortEntry = AbortEntry(
+    bind: AbortBind(
+        var_name: vnm,
+        abort_fn: sp.abort_fn,
+        tag: sp.tag,
+        consumers: sp.consumers,
+        strict_linear: sp.strict_linear,
+    ),
+    val: lv,
+);
+
+local env_lv(env: Map(Str, LowerVal), k: Str) -> LowerVal = env.get(k) else #notFound -> @sentinel #void;
+
+local seed_params_abort_list(
+    arena: AstArena,
+    it: StringInterner,
+    reg: McRegistry,
+    fn_name: Str,
+    ps: [Param],
+    env: Map(Str, LowerVal),
+    stk0: [AbortEntry],
+) -> [AbortEntry] = loop i {
+    initial .stk = stk0;
+    while i < ps.len;
+    p = ps[i];
+    if !param_is_borrowed(arena, it, p) {
+        match p.ty {
+            #none -> {},
+            tid -> match extract_mc_from_type_id(arena, it, reg, tid, 8) {
+                #err(_) -> {},
+                sp -> if sp.abort_fn != ""
+                    && !mc_spec_has_consumer(sp, fn_name)
+                    && !mc_spec_is_abort_fn(sp, fn_name) {
+                    pnm = sym(it, p.name);
+                    stk' = push_abort_bind(stk, spec_to_abort_entry(pnm, sp, env_lv(env, pnm)));
+                },
+            },
+        };
+    };
+}.stk;
+
+/// Seeds `LowerSt.abort_stack` from any non-borrowed `onAbort` formal parameters of [sig].
+seed_fn_param_aborts(
+    arena: AstArena,
+    it: StringInterner,
+    reg: McRegistry,
+    sig: FnSig,
+    env: Map(Str, LowerVal),
+) -> [AbortEntry] = if !reg.has_any || sig.decl_id < 0 { [] } else {
+    match arena_decl(arena, sig.decl_id) {
+        #function(f) -> seed_params_abort_list(arena, it, reg, sig.name, f.params, env, []),
+        #method(m) -> {
+            rnm = sym(it, m.receiver);
+            rc_sp = reg.type_specs.get(rnm) else #notFound -> @sentinel mc_spec_empty();
+            s0 = if rc_sp.abort_fn != ""
+                && !mc_spec_has_consumer(rc_sp, sig.name)
+                && !mc_spec_is_abort_fn(rc_sp, sig.name) {
+                [spec_to_abort_entry("this", rc_sp, env_lv(env, "this"))]
+            } else { [] };
+            seed_params_abort_list(arena, it, reg, sig.name, m.params, env, s0)
+        },
+        _ -> [],
+    }
+};
+
+local strip_qual_suffix(s: Str) -> Str {
+    n = s.byte_len;
+    dot = loop i {
+        initial .p = -1;
+        while i < n;
+        if (s.byte_at(i) else #outOfBounds -> @sentinel 0) == 46 {
+            p' = i;
+        };
+    }.p;
+    if dot >= 0 && dot + 1 < n then s.slice(dot + 1, n) else ""
+}
+
+local mc_ret_spec_any(reg: McRegistry, cn: Str) -> McSpec = if reg.fn_ret_specs.contains(cn) {
+    reg.fn_ret_specs.get(cn)
+} else if reg.type_specs.contains(cn) { reg.type_specs.get(cn) } else {
+    sfx = strip_qual_suffix(cn);
+    if sfx != "" && reg.fn_ret_specs.contains(sfx) { reg.fn_ret_specs.get(sfx) } else if sfx != ""
+        && reg.type_specs.contains(sfx) { reg.type_specs.get(sfx) } else { mc_spec_empty() }
+};
+
+local unwrap_producer_expr(a: AstArena, eid: ExprId) -> ExprId = loop {
+    initial .cur = eid;
+    initial .go = true;
+    while go;
+    (cur', go') = match arena_expr(a, cur) {
+        #withFacet(wf) -> (wf.base, true),
+        #annotated(an) -> (an.expr, true),
+        #without(wo) -> (wo.base, true),
+        #else(ee) -> (ee.expr, true),
+        #block(blk) -> match blk.tail { #none -> (cur, false), te -> (te, true) },
+        _ -> (cur, false),
+    };
+}.cur;
+
+local raw_call_name(a: AstArena, it: StringInterner, callee: ExprId) -> Str = match arena_expr(
+    a,
+    unwrap_mc_expr(a, callee),
+) {
+    #name(s) -> sym(it, s),
+    #field(ef) -> match arena_expr(a, unwrap_mc_expr(a, ef.receiver)) {
+        #name(rs) -> sym(it, rs) ++ "." ++ sym(it, ef.field),
+        _ -> sym(it, ef.field),
+    },
+    _ -> "",
+};
+
+/// Records any `onAbort` cleanup binding introduced (or moved) by statement [sid] into `st.abort_stack`.
+mc_after_bind(ro: LowerRo, st: LowerSt, sid: StmtId, targets: [BindTarget]) -> LowerSt = if !ro.mc_reg.has_any
+    || targets.len != 1 { st } else {
+    match targets[0] {
+        #wild -> st,
+        #name(bs) -> {
+            bnm = sym(ro.it, bs);
+            bind_info = match arena_stmt(ro.arena, sid) {
+                #bind(sb) -> (sb.value, sb.ty, mc_spec_empty()),
+                #decl(did) -> match extract_mc_from_decl(ro.arena, ro.it, did, "") {
+                    #err(_) -> (-1, #none, mc_spec_empty()),
+                    (inner, dsp) -> match arena_decl(ro.arena, inner) {
+                        #bind(db) -> (db.value, db.ty, dsp),
+                        _ -> (-1, #none, mc_spec_empty()),
+                    },
+                },
+                _ -> (-1, #none, mc_spec_empty()),
+            };
+            (veid, ty_opt, decl_sp) = bind_info;
+            if veid < 0 { st } else {
+                ty_sp = match ty_opt {
+                    #none -> mc_spec_empty(),
+                    tid -> match extract_mc_from_type_id(ro.arena, ro.it, ro.mc_reg, tid, 8) {
+                        #err(_) -> mc_spec_empty(),
+                        sp -> sp,
+                    },
+                };
+                ef_sp = match extract_mc_from_expr_facets(ro.arena, ro.it, veid, bnm) {
+                    #err(_) -> mc_spec_empty(),
+                    sp -> sp,
+                };
+                inner = unwrap_producer_expr(ro.arena, veid);
+                (stk1, rhs_sp) = match arena_expr(ro.arena, inner) {
+                    #name(ns) -> {
+                        snm = sym(ro.it, ns);
+                        match remove_abort_bind(st.abort_stack, snm) {
+                            (s1, #none) -> (s1, mc_spec_empty()),
+                            (s1, ae) -> (
+                                s1,
+                                McSpec(
+                                    tag: ae.bind.tag,
+                                    consumers: ae.bind.consumers,
+                                    abort_fn: ae.bind.abort_fn,
+                                    else_msg: "",
+                                    strict_linear: ae.bind.strict_linear,
+                                ),
+                            ),
+                        }
+                    },
+                    #call(c) -> (
+                        st.abort_stack,
+                        mc_ret_spec_any(ro.mc_reg, raw_call_name(ro.arena, ro.it, c.callee)),
+                    ),
+                    #methodCall(mc) -> (st.abort_stack, mc_ret_spec_any(ro.mc_reg, sym(ro.it, mc.method))),
+                    _ -> (st.abort_stack, mc_spec_empty()),
+                };
+                sp = mc_spec_merge(mc_spec_merge(mc_spec_merge(rhs_sp, ef_sp), ty_sp), decl_sp);
+                if sp.abort_fn != "" {
+                    st with {
+                        abort_stack = push_abort_bind(
+                            stk1,
+                            spec_to_abort_entry(bnm, sp, env_lv(st.env, bnm)),
+                        ),
+                    }
+                } else { st with { abort_stack = stk1 } }
+            }
+        },
+    }
+};
+
+local mc_call_consumes_bind(reg: McRegistry, ab: AbortBind, callee: Str, arg_idx: int) -> bool {
+    sp = McSpec(
+        tag: ab.tag,
+        consumers: ab.consumers,
+        abort_fn: ab.abort_fn,
+        else_msg: "",
+        strict_linear: ab.strict_linear,
+    );
+    if mc_spec_has_consumer(sp, callee) { true } else if !ab.strict_linear { false } else {
+        mkey = if ab.tag != "" then ab.tag ++ "." ++ callee else "";
+        ckey = if reg.fn_param_specs.contains(callee) { callee } else if mkey != ""
+            && reg.fn_param_specs.contains(mkey) { mkey } else { callee };
+        brs = reg.fn_param_borrowed.get(ckey) else #notFound -> [];
+        !(arg_idx >= 0 && arg_idx < brs.len && brs[arg_idx])
+    }
+}
+
+local mc_consume_args(
+    ro: LowerRo,
+    stk0: [AbortEntry],
+    callee: Str,
+    args: [CallArg],
+    off: int,
+) -> [AbortEntry] = loop i {
+    initial .stk = stk0;
+    while i < args.len && stk.len > 0;
+    arg = args[i];
+    vnm = match arg.value {
+        #none -> match arg.label { #none -> "", ls -> sym(ro.it, ls) },
+        ve -> match arena_expr(ro.arena, unwrap_mc_expr(ro.arena, ve)) {
+            #name(ns) -> sym(ro.it, ns),
+            _ -> "",
+        },
+    };
+    if vnm != "" {
+        match find_abort_bind(stk, vnm) {
+            #none -> {},
+            ab -> if mc_call_consumes_bind(ro.mc_reg, ab, callee, i + off) {
+                stk' = drop_abort_bind(stk, vnm);
+            },
+        };
+    };
+}.stk;
+
+/// Removes any `onAbort` binding consumed by direct call arguments [args] of [callee].
+mc_consume_call_args(
+    ro: LowerRo,
+    st: LowerSt,
+    callee: Str,
+    args: [CallArg],
+) -> LowerSt = if st.abort_stack.len == 0 { st } else {
+    st with { abort_stack = mc_consume_args(ro, st.abort_stack, callee, args, 0) }
+};
+
+/// Removes any `onAbort` binding consumed by receiver [recv_eid] or [args] of method [method].
+mc_consume_mcall(
+    ro: LowerRo,
+    st: LowerSt,
+    recv_eid: ExprId,
+    method: Str,
+    args: [CallArg],
+) -> LowerSt = if st.abort_stack.len == 0 { st } else {
+    rnm = match arena_expr(ro.arena, unwrap_mc_expr(ro.arena, recv_eid)) {
+        #name(ns) -> sym(ro.it, ns),
+        _ -> "",
+    };
+    stk1 = if rnm != "" {
+        match find_abort_bind(st.abort_stack, rnm) {
+            #none -> st.abort_stack,
+            ab -> if mc_call_consumes_bind(ro.mc_reg, ab, method, 0) {
+                drop_abort_bind(st.abort_stack, rnm)
+            } else { st.abort_stack },
+        }
+    } else { st.abort_stack };
+    st with { abort_stack = mc_consume_args(ro, stk1, method, args, 1) }
+};
+
+local resolve_abort_fn_sig(me: ModuleEnv, ab: AbortBind) -> FnSig | #none {
+    fidx = match me.fn_by_name.get(ab.abort_fn) {
+        #notFound -> if ab.tag != "" {
+            me.methods.get(ab.tag ++ "." ++ ab.abort_fn) else #notFound -> @sentinel -1
+        } else { -1 },
+        i -> i,
+    };
+    if fidx >= 0 && fidx < me.fns.len { me.fns[fidx] } else {
+        match me.foreigns.get(ab.abort_fn) {
+            #notFound -> loop i {
+                initial .hit: FnSig | #none = #none;
+                while i < me.fns.len && hit is #none;
+                fnm = me.fns[i].name;
+                if fnm == ab.abort_fn || ab.tag != "" && fnm == ab.tag ++ "." ++ ab.abort_fn {
+                    hit' = me.fns[i];
+                };
+            }.hit,
+            fsig -> fsig,
+        }
+    }
+}
+
+local emit_abort_cleanup_calls(ro: LowerRo, em0: Emit, active: [AbortEntry]) -> Emit | CompileErr {
+    st = loop i {
+        initial .em = em0;
+        initial .err: CompileErr | #none = #none;
+        while i < active.len && err is #none;
+        ae = active[i];
+        match resolve_abort_fn_sig(ro.mod_env, ae.bind) {
+            #none -> {
+                err' = err_lower("unresolved `onAbort` cleanup function `" ++ ae.bind.abort_fn ++ "`");
+            },
+            sig -> match marshal_checked_args(ro.mod_env, em, sig, [ae.val]) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                mr -> match emit_resolved_fn_call_raw(
+                    ro.mod_env,
+                    (ro.is_cryptosafe, sig.ret_type, -1),
+                    mr.em,
+                    sig,
+                    mr.flat,
+                    (false, false),
+                ) {
+                    #err(e) -> {
+                        err' = #err(e);
+                    },
+                    (em1, _, _) -> {
+                        em' = em1;
+                    },
+                },
+            },
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> st.em }
+}
+
+local collect_abort_union_tags(me: ModuleEnv, ty: S1Type) -> [int] {
+    ms = s1_union_members_env(me.aliases, ty);
+    loop i {
+        initial .out: [int] = [];
+        while i < ms.len;
+        out' = match ms[i] {
+            #atom(anm) -> if anm != "ok" then out.push(s1_bare_atom_tag_id(me.aliases, ty, anm)) else out,
+            #atomVal(anm, _) -> if anm != "ok" then out.push(atom_tag_id(anm)) else out,
+            _ -> out,
+        };
+    }.out
+}
+
+local emit_dyn_abort_guard(ro: LowerRo, em0: Emit, tv: int, tags: [int], active: [AbortEntry]) -> Emit
+    | CompileErr {
+    cond_st = loop i {
+        initial .b = em0.b;
+        initial .c = -1;
+        while i < tags.len;
+        (b1, tc) = irb_const_i64(b, gi(tags, i, 0));
+        (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, tv, tc, CC_E, 0, 0);
+        (b', c') = if c < 0 { (b2, eq) } else { irb_emit(b2, IR_OR, TY_I64, c, eq, 0, 0, 0) };
+    };
+    ab_blk = cond_st.b.block_start.len;
+    (b3, br_idx) = irb_emit_br_placeholder(cond_st.b, cond_st.c, ab_blk);
+    (b4, _) = irb_open_block(b3);
+    match emit_abort_cleanup_calls(ro, Emit(b: b4, exts: em0.exts), active) {
+        #err(e) -> #err(e),
+        em_ab -> {
+            (b5, j_done) = irb_emit_jmp_placeholder(em_ab.b);
+            (b6, done_blk) = irb_open_block(b5);
+            b7 = irb_patch_br_else(b6, br_idx, done_blk);
+            b8 = irb_patch_jmp_phi(b7, j_done, done_blk, [], []);
+            Emit(b: b8, exts: em_ab.exts)
+        },
+    }
+}
+
+/// Emits function return ABI after running any live `onAbort(fn)` cleanups in LIFO order on abort exits.
+emit_fn_return_mc(ro: LowerRo, st: LowerSt, val: LowerVal) -> Emit | CompileErr {
+    em0 = Emit(b: st.b, exts: st.exts);
+    if st.abort_stack.len == 0 { emit_fn_return_fast(ro, em0, val) } else {
+        active = loop i {
+            initial .out: [AbortEntry] = [];
+            while i < st.abort_stack.len;
+            ae = st.abort_stack[st.abort_stack.len - 1 - i];
+            out' = if ae.bind.abort_fn == "" || ae.val is #void || ae.val is #term { out } else {
+                out.push(ae)
+            };
+        }.out;
+        if active.len == 0 { emit_fn_return_fast(ro, em0, val) } else {
+            match val {
+                #tagged(tv, _, ty) -> match s1_expand_alias(ro.mod_env.aliases, ty) {
+                    (#atom(anm) | #atomVal(anm, _)) -> if anm == "ok" {
+                        emit_fn_return_fast(ro, em0, val)
+                    } else {
+                        match emit_abort_cleanup_calls(ro, em0, active) {
+                            #err(e) -> #err(e),
+                            em1 -> emit_fn_return_fast(ro, em1, val),
+                        }
+                    },
+                    ty_e -> {
+                        tags = collect_abort_union_tags(ro.mod_env, ty_e);
+                        if tags.len == 0 { emit_fn_return_fast(ro, em0, val) } else {
+                            match emit_dyn_abort_guard(ro, em0, tv, tags, active) {
+                                #err(e) -> #err(e),
+                                em1 -> emit_fn_return_fast(ro, em1, val),
+                            }
+                        }
+                    },
+                },
+                _ -> emit_fn_return_fast(ro, em0, val),
+            }
+        }
+    }
+}

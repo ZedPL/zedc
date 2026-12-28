@@ -1,0 +1,343 @@
+//! End-to-end CALM `lattice` & `LVar` (`put`, threshold `get`, monotonic `join`, `freeze`) Low-ZIR lowering
+//! (`PortCaps = []`, `AREA 5.3`).
+//!
+//! Lowers pure join-semilattice primitives (`MaxInt`, `MinInt`, `BoolOr`, `BitUnion`) and Perceus-RC
+//! functional `LVar` cells (`#boxed(ptr, #tuple([#int, #int, #int]))` storing `[kind, val, frozen]`) directly
+//! into branchless Low-ZIR (`IR_CMP`, `IR_SELECT`, `IR_OR`, `IR_AND`, `IR_LOAD_I64`, `IR_STORE_I64`,
+//! `s1_box_alloc`) with zero C shims and zero memory leaks.
+
+PortCaps = [];
+
+import inst.{CC_E, CC_G, CC_GE, CC_L, CC_LE, CC_NE};
+import ir.{IR_AND, IR_CMP, IR_OR, IR_SELECT, TY_I64};
+import stage1_driver.ir_build.{IrBuilder, irb_const_i64, irb_emit, irb_load_i64};
+import stage1_driver.ir_build_ext.{irb_mark_rc};
+import stage1_driver.lower_frames.{Emit, LowerVal};
+import stage1_driver.rc_lower.{emit_alloc_words_rc};
+import stage1_driver.rc_meta.{RC_KIND};
+import stage1_driver.s1_types.{S1Type, atom_tag_id};
+import stage1_driver.types.{CompileErr, err_check};
+
+local type Str = Utf8String;
+
+/// Bijective CALM lattice kind IDs (`0..=3`) stored in word 0 of every `LVar` heap box.
+LVAR_KIND = { #maxInt <-> 0, #minInt <-> 1, #boolOr <-> 2, #bitUnion <-> 3 };
+
+/// Canonical `S1Type` for a Perceus-RC 3-word `LVar` cell `[kind, val, frozen]`.
+lvar_s1_type() -> S1Type = #tuple([#int, #int, #int]);
+
+/// Canonical tagged-union `S1Type` returned by monotone threshold reads (`int | #notYetFinal`).
+lvar_threshold_result_type() -> S1Type = #union([#int, #atom("notYetFinal")]);
+
+/// Pure reference evaluator for monotonic lattice join across kinds `0..=3` (used by RTG proofs).
+eval_lattice_join(kind: int, a: int, b: int) -> int = if kind == 1 { if a < b then a else b } else if kind
+    == 2 { if a != 0 || b != 0 then 1 else 0 } else if kind == 3 { bitOr(a, b) } else {
+    if a > b then a else b
+};
+
+/// Pure reference evaluator for lattice partial order `a <=_L b` across kinds `0..=3`.
+eval_lattice_leq(kind: int, a: int, b: int) -> bool = if kind == 1 { a >= b } else if kind == 2 {
+    a == 0 || b != 0
+} else if kind == 3 { bitAnd(a, b) == a } else { a <= b };
+
+/// Returns `true` iff [c] is a CALM `lattice` or `LVar` builtin handled by `try_lower_lvar_lattice_call`.
+is_lvar_lattice_builtin_name(c: Str) -> bool = match c {
+    ("lattice_join"
+    | "lattice_join_max"
+    | "lattice_join_min"
+    | "lattice_join_or"
+    | "lattice_join_bits"
+    | "lattice_leq"
+    | "lattice_leq_min"
+    | "lattice_leq_bits"
+    | "lvar_new"
+    | "lvar_max"
+    | "lvar_min"
+    | "lvar_bool"
+    | "lvar_bits"
+    | "lvar_put"
+    | "lvar_join"
+    | "lvar_get"
+    | "lvar_threshold_get"
+    | "lvar_freeze"
+    | "lvar_read_frozen") -> true,
+    _ -> false,
+};
+
+/// Extracts an `i64`-compatible scalar vreg (`#int`, `#bool`, or `#any`) from [lv].
+local expect_lvar_scalar(lv: LowerVal, ctx: Str) -> int | CompileErr = match lv {
+    #val(v, #int) -> v,
+    #val(v, #bool) -> v,
+    #val(v, #any) -> v,
+    _ -> err_check("E_TYPE_MISMATCH: `" ++ ctx ++ "` expects an integer or boolean lattice value"),
+};
+
+/// Extracts the Perceus-RC heap pointer vreg from an `LVar` cell (`#boxed` or `#val(..., #any)`).
+local expect_lvar_ptr(lv: LowerVal, ctx: Str) -> int | CompileErr = match lv {
+    #boxed(p, #tuple([#int, #int, #int])) -> p,
+    #val(p, #any) -> p,
+    _ -> err_check("E_TYPE_MISMATCH: `" ++ ctx ++ "` expects an `LVar` cell"),
+};
+
+/// Emits branchless `max(a, b)` in Low-ZIR (`IR_CMP(CC_G)` + `IR_SELECT`).
+emit_ir_max_i64(b: IrBuilder, a: int, c: int) -> (IrBuilder, int) {
+    (b1, gt) = irb_emit(b, IR_CMP, TY_I64, a, c, CC_G, 0, 0);
+    irb_emit(b1, IR_SELECT, TY_I64, gt, a, c, 0, 0)
+}
+
+/// Emits branchless `min(a, b)` in Low-ZIR (`IR_CMP(CC_L)` + `IR_SELECT`).
+emit_ir_min_i64(b: IrBuilder, a: int, c: int) -> (IrBuilder, int) {
+    (b1, lt) = irb_emit(b, IR_CMP, TY_I64, a, c, CC_L, 0, 0);
+    irb_emit(b1, IR_SELECT, TY_I64, lt, a, c, 0, 0)
+}
+
+/// Emits branchless boolean join `(a != 0) | (c != 0)` as `0 | 1` in Low-ZIR.
+emit_ir_bool_or_i64(b: IrBuilder, a: int, c: int) -> (IrBuilder, int) {
+    (b1, z) = irb_const_i64(b, 0);
+    (b2, bor) = irb_emit(b1, IR_OR, TY_I64, a, c, 0, 0, 0);
+    irb_emit(b2, IR_CMP, TY_I64, bor, z, CC_NE, 0, 0)
+}
+
+/// Emits branchless dynamic-kind monotonic join across `MaxInt(0)`, `MinInt(1)`, `BoolOr(2)`, `BitUnion(3)`
+/// without branches.
+emit_ir_join_by_kind(b: IrBuilder, kind: int, a: int, c: int) -> (IrBuilder, int) {
+    (b1, j_max) = emit_ir_max_i64(b, a, c);
+    (b2, j_min) = emit_ir_min_i64(b1, a, c);
+    (b3, j_or) = emit_ir_bool_or_i64(b2, a, c);
+    (b4, j_bit) = irb_emit(b3, IR_OR, TY_I64, a, c, 0, 0, 0);
+    (b5, k1) = irb_const_i64(b4, 1);
+    (b6, k2) = irb_const_i64(b5, 2);
+    (b7, k3) = irb_const_i64(b6, 3);
+    (b8, is_k1) = irb_emit(b7, IR_CMP, TY_I64, kind, k1, CC_E, 0, 0);
+    (b9, is_k2) = irb_emit(b8, IR_CMP, TY_I64, kind, k2, CC_E, 0, 0);
+    (b10, is_k3) = irb_emit(b9, IR_CMP, TY_I64, kind, k3, CC_E, 0, 0);
+    (b11, s1) = irb_emit(b10, IR_SELECT, TY_I64, is_k1, j_min, j_max, 0, 0);
+    (b12, s2) = irb_emit(b11, IR_SELECT, TY_I64, is_k2, j_or, s1, 0, 0);
+    irb_emit(b12, IR_SELECT, TY_I64, is_k3, j_bit, s2, 0, 0)
+}
+
+/// Emits branchless dynamic-kind partial-order test `lhs <=_L rhs` across kinds `0..=3`.
+emit_ir_leq_by_kind(b: IrBuilder, kind: int, lhs: int, rhs: int) -> (IrBuilder, int) {
+    (b1, z) = irb_const_i64(b, 0);
+    (b2, le_max) = irb_emit(b1, IR_CMP, TY_I64, lhs, rhs, CC_LE, 0, 0);
+    (b3, le_min) = irb_emit(b2, IR_CMP, TY_I64, lhs, rhs, CC_GE, 0, 0);
+    (b4, lhs_z) = irb_emit(b3, IR_CMP, TY_I64, lhs, z, CC_E, 0, 0);
+    (b5, rhs_nz) = irb_emit(b4, IR_CMP, TY_I64, rhs, z, CC_NE, 0, 0);
+    (b6, le_or) = irb_emit(b5, IR_OR, TY_I64, lhs_z, rhs_nz, 0, 0, 0);
+    (b7, band) = irb_emit(b6, IR_AND, TY_I64, lhs, rhs, 0, 0, 0);
+    (b8, le_bit) = irb_emit(b7, IR_CMP, TY_I64, band, lhs, CC_E, 0, 0);
+    (b9, k1) = irb_const_i64(b8, 1);
+    (b10, k2) = irb_const_i64(b9, 2);
+    (b11, k3) = irb_const_i64(b10, 3);
+    (b12, is_k1) = irb_emit(b11, IR_CMP, TY_I64, kind, k1, CC_E, 0, 0);
+    (b13, is_k2) = irb_emit(b12, IR_CMP, TY_I64, kind, k2, CC_E, 0, 0);
+    (b14, is_k3) = irb_emit(b13, IR_CMP, TY_I64, kind, k3, CC_E, 0, 0);
+    (b15, s1) = irb_emit(b14, IR_SELECT, TY_I64, is_k1, le_min, le_max, 0, 0);
+    (b16, s2) = irb_emit(b15, IR_SELECT, TY_I64, is_k2, le_or, s1, 0, 0);
+    irb_emit(b16, IR_SELECT, TY_I64, is_k3, le_bit, s2, 0, 0)
+}
+
+/// Allocates a Perceus-RC 3-word `LVar` heap box `[kind_v, val_v, frozen_v]` (`s1_box_alloc(3, 0)`).
+local emit_lvar_alloc_box(fc: int, em: Emit, kind_v: int, val_v: int, frozen_v: int) -> (Emit, LowerVal) {
+    (em1, ptr) = emit_alloc_words_rc(fc, em, [kind_v, val_v, frozen_v], [false, false, false]);
+    b1 = irb_mark_rc(em1.b, ptr, RC_KIND[#ptr]);
+    (Emit(b: b1, exts: em1.exts), #boxed(ptr, lvar_s1_type()))
+}
+
+/// Emits tagged union `int | #notYetFinal`: returns `#int(val_v)` when [cond_v] is true, else `#notYetFinal`.
+local emit_threshold_tagged_res(em: Emit, cond_v: int, val_v: int) -> (Emit, LowerVal) {
+    (b1, z) = irb_const_i64(em.b, 0);
+    (b2, t_nyf) = irb_const_i64(b1, atom_tag_id("notYetFinal"));
+    (b3, tag_v) = irb_emit(b2, IR_SELECT, TY_I64, cond_v, z, t_nyf, 0, 0);
+    (b4, pay_v) = irb_emit(b3, IR_SELECT, TY_I64, cond_v, val_v, z, 0, 0);
+    (Emit(b: b4, exts: em.exts), #tagged(tag_v, pay_v, lvar_threshold_result_type()))
+}
+
+/// Lowers pure scalar lattice join / order builtins (`lattice_join*`, `lattice_leq*`).
+local lower_scalar_lattice_op(em: Emit, c: Str, avs: [LowerVal]) -> (Emit, LowerVal) | CompileErr = if avs.len
+    != 2 { err_check("`" ++ c ++ "` expects 2 arguments") } else {
+    match expect_lvar_scalar(avs[0], c) {
+        #err(e) -> #err(e),
+        a -> match expect_lvar_scalar(avs[1], c) {
+            #err(e) -> #err(e),
+            d -> if c == "lattice_join" || c == "lattice_join_max" {
+                (b1, r) = emit_ir_max_i64(em.b, a, d);
+                (Emit(b: b1, exts: em.exts), #val(r, #int))
+            } else if c == "lattice_join_min" {
+                (b1, r) = emit_ir_min_i64(em.b, a, d);
+                (Emit(b: b1, exts: em.exts), #val(r, #int))
+            } else if c == "lattice_join_or" {
+                (b1, r) = emit_ir_bool_or_i64(em.b, a, d);
+                (Emit(b: b1, exts: em.exts), #val(r, #bool))
+            } else if c == "lattice_join_bits" {
+                (b1, r) = irb_emit(em.b, IR_OR, TY_I64, a, d, 0, 0, 0);
+                (Emit(b: b1, exts: em.exts), #val(r, #int))
+            } else if c == "lattice_leq" {
+                (b1, r) = irb_emit(em.b, IR_CMP, TY_I64, a, d, CC_LE, 0, 0);
+                (Emit(b: b1, exts: em.exts), #val(r, #bool))
+            } else if c == "lattice_leq_min" {
+                (b1, r) = irb_emit(em.b, IR_CMP, TY_I64, a, d, CC_GE, 0, 0);
+                (Emit(b: b1, exts: em.exts), #val(r, #bool))
+            } else {
+                (b1, ba) = irb_emit(em.b, IR_AND, TY_I64, a, d, 0, 0, 0);
+                (b2, r) = irb_emit(b1, IR_CMP, TY_I64, ba, a, CC_E, 0, 0);
+                (Emit(b: b2, exts: em.exts), #val(r, #bool))
+            },
+        },
+    }
+};
+
+/// Lowers `lvar_new` / `lvar_max` / `lvar_min` / `lvar_bool` / `lvar_bits` constructors.
+local lower_lvar_ctor(fc: int, em: Emit, c: Str, avs: [LowerVal]) -> (Emit, LowerVal) | CompileErr = if c
+    == "lvar_new"
+    && avs.len == 2 {
+    match expect_lvar_scalar(avs[0], c) {
+        #err(e) -> #err(e),
+        kv -> match expect_lvar_scalar(avs[1], c) {
+            #err(e) -> #err(e),
+            vv -> {
+                (b1, fz) = irb_const_i64(em.b, 0);
+                emit_lvar_alloc_box(fc, Emit(b: b1, exts: em.exts), kv, vv, fz)
+            },
+        },
+    }
+} else if avs.len != 1 { err_check("`" ++ c ++ "` expects 1 initial lattice value") } else {
+    match expect_lvar_scalar(avs[0], c) {
+        #err(e) -> #err(e),
+        vv -> {
+            k_id = if c == "lvar_min" { 1 } else if c == "lvar_bool" { 2 } else if c == "lvar_bits" {
+                3
+            } else { 0 };
+            (b1, kv) = irb_const_i64(em.b, k_id);
+            (b2, fz) = irb_const_i64(b1, 0);
+            emit_lvar_alloc_box(fc, Emit(b: b2, exts: em.exts), kv, vv, fz)
+        },
+    }
+};
+
+/// Lowers monotonic `put(lv, delta)` on an `LVar` pointer [ptr] (immutable when frozen).
+local lower_lvar_put_ptr(fc: int, em: Emit, ptr: int, delta_lv: LowerVal) -> (Emit, LowerVal)
+    | CompileErr = match expect_lvar_scalar(delta_lv, "lvar_put") {
+    #err(e) -> #err(e),
+    dv -> {
+        (b1, kv) = irb_load_i64(em.b, ptr, 0);
+        (b2, cv) = irb_load_i64(b1, ptr, 8);
+        (b3, fv) = irb_load_i64(b2, ptr, 16);
+        (b4, jv) = emit_ir_join_by_kind(b3, kv, cv, dv);
+        (b5, z) = irb_const_i64(b4, 0);
+        (b6, is_frz) = irb_emit(b5, IR_CMP, TY_I64, fv, z, CC_NE, 0, 0);
+        (b7, nv) = irb_emit(b6, IR_SELECT, TY_I64, is_frz, cv, jv, 0, 0);
+        emit_lvar_alloc_box(fc, Emit(b: b7, exts: em.exts), kv, nv, fv)
+    },
+};
+
+/// Lowers monotonic `join(lv1, lv2)` on two `LVar` pointers `[p1, p2]`.
+local lower_lvar_join_ptrs(fc: int, em: Emit, p1: int, p2: int) -> (Emit, LowerVal) {
+    (b1, k1) = irb_load_i64(em.b, p1, 0);
+    (b2, v1) = irb_load_i64(b1, p1, 8);
+    (b3, f1) = irb_load_i64(b2, p1, 16);
+    (b4, v2) = irb_load_i64(b3, p2, 8);
+    (b5, f2) = irb_load_i64(b4, p2, 16);
+    (b6, jv) = emit_ir_join_by_kind(b5, k1, v1, v2);
+    (b7, nf) = emit_ir_bool_or_i64(b6, f1, f2);
+    emit_lvar_alloc_box(fc, Emit(b: b7, exts: em.exts), k1, jv, nf)
+}
+
+/// Lowers monotone threshold read `get(lv, threshold)` returning `int | #notYetFinal`.
+local lower_lvar_get_ptr(em: Emit, ptr: int, thresh_lv: LowerVal) -> (Emit, LowerVal)
+    | CompileErr = match expect_lvar_scalar(thresh_lv, "lvar_get") {
+    #err(e) -> #err(e),
+    tv -> {
+        (b1, kv) = irb_load_i64(em.b, ptr, 0);
+        (b2, cv) = irb_load_i64(b1, ptr, 8);
+        (b3, ok) = emit_ir_leq_by_kind(b2, kv, tv, cv);
+        emit_threshold_tagged_res(Emit(b: b3, exts: em.exts), ok, tv)
+    },
+};
+
+/// Lowers `freeze(lv)` returning a frozen `LVar` snapshot cell.
+local lower_lvar_freeze_ptr(fc: int, em: Emit, ptr: int) -> (Emit, LowerVal) {
+    (b1, kv) = irb_load_i64(em.b, ptr, 0);
+    (b2, cv) = irb_load_i64(b1, ptr, 8);
+    (b3, one) = irb_const_i64(b2, 1);
+    emit_lvar_alloc_box(fc, Emit(b: b3, exts: em.exts), kv, cv, one)
+}
+
+/// Lowers `read_frozen(lv)` returning `int | #notYetFinal` (exact value iff frozen).
+local lower_lvar_read_frozen_ptr(em: Emit, ptr: int) -> (Emit, LowerVal) {
+    (b1, cv) = irb_load_i64(em.b, ptr, 8);
+    (b2, fv) = irb_load_i64(b1, ptr, 16);
+    (b3, z) = irb_const_i64(b2, 0);
+    (b4, is_frz) = irb_emit(b3, IR_CMP, TY_I64, fv, z, CC_NE, 0, 0);
+    emit_threshold_tagged_res(Emit(b: b4, exts: em.exts), is_frz, cv)
+}
+
+/// Lowers `LVar` method calls (`put`, `get`, `threshold_get`, `join`, `freeze`, `read_frozen`) on a
+/// `#boxed(ptr, #tuple([#int, #int, #int]))` receiver.
+try_lower_lvar_method(fc: int, em: Emit, ptr: int, method: Str, avs: [LowerVal]) -> (Emit, LowerVal)
+    | #notBuiltinMethod
+    | CompileErr = if method == "put" {
+    if avs.len != 1 then err_check("`LVar.put` expects 1 delta argument") else lower_lvar_put_ptr(
+        fc,
+        em,
+        ptr,
+        avs[0],
+    )
+} else if method == "get" || method == "threshold_get" {
+    if avs.len != 1 then err_check(
+        "`LVar." ++ method ++ "` expects 1 threshold argument",
+    ) else lower_lvar_get_ptr(em, ptr, avs[0])
+} else if method == "join" {
+    if avs.len != 1 { err_check("`LVar.join` expects 1 `LVar` argument") } else {
+        match expect_lvar_ptr(avs[0], "LVar.join") {
+            #err(e) -> #err(e),
+            p2 -> lower_lvar_join_ptrs(fc, em, ptr, p2),
+        }
+    }
+} else if method == "freeze" {
+    if avs.len != 0 then err_check("`LVar.freeze` expects 0 arguments") else lower_lvar_freeze_ptr(
+        fc,
+        em,
+        ptr,
+    )
+} else if method == "read_frozen" {
+    if avs.len != 0 then err_check("`LVar.read_frozen` expects 0 arguments") else lower_lvar_read_frozen_ptr(
+        em,
+        ptr,
+    )
+} else { #notBuiltinMethod };
+
+/// Lowers free-function CALM `lattice_*` and `lvar_*` builtins into Low-ZIR.
+try_lower_lvar_lattice_call(fc: int, em: Emit, c: Str, avs: [LowerVal]) -> (Emit, LowerVal)
+    | #notLvarBuiltin
+    | CompileErr = if !is_lvar_lattice_builtin_name(c) { #notLvarBuiltin } else if c.starts_with("lattice_") {
+    lower_scalar_lattice_op(em, c, avs)
+} else if c == "lvar_new" || c == "lvar_max" || c == "lvar_min" || c == "lvar_bool" || c == "lvar_bits" {
+    lower_lvar_ctor(fc, em, c, avs)
+} else if c == "lvar_put" {
+    if avs.len != 2 { err_check("`lvar_put` expects `(lv, delta)`") } else {
+        match expect_lvar_ptr(avs[0], c) { #err(e) -> #err(e), p -> lower_lvar_put_ptr(fc, em, p, avs[1]) }
+    }
+} else if c == "lvar_join" {
+    if avs.len != 2 { err_check("`lvar_join` expects `(lv1, lv2)`") } else {
+        match expect_lvar_ptr(avs[0], c) {
+            #err(e) -> #err(e),
+            p1 -> match expect_lvar_ptr(avs[1], c) {
+                #err(e) -> #err(e),
+                p2 -> lower_lvar_join_ptrs(fc, em, p1, p2),
+            },
+        }
+    }
+} else if c == "lvar_get" || c == "lvar_threshold_get" {
+    if avs.len != 2 { err_check("`" ++ c ++ "` expects `(lv, threshold)`") } else {
+        match expect_lvar_ptr(avs[0], c) { #err(e) -> #err(e), p -> lower_lvar_get_ptr(em, p, avs[1]) }
+    }
+} else if c == "lvar_freeze" {
+    if avs.len != 1 { err_check("`lvar_freeze` expects 1 `LVar` argument") } else {
+        match expect_lvar_ptr(avs[0], c) { #err(e) -> #err(e), p -> lower_lvar_freeze_ptr(fc, em, p) }
+    }
+} else {
+    if avs.len != 1 { err_check("`lvar_read_frozen` expects 1 `LVar` argument") } else {
+        match expect_lvar_ptr(avs[0], c) { #err(e) -> #err(e), p -> lower_lvar_read_frozen_ptr(em, p) }
+    }
+};

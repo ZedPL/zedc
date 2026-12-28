@@ -1,0 +1,454 @@
+//! Modular wiring of `check.cost_check`, `check.error_bounds`, and `check.fip_inplace_contract` into
+//! `stage1_driver` static verification (`PortCaps = []`).
+//!
+//! Enforces three opt-in static contracts fail-closed per parsed compilation unit:
+//! 1. Complexity & memory contracts (`@cost`, `@noalloc`, `@fused`, `@preallocated`, `@stack`,
+//!    `@equivalent`).
+//! 2. Floating-point roundoff & fixed-point error-bound propagation (`@approx`).
+//! 3. Opt-in `@fip` / `@inPlace` zero-alloc linear ownership & reuse verification.
+
+PortCaps = [];
+
+import check.cost_check.{check_unit_cost_plan, cost_check_config_default, cost_report_is_ok};
+import check.cost_check.diag.{CostRefusal, cost_refusal_is_warning, cost_refusal_to_diag};
+import check.descent.annots.{const_eval_int};
+import check.error_bounds.{check_unit_approx_bounds, eb_refusal_to_diag, error_bound_report_is_ok};
+import check.error_bounds.annot.{collect_approx_annots};
+import check.fip_inplace_contract.{SsaInst, SsaOp, SsaTrace, format_fip_result, verify_fip_inplace_contract};
+import domains.interval.{iv_from_i64};
+import intern.interner.{StringInterner, SymId, interner_resolve};
+import stage1_driver.parse_decl.{parse_stage1_module};
+import stage1_driver.types.{CompileErr, err_check};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_ty};
+import syntax.ast.decl_annot.{Annot};
+import syntax.ast.expr_ops.{CallArg, FieldUpdate, Param};
+import syntax.ast.ids.{DeclId, ExprId};
+import types.arena.{ty_arena_new, ty_int_interval};
+import types.arena_node.{TypeArena, TypeId};
+
+/// Recursion depth cap for AST-to-FIP SSA trace extraction.
+local MAX_FIP_DEPTH = 64;
+
+/// Sentinel vreg indicating an untracked scalar or void expression.
+local NO_VREG = -1;
+
+/// Linear ownership trace accumulator for `@fip` / `@inPlace` function auditing.
+local struct FipLowerSt { next_vreg: int, next_inst: int, env: Map(int, int), insts: [SsaInst] }
+
+/// Creates an empty [FipLowerSt].
+local fip_st_empty() -> FipLowerSt = FipLowerSt(next_vreg: 0, next_inst: 0, env: Map(), insts: []);
+
+/// Appends one [SsaInst] to [st] with [dst_vreg] and returns the updated state.
+local fip_emit(st: FipLowerSt, dst_vreg: int, op: SsaOp, label: Utf8String) -> FipLowerSt {
+    iid = st.next_inst;
+    inst = SsaInst(inst_id: iid, dst_vreg:, op:, site_id: iid, label:);
+    st with { next_inst = iid + 1, insts = st.insts.push(inst) }
+}
+
+/// Allocates a fresh vreg in [st], emits [op] defining it, and returns `(vreg, updated_st)`.
+local fip_emit_fresh(st: FipLowerSt, op: SsaOp, label: Utf8String) -> (int, FipLowerSt) {
+    v = st.next_vreg;
+    st1 = fip_emit(st with { next_vreg = v + 1 }, v, op, label);
+    (v, st1)
+}
+
+/// Emits `#read(v)` when [v] is a tracked vreg (`>= 0`).
+local fip_emit_read(st: FipLowerSt, v: int, label: Utf8String) -> FipLowerSt = if v >= 0 {
+    fip_emit(st, NO_VREG, #read(v), label)
+} else { st };
+
+/// Lowers one AST surface type [ast_tid] into [ta] for `@approx` carrier and parameter-bound inference.
+local lower_ast_ty_approx(ast: AstArena, it: StringInterner, ta: TypeArena, ast_tid: int) -> (
+    TypeArena,
+    TypeId,
+) = match arena_ty(ast, ast_tid) {
+    #name(path) -> if path.len == 0 { (ta, ta.any) } else {
+        last = path[path.len - 1] else #outOfBounds -> @sentinel SymId(raw: 0);
+        nm = interner_resolve(it, last) else #none -> @sentinel "";
+        if nm == "f16" { (ta, ta.f16_ty) } else if nm == "bf16" { (ta, ta.bf16_ty) } else if nm == "f32" {
+            (ta, ta.f32_ty)
+        } else if nm == "f64" { (ta, ta.f64_ty) } else if nm == "Rat" { (ta, ta.rat_ty) } else if nm
+            == "int" { (ta, ta.int_ty) } else { (ta, ta.any) }
+    },
+    #range(tr) -> {
+        lo_opt = match tr.low { #none -> #none, e -> const_eval_int(ast, it, e) };
+        hi_opt = match tr.high { #none -> #none, e -> const_eval_int(ast, it, e) };
+        match (lo_opt, hi_opt) {
+            (#none, _) -> lower_ast_ty_approx(ast, it, ta, tr.base),
+            (_, #none) -> lower_ast_ty_approx(ast, it, ta, tr.base),
+            (lo, hi_raw) -> {
+                hi = match tr.kind { #below -> hi_raw - 1, _ -> hi_raw };
+                if lo <= hi {
+                    ar = ty_int_interval(ta, iv_from_i64(lo, hi));
+                    (ar.arena, ar.id)
+                } else { lower_ast_ty_approx(ast, it, ta, tr.base) }
+            },
+        }
+    },
+    _ -> (ta, ta.any),
+};
+
+/// Builds a `TypeArena` and `fn_sigs` map for all `@approx`-annotated functions in [top_decls].
+local build_approx_sigs(arena: AstArena, top_decls: [DeclId], it: StringInterner) -> (
+    bool,
+    TypeArena,
+    Map(int, ([TypeId], TypeId)),
+) {
+    st = loop i {
+        initial .any_approx = false;
+        initial .ta = ty_arena_new();
+        initial .sigs: Map(int, ([TypeId], TypeId)) = Map();
+        while i < top_decls.len;
+        ca = collect_approx_annots(arena, it, top_decls[i]);
+        annots = ca[0];
+        inner_did = ca[1];
+        if annots.len > 0 {
+            any_approx' = true;
+            match arena_decl(arena, inner_did) {
+                #function(f) -> {
+                    p_st = loop j {
+                        initial .t = ta;
+                        initial .ptys: [TypeId] = [];
+                        while j < f.params.len;
+                        p = f.params[j];
+                        (t1, pt) = match p.ty {
+                            #none -> (t, t.any),
+                            tid -> lower_ast_ty_approx(arena, it, t, tid),
+                        };
+                        (t', ptys') = (t1, ptys.push(pt));
+                    };
+                    (t2, rt) = match f.ret_ty {
+                        #none -> (p_st.t, p_st.t.never),
+                        tid -> lower_ast_ty_approx(arena, it, p_st.t, tid),
+                    };
+                    ta' = t2;
+                    sigs' = sigs.set(inner_did, (p_st.ptys, rt));
+                },
+                _ -> {},
+            };
+        };
+    };
+    (st.any_approx, st.ta, st.sigs)
+}
+
+/// Unwraps `#annotated` layers on [did], returning `(annots, inner_decl_id)`.
+local unwrap_decl_annots(ast: AstArena, did: DeclId) -> ([Annot], DeclId) {
+    res = loop {
+        initial .cur = did;
+        initial .anns: [Annot] = [];
+        initial done = false;
+        while !done;
+        match arena_decl(ast, cur) {
+            #annotated(a) -> {
+                anns' = anns ++ a.annots;
+                cur' = a.decl;
+            },
+            _ -> {
+                done' = true;
+            },
+        };
+    };
+    (res.anns, res.cur)
+}
+
+/// Returns `true` iff [anns] contains an `@fip` or `@inPlace` opt-in annotation.
+local has_fip_annot(it: StringInterner, anns: [Annot]) -> bool = loop i {
+    initial .found = false;
+    while i < anns.len && !found;
+    nm = interner_resolve(it, anns[i].name) else #none -> @sentinel "";
+    if nm == "fip" || nm == "inPlace" {
+        found' = true;
+    };
+}.found;
+
+/// Lowers call arguments [args], emitting `#storeEscape` when [escape] is `true` else `#read`.
+local lower_fip_call_args(
+    ast: AstArena,
+    it: StringInterner,
+    args: [CallArg],
+    st0: FipLowerSt,
+    escape: bool,
+    depth: int,
+) -> FipLowerSt = loop i {
+    initial .st = st0;
+    while i < args.len;
+    a = args[i];
+    st' = match a.value {
+        #none -> st,
+        ae -> {
+            (av, st1) = lower_fip_expr(ast, it, ae, st, depth + 1);
+            if av >= 0 {
+                if escape { fip_emit(st1, NO_VREG, #storeEscape(av), "call_escape") } else {
+                    fip_emit_read(st1, av, "arg_read")
+                }
+            } else { st1 }
+        },
+    };
+}.st;
+
+/// Lowers field update values [updates] in a `with { ... }` expression.
+local lower_fip_field_updates(
+    ast: AstArena,
+    it: StringInterner,
+    updates: [FieldUpdate],
+    st0: FipLowerSt,
+    depth: int,
+) -> FipLowerSt = loop i {
+    initial .st = st0;
+    while i < updates.len;
+    (uv, st1) = lower_fip_expr(ast, it, updates[i].value, st, depth + 1);
+    st' = fip_emit_read(st1, uv, "with_val");
+}.st;
+
+/// Lowers a `.set(...)`, `.push(...)`, or read method call on [receiver] into FIP SSA instructions.
+local lower_fip_method(
+    ast: AstArena,
+    it: StringInterner,
+    receiver: ExprId,
+    method_sym: SymId,
+    args: [CallArg],
+    st0: FipLowerSt,
+    depth: int,
+) -> (int, FipLowerSt) {
+    mname = interner_resolve(it, method_sym) else #none -> @sentinel "";
+    (rv, st1) = lower_fip_expr(ast, it, receiver, st0, depth + 1);
+    st2 = lower_fip_call_args(ast, it, args, st1, false, depth);
+    if rv >= 0 && mname == "set" { fip_emit_fresh(st2, #updateSet(rv, true), ".set") } else if rv >= 0
+        && mname == "push" { fip_emit_fresh(st2, #updatePush(rv, true), ".push") } else {
+        (NO_VREG, fip_emit_read(st2, rv, "method_read"))
+    }
+}
+
+/// Lowers a statement list and optional tail expression of a block into FIP SSA instructions.
+local lower_fip_block(
+    ast: AstArena,
+    it: StringInterner,
+    stmts: [int],
+    tail: ExprId | #none,
+    st0: FipLowerSt,
+    depth: int,
+) -> (int, FipLowerSt) {
+    st_after = loop i {
+        initial .st = st0;
+        while i < stmts.len;
+        st' = match arena_stmt(ast, stmts[i]) {
+            #bind(sb) -> {
+                alias_src = match arena_expr(ast, sb.value) {
+                    #name(sym) -> st.env.get(sym.raw) else #notFound -> @sentinel NO_VREG,
+                    _ -> NO_VREG,
+                };
+                (vv, st1) = if alias_src >= 0 { fip_emit_fresh(st, #alias(alias_src), "alias") } else {
+                    lower_fip_expr(ast, it, sb.value, st, depth + 1)
+                };
+                if vv >= 0 && sb.targets.len == 1 {
+                    match sb.targets[0] {
+                        #name(tsym) -> st1 with { env = st1.env.set(tsym.raw, vv) },
+                        #wild -> st1,
+                    }
+                } else { st1 }
+            },
+            #expr(e) -> lower_fip_expr(ast, it, e, st, depth + 1)[1],
+            #return(es) -> loop k {
+                initial .sr = st;
+                while k < es.len;
+                (rv, sr1) = lower_fip_expr(ast, it, es[k], sr, depth + 1);
+                sr' = if rv >= 0 { fip_emit(sr1, NO_VREG, #ret(rv), "return") } else { sr1 };
+            }.sr,
+            _ -> st,
+        };
+    }.st;
+    match tail { #none -> (NO_VREG, st_after), te -> lower_fip_expr(ast, it, te, st_after, depth + 1) }
+}
+
+/// Lowers expression [eid] into FIP SSA ownership instructions, returning `(result_vreg, state)`.
+local lower_fip_expr(ast: AstArena, it: StringInterner, eid: ExprId, st: FipLowerSt, depth: int) -> (
+    int,
+    FipLowerSt,
+) = if depth >= MAX_FIP_DEPTH { (NO_VREG, st) } else {
+    match arena_expr(ast, eid) {
+        #name(sym) -> (st.env.get(sym.raw) else #notFound -> @sentinel NO_VREG, st),
+        #block(blk) -> lower_fip_block(ast, it, blk.stmts, blk.tail, st, depth),
+        #methodCall(mc) -> lower_fip_method(ast, it, mc.receiver, mc.method, mc.args, st, depth),
+        #mutMethodCall(mc) -> lower_fip_method(ast, it, mc.receiver, mc.method, mc.args, st, depth),
+        #with(ew) -> {
+            (bv, st1) = lower_fip_expr(ast, it, ew.base, st, depth + 1);
+            st2 = lower_fip_field_updates(ast, it, ew.updates, st1, depth);
+            if bv >= 0 { fip_emit_fresh(st2, #updateWith(bv, true), "with") } else { (NO_VREG, st2) }
+        },
+        #array(elems) -> {
+            st1 = loop i {
+                initial .sa = st;
+                while i < elems.len;
+                (ev, sa1) = lower_fip_expr(ast, it, elems[i], sa, depth + 1);
+                sa' = fip_emit_read(sa1, ev, "arr_elem");
+            }.sa;
+            fip_emit_fresh(st1, #alloc(elems.len), "array_alloc")
+        },
+        #record(fields) -> {
+            st1 = loop i {
+                initial .sr = st;
+                while i < fields.len;
+                (fv, sr1) = lower_fip_expr(ast, it, fields[i].value, sr, depth + 1);
+                sr' = fip_emit_read(sr1, fv, "rec_field");
+            }.sr;
+            fip_emit_fresh(st1, #alloc(fields.len), "record_alloc")
+        },
+        #field(ef) -> {
+            (rv, st1) = lower_fip_expr(ast, it, ef.receiver, st, depth + 1);
+            (NO_VREG, fip_emit_read(st1, rv, "field_read"))
+        },
+        #safeField(ef) -> {
+            (rv, st1) = lower_fip_expr(ast, it, ef.receiver, st, depth + 1);
+            (NO_VREG, fip_emit_read(st1, rv, "safe_field_read"))
+        },
+        #index(ei) -> {
+            (rv, st1) = lower_fip_expr(ast, it, ei.receiver, st, depth + 1);
+            (iv, st2) = lower_fip_expr(ast, it, ei.index, fip_emit_read(st1, rv, "idx_recv"), depth + 1);
+            (NO_VREG, fip_emit_read(st2, iv, "idx_key"))
+        },
+        #binary(eb) -> {
+            (lv, st1) = lower_fip_expr(ast, it, eb.lhs, st, depth + 1);
+            (rv, st2) = lower_fip_expr(ast, it, eb.rhs, fip_emit_read(st1, lv, "bin_lhs"), depth + 1);
+            (NO_VREG, fip_emit_read(st2, rv, "bin_rhs"))
+        },
+        #unary(eu) -> {
+            (ov, st1) = lower_fip_expr(ast, it, eu.operand, st, depth + 1);
+            (NO_VREG, fip_emit_read(st1, ov, "unary_op"))
+        },
+        #call(ec) -> (NO_VREG, lower_fip_call_args(ast, it, ec.args, st, true, depth)),
+        #if(ei) -> {
+            (cv, st1) = lower_fip_expr(ast, it, ei.cond, st, depth + 1);
+            st2 = lower_fip_expr(ast, it, ei.then_branch, fip_emit_read(st1, cv, "if_cond"), depth + 1)[1];
+            st3 = match ei.else_branch { #none -> st2, ee -> lower_fip_expr(ast, it, ee, st2, depth + 1)[1] };
+            (NO_VREG, st3)
+        },
+        #annotated(ea) -> lower_fip_expr(ast, it, ea.expr, st, depth + 1),
+        _ -> (NO_VREG, st),
+    }
+};
+
+/// Builds an [SsaTrace] for an `@fip` / `@inPlace` function or method declaration.
+build_fip_trace_for_fn(
+    ast: AstArena,
+    it: StringInterner,
+    fn_name: Utf8String,
+    params: [Param],
+    body: ExprId,
+) -> SsaTrace {
+    st_p = loop i {
+        initial .st = fip_st_empty();
+        while i < params.len;
+        p = params[i];
+        (v, st1) = fip_emit_fresh(st, #param(true), "param");
+        st' = st1 with { env = st1.env.set(p.name.raw, v) };
+    }.st;
+    (rv, st_b) = lower_fip_expr(ast, it, body, st_p, 0);
+    st_end = if rv >= 0 { fip_emit(st_b, NO_VREG, #ret(rv), "ret") } else { st_b };
+    SsaTrace(fn_name:, inplace_requested: true, insts: st_end.insts)
+}
+
+/// Runs `check.cost_check` on one parsed unit, failing closed on any error-level complexity refusal.
+check_unit_cost_gate(unit_name: Utf8String, arena: AstArena, top_decls: [DeclId], it: StringInterner) -> #ok
+    | CompileErr {
+    rep = check_unit_cost_plan(arena, top_decls, it, cost_check_config_default());
+    if cost_report_is_ok(rep) { #ok } else {
+        first_err = loop i {
+            initial .found: CostRefusal | #none = #none;
+            while i < rep.refusals.len && found is #none;
+            r = rep.refusals[i];
+            if !cost_refusal_is_warning(r) {
+                found' = r;
+            };
+        }.found;
+        match first_err {
+            #none -> #ok,
+            r -> {
+                d = cost_refusal_to_diag(r);
+                err_check("[" ++ unit_name ++ "] " ++ d.code.raw ++ ": " ++ d.headline)
+            },
+        }
+    }
+}
+
+/// Runs `check.error_bounds` on all `@approx` functions in one parsed unit, failing closed on refusals.
+check_unit_error_bounds_gate(
+    unit_name: Utf8String,
+    arena: AstArena,
+    top_decls: [DeclId],
+    it: StringInterner,
+) -> #ok | CompileErr {
+    (any_approx, ta, sigs) = build_approx_sigs(arena, top_decls, it);
+    if !any_approx { #ok } else {
+        rep = check_unit_approx_bounds(arena, top_decls, ta, sigs, it);
+        if error_bound_report_is_ok(rep) { #ok } else {
+            match rep.diagnostics[0] {
+                #outOfBounds -> match rep.refusals[0] {
+                    #outOfBounds -> err_check(
+                        "[" ++ unit_name ++ "] E_APPROX_BUDGET_EXCEEDED: @approx failed",
+                    ),
+                    r -> {
+                        d = eb_refusal_to_diag(r);
+                        err_check("[" ++ unit_name ++ "] " ++ d.code.raw ++ ": " ++ d.headline)
+                    },
+                },
+                d -> err_check("[" ++ unit_name ++ "] " ++ d.code.raw ++ ": " ++ d.headline),
+            }
+        }
+    }
+}
+
+/// Runs `check.fip_inplace_contract` on all `@fip` / `@inPlace` functions in one parsed unit.
+check_unit_fip_gate(unit_name: Utf8String, arena: AstArena, top_decls: [DeclId], it: StringInterner) -> #ok
+    | CompileErr {
+    res = loop i {
+        initial .err: CompileErr | #none = #none;
+        while i < top_decls.len && err is #none;
+        (anns, inner_did) = unwrap_decl_annots(arena, top_decls[i]);
+        if has_fip_annot(it, anns) {
+            info: (Utf8String, [Param], ExprId) | #none = match arena_decl(arena, inner_did) {
+                #function(f) -> (interner_resolve(it, f.name) else #none -> @sentinel "_", f.params, f.body),
+                #method(m) -> (interner_resolve(it, m.name) else #none -> @sentinel "_", m.params, m.body),
+                _ -> #none,
+            };
+            if info is not #none {
+                (fn_name, params, body) = info;
+                tr = build_fip_trace_for_fn(arena, it, fn_name, params, body);
+                ver = verify_fip_inplace_contract(tr);
+                match ver {
+                    #ok(_) -> {},
+                    #fipContractViolation(_, _) -> {
+                        err' = err_check(
+                            "[" ++ unit_name ++ "::" ++ fn_name ++ "] " ++ format_fip_result(ver),
+                        );
+                    },
+                };
+            };
+        };
+    }.err;
+    match res { #none -> #ok, e -> e }
+}
+
+/// Runs complexity (`cost_check`), FP error-bound (`error_bounds`), and `@fip`/`@inPlace` reuse
+/// (`fip_inplace_contract`) static gates on one parsed unit.
+check_unit_cost_fip_err(
+    unit_name: Utf8String,
+    arena: AstArena,
+    top_decls: [DeclId],
+    it: StringInterner,
+) -> #ok | CompileErr = match check_unit_cost_gate(unit_name, arena, top_decls, it) {
+    #err(e) -> #err(e),
+    #ok -> match check_unit_error_bounds_gate(unit_name, arena, top_decls, it) {
+        #err(e) -> #err(e),
+        #ok -> check_unit_fip_gate(unit_name, arena, top_decls, it),
+    },
+};
+
+/// Parses [src] with `parse_stage1_module` and runs all three static gates for [unit_name].
+check_source_cost_fip_err(unit_name: Utf8String, src: Utf8String) -> #ok
+    | CompileErr = match parse_stage1_module(src) {
+    #err(e) -> #err(e),
+    parsed -> {
+        (it, arena, top_decls) = parsed;
+        check_unit_cost_fip_err(unit_name, arena, top_decls, it)
+    },
+};

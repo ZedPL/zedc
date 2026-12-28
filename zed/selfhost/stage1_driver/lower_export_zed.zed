@@ -1,0 +1,299 @@
+//! Pure-Zed (`PortCaps = []`) `@export_zed` / `@export_c` ZABI v1 dynamic library lowering bridge for
+//! `zed/selfhost/stage1_driver/`.
+//!
+//! Bridges checked `WorkspaceEnv` function signatures to `zedc_full.target_emit_dylib` (`--emit=dylib`):
+//! - `@export_zed` (or `@export_zed("sym")`) emits rich Zed-native `.zed_abi` symbol table entries with
+//!   canonical Zed type signatures and 128-bit signature hashes, strictly hidden from C `dlsym`
+//!   (`STV_HIDDEN`).
+//! - ONLY `@export_c` (or `@export_c("sym")`) exports C ABI symbols into the OS dynamic export table.
+//! - Plain and `local` functions stay `#internal` (excluded from both C `dlsym` and `.zed_abi` exports).
+
+PortCaps = [];
+
+import crypto.dynlib.zabi_visibility_export as vis;
+import span.source_file.{utf8_byte_slice};
+import stage1_driver.mod_graph.{ParsedUnit, WorkspaceEnv, build_workspace_env};
+import stage1_driver.overload.{
+    decl_export_c_sym,
+    decl_export_zed_sym,
+    decl_has_export_c,
+    decl_has_export_zed,
+};
+import stage1_driver.s1_types.{S1Type, s1_type_describe};
+import stage1_driver.types.{CompileErr, FnSig, err_backend, err_check};
+import syntax.ast.{AstArena, arena_decl};
+import syntax.ast.ids.{DeclId};
+import zedc_full.target_emit_dylib as dy;
+
+local ASCII_SLASH = 47;
+
+local ASCII_DOT = 46;
+
+local to_u8(v: int) -> int[0..=255] = if v < 0 { 0 } else if v > 255 { 255 } else { v };
+
+/// Returns `true` iff [ty] is a C-ABI-safe scalar value type permitted across `@export_c`.
+s1_type_is_c_abi_safe(ty: S1Type) -> bool = match ty {
+    (#int | #f64 | #floatW(_) | #bool | #unit | #void) -> true,
+    _ -> false,
+};
+
+/// Returns `true` iff all parameter types and the return type of [sig] are C-ABI-safe scalars.
+fn_sig_is_c_abi_safe(sig: FnSig) -> bool {
+    params_ok = loop i {
+        initial .ok = true;
+        while i < sig.param_types.len && ok;
+        ok' = s1_type_is_c_abi_safe(sig.param_types[i]);
+    }.ok;
+    params_ok && s1_type_is_c_abi_safe(sig.ret_type)
+}
+
+/// Returns `true` iff [ty] contains an uninstantiated generic type variable `#tvar(_)`.
+local s1_type_has_tvar(ty: S1Type) -> bool = match ty {
+    #tvar(_) -> true,
+    #array(el) -> s1_type_has_tvar(el),
+    #dense(el, _, _) -> s1_type_has_tvar(el),
+    #map(k, v) -> s1_type_has_tvar(k) || s1_type_has_tvar(v),
+    #set(el) -> s1_type_has_tvar(el),
+    #atomVal(_, p) -> s1_type_has_tvar(p),
+    #tuple(ts) -> s1_types_have_tvar(ts),
+    #record(_, ts) -> s1_types_have_tvar(ts),
+    #union(ms) -> s1_types_have_tvar(ms),
+    #fn(ps, r) -> s1_types_have_tvar(ps) || s1_type_has_tvar(r),
+    _ -> false,
+};
+
+local s1_types_have_tvar(ts: [S1Type]) -> bool = loop i {
+    initial .hit = false;
+    while i < ts.len && !hit;
+    hit' = s1_type_has_tvar(ts[i]);
+}.hit;
+
+/// Returns `true` iff [sig] carries any generic type variable in its parameters or return type.
+fn_sig_is_generic(sig: FnSig) -> bool = s1_types_have_tvar(sig.param_types) || s1_type_has_tvar(sig.ret_type);
+
+/// Formats [sig] as a deterministic canonical Zed type signature `(T0, T1) -> R` for `.zed_abi`.
+format_zabi_fn_type_sig(sig: FnSig) -> Utf8String {
+    ps = loop i {
+        initial .out = "";
+        while i < sig.param_types.len;
+        part = s1_type_describe(sig.param_types[i]);
+        out' = if i == 0 then part else out ++ ", " ++ part;
+    }.out;
+    "(" ++ ps ++ ") -> " ++ s1_type_describe(sig.ret_type)
+}
+
+/// Unwraps `#annotated` wrappers around [raw_id] to obtain its inner declaration ID.
+local unwrap_decl_id(a: AstArena, raw_id: DeclId) -> DeclId = loop {
+    initial .cur = raw_id;
+    while arena_decl(a, cur) is #annotated(_);
+    cur' = match arena_decl(a, cur) { #annotated(an) -> an.decl, _ -> cur };
+}.cur;
+
+/// Builds a map from unwrapped `DeclId` to raw outer `DeclId` for all top-level decls in [u].
+local build_unit_raw_decl_map(u: ParsedUnit) -> Map(int, DeclId) = loop i {
+    initial .m: Map(int, DeclId) = Map();
+    while i < u.top_decls.len;
+    raw = u.top_decls[i];
+    inner = unwrap_decl_id(u.arena, raw);
+    m' = m.set(inner, raw);
+}.m;
+
+/// Extracts a clean library stem from an output or input path (strips directory and extension).
+dylib_stem_from_path(path: Utf8String) -> Utf8String {
+    n = path.byte_len;
+    slash = loop {
+        initial .k = n - 1;
+        initial .hit = -1;
+        while k >= 0 && k < n && hit < 0;
+        if path.byte_at(k) == ASCII_SLASH {
+            hit' = k;
+        } else {
+            k' = k - 1;
+        };
+    }.hit;
+    base = if slash >= 0 { utf8_byte_slice(path, slash + 1, n) else #none -> @sentinel path } else { path };
+    bn = base.byte_len;
+    dot = loop {
+        initial .k = bn - 1;
+        initial .hit = -1;
+        while k > 0 && k < bn && hit < 0;
+        if base.byte_at(k) == ASCII_DOT {
+            hit' = k;
+        } else {
+            k' = k - 1;
+        };
+    }.hit;
+    stem = if dot > 0 { utf8_byte_slice(base, 0, dot) else #none -> @sentinel base } else { base };
+    if stem.byte_len > 0 then stem else "libzed_out"
+}
+
+/// Maps a stage1 canonical target triple or short alias to `(DylibArch, DylibFormat)`.
+dylib_target_from_triple(triple: Utf8String) -> (dy.DylibArch, dy.DylibFormat) | CompileErr {
+    norm = if triple == "x86_64-unknown-linux-musl" { "x86_64-unknown-linux-gnu" } else if triple
+        == "aarch64-unknown-linux-musl" { "aarch64-unknown-linux-gnu" } else { triple };
+    match dy.parse_dylib_target_slug(norm) {
+        #ok(pair) -> pair,
+        #err(_) -> err_backend("unsupported --emit=dylib target triple `" ++ triple ++ "`"),
+    }
+}
+
+/// Formats a `vis.VisPlanErr` into a clear fail-closed diagnostic message.
+local format_vis_err(ve: vis.VisPlanErr) -> Utf8String = match ve {
+    #emptyZedName -> "empty Zed symbol name in ZABI v1 dylib export table",
+    #emptyTypeSig -> "empty type signature in ZABI v1 dylib export table",
+    #invalidCSymName -> "invalid C identifier in @export_c symbol name",
+    #reservedCSymName -> "reserved runtime prefix is forbidden in dylib export symbol",
+    #duplicateCSymName -> "duplicate @export_c symbol name in dylib",
+    #duplicateZedNative -> "duplicate @export_zed symbol name in ZABI v1 symbol table",
+    #genericCExport -> "generic function cannot be exported via @export_c (use @export_zed)",
+    #nonCAbiType -> "non-C-ABI type cannot be exported via @export_c (use @export_zed)",
+    #unexpectedCSymName -> "non-@export_c symbol unexpectedly carried a C export name",
+    #symbolBudgetExceeded -> "dylib symbol table exceeded 4096-symbol ZABI v1 budget",
+};
+
+/// Formats a `dy.DylibEmitErr` into a typed [CompileErr].
+local map_dylib_emit_err(e: dy.DylibEmitErr) -> CompileErr = match e {
+    #unsupportedTarget(t) -> err_backend("unsupported --emit=dylib target `" ++ t ++ "`"),
+    #incompatibleArchFormat -> err_backend("incompatible architecture/container pair for --emit=dylib"),
+    #invalidSpec(msg) -> err_check("invalid --emit=dylib specification: " ++ msg),
+    #visibilityRejected(ve) -> err_check("ZABI v1 visibility rejected: " ++ format_vis_err(ve)),
+    #gotRelroFailed(_) -> err_backend("ZABI v1 W^X RELRO .zed_got sealing failed"),
+    #headerBuildFailed -> err_backend("ZABI v1 __zed_zabi_v1_manifest build/verification failed"),
+    #leakedNonCExport(sym) -> err_backend(
+        "C-export isolation breach: leaked non-@export_c symbol `" ++ sym ++ "`",
+    ),
+    #containerVerifyFailed(msg) -> err_backend("ZABI v1 container verification failed: " ++ msg),
+};
+
+/// Classifies one checked `FnSig` into a `vis.DylibSymbolSpec`, enforcing `@export_zed` vs `@export_c`
+/// isolation and fail-closed diagnostics.
+local build_fn_dylib_spec(u: ParsedUnit, raw_id: DeclId, sig: FnSig) -> vis.DylibSymbolSpec | CompileErr {
+    has_ec = sig.is_export_c || raw_id >= 0 && decl_has_export_c(u.arena, u.it, raw_id);
+    has_ez = sig.is_export_zed || raw_id >= 0 && decl_has_export_zed(u.arena, u.it, raw_id);
+    tsig = format_zabi_fn_type_sig(sig);
+    is_gen = fn_sig_is_generic(sig);
+    if has_ec && has_ez {
+        err_check("function `" ++ sig.name ++ "` cannot carry both `@export_c` and `@export_zed`")
+    } else if has_ez && sig.is_local {
+        err_check("local function `" ++ sig.name ++ "` cannot carry `@export_zed`")
+    } else if has_ec {
+        ec_alias = if raw_id >= 0 then decl_export_c_sym(u.arena, u.it, raw_id) else "";
+        c_sym = if ec_alias != "" then ec_alias else if sig.export_name
+            != "" then sig.export_name else sig.name;
+        z_nm = if u.name != "" then u.name ++ "::" ++ sig.name else sig.name;
+        vis.DylibSymbolSpec(
+            zed_name: z_nm,
+            export_kind: #exportC,
+            c_export_name: c_sym,
+            type_sig: tsig,
+            abi_tag: "c_abi_v1",
+            is_generic: is_gen,
+            is_c_abi_safe: fn_sig_is_c_abi_safe(sig),
+            is_runtime_sym: false,
+        )
+    } else if has_ez {
+        ez_alias = if raw_id >= 0 then decl_export_zed_sym(u.arena, u.it, raw_id) else "";
+        z_nm = if ez_alias != "" { ez_alias } else if u.name != "" { u.name ++ "::" ++ sig.name } else {
+            sig.name
+        };
+        vis.DylibSymbolSpec(
+            zed_name: z_nm,
+            export_kind: #zedNative,
+            c_export_name: "",
+            type_sig: tsig,
+            abi_tag: "zabi_v1",
+            is_generic: is_gen,
+            is_c_abi_safe: false,
+            is_runtime_sym: false,
+        )
+    } else {
+        z_nm = if sig.export_name != "" then sig.export_name else sig.name;
+        vis.DylibSymbolSpec(
+            zed_name: z_nm,
+            export_kind: #internal,
+            c_export_name: "",
+            type_sig: tsig,
+            abi_tag: "internal",
+            is_generic: is_gen,
+            is_c_abi_safe: false,
+            is_runtime_sym: false,
+        )
+    }
+}
+
+/// Collects ZABI v1 `DylibSymbolSpec` entries for all non-foreign functions in checked workspace [ws].
+collect_workspace_dylib_symbols(ws: WorkspaceEnv) -> [vis.DylibSymbolSpec] | CompileErr {
+    raw_maps = for i in 0..<ws.units.len { build_unit_raw_decl_map(ws.units[i]) };
+    st = loop i {
+        initial .out: [vis.DylibSymbolSpec] = [];
+        initial .err: CompileErr | #none = #none;
+        while i < ws.fns.len && err is #none;
+        sig = ws.fns[i];
+        if !sig.is_foreign {
+            uidx = sig.unit_idx;
+            if uidx >= 0 && uidx < ws.units.len && uidx < raw_maps.len {
+                u = ws.units[uidx];
+                raw_id = match raw_maps[uidx].get(sig.decl_id) { #notFound -> -1, r -> r };
+                match build_fn_dylib_spec(u, raw_id, sig) {
+                    #err(d) -> {
+                        err' = #err(d);
+                    },
+                    spec -> {
+                        out' = out.push(spec);
+                    },
+                };
+            };
+        };
+    };
+    match st.err { #err(d) -> #err(d), #none -> st.out }
+}
+
+/// Compiles multi-module [sources] from [entry_name] into a verified ZABI v1 `DylibArtifact`
+/// (`--emit=dylib`), bridging `zedc_full.target_emit_dylib`.
+compile_workspace_dylib_artifact(
+    sources: Map(Utf8String, Utf8String),
+    entry_name: Utf8String,
+    lib_stem: Utf8String,
+    target_triple: Utf8String,
+) -> dy.DylibArtifact | CompileErr = match build_workspace_env(sources, entry_name) {
+    #err(e) -> #err(e),
+    ws -> match collect_workspace_dylib_symbols(ws) {
+        #err(e) -> #err(e),
+        syms -> match dylib_target_from_triple(target_triple) {
+            #err(e) -> #err(e),
+            (arch, fmt) -> {
+                stem = if lib_stem.byte_len > 0 then lib_stem else dylib_stem_from_path(entry_name);
+                sp = dy.DylibEmitSpec(lib_stem: stem, arch:, format: fmt, abi_version: 1, symbols: syms);
+                match dy.emit_dylib(sp) { #err(de) -> map_dylib_emit_err(de), #ok(art) -> art }
+            },
+        },
+    },
+};
+
+/// Compiles multi-module [sources] from [entry_name] into verified ZABI v1 dylib bytes (`[int[0..=255]]`).
+compile_workspace_to_dylib_bytes(
+    sources: Map(Utf8String, Utf8String),
+    entry_name: Utf8String,
+    lib_stem: Utf8String,
+    target_triple: Utf8String,
+) -> [int[0..=255]] | CompileErr = match compile_workspace_dylib_artifact(
+    sources,
+    entry_name,
+    lib_stem,
+    target_triple,
+) {
+    #err(e) -> #err(e),
+    art -> for i in 0..<art.bytes.len { to_u8(art.bytes[i]) },
+};
+
+/// Compiles single-file source [src] into a verified ZABI v1 `DylibArtifact` (`--emit=dylib`).
+compile_source_dylib_artifact(
+    src: Utf8String,
+    lib_stem: Utf8String,
+    target_triple: Utf8String,
+) -> dy.DylibArtifact | CompileErr = compile_workspace_dylib_artifact(
+    Map().set("main", src),
+    "main",
+    lib_stem,
+    target_triple,
+);

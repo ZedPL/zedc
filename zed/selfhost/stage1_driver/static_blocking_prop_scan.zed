@@ -1,0 +1,464 @@
+//! AST scanner for 3-state implicit blocking effect analysis (`PortCaps = []`).
+//!
+//! Lattice: `#nonBlocking` < `#mayBlock` < `#blocking`. Ports are `#blocking` by default unless explicitly
+//! marked `@nonblocking` (O(1) never-blocking guarantee). Crossing any conditional boundary (`if`, `match`,
+//! `&&`/`||` RHS, `while`/`loop`/`for` body, `else` arm, dynamic closure/fnref) lifts `#blocking` to
+//! `#mayBlock`.
+
+PortCaps = [];
+
+import check.order_facet.nonblocking.{expr_declares_nonblocking_port, is_blocking_builtin_name};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_stmt};
+import syntax.ast.decl.{PushTarget};
+import syntax.ast.decl_annot.{Annot, BindTarget};
+import syntax.ast.expr.{ExprBlock, ExprCall};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.ids.{DeclId, ExprId};
+
+local type Str = Utf8String;
+
+/// 3-state implicit blocking effect lattice (`#nonBlocking` < `#mayBlock` < `#blocking`).
+type BlockingState = #nonBlocking | #mayBlock | #blocking;
+
+/// One direct outgoing call edge recorded from a function body.
+struct BlockingCallEdge { callee: Str, is_conditional: bool }
+
+/// Direct (intraprocedural) blocking summary for one function before call-graph fixpoint propagation.
+struct DirectFnBlocking {
+    name: Str,
+    decl_start: int,
+    decl_end: int,
+    marked_nonblocking: bool,
+    has_unbounded_loop: bool,
+    direct_state: BlockingState,
+    direct_reason: Str,
+    edges: [BlockingCallEdge],
+}
+
+/// Joins two [BlockingState] values in the lattice `#nonBlocking` < `#mayBlock` < `#blocking`.
+blocking_state_join(a: BlockingState, b: BlockingState) -> BlockingState = match (a, b) {
+    (#blocking, _) -> #blocking,
+    (_, #blocking) -> #blocking,
+    (#mayBlock, _) -> #mayBlock,
+    (_, #mayBlock) -> #mayBlock,
+    _ -> #nonBlocking,
+};
+
+/// Lifts a callee's [BlockingState] across a conditional boundary (`#blocking` -> `#mayBlock`).
+blocking_state_lift_cond(st: BlockingState, is_cond: bool) -> BlockingState = if !is_cond { st } else {
+    match st { #nonBlocking -> #nonBlocking, (#mayBlock | #blocking) -> #mayBlock }
+};
+
+/// Numeric rank of [st] for monotone fixpoint comparisons (`0 < 1 < 2`).
+blocking_state_rank(st: BlockingState) -> int = match st {
+    #nonBlocking -> 0,
+    #mayBlock -> 1,
+    #blocking -> 2,
+};
+
+/// Formats [st] as its canonical `#nonBlocking` / `#mayBlock` / `#blocking` badge string.
+blocking_state_badge(st: BlockingState) -> Str = match st {
+    #nonBlocking -> "#nonBlocking",
+    #mayBlock -> "#mayBlock",
+    #blocking -> "#blocking",
+};
+
+/// Returns `true` iff [annots] contains `@nonblocking`.
+annots_has_nonblocking(it: StringInterner, annots: [Annot]) -> bool = loop i {
+    initial .found = false;
+    while i < annots.len && !found;
+    if interner_resolve_or_empty(it, annots[i].name) == "nonblocking" {
+        found' = true;
+    };
+}.found;
+
+/// Returns `true` iff builtin or port-intrinsic name [nm] is blocking by default.
+is_default_blocking_op_name(nm: Str) -> bool = is_blocking_builtin_name(nm)
+    || nm == "port_read"
+    || nm == "port_write"
+    || nm == "port_recv"
+    || nm == "port_send"
+    || nm == "stdin_read"
+    || nm == "stdout_write"
+    || nm == "socket_read"
+    || nm == "socket_write"
+    || nm == "fs_read"
+    || nm == "fs_write"
+    || nm == "read_line"
+    || nm == "print"
+    || nm == "println";
+
+/// Returns `true` iff method [nm] on a port/socket/fs handle is blocking by default.
+is_default_blocking_method(nm: Str) -> bool = nm == "read"
+    || nm == "write"
+    || nm == "recv"
+    || nm == "send"
+    || nm == "pull"
+    || nm == "push_port"
+    || nm == "accept"
+    || nm == "connect"
+    || nm == "flush";
+
+/// Worklist item `(expr_id, is_conditional)`.
+local struct ExprWork { eid: ExprId, cond: bool }
+
+/// Mutable scan accumulator threaded across AST expression worklist steps.
+local struct ScanAcc {
+    work: [ExprWork],
+    nb_ports: [Str],
+    state: BlockingState,
+    reason: Str,
+    has_loop: bool,
+    edges: [BlockingCallEdge],
+}
+
+/// Returns `true` iff [name] appears in [list].
+local str_in_list(list: [Str], name: Str) -> bool = loop i {
+    initial .ok = false;
+    while i < list.len && !ok;
+    if list[i] == name {
+        ok' = true;
+    };
+}.ok;
+
+/// Joins a direct blocking observation `(obs, rsn)` into [acc] under conditional flag [cond].
+local acc_record_direct(acc: ScanAcc, obs: BlockingState, rsn: Str, cond: bool) -> ScanAcc {
+    eff = blocking_state_lift_cond(obs, cond);
+    if blocking_state_rank(eff) > blocking_state_rank(acc.state) {
+        acc with { state = eff, reason = rsn }
+    } else { acc }
+}
+
+/// Records all binding target names from [targets] as `@nonblocking` ports when [val] is one.
+local add_nb_bind_targets(
+    arena: AstArena,
+    it: StringInterner,
+    targets: [BindTarget],
+    val: ExprId,
+    nb0: [Str],
+) -> [Str] = if !expr_declares_nonblocking_port(arena, val, it) { nb0 } else {
+    loop i {
+        initial .nb = nb0;
+        while i < targets.len;
+        match targets[i] {
+            #name(sym) -> {
+                nm = interner_resolve_or_empty(it, sym);
+                if nm != "" {
+                    nb' = nb.push(nm);
+                };
+            },
+            #wild -> {},
+        };
+    }.nb
+};
+
+/// Extracts the target name of a port push `target <- v`.
+local push_target_name(it: StringInterner, tgt: PushTarget) -> Str = match tgt.port {
+    #none -> if tgt.path.len > 0 { interner_resolve_or_empty(it, tgt.path[tgt.path.len - 1]) } else {
+        "port"
+    },
+    psym -> interner_resolve_or_empty(it, psym),
+};
+
+/// Pushes an array of child expressions onto [work] with conditional flag [cond].
+local push_expr_list(work0: [ExprWork], ids: [ExprId], cond: bool) -> [ExprWork] = loop i {
+    initial .w = work0;
+    while i < ids.len;
+    w' = w.push(ExprWork(eid: ids[i], cond:));
+}.w;
+
+/// Scans statements and tail expression of block [blk] into [acc].
+local scan_block_expr(
+    arena: AstArena,
+    it: StringInterner,
+    blk: ExprBlock,
+    cond: bool,
+    acc0: ScanAcc,
+) -> ScanAcc {
+    st = loop i {
+        initial .a = acc0;
+        while i < blk.stmts.len;
+        match arena_stmt(arena, blk.stmts[i]) {
+            #none -> {},
+            s -> match s {
+                #bind(b) -> {
+                    nb1 = add_nb_bind_targets(arena, it, b.targets, b.value, a.nb_ports);
+                    a' = a with { nb_ports = nb1, work = a.work.push(ExprWork(eid: b.value, cond:)) };
+                },
+                #push(p) -> {
+                    tname = push_target_name(it, p.target);
+                    a1 = a with { work = a.work.push(ExprWork(eid: p.value, cond:)) };
+                    a' = if str_in_list(a1.nb_ports, tname) { a1 } else {
+                        acc_record_direct(a1, #blocking, "port write `" ++ tname ++ "`", cond)
+                    };
+                },
+                #emit(em) -> {
+                    a1 = a with { work = a.work.push(ExprWork(eid: em.value, cond:)) };
+                    a' = match em.target {
+                        #none -> a1,
+                        tgt -> {
+                            tname = push_target_name(it, tgt);
+                            if str_in_list(a1.nb_ports, tname) { a1 } else {
+                                acc_record_direct(a1, #blocking, "port write `" ++ tname ++ "`", cond)
+                            }
+                        },
+                    };
+                },
+                #expr(e) -> {
+                    a' = a with { work = a.work.push(ExprWork(eid: e, cond:)) };
+                },
+                #initial(iv) -> {
+                    a' = a with { work = a.work.push(ExprWork(eid: iv.value, cond:)) };
+                },
+                #while(c) -> {
+                    a' = a with { work = a.work.push(ExprWork(eid: c, cond: true)) };
+                },
+                #until(c) -> {
+                    a' = a with { work = a.work.push(ExprWork(eid: c, cond: true)) };
+                },
+                #indexedDef(ix) -> {
+                    a' = a with { work = a.work.push(ExprWork(eid: ix.value, cond:)) };
+                },
+                #return(es) -> {
+                    w1 = loop ri {
+                        initial .wk = a.work;
+                        while ri < es.len;
+                        wk' = wk.push(ExprWork(eid: es[ri], cond:));
+                    }.wk;
+                    a' = a with { work = w1 };
+                },
+                _ -> {},
+            },
+        };
+    }.a;
+    match blk.tail { #none -> st, te -> st with { work = st.work.push(ExprWork(eid: te, cond:)) } }
+}
+
+/// Handles `#call` expression [c] under conditional flag [cond].
+local scan_call_expr(arena: AstArena, it: StringInterner, c: ExprCall, cond: bool, acc0: ScanAcc) -> ScanAcc {
+    w1 = loop i {
+        initial .w = acc0.work;
+        while i < c.args.len;
+        match c.args[i].value {
+            #none -> {},
+            v -> {
+                w' = w.push(ExprWork(eid: v, cond:));
+            },
+        };
+    }.w;
+    a1 = acc0 with { work = w1 };
+    match arena_expr(arena, c.callee) {
+        #name(sym) -> {
+            nm = interner_resolve_or_empty(it, sym);
+            if is_default_blocking_op_name(nm) {
+                acc_record_direct(a1, #blocking, "port op `" ++ nm ++ "`", cond)
+            } else if nm != "" {
+                a1 with { edges = a1.edges.push(BlockingCallEdge(callee: nm, is_conditional: cond)) }
+            } else { a1 }
+        },
+        _ -> {
+            a2 = a1 with { work = a1.work.push(ExprWork(eid: c.callee, cond:)) };
+            acc_record_direct(a2, #mayBlock, "dynamic closure/fnref call", true)
+        },
+    }
+}
+
+/// Handles `#methodCall` / `#mutMethodCall` with [receiver], [mname], and [args].
+local scan_method_parts(
+    arena: AstArena,
+    it: StringInterner,
+    receiver: ExprId,
+    mname: Str,
+    args: [CallArg],
+    cond: bool,
+    acc0: ScanAcc,
+) -> ScanAcc {
+    w1 = loop i {
+        initial .w = acc0.work.push(ExprWork(eid: receiver, cond:));
+        while i < args.len;
+        match args[i].value {
+            #none -> {},
+            v -> {
+                w' = w.push(ExprWork(eid: v, cond:));
+            },
+        };
+    }.w;
+    a1 = acc0 with { work = w1 };
+    rname = match arena_expr(arena, receiver) { #name(sym) -> interner_resolve_or_empty(it, sym), _ -> "" };
+    if is_default_blocking_method(mname) && !str_in_list(a1.nb_ports, rname) {
+        lbl = if rname != "" then "port `" ++ rname ++ "." ++ mname ++ "`" else "port method `"
+            ++ mname
+            ++ "`";
+        acc_record_direct(a1, #blocking, lbl, cond)
+    } else { a1 }
+}
+
+/// Processes control-flow expressions in [eid] (`#if`, `#match`, `#binary`, `#else`, `#loop`, `#for`).
+local step_expr_cf(arena: AstArena, eid: ExprId, cond: bool, acc0: ScanAcc) -> ScanAcc = match arena_expr(
+    arena,
+    eid,
+) {
+    #if(fi) -> {
+        w1 = acc0.work.push(ExprWork(eid: fi.cond, cond:)).push(ExprWork(eid: fi.then_branch, cond: true));
+        w2 = match fi.else_branch { #none -> w1, eb -> w1.push(ExprWork(eid: eb, cond: true)) };
+        acc0 with { work = w2 }
+    },
+    #match(m) -> {
+        w1 = loop i {
+            initial .w = acc0.work.push(ExprWork(eid: m.scrutinee, cond:));
+            while i < m.arms.len;
+            w' = w.push(ExprWork(eid: m.arms[i].body, cond: true));
+        }.w;
+        acc0 with { work = w1 }
+    },
+    #binary(b) -> {
+        rhs_cond = cond || b.op is #and || b.op is #or;
+        w1 = acc0.work.push(ExprWork(eid: b.lhs, cond:)).push(ExprWork(eid: b.rhs, cond: rhs_cond));
+        acc0 with { work = w1 }
+    },
+    #else(el) -> {
+        w1 = loop i {
+            initial .w = acc0.work.push(ExprWork(eid: el.expr, cond:));
+            while i < el.arms.len;
+            w' = w.push(ExprWork(eid: el.arms[i].body, cond: true));
+        }.w;
+        acc0 with { work = w1 }
+    },
+    #loop(lp) -> acc0 with { has_loop = true, work = acc0.work.push(ExprWork(eid: lp.body, cond: true)) },
+    #for(fr) -> {
+        w1 = loop i {
+            initial .w = acc0.work;
+            while i < fr.gens.len;
+            w' = w.push(ExprWork(eid: fr.gens[i].iter, cond:));
+        }.w;
+        w2 = match fr.guard { #none -> w1, g -> w1.push(ExprWork(eid: g, cond: true)) };
+        acc0 with { work = w2.push(ExprWork(eid: fr.body, cond: true)) }
+    },
+    _ -> acc0,
+};
+
+/// Processes one expression [eid] from the scan worklist.
+local step_expr_blocking(
+    arena: AstArena,
+    it: StringInterner,
+    eid: ExprId,
+    cond: bool,
+    acc0: ScanAcc,
+) -> ScanAcc = match arena_expr(arena, eid) {
+    #none -> acc0,
+    ex -> match ex {
+        #block(blk) -> scan_block_expr(arena, it, blk, cond, acc0),
+        #call(c) -> scan_call_expr(arena, it, c, cond, acc0),
+        #methodCall(mc) -> scan_method_parts(
+            arena,
+            it,
+            mc.receiver,
+            interner_resolve_or_empty(it, mc.method),
+            mc.args,
+            cond,
+            acc0,
+        ),
+        #mutMethodCall(mc) -> scan_method_parts(
+            arena,
+            it,
+            mc.receiver,
+            interner_resolve_or_empty(it, mc.method),
+            mc.args,
+            cond,
+            acc0,
+        ),
+        (#if(_) | #match(_) | #binary(_) | #else(_) | #loop(_) | #for(_)) -> step_expr_cf(
+            arena,
+            eid,
+            cond,
+            acc0,
+        ),
+        #unary(u) -> acc0 with { work = acc0.work.push(ExprWork(eid: u.operand, cond:)) },
+        (#array(elems) | #tuple(elems)) -> acc0 with { work = push_expr_list(acc0.work, elems, cond) },
+        #field(fl) -> acc0 with { work = acc0.work.push(ExprWork(eid: fl.receiver, cond:)) },
+        #safeField(fl) -> acc0 with { work = acc0.work.push(ExprWork(eid: fl.receiver, cond:)) },
+        #withFacet(wf) -> acc0 with { work = acc0.work.push(ExprWork(eid: wf.base, cond:)) },
+        #lambda(lm) -> acc0 with { work = acc0.work.push(ExprWork(eid: lm.body, cond: true)) },
+        _ -> acc0,
+    },
+};
+
+/// Scans a single top-level declaration [raw_did] into a [DirectFnBlocking] if it is a function.
+scan_decl_direct_blocking(
+    arena: AstArena,
+    it: StringInterner,
+    raw_did: DeclId,
+    global_nb_ports: [Str],
+) -> DirectFnBlocking | #none {
+    (did, marked_nb) = match arena_decl(arena, raw_did) {
+        #annotated(an) -> (an.decl, annots_has_nonblocking(it, an.annots)),
+        _ -> (raw_did, false),
+    };
+    match arena_decl(arena, did) {
+        #function(f) -> {
+            nm = interner_resolve_or_empty(it, f.name);
+            acc_init = ScanAcc(
+                work: [ExprWork(eid: f.body, cond: false)],
+                nb_ports: global_nb_ports,
+                state: #nonBlocking,
+                reason: "",
+                has_loop: false,
+                edges: [],
+            );
+            fin = loop {
+                initial .a = acc_init;
+                while a.work.len > 0;
+                cur = a.work[a.work.len - 1];
+                a_pop = a with { work = a.work.slice(0, a.work.len - 1) };
+                a' = step_expr_blocking(arena, it, cur.eid, cur.cond, a_pop);
+            }.a;
+            (d_start, d_end) = match arena_decl_span(arena, raw_did) {
+                #none -> (0, 0),
+                sp -> (sp.start.raw, sp.end.raw),
+            };
+            DirectFnBlocking(
+                name: nm,
+                decl_start: d_start,
+                decl_end: d_end,
+                marked_nonblocking: marked_nb,
+                has_unbounded_loop: fin.has_loop,
+                direct_state: fin.state,
+                direct_reason: fin.reason,
+                edges: fin.edges,
+            )
+        },
+        _ -> #none,
+    }
+}
+
+/// Collects module-level `@nonblocking` port binding names from [top_decls].
+collect_module_nb_ports(arena: AstArena, it: StringInterner, top_decls: [DeclId]) -> [Str] = loop i {
+    initial .nb: [Str] = [];
+    while i < top_decls.len;
+    raw_id = top_decls[i];
+    (did, has_nb_ann) = match arena_decl(arena, raw_id) {
+        #annotated(an) -> (an.decl, annots_has_nonblocking(it, an.annots)),
+        _ -> (raw_id, false),
+    };
+    match arena_decl(arena, did) {
+        #bind(b) -> {
+            if has_nb_ann || expr_declares_nonblocking_port(arena, b.value, it) {
+                nb' = loop j {
+                    initial .acc = nb;
+                    while j < b.targets.len;
+                    match b.targets[j] {
+                        #name(sym) -> {
+                            nm = interner_resolve_or_empty(it, sym);
+                            if nm != "" {
+                                acc' = acc.push(nm);
+                            };
+                        },
+                        #wild -> {},
+                    };
+                }.acc;
+            };
+        },
+        _ -> {},
+    };
+}.nb;
