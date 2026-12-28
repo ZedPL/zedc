@@ -1,9 +1,11 @@
 # `libzed` 3-Tier Distribution, Monotonic Timestamps, and `.zed_meta` Specification
 
-**Status:** Normative (v0.9.1+ release packaging & installer contract)
-**Helper:** `scripts/package_libzed_3tier.sh` (pure POSIX `sh`)
+**Status:** Normative (release packaging & installer contract)
+**Helper:** `scripts/package_libzed_3tier.sh` (pure POSIX `sh`) & `zed/selfhost/stage1_driver/lib_tier_resolver.zed`
+**Zero-Source LSP/MCP:** `zed/selfhost/stage1_driver/zabi_zed_meta_{types,codec,elf}.zed`, `zed/selfhost/lsp/lib_meta_provider.zed`, `zed/selfhost/bins/zedc_host/host_mcp_lib_meta.zed`
+**Split Architecture:** Tier-1 Platform Core ([`ZedPL/libzed`](https://github.com/ZedPL/libzed)) vs Tier-2 Domain Frameworks ([`ZedPL/libzed-framework`](https://github.com/ZedPL/libzed-framework)), verified `0` upward edges by `scripts/verify_libzed_framework_split.zed`
 **RTG Test Suite:** `scripts/tests/test_w225_05_libzed_3tier_packaging_rtg.sh`
-**Related Spec:** `docs/v091_features/COMPILER_ZABI_PACKAGING_AND_WASI.md`
+**Related Spec:** [`COMPILER_ZABI_PACKAGING_AND_WASI.md`](./COMPILER_ZABI_PACKAGING_AND_WASI.md)
 
 ---
 
@@ -73,7 +75,7 @@ Every staged `libzed` directory **MUST** contain a non-empty regular file `<libd
 ```ini
 schema_version=libzed.meta/v1
 package=libzed
-version=0.9.1
+version=<release-version>
 target=x86_64-linux
 tier1_src=src
 tier2_zir=zir
@@ -86,6 +88,8 @@ mtime_lib_epoch=1767225720
 mtime_meta_epoch=1767225720
 monotonic_invariant=src<zir<lib
 ```
+
+In addition to the tree-level `.zed_meta` manifest, compiled Zed-native dynamic libraries and `.zir` artifacts embed binary `.zed_meta` (`ZMET\x00\x01`) container sections (`.zed_meta` in ELF, `__ZED,__zed_meta` in Mach-O, `.zedmeta` in PE, `zed_meta` in Wasm; `zabi_zed_meta_{types,codec,elf}.zed`, `extract_zed_meta_docs.zed`) carrying full type signatures, taint labels, 3-state blocking lattice values, units/facets, `mustConsume`/`onAbort` refs, and docstrings — enabling zero-source LSP 3.17 hover/completions/signature help (`lib_meta_provider.zed`) and MCP introspection (`host_mcp_lib_meta.zed`: `lib_meta_inspect`, `lib_meta_complete`, `lib_meta_signature`, `lib_meta_definition`), while automatically enabling go-to-definition into `src/` when Tier 1 source is installed.
 
 Verification rules enforced by `package_libzed_3tier.sh verify`:
 1. `.zed_meta` exists, is a regular file (not a symlink), and is non-empty.
@@ -157,7 +161,7 @@ scripts/package_libzed_3tier.sh stage \
   --zir-dir /path/to/libzed/zir \
   --lib-file /path/to/build/libzed.so \
   --lib-subdir lib \
-  --version 0.9.1 \
+  --version <release-version> \
   --target x86_64-linux
 ```
 

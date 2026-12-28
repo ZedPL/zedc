@@ -3,7 +3,7 @@
 This document specifies Zed's surface grammar, `::` namespace/facet queries and symbol quoting (`sym::ref`), Option A packed primitive and Hurwitz arrays, word-granularity `@dense [T]` bit-packing, zero-copy `@borrowed` slice FFI, monomorphized user generics, `RC == 1` auto swap-out, explicit SIMD lowering, BiMaps/`KeyPath`/`#remap`, `Tensor` and Gauss-Kronrod quadrature, compile-time `mix` staging and hygienic `compile(...)`, `taint` + `@sanitizer`, and declarative CLI argument parsing across [`ZedPL/zedc`](https://github.com/ZedPL/zedc) and [`ZedPL/libzed`](https://github.com/ZedPL/libzed).
 
 - **Website & Docs:** <https://zedpl.org/>
-- **Wiki Quick-Start:** [Language Features](./Language-Features-v091.md)
+- **Wiki Quick-Start:** [Language Features](../wiki/Language-Features-v091.md)
 - **Related Guides:** [Concurrency, Blocking, and Reactive Systems](./CONCURRENCY_BLOCKING_AND_REACTIVE.md) | [Networking, Pure-Zed DNS, and `zedqlite`](./NET_PERSISTENCE_AND_ZEDQLITE.md)
 - **Normative Specs:** [`design/02-lexical-and-syntax/02-grammar-and-surface.md`](../../design/02-lexical-and-syntax/02-grammar-and-surface.md) | [`design/05-compilation-and-runtime/09-dense-bitpacked-word-abi.md`](../../design/05-compilation-and-runtime/09-dense-bitpacked-word-abi.md) | [`design/05-compilation-and-runtime/06-ffi-and-interoperability.md`](../../design/05-compilation-and-runtime/06-ffi-and-interoperability.md)
 
@@ -54,7 +54,7 @@ sum_positives(xs: [<b>int</b>]) -&gt; { total: <b>int</b>, kept: [<b>int</b>] } 
     }
 };</code></pre>
 
-Automated migration from legacy syntax is provided by `scripts/codemod_v091_grammar.py` and the LSP code actions in `zed/selfhost/lsp/quickfix.zed`.
+Automated migration from legacy syntax is provided by pure-Zed `zed/selfhost/tooling/codemod_v091_grammar.zed` (`bash scripts/lib_zed_repo_gate.sh run codemod`) and the LSP code actions in `zed/selfhost/lsp/quickfix.zed`.
 
 ---
 
@@ -207,18 +207,20 @@ render_item(line: <b>Utf8String</b> <b>with</b> <b>taint</b>(<b>#user</b>)) -&gt
 
 ---
 
-## 5. Declarative CLI Argument Parsing on `main(m: MainArgs)` & ISO 8601 Dates
+## 5. Declarative `@cli(...)` Annotations on `main(m: MainArgs)` & ISO 8601 Dates
 
-Executable programs enter at `main(m: MainArgs) -> int`, receiving arguments explicitly via `m.args: [Utf8String]` (`design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md` §6.4). All four standalone toolchain binaries (`zedc`, `zedc-cross`, `zedi`, `zedsh`) plus user applications use pure, deterministic (`PortCaps = []`) declarative CLI schema parsers (rather than a separate surface `@cli(...)` macro keyword in `zed/grammar/syntax.peg`):
+Executable programs enter at `main(m: MainArgs) -> int`, receiving arguments explicitly via `m.args: [Utf8String]` (`design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md` §6.4). Zed provides both compile-time validated `@cli(OptsStruct, ...)` annotations and pure (`PortCaps = []`) declarative CLI schema parsers:
 
-1. **Shared 4-Binary Declarative `@cli` Schema Engine (`zed/selfhost/bins/cli_main_schemas.zed`, `cli_main_parsers.zed`, `cli_shell_parsers.zed`):**
+1. **Compile-Time Declarative `@cli(OptsStruct, ...)` Annotations (`zed/selfhost/stage1_driver/static_cli_args.zed`, `static_cli_args_aux.zed`, `lower_cli_args.zed`, `zed/prelude/cli_args*.zed`):**
+   - Validates `@cli(OptsStruct, ...)` directives on `main` at compile time against the fields of `OptsStruct` (`short`, `long`, `desc`, `default`, `required`, `required_if`, typed scalar/enum/bool/list value kinds, and positional field binding), synthesizing `CliMainPlan` and deterministic `--help` text with zero runtime reflection.
+2. **Shared 4-Binary Declarative `@cli` Schema Engine (`zed/selfhost/bins/cli_main_schemas.zed`, `cli_main_parsers.zed`, `cli_shell_parsers.zed`):**
    - Powers `zedc`, `zedc-cross`, `zedi`, and `zedsh` with strict zero-leak tree-shaken option isolation (`zedc_host_cli_schema`, `zedc_cross_cli_schema`, `zedi_cli_schema`, `zedsh_cli_schema`; verified by `w215_02_bins_cli_args_migration_rtg_tests.zed`).
    - Supports `--long`, `--key=val`, `--key val`, short flags and **bundled short-flag stacking** (e.g., `-vd`, `-il`, `-cstn` clusters in `step_short`, plus attached value forms `-o=out` / `-oout`), `--` positional terminator, `stop_at_first_positional`, auto-rendered `--help` (`cli_render_schema_help`), and fail-closed usage exit code `2` (`#cliErr(2, msg)`).
-2. **Application CLI Builder (`zed/lib/cli/args.zed`) + Proleptic Gregorian ISO 8601 / RFC 3339 Dates (`zed/lib/time/iso8601_rfc3339.zed`):**
+3. **Application CLI Builder (`zed/lib/cli/args.zed`) + Proleptic Gregorian ISO 8601 / RFC 3339 Dates (`zed/lib/time/iso8601_rfc3339.zed`):**
    - Schema builders: `cli_spec_new`, `cli_add_flag`, `cli_add_option`, `cli_add_positional`, `cli_add_repeatable_positional`, `cli_parse`, `cli_render_help`.
    - Typed extractors (`cli_has_flag`, `cli_wants_help`, `cli_positionals`, `cli_get_str`, `cli_get_int`, `cli_get_f64`) with fail-closed `CliErr = #unknownFlag | #missingValue | #duplicateFlag | #invalidValue | #missingRequired | #unexpectedPositional`.
    - Pairs directly with zero-float calendar-validated ISO 8601 / RFC 3339 parsing (`parse_iso_date` -> `CivilDate | TimeErr`, `parse_rfc3339` -> `Rfc3339Timestamp | TimeErr`, `parse_iso_duration` -> `IsoDuration | TimeErr`, `format_iso_date`, `format_rfc3339`) and ranged `int[lo..=hi]` domain checks.
-3. **`libzed::sys::cli` (`src/sys/cli.zed` in `ZedPL/libzed`):**
+4. **`libzed::sys::cli` (`src/sys/cli.zed` in `ZedPL/libzed`):**
    - Declarative `CommandSpec` with `FlagSpec` (`#boolFlag | #valueFlag | #multiFlag`), subcommands, SymSpell typo suggestions (`CliError = #unknownFlag(flag:, suggestion:) | #missingValue(flag:) | #unexpectedValue(flag:) | #unknownCommand(cmd:, suggestion:)`), and `parse_cli` / `cli_has_flag` / `cli_get_value` / `cli_get_multi`.
 
 <pre><code>PortCaps = [];

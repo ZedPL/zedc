@@ -4,7 +4,7 @@ This document specifies Zed's colorless implicit-async execution model, 3-state 
 
 - **Website & Docs:** <https://zedpl.org/>
 - **Wiki Quick-Start:** [Concurrency and Blocking](../wiki/Concurrency-and-Blocking.md)
-- **Related Guides:** [Language & Syntax](./LANGUAGE_AND_SYNTAX_V091.md) | [Networking, Pure-Zed DNS, and `zedqlite`](./NET_PERSISTENCE_AND_ZEDQLITE.md)
+- **Related Guides:** [M:N Park-on-Block Scheduler Design](./MN_PARK_SCHEDULER_DESIGN.md) | [Language & Syntax](./LANGUAGE_AND_SYNTAX_V091.md) | [Networking, Pure-Zed DNS, and `zedqlite`](./NET_PERSISTENCE_AND_ZEDQLITE.md)
 - **Normative Specs:** [`design/03-core-calculus-and-semantics/06-ports-capabilities-and-units-part2.md`](../../design/03-core-calculus-and-semantics/06-ports-capabilities-and-units-part2.md) | [`design/03-core-calculus-and-semantics/07-event-loops-and-multiplexed-io.md`](../../design/03-core-calculus-and-semantics/07-event-loops-and-multiplexed-io.md) | [`design/03-core-calculus-and-semantics/05-streams-waves-and-dbsp.md`](../../design/03-core-calculus-and-semantics/05-streams-waves-and-dbsp.md) | [`design/05-compilation-and-runtime/05-runtime-and-parallelism.md`](../../design/05-compilation-and-runtime/05-runtime-and-parallelism.md)
 
 ## 1. Colorless Implicit Async & the 3-State Blocking Effect Lattice
@@ -27,9 +27,9 @@ flowchart LR
 4. **Non-blocking port policies:** `check_nonblocking_port_policy` verifies that any port used inside a `@nonblocking` function carries both `nonblocking` and a non-blocking overflow policy (`#full`, `#dropOldest`, or `#dropNewest` — never `#block`).
 5. **Transitive `f::blocking` & conditional reachability:** Blocking status propagates transitively across call edges (`f::blocking`); dead/unreachable branches are excluded from live-path checks, while any live conditional branch calling a `#blocking` operation lifts the enclosing function's join to `#blocking` (preserving sound fail-closed verification across conditional boundaries).
 
-### 1.2 LSP Hover, Inlay Indicators, & Real-Time Call-Graph Audits
+### 1.2 Interprocedural Propagation, Zero-Overhead Lowering, & LSP Indicators
 
-The pure-Zed LSP handlers (`zed/tooling/lsp_handlers/hover_inlay.zed`, `zed/selfhost/lsp/doc_comment_symbol_links.zed`, and `zed/selfhost/lsp/doc_links_resolve.zed`) expose resolved types, physical units/bounds, active facets (`clean`, `exact`, `ieee`, `approx`, `cryptosafe`), reactive hoisting strata (`static`, `init_once`, `loop_inv`, `wave`), and failure-propagation inlay hints in `O(log N)` span lookup time (`SpanFactIndex`, `HoverResponse`, `InlayBatch`), with byte-identical hover Markdown across source identifiers and intra-doc `[symbol]` links. In addition, `zed/tooling/agent_review/realtime_check.zed` audits real-time call graphs for `has_blocking_io`, `allocates_heap`, and `has_external_io` violations so blocking edges surface immediately in diagnostics and agent reviews.
+Interprocedural blocking propagation (`zed/selfhost/stage1_driver/static_blocking_prop.zed`, `static_blocking_prop_scan.zed`) computes the monotone fixpoint over `#nonBlocking < #mayBlock < #blocking` across all call trees (including mutual recursion), records concise witness chains (`fn A -> (conditional) fn B -> port read p`), rejects `@nonblocking` on any function reaching blocking ops or unbounded loops, and feeds directly into `zed/selfhost/stage1_driver/lower_park_yield.zed` (eliding `100%` of scheduler park checks and symbol imports on `#nonBlocking` functions) and LSP blocking badges (`zed/selfhost/bins/zedc_host/host_lsp_blocking.zed`). The pure-Zed LSP handlers (`zed/tooling/lsp_handlers/hover_inlay.zed`, `zed/selfhost/lsp/doc_comment_symbol_links.zed`, and `zed/selfhost/lsp/doc_links_resolve.zed`) also expose resolved types, physical units/bounds, active facets (`clean`, `exact`, `ieee`, `approx`, `cryptosafe`), reactive hoisting strata (`static`, `init_once`, `loop_inv`, `wave`), and failure-propagation inlay hints in `O(log N)` span lookup time (`SpanFactIndex`, `HoverResponse`, `InlayBatch`), while `zed/tooling/agent_review/realtime_check.zed` audits real-time call graphs for `has_blocking_io`, `allocates_heap`, and `has_external_io`.
 
 ---
 
@@ -37,15 +37,15 @@ The pure-Zed LSP handlers (`zed/tooling/lsp_handlers/hover_inlay.zed`, `zed/self
 
 ### 2.1 M:N Park-on-Block Carrier Reuse & OS Reactor Integration
 
-When a region or task waits on `#block` (an incoming/outgoing socket op, a full bounded buffer, or an empty stream), the runtime **never** pins a 1:1 OS thread per blocked task (`design/03-core-calculus-and-semantics/06-ports-capabilities-and-units-part2.md` §6.9, `design/03-core-calculus-and-semantics/07-event-loops-and-multiplexed-io.md`, `design/05-compilation-and-runtime/05-runtime-and-parallelism.md`):
+When a green task waits on `#block` (an incoming/outgoing socket op, a full bounded buffer, a timer, or an empty stream), the pure-RT scheduler (`zed/prelude/rt_exports_s1_gap/s1_gap_sched_park.zed`, `s1_gap_sched_reactor.zed`; see [`MN_PARK_SCHEDULER_DESIGN.md`](./MN_PARK_SCHEDULER_DESIGN.md)) **never** pins a 1:1 OS thread per blocked task (`design/03-core-calculus-and-semantics/06-ports-capabilities-and-units-part2.md` §6.9, `design/03-core-calculus-and-semantics/07-event-loops-and-multiplexed-io.md`, `design/05-compilation-and-runtime/05-runtime-and-parallelism.md`):
 
-- The blocked continuation parks threadlessly on a FIFO waiter list and arms/disarms readiness interest on the target OS reactor:
-  - **Linux:** `io_uring` / `epoll` (`EPOLLIN` disarmed under high-water backpressure)
+- Each green task carries a 128-byte descriptor (`RUNNABLE`, `RUNNING`, `PARKING`, `PARKED`, `CANCELLED`, `DONE`) with a lost-wakeup-free atomic unpark permit (`__rt_atomic_add_u64`), Chase-Lev work-stealing carrier deques (`1..16` carriers + overflow ring), intrusive zero-pinning wait queues for channels/locks, and a bounded blocking FFI offload queue (`s1_ffi_offload_submit`).
+- The parked continuation arms/disarms readiness interest on the target OS reactor:
+  - **Linux:** `io_uring` / `epoll` (`epoll_create1`/`epoll_ctl`/`epoll_wait` via raw `__rt_syscall6`; `EPOLLIN` disarmed under high-water backpressure)
   - **macOS:** `kqueue` (`EVFILT_READ` / `EVFILT_VNODE` / `EVFILT_PROC` / `EVFILT_SIGNAL`)
   - **Windows:** IOCP / Winsock2 `WSAPoll` (`os_net_windows.zed`)
   - **WASI:** `poll_oneoff` (`wasi_snapshot_preview1`) / `wasi:io/poll@0.2.0` (`os_net_wasi.zed`)
-- The OS carrier thread immediately returns to the **Heartbeat work-stealing scheduler** (`HeartbeatScheduler`) to execute ready tasks (`~100 us` heartbeat promotion; Blumofe-Leiserson `p * S_1` stack bound).
-- On single-core, `--no-threads`, `#wasm`, or `#mcu` targets, `S0` partial evaluation collapses the scheduler to cooperative single-thread `SerialScheduler` with **`0 B`** thread-pool overhead and non-atomic Perceus RC.
+- Every task completion and cancellation unconditionally drops its Perceus RC environment (`drop_task_env` -> `live_objects() == 0`). On single-core, `--no-threads`, `#wasm`, or `#mcu` targets, `S0` partial evaluation collapses the scheduler to cooperative single-thread `SerialScheduler` with **`0 B`** thread-pool overhead and non-atomic Perceus RC.
 
 ### 2.2 Work-Stealing `par` / `par_map`, Speculative `&&&`/`|||`, & Deterministic Wavefronts
 

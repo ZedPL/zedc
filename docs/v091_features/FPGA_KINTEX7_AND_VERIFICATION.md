@@ -1,6 +1,6 @@
-# Zed `v0.9.1` Direct Kintex-7 FPGA Backend and Verification Architecture
+# Zed Direct Kintex-7 FPGA Backend and Verification Architecture
 
-Zed `v0.9.1` (`ZedPL`) ships a direct pure-Zed hardware synthesis and bitstream backend targeting Xilinx Series-7 / Kintex-7 FPGAs (`libzed_be_kintex7`, `#osNoneBareMetal`), alongside a multi-layer verification stack spanning Valgrind Memcheck and strict Perceus slab auditing, unified bootstrapped concolic/RTG self-fuzzing, machine-checked Lean 4 `--trust=0` proofs, and a `933`-benchmark `1/2/4/8`-core bit-identical parity gate against C.
+Zed (`ZedPL`) ships a direct pure-Zed hardware synthesis and bitstream backend targeting Xilinx Series-7 / Kintex-7 FPGAs (`libzed_be_kintex7`, `#osNoneBareMetal`), alongside a 100% pure-Zed (`0` `.py` files) multi-layer verification stack spanning opt-in `--valgrind-slab` Memcheck and strict Perceus slab auditing, unified bootstrapped concolic/RTG self-fuzzing, machine-checked Lean 4 `--trust=0` proofs, and a `933`-benchmark `1/2/4/8`-core bit-identical parity gate against C.
 
 - **Compiler Repository:** <https://github.com/ZedPL/zedc>
 - **Benchmarks Repository:** <https://github.com/ZedPL/zed-benchmarks>
@@ -32,22 +32,20 @@ Because Zed tracks exact integer intervals (`int[lo..=hi]`), congruences, and fi
 - **Width-Aware `DSP48E1` vs Fabric Selection (`kintex7_dsp48e1_select.zed`):** Lowers narrow exact products directly to `LUT6`/`CARRY4` fabric and wide multipliers, pre-adders, MACs, and systolic FIR chains to pipelined `DSP48E1` slices with `PCOUT->PCIN` cascading.
 - **Memory Hierarchy Techmapping (`kintex7_bram36_srl_map.zed`):** Maps bounded arrays and tensors to `FDRE` flip-flop banks, `SRLC32E` shift registers, `RAM32X1S`/`RAM64M` distributed LUTRAM, `RAMB18E1`, or `RAMB36E1` true/simple dual-port BRAMs based on depth, width, port schedule, and reset mode.
 
-```zed
-PortCaps = [];
+<pre><code>PortCaps = [];
 
-/// 3-bit saturating phase accumulator (synthesizes to 1 CARRY4, zero 32-bit padding).
-step_phase_3bit(phase: int[0..=7], inc: int[0..=3]) -> int[0..=7] {
+<i>/// 3-bit saturating phase accumulator (synthesizes to 1 CARRY4, zero 32-bit padding).</i>
+step_phase_3bit(phase: <b>int</b>[0..=7], inc: <b>int</b>[0..=3]) -&gt; <b>int</b>[0..=7] {
     sum = phase + inc;
-    if sum > 7 { 7 } else { sum }
+    <b>if</b> sum &gt; 7 { 7 } <b>else</b> { sum }
 }
 
-/// 8-bit dot-product accumulator using exact byte widths for DSP48E1/CARRY4 mapping.
-mac_u8(acc: int[0..=65535], a: int[0..=255], b: int[0..=255]) -> int[0..=65535] {
+<i>/// 8-bit dot-product accumulator using exact byte widths for DSP48E1/CARRY4 mapping.</i>
+mac_u8(acc: <b>int</b>[0..=65535], a: <b>int</b>[0..=255], b: <b>int</b>[0..=255]) -&gt; <b>int</b>[0..=65535] {
     prod = a * b;
     next = acc + prod;
-    if next > 65535 { 65535 } else { next }
-}
-```
+    <b>if</b> next &gt; 65535 { 65535 } <b>else</b> { next }
+}</code></pre>
 
 ### EXDC `LUT6` Optimization, Bounded Incremental CDCL SAT, and Miter FEC
 
@@ -70,53 +68,51 @@ zedc-cross build --target=kintex7 --part=xc7k70t --emit=fasm design.zed -o desig
 zedc-cross build --target=kintex7 --part=xc7k70t --emit=sv design.zed -o design.sv
 ```
 
-## 2. Valgrind Memcheck and Strict Pure-Zed Slab Verification
+## 2. Opt-In `--valgrind-slab` Memcheck and Strict Pure-Zed Slab Verification
 
-Zed's pure-Zed slab runtime (`zed/prelude/rt_exports_s1_abi/s1_abi_slab_rc.zed`, `s1_abi_slab_pool.zed`, `zed/prelude/rt_core/rt_slab_alloc.zed`, `rt_perceus_slab34.zed`) maintains **zero Valgrind symbols, zero Valgrind client-request NOPs, and zero instrumentation overhead in default production builds** (audited as `0 NEEDED`, `0 PT_INTERP`, `0` libc symbols via `ld.lld -static -nostdlib`).
-
-*(Note on compile-time instrumentation flags: an opt-in `--valgrind-slab` compile-time Valgrind client-request switch is not yet wired into `zed/selfhost/bins/zedc_host/host_build_opts.zed` on `HEAD`; `v0.9.1` performs 4-way slab hazard detection via the combination of pure-Zed strict slab poisoning and Valgrind Memcheck harnesses below.)*
+Zed's pure-Zed slab runtime (`zed/prelude/rt_exports_s1_abi/s1_abi_slab_rc.zed`, `s1_abi_slab_pool.zed`, `s1_abi_slab_hooks.zed`, `zed/prelude/rt_core/rt_slab_alloc.zed`, `rt_perceus_slab34.zed`) maintains **zero Valgrind symbols, zero Valgrind client-request NOPs, and zero instrumentation overhead in default production builds** (audited as `0 NEEDED`, `0 PT_INTERP`, `0` libc symbols via `ld.lld -static -nostdlib`). Opting into **`--valgrind-slab`** builds `libzed_rt_pure_valgrind.a` using `s1_vg_slab_enabled.zed` + pure-Zed ELF64 emitter `s1_vg_client_req_elf.zed` (`688 B` `z20a_vg_client_req.o`), adding 16-byte leading/trailing `NOACCESS` redzones and Memcheck client requests (`MALLOCLIKE_BLOCK`, `FREELIKE_BLOCK`, `MAKE_MEM_NOACCESS`/`UNDEFINED`/`DEFINED`) verified across all 5 negative controls and `2,342/2,342` live zero-leak runs (`SYS_madvise` tail probes + lazy tail-ext slab cleanup).
 
 ### Four-Way Slab Safety Coverage
 
-| Hazard Class | Pure-Zed Strict Runtime (`ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`) | Valgrind Memcheck Gate (`--error-exitcode=99`) |
+| Hazard Class | Pure-Zed Strict Runtime (`ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`) | Opt-In `--valgrind-slab` Memcheck Gate (`--error-exitcode=99`) |
 | --- | --- | --- |
-| **Memory Leaks** | `s1_verify_live_zero` checks `g_s1_live_objects == 0` at exit (traps with `rc=86` on any leaked RC object). | `--leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=definite,indirect,possible`. |
-| **Use-After-Free (UAF)** | Generation-checked slot handles trap `#useAfterFree` / `#danglingHandle` (`rt_perceus_slab34.zed`, `rc=87`). | Tracks unmapped/freed anonymous regions and invalid syscall buffers (`--track-origins=yes`). |
-| **Out-of-Bounds (OOB)** | Bounds-checked payload word access traps `#outOfBounds` (`rt_slab_alloc.zed`, `rt_perceus_slab34.zed`). | Detects invalid reads/writes across mapped slab page boundaries. |
-| **Recycled Uninitialized Memory** | Full-slot `0xDDDD_DDDD` (`rt_slab_alloc.zed`) and `0x5DDD_DDDD_DDDD_DDDD` (`rt_perceus_slab34.zed`) poison checks trap `#poisonMismatch` before reuse. | `--track-origins=yes` flags conditional jumps or syscalls depending on uninitialized bytes. |
+| **Memory Leaks** | `s1_verify_live_zero` checks `g_s1_live_objects == 0` at exit (traps with `rc=86` on any leaked RC object). | `--leak-check=full --show-leak-kinds=all --errors-for-leak-kinds=definite,indirect,possible` via `MALLOCLIKE_BLOCK`/`FREELIKE_BLOCK`. |
+| **Use-After-Free (UAF)** | Generation-checked slot handles trap `#useAfterFree` / `#danglingHandle` (`rt_perceus_slab34.zed`, `rc=87`). | `FREELIKE_BLOCK` + `MAKE_MEM_NOACCESS` traps recycled/freed slot reads immediately (`--track-origins=yes`). |
+| **Out-of-Bounds (OOB)** | Bounds-checked payload word access traps `#outOfBounds` (`rt_slab_alloc.zed`, `rt_perceus_slab34.zed`). | Leading & trailing 16-byte `NOACCESS` redzones trap OOB reads/writes immediately. |
+| **Recycled Uninitialized Memory** | Full-slot `0xDDDD_DDDD` (`rt_slab_alloc.zed`) and `0x5DDD_DDDD_DDDD_DDDD` (`rt_perceus_slab34.zed`) poison checks trap `#poisonMismatch` before reuse. | `MAKE_MEM_UNDEFINED` + `--track-origins=yes` flags uninitialized recycled-slot reads. |
 
-### Running the Valgrind Verification Gates
+### Running the Pure-Zed Valgrind Verification Gates
 
 ```bash
+# Build opt-in --valgrind-slab pure-RT archive (libzed_rt_pure_valgrind.a)
+bash scripts/lib_zed_repo_gate.sh run rt-link-helper -- build-rt --valgrind-slab --compiler /path/to/zedc --out-dir ./vg_rt
+
 # 20+ complex benchmarks + 5-level nested CoW stress + fail-closed negative control (rc=99)
-python3 scripts/run_v091_valgrind_benchmarks_gate.py
+bash scripts/lib_zed_repo_gate.sh run valgrind-gate
 
-# Zero-C-Shim zedc compiler self-check, emit-obj, and Gen-2 execution under Valgrind
-python3 scripts/test_63l_zero_c_shim_zedc_valgrind_e2e.py
-
-# Pure-RT slab pool, json_dom perf, and 4-thread pthread concurrent slab torture under Valgrind
-python3 scripts/test_63i_pure_rt_slab_pool_json_dom_perf.py
+# Zero-C-Shim cutover gate with --valgrind-slab
+bash scripts/lib_zed_repo_gate.sh run stage-z20d -- --valgrind-slab --compiler /path/to/zedc
 ```
 
 ## 3. Unified Bootstrapped Concolic and RTG Self-Fuzzer
 
-Zed's self-fuzzing harness (`scripts/run_bootstrapped_self_fuzz.sh` and `scripts/run_colab_self_fuzz.py`) runs entirely on the bootstrapped pure-Zed compiler across multiple cores with deterministic seeds, coverage bitmaps (`zed/tooling/self_fuzz/fuzz_cov_bitmap.zed`), 4-way differential oracles (`fuzz_diff_oracle_4way.zed`, `zed/tooling/self_fuzz_v2/cross_isa_diff_oracle.zed`), crash deduplication (`fuzz_crash_dedup_triage.zed`), and bounded AST `ddmin` reproducer minimization (`shrink_ast_ddmin.zed`, `ddmin_shrinker_v2.zed`).
+Zed's self-fuzzing harness (`scripts/run_bootstrapped_self_fuzz.sh` and pure-Zed `bash scripts/lib_zed_repo_gate.sh run colab-fuzz`) runs entirely on the bootstrapped pure-Zed compiler across multiple cores with deterministic seeds, coverage bitmaps (`zed/tooling/self_fuzz/fuzz_cov_bitmap.zed`), 4-way differential oracles (`fuzz_diff_oracle_4way.zed`, `zed/tooling/self_fuzz_v2/cross_isa_diff_oracle.zed`), crash deduplication (`fuzz_crash_dedup_triage.zed`), and bounded AST `ddmin` reproducer minimization (`shrink_ast_ddmin.zed`, `ddmin_shrinker_v2.zed`).
 
-It combines deterministic harnesses in `zed/tooling/self_fuzz/`, `zed/tooling/self_fuzz_v2/`, and `libzed/src/fuzz_smt/tests/` with **16 pure-Zed generators** covering:
+It combines deterministic harnesses in `zed/tooling/self_fuzz/`, `zed/tooling/self_fuzz_v2/`, and `libzed-framework/src/fuzz_smt/tests/` with **16 pure-Zed generators** covering:
 
-- Integer bounds, BigInt, `Map`/`Set`/ADT/`@dense`, IEEE-754 `f64` edge cases, and `v0.9.1` surface grammar (`gen_int_bounds_s76.zed`, `gen_bigint_map_set_adt_dense.zed`, `gen_f64_ieee754_edge.zed`, `gen_v091_grammar_edge.zed`, `gen_loop_dot_fields_v091.zed`).
+- Integer bounds, BigInt, `Map`/`Set`/ADT/`@dense`, IEEE-754 `f64` edge cases, and canonical dot-assign surface grammar (`gen_int_bounds_s76.zed`, `gen_bigint_map_set_adt_dense.zed`, `gen_f64_ieee754_edge.zed`, `gen_v091_grammar_edge.zed`, `gen_loop_dot_fields_v091.zed`).
 - Perceus RC/SROA, closures, algebraic partial evaluation, async effect rows, `@cryptosafe`, and ECS 4-pillars (`gen_perceus_rc_sroa.zed`, `gen_closure_capture_rc.zed`, `gen_algebraic_pe_mix.zed`, `gen_async_effect_rows.zed`, `gen_cryptosafe_s80.zed`, `fuzz_ecs_4_pillars_gen.zed`).
 - Backend-specific fuzzing: Kintex-7 bit-widths (`gen_fpga_kintex7_widths.zed`), Wasm32 linear memory (`wasm_linear_mem_fuzzer.zed`), and `ZABI v1` boundaries (`zabi_boundary_fuzzer.zed`).
 
 ```bash
-# Run multi-core bootstrapped self-fuzzing locally (zero C shims by default)
+# Run multi-core bootstrapped self-fuzzing locally (zero C shims, zero Python)
 ZEDC_BIN=/path/to/zedc bash scripts/run_bootstrapped_self_fuzz.sh \
   --jobs 4 --iters 200 --seed 1337 --zero-c-shim
 ```
 
 ## 4. `933`-Benchmark `1/2/4/8`-Core Bit-Identical Parity Gate vs C
 
-The pre-`v0.9.1` release gate (`scripts/run_v091_full_933_benchmarks_1248_gate.py`) validates every C-vs-Zed benchmark across both repositories:
+The pure-Zed release gate (`bash scripts/lib_zed_repo_gate.sh run bench-933`, `zed/selfhost/tooling/run_c_vs_zed_1248_parity.zed`) validates every C-vs-Zed benchmark across both repositories:
 
 - **`798` benchmark pairs** in `zedc/benchmarks/`
 - **`135` benchmarks** in `zed-benchmarks/benchmarks/` (`134` core benchmarks plus `zedqlite_vs_sqlite`)
@@ -135,8 +131,8 @@ The pre-`v0.9.1` release gate (`scripts/run_v091_full_933_benchmarks_1248_gate.p
 5. **Performance Telemetry:** Computes exact median and geometric-mean `Zed/C` runtime ratios at `1`, `2`, `4`, and `8` cores, emitting machine-readable JSON (`--out-json`) and Markdown (`--out-md`) reports.
 
 ```bash
-# Run the full 933-benchmark 1/2/4/8-core bit-identical C parity gate
-python3 scripts/run_v091_full_933_benchmarks_1248_gate.py \
+# Run the full 933-benchmark 1/2/4/8-core bit-identical C parity gate (pure Zed)
+bash scripts/lib_zed_repo_gate.sh run bench-933 -- \
   --compiler /path/to/zedc \
   --cores 1,2,4,8 \
   --runs 3 \

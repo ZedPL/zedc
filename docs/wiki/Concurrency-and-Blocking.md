@@ -1,21 +1,23 @@
 # Concurrency and Blocking
 
-Quick-start wiki reference for Zed's colorless implicit-async blocking lattice, M:N park-on-block work-stealing scheduler + OS reactors, built-in `spawn` tasks, stateful actors, and MPMC channels, deterministic `par` / `par_map`, multiplexed `EventLoop` / `LoopGroup`, reactive waves, DBSP `Stream(T)`, and CALM `LVar` lattices. For full lattice definitions, invariants, and source citations, see [`CONCURRENCY_BLOCKING_AND_REACTIVE.md`](../v091_features/CONCURRENCY_BLOCKING_AND_REACTIVE.md).
+Quick-start wiki reference for Zed's colorless implicit-async 3-state blocking lattice, M:N park-on-block work-stealing scheduler + OS reactors, built-in `spawn` tasks, stateful actors, and MPMC channels, deterministic `par` / `par_map`, multiplexed `EventLoop` / `LoopGroup`, reactive waves, DBSP `Stream(T)`, and CALM `LVar` lattices. For full lattice definitions, scheduler state machines, and source citations, see [`CONCURRENCY_BLOCKING_AND_REACTIVE.md`](../v091_features/CONCURRENCY_BLOCKING_AND_REACTIVE.md) and [`MN_PARK_SCHEDULER_DESIGN.md`](../v091_features/MN_PARK_SCHEDULER_DESIGN.md).
 
 - **Related Wiki Pages:** [Language Features](./Language-Features-v091.md) | [Networking and Persistence](./Networking-and-Persistence.md)
-- **Ecosystem:** <https://zedpl.org/> | [`ZedPL/zedc`](https://github.com/ZedPL/zedc) | [`ZedPL/libzed`](https://github.com/ZedPL/libzed)
+- **Ecosystem:** <https://zedpl.org/> | [`ZedPL/zedc`](https://github.com/ZedPL/zedc) | [`ZedPL/libzed`](https://github.com/ZedPL/libzed) | [`ZedPL/libzed-framework`](https://github.com/ZedPL/libzed-framework)
 
-## 1. Zero Function Coloring, `@nonblocking`, & M:N Park-on-Block
+## 1. Zero Function Coloring, 3-State Blocking Lattice, & M:N Park-on-Block
 
-Zed has **no `async`/`await` keywords** and **no `@blocking` keyword**. Port operations default to blocking and park their continuation threadlessly on `#block` over OS readiness reactors (`io_uring`/`epoll` on Linux, `kqueue` on macOS, IOCP/`WSAPoll` on Windows, `poll_oneoff` on WASI), immediately returning the OS carrier thread to the Heartbeat work-stealing scheduler (M:N park-on-block carrier reuse). Blocking capability is tracked via the 3-state monotone lattice in `zed/selfhost/check/order_facet/nonblocking.zed` and surfaced via LSP hover/inlay hints (`hover_inlay.zed`) and real-time call-graph checks (`realtime_check.zed`):
+Zed has **no `async`/`await` keywords** and **no `@blocking` keyword**. Port operations default to blocking and park their continuation threadlessly on `#block` in the pure-RT M:N work-stealing scheduler (`zed/prelude/rt_exports_s1_gap/s1_gap_sched_park.zed`, `s1_gap_sched_reactor.zed`: Chase-Lev carrier deques, lost-wakeup-free atomic permits, blocking FFI offload, and OS readiness reactors for `io_uring`/`epoll`, `kqueue`, IOCP/`WSAPoll`, and WASI `poll_oneoff`), immediately freeing the OS carrier slot for runnable tasks.
 
-| Lattice State | Meaning |
-| --- | --- |
-| `#nonblocking` | Statically verified `O(1)` never-blocking along every live path (including implicit `with release(f)` handlers). |
-| `#assumedNonblocking(fn, span)` | Reaches an `@foreign` function annotated `@nonblocking` / `@stateless` (flagged under `--strict`). |
-| `#blocking(reason, span)` | Reaches a port op (`#blockingPortOp`), unannotated FFI (`#unannotatedForeign`), blocking release, or blocking callee. |
+Static blocking propagation computes a monotone interprocedural fixpoint (`zed/selfhost/stage1_driver/static_blocking_prop.zed` + `zed/selfhost/check/order_facet/nonblocking.zed`), surfaces badges in LSP hover/inlay hints (`host_lsp_blocking.zed`, `hover_inlay.zed`), and drives zero-overhead lowering (`zed/selfhost/stage1_driver/lower_park_yield.zed`):
 
-Annotate fast `O(1)` paths with `@nonblocking` (or `@stateless`) to guarantee they never call blocking ports or FFI; violations report the exact live call chain.
+| Interprocedural Lattice State | FFI / Port Trust Grade | Lowering & Runtime Overhead |
+| --- | --- | --- |
+| `#nonBlocking` | `#nonblocking` (`O(1)` never-blocking on all live paths, including `with release(f)`) | **Elided (`0` park checks, `0` scheduler symbols)** |
+| `#mayBlock` | `#assumedNonblocking(fn, span)` or conditional blocking call edge (`fn A -> (conditional) fn B`) | Emits park check on `#portIo` / `#channelWait` / `#lockWait` / `#timerWait` / `#ffiOffload`; rejected under `@nonblocking` / `--strict` |
+| `#blocking` | `#blocking(reason, span)` (unconditional port op, unannotated FFI, blocking release, or blocking callee) | Parks green task threadlessly (`s1_sched_park_*`) and reuses OS carrier slot |
+
+Annotate fast `O(1)` paths with `@nonblocking` (or `@stateless`) to guarantee they never call blocking ports, unbounded loops, or unverified FFI; violations report the exact live witness chain (`fn A -> (conditional) fn B -> port read p`).
 
 ## 2. Picking the Right Concurrency Tool
 
@@ -30,7 +32,7 @@ flowchart TD
 
 - **Pure data parallelism:** Use `par [e0, e1, ...]` / `par_map(xs, f)` or `libzed::sys::parallel` (`choose_fork_mode`, `partition_chunks`). Results gather in ascending slot order with zero data races and `live_objects() == 0`.
 - **Actors, tasks, & MPMC channels:** Use built-in `chanBounded(cap)` / `chanUnbounded()`, `send`/`recv`/`tryRecv`/`chanClose`/`chanDrop`, `spawn(() -> ...)`/`taskJoin`/`taskDrop`, and `actorSpawn`/`actorSend`/`actorStep`/`actorDrain`/`actorState`/`actorStop` (`s1_gap_actor_chan.zed` — ticket-locked MPMC rings with static Perceus RC handoff and `0` leaks).
-- **Lock-free state & structured lifetimes (no STM `atomic` / `with lock` / `with scope`):** Immutable values + `SyncRefHandle` (lock-free snapshots, pure CAS `update_pure`, single-exec `update_effect`) + `CancelGroup`/`CancelToken` + linear `mustConsume`/`onAbort` eliminate data races without mutable locks or STM side-effect rollbacks.
+- **Lock-free state & structured lifetimes:** Immutable values + `SyncRefHandle` (lock-free snapshots, pure CAS `update_pure`, single-exec `update_effect`) + `CancelGroup`/`CancelToken` + linear `mustConsume`/`onAbort` (`static_must_consume*.zed`, `lower_must_consume.zed`) eliminate data races and leaked resources across normal or abnormal exits.
 - **I/O multiplexing:** Attach sockets, timers, processes, and streams to `EventLoop` with explicit `WaitMode` (`#registered(#level | #edge)`, `#poll(interval:)`, or `#blocking(workers:)`). Bounded queues apply threadless OS backpressure, and `LoopGroup` rejects channel deadlock cycles statically (`E_EVENT_LOOP_CHANNEL_DEADLOCK_CYCLE`).
 - **Reactive waves, DBSP streams, & CALM lattices:** Glitch-free topological dirty-cone wave updates (`reactive_dag.zed`), DBSP `Stream(T)` signed Z-sets (`ZBatch<K, V>`), and `calm_lattices.zed` (`MaxIntLattice`, `MinIntLattice`, `BoolOrLattice`, `SetUnionLattice`, `MapUnionLattice`, `LVar`, `QuorumState`).
 

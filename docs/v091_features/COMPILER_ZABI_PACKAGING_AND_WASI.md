@@ -8,9 +8,9 @@ Zed (`ZedPL`) ships a 100% pure-Zed, Zero-C-Shim self-hosting toolchain across *
 - **Benchmarks:** <https://github.com/ZedPL/zed-benchmarks>
 - **Related Docs:** [`docs/BOOTSTRAPPING.md`](../BOOTSTRAPPING.md) · [`docs/CLI_REFERENCE.md`](../CLI_REFERENCE.md) · [`docs/wiki/Architecture-and-Packaging.md`](../wiki/Architecture-and-Packaging.md) · [`docs/wiki/Verification-and-Fuzzing.md`](../wiki/Verification-and-Fuzzing.md)
 
-## 1. Zero-C-Shim Self-Hosting Bootstrap (`BOOT v27`)
+## 1. Zero-C-Shim Self-Hosting Bootstrap (`BOOT v27`) & Zero-Python Tooling
 
-The `BOOT v27` pipeline (`scripts/run_boot_v27_zero_c_shim_release_pipeline.py`) orchestrates a 6-stage pure-Zed self-hosting build and release verification with **zero legacy C shims**, **zero `cc`**, and **zero `libc`**. Every linked executable is produced via `ld.lld -static -nostdlib` (with `--wrap=__rt_sys_mmap` / `--wrap=__rt_sys_munmap`) against the pure-Zed static runtime archive (`libzed_rt_pure.a` / `libzed_rt_pure_full.a`) and CRT-free entry object (`zed_start.o` / `z20a_start.o`).
+The `BOOT v27` pipeline (`bash scripts/lib_zed_repo_gate.sh run boot-v27`, `zed/selfhost/tooling/verify_boot_fixpoint.zed`) orchestrates a 6-stage pure-Zed self-hosting build and release verification with **zero Python (`0` `.py` files, gated by `zed/selfhost/tooling/check_zero_python.zed`)**, **zero legacy C shims**, **zero `cc`**, and **zero `libc`**. Every linked executable is produced via `ld.lld -static -nostdlib` (with `--wrap=__rt_sys_mmap` / `--wrap=__rt_sys_munmap`) against the pure-Zed static runtime archive (`libzed_rt_pure.a` / `libzed_rt_pure_full.a`) and CRT-free entry object (`zed_start.o` / `z20a_start.o`).
 
 ```mermaid
 flowchart LR
@@ -27,7 +27,7 @@ flowchart LR
 
 | Stage | Primary Entrypoint / Script | Key Verification Invariants |
 | --- | --- | --- |
-| Stage 1 | `scripts/stage_z20d_zero_c_shim_cutover_gate.py` | Asserts zero legacy C shim files on disk; builds `libzed_rt_pure_full.a` and CRT-free `z20a_start.o`; records baseline `readelf -r` Perceus RC/box relocation counts. |
+| Stage 1 | `bash scripts/lib_zed_repo_gate.sh run stage-z20d` | Asserts zero legacy C shim files on disk; builds `libzed_rt_pure_full.a` and CRT-free `z20a_start.o`; records baseline `readelf -r` Perceus RC/box relocation counts. |
 | Stage 2 | `zed/selfhost/stage1_driver/main.zed` | Emits `s2.o`, links `s2` with `ld.lld -static -nostdlib`, audits `0 NEEDED`, `0 PT_INTERP`, `0` libc/C-shim symbols, and runs `s2 --version` with `0` leaks. |
 | Stage 3 | `s2` rebuilding `libzed_rt_pure_full_v27.a` | Recompiles the pure-Zed runtime and `z20a_start_v27.o` using `s2`, measures the `readelf -r` relocation delta vs `stage0`, and emits `s3.o` + `s3`. |
 | Stage 4 | `s3` emitting `s4.o` + `s4` | Asserts byte-identical fixpoint `sha256(s3.o) == sha256(s4.o)` and `sha256(s3) == sha256(s4)` under `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`. |
@@ -51,10 +51,10 @@ All runtime primitives live in pure-Zed modules under `zed/prelude/`:
 Because Zed's pure-RT slab allocator manages custom anonymous page pools (`4 KiB..256 KiB`) without `libc` `malloc`, opt-in **`--valgrind-slab`** wires native Valgrind Memcheck slab client-request hooks while keeping default production builds completely uninstrumented:
 
 - **Default builds (`libzed_rt_pure_full.a` — strictly `0%` overhead):** Import `zed/prelude/rt_exports_s1_abi/s1_abi_slab_hooks.zed` where `SLAB_HOOKS_ENABLED = 0` and `SLAB_HOOK_RZ_BYTES = 0` (`0` foreign symbols, `0` Valgrind magic-NOP bytes, `0` `z20a_vg_client_req.o` object, `0` hook relocations in `z13_slab_rc.o`). Constant folding and DCE erase 100% of hook branches and redzones.
-- **Opt-in `--valgrind-slab` builds (`libzed_rt_pure_valgrind.a`):** Passed via `scripts/pure_zed_rt_link_helper.py build-rt --valgrind-slab` or `scripts/stage_z20d_zero_c_shim_cutover_gate.py --valgrind-slab`. Substitutes `zed/prelude/rt_exports_s1_abi/s1_vg_slab_enabled.zed` (`SLAB_HOOKS_ENABLED = 1`, `SLAB_HOOK_RZ_BYTES = 16`) and links the pure-Zed ELF64 emitter `zed/prelude/rt_exports_s1_abi/s1_vg_client_req_elf.zed` (`z20a_vg_client_req.o`, `688 B`, exporting `__rt_vg_client_req` and `__rt_vg_req5` with zero `cc`/`as`):
+- **Opt-in `--valgrind-slab` builds (`libzed_rt_pure_valgrind.a`):** Passed via `bash scripts/lib_zed_repo_gate.sh run rt-link-helper -- build-rt --valgrind-slab` or `bash scripts/lib_zed_repo_gate.sh run stage-z20d -- --valgrind-slab`. Substitutes `zed/prelude/rt_exports_s1_abi/s1_vg_slab_enabled.zed` (`SLAB_HOOKS_ENABLED = 1`, `SLAB_HOOK_RZ_BYTES = 16`) and links the pure-Zed ELF64 emitter `zed/prelude/rt_exports_s1_abi/s1_vg_client_req_elf.zed` (`z20a_vg_client_req.o`, `688 B`, exporting `__rt_vg_client_req` and `__rt_vg_req5` with zero `cc`/`as`):
   - Emits Linux x86-64 Valgrind client requests: `VG_USERREQ__MALLOCLIKE_BLOCK` (`0x1301`), `VG_USERREQ__FREELIKE_BLOCK` (`0x1302`), `MAKE_MEM_NOACCESS` (`0x4d430000`), `MAKE_MEM_UNDEFINED` (`0x4d430001`), and `MAKE_MEM_DEFINED` (`0x4d430002`).
   - Wraps small-slab payloads (`64 + (16 << cls)` stride) in **16-byte leading and trailing `NOACCESS` redzones**, tags large-slab allocations with `VG_LARGE_MAGIC` (`0x5647534C41423636`), and marks pooled freelist pages `NOACCESS` / `UNDEFINED`.
-  - Audited by 5-way controls in `scripts/test_66k_valgrind_slab_client_req_neg_controls.py`: Control 0 (zero VG bytes/symbols in default build), Control 1 (small-slab leak caught with `rc=99` even without `ZED_S1_VERIFY_LIVE_ZERO`), Control 2 (use-after-free `Invalid read` `rc=99`), Control 3 (leading & trailing 16 B redzone OOB `Invalid write` `rc=99`), and Control 4 (recycled-slot uninitialized read `rc=99`).
+  - Audited by 5-way controls (`zed/tests/v091_vg_slab_fuzz/`, `bash scripts/lib_zed_repo_gate.sh run valgrind-gate`): Control 0 (zero VG bytes/symbols in default build), Control 1 (small-slab leak caught with `rc=99` even without `ZED_S1_VERIFY_LIVE_ZERO`), Control 2 (use-after-free `Invalid read` `rc=99`), Control 3 (leading & trailing 16 B redzone OOB `Invalid write` `rc=99`), and Control 4 (recycled-slot uninitialized read `rc=99`), plus `2,342/2,342` live zero-leak runs (`SYS_madvise` tail probes + lazy tail-ext slab cleanup).
 
 ---
 
@@ -189,7 +189,7 @@ stateDiagram-v2
 - **2-page table (`s1_zabi_user_dl_table_new` / `s1_zabi_user_dl_table_destroy`):** Page 0 holds slot metadata & counters (`ZUDL_MAX_SLOTS = 64`), Page 1 holds the 8-byte-aligned `.zed_got` slots (`s1_zabi_user_dl_got_slot_addr`).
 - **Platform-safe dispatch (`s1_zabi_user_dl_select_strategy`, `s1_zabi_user_dl_page_size`, `s1_zabi_user_dl_prot_wx_safe`):** Selects GOT + hardware `s1_mprotect_ro` RELRO (`strategy = 1`) on macOS ARM64 (`16 KiB` pages), macOS x64, Windows, and hardened Linux, or optional Linux W^X `PROT_RW -> PROT_RX` CET `endbr64` direct jump trampolines (`s1_zabi_user_dl_patch_trampoline` + `s1_zabi_user_dl_seal_trampoline_rx`, never `PROT_RWX`).
 - **Zero-vtable direct dispatch (`s1_zabi_user_dl_dispatch0/1/2`):** Dispatches directly through `.zed_got` or sealed `PROT_RX` trampolines after ABI hash validation; x86-64 (`FF 15 <disp32>` + `endbr64`), ARM64 (`ADRP`/`LDR`/`BLR` + `BTI c`), and RISC-V 64 (`AUIPC`/`LD`/`JALR`) call-site thunks live in `zed/lib/dynlib/zabi_callsite_thunk_{x64,arm64,rv64}.zed`.
-- **Live Zed-to-Zed `.so` Perceus RC E2E (`scripts/test_w213_07_user_zabi_dylib_e2e.py`):** Compiles user `.zed` modules with `zedc emit-obj` + `ld.lld -shared -nostdlib -z relro -z now` (zero C compilers, `0 NEEDED`, `PT_GNU_RELRO`, non-exec `PT_GNU_STACK`, 128 B `__zed_zabi_v1_manifest`) and passes owned & borrowed `Utf8String`, `[int]`, `[Utf8String]`, and `Map(Utf8String, int)` across the `.so` boundary with CoW aliasing and `0` leaks under `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1` and Valgrind Memcheck.
+- **Live Zed-to-Zed `.so` Perceus RC E2E (`bash scripts/lib_zed_repo_gate.sh run user-zabi-dylib`):** Compiles user `.zed` modules with `zedc emit-obj` + `ld.lld -shared -nostdlib -z relro -z now` (zero C compilers, `0 NEEDED`, `PT_GNU_RELRO`, non-exec `PT_GNU_STACK`, 128 B `__zed_zabi_v1_manifest`) and passes owned & borrowed `Utf8String`, `[int]`, `[Utf8String]`, and `Map(Utf8String, int)` across the `.so` boundary with CoW aliasing and `0` leaks under `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1` and Valgrind Memcheck.
 
 ---
 

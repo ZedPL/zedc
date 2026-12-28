@@ -109,6 +109,7 @@ Classical Perceus (as in Koka and Lean 4) still emits runtime RC headers and dyn
 | **Scalar / Unboxed Layouts & SROA** | `zed/selfhost/zir/niche.zed`, `ir_opt_escape_sroa.zed`, `ir_opt_sroa_phi_analyze.zed`, `zed/selfhost/opt/interproc_sroa/` | Non-escaping structs, tuples, loop-carried records, and failure-as-data tagged unions (`NichedI64`, `NichedPtr`, `NichedF64`) dismantle directly into CPU registers with `0 B` heap and `0` RC ops. |
 | **Region-Dominated Borrow & `Card == 1` Headerless Values** | `zed/selfhost/opt/rc_specialize/region_borrow.zed`, `card1_elision.zed` | Replaces $2K$ `dup`/`drop` pairs across dominated `ParFork`/`Gamma` read consumers with `0` interior RC ops, and strips the `S1RcHdr` (`16 -> 0 B`) on non-escaping linear `#card1Linear` heap cells (`BeyondPerceusSound.lean`). |
 | **SESE Bump-Arena Mark-Reset Frames** | `zed/selfhost/stage1_driver/ir_opt_bump_arena.zed`, `ir_opt_tier23_driver.zed` | Non-escaping temporary subgraphs (such as intermediate ASTs) allocate via `s1_tier3_arena_alloc` and reclaim in $O(1)$ via `s1_tier3_arena_rewind` (`IR_BUMP_ARENA_RESET`) with zero per-node RC drops. |
+| **Low-ZIR Final RC Peephole, Loop Hoist, & Slab Fastpath (Waves L1–L3)** | `low_zir_peephole_cfg_rc.zed`, `zed/selfhost/opt/lowzir_peep/{rc_loop_hoist,slab_bump_fastpath,fat_slice_sroa,tagged_union_niche}.zed` | Cancels adjacent `s1_rc_dup(x); s1_rc_drop(x)` pairs, elides immortal-const RC calls, hoists loop-invariant RC checks, and lowers hot slab bump allocations directly in Low-ZIR (`@cryptosafe`-safe, gated by `ir_validate`). |
 
 ### 3.2 Tier 1 / Tier 2 / Tier 3 Placement & Single-RC Collection Ownership
 
@@ -137,16 +138,14 @@ Because Zed values are logically immutable, mutating a collection or struct uses
 2. **Outcome-Conditioned Argument Restitution (`zed/selfhost/zir/rc/outcome_disjoint.zed`):** Fallible updates like `xs.set(i, v) else #outOfBounds -> xs` pass `xs` at `rc == 1` with zero speculative `#dup`; on `#outOfBounds`, `#restitute` hands ownership back intact.
 3. **Nested Auto-Swapout (`cs[c]*.method(...)` — `zed/selfhost/check/swapout/auto_swapout_plan.zed`, `zed/prelude/rt_exports_s1_ecs/s1_ecs_v091_cabi_p34.zed`):** Naively reading an inner container out of an outer container (`inner = cs[c]; inner = inner.push(v); cs = cs.set(c, inner)`) bumps `inner.rc` to `2` (one ref in `cs[c]`, one in `inner`), forcing a spurious deep copy! Writing **`cs[c]*.push(v)`** lowers to linear slot swap-out (`s1_arr_take_slot` -> mutate at `rc == 1` -> `s1_arr_put_slot`, with `s1_arr_restore_slot` on fallible error):
 
-```zed
-append_slot(cs: [[f64]], c: int, v: f64) -> [[f64]] = loop i {
-    initial .grid = cs;
-    while i < 1;
-    if c >= 0 && c < .grid.len {
-        // Lowers via s1_arr_take_slot / s1_arr_put_slot: inner [f64] stays at RC == 1!
+<pre><code>append_slot(cs: [[<b>f64</b>]], c: <b>int</b>, v: <b>f64</b>) -&gt; [[<b>f64</b>]] = <b>loop</b> i {
+    <b>initial</b> .grid = cs;
+    <b>while</b> i &lt; 1;
+    <b>if</b> c &gt;= 0 &amp;&amp; c &lt; .grid.len {
+        <i>// Lowers via s1_arr_take_slot / s1_arr_put_slot: inner [f64] stays at RC == 1!</i>
         .grid[c]*.push(v);
     }
-}.grid;
-```
+}.grid;</code></pre>
 
 4. **Opt-In `@inPlace` (FIP) Verification (`zed/selfhost/check/fip_inplace_contract.zed`, `zed/selfhost/stage1_driver/ir_opt_inplace_contract.zed`, `ir_opt_fip_reuse.zed`):** Annotating a performance-critical function with `@inPlace` turns FBIP in-place reuse into a **hard compile-time contract**. The verifier statically proves every update operates on `Card == 1` and every allocation pairs with a dominated `ReusePair`, rejecting accidental aliasing with an exact `InPlaceWitness` (`#escapedToReturn`, `#capturedInClosure`, `#aliasedByConsumer`, `#storedInSharedContainer`, `#parBranchShared`). Unannotated functions never fail compilation and fall back cleanly to CoW.
 
@@ -166,16 +165,14 @@ Heap headers and RC operations disappear completely for numeric, geometric, and 
 - **`ZABI v1` Shared `ZedRtContextV1` (`zed/backend/zabi_v1/zabi_v1_plugin_abi.zed`, `zed/lib/dynlib_v2/zabi_w101_perceus_boundary.zed`):** Unlike languages that drop down to a manual C ABI across shared-library boundaries, Zed's `ZABI v1` dynamic libraries (including `zedc-cross`'s `libzed_be_*` / `libzed_os_*` plugins and user `DynLib` modules) bind the host's `ZedRtContextV1` allocator and RC state on init. Ownership modes (`#ownOwned`, `#ownBorrowed`, `#ownFip` in `zed/lib/dynlib/zabi_type_hash_canon.zed`), immortal `.rodata` constants (`PERCEUS_RC_IMMORTAL = -1`), and `RC == 1` reuse tokens (`OP_REUSE_ACQUIRE` / `OP_REUSE_XFER` / `OP_REUSE_CONSUME`) are preserved intact across dylib boundaries with fail-closed conservation checks.
 - **Zero-Copy `@borrowed` C-FFI & `BorrowedSlice` (`zed/selfhost/check/borrowed_ffi/borrowed_slice_ffi.zed`, `zed/selfhost/check/pillars/borrowed_dense_ffi.zed`, `zed/prelude/rt_core/rt_ecs_packed_store.zed`):** When interoperating with C via `@foreign("c", ...)`, marking read-only buffer parameters `@borrowed` passes `Bytes`, `Utf8String`, Option A packed primitives, Hurwitz arrays, and `@unboxed [T]` as direct read-only **`(const T *ptr, size_t len)`** C slices (`S1BorrowedSlice` / `BorrowedSlice`) with **zero copies and exact Perceus RC invariance** (`rc_after == rc_before`). Opt-in `@dense [T]` borrows strictly as raw bytes `(const uint8_t *ptr, size_t byte_len)` (`logical_bytes`, excluding private word padding and the guard word); attempting a typed element-pointer borrow on `@dense [T]` fails closed at compile time with `E_DENSE_ELEM_PTR_BORROW`.
 
-```zed
-@unboxed
-struct Vec3 { x: f32, y: f32, z: f32 }
+<pre><code><b><i>@unboxed</i></b>
+<b>struct</b> Vec3 { x: <b>f32</b>, y: <b>f32</b>, z: <b>f32</b> }
 
-@foreign("c", "vec3_dot_sum")
-vec3_dot_sum: (@borrowed a: [Vec3], @borrowed b: [Vec3]) -> f32 with commutes(#all);
+<b><i>@foreign</i></b>("c", "vec3_dot_sum")
+vec3_dot_sum: (<b><i>@borrowed</i></b> a: [Vec3], <b><i>@borrowed</i></b> b: [Vec3]) -&gt; <b>f32</b> <b>with</b> <b>commutes</b>(<b>#all</b>);
 
-@foreign("c", "fp4_dot")
-fp4_dot: (@borrowed w: @dense [f4], n: u64, @borrowed x: [f32]) -> f32 with commutes(#all);
-```
+<b><i>@foreign</i></b>("c", "fp4_dot")
+fp4_dot: (<b><i>@borrowed</i></b> w: <b><i>@dense</i></b> [<b>f4</b>], n: <b>u64</b>, <b><i>@borrowed</i></b> x: [<b>f32</b>]) -&gt; <b>f32</b> <b>with</b> <b>commutes</b>(<b>#all</b>);</code></pre>
 
 ---
 
@@ -187,20 +184,18 @@ The fastest allocation is the one that never happens. Because Zed guarantees **z
 
 Idiomatic Zed uses `for` comprehensions, `.where(...)` / `.whereMap(...)` (Zed's filtering combinators—`.filter(` is rejected in favor of `.where`), `.map(...)`, `.foldl(...)`, and deterministic parallel reductions `><`:
 
-```zed
-/// Multi-stage array pipeline: generate -> filter (.where) -> transform (.map) -> fold (.foldl).
-/// Other languages heap-allocate intermediate arrays for `nums`, `evens`, and `squares`.
-/// Zed's UMP + `ir_opt_stream_fuse` fuses all stages into a single zero-allocation register loop.
-sum_even_squares(n: int[0..=100000]) -> int {
-    nums = for i in 0..<n { i + 1 };
-    evens = nums.where(x -> x mod 2 == 0).orderedValues;
-    evens.map(x -> x * x).orderedValues.foldl(0, (acc, v) -> acc + v)
+<pre><code><i>/// Multi-stage array pipeline: generate -&gt; filter (.where) -&gt; transform (.map) -&gt; fold (.foldl).</i>
+<i>/// Other languages heap-allocate intermediate arrays for `nums`, `evens`, and `squares`.</i>
+<i>/// Zed's UMP + `ir_opt_stream_fuse` fuses all stages into a single zero-allocation register loop.</i>
+sum_even_squares(n: <b>int</b>[0..=100000]) -&gt; <b>int</b> {
+    nums = <b>for</b> i <b>in</b> 0..&lt;n { i + 1 };
+    evens = nums.where(x -&gt; x <b>mod</b> 2 == 0).orderedValues;
+    evens.map(x -&gt; x * x).orderedValues.foldl(0, (acc, v) -&gt; acc + v)
 }
 
-/// Deterministic balanced-tree reduction (`><`) with zero intermediate materialization:
-sum_scaled(xs: [f64], scale: f64) -> f64 =
-    xs.map(x -> x * scale).orderedValues >< (+) else #empty -> @sentinel 0.0;
-```
+<i>/// Deterministic balanced-tree reduction (`&gt;&lt;`) with zero intermediate materialization:</i>
+sum_scaled(xs: [<b>f64</b>], scale: <b>f64</b>) -&gt; <b>f64</b> =
+    xs.map(x -&gt; x * scale).orderedValues &gt;&lt; (+) <b>else</b> <b>#empty</b> -&gt; <b><i>@sentinel</i></b> 0.0;</code></pre>
 
 Zed generalizes deforestation far beyond simple arrays via **Laws `M1`–`M6`** (`design/05-compilation-and-runtime/10-unified-memory-plan.md`, `docs/ZERO_ALIAS_BEYOND_PERCEUS_SPEC.md` §5):
 
@@ -241,9 +236,10 @@ Zed pairs its static proofs with deterministic runtime accounting and zero-overh
 2. **Strict Runtime Integrity Auditing (`ZED_RT_STRICT=1` & `ZED_RT_ASSERT_UNIQUE=1`):**
    - `ZED_RT_STRICT=1` enables `s1_strict_audit_ptr` (`zed/prelude/rt_core/rt_perceus_slab34.zed`, `design/05-compilation-and-runtime/09-dense-bitpacked-word-abi.md` §2.3), trapping corrupt `Z13_HDR_MAGIC`, invalid handles, shared writes, use-after-free, double-free, and overlapping `S1Arr` layout flags.
    - `ZED_RT_ASSERT_UNIQUE=1` (`emit_ump_assert_unique_if_poison` in `zed/selfhost/codegen/ssa_ump_elide.zed`) dynamically asserts that every statically certified `Unique` (`Card == 1`) header genuinely holds `rc == 1` at runtime.
-3. **Valgrind Memcheck / Callgrind / Massif & DWARF-5 Debug Info (`-g` / `--debug-mode`):**
-   - Default release builds emit **zero** instrumentation instructions or redzone overhead.
-   - Compiling with `-g` / `--debug-mode` emits DWARF-5 line tables and `.eh_frame` unwind info (`zed/backend/x64_full/tests/perf_dwarf5_perf_valgrind_line_info_rtg_tests.zed`, `zed/tests/v091_fuzz_suites/w195_35_dwarf_debuginfo_rtg_tests.zed`), enabling exact line-level auditing under **Valgrind Memcheck** (`0` errors, `0` bytes leaked—enforced across pure-RT E2E and fuzz suites such as `scripts/test_62z_pure_rt_bigint_cow_valgrind.py` and `scripts/test_63l_zero_c_shim_zedc_valgrind_e2e.py`) as well as Callgrind and Massif profiling (`scripts/profile_selfhost_compile.sh --valgrind`).
+3. **Opt-In `--valgrind-slab` Memcheck, Callgrind / Massif, & DWARF-5 Debug Info (`-g` / `--debug-mode`):**
+   - Default release builds (`s1_abi_slab_hooks.zed`, `SLAB_HOOKS_ENABLED = 0`) emit **zero** Valgrind symbols, magic-NOP bytes, or redzone overhead (`0%` default overhead).
+   - Opt-in `--valgrind-slab` (`bash scripts/lib_zed_repo_gate.sh run rt-link-helper -- --valgrind-slab`) builds `libzed_rt_pure_valgrind.a` using `s1_vg_slab_enabled.zed` + pure-Zed ELF64 client-request emitter `s1_vg_client_req_elf.zed` (`z20a_vg_client_req.o`), wrapping slab allocations in 16-byte leading/trailing `NOACCESS` redzones and emitting Memcheck client requests catching leaks, UAF, redzone OOB writes, and uninitialized recycled-slot reads.
+   - Compiling with `-g` / `--debug-mode` emits DWARF-5 line tables and `.eh_frame` unwind info (`zed/backend/x64_full/tests/perf_dwarf5_perf_valgrind_line_info_rtg_tests.zed`, `zed/tests/v091_fuzz_suites/w195_35_dwarf_debuginfo_rtg_tests.zed`), enabling exact line-level auditing under **Valgrind Memcheck** (`0` errors, `0` bytes leaked—enforced across pure-Zed Valgrind E2E and stress gates via `bash scripts/lib_zed_repo_gate.sh run valgrind-gate`) as well as Callgrind and Massif profiling (`scripts/profile_selfhost_compile.sh --valgrind`).
 4. **Deterministic Chaos & Zero-Trust Formal Proofs:**
    - `zedc sim` runs VOPR deterministic fault-injection campaigns asserting `live_objects == 0 && open_resources == 0` with 1-minimal trace shrinking.
    - Core Beyond-Perceus soundness theorems (including negative-control counterexamples) are machine-checked in Lean 4 under `lean --trust=0 -DwarningAsError=true` (`verify/lean/PerceusNoAliasStaticReuseSound.lean`, `BeyondPerceusSound.lean`, `BorrowedInteriorPtrRcSound.lean`, `DominatedBorrowSliceSound.lean`, `InPlaceContractFipSound.lean`, `Ump8CarrierCodecFuse.lean`).

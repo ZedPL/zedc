@@ -55,8 +55,8 @@ mkdir -p build/bootstrap/{dir_a/zed,dir_b/zed,out}
 cp -R zed/prelude zed/lib zed/selfhost zed/backend build/bootstrap/dir_a/zed/
 cp -R zed/prelude zed/lib zed/selfhost zed/backend build/bootstrap/dir_b/zed/
 
-# Build the Zero-C-Shim pure-Zed runtime archive + CRT-free entrypoint (zero C shims, zero libc/-lm)
-python3 scripts/build_and_test_unified_libzed_rt_pure.py \
+# Build the Zero-C-Shim pure-Zed runtime archive + CRT-free entrypoint (zero C shims, zero libc/-lm, zero Python)
+bash scripts/lib_zed_repo_gate.sh run unified-rt-pure -- \
   --compiler build/bootstrap/seed_zedc \
   --out-archive build/bootstrap/out/libzed_rt_pure.a \
   --out-start build/bootstrap/out/zed_start.o

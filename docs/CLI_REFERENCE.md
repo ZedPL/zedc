@@ -50,7 +50,7 @@ Global switches apply across `run` / `build` (or top-level invocation) and may b
 ## 2. Subcommand Index
 
 > **Implemented vs. Planned Subcommands (`zed/selfhost/zedc_full/workspace_types.zed` `SUBCMD_MAP`):**
-> Commands marked **Implemented** below are accepted by the current `zedc` binary. Commands marked **Planned** are part of the target CLI design but are **not yet wired into `SUBCMD_MAP`** and currently return usage exit code `2` (verified by `scripts/check_cli_reference_sync.py`).
+> Commands marked **Implemented** below are accepted by the current `zedc` binary. Commands marked **Planned** are part of the target CLI design but are **not yet wired into `SUBCMD_MAP`** and currently return usage exit code `2` (verified by `zed/selfhost/tooling/verify_evergreen_docs.zed` / `bash scripts/lib_zed_repo_gate.sh run cli-ref-sync`).
 
 ### Implemented `zedc` Subcommands (21 canonical + aliases)
 
@@ -755,7 +755,7 @@ zedc skills [--json] [list | get <TOPIC> [--section <HEADING>]]
 
 > **Currently accepted flags (`cli_parse_flags.zed` `parse_doc_cli_args`):** `--out <DIR>`, `--strict-links`, `--document-private`, `--json`, `--dot-assign`, `--no-cache`, `--cache-dir <DIR>`. Other flags below (`--test`, `--markdown`) are **planned** and currently refused with exit code `2`.
 
-Generate API documentation (honoring `@docHidden`), verify intra-doc `[symbol]` links (`[param]`, `[field]`, `[Struct.field]`, `[Type]`, `[fn_name]`, `[module.symbol]`, `[#atom]` in `///` and `//!` comments; implemented in `zed/selfhost/lsp/doc_links_parse.zed` and `zed/selfhost/zedc/doc_gen_links.zed`), and execute documentation code fences. Markdown links `[text](url)`, reference links `[text][ref]`, inline code spans `` `[...]` ``, and fenced code blocks are ignored as non-link brackets.
+Generate API documentation (honoring `@docHidden`), verify intra-doc `[symbol]` links (`[param]`, `[field]`, `[Struct.field]`, `[Type]`, `[fn_name]`, `[module.symbol]`, `[#atom]` in `///` and `//!` comments; implemented in `zed/selfhost/lsp/doc_links_parse.zed` and `zed/selfhost/zedc/doc_gen_links.zed`), and execute documentation code fences. Markdown links `` `[text](url)` ``, reference links `` `[text][ref]` ``, inline code spans `` `[...]` ``, and fenced code blocks are ignored as non-link brackets.
 
 ```text
 zedc doc <FILE> [OPTIONS]

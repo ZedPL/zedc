@@ -62,7 +62,7 @@ Verified against `zed/selfhost/stage1_driver/lower_builtins_table.zed`, `zed/sel
 
 ### 1.3 Runnable Live TCP & UDP Loopback Example
 
-Verified against `scripts/test_64h_live_sockets_loopback_valgrind.py` (passes native strict `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1` and Valgrind Memcheck with `0` errors and `0` leaks):
+Verified under native strict `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1` and Valgrind Memcheck (`0` errors, `0` leaks):
 
 <pre><code>PortCaps = [<b>#net</b>];
 
@@ -104,9 +104,9 @@ udp_loopback_demo() -&gt; <b>bool</b> {
 
 ---
 
-## 2. Pure-Zed RFC-1035 DNS Resolution (Zero `libc` `getaddrinfo`)
+## 2. Pure-Zed RFC-1035 DNS Resolution (Zero `libc` `getaddrinfo`) & Cross-OS `fs_stat`/`fs_list_dir_with_meta`
 
-Zed resolves hostnames and reverse `PTR` records through a 100% pure-Zed RFC-1035 DNS resolver with **zero `libc` `getaddrinfo`/`getnameinfo`/`gethostbyname` calls**, audited in `scripts/test_64i_dns_resolver_valgrind.py` (162 UDP + 6 TCP mock-DNS cases, Valgrind `0` errors / `0` leaks):
+Zed resolves hostnames and reverse `PTR` records through a 100% pure-Zed RFC-1035 DNS resolver with **zero `libc` `getaddrinfo`/`getnameinfo`/`gethostbyname` calls** (162 UDP + 6 TCP mock-DNS cases, Valgrind `0` errors / `0` leaks), alongside zero-C-shim cross-OS file metadata (`fs_stat`, `fs_lstat`, `fs_list_dir_with_meta` in `zed/selfhost/stage1_driver/lower_fs_meta.zed`, `zed/prelude/rt_exports_s1_gap/s1_gap_fs_meta.zed`, and `s1_gap_fs_meta_os.zed` decoding native `struct stat`/`getdents64`, Darwin 64-bit, Windows `WIN32_FILE_ATTRIBUTE_DATA`/`WIN32_FIND_DATAW`, and WASI `__wasi_filestat_t`/`__wasi_dirent_t` with `0` leaks):
 
 | Layer | Module | Verified Exported APIs |
 | --- | --- | --- |
@@ -149,22 +149,22 @@ resolve_demo() -&gt; <b>bool</b> {
 
 ### 3.1 Linear Enforced Outcomes (`mustConsume` & `onAbort`)
 
-Zed enforces resource and transaction finalization at compile time via linear facets (`zed/selfhost/check/persist_store_wire.zed`, `libzed/src/zedqlite/zedqlite_txn.zed`):
+Zed enforces resource and transaction finalization workspace-wide at compile time via linear facets (`zed/selfhost/stage1_driver/static_must_consume*.zed`, `lower_must_consume.zed`, `zed/selfhost/check/ports_consume.zed`, `libzed-framework/src/zedqlite/zedqlite_txn.zed`):
 
-- **`with mustConsume(by: [commit::ref, rollback::ref], else: rollback::ref)`** (with optional `hint: "..."`): Every normal control-flow path holding the linear handle must explicitly pass it to one of the listed typed consumer symbol references (`commit::ref` or `rollback::ref`, carrying their exact static function types without eager evaluation). Dropping or ignoring the handle is a static compile error.
+- **`with mustConsume(by: [commit::ref, rollback::ref], else: rollback::ref)`** (with optional `hint: "..."`): Every normal control-flow path holding the linear handle must explicitly pass it to one of the listed typed consumer symbol references (`commit::ref` or `rollback::ref`, carrying their exact static function types via `sym::ref` without eager evaluation). Dropping or double-consuming the handle fails closed with `E_UNCONSUMED_RESOURCE`.
 - **`with onAbort(onAbort::ref)`:** On abnormal Step-2 stop-release unwinding, the runtime automatically invokes the quoted abort handler `onAbort::ref` (which delegates to `rollback(tx)`), guaranteeing ACID cleanup with zero leaked handles.
 
-### 3.2 DB-Backed Collections (`with store(...)`)
+### 3.2 DB-Backed Collections (`with store(...)` & `s1_gap_store`)
 
-Attaching `with store(...)` elaborates a collection into a capability port (`design/03-core-calculus-and-semantics/06-ports-capabilities-and-units-part2.md` §6.8, `zed/selfhost/check/persist_store_wire.zed`):
+Attaching `with store(...)` elaborates a collection into a capability port backed by the pure-RT `s1_gap_store` engine (`zed/prelude/rt_exports_s1_gap/s1_gap_store.zed`, `s1_gap_store_aux.zed`, `zed/selfhost/check/persist_store_wire.zed`, `design/03-core-calculus-and-semantics/06-ports-capabilities-and-units-part2.md` §6.8):
 
 - **Compile-time pinned schema:** Reads require `StoreRow <: ProgramRow` (width subtyping for column projection); writes require `ProgramRow <: StoreRequiredCols` (covering every `NOT NULL` column without a default).
-- **Demand-driven index pushdown:** Fusion and erasure stop at the store boundary so `Map` lookups push directly to the store's B-tree / unique index, preserving `#notFound` for missing rows vs `#none` for SQL `NULL`.
+- **Demand-driven index pushdown & pure-RT hooks:** Fusion and erasure stop at the store boundary so `Map` operations lower directly to `s1_store_open`, `s1_store_map_get`, `s1_store_map_set`, `s1_store_map_remove`, `s1_store_map_contains`, `s1_store_map_len`, `s1_store_begin`, `s1_store_commit`, `s1_store_commit_if_dirty`, `s1_store_rollback`, `s1_store_gen`, `s1_store_close`, and `s1_store_map_{keys,vals}` (supporting memory, atomic durable KV/file, and pluggable `zedqlite` SQLite hooks; Valgrind `0` leaks), preserving `#notFound` for missing rows vs `#none` for SQL `NULL`.
 - **Startup catalog handshake:** Verifies a fingerprint of used columns against the live catalog before the first query (`ZST1` column symbol-table encoding).
 
-### 3.3 `libzed::zedqlite` Pure-Zed SQLite 3 Port
+### 3.3 `zedqlite` Pure-Zed SQLite 3 Port (`ZedPL/libzed-framework`)
 
-[`ZedPL/libzed`](https://github.com/ZedPL/libzed) ships **`libzed::zedqlite`** (`src/zedqlite/{zedqlite,zedqlite_txn,zedqlite_store}.zed`, `PortCaps = []`), a pure value-threaded SQLite 3 engine with an authentic B-tree pager, SQL parser, VDBE bytecode compiler/executor, and binary `.sqlite` format interoperability with `libsqlite3`:
+[`ZedPL/libzed-framework`](https://github.com/ZedPL/libzed-framework) ships **`zedqlite`** (`src/zedqlite/{zedqlite,zedqlite_txn,zedqlite_store}.zed`, `PortCaps = []`), a pure value-threaded SQLite 3 engine with an authentic B-tree pager, SQL parser, VDBE bytecode compiler/executor, and binary `.sqlite` format interoperability with `libsqlite3`:
 
 - **Core SQL facade (`src/zedqlite/zedqlite.zed`):** `zedqlite_open_memory()`, `zedqlite_open_bytes(raw)`, `zedqlite_export_bytes(db)`, `zedqlite_prepare`, `zedqlite_bind_value`, `zedqlite_step` (`#stepRow | #stepDone | #stepErr`), `zedqlite_exec`, `zedqlite_finalize`, `zedqlite_close`.
 - **Linear ACID transactions (`src/zedqlite/zedqlite_txn.zed`):** `ZedqliteTxn` (`ZedqliteTxnState with mustConsume(by: [commit::ref, rollback::ref], else: rollback::ref) with onAbort(onAbort::ref)`), `zedqlite_begin_txn`, `zedqlite_txn_exec`, `zedqlite_txn_query`, nested savepoints (`zedqlite_txn_savepoint`, `zedqlite_txn_release`, `zedqlite_txn_rollback_to`), `commit`, `rollback`, `onAbort`.
@@ -200,11 +200,11 @@ update_user_role(user_id: <b>Utf8String</b>, role: <b>Utf8String</b>) -&gt; <b>U
     }
 }</code></pre>
 
-### 3.4 Taint Noninterference (`taint(...)`) & `@sanitizer` at Network / SQL Sinks
+### 3.4 SQLi Taint Noninterference (`taint(#clean)`) & `@sanitizer` at Network / SQL Sinks
 
-Zed enforces compile-time taint noninterference across string concatenation (`++`), string interpolation (`"${x}"`), closures, records, and higher-order calls (`zed/selfhost/check/taint/`, `zed/corpus/20-taint.zed`, `design/04-type-system-and-verification/04-facets-units-and-security-part2.md` §6.1):
+Zed enforces compile-time taint noninterference across string concatenation (`++`), string interpolation (`"${x}"`), closures, records, and higher-order calls (`zed/selfhost/stage1_driver/static_taint_pure_ext.zed`, `zed/selfhost/check/taint/`, `zed/corpus/20-taint.zed`, verified end-to-end by `w229_10_rtg_zedqlite_taint_txn_mapstore.zed`, `design/04-type-system-and-verification/04-facets-units-and-security-part2.md` §6.1):
 
-- **Untrusted ingress & sink discipline:** Values entering from network sockets or user input can be tagged `with taint(#user)` / `with taint(#untrusted)` (secrets use `with taint(#secret)`). Code-interpreting sinks (SQL query text, HTML templates, compiled regexes, child-process executable paths) require `Utf8String with taint(#clean)`, whereas bound SQL parameters (`zedqlite_bind_value`) accept arbitrary taint safely without interpolation.
+- **Untrusted ingress & SQLi sink discipline:** `m.args`, `m.env`, `m.stdin`, and network inputs carry untrusted taint (`with taint(#user)` / `with taint(#untrusted)`; secrets use `with taint(#secret)`). SQL query sinks (`zedqlite_exec(q: Utf8String with taint(#clean))`), HTML templates, compiled regexes, and child-process paths require `Utf8String with taint(#clean)` — passing raw `m.args`, `m.env`, `m.stdin`, or concatenated untrusted text fails closed at compile time with `E_TAINT_PARAM_VIOLATION` / `E_TAINT_RETURN_VIOLATION`, whereas bound SQL parameters (`zedqlite_bind_value`) accept arbitrary taint safely without interpolation.
 - **Auditable `@sanitizer` trust points:** Only a function explicitly annotated **`@sanitizer`** may lower taint from `#user` / `#untrusted` to `#clean`. Every `@sanitizer` is indexed and counted in the compiler's security obligations report; inside `@cryptosafe`, timing analysis continues treating secret inputs as `#secret` even if a sanitizer lowers the return taint for callers.
 
 <pre><code><i>/// Escapes HTML metacharacters, lowering `taint(#user)` to `taint(#clean)` as an auditable trust point.</i>
