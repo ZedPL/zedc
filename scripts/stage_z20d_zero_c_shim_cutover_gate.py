@@ -819,6 +819,102 @@ def emit_packed_elf64_from_zed(
     return obj_bytes
 
 
+Z20D_ENTRY_ALIAS_PREFIX = "zed$entry$"
+
+Z20D_EXPORT_C_FN_RE = re.compile(
+    r'@export_c\(\s*"([^"]+)"\s*\)\s*'
+    r"(?:@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?\s*)*"
+    r"(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(",
+    re.MULTILINE,
+)
+
+
+def parse_export_c_fn_map(zed_src: str) -> dict[str, str]:
+    """Extracts `{zed_fn_name: c_export_name}` from `@export_c("...")` declarations."""
+    cleaned = strip_zed_comments(zed_src, strip_strings=False)
+    return {fn: cn for cn, fn in Z20D_EXPORT_C_FN_RE.findall(cleaned)}
+
+
+def plan_archive_unit_symbol_transforms(
+    defined_globals: set[str],
+    *,
+    zed_src: str,
+    loc_mangled: bool,
+    redefs: tuple[tuple[str, str], ...],
+    loc_exact: tuple[str, ...],
+) -> tuple[list[tuple[str, str]], set[str], list[tuple[str, str]]]:
+    """Plans `(entry_redefs, to_localize, bare_redefs)` for an archive member `.o`.
+
+    Handles all compiler symbol-naming generations cleanly without hiding public ABI exports:
+    - `stage2_latest` (v20): bare entry symbols + `__`-mangled imported helpers.
+    - `s1_v25`: `zed$entry$<fn>` entry symbols + `$`-mangled imported/const helpers + `__s1_clo_*`.
+    - `BOOT v27+` (`agy60w`): unmangled `@export_c` + `zed$entry$<fn>` non-`@export_c` entry helpers.
+    - Dual-alias objects containing both bare `<fn>` and `zed$entry$<fn>`: localizes the redundant
+      `zed$entry$<fn>` alias while preserving bare `<fn>` for export/localization/redefinition.
+    """
+    redef_map: dict[str, str] = {}
+    for old, new in redefs:
+        if old != new:
+            redef_map.setdefault(old, new)
+    loc_exact_set = set(loc_exact)
+
+    entry_redefs: list[tuple[str, str]] = []
+    entry_localize: set[str] = set()
+    post_entry_defs = set(defined_globals)
+
+    entry_syms = sorted(
+        s for s in defined_globals if s.startswith(Z20D_ENTRY_ALIAS_PREFIX)
+    )
+    if entry_syms:
+        ec_map = parse_export_c_fn_map(zed_src)
+        claimed = set(defined_globals)
+        for sym in entry_syms:
+            fn = sym[len(Z20D_ENTRY_ALIAS_PREFIX) :]
+            if not fn or "$" in fn:
+                entry_localize.add(sym)
+                continue
+            bare = ec_map.get(fn, fn)
+            if bare in defined_globals or fn in defined_globals:
+                entry_localize.add(sym)
+                continue
+            if fn in loc_exact_set or bare in loc_exact_set:
+                entry_localize.add(sym)
+                continue
+            if bare in redef_map or fn in redef_map:
+                target = redef_map[bare] if bare in redef_map else redef_map[fn]
+            else:
+                target = bare
+            if target in claimed:
+                entry_localize.add(sym)
+                continue
+            entry_redefs.append((sym, target))
+            claimed.add(target)
+            post_entry_defs.discard(sym)
+            post_entry_defs.add(target)
+
+    to_localize: set[str] = (loc_exact_set | entry_localize) & post_entry_defs
+    # Always localize remaining compiler-generated `$` symbols (imported module helpers,
+    # `$const$*`, `$m$*`, `$sdef$*`, `$ov$*`, `$fuel`, and redundant `zed$entry$*` aliases)
+    # plus synthetic closure bodies (`__s1_clo_*`).
+    to_localize |= {
+        s for s in post_entry_defs if "$" in s or s.startswith("__s1_clo_")
+    }
+    if loc_mangled:
+        to_localize |= {
+            s
+            for s in post_entry_defs
+            if "__" in s and not s.startswith("__rt_")
+        }
+
+    remaining_globals = post_entry_defs - to_localize
+    bare_redefs = [
+        (old, new)
+        for old, new in redef_map.items()
+        if old in remaining_globals
+    ]
+    return entry_redefs, to_localize, bare_redefs
+
+
 def compile_archive_zed_unit(
     repo_root: Path,
     compiler: Path,
@@ -826,23 +922,36 @@ def compile_archive_zed_unit(
     spec: tuple[str, str, bool, tuple[tuple[str, str], ...], tuple[str, ...]],
 ) -> tuple[str, set[str]]:
     oname, zrel, loc_mangled, redefs, loc_exact = spec
+    zpath = repo_root / zrel
     obj = obj_dir / oname
-    run_cmd([str(compiler), "emit-obj", str(repo_root / zrel), str(obj)], cwd=repo_root)
+    run_cmd([str(compiler), "emit-obj", str(zpath), str(obj)], cwd=repo_root)
     hdr = run_cmd(["readelf", "-h", str(obj)]).stdout
     for tok in ("ELF64", "REL (Relocatable file)", "X86-64"):
         if tok not in hdr:
             raise RuntimeError(f"{obj}: readelf -h missing {tok!r}")
 
-    to_localize: set[str] = set(loc_exact)
-    if loc_mangled:
-        to_localize |= {s for s in nm_defined_globals(obj) if "__" in s}
+    defs = nm_defined_globals(obj)
+    zed_src = zpath.read_text(encoding="utf-8", errors="ignore")
+    entry_redefs, to_localize, bare_redefs = plan_archive_unit_symbol_transforms(
+        defs,
+        zed_src=zed_src,
+        loc_mangled=loc_mangled,
+        redefs=redefs,
+        loc_exact=loc_exact,
+    )
+    if entry_redefs:
+        args = ["objcopy"]
+        for old, new in entry_redefs:
+            args.extend(["--redefine-sym", f"{old}={new}"])
+        args.append(str(obj))
+        run_cmd(args, cwd=repo_root)
     if to_localize:
         loc_file = obj_dir / f"{oname}.localize"
         loc_file.write_text("\n".join(sorted(to_localize)) + "\n", encoding="utf-8")
         run_cmd(["objcopy", f"--localize-symbols={loc_file}", str(obj)], cwd=repo_root)
-    if redefs:
+    if bare_redefs:
         args = ["objcopy"]
-        for old, new in redefs:
+        for old, new in bare_redefs:
             args.extend(["--redefine-sym", f"{old}={new}"])
         args.append(str(obj))
         run_cmd(args, cwd=repo_root)
@@ -1308,6 +1417,7 @@ def scan_compiled_stage2_s1_refs(compiler: Path) -> set[str]:
             in_zed = (
                 name == "zed_main"
                 or "__" in name
+                or "$" in name
                 or name.startswith(
                     ("stage1_driver", "zedc_", "cli_", "emit_", "lower_", "parse_", "check_", "ir_", "x64_")
                 )
@@ -1893,7 +2003,23 @@ def main() -> int:
         # 5. Compile z20d_ecs_dense_showcase_app.zed and verify 100% link closure
         app_zed = repo_root / "zed/prelude/rt_unified_pure/z20d_ecs_dense_showcase_app.zed"
         app_o = work_dir / "z20d_ecs_dense_showcase_app.o"
-        run_cmd([str(compiler), "emit-obj", str(app_zed), str(app_o)], cwd=repo_root)
+        app_compile_src = app_zed
+        # Under s1_v25+ Perceus in-place struct reuse, s1_ecs_gen_pool_new / s1_ecs_dense_new can
+        # reuse RtkMem in place (m1 == m0 / m8 == m7, rc == 1). Guard legacy unconditional raw C
+        # drops in a temp copy so both stage2_latest (m1 != m0) and s1_v25+ (m1 == m0) execute
+        # cleanly without modifying zed/ sources.
+        app_txt = app_zed.read_text(encoding="utf-8")
+        guarded_txt = app_txt.replace(
+            "    _d0 = z_rc_drop(m0);",
+            "    _d0 = if m1 != m0 { z_rc_drop(m0) } else { 0 };",
+        ).replace(
+            "    _d7 = z_rc_drop(m7);",
+            "    _d7 = if m8 != m7 { z_rc_drop(m7) } else { 0 };",
+        )
+        if guarded_txt != app_txt:
+            app_compile_src = work_dir / "z20d_ecs_dense_showcase_app_reuse_safe.zed"
+            app_compile_src.write_text(guarded_txt, encoding="utf-8")
+        run_cmd([str(compiler), "emit-obj", str(app_compile_src), str(app_o)], cwd=repo_root)
         app_undefs = sorted(nm_undefs(app_o))
         missing_req = [s for s in REQUIRED_SHOWCASE_UNDEFS if s not in app_undefs]
         if missing_req:

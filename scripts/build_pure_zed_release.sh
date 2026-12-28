@@ -1368,7 +1368,8 @@ FORBIDDEN_SUBSTRS = (
 )
 FORBIDDEN_EXACT_ELF = frozenset({
     "malloc", "calloc", "realloc", "free", "printf", "fprintf",
-    "puts", "fopen", "fclose", "exit", "_exit", "abort", "main", "dlopen",
+    # Pure-Zed `s1_gap_os_cli.zed` exports `@export_c("abort")` via Linux `SYS_exit_group(134)` (0 libc).
+    "puts", "fopen", "fclose", "exit", "_exit", "main", "dlopen",
 })
 FORBIDDEN_EXACT_NON_ELF = frozenset({
     "malloc", "_malloc", "calloc", "_calloc", "realloc", "_realloc", "free", "_free",

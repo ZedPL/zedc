@@ -361,8 +361,8 @@ main() -> int {
     rep = tr.replace("zero-shim", "z20g");
     sl = tr.slice(4, 8);
     uni = "αβγ";
-    b0 = tr.byte_at(0);
-    b1 = uni.byte_at(0);
+    b0 = tr.byte_at(0) else #outOfBounds -> -1;
+    b1 = uni.byte_at(0) else #outOfBounds -> -1;
     ord = "apple" < "banana" && "banana" != "apple" && ("ab" ++ "cd") == "abcd";
     _ = writeStdout("tr=" ++ tr ++ " n=${parts.len} p0=" ++ p0 ++ " p2=" ++ p2 ++ " rep=" ++ rep ++ " sl=" ++ sl ++ " ublen=${uni.byte_len} b0=${b0} b1=${b1} sw=${tr.starts_with("zed:")} ew=${tr.ends_with(":ok")} ct=${tr.contains("pure")} ord=${ord}\\n");
     if parts.len == 4 && rep == "zed:pure:z20g:ok" && sl == "pure" && uni.byte_len == 6 && ord { 0 } else { 17 }
