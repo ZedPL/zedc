@@ -1,0 +1,478 @@
+//! Pre-`v0.9.1` ARM64 Mach-O/ELF64 relocation parity, `B`/`BL` range veneers, callee-saved
+//! `x19-x28`/`d8-d15` + shrink-wrap phi-edge soundness, and NEON `f32x4`/SVE2 non-contract FMA RTG suite.
+
+PortCaps = [];
+
+import arm64_full.arm64_neon_f32x4.{
+    enc_fmadd_s,
+    enc_fmla_4s,
+    f32x4_stream_clobbers_callee_saved_v,
+    f32x4_stream_has_fma,
+    neon_f32_feat_mask,
+    verify_f32x4_stream,
+};
+import arm64_full.arm64_neon_f32x4_loop_vec.{NeonF32LoopImage, emit_neon_f32x4_loop, sim_neon_f32x4_exec};
+import arm64_full.arm64_opt_regalloc_31.{
+    arm64_opt_regalloc_31_for_os,
+    arm64_regalloc_31_default_cfg,
+    verify_arm64_regalloc_31_for_os,
+};
+import arm64_full.branch_relax.{
+    a64_bbuf_bcond,
+    a64_bbuf_cbz,
+    a64_bbuf_label,
+    a64_bbuf_new,
+    a64_bbuf_pad,
+    a64_bbuf_tbz,
+    a64_relax_and_emit,
+    verify_a64_relaxed,
+};
+import arm64_full.consts.{A64_COND, A64_OP, A64_REG};
+import arm64_full.encode.{encode_inst, mk_inst, words_to_bytes};
+import arm64_full.ir.{IrFunc, validate_ir_func};
+import arm64_full.ir_consts.{IR_OP, VTY};
+import arm64_full.lower_ctrl.{arm64_patch_branch26};
+import arm64_full.macho64_emit.{emit_macho64_arm64_obj};
+import arm64_full.macho64_emit_helpers.{ARM64_RELOC, DARWIN_MACHO, DarwinObjInput, DarwinReloc, DarwinSymbol};
+import arm64_full.neon_sve_swar.{
+    emit_neon_axpy_2d_kernel,
+    emit_neon_fmla_checked,
+    emit_sve2_predicated_axpy_loop,
+    opt_in_fma_policy,
+    secret_policy,
+    strict_ieee_policy,
+    vec_err_secret,
+    vec_err_strict_ieee_fma,
+    vec_ok,
+};
+import arm64_full.obj_emit.{arm64_emit_elf64_named, arm64_emit_macho64_named};
+import arm64_full.obj_emit_common.{Arm64ObjInput, OBJ_RELOC_EXT, OBJ_SYM_RODATA_NEG};
+import arm64_full.regalloc.{arm64_regalloc_cfg};
+import arm64_full.shrink_wrap.{arm64_detect_early_return_prefix};
+
+local gi(xs: [int], i: int, d: int) -> int = xs[i] else #outOfBounds -> @sentinel d;
+
+local gf(xs: [f32], i: int) -> f32 = xs[i] else #outOfBounds -> @sentinel 0.0;
+
+local read_u32_le(b: [int], o: int) -> int = gi(b, o, 0)
+    + gi(b, o + 1, 0) * 256
+    + gi(b, o + 2, 0) * 65536
+    + gi(b, o + 3, 0) * 16777216;
+
+local enc_w(op: int, rd: int, rn: int) -> int = encode_inst(mk_inst(op, rd, rn, 0, 0, 0, 0, 0));
+
+local has_elf_reloc_type(buf: [int], rtype: int) -> bool {
+    e_shoff = read_u32_le(buf, 40);
+    e_shentsize = read_u32_le(buf, 58) mod 65536;
+    e_shnum = read_u32_le(buf, 60) mod 65536;
+    loop s {
+        initial .found = false;
+        while s < e_shnum && !found;
+        sh = e_shoff + s * e_shentsize;
+        if read_u32_le(buf, sh + 4) == 4 {
+            roff = read_u32_le(buf, sh + 24);
+            rsz = read_u32_le(buf, sh + 32);
+            found' = loop k {
+                initial .hit = false;
+                while k * 24 < rsz && !hit;
+                if read_u32_le(buf, roff + k * 24 + 8) == rtype {
+                    hit' = true;
+                };
+            }.hit;
+        };
+    }.found
+}
+
+local has_macho_reloc_type(buf: [int], rtype: int) -> bool {
+    reloff = read_u32_le(buf, 160);
+    nreloc = read_u32_le(buf, 164);
+    loop k {
+        initial .hit = false;
+        while k < nreloc && !hit;
+        w1 = read_u32_le(buf, reloff + k * 8 + 4);
+        if w1 div 268435456 mod 16 == rtype {
+            hit' = true;
+        };
+    }.hit
+}
+
+local mk_p1_code() -> [int] = words_to_bytes(
+    [
+        enc_w(A64_OP[#adrp], A64_REG[#x0], 0),
+        enc_w(A64_OP[#add_imm], A64_REG[#x0], A64_REG[#x0]),
+        enc_w(A64_OP[#bl], 0, 0),
+        enc_w(A64_OP[#b], 0, 0),
+        enc_w(A64_OP[#ret], 0, A64_REG[#lr]),
+    ],
+);
+
+/// Pillar 1a: ELF64 & Mach-O64 `ADRP`/`ADD`/`B`/`BL` parity + Bug #2 RTG (illegal Mach-O `ADDEND` on
+/// `BRANCH26` and `GOT_LOAD_PAGE21`/`GOT_LOAD_PAGEOFF12`).
+local test_p1_macho_elf_reloc_parity() -> int {
+    code = mk_p1_code();
+    ro = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    inp = Arm64ObjInput(
+        code:,
+        rodata: ro,
+        fn_offs: [0],
+        fn_lens: [20],
+        fn_names: ["zed_reloc_entry"],
+        ext_names: ["ext_callee", "ext_tail"],
+        reloc_offs: [0, 4, 8, 12],
+        reloc_kinds: [
+            OBJ_RELOC_EXT[#page21],
+            OBJ_RELOC_EXT[#pageoff12],
+            OBJ_RELOC_EXT[#call26],
+            OBJ_RELOC_EXT[#jump26],
+        ],
+        reloc_syms: [OBJ_SYM_RODATA_NEG, OBJ_SYM_RODATA_NEG, 1, 2],
+        reloc_addends: [8, 8, 0, 0],
+    );
+    elf = arm64_emit_elf64_named(inp);
+    mac = arm64_emit_macho64_named(inp);
+    elf_ok = elf.len > 128
+        && gi(elf, 0, 0) == 127
+        && gi(elf, 18, 0) == 183
+        && has_elf_reloc_type(elf, 275)
+        && has_elf_reloc_type(elf, 277)
+        && has_elf_reloc_type(elf, 283)
+        && has_elf_reloc_type(elf, 282);
+    mac_ok = mac.len > 128
+        && read_u32_le(mac, 0) == 4277009103
+        && read_u32_le(mac, 4) == 16777228
+        && has_macho_reloc_type(mac, ARM64_RELOC[#addend])
+        && has_macho_reloc_type(mac, ARM64_RELOC[#page21])
+        && has_macho_reloc_type(mac, ARM64_RELOC[#pageoff12])
+        && has_macho_reloc_type(mac, ARM64_RELOC[#branch26]);
+    bad_call = arm64_emit_macho64_named(inp with { reloc_addends = [8, 8, 4, 0] }).len == 0;
+    bad_jmp = arm64_emit_macho64_named(inp with { reloc_addends = [8, 8, 0, -4] }).len == 0;
+    bad_gp21 = arm64_emit_macho64_named(
+        inp with {
+            reloc_offs = [0],
+            reloc_kinds = [OBJ_RELOC_EXT[#got_page21]],
+            reloc_syms = [1],
+            reloc_addends = [4],
+        },
+    ).len
+        == 0;
+    bad_gp12 = arm64_emit_macho64_named(
+        inp with {
+            reloc_offs = [4],
+            reloc_kinds = [OBJ_RELOC_EXT[#got_pageoff12]],
+            reloc_syms = [1],
+            reloc_addends = [4],
+        },
+    ).len
+        == 0;
+    bad_oob = arm64_emit_macho64_named(inp with { reloc_addends = [-9000000, 0, 0, 0] }).len == 0;
+    if !elf_ok { 11 } else if !mac_ok { 12 } else if !bad_call || !bad_jmp { 13 } else if !bad_gp21
+        || !bad_gp12 { 14 } else if !bad_oob { 15 } else { 0 }
+}
+
+/// Pillar 1b: Direct `macho64_emit` parity + negative controls (non-zero `BRANCH26` addend, unaligned frame).
+local test_p1b_darwin_macho_direct() -> int {
+    code = mk_p1_code();
+    ro = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    syms = [
+        DarwinSymbol(name: "zed_reloc_entry", section: DARWIN_MACHO[#sect_text], value: 0, is_extern: true),
+        DarwinSymbol(name: "ext_callee", section: 0, value: 0, is_extern: true),
+    ];
+    rels = [
+        DarwinReloc(
+            section: DARWIN_MACHO[#sect_text],
+            offset: 0,
+            rtype: ARM64_RELOC[#page21],
+            sym_idx: 0,
+            addend: 8,
+        ),
+        DarwinReloc(
+            section: DARWIN_MACHO[#sect_text],
+            offset: 8,
+            rtype: ARM64_RELOC[#branch26],
+            sym_idx: 1,
+            addend: 0,
+        ),
+    ];
+    inp = DarwinObjInput(code:, rodata: ro, data: [], frame_bytes: 16, symbols: syms, relocs: rels);
+    ok = emit_macho64_arm64_obj(inp).ok;
+    bad_add = !emit_macho64_arm64_obj(
+        inp with {
+            relocs = [
+                DarwinReloc(
+                    section: DARWIN_MACHO[#sect_text],
+                    offset: 8,
+                    rtype: ARM64_RELOC[#branch26],
+                    sym_idx: 1,
+                    addend: 4,
+                ),
+            ],
+        },
+    ).ok;
+    bad_stk = !emit_macho64_arm64_obj(inp with { frame_bytes = 8 }).ok;
+    if !ok || !bad_add || !bad_stk { 16 } else { 0 }
+}
+
+/// Pillar 2: `B`/`BL` range veneers (`TBZ/TBNZ` +-32 KiB, `CBZ/B.cond` +-1 MiB) and `arm64_patch_branch26`.
+local test_p2_branch_veneers() -> int {
+    b_in = a64_bbuf_label(a64_bbuf_pad(a64_bbuf_tbz(a64_bbuf_new(1), false, 0, 5, 0), 8190), 0);
+    in_ok = match a64_relax_and_emit(b_in) {
+        #invalidBranch -> false,
+        r -> r.long_count == 0 && verify_a64_relaxed(b_in, r),
+    };
+    b_out = a64_bbuf_label(a64_bbuf_pad(a64_bbuf_tbz(a64_bbuf_new(1), false, 0, 5, 0), 8191), 0);
+    out_ok = match a64_relax_and_emit(b_out) {
+        #invalidBranch -> false,
+        r -> r.long_count == 1 && verify_a64_relaxed(b_out, r),
+    };
+    b_big = a64_bbuf_label(
+        a64_bbuf_pad(a64_bbuf_bcond(a64_bbuf_cbz(a64_bbuf_new(1), false, 1, 0), A64_COND[#eq], 0), 262144),
+        0,
+    );
+    big_ok = match a64_relax_and_emit(b_big) {
+        #invalidBranch -> false,
+        r -> r.long_count == 2 && verify_a64_relaxed(b_big, r),
+    };
+    bad_c_buf = a64_bbuf_label(a64_bbuf_bcond(a64_bbuf_new(1), 16, 0), 0);
+    neg_cond = a64_relax_and_emit(bad_c_buf) is #invalidBranch;
+    neg_lbl = a64_relax_and_emit(a64_bbuf_cbz(a64_bbuf_new(1), false, 0, 9)) is #invalidBranch;
+    base_b = words_to_bytes([enc_w(A64_OP[#b], 0, 0), enc_w(A64_OP[#bl], 0, 0), enc_w(A64_OP[#ret], 0, 30)]);
+    p_b = arm64_patch_branch26(base_b, 0, 8, false);
+    p_bl = arm64_patch_branch26(base_b, 4, 0, true);
+    w_max = encode_inst(mk_inst(A64_OP[#b], 0, 0, 0, 0, 134217724, 0, 0));
+    w_min = encode_inst(mk_inst(A64_OP[#bl], 0, 0, 0, 0, -134217728, 0, 0));
+    patch_ok = p_b.len == 12
+        && read_u32_le(p_b, 0) == 335544322
+        && p_bl.len == 12
+        && read_u32_le(p_bl, 4) == 2550136831
+        && w_max == 335544320 + 33554431
+        && w_min == 2483027968 + 33554432;
+    p_bad = arm64_patch_branch26(base_b, 0, 12, false).len == 0
+        && arm64_patch_branch26(base_b, 0, 6, false).len == 0
+        && arm64_patch_branch26(base_b, 8, 0, false).len == 0
+        && encode_inst(mk_inst(A64_OP[#b], 0, 0, 0, 0, 134217728, 0, 0)) < 0;
+    if !in_ok { 21 } else if !out_ok { 22 } else if !big_ok { 23 } else if !neg_cond || !neg_lbl {
+        24
+    } else if !patch_ok || !p_bad { 25 } else { 0 }
+}
+
+local mk_ir_fn(
+    nb: int,
+    ops: [int],
+    vty: [int],
+    blk: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    aux: [int],
+    es: [int],
+    el: [int],
+    ed: [int],
+    esrc: [int],
+    cs: bool,
+) -> IrFunc {
+    e: [int] = [];
+    IrFunc(
+        num_blocks: nb,
+        ops:,
+        vty:,
+        blk:,
+        a0:,
+        a1:,
+        a2:,
+        imm:,
+        aux:,
+        is_secret: loop i {
+            initial .z: [int] = [];
+            while i < ops.len;
+            z' = z.push(0);
+        }.z,
+        call_args: e,
+        edge_start: es,
+        edge_len: el,
+        edge_dsts: ed,
+        edge_srcs: esrc,
+        switch_targets: e,
+        rodata_words: e,
+        cryptosafe: cs,
+        host_feats: 255,
+        max_gpr: 10,
+        max_fp: 8,
+    )
+}
+
+local all_in_range(xs: [int], lo: int, hi: int) -> bool = loop i {
+    initial .ok = xs.len > 0;
+    while i < xs.len && ok;
+    v = gi(xs, i, -1);
+    if v < lo || v > hi {
+        ok' = false;
+    };
+}.ok;
+
+/// Pillar 3a: Callee-saved `x19-x28`/`d8-d15` across calls + `x18` OS reservation policy.
+local test_p3a_callee_saved_and_x18() -> int {
+    ops = [
+        IR_OP[#param],
+        IR_OP[#fparam],
+        IR_OP[#call_direct],
+        IR_OP[#add],
+        IR_OP[#fadd],
+        IR_OP[#bitcast_f2i],
+        IR_OP[#add],
+        IR_OP[#ret],
+    ];
+    vty = [VTY[#i64], VTY[#f64], VTY[#i64], VTY[#i64], VTY[#f64], VTY[#i64], VTY[#i64], VTY[#void]];
+    fn_cs = mk_ir_fn(
+        1,
+        ops,
+        vty,
+        [0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 1, 4, 3, 6],
+        [0, 0, 0, 2, 1, 0, 5, -1],
+        [0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0],
+        [],
+        [],
+        [],
+        [],
+        false,
+    );
+    ra = arm64_regalloc_cfg(fn_cs);
+    cs_ok = validate_ir_func(fn_cs) >= 0
+        && all_in_range(ra.callee_gprs, 19, 28)
+        && all_in_range(ra.callee_fps, 8, 15)
+        && ra.frame_bytes >= 16
+        && ra.frame_bytes mod 16 == 0;
+    cfg = arm64_regalloc_31_default_cfg();
+    r_mac = arm64_opt_regalloc_31_for_os(fn_cs, cfg, #macos);
+    r_win = arm64_opt_regalloc_31_for_os(fn_cs, cfg, #windows);
+    r_lin = arm64_opt_regalloc_31_for_os(fn_cs, cfg, #linux);
+    bad_mac = r_mac with { alloc = r_mac.alloc with { vreg_phys = [18, 8, 0, 0, 0, 0, 0, -1] } };
+    os_ok = verify_arm64_regalloc_31_for_os(fn_cs, cfg, #macos, r_mac)
+        && verify_arm64_regalloc_31_for_os(fn_cs, cfg, #windows, r_win)
+        && verify_arm64_regalloc_31_for_os(fn_cs, cfg, #linux, r_lin)
+        && !verify_arm64_regalloc_31_for_os(fn_cs, cfg, #macos, bad_mac);
+    if !cs_ok { 31 } else if !os_ok { 32 } else { 0 }
+}
+
+/// Pillar 3b: Bug #1 RTG (`shrink_wrap.zed:266`): entry `br_if` phi-edge soundness + converse check.
+local test_p3b_shrink_wrap_phi_edges() -> int {
+    sw_ops = [
+        IR_OP[#param],
+        IR_OP[#const_i64],
+        IR_OP[#cmp_eq],
+        IR_OP[#br_if],
+        IR_OP[#ret],
+        IR_OP[#block_param],
+        IR_OP[#ret],
+    ];
+    sw_vty = [VTY[#i64], VTY[#i64], VTY[#i64], VTY[#void], VTY[#void], VTY[#i64], VTY[#void]];
+    fn_phi = mk_ir_fn(
+        3,
+        sw_ops,
+        sw_vty,
+        [0, 0, 0, 0, 1, 2, 2],
+        [0, 0, 0, 2, 0, 0, 5],
+        [0, 0, 1, 1, -1, 0, -1],
+        [0, 0, 0, 2, 0, 0, 0],
+        [0, 0, 0, -1, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0],
+        [0],
+        [1],
+        [5],
+        [0],
+        false,
+    );
+    fn_clean = mk_ir_fn(
+        3,
+        [IR_OP[#param], IR_OP[#const_i64], IR_OP[#cmp_eq], IR_OP[#br_if], IR_OP[#ret], IR_OP[#ret]],
+        [VTY[#i64], VTY[#i64], VTY[#i64], VTY[#void], VTY[#void], VTY[#void]],
+        [0, 0, 0, 0, 1, 2],
+        [0, 0, 0, 2, 0, 0],
+        [0, 0, 1, 1, -1, -1],
+        [0, 0, 0, 2, 0, 0],
+        [0, 0, 0, -1, 0, 0],
+        [0, 0, 0, -1, 0, 0],
+        [0, 0, 0, 0],
+        [0, 0, 0, 1],
+        [0],
+        [0],
+        false,
+    );
+    phi_valid = validate_ir_func(fn_phi) >= 0;
+    phi_rejected = arm64_detect_early_return_prefix(fn_phi) is #noShrinkWrap;
+    clean_ok = !(arm64_detect_early_return_prefix(fn_clean) is #noShrinkWrap);
+    cs_neg = arm64_detect_early_return_prefix(fn_clean with { cryptosafe = true }) is #noShrinkWrap;
+    if !phi_valid { 33 } else if !phi_rejected { 34 } else if !clean_ok { 35 } else if !cs_neg { 36 } else {
+        0
+    }
+}
+
+/// Pillar 4: NEON `f32x4` non-contract FMA (`-ffp-contract=off` vs `@approx`) and SVE2 strict/FMA parity.
+local test_p4_neon_f32x4_and_sve2_fma() -> int {
+    feat = neon_f32_feat_mask();
+    neg_ok = enc_fmla_4s(0, 1, 2, false) is #strictFpContractForbidden
+        && enc_fmadd_s(0, 1, 2, 3, false) is #strictFpContractForbidden
+        && emit_neon_f32x4_loop(#axpyF32, false, feat, true, true) is #cryptosafeSkipped
+        && emit_neon_f32x4_loop(#axpyF32, false, feat, false, false) is #aliasingHazard;
+    a: f32 = 1.000244140625;
+    neg1: f32 = -1.0;
+    mem: [f32] = [a, a, a, a, neg1, neg1, neg1, neg1];
+    strict_ok = match emit_neon_f32x4_loop(#axpyF32, false, feat, false, true) {
+        (img is NeonF32LoopImage) -> {
+            sim = sim_neon_f32x4_exec(img, mem, 0, 16, 4, 0, a);
+            ref_y: f32 = a * a + neg1;
+            !img.has_fma
+                && !f32x4_stream_has_fma(img.words)
+                && !f32x4_stream_clobbers_callee_saved_v(img.words)
+                && img.fmla_4s_count == 0
+                && sim.ok
+                && gf(sim.mem, 4) == ref_y
+                && gf(sim.mem, 7) == ref_y
+        },
+        _ -> false,
+    };
+    approx_ok = match emit_neon_f32x4_loop(#axpyF32, true, feat, false, true) {
+        (img is NeonF32LoopImage) -> {
+            sim = sim_neon_f32x4_exec(img, mem, 0, 16, 4, 0, a);
+            ref_strict: f32 = a * a + neg1;
+            img.has_fma
+                && img.fmla_4s_count == 3
+                && !verify_f32x4_stream(img.words, img.bytes, false)
+                && verify_f32x4_stream(img.words, img.bytes, true)
+                && !f32x4_stream_clobbers_callee_saved_v(img.words)
+                && sim.ok
+                && gf(sim.mem, 4) == ref_strict
+        },
+        _ -> false,
+    };
+    p_strict = strict_ieee_policy(65535);
+    p_fma = opt_in_fma_policy(65535);
+    p_sec = secret_policy(65535);
+    sve_ok = emit_neon_axpy_2d_kernel(p_strict, 0, 1, 2, 3).status == vec_ok()
+        && emit_neon_fmla_checked(p_strict, 0, 1, 2).status == vec_err_strict_ieee_fma()
+        && emit_neon_fmla_checked(p_fma, 0, 1, 2).status == vec_ok()
+        && emit_sve2_predicated_axpy_loop(p_strict, 0, 1, 2, 3, 0, 0, 1, 2).words.len == 9
+        && emit_sve2_predicated_axpy_loop(p_fma, 0, 1, 2, 3, 0, 0, 1, 2).words.len == 8
+        && emit_sve2_predicated_axpy_loop(p_sec, 0, 1, 2, 3, 0, 0, 1, 2).status == vec_err_secret();
+    if !neg_ok { 41 } else if !strict_ok { 42 } else if !approx_ok { 43 } else if !sve_ok { 44 } else { 0 }
+}
+
+main() -> int {
+    r1 = test_p1_macho_elf_reloc_parity();
+    if r1 != 0 { r1 } else {
+        r1b = test_p1b_darwin_macho_direct();
+        if r1b != 0 { r1b } else {
+            r2 = test_p2_branch_veneers();
+            if r2 != 0 { r2 } else {
+                r3a = test_p3a_callee_saved_and_x18();
+                if r3a != 0 { r3a } else {
+                    r3b = test_p3b_shrink_wrap_phi_edges();
+                    if r3b != 0 { r3b } else { test_p4_neon_f32x4_and_sve2_fma() }
+                }
+            }
+        }
+    }
+}
