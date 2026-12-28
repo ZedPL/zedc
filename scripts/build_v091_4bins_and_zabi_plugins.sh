@@ -1062,7 +1062,7 @@ for entry in "${BIN_ENTRIES[@]}"; do
     "$COMPILER_BIN" build --wasi "$src_zed" -o "$bin_out"
     chmod 0644 "$bin_out"
   else
-    ZED_S1_VERIFY_LIVE_ZERO=1 "$COMPILER_BIN" emit-obj "$src_zed" "$obj_out"
+    ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$COMPILER_BIN" emit-obj "$src_zed" "$obj_out"
     [ -s "$obj_out" ] || die "emit-obj produced empty object for ${bname}"
     for tok in "$LD_BIN" "$STAGED_PURE_START" "$STAGED_PURE_AR" "$obj_out" "$bin_out"; do
       if is_forbidden_zero_c_shim_token "$tok"; then
@@ -1070,6 +1070,7 @@ for entry in "${BIN_ENTRIES[@]}"; do
       fi
     done
     "$LD_BIN" -static -nostdlib --build-id=none -s -e _start \
+      --wrap=__rt_sys_mmap --wrap=__rt_sys_munmap \
       "$STAGED_PURE_START" "$obj_out" --start-group "$STAGED_PURE_AR" --end-group -o "$bin_out"
     chmod 0755 "$bin_out"
     verify_zero_c_shim_elf_binary "$bin_out"

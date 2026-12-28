@@ -79,6 +79,20 @@ if [ "$SYNC_SITE" -eq 1 ]; then
     "${SITE_DIR}/arch/x86_64" \
     "${SITE_DIR}/arch/aarch64" \
     "${SITE_DIR}/omarchy/zedpl-bin/.omarchy"
+  shopt -s nullglob
+  NEW_X86_PKGS=("${ARCH_DIR}/x86_64"/zedpl-bin-*.pkg.tar.zst)
+  NEW_ARM_PKGS=("${ARCH_DIR}/aarch64"/zedpl-bin-*.pkg.tar.zst)
+  [ ${#NEW_X86_PKGS[@]} -gt 0 ] || die "no x86_64 .pkg.tar.zst files found in ${ARCH_DIR}/x86_64"
+  [ ${#NEW_ARM_PKGS[@]} -gt 0 ] || die "no aarch64 .pkg.tar.zst files found in ${ARCH_DIR}/aarch64"
+  for arch_sub in x86_64 aarch64; do
+    OLD_PKGS=(
+      "${SITE_DIR}/arch/${arch_sub}"/zedpl-bin-*.pkg.tar.zst
+      "${SITE_DIR}/arch/${arch_sub}"/zedpl-bin-*.pkg.tar.zst.sig
+    )
+    if [ ${#OLD_PKGS[@]} -gt 0 ]; then
+      rm -f "${OLD_PKGS[@]}"
+    fi
+  done
   cp -f "${ARCH_DIR}/x86_64"/* "${SITE_DIR}/arch/x86_64/"
   cp -f "${ARCH_DIR}/aarch64"/* "${SITE_DIR}/arch/aarch64/"
   cp -f \
@@ -90,7 +104,7 @@ if [ "$SYNC_SITE" -eq 1 ]; then
     "${SITE_DIR}/omarchy/zedpl-bin/.omarchy/package.json"
   (
     cd "$SITE_DIR"
-    git add arch omarchy
+    git add -A arch omarchy
     if ! git diff --cached --quiet; then
       git commit -m "chore(omarchy): publish zedpl-bin ${TAG_NAME} pacman repo & recipe"
       git_with_auth push origin HEAD

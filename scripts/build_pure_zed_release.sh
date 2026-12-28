@@ -13,7 +13,8 @@
 #   scripts/build_pure_zed_release.sh sync-version --tag <tag> [--version-file <path>]
 #   scripts/build_pure_zed_release.sh sync-commit --commit <commit> [--cli-targets-file <path>] [--cli-parse-flags-file <path>]
 #   scripts/build_pure_zed_release.sh bootstrap [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out <path>]
-#   scripts/build_pure_zed_release.sh stage-pure-rt --stage-dir <dir> [--compiler <bin>] [--v21-compiler <bin>] [--target <id>] [--pure-rt-archive <path>] [--pure-start-obj <path>] [--dry-run]
+#   scripts/build_pure_zed_release.sh stage-pure-rt --stage-dir <dir> [--compiler <bin>] [--v21-compiler <bin>] [--target <id>] [--pure-rt-archive <path>] [--pure-start-obj <path>] [--valgrind-slab] [--jobs <N>] [--strict-compiler-env] [--dry-run]
+#   scripts/build_pure_zed_release.sh boot-fixpoint --stage0 <bin> --out-dir <dir> [--jobs <N>] [--selfhost-timeout <secs>] [--timeout <secs>] [--ld <bin>] [--allow-shim-present] [--dry-run] [--json] [--keep-workdir]
 #   scripts/build_pure_zed_release.sh build-native --target <id> --tag <tag> [--mode bins|full] [--zero-c-shim] [--skip-plugins|--pure-zed-plugins|--allow-c-plugins] [--ld <bin>] [--pure-rt-archive <path>] [--pure-start-obj <path>] [options]
 #     NOTE: Standalone `bins/*` entrypoints (`--mode bins`, matching BOOT v27 Stage 5:
 #           `zed/selfhost/bins/{zedc_host,zedc_cross,zedi,zedsh}/main.zed`) and Pure-Zed
@@ -83,6 +84,7 @@ CANONICAL_OS_DYLIB_STEMS=(
 _CLEANUP_WASI_STAGE=""
 _CLEANUP_SRC_STAGE=""
 _CLEANUP_PURE_RT_WORK=""
+_CLEANUP_BOOT_FIXPOINT_WORK=""
 
 die() {
   echo "error: $*" >&2
@@ -234,6 +236,10 @@ sync_zedc_full_build_commit() {
 }
 
 cleanup_on_exit() {
+  if [ -n "${_CLEANUP_BOOT_FIXPOINT_WORK:-}" ]; then
+    cleanup_wasi_stage "$_CLEANUP_BOOT_FIXPOINT_WORK"
+    _CLEANUP_BOOT_FIXPOINT_WORK=""
+  fi
   if [ -n "${_CLEANUP_PURE_RT_WORK:-}" ]; then
     cleanup_wasi_stage "$_CLEANUP_PURE_RT_WORK"
     _CLEANUP_PURE_RT_WORK=""
@@ -1487,6 +1493,7 @@ audit_pure_rt_archive_and_start() {
   local start_o="$2"
   local target_id="${3:-x86_64-linux}"
   local tier0_only="${4:-0}"
+  local valgrind_slab="${5:-0}"
   if is_forbidden_zero_c_shim_token "$archive_a" "$target_id"; then
     die "--zero-c-shim forbids C-shim/libc archive path: ${archive_a}"
   fi
@@ -1496,13 +1503,14 @@ audit_pure_rt_archive_and_start() {
   [ -s "$archive_a" ] || die "missing or empty pure-Zed runtime archive: ${archive_a}"
   [ -s "$start_o" ] || die "missing or empty pure-Zed startup object: ${start_o}"
   command -v node >/dev/null 2>&1 || die "node is required to audit pure-Zed runtime archive"
-  node - "$archive_a" "$start_o" "$target_id" "$tier0_only" <<'NODE'
+  node - "$archive_a" "$start_o" "$target_id" "$tier0_only" "$valgrind_slab" <<'NODE'
 const { spawnSync } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
 
-const [archiveA, startO, targetId, tier0Str] = process.argv.slice(2);
+const [archiveA, startO, targetId, tier0Str, vgSlabStr] = process.argv.slice(2);
 const tier0Only = tier0Str === "1";
+const valgrindSlab = vgSlabStr === "1";
 const fail = (msg) => {
   console.error(msg);
   process.exit(1);
@@ -1711,10 +1719,70 @@ if (unresolvedInternal.length > 0) {
   fail(`${archiveA}: unresolved internal runtime symbols (${targetId}): ${JSON.stringify(unresolvedInternal.slice(0, 20))}`);
 }
 
+if (isLinux && !tier0Only && owners.has(`${pfx}__rt_sys_mmap`)) {
+  for (const wrapSym of ["__wrap___rt_sys_mmap", "__wrap___rt_sys_munmap"]) {
+    if (!owners.has(wrapSym)) {
+      fail(`${archiveA}: missing required slab interposition wrapper symbol: ${wrapSym}`);
+    }
+  }
+}
+
+let vgSymCount = 0;
+let vgMagicNopCount = 0;
+if (targetId === "x86_64-linux" && !tier0Only) {
+  const VG_MAGIC_NOP = Buffer.from([
+    0x48, 0xc1, 0xc7, 0x03,
+    0x48, 0xc1, 0xc7, 0x0d,
+    0x48, 0xc1, 0xc7, 0x3d,
+    0x48, 0xc1, 0xc7, 0x33,
+    0x48, 0x87, 0xdb,
+  ]);
+  const archiveBytes = fs.readFileSync(archiveA);
+  let pos = 0;
+  while (pos >= 0 && pos <= archiveBytes.length - VG_MAGIC_NOP.length) {
+    const hit = archiveBytes.indexOf(VG_MAGIC_NOP, pos);
+    if (hit < 0) break;
+    vgMagicNopCount += 1;
+    pos = hit + VG_MAGIC_NOP.length;
+  }
+  const RT_VG_SYM_RE = /^(__rt_vg_client_req|__rt_vg_req5)$|s1_vg_slab|vg_client_req/i;
+  const rtVgDefs = [...owners.keys()].filter((s) => RT_VG_SYM_RE.test(s)).sort();
+  const rtVgUndefs = [...undefs].filter((s) => RT_VG_SYM_RE.test(s)).sort();
+  const hasVgMember = members.includes("z20a_vg_client_req.o");
+  vgSymCount = rtVgDefs.length;
+
+  if (valgrindSlab) {
+    if (!hasVgMember) {
+      fail(`Archive Control 0 FAILED (${archiveA}): --valgrind-slab archive missing z20a_vg_client_req.o`);
+    }
+    if (vgSymCount !== 2 || !owners.has("__rt_vg_client_req") || !owners.has("__rt_vg_req5")) {
+      fail(
+        `Archive Control 0 FAILED (${archiveA}): --valgrind-slab archive expected exactly 2 runtime VG syms ` +
+          `(__rt_vg_client_req, __rt_vg_req5), got ${vgSymCount}: ${JSON.stringify(rtVgDefs)}`,
+      );
+    }
+    if (vgMagicNopCount !== 1) {
+      fail(
+        `Archive Control 0 FAILED (${archiveA}): --valgrind-slab archive expected exactly 1 Valgrind magic NOP, ` +
+          `got ${vgMagicNopCount}`,
+      );
+    }
+  } else {
+    if (hasVgMember || vgSymCount !== 0 || rtVgUndefs.length !== 0 || vgMagicNopCount !== 0) {
+      fail(
+        `Archive Control 0 FAILED (${archiveA}): default archive must contain 0 VG members, 0 runtime VG syms, ` +
+          `and 0 magic NOPs (got member=${hasVgMember}, defs=${JSON.stringify(rtVgDefs)}, ` +
+          `undefs=${JSON.stringify(rtVgUndefs)}, magic_nops=${vgMagicNopCount})`,
+      );
+    }
+  }
+}
+
 console.log(
   `PURE_RT_AUDIT_OK: target=${targetId} members=${members.length} globals=${owners.size} ` +
     `archive_bytes=${fs.statSync(archiveA).size} start_bytes=${fs.statSync(startO).size} ` +
-    `duplicates=0 forbidden_c_shim_syms=0 unresolved_internal=0`,
+    `duplicates=0 forbidden_c_shim_syms=0 unresolved_internal=0 ` +
+    `valgrind_slab=${valgrindSlab ? 1 : 0} vg_syms=${vgSymCount} vg_magic_nops=${vgMagicNopCount}`,
 );
 NODE
 }
@@ -1995,15 +2063,15 @@ format_zero_c_shim_link_cmd() {
   done
   case "$target_id" in
     x86_64-linux)
-      printf '%s -static -nostdlib --build-id=none%s -e _start %s %s --start-group %s --end-group -o %s\n' \
+      printf '%s -static -nostdlib --build-id=none%s -e _start --wrap=__rt_sys_mmap --wrap=__rt_sys_munmap %s %s --start-group %s --end-group -o %s\n' \
         "$ld_bin" "$([ "$strip_flag" = "1" ] && printf ' -s')" "$start_obj" "$zed_obj" "$pure_archive" "$out_exe"
       ;;
     aarch64-linux)
-      printf '%s -m aarch64linux -static -nostdlib --build-id=none%s -e _start %s %s --start-group %s --end-group -o %s\n' \
+      printf '%s -m aarch64linux -static -nostdlib --build-id=none%s -e _start --wrap=__rt_sys_mmap --wrap=__rt_sys_munmap %s %s --start-group %s --end-group -o %s\n' \
         "$ld_bin" "$([ "$strip_flag" = "1" ] && printf ' -s')" "$start_obj" "$zed_obj" "$pure_archive" "$out_exe"
       ;;
     riscv64-linux)
-      printf '%s -m elf64lriscv -static -nostdlib --build-id=none%s -e _start %s %s --start-group %s --end-group -o %s\n' \
+      printf '%s -m elf64lriscv -static -nostdlib --build-id=none%s -e _start --wrap=__rt_sys_mmap --wrap=__rt_sys_munmap %s %s --start-group %s --end-group -o %s\n' \
         "$ld_bin" "$([ "$strip_flag" = "1" ] && printf ' -s')" "$start_obj" "$zed_obj" "$pure_archive" "$out_exe"
       ;;
     x86_64-macos)
@@ -2054,7 +2122,7 @@ link_stage_binary_zero_c_shim() {
       if [ "$strip_flag" = "1" ]; then
         ld_args+=(-s)
       fi
-      ld_args+=(-e _start "$start_obj" "$zed_obj" --start-group "$pure_archive" --end-group -o "$out_exe")
+      ld_args+=(-e _start --wrap=__rt_sys_mmap --wrap=__rt_sys_munmap "$start_obj" "$zed_obj" --start-group "$pure_archive" --end-group -o "$out_exe")
       "$ld_bin" "${ld_args[@]}"
       chmod 0755 "$out_exe"
       verify_zero_c_shim_release_elf "$out_exe" "x86_64-linux"
@@ -2066,7 +2134,7 @@ link_stage_binary_zero_c_shim() {
       if [ "$strip_flag" = "1" ]; then
         ld_args+=(-s)
       fi
-      ld_args+=(-e _start "$start_obj" "$zed_obj" --start-group "$pure_archive" --end-group -o "$out_exe")
+      ld_args+=(-e _start --wrap=__rt_sys_mmap --wrap=__rt_sys_munmap "$start_obj" "$zed_obj" --start-group "$pure_archive" --end-group -o "$out_exe")
       "$ld_bin" "${ld_args[@]}"
       chmod 0755 "$out_exe"
       verify_zero_c_shim_release_elf "$out_exe" "$target_id"
@@ -2135,6 +2203,8 @@ stage_pure_rt_bundle_cross_target() {
   local start_o="$4"
   local tmp_work="$5"
   local tier0_only="${6:-0}"
+  local jobs_override="${7:-}"
+  local strict_compiler_env="${8:-0}"
 
   [ -f "$CROSS_RT_OBJ_EMITTER" ] || die "missing cross-target pure-Zed RT object emitter: ${CROSS_RT_OBJ_EMITTER}"
   local rt_emit_mode=""
@@ -2143,7 +2213,7 @@ stage_pure_rt_bundle_cross_target() {
   fi
 
   echo "==> Building cross-target pure-Zed runtime archive (${target_id}, tier0_only=${tier0_only}, emit=${rt_emit_mode:-tier0})..." >&2
-  node - "$REPO_ROOT" "$compiler_bin" "$final_ar" "$start_o" "$PURE_RT_GAP_DIR" "$PURE_RT_ECS_DIR" "$PURE_RT_TAIL_DIR" "$PURE_RT_OS_DIR" "$tmp_work" "$target_id" "$rt_emit_mode" "$tier0_only" "$CROSS_RT_OBJ_EMITTER" >&2 <<'NODE'
+  node - "$REPO_ROOT" "$compiler_bin" "$final_ar" "$start_o" "$PURE_RT_GAP_DIR" "$PURE_RT_ECS_DIR" "$PURE_RT_TAIL_DIR" "$PURE_RT_OS_DIR" "$tmp_work" "$target_id" "$rt_emit_mode" "$tier0_only" "$jobs_override" "$strict_compiler_env" >&2 <<'NODE'
 const { execFile } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -2151,9 +2221,11 @@ const path = require("node:path");
 
 const [
   repoRoot, compiler, finalAr, startO, gapDir, ecsDir, tailDir, osDir,
-  workDir, targetId, emitMode, tier0Str,
+  workDir, targetId, emitMode, tier0Str, jobsStr, strictEnvStr,
 ] = process.argv.slice(2);
 const tier0Only = tier0Str === "1";
+const strictCompilerEnv = strictEnvStr === "1";
+const requestedJobs = jobsStr ? Number(jobsStr) : 0;
 
 function which(...names) {
   const dirs = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
@@ -2180,7 +2252,13 @@ if (!arBin || !nmBin) {
 
 const Z20A_UNITS = [
   ["z13_slab_rc.o", "zed/prelude/rt_exports_s1_abi/s1_abi_slab_rc.zed", false,
-    [["s1_int_dup", "s1_z13_int_dup"], ["s1_int_drop", "s1_z13_int_drop"], ["s1_int_return_main", "s1_z13_int_return_main"]], []],
+    [
+      ["s1_int_dup", "s1_z13_int_dup"],
+      ["s1_int_drop", "s1_z13_int_drop"],
+      ["s1_int_return_main", "s1_z13_int_return_main"],
+      ["slab_wrap_sys_mmap", "__wrap___rt_sys_mmap"],
+      ["slab_wrap_sys_munmap", "__wrap___rt_sys_munmap"],
+    ], []],
   ["z13_arr_str_math.o", "zed/prelude/rt_exports_s1_abi/s1_abi_arr_str_math.zed", false,
     [["s1_int_pow", "s1_z13_int_pow"]], []],
   ["z14_coll_map_set.o", "zed/prelude/rt_exports_s1_coll/s1_coll_map_set_abi.zed", true,
@@ -2198,11 +2276,10 @@ const Z20A_UNITS = [
   ["z20a_gap_abi.o", "zed/prelude/rt_unified_pure/rt_unified_gap_abi.zed", false, [], []],
   ["z20a_math_str_abi.o", "zed/prelude/rt_unified_pure/rt_unified_math_str_abi.zed", false, [], []],
 ];
-const GAP_UNITS = [
-  "s1_gap_fs", "s1_gap_fs_dir", "s1_gap_os_cli", "s1_gap_os_proc",
-  "s1_gap_tty", "s1_gap_f64_core", "s1_gap_f64_trig", "s1_gap_int_math",
-  "s1_gap_str", "s1_gap_str_ops", "s1_gap_arr", "s1_gap_misc",
-  "s1_gap_net", "s1_gap_net_dgram", "s1_gap_store",
+const AUTO_DISCOVER_SKIP_SUFFIXES = [
+  "_rtg_tests", "_tests", "_test", "_hw_harness", "_harness",
+  "_showcase_app", "_showcase", "_real_app", "_app",
+  "_elf_glue", "_elf_stubs", "_manifest", "_manifest_table",
 ];
 const ECS_UNITS = [
   "s1_ecs_v091_abi", "s1_ecs_v091_unboxed", "s1_ecs_v091_aux", "s1_ecs_v091_gen_dense",
@@ -2223,12 +2300,24 @@ const Z15_BYTES_REDEFS = [
   ["s1_rat_div", "s1_rtk_rat_div"], ["s1_rat_cmp", "s1_rtk_rat_cmp"],
   ["s1_rat_to_f64", "s1_rtk_rat_to_f64"],
 ];
-const EXPORT_C_RE = /@export_c\s*\(\s*"([^"]+)"\s*\)\s*(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/g;
+const EXPORT_C_FN_RE = /@export_c\(\s*"([^"]+)"\s*\)\s*(?:@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?\s*)*(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm;
+const TOP_DECL_RE = /^(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|=|:)/gm;
 const DEF_TYPES = new Set(["T", "D", "R", "B", "W", "S"]);
 
-function run(cmd, cwd) {
+function makeCompilerEnv() {
+  const env = { ...process.env };
+  if (strictCompilerEnv) {
+    env.ZED_S1_VERIFY_LIVE_ZERO = "1";
+    env.ZED_RT_STRICT = "1";
+  } else {
+    delete env.ZED_S1_VERIFY_LIVE_ZERO;
+  }
+  return env;
+}
+
+function run(cmd, cwd, env) {
   return new Promise((resolve, reject) => {
-    execFile(cmd[0], cmd.slice(1), { cwd: cwd || undefined, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile(cmd[0], cmd.slice(1), { cwd: cwd || undefined, env: env || undefined, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) {
         reject(new Error(`command failed (${cmd.join(" ")}):\n${stdout || ""}\n${stderr || ""}`));
       } else {
@@ -2236,6 +2325,77 @@ function run(cmd, cwd) {
       }
     });
   });
+}
+
+function stripZedComments(src, stripStrings) {
+  const out = [];
+  let i = 0;
+  const n = src.length;
+  let blockDepth = 0;
+  let inStr = false;
+  while (i < n) {
+    const ch = src[i];
+    const nxt = i + 1 < n ? src[i + 1] : "";
+    if (blockDepth > 0) {
+      if (ch === "/" && nxt === "*") { blockDepth += 1; out.push("  "); i += 2; }
+      else if (ch === "*" && nxt === "/") { blockDepth -= 1; out.push("  "); i += 2; }
+      else { out.push(ch === "\n" ? "\n" : " "); i += 1; }
+    } else if (inStr) {
+      if (ch === "\\" && i + 1 < n) {
+        out.push(stripStrings ? "  " : src.slice(i, i + 2));
+        i += 2;
+      } else if (ch === '"') {
+        inStr = false;
+        out.push('"');
+        i += 1;
+      } else {
+        out.push(stripStrings ? (ch === "\n" ? "\n" : " ") : ch);
+        i += 1;
+      }
+    } else if (ch === "/" && nxt === "/") {
+      while (i < n && src[i] !== "\n") { out.push(" "); i += 1; }
+    } else if (ch === "/" && nxt === "*") {
+      blockDepth = 1; out.push("  "); i += 2;
+    } else if (ch === '"') {
+      inStr = true; out.push('"'); i += 1;
+    } else {
+      out.push(ch); i += 1;
+    }
+  }
+  return out.join("");
+}
+
+function discoverOptionalRuntimeUnits(dirPath) {
+  if (!fs.existsSync(dirPath) || !fs.statSync(dirPath).isDirectory()) return [];
+  const entries = fs.readdirSync(dirPath).filter((f) => f.endsWith(".zed")).sort();
+  const out = [];
+  for (const fname of entries) {
+    const stem = fname.slice(0, -4);
+    if (AUTO_DISCOVER_SKIP_SUFFIXES.some((suf) => stem.endsWith(suf))) continue;
+    const full = path.join(dirPath, fname);
+    if (!fs.statSync(full).isFile()) continue;
+    const cleaned = stripZedComments(fs.readFileSync(full, "utf8"), true);
+    if (/^[ \t]*main\s*\(/m.test(cleaned)) continue;
+    out.push({ stem, fullPath: full });
+  }
+  return out;
+}
+
+function parseOwnDeclaredSymbols(zedSrc, redefs, pfx) {
+  const cleaned = stripZedComments(zedSrc, false);
+  const own = new Set();
+  for (const m of cleaned.matchAll(EXPORT_C_FN_RE)) {
+    own.add(`${pfx}${m[1]}`);
+    own.add(`${pfx}${m[2]}`);
+  }
+  for (const m of cleaned.matchAll(TOP_DECL_RE)) {
+    own.add(`${pfx}${m[1]}`);
+  }
+  for (const [oldS, newS] of redefs) {
+    own.add(`${pfx}${oldS}`);
+    own.add(`${pfx}${newS}`);
+  }
+  return own;
 }
 
 async function nmDefined(obj) {
@@ -2288,96 +2448,127 @@ async function mapPool(items, concurrency, fn) {
   const pfx = targetId.endsWith("-macos") ? "_" : "";
   const isFile = (p) => fs.existsSync(p) && fs.statSync(p).isFile();
   const isDir = (p) => fs.existsSync(p) && fs.statSync(p).isDirectory();
-  const gapPresent = isDir(gapDir) ? GAP_UNITS.filter((u) => isFile(path.join(gapDir, `${u}.zed`))) : [];
+  const gapDiscovered = discoverOptionalRuntimeUnits(gapDir);
   const ecsPresent = isDir(ecsDir) ? ECS_UNITS.filter((u) => isFile(path.join(ecsDir, `${u}.zed`))) : [];
-  const tailPaths = isDir(tailDir)
-    ? fs.readdirSync(tailDir).filter((f) => /^s1_tail_.*_abi\.zed$/.test(f)).sort().map((f) => path.join(tailDir, f))
-    : [];
-  const hasTailBytes = tailPaths.some((p) => path.basename(p, ".zed") === "s1_tail_bytes_abi");
+  const tailDiscovered = discoverOptionalRuntimeUnits(tailDir);
+  const hasTailBytes = tailDiscovered.some((u) => u.stem === "s1_tail_bytes_abi");
 
   const jobs = [];
   for (const [oname, zrel, locM, baseRedefs, locEx] of Z20A_UNITS) {
     let redefs = [...baseRedefs];
-    if (oname === "z14_coll_clo_io.o" && gapPresent.length > 0) redefs = [...redefs, ...Z14_GAP_REDEFS];
-    else if (oname === "z15_num_bytes_any.o" && hasTailBytes) redefs = [...redefs, ...Z15_BYTES_REDEFS];
+    if (oname === "z14_coll_clo_io.o" && gapDiscovered.length > 0) {
+      const seen = new Set(redefs.map((p) => p[0]));
+      redefs = [...redefs, ...Z14_GAP_REDEFS.filter((p) => !seen.has(p[0]))];
+    } else if (oname === "z15_num_bytes_any.o" && hasTailBytes) {
+      const seen = new Set(redefs.map((p) => p[0]));
+      redefs = [...redefs, ...Z15_BYTES_REDEFS.filter((p) => !seen.has(p[0]))];
+    }
     jobs.push([oname, path.join(repoRoot, zrel), locM, redefs, locEx]);
   }
-  for (const u of gapPresent) {
-    const redefs = u === "s1_gap_misc" ? [["s1_box_pair_taglist", "s1_z20b_box_pair_taglist"]] : [];
-    jobs.push([`z20b_${u}.o`, path.join(gapDir, `${u}.zed`), true, redefs, []]);
+  for (const u of gapDiscovered) {
+    const redefs = u.stem === "s1_gap_misc" ? [["s1_box_pair_taglist", "s1_z20b_box_pair_taglist"]] : [];
+    jobs.push([`z20d_gap_${u.stem}.o`, u.fullPath, true, redefs, []]);
   }
   for (const u of ecsPresent) {
     jobs.push([`z17_${u}.o`, path.join(ecsDir, `${u}.zed`), true, [], []]);
   }
-  for (const zp of tailPaths) {
-    jobs.push([`z20b2_${path.basename(zp, ".zed")}.o`, zp, true, [], []]);
+  for (const u of tailDiscovered) {
+    jobs.push([`z20d_tail_${u.stem}.o`, u.fullPath, true, [], []]);
   }
   const ttyBridge = path.join(osDir, "s1_os_tty_bridge.zed");
   if (isFile(ttyBridge)) jobs.push(["z16_tty_bridge.o", ttyBridge, true, [], []]);
 
+  const compEnv = makeCompilerEnv();
+
   async function compileOne([oname, zpath, locMangled, redefs, locExact]) {
     const outO = path.join(objDir, oname);
     if (emitMode === "build-emit-obj") {
-      await run([compiler, "build", "--emit-obj", "--target", targetId, zpath, "-o", outO], repoRoot);
+      await run([compiler, "build", "--emit-obj", "--target", targetId, zpath, "-o", outO], repoRoot, compEnv);
     } else if (emitMode === "build-target-obj") {
-      await run([compiler, "build", "--target", targetId, zpath, "-o", outO], repoRoot);
+      await run([compiler, "build", "--target", targetId, zpath, "-o", outO], repoRoot, compEnv);
     } else if (emitMode === "emit-arm64" || emitMode === "emit-riscv64") {
-      await run([compiler, emitMode, zpath, outO], repoRoot);
+      await run([compiler, emitMode, zpath, outO], repoRoot, compEnv);
     } else {
-      await run([compiler, "emit-obj", "--target", targetId, zpath, outO], repoRoot);
+      await run([compiler, "emit-obj", "--target", targetId, zpath, outO], repoRoot, compEnv);
     }
 
-    let defs = await nmDefined(outO);
+    const defs = await nmDefined(outO);
+    const srcTxt = fs.readFileSync(zpath, "utf8");
+    const redefMap = new Map();
+    for (const [oldS, newS] of redefs) {
+      if (oldS !== newS && !redefMap.has(`${pfx}${oldS}`)) redefMap.set(`${pfx}${oldS}`, `${pfx}${newS}`);
+    }
+    const locExactSet = new Set(locExact.map((x) => `${pfx}${x}`));
+    const entryRedefs = [];
+    const entryLocalize = new Set();
+    const postEntryDefs = new Set(defs);
     const entryPfx = `${pfx}zed$entry$`;
     const entrySyms = [...defs].filter((s) => s.startsWith(entryPfx)).sort();
     if (entrySyms.length > 0) {
-      const srcTxt = fs.readFileSync(zpath, "utf8");
+      const cleaned = stripZedComments(srcTxt, false);
       const ecMap = new Map();
-      for (const m of srcTxt.matchAll(EXPORT_C_RE)) ecMap.set(m[2], m[1]);
-      const ocEnt = [objcopyBin];
-      for (const s of entrySyms) {
-        const fn = s.slice(entryPfx.length);
-        const targetSym = `${pfx}${ecMap.get(fn) || fn}`;
-        ocEnt.push("--redefine-sym", `${s}=${targetSym}`);
-      }
-      if (ocEnt.length > 1) {
-        ocEnt.push(outO);
-        await run(ocEnt);
-        defs = await nmDefined(outO);
+      for (const m of cleaned.matchAll(EXPORT_C_FN_RE)) ecMap.set(m[2], m[1]);
+      const claimed = new Set(defs);
+      for (const sym of entrySyms) {
+        const fn = sym.slice(entryPfx.length);
+        if (!fn || fn.includes("$")) {
+          entryLocalize.add(sym);
+          continue;
+        }
+        const bare = `${pfx}${ecMap.get(fn) || fn}`;
+        const pfn = `${pfx}${fn}`;
+        if (defs.has(bare) || defs.has(pfn) || locExactSet.has(pfn) || locExactSet.has(bare)) {
+          entryLocalize.add(sym);
+          continue;
+        }
+        const target = redefMap.has(bare) ? redefMap.get(bare) : redefMap.has(pfn) ? redefMap.get(pfn) : bare;
+        if (claimed.has(target)) {
+          entryLocalize.add(sym);
+          continue;
+        }
+        entryRedefs.push([sym, target]);
+        claimed.add(target);
+        postEntryDefs.delete(sym);
+        postEntryDefs.add(target);
       }
     }
 
     const toLoc = new Set();
-    for (const x of locExact) {
-      const px = `${pfx}${x}`;
-      if (defs.has(px)) toLoc.add(px);
+    for (const s of [...locExactSet, ...entryLocalize]) {
+      if (postEntryDefs.has(s)) toLoc.add(s);
     }
-    for (const s of defs) {
+    for (const s of postEntryDefs) {
       if (s.includes("$") || s.startsWith(`${pfx}__s1_clo_`)) toLoc.add(s);
-      if (locMangled && s.includes("__") && !s.startsWith(`${pfx}__rt_`)) toLoc.add(s);
+    }
+    if (locMangled) {
+      const ownDeclared = parseOwnDeclaredSymbols(srcTxt, redefs, pfx);
+      for (const s of postEntryDefs) {
+        if (s.includes("__") && !s.startsWith(`${pfx}__rt_`)) toLoc.add(s);
+        if (!ownDeclared.has(s) && s !== `${pfx}_start` && s !== `${pfx}main`) toLoc.add(s);
+      }
+    }
+    if (entryRedefs.length > 0) {
+      const ocEnt = [objcopyBin];
+      for (const [oldS, newS] of entryRedefs) ocEnt.push("--redefine-sym", `${oldS}=${newS}`);
+      ocEnt.push(outO);
+      await run(ocEnt);
     }
     if (toLoc.size > 0) {
       const lf = path.join(objDir, `${oname}.localize`);
       fs.writeFileSync(lf, [...toLoc].sort().join("\n") + "\n", "utf8");
       await run([objcopyBin, `--localize-symbols=${lf}`, outO]);
-      defs = await nmDefined(outO);
     }
-    if (redefs.length > 0) {
+    const bareRedefs = [...redefMap.entries()].filter(([oldS]) => postEntryDefs.has(oldS) && !toLoc.has(oldS));
+    if (bareRedefs.length > 0) {
       const oc = [objcopyBin];
-      for (const [oldS, newS] of redefs) {
-        const pold = `${pfx}${oldS}`;
-        const pnew = `${pfx}${newS}`;
-        if (defs.has(pold)) oc.push("--redefine-sym", `${pold}=${pnew}`);
-      }
-      if (oc.length > 1) {
-        oc.push(outO);
-        await run(oc);
-      }
+      for (const [oldS, newS] of bareRedefs) oc.push("--redefine-sym", `${oldS}=${newS}`);
+      oc.push(outO);
+      await run(oc);
     }
     return oname;
   }
 
-  const maxWorkers = Math.min(8, (os.cpus() || []).length || 4);
+  const maxWorkers = requestedJobs > 0 ? requestedJobs : Math.min(8, (os.cpus() || []).length || 4);
   const compiledMembers = await mapPool(jobs, maxWorkers, compileOne);
   const allMembers = [...compiledMembers, path.basename(primsO), path.basename(trampO)];
   await run([arBin, "rcs", finalAr, ...allMembers], objDir);
@@ -2401,10 +2592,22 @@ stage_pure_rt_bundle() {
   local dry_run="${6:-0}"
   local target_id="${7:-x86_64-linux}"
   local tier0_only="${8:-0}"
-  local norm_stage_dir rt_dir tmp_work
+  local valgrind_slab="${9:-0}"
+  local jobs_override="${10:-}"
+  local strict_compiler_env="${11:-0}"
+  local norm_stage_dir rt_dir tmp_work archive_basename
 
   is_supported_zero_c_shim_target "$target_id" \
     || die "stage-pure-rt unsupported target '${target_id}' (supported: x86_64-linux, aarch64-linux, riscv64-linux, x86_64-macos, aarch64-macos, x86_64-windows, aarch64-windows)"
+  if [ "$valgrind_slab" = "1" ]; then
+    [ "$target_id" = "x86_64-linux" ] \
+      || die "--valgrind-slab is supported on x86_64-linux only (got: ${target_id})"
+    [ "$tier0_only" = "0" ] \
+      || die "--valgrind-slab cannot be combined with --tier0-only"
+    archive_basename="libzed_rt_pure_valgrind.a"
+  else
+    archive_basename="libzed_rt_pure.a"
+  fi
   assert_not_bin_lib_prefix "$stage_dir"
   norm_stage_dir="$stage_dir"
   while [ "$norm_stage_dir" != "/" ] && [ "${norm_stage_dir%/}" != "$norm_stage_dir" ]; do
@@ -2423,21 +2626,21 @@ stage_pure_rt_bundle() {
     if [ -n "$prebuilt_archive" ] && [ -z "$prebuilt_start" ]; then
       prebuilt_start="$(dirname "$prebuilt_archive")/zed_start.o"
     elif [ -z "$prebuilt_archive" ] && [ -n "$prebuilt_start" ]; then
-      prebuilt_archive="$(dirname "$prebuilt_start")/libzed_rt_pure.a"
+      prebuilt_archive="$(dirname "$prebuilt_start")/${archive_basename}"
     fi
     [ -s "$prebuilt_archive" ] || die "missing pure-Zed runtime archive: ${prebuilt_archive}"
     [ -s "$prebuilt_start" ] || die "missing pure-Zed startup object: ${prebuilt_start}"
     if [ "$dry_run" = "1" ]; then
-      echo "STAGE_PURE_RT_DRY_RUN_OK: target=${target_id} prebuilt archive=${prebuilt_archive} start=${prebuilt_start} dest=${rt_dir}"
+      echo "STAGE_PURE_RT_DRY_RUN_OK: target=${target_id} valgrind_slab=${valgrind_slab} archive=${archive_basename} prebuilt archive=${prebuilt_archive} start=${prebuilt_start} dest=${rt_dir}"
       return 0
     fi
-    audit_pure_rt_archive_and_start "$prebuilt_archive" "$prebuilt_start" "$target_id" "$tier0_only" >&2
+    audit_pure_rt_archive_and_start "$prebuilt_archive" "$prebuilt_start" "$target_id" "$tier0_only" "$valgrind_slab" >&2
     mkdir -p "$rt_dir"
-    cp "$prebuilt_archive" "${rt_dir}/libzed_rt_pure.a"
+    cp "$prebuilt_archive" "${rt_dir}/${archive_basename}"
     cp "$prebuilt_start" "${rt_dir}/zed_start.o"
-    chmod 0644 "${rt_dir}/libzed_rt_pure.a" "${rt_dir}/zed_start.o"
+    chmod 0644 "${rt_dir}/${archive_basename}" "${rt_dir}/zed_start.o"
     [ ! -e "${norm_stage_dir}/bin/lib" ] || die "forbidden bin/lib directory present in ${norm_stage_dir}"
-    echo "==> Staged verified prebuilt pure-Zed runtime bundle (${target_id}): ${rt_dir}/{libzed_rt_pure.a,zed_start.o}" >&2
+    echo "==> Staged verified prebuilt pure-Zed runtime bundle (${target_id}, valgrind_slab=${valgrind_slab}): ${rt_dir}/{${archive_basename},zed_start.o}" >&2
     return 0
   fi
 
@@ -2450,7 +2653,7 @@ stage_pure_rt_bundle() {
     die "explicit --v21-compiler binary not found or not executable: ${v21_override}"
   fi
   if [ "$dry_run" = "1" ]; then
-    echo "STAGE_PURE_RT_DRY_RUN_OK: target=${target_id} compiler=${compiler_bin:-tier0} dest=${rt_dir} gap=$([ -d "$PURE_RT_GAP_DIR" ] && echo 1 || echo 0) ecs=$([ -d "$PURE_RT_ECS_DIR" ] && echo 1 || echo 0) tail=$([ -d "$PURE_RT_TAIL_DIR" ] && echo 1 || echo 0)"
+    echo "STAGE_PURE_RT_DRY_RUN_OK: target=${target_id} valgrind_slab=${valgrind_slab} archive=${archive_basename} compiler=${compiler_bin:-tier0} dest=${rt_dir} gap=$([ -d "$PURE_RT_GAP_DIR" ] && echo 1 || echo 0) ecs=$([ -d "$PURE_RT_ECS_DIR" ] && echo 1 || echo 0) tail=$([ -d "$PURE_RT_TAIL_DIR" ] && echo 1 || echo 0)"
     return 0
   fi
 
@@ -2458,41 +2661,53 @@ stage_pure_rt_bundle() {
   _CLEANUP_PURE_RT_WORK="$tmp_work"
 
   local start_o="${tmp_work}/zed_start.o"
-  local final_ar="${tmp_work}/libzed_rt_pure.a"
+  local final_ar="${tmp_work}/${archive_basename}"
 
   if [ "$target_id" != "x86_64-linux" ]; then
-    if ! stage_pure_rt_bundle_cross_target "$target_id" "$compiler_bin" "$final_ar" "$start_o" "$tmp_work" "$tier0_only"; then
-      die "failed to build cross-target pure-Zed libzed_rt_pure.a + zed_start.o (${target_id})"
+    if ! stage_pure_rt_bundle_cross_target "$target_id" "$compiler_bin" "$final_ar" "$start_o" "$tmp_work" "$tier0_only" "$jobs_override" "$strict_compiler_env"; then
+      die "failed to build cross-target pure-Zed ${archive_basename} + zed_start.o (${target_id})"
     fi
-    audit_pure_rt_archive_and_start "$final_ar" "$start_o" "$target_id" "$tier0_only" >&2
+    audit_pure_rt_archive_and_start "$final_ar" "$start_o" "$target_id" "$tier0_only" 0 >&2
     mkdir -p "$rt_dir"
-    cp "$final_ar" "${rt_dir}/libzed_rt_pure.a"
+    cp "$final_ar" "${rt_dir}/${archive_basename}"
     cp "$start_o" "${rt_dir}/zed_start.o"
-    chmod 0644 "${rt_dir}/libzed_rt_pure.a" "${rt_dir}/zed_start.o"
+    chmod 0644 "${rt_dir}/${archive_basename}" "${rt_dir}/zed_start.o"
     cleanup_wasi_stage "$_CLEANUP_PURE_RT_WORK"
     _CLEANUP_PURE_RT_WORK=""
     [ ! -e "${norm_stage_dir}/bin/lib" ] || die "forbidden bin/lib directory present in ${norm_stage_dir}"
-    [ -s "${rt_dir}/libzed_rt_pure.a" ] || die "failed to stage ${rt_dir}/libzed_rt_pure.a"
+    [ -s "${rt_dir}/${archive_basename}" ] || die "failed to stage ${rt_dir}/${archive_basename}"
     [ -s "${rt_dir}/zed_start.o" ] || die "failed to stage ${rt_dir}/zed_start.o"
-    echo "==> Staged cross-target pure-Zed zero-C-shim runtime bundle (${target_id}): ${rt_dir}/{libzed_rt_pure.a,zed_start.o}" >&2
+    echo "==> Staged cross-target pure-Zed zero-C-shim runtime bundle (${target_id}): ${rt_dir}/{${archive_basename},zed_start.o}" >&2
     return 0
   fi
 
   local rt_emit_mode
   rt_emit_mode="$(detect_emit_obj_mode "$compiler_bin" "x86_64-linux")"
 
-  echo "==> Building unified pure-Zed runtime archive (Z20a + Z17 ECS + Z20b gap + Z20b-2 tail) directly from pure-Zed sources..." >&2
-  if ! node - "$REPO_ROOT" "$compiler_bin" "$final_ar" "$start_o" "$PURE_RT_GAP_DIR" "$PURE_RT_ECS_DIR" "$PURE_RT_TAIL_DIR" "$tmp_work" "$rt_emit_mode" >&2 <<'NODE'
+  echo "==> Building unified pure-Zed runtime archive (${archive_basename}, valgrind_slab=${valgrind_slab}; Z20a + Z17 ECS + auto-discovered gap & tail)..." >&2
+  if ! node - "$REPO_ROOT" "$compiler_bin" "$final_ar" "$start_o" "$PURE_RT_GAP_DIR" "$PURE_RT_ECS_DIR" "$PURE_RT_TAIL_DIR" "$tmp_work" "$rt_emit_mode" "$valgrind_slab" "$jobs_override" "$strict_compiler_env" >&2 <<'NODE'
 const { execFile } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 
-const [repoRoot, compiler, finalAr, startO, gapDir, ecsDir, tailDir, workDir, emitMode] = process.argv.slice(2);
+const [
+  repoRoot, compiler, finalAr, startO, gapDir, ecsDir, tailDir,
+  workDir, emitMode, vgSlabStr, jobsStr, strictEnvStr,
+] = process.argv.slice(2);
+const valgrindSlab = vgSlabStr === "1";
+const strictCompilerEnv = strictEnvStr === "1";
+const requestedJobs = jobsStr ? Number(jobsStr) : 0;
 
 const Z20A_UNITS = [
   ["z13_slab_rc.o", "zed/prelude/rt_exports_s1_abi/s1_abi_slab_rc.zed", false,
-    [["s1_int_dup", "s1_z13_int_dup"], ["s1_int_drop", "s1_z13_int_drop"], ["s1_int_return_main", "s1_z13_int_return_main"]], []],
+    [
+      ["s1_int_dup", "s1_z13_int_dup"],
+      ["s1_int_drop", "s1_z13_int_drop"],
+      ["s1_int_return_main", "s1_z13_int_return_main"],
+      ["slab_wrap_sys_mmap", "__wrap___rt_sys_mmap"],
+      ["slab_wrap_sys_munmap", "__wrap___rt_sys_munmap"],
+    ], []],
   ["z13_arr_str_math.o", "zed/prelude/rt_exports_s1_abi/s1_abi_arr_str_math.zed", false,
     [["s1_int_pow", "s1_z13_int_pow"]], []],
   ["z14_coll_map_set.o", "zed/prelude/rt_exports_s1_coll/s1_coll_map_set_abi.zed", true,
@@ -2515,11 +2730,10 @@ const Z16_TTY_LOCALIZE_STUBS = [
   "s1_arr_set_checked_rc", "s1_box_alloc", "s1_box_set", "s1_box_take_field",
   "s1_heap_alloc", "s1_rc_drop_tagged", "s1_str_byte_at",
 ];
-const GAP_UNITS = [
-  "s1_gap_fs", "s1_gap_fs_dir", "s1_gap_os_cli", "s1_gap_os_proc",
-  "s1_gap_tty", "s1_gap_f64_core", "s1_gap_f64_trig", "s1_gap_int_math",
-  "s1_gap_str", "s1_gap_str_ops", "s1_gap_arr", "s1_gap_misc",
-  "s1_gap_net", "s1_gap_net_dgram", "s1_gap_store",
+const AUTO_DISCOVER_SKIP_SUFFIXES = [
+  "_rtg_tests", "_tests", "_test", "_hw_harness", "_harness",
+  "_showcase_app", "_showcase", "_real_app", "_app",
+  "_elf_glue", "_elf_stubs", "_manifest", "_manifest_table",
 ];
 const ECS_UNITS = [
   "s1_ecs_v091_abi", "s1_ecs_v091_unboxed", "s1_ecs_v091_aux", "s1_ecs_v091_gen_dense",
@@ -2548,10 +2762,22 @@ const REQUIRED_TAIL_SYMS = [
 ];
 const DEF_TYPES = new Set(["T", "D", "R", "B", "W"]);
 const EXPORT_C_FN_RE = /@export_c\(\s*"([^"]+)"\s*\)\s*(?:@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?\s*)*(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm;
+const TOP_DECL_RE = /^(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|=|:)/gm;
 
-function run(cmd, cwd) {
+function makeCompilerEnv() {
+  const env = { ...process.env };
+  if (strictCompilerEnv) {
+    env.ZED_S1_VERIFY_LIVE_ZERO = "1";
+    env.ZED_RT_STRICT = "1";
+  } else {
+    delete env.ZED_S1_VERIFY_LIVE_ZERO;
+  }
+  return env;
+}
+
+function run(cmd, cwd, env) {
   return new Promise((resolve, reject) => {
-    execFile(cmd[0], cmd.slice(1), { cwd: cwd || undefined, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
+    execFile(cmd[0], cmd.slice(1), { cwd: cwd || undefined, env: env || undefined, maxBuffer: 64 * 1024 * 1024 }, (err, stdout, stderr) => {
       if (err) {
         reject(new Error(`command failed (${cmd.join(" ")}):\n${stdout || ""}\n${stderr || ""}`));
       } else {
@@ -2581,10 +2807,12 @@ function bigIntToLittleEndianBytes(val) {
   return buf;
 }
 
+const compEnv = makeCompilerEnv();
+
 async function emitPackedElf64(zedRel, fnName, exactLen, runnerZed, outObj) {
   const src = fs.readFileSync(path.join(repoRoot, zedRel), "utf8");
   fs.writeFileSync(runnerZed, `${src}\nmain() -> int = ${fnName}();\n`, "utf8");
-  const out = (await run([compiler, "run", runnerZed], repoRoot)).trim();
+  const out = (await run([compiler, "run", runnerZed], repoRoot, compEnv)).trim();
   const mRes = out.match(/ok:\s*(?:main\(\)\s*=>\s*|run\s+result=)(-?\d+)/);
   if (!mRes) throw new Error(`unexpected pure-Zed emitter output for ${zedRel}: ${JSON.stringify(out)}`);
   const packedVal = BigInt(mRes[1]);
@@ -2593,48 +2821,81 @@ async function emitPackedElf64(zedRel, fnName, exactLen, runnerZed, outObj) {
     throw new Error(`${zedRel}: bad MSB sentinel or short output (${raw.length} < ${exactLen + 1})`);
   }
   fs.writeFileSync(outObj, raw.subarray(0, exactLen));
+  const hdr = await run(["readelf", "-h", outObj]);
+  for (const tok of ["ELF64", "REL (Relocatable file)", "X86-64"]) {
+    if (!hdr.includes(tok)) throw new Error(`${outObj}: readelf -h missing ${JSON.stringify(tok)}`);
+  }
 }
 
-function stripZedCommentsKeepStrings(src) {
+function stripZedComments(src, stripStrings) {
   const out = [];
   let i = 0;
   const n = src.length;
+  let blockDepth = 0;
   let inStr = false;
   while (i < n) {
     const ch = src[i];
-    if (inStr) {
-      out.push(ch);
+    const nxt = i + 1 < n ? src[i + 1] : "";
+    if (blockDepth > 0) {
+      if (ch === "/" && nxt === "*") { blockDepth += 1; out.push("  "); i += 2; }
+      else if (ch === "*" && nxt === "/") { blockDepth -= 1; out.push("  "); i += 2; }
+      else { out.push(ch === "\n" ? "\n" : " "); i += 1; }
+    } else if (inStr) {
       if (ch === "\\" && i + 1 < n) {
-        out.push(src[i + 1]);
+        out.push(stripStrings ? "  " : src.slice(i, i + 2));
         i += 2;
-        continue;
+      } else if (ch === '"') {
+        inStr = false;
+        out.push('"');
+        i += 1;
+      } else {
+        out.push(stripStrings ? (ch === "\n" ? "\n" : " ") : ch);
+        i += 1;
       }
-      if (ch === '"') inStr = false;
-      i += 1;
-      continue;
-    }
-    if (ch === '"') {
-      inStr = true;
-      out.push(ch);
-      i += 1;
-    } else if (ch === "/" && i + 1 < n && src[i + 1] === "/") {
-      i += 2;
-      while (i < n && src[i] !== "\n") i += 1;
-    } else if (ch === "/" && i + 1 < n && src[i + 1] === "*") {
-      let depth = 1;
-      i += 2;
-      while (i < n && depth > 0) {
-        if (src[i] === "/" && i + 1 < n && src[i + 1] === "*") { depth += 1; i += 2; }
-        else if (src[i] === "*" && i + 1 < n && src[i + 1] === "/") { depth -= 1; i += 2; }
-        else i += 1;
-      }
-      out.push(" ");
+    } else if (ch === "/" && nxt === "/") {
+      while (i < n && src[i] !== "\n") { out.push(" "); i += 1; }
+    } else if (ch === "/" && nxt === "*") {
+      blockDepth = 1; out.push("  "); i += 2;
+    } else if (ch === '"') {
+      inStr = true; out.push('"'); i += 1;
     } else {
-      out.push(ch);
-      i += 1;
+      out.push(ch); i += 1;
     }
   }
   return out.join("");
+}
+
+function discoverOptionalRuntimeUnits(dirPath) {
+  if (!fs.existsSync(dirPath) || !fs.statSync(dirPath).isDirectory()) return [];
+  const entries = fs.readdirSync(dirPath).filter((f) => f.endsWith(".zed")).sort();
+  const out = [];
+  for (const fname of entries) {
+    const stem = fname.slice(0, -4);
+    if (AUTO_DISCOVER_SKIP_SUFFIXES.some((suf) => stem.endsWith(suf))) continue;
+    const full = path.join(dirPath, fname);
+    if (!fs.statSync(full).isFile()) continue;
+    const cleaned = stripZedComments(fs.readFileSync(full, "utf8"), true);
+    if (/^[ \t]*main\s*\(/m.test(cleaned)) continue;
+    out.push({ stem, fullPath: full });
+  }
+  return out;
+}
+
+function parseOwnDeclaredSymbols(zedSrc, redefs) {
+  const cleaned = stripZedComments(zedSrc, false);
+  const own = new Set();
+  for (const m of cleaned.matchAll(EXPORT_C_FN_RE)) {
+    own.add(m[1]);
+    own.add(m[2]);
+  }
+  for (const m of cleaned.matchAll(TOP_DECL_RE)) {
+    own.add(m[1]);
+  }
+  for (const [oldS, newS] of redefs) {
+    own.add(oldS);
+    own.add(newS);
+  }
+  return own;
 }
 
 async function runPool(tasks, concurrency) {
@@ -2656,39 +2917,60 @@ async function runPool(tasks, concurrency) {
   fs.mkdirSync(objDir, { recursive: true });
   const isFile = (p) => fs.existsSync(p) && fs.statSync(p).isFile();
   const isDir = (p) => fs.existsSync(p) && fs.statSync(p).isDirectory();
-  const gapPresent = isDir(gapDir) ? GAP_UNITS.filter((u) => isFile(path.join(gapDir, `${u}.zed`))) : [];
+  const gapDiscovered = discoverOptionalRuntimeUnits(gapDir);
   const ecsPresent = isDir(ecsDir) ? ECS_UNITS.filter((u) => isFile(path.join(ecsDir, `${u}.zed`))) : [];
-  const tailPaths = isDir(tailDir)
-    ? fs.readdirSync(tailDir).filter((f) => /^s1_tail_.*_abi\.zed$/.test(f)).sort().map((f) => path.join(tailDir, f))
-    : [];
-  const hasTailBytes = tailPaths.some((p) => path.basename(p, ".zed") === "s1_tail_bytes_abi");
+  const tailDiscovered = discoverOptionalRuntimeUnits(tailDir);
+  const hasTailBytes = tailDiscovered.some((u) => u.stem === "s1_tail_bytes_abi");
+
+  let vgSlabSrc = null;
+  if (valgrindSlab) {
+    const abiDir = path.join(repoRoot, "zed/prelude/rt_exports_s1_abi");
+    const vgStage = path.join(workDir, "vg_slab_stage");
+    fs.mkdirSync(vgStage, { recursive: true });
+    for (const fname of ["zed.manifest", "s1_abi_slab_rc.zed", "s1_abi_slab_aux.zed", "s1_abi_slab_pool.zed"]) {
+      fs.copyFileSync(path.join(abiDir, fname), path.join(vgStage, fname));
+    }
+    fs.copyFileSync(path.join(abiDir, "s1_vg_slab_enabled.zed"), path.join(vgStage, "s1_abi_slab_hooks.zed"));
+    vgSlabSrc = path.resolve(vgStage, "s1_abi_slab_rc.zed");
+  }
 
   const jobs = [];
   for (const [oname, zrel, locM, baseRedefs, locEx] of Z20A_UNITS) {
     let redefs = [...baseRedefs];
-    if (oname === "z14_coll_clo_io.o" && gapPresent.length > 0) redefs = [...redefs, ...Z14_GAP_REDEFS];
-    else if (oname === "z15_num_bytes_any.o" && hasTailBytes) redefs = [...redefs, ...Z15_BYTES_REDEFS];
-    jobs.push([oname, path.join(repoRoot, zrel), locM, redefs, locEx]);
+    if (oname === "z14_coll_clo_io.o" && gapDiscovered.length > 0) {
+      const seen = new Set(redefs.map((p) => p[0]));
+      redefs = [...redefs, ...Z14_GAP_REDEFS.filter((p) => !seen.has(p[0]))];
+    } else if (oname === "z15_num_bytes_any.o" && hasTailBytes) {
+      const seen = new Set(redefs.map((p) => p[0]));
+      redefs = [...redefs, ...Z15_BYTES_REDEFS.filter((p) => !seen.has(p[0]))];
+    }
+    const srcPath = oname === "z13_slab_rc.o" && vgSlabSrc ? vgSlabSrc : path.join(repoRoot, zrel);
+    jobs.push([oname, srcPath, locM, redefs, locEx]);
   }
-  for (const u of gapPresent) {
-    const redefs = u === "s1_gap_misc" ? [["s1_box_pair_taglist", "s1_z20b_box_pair_taglist"]] : [];
-    jobs.push([`z20b_${u}.o`, path.join(gapDir, `${u}.zed`), true, redefs, []]);
+  for (const u of gapDiscovered) {
+    const redefs = u.stem === "s1_gap_misc" ? [["s1_box_pair_taglist", "s1_z20b_box_pair_taglist"]] : [];
+    jobs.push([`z20d_gap_${u.stem}.o`, u.fullPath, true, redefs, []]);
   }
   for (const u of ecsPresent) {
     jobs.push([`z17_${u}.o`, path.join(ecsDir, `${u}.zed`), true, [], []]);
   }
-  for (const zp of tailPaths) {
-    jobs.push([`z20b2_${path.basename(zp, ".zed")}.o`, zp, true, [], []]);
+  for (const u of tailDiscovered) {
+    jobs.push([`z20d_tail_${u.stem}.o`, u.fullPath, true, [], []]);
   }
 
   async function compileOne([oname, zpath, locMangled, redefs, locExact]) {
     const outO = path.join(objDir, oname);
     if (emitMode === "build-emit-obj") {
-      await run([compiler, "build", "--emit-obj", zpath, "-o", outO], repoRoot);
+      await run([compiler, "build", "--emit-obj", zpath, "-o", outO], repoRoot, compEnv);
     } else {
-      await run([compiler, "emit-obj", zpath, outO], repoRoot);
+      await run([compiler, "emit-obj", zpath, outO], repoRoot, compEnv);
+    }
+    const hdr = await run(["readelf", "-h", outO]);
+    for (const tok of ["ELF64", "REL (Relocatable file)", "X86-64"]) {
+      if (!hdr.includes(tok)) throw new Error(`${outO}: readelf -h missing ${JSON.stringify(tok)}`);
     }
     const defs = await nmDefined(outO);
+    const zedSrc = fs.readFileSync(zpath, "utf8");
     const redefMap = new Map();
     for (const [oldS, newS] of redefs) {
       if (oldS !== newS && !redefMap.has(oldS)) redefMap.set(oldS, newS);
@@ -2699,7 +2981,7 @@ async function runPool(tasks, concurrency) {
     const postEntryDefs = new Set(defs);
     const entrySyms = [...defs].filter((s) => s.startsWith("zed$entry$")).sort();
     if (entrySyms.length > 0) {
-      const cleaned = stripZedCommentsKeepStrings(fs.readFileSync(zpath, "utf8"));
+      const cleaned = stripZedComments(zedSrc, false);
       const ecMap = new Map();
       for (const m of cleaned.matchAll(EXPORT_C_FN_RE)) ecMap.set(m[2], m[1]);
       const claimed = new Set(defs);
@@ -2732,7 +3014,13 @@ async function runPool(tasks, concurrency) {
     }
     for (const s of postEntryDefs) {
       if (s.includes("$") || s.startsWith("__s1_clo_")) toLoc.add(s);
-      if (locMangled && s.includes("__") && !s.startsWith("__rt_")) toLoc.add(s);
+    }
+    if (locMangled) {
+      const ownDeclared = parseOwnDeclaredSymbols(zedSrc, redefs);
+      for (const s of postEntryDefs) {
+        if (s.includes("__") && !s.startsWith("__rt_")) toLoc.add(s);
+        if (!ownDeclared.has(s) && s !== "_start" && s !== "main") toLoc.add(s);
+      }
     }
     if (entryRedefs.length > 0) {
       const ocEnt = ["objcopy"];
@@ -2770,6 +3058,7 @@ async function runPool(tasks, concurrency) {
   const ttyO = path.join(objDir, "z16_tty_linux_x64.o");
   const primsO = path.join(objDir, "z20a_prims.o");
   const trampO = path.join(objDir, "z20a_bi_trampolines.o");
+  const vgReqO = path.join(objDir, "z20a_vg_client_req.o");
 
   const tasks = [
     ...jobs.map((spec) => () => compileOne(spec)),
@@ -2784,21 +3073,36 @@ async function runPool(tasks, concurrency) {
     () => emitPackedElf64(stubsRel, "emit_z20a_tramp_obj_packed", lens.Z20A_TRAMP_OBJ_BYTES, path.join(workDir, "run_tramp.zed"), trampO).then(() => null),
     () => emitPackedElf64(stubsRel, "emit_z20a_start_obj_packed", lens.Z20A_START_OBJ_BYTES, path.join(workDir, "run_start.zed"), startO).then(() => null),
   ];
-  const maxWorkers = Math.min(8, (os.cpus() || []).length || 4);
+  if (valgrindSlab) {
+    const vgRel = "zed/prelude/rt_exports_s1_abi/s1_vg_client_req_elf.zed";
+    const mVg = fs.readFileSync(path.join(repoRoot, vgRel), "utf8").match(/VG_CLIENT_REQ_OBJ_BYTES\s*=\s*(\d+)\s*;/);
+    if (!mVg) throw new Error(`missing VG_CLIENT_REQ_OBJ_BYTES in ${vgRel}`);
+    tasks.push(() => emitPackedElf64(vgRel, "emit_vg_client_req_obj_packed", Number(mVg[1]), path.join(workDir, "run_vg_req.zed"), vgReqO).then(() => null));
+  }
+
+  const maxWorkers = requestedJobs > 0 ? requestedJobs : Math.min(8, (os.cpus() || []).length || 4);
   const res = await runPool(tasks, maxWorkers);
   const compiledMembers = res.slice(0, jobs.length);
   const allMembers = [...compiledMembers, path.basename(ttyO), path.basename(primsO), path.basename(trampO)];
+  if (valgrindSlab) allMembers.push(path.basename(vgReqO));
+
   await run(["ar", "rcs", finalAr, ...allMembers], objDir);
-  if (tailPaths.length > 0) {
-    const mergedDefs = await nmDefined(finalAr);
+  const mergedDefs = await nmDefined(finalAr);
+  for (const wrapSym of ["__wrap___rt_sys_mmap", "__wrap___rt_sys_munmap"]) {
+    if (!mergedDefs.has(wrapSym)) {
+      throw new Error(`merged pure-Zed archive missing required slab interposition symbol: ${wrapSym}`);
+    }
+  }
+  if (tailDiscovered.length > 0) {
     const missTail = REQUIRED_TAIL_SYMS.filter((s) => !mergedDefs.has(s));
     if (missTail.length > 0) {
       throw new Error(`merged pure-Zed archive missing required rt_exports_s1_tail exports: ${JSON.stringify(missTail)}`);
     }
   }
   console.log(
-    `==> Built unified pure-Zed archive: base=${Z20A_UNITS.length + 3} + gap=${gapPresent.length} ` +
-      `+ ecs=${ecsPresent.length} + tail=${tailPaths.length} = ${allMembers.length} members (${fs.statSync(finalAr).size} bytes)`,
+    `==> Built unified pure-Zed archive (${path.basename(finalAr)}): base=${Z20A_UNITS.length + 3} + gap=${gapDiscovered.length} ` +
+      `+ ecs=${ecsPresent.length} + tail=${tailDiscovered.length}${valgrindSlab ? " + vg=1" : ""} = ${allMembers.length} members ` +
+      `(${mergedDefs.size} globals, ${fs.statSync(finalAr).size} bytes)`,
   );
 })().catch((err) => {
   console.error(err.message || err);
@@ -2806,22 +3110,22 @@ async function runPool(tasks, concurrency) {
 });
 NODE
   then
-    die "failed to build unified pure-Zed libzed_rt_pure.a + zed_start.o"
+    die "failed to build unified pure-Zed ${archive_basename} + zed_start.o"
   fi
 
-  audit_pure_rt_archive_and_start "$final_ar" "$start_o" >&2
+  audit_pure_rt_archive_and_start "$final_ar" "$start_o" "x86_64-linux" 0 "$valgrind_slab" >&2
 
   mkdir -p "$rt_dir"
-  cp "$final_ar" "${rt_dir}/libzed_rt_pure.a"
+  cp "$final_ar" "${rt_dir}/${archive_basename}"
   cp "$start_o" "${rt_dir}/zed_start.o"
-  chmod 0644 "${rt_dir}/libzed_rt_pure.a" "${rt_dir}/zed_start.o"
+  chmod 0644 "${rt_dir}/${archive_basename}" "${rt_dir}/zed_start.o"
   cleanup_wasi_stage "$_CLEANUP_PURE_RT_WORK"
   _CLEANUP_PURE_RT_WORK=""
 
   [ ! -e "${norm_stage_dir}/bin/lib" ] || die "forbidden bin/lib directory present in ${norm_stage_dir}"
-  [ -s "${rt_dir}/libzed_rt_pure.a" ] || die "failed to stage ${rt_dir}/libzed_rt_pure.a"
+  [ -s "${rt_dir}/${archive_basename}" ] || die "failed to stage ${rt_dir}/${archive_basename}"
   [ -s "${rt_dir}/zed_start.o" ] || die "failed to stage ${rt_dir}/zed_start.o"
-  echo "==> Staged pure-Zed zero-C-shim runtime bundle: ${rt_dir}/{libzed_rt_pure.a,zed_start.o}" >&2
+  echo "==> Staged pure-Zed zero-C-shim runtime bundle: ${rt_dir}/{${archive_basename},zed_start.o}" >&2
 }
 
 emit_boot_obj() {
@@ -2865,9 +3169,9 @@ emit_boot_obj() {
   esac
 
   if [ "$hermetic" = "1" ]; then
-    env -i PATH=/nonexistent ZED_S1_VERIFY_LIVE_ZERO=1 "$compiler_bin" "${emit_args[@]}"
+    env -i PATH=/nonexistent ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$compiler_bin" "${emit_args[@]}"
   else
-    ZED_S1_VERIFY_LIVE_ZERO=1 "$compiler_bin" "${emit_args[@]}"
+    ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$compiler_bin" "${emit_args[@]}"
   fi
 }
 
@@ -5532,6 +5836,7 @@ cmd_stage_wasi_bundle() {
 cmd_stage_pure_rt() {
   local stage_dir="" compiler_bin="" v21_compiler="" target_id=""
   local pure_rt_archive="" pure_start_obj="" dry_run=0 tier0_only=0
+  local valgrind_slab=0 jobs_override="" strict_compiler_env=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --stage-dir|--out-dir) stage_dir="$2"; shift 2 ;;
@@ -5540,17 +5845,25 @@ cmd_stage_pure_rt() {
       --target) target_id="$2"; shift 2 ;;
       --pure-rt-archive) pure_rt_archive="$2"; shift 2 ;;
       --pure-start-obj) pure_start_obj="$2"; shift 2 ;;
+      --valgrind-slab) valgrind_slab=1; shift 1 ;;
+      --jobs) jobs_override="$2"; shift 2 ;;
+      --strict-compiler-env) strict_compiler_env=1; shift 1 ;;
       --dry-run) dry_run=1; shift 1 ;;
       --tier0-only) tier0_only=1; shift 1 ;;
       *) die "unknown stage-pure-rt argument: $1" ;;
     esac
   done
   [ -n "$stage_dir" ] || die "--stage-dir is required for stage-pure-rt"
+  if [ -n "$jobs_override" ]; then
+    case "$jobs_override" in
+      ''|*[!0-9]*|0) die "--jobs must be a positive integer (got: ${jobs_override})" ;;
+    esac
+  fi
   [ -n "$target_id" ] || target_id="$(detect_host_target_id)"
   validate_supported_target "$target_id"
   is_supported_zero_c_shim_target "$target_id" \
     || die "stage-pure-rt pure-Zed runtime units support native ELF/Mach-O/PE targets only (got: ${target_id})"
-  stage_pure_rt_bundle "$stage_dir" "$compiler_bin" "$v21_compiler" "$pure_rt_archive" "$pure_start_obj" "$dry_run" "$target_id" "$tier0_only"
+  stage_pure_rt_bundle "$stage_dir" "$compiler_bin" "$v21_compiler" "$pure_rt_archive" "$pure_start_obj" "$dry_run" "$target_id" "$tier0_only" "$valgrind_slab" "$jobs_override" "$strict_compiler_env"
 }
 
 cmd_print_link_cmd() {
@@ -5831,8 +6144,1253 @@ cmd_sync_version() {
   sync_tool_version "$tag_name" "$version_file"
 }
 
+# ==============================================================================
+# BOOT v28 Full 6-Stage Zero-C-Shim Fixpoint & Release Pipeline (B3 + B7)
+# ==============================================================================
+
+BOOT_LEGACY_C_SHIM_FILES=(
+  "zed/selfhost/stage1_driver/rt_shim.c"
+  "zed/selfhost/stage1_driver/rt_shim_ecs_v091.h"
+  "zed/selfhost/zedc_full/mcp_tty_bridge.c"
+  "zed/selfhost/stage1_driver/mcp_tty_bridge.c"
+  "zed/selfhost/stage1_driver/main_shim.c"
+  "main_shim.c"
+)
+
+boot_run_with_timeout() {
+  local secs="$1"
+  shift
+  if [ "$secs" -gt 0 ] && command -v timeout >/dev/null 2>&1; then
+    timeout "$secs" "$@"
+  else
+    "$@"
+  fi
+}
+
+boot_check_legacy_c_shims_absent() {
+  local allow_shim_present="${1:-0}"
+  local repo_root="${2:-$REPO_ROOT}"
+  local -a present=()
+  local rel
+  for rel in "${BOOT_LEGACY_C_SHIM_FILES[@]}"; do
+    if [ -e "${repo_root}/${rel}" ]; then
+      present+=("$rel")
+    fi
+  done
+  if [ "${#present[@]}" -gt 0 ] && [ "$allow_shim_present" != "1" ]; then
+    die "Stage 1 FAIL-CLOSED: ${#present[@]} legacy C shim file(s) still present on disk: ${present[*]} (remove them or pass --allow-shim-present)"
+  fi
+  printf '%d\n' "${#present[@]}"
+}
+
+boot_audit_readelf_rc_relocs() {
+  local target_path="$1"
+  local out_json="$2"
+  [ -s "$target_path" ] || die "boot_audit_readelf_rc_relocs: missing artifact: ${target_path}"
+  command -v readelf >/dev/null 2>&1 || die "readelf is required for Perceus RC relocation telemetry"
+  command -v node >/dev/null 2>&1 || die "node is required for Perceus RC relocation telemetry"
+  node - "$target_path" "$out_json" <<'NODE'
+const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const [targetPath, outJson] = process.argv.slice(2);
+const CORE_SYMS = ["s1_rc_dup", "s1_rc_drop", "s1_int_drop", "s1_box_alloc"];
+const EXT_SYMS = [
+  "s1_rc_inc", "s1_rc_dup_tagged", "s1_rc_drop_tagged",
+  "s1_rc_dup_taglist", "s1_rc_drop_taglist", "s1_int_dup",
+  "s1_box_alloc_big", "s1_box_clone", "s1_box_set", "s1_box_take_field",
+];
+const ALL_SYMS = [...CORE_SYMS, ...EXT_SYMS];
+const ALL_SET = new Set(ALL_SYMS);
+
+const r = spawnSync("readelf", ["-r", "-W", targetPath], { encoding: "utf8", maxBuffer: 128 * 1024 * 1024 });
+if (r.status !== 0) {
+  console.error(`readelf -r -W failed on ${targetPath}: ${(r.stderr || "").trim()}`);
+  process.exit(1);
+}
+
+const makeZero = () => Object.fromEntries(ALL_SYMS.map((s) => [s, 0]));
+const perSymbol = makeZero();
+const byMemberRaw = new Map();
+let curMember = path.basename(targetPath);
+let totalRelocs = 0;
+
+const RELA_FILE_RE = /^File:\s+.*\(([^)]+)\)\s*$/;
+const RELA_SYM_RE = /^\s*[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+\S+\s+[0-9a-fA-F]+\s+([A-Za-z0-9_.$@]+)/;
+
+for (const line of (r.stdout || "").split(/\r?\n/)) {
+  const mf = line.match(RELA_FILE_RE);
+  if (mf) {
+    curMember = mf[1];
+    if (!byMemberRaw.has(curMember)) byMemberRaw.set(curMember, makeZero());
+    continue;
+  }
+  const ms = line.match(RELA_SYM_RE);
+  if (!ms) continue;
+  totalRelocs += 1;
+  const sym = ms[1].split("@", 1)[0];
+  if (ALL_SET.has(sym)) {
+    perSymbol[sym] += 1;
+    if (!byMemberRaw.has(curMember)) byMemberRaw.set(curMember, makeZero());
+    byMemberRaw.get(curMember)[sym] += 1;
+  }
+}
+
+const coreTotal = CORE_SYMS.reduce((acc, s) => acc + perSymbol[s], 0);
+const allTotal = ALL_SYMS.reduce((acc, s) => acc + perSymbol[s], 0);
+const byMember = {};
+for (const m of [...byMemberRaw.keys()].sort()) {
+  const cnts = byMemberRaw.get(m);
+  const nonZero = {};
+  for (const s of ALL_SYMS) if (cnts[s] > 0) nonZero[s] = cnts[s];
+  byMember[m] = {
+    core_rc_total: CORE_SYMS.reduce((acc, s) => acc + cnts[s], 0),
+    all_rc_box_total: ALL_SYMS.reduce((acc, s) => acc + cnts[s], 0),
+    per_symbol: nonZero,
+  };
+}
+
+const payload = {
+  artifact: path.basename(targetPath),
+  per_symbol: perSymbol,
+  core_rc_total: coreTotal,
+  all_rc_box_total: allTotal,
+  total_relocations: totalRelocs,
+  member_count: byMemberRaw.size > 0 ? byMemberRaw.size : 1,
+  by_member: byMember,
+};
+fs.writeFileSync(outJson, JSON.stringify(payload, null, 2) + "\n", "utf8");
+NODE
+}
+
+boot_compute_rc_reloc_delta() {
+  local base_json="$1"
+  local cand_json="$2"
+  local base_label="$3"
+  local cand_label="$4"
+  local out_json="$5"
+  node - "$base_json" "$cand_json" "$base_label" "$cand_label" "$out_json" <<'NODE'
+const fs = require("node:fs");
+const [baseJson, candJson, baseLabel, candLabel, outJson] = process.argv.slice(2);
+const base = JSON.parse(fs.readFileSync(baseJson, "utf8"));
+const cand = JSON.parse(fs.readFileSync(candJson, "utf8"));
+
+const pctDelta = (b, c) => (b === 0 ? (c === 0 ? 0.0 : null) : Math.round((10000 * (c - b)) / b) / 100);
+const allSyms = Object.keys(base.per_symbol || {});
+const deltaBySym = {};
+const pctBySym = {};
+for (const sym of allSyms) {
+  const b = (base.per_symbol || {})[sym] || 0;
+  const c = (cand.per_symbol || {})[sym] || 0;
+  deltaBySym[sym] = c - b;
+  pctBySym[sym] = pctDelta(b, c);
+}
+
+const bMembers = base.by_member || {};
+const cMembers = cand.by_member || {};
+const allMembers = [...new Set([...Object.keys(bMembers), ...Object.keys(cMembers)])].sort();
+const changed = [];
+for (const m of allMembers) {
+  const bm = bMembers[m] || { core_rc_total: 0, all_rc_box_total: 0 };
+  const cm = cMembers[m] || { core_rc_total: 0, all_rc_box_total: 0 };
+  const cd = cm.core_rc_total - bm.core_rc_total;
+  const ad = cm.all_rc_box_total - bm.all_rc_box_total;
+  if (cd !== 0 || ad !== 0) {
+    changed.push({
+      member: m,
+      baseline_core_rc: bm.core_rc_total,
+      candidate_core_rc: cm.core_rc_total,
+      core_rc_delta: cd,
+      baseline_all_rc_box: bm.all_rc_box_total,
+      candidate_all_rc_box: cm.all_rc_box_total,
+      all_rc_box_delta: ad,
+    });
+  }
+}
+changed.sort((a, b) => (a.core_rc_delta - b.core_rc_delta) || (a.all_rc_box_delta - b.all_rc_box_delta) || a.member.localeCompare(b.member));
+
+const payload = {
+  baseline_label: baseLabel,
+  candidate_label: candLabel,
+  baseline_per_symbol: base.per_symbol,
+  candidate_per_symbol: cand.per_symbol,
+  delta_by_symbol: deltaBySym,
+  pct_delta_by_symbol: pctBySym,
+  baseline_core_rc_total: base.core_rc_total,
+  candidate_core_rc_total: cand.core_rc_total,
+  core_rc_delta: cand.core_rc_total - base.core_rc_total,
+  core_rc_pct_delta: pctDelta(base.core_rc_total, cand.core_rc_total),
+  baseline_all_rc_box_total: base.all_rc_box_total,
+  candidate_all_rc_box_total: cand.all_rc_box_total,
+  all_rc_box_delta: cand.all_rc_box_total - base.all_rc_box_total,
+  all_rc_box_pct_delta: pctDelta(base.all_rc_box_total, cand.all_rc_box_total),
+  baseline_total_relocations: base.total_relocations,
+  candidate_total_relocations: cand.total_relocations,
+  total_relocations_delta: cand.total_relocations - base.total_relocations,
+  changed_member_count: changed.length,
+  top_member_deltas: changed.slice(0, 20),
+};
+fs.writeFileSync(outJson, JSON.stringify(payload, null, 2) + "\n", "utf8");
+NODE
+}
+
+boot_audit_static_zero_shim_elf() {
+  local label="$1"
+  local exe_path="$2"
+  local forbid_legacy_token="${3:-0}"
+  local out_json="$4"
+  node - "$label" "$exe_path" "$forbid_legacy_token" "$out_json" <<'NODE'
+const { spawnSync } = require("node:child_process");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+
+const [label, exePath, forbidLegacyStr, outJson] = process.argv.slice(2);
+const forbidLegacy = forbidLegacyStr === "1";
+const fail = (msg) => {
+  console.error(`[${label}] ${msg}`);
+  process.exit(1);
+};
+
+if (!fs.existsSync(exePath)) fail(`missing binary: ${exePath}`);
+const st = fs.lstatSync(exePath);
+if (st.isSymbolicLink() || !st.isFile() || st.size === 0) {
+  fail(`expected non-empty regular non-symlink binary: ${exePath}`);
+}
+
+function run(cmd, allowFail = false) {
+  const r = spawnSync(cmd[0], cmd.slice(1), { encoding: "utf8", maxBuffer: 128 * 1024 * 1024 });
+  if (!allowFail && r.status !== 0) {
+    fail(`command failed (${cmd.join(" ")}): ${(r.stderr || r.stdout || "").trim()}`);
+  }
+  return r;
+}
+
+const hdr = run(["readelf", "-h", exePath]).stdout;
+for (const tok of ["ELF64", "EXEC (Executable file)", "X86-64"]) {
+  if (!hdr.includes(tok)) fail(`readelf -h missing ${JSON.stringify(tok)}`);
+}
+
+const dyn = run(["readelf", "-d", exePath]).stdout;
+const needed = dyn.split(/\r?\n/).filter((l) => l.includes("NEEDED"));
+if (!dyn.toLowerCase().includes("no dynamic section") || needed.length > 0) {
+  fail(`dynamic section / NEEDED entries forbidden (found ${needed.length})`);
+}
+
+const phdrs = run(["readelf", "-l", exePath]).stdout;
+if (phdrs.includes("INTERP") || phdrs.includes("DYNAMIC")) {
+  fail("forbidden PT_INTERP or PT_DYNAMIC program header present");
+}
+
+const lddProc = run(["ldd", exePath], true);
+const lddOut = `${lddProc.stdout || ""}\n${lddProc.stderr || ""}`.toLowerCase();
+if (!lddOut.includes("not a dynamic executable") && !lddOut.includes("statically linked")) {
+  fail(`ldd did not confirm static executable: ${lddOut.trim()}`);
+}
+
+const nmU = run(["nm", "-u", exePath]).stdout;
+const undefs = [];
+for (const line of nmU.split(/\r?\n/)) {
+  const parts = line.trim().split(/\s+/).filter(Boolean);
+  if (parts.length === 2 && parts[0] === "U") undefs.push(parts[1]);
+}
+if (undefs.length > 0) {
+  fail(`nm -u reported ${undefs.length} undefined symbol(s): ${undefs.slice(0, 15).join(", ")}`);
+}
+
+const nmProc = run(["nm", exePath], true);
+if (nmProc.status !== 0) {
+  fail(`nm failed (unstripped binary required for pre-strip audit): ${(nmProc.stderr || "").trim()}`);
+}
+const definedSyms = new Set();
+const allSyms = new Set();
+for (const line of (nmProc.stdout || "").split(/\r?\n/)) {
+  const parts = line.trim().split(/\s+/).filter(Boolean);
+  if (parts.length >= 3) {
+    allSyms.add(parts[2]);
+    if (parts[1] !== "U") definedSyms.add(parts[2]);
+  } else if (parts.length === 2) {
+    allSyms.add(parts[1]);
+  }
+}
+
+for (const req of ["_start", "zed_main", "s1_init_argv", "s1_int_return_main", "g_s1_live_objects", "s1_verify_live_zero"]) {
+  if (!definedSyms.has(req)) fail(`missing required runtime symbol: ${req}`);
+}
+
+const FORB_SUBSTRS = ["rt_shim", "main_shim", "mcp_tty_bridge", "libc", "__libc_start_main", "crt1", "scrt1", "glibc", "dlopen"];
+const FORB_EXACT = new Set(["malloc", "calloc", "realloc", "free", "printf", "fprintf", "puts", "fopen", "fclose", "exit", "_exit", "main"]);
+const PURE_PREDICATES = new Set(["rt_kernel_ext_rtke_os_portable_raw__is_libc_crt"]);
+const forbidden = [];
+for (const sym of [...allSyms].sort()) {
+  if (PURE_PREDICATES.has(sym)) continue;
+  if (sym.includes("$") && !sym.startsWith("zed$entry$")) continue;
+  if (FORB_EXACT.has(sym) || FORB_SUBSTRS.some((tok) => sym.toLowerCase().includes(tok))) {
+    forbidden.push(sym);
+  }
+}
+if (forbidden.length > 0) {
+  fail(`forbidden C-shim/libc symbol(s) found: ${forbidden.slice(0, 20).join(", ")}`);
+}
+
+const startDis = run(["objdump", "-d", "--disassemble=_start", exePath]).stdout;
+for (const tok of ["<_start>:", "syscall", "$0xe7"]) {
+  if (!startDis.includes(tok)) fail(`objdump _start missing ${JSON.stringify(tok)}`);
+}
+const zedMainDis = run(["objdump", "-d", "--disassemble=zed_main", exePath]).stdout;
+if (!zedMainDis.includes("<zed_main>:")) fail("objdump missing <zed_main>:");
+const verifyDis = run(["objdump", "-d", "--disassemble=s1_verify_live_zero", exePath]).stdout;
+if (!verifyDis.includes("<s1_verify_live_zero>:")) fail("objdump missing <s1_verify_live_zero>:");
+
+const raw = fs.readFileSync(exePath);
+const legacyToken = "E_HOST_ONLY_" + "COMPILER";
+let legacyHits = 0;
+if (forbidLegacy) {
+  const needle = Buffer.from(legacyToken, "utf8");
+  let pos = 0;
+  while (pos >= 0 && pos <= raw.length - needle.length) {
+    const hit = raw.indexOf(needle, pos);
+    if (hit < 0) break;
+    legacyHits += 1;
+    pos = hit + needle.length;
+  }
+  if (legacyHits > 0) {
+    fail(`forbidden legacy token ${legacyToken} leaked into ${exePath} (${legacyHits} hit(s))`);
+  }
+}
+
+let textBytes = 0;
+const secOut = run(["readelf", "-S", "-W", exePath]).stdout;
+for (const line of secOut.split(/\r?\n/)) {
+  const m = line.match(/\.text\s+PROGBITS\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)/);
+  if (m) { textBytes = parseInt(m[1], 16); break; }
+}
+
+const sha256 = crypto.createHash("sha256").update(raw).digest("hex");
+const payload = {
+  path: exePath,
+  bytes: st.size,
+  text_bytes: textBytes,
+  sha256,
+  needed_count: 0,
+  pt_interp_count: 0,
+  pt_dynamic_count: 0,
+  undef_count: 0,
+  defined_symbol_count: definedSyms.size,
+  forbidden_sym_count: 0,
+  legacy_host_token_hits: legacyHits,
+};
+fs.writeFileSync(outJson, JSON.stringify(payload, null, 2) + "\n", "utf8");
+NODE
+}
+
+boot_audit_4bin_nm_tree_shake() {
+  local bin_name="$1"
+  local artifact_path="$2"
+  local out_json="$3"
+  node - "$bin_name" "$artifact_path" "$out_json" <<'NODE'
+const { spawnSync } = require("node:child_process");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const [binName, artifactPath, outJson] = process.argv.slice(2);
+const SPECS = {
+  zedc: {
+    forbidden: [
+      "fpga_kintex7", "be_kintex7", "kintex7_bitstream", "emit_kintex7",
+      "ptx", "spirv", "be_mcu", "libzed_be_", "os_dynlib",
+      "cross_live_loader", "cross_dynlib_dispatch", "cross_main",
+      "zedi_main", "zedsh_main", "repl_tty",
+    ],
+    allowedMeta: new Set([
+      "zedc_full_target_types__target_emit_options_kintex7",
+      "zedc__full_target__types$target_emit_options_kintex7",
+      "target__types$target_emit_options_kintex7",
+    ]),
+  },
+  "zedc-cross": {
+    forbidden: ["zedi_main", "zedsh_main", "repl_tty", "dispatch_zedi_repl", "dispatch_zedsh_shell"],
+    allowedMeta: new Set(),
+  },
+  zedi: {
+    forbidden: [
+      "kintex7", "ptx", "spirv", "be_mcu", "libzed_be_", "os_dynlib",
+      "cross_live_loader", "stage1_driver", "compiler_cli_core",
+      "zedsh_main", "dispatch_zedsh_shell",
+    ],
+    allowedMeta: new Set(),
+  },
+  zedsh: {
+    forbidden: [
+      "kintex7", "ptx", "spirv", "be_mcu", "libzed_be_", "os_dynlib",
+      "cross_live_loader", "stage1_driver", "compiler_cli_core",
+      "zedi_main", "dispatch_zedi_repl",
+    ],
+    allowedMeta: new Set(),
+  },
+};
+
+const spec = SPECS[binName];
+if (!spec) {
+  console.error(`unknown standalone binary for tree-shake audit: ${binName}`);
+  process.exit(1);
+}
+const r = spawnSync("nm", ["--defined-only", artifactPath], { encoding: "utf8", maxBuffer: 128 * 1024 * 1024 });
+if (r.status !== 0) {
+  console.error(`nm --defined-only failed on ${artifactPath}: ${(r.stderr || "").trim()}`);
+  process.exit(1);
+}
+const syms = new Set();
+for (const line of (r.stdout || "").split(/\r?\n/)) {
+  const parts = line.trim().split(/\s+/).filter(Boolean);
+  if (parts.length >= 3) syms.add(parts[2]);
+}
+const hits = [];
+const metaNotes = [];
+for (const sym of [...syms].sort()) {
+  const low = sym.toLowerCase();
+  if (spec.allowedMeta.has(sym) || low.includes("target_emit_options_kintex7")) {
+    metaNotes.push(sym);
+    continue;
+  }
+  if (spec.forbidden.some((tok) => low.includes(tok)) || (binName === "zedc" && low.includes("kintex7"))) {
+    hits.push(sym);
+  }
+}
+if (hits.length > 0) {
+  console.error(
+    `tree-shake nm symbol separation FAILED for ${binName} (${path.basename(artifactPath)}): ` +
+      `forbidden symbol(s): ${hits.slice(0, 15).join(", ")}`,
+  );
+  process.exit(1);
+}
+const payload = {
+  binary: binName,
+  artifact: path.basename(artifactPath),
+  defined_symbol_count: syms.size,
+  forbidden_hits: 0,
+  inert_metadata_symbols: metaNotes,
+  ok: true,
+};
+fs.writeFileSync(outJson, JSON.stringify(payload, null, 2) + "\n", "utf8");
+NODE
+}
+
+boot_verify_fixpoint_equal() {
+  local s3_o="$1"
+  local s4_o="$2"
+  local s3_exe="$3"
+  local s4_exe="$4"
+  local s2_o="${5:-}"
+  local out_json="$6"
+  node - "$s3_o" "$s4_o" "$s3_exe" "$s4_exe" "$s2_o" "$out_json" <<'NODE'
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+
+const [s3O, s4O, s3Exe, s4Exe, s2O, outJson] = process.argv.slice(2);
+const fail = (msg) => { console.error(msg); process.exit(1); };
+
+function firstDiff(pa, pb) {
+  const a = fs.readFileSync(pa);
+  const b = fs.readFileSync(pb);
+  const lim = Math.min(a.length, b.length);
+  for (let i = 0; i < lim; i++) if (a[i] !== b[i]) return i;
+  return a.length === b.length ? -1 : lim;
+}
+function digest(p) {
+  if (!fs.existsSync(p) || fs.statSync(p).size === 0) fail(`fixpoint missing/empty artifact: ${p}`);
+  const buf = fs.readFileSync(p);
+  return { bytes: buf.length, sha256: crypto.createHash("sha256").update(buf).digest("hex") };
+}
+
+const d3o = digest(s3O);
+const d4o = digest(s4O);
+if (d3o.sha256 !== d4o.sha256 || d3o.bytes !== d4o.bytes) {
+  fail(
+    `BOOT v28 FIXPOINT FAILURE: s3.o != s4.o! ` +
+      `s3.o=(${d3o.bytes}B sha256=${d3o.sha256}) vs s4.o=(${d4o.bytes}B sha256=${d4o.sha256}), ` +
+      `first_diff_offset=${firstDiff(s3O, s4O)}`,
+  );
+}
+
+const d3e = digest(s3Exe);
+const d4e = digest(s4Exe);
+if (d3e.sha256 !== d4e.sha256 || d3e.bytes !== d4e.bytes) {
+  fail(
+    `BOOT v28 FIXPOINT FAILURE: linked s3 != s4! ` +
+      `s3=(${d3e.bytes}B sha256=${d3e.sha256}) vs s4=(${d4e.bytes}B sha256=${d4e.sha256}), ` +
+      `first_diff_offset=${firstDiff(s3Exe, s4Exe)}`,
+  );
+}
+
+const res = {
+  s3_o_sha256: d3o.sha256,
+  s4_o_sha256: d4o.sha256,
+  s3_o_bytes: d3o.bytes,
+  s4_o_bytes: d4o.bytes,
+  s3_o_eq_s4_o: true,
+  s3_sha256: d3e.sha256,
+  s4_sha256: d4e.sha256,
+  s3_bytes: d3e.bytes,
+  s4_bytes: d4e.bytes,
+  s3_eq_s4: true,
+  zero_leak_strict_env: true,
+};
+if (s2O && fs.existsSync(s2O) && fs.statSync(s2O).size > 0) {
+  const d2o = digest(s2O);
+  res.s2_o_sha256 = d2o.sha256;
+  res.s2_o_bytes = d2o.bytes;
+  res.s2_o_eq_s3_o = d2o.sha256 === d3o.sha256;
+}
+fs.writeFileSync(outJson, JSON.stringify(res, null, 2) + "\n", "utf8");
+NODE
+}
+
+boot_audit_4bin_cli_and_size() {
+  local bin_dir="$1"
+  local boot_dir="$2"
+  local timeout_secs="${3:-300}"
+  local out_json="$4"
+  node - "$bin_dir" "$boot_dir" "$timeout_secs" "$out_json" <<'NODE'
+const { spawnSync } = require("node:child_process");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const [binDir, bootDir, timeoutStr, outJson] = process.argv.slice(2);
+const timeoutMs = Number(timeoutStr) * 1000;
+const LEGACY_TOKEN = "E_HOST_ONLY_" + "COMPILER";
+const fail = (msg) => { console.error(msg); process.exit(1); };
+
+function hasForbiddenBinLib(p) {
+  const norm = String(p).replace(/\\/g, "/").replace(/\/+/g, "/").toLowerCase();
+  const padded = `/${norm.replace(/^\/+|\/+$/g, "")}/`;
+  return padded.includes("/bin/lib/") || padded.includes("/bin/lib64/");
+}
+
+const strictEnv = { ZED_S1_VERIFY_LIVE_ZERO: "1", ZED_RT_STRICT: "1" };
+function execBin(name, argv, expectRc) {
+  const exe = path.join(binDir, name);
+  if (!fs.existsSync(exe)) fail(`missing executable for CLI audit: ${exe}`);
+  const r = spawnSync(exe, argv, { encoding: "utf8", env: strictEnv, timeout: timeoutMs, maxBuffer: 16 * 1024 * 1024 });
+  if (r.error) fail(`${name} ${argv.join(" ")} failed to run: ${r.error.message}`);
+  if (r.status === 86) fail(`LEAK TRAP (rc=86, g_s1_live_objects != 0) running ${name} ${argv.join(" ")}`);
+  const out = r.stdout || "";
+  const err = r.stderr || "";
+  if (out.includes(LEGACY_TOKEN) || err.includes(LEGACY_TOKEN)) {
+    fail(`forbidden legacy token ${LEGACY_TOKEN} leaked in output of ${name} ${argv.join(" ")}`);
+  }
+  if (expectRc !== null && r.status !== expectRc) {
+    fail(`${name} ${argv.join(" ")} returned rc=${r.status}, expected ${expectRc}\nstdout:\n${out}\nstderr:\n${err}`);
+  }
+  return { status: r.status, stdout: out, stderr: err };
+}
+
+// Distinct SHA-256 + tree-shake size delta
+const binBytes = {};
+const objBytes = {};
+const exeShas = new Set();
+for (const name of ["zedc", "zedc-cross", "zedi", "zedsh"]) {
+  const ep = path.join(binDir, name);
+  const op = path.join(bootDir, `${name}.o`);
+  if (!fs.existsSync(ep) || fs.statSync(ep).size === 0) fail(`missing/empty binary: ${ep}`);
+  binBytes[name] = fs.statSync(ep).size;
+  exeShas.add(crypto.createHash("sha256").update(fs.readFileSync(ep)).digest("hex"));
+  if (fs.existsSync(op) && fs.statSync(op).size > 0) objBytes[name] = fs.statSync(op).size;
+}
+if (exeShas.size !== 4) fail("4 standalone binaries did not produce 4 distinct SHA-256 digests");
+if (binBytes["zedc"] >= binBytes["zedc-cross"]) {
+  fail(`tree-shaking size regression: zedc (${binBytes["zedc"]}B) >= zedc-cross (${binBytes["zedc-cross"]}B)`);
+}
+if (objBytes["zedc"] && objBytes["zedc-cross"] && objBytes["zedc"] >= objBytes["zedc-cross"]) {
+  fail(`tree-shaking .o size regression: zedc.o (${objBytes["zedc"]}B) >= zedc-cross.o (${objBytes["zedc-cross"]}B)`);
+}
+
+// 1. zedc
+const vZedc = execBin("zedc", ["--version"], 0);
+const hZedc = execBin("zedc", ["--help"], 0);
+const tZedc = execBin("zedc", ["build", "--target", "aarch64-linux", "a.zed"], 2);
+if (vZedc.stderr || !vZedc.stdout.includes("host-only static")) fail(`unexpected zedc --version: ${JSON.stringify(vZedc)}`);
+if (hZedc.stderr) fail(`zedc --help wrote stderr: ${hZedc.stderr}`);
+for (const flag of ["--target", "--backend-dir", "--list-backends", "--part", "--emit"]) {
+  if (hZedc.stdout.includes(flag)) fail(`host-only zedc --help leaked cross flag ${flag}`);
+}
+if (!tZedc.stderr.toLowerCase().includes("unrecognized option")) {
+  fail(`host-only zedc build --target did not reject as unrecognized option: ${tZedc.stderr}`);
+}
+
+// 2. zedc-cross
+const vCross = execBin("zedc-cross", ["--version"], 0);
+const hCross = execBin("zedc-cross", ["--help"], 0);
+const lbCross = execBin("zedc-cross", ["--list-backends", "--json"], 0);
+if (vCross.stderr || !vCross.stdout.includes("zedc-cross")) fail(`unexpected zedc-cross --version: ${JSON.stringify(vCross)}`);
+if (hCross.stderr) fail(`zedc-cross --help wrote stderr: ${hCross.stderr}`);
+for (const flag of ["--target", "--backend-dir", "--list-backends", "--part", "--emit"]) {
+  if (!hCross.stdout.includes(flag)) fail(`zedc-cross --help missing required cross flag ${flag}`);
+}
+if (lbCross.stderr) fail(`zedc-cross --list-backends --json wrote stderr: ${lbCross.stderr}`);
+let lbData;
+try {
+  lbData = JSON.parse(lbCross.stdout);
+} catch (e) {
+  fail(`zedc-cross --list-backends --json emitted invalid JSON: ${e.message}\n${lbCross.stdout}`);
+}
+const searchDirs = lbData.search_dirs || lbData.dirs || [];
+for (const d of searchDirs) {
+  if (hasForbiddenBinLib(d)) fail(`zedc-cross --list-backends search_dir violates non-bin/lib invariant: ${d}`);
+}
+const beCount = Array.isArray(lbData.be_libs) ? lbData.be_libs.length : Number(lbData.be_count || 0);
+const osCount = Array.isArray(lbData.os_libs) ? lbData.os_libs.length : Number(lbData.os_count || 0);
+if (beCount !== 8 || osCount !== 4) {
+  fail(`zedc-cross --list-backends --json expected 8 be + 4 os libs, got be=${beCount} os=${osCount}`);
+}
+
+// 3. zedi
+const vZedi = execBin("zedi", ["--version"], 0);
+const hZedi = execBin("zedi", ["--help"], 0);
+const tZedi = execBin("zedi", ["--target", "x86_64-linux"], 2);
+const eZedi = execBin("zedi", ["-e", "21 * 2"], 0);
+if (vZedi.stderr || !vZedi.stdout.includes("zedi")) fail(`unexpected zedi --version: ${JSON.stringify(vZedi)}`);
+if (hZedi.stderr || !hZedi.stdout.includes("--eval") || hZedi.stdout.includes("--target") || hZedi.stdout.includes("-c <CODE>") || hZedi.stdout.includes("--list-backends")) {
+  fail(`zedi --help failed CLI isolation check`);
+}
+if (eZedi.stderr || eZedi.stdout !== "42\n") fail(`zedi -e '21 * 2' expected '42\\n', got ${JSON.stringify(eZedi)}`);
+
+// 4. zedsh
+const vZedsh = execBin("zedsh", ["--version"], 0);
+const hZedsh = execBin("zedsh", ["--help"], 0);
+const tZedsh = execBin("zedsh", ["--target", "x86_64-linux"], 2);
+const cZedsh = execBin("zedsh", ["-c", "21 * 2"], 0);
+if (vZedsh.stderr || !vZedsh.stdout.includes("zedsh")) fail(`unexpected zedsh --version: ${JSON.stringify(vZedsh)}`);
+if (hZedsh.stderr || !hZedsh.stdout.includes("-c") || hZedsh.stdout.includes("--target") || hZedsh.stdout.includes("--eval") || hZedsh.stdout.includes("--list-backends")) {
+  fail(`zedsh --help failed CLI isolation check`);
+}
+if (cZedsh.stderr || cZedsh.stdout !== "42\n") fail(`zedsh -c '21 * 2' expected '42\\n', got ${JSON.stringify(cZedsh)}`);
+
+if (new Set([hZedc.stdout, hCross.stdout, hZedi.stdout, hZedsh.stdout]).size !== 4) {
+  fail("4 standalone binaries did not emit 4 distinct --help banners");
+}
+
+const savedBytes = binBytes["zedc-cross"] - binBytes["zedc"];
+const savedPct = Math.round((10000 * savedBytes) / binBytes["zedc-cross"]) / 100;
+const payload = {
+  cli_disjointness: {
+    ok: true,
+    zero_leaks_verified: true,
+    zero_legacy_host_only_token: true,
+    distinct_help_banners: 4,
+    zedc: { version: vZedc.stdout.trim(), has_target_in_help: false, target_reject_rc: tZedc.status },
+    "zedc-cross": { version: vCross.stdout.trim(), has_target_in_help: true, be_count: beCount, os_count: osCount, search_dirs: searchDirs },
+    zedi: { version: vZedi.stdout.trim(), has_target_in_help: false, target_reject_rc: tZedi.status, eval_smoke_ok: true },
+    zedsh: { version: vZedsh.stdout.trim(), has_target_in_help: false, target_reject_rc: tZedsh.status, cmd_smoke_ok: true },
+  },
+  tree_shake_size_delta: {
+    bin_bytes: binBytes,
+    obj_bytes: objBytes,
+    zedc_smaller_than_zedc_cross: true,
+    zedc_vs_zedc_cross_saved_bytes: savedBytes,
+    zedc_vs_zedc_cross_saved_pct: savedPct,
+    zedi_vs_zedc_cross_saved_bytes: binBytes["zedc-cross"] - binBytes["zedi"],
+    zedsh_vs_zedc_cross_saved_bytes: binBytes["zedc-cross"] - binBytes["zedsh"],
+  },
+};
+fs.writeFileSync(outJson, JSON.stringify(payload, null, 2) + "\n", "utf8");
+NODE
+}
+
+boot_audit_12_zabi_plugins() {
+  local out_dir="$1"
+  local out_json="$2"
+  node - "$out_dir" "$out_json" <<'NODE'
+const { spawnSync } = require("node:child_process");
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const [outDir, outJson] = process.argv.slice(2);
+const fail = (msg) => { console.error(msg); process.exit(1); };
+
+const CANONICAL_BE = [
+  "libzed_be_x64", "libzed_be_arm64", "libzed_be_riscv64", "libzed_be_wasm",
+  "libzed_be_kintex7", "libzed_be_ptx", "libzed_be_spirv", "libzed_be_mcu",
+];
+const CANONICAL_OS = [
+  "libzed_os_linux", "libzed_os_macos", "libzed_os_windows", "libzed_os_wasi",
+];
+const CANONICAL_12 = [...CANONICAL_BE, ...CANONICAL_OS];
+const REQ_EXPORTS = ["__zed_zabi_v1_dispatch", "__zed_zabi_v1_init", "__zed_zabi_v1_manifest"];
+const MAGIC = Buffer.from([0x5a, 0x41, 0x42, 0x49, 0x00, 0x01, 0x00, 0x00]); // ZABI\0\1\0\0
+
+function hasForbiddenBinLib(p) {
+  const norm = String(p).replace(/\\/g, "/").replace(/\/+/g, "/").toLowerCase();
+  const padded = `/${norm.replace(/^\/+|\/+$/g, "")}/`;
+  return padded.includes("/bin/lib/") || padded.includes("/bin/lib64/");
+}
+
+function walkCheckNoBinLib(root, cur) {
+  for (const ent of fs.readdirSync(cur, { withFileTypes: true })) {
+    const full = path.join(cur, ent.name);
+    const rel = path.relative(root, full);
+    if (hasForbiddenBinLib(rel)) fail(`forbidden bin/lib layout artifact discovered: ${full}`);
+    if (ent.isDirectory() && !ent.isSymbolicLink()) walkCheckNoBinLib(root, full);
+  }
+}
+
+walkCheckNoBinLib(outDir, outDir);
+for (const bad of [path.join(outDir, "bin/lib"), path.join(outDir, "bin/lib64")]) {
+  if (fs.existsSync(bad)) fail(`forbidden bin/lib directory exists: ${bad}`);
+}
+
+const backendsDir = path.join(outDir, "lib/zed/backends");
+if (!fs.existsSync(backendsDir) || !fs.statSync(backendsDir).isDirectory()) {
+  fail(`missing backends plugin directory: ${backendsDir}`);
+}
+
+function run(cmd) {
+  const r = spawnSync(cmd[0], cmd.slice(1), { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+  if (r.status !== 0) fail(`command failed (${cmd.join(" ")}): ${(r.stderr || "").trim()}`);
+  return r.stdout || "";
+}
+
+const plugins = [];
+for (const stem of CANONICAL_12) {
+  const soPath = path.join(backendsDir, `${stem}.so`);
+  if (!fs.existsSync(soPath) || fs.statSync(soPath).size === 0) fail(`missing or empty ZABI v1 plugin: ${soPath}`);
+  const hdr = run(["readelf", "-h", soPath]);
+  for (const tok of ["ELF64", "DYN (Shared object file)", "X86-64"]) {
+    if (!hdr.includes(tok)) fail(`[${stem}] readelf -h missing ${JSON.stringify(tok)}`);
+  }
+  const dyn = run(["readelf", "-d", soPath]);
+  const needed = dyn.split(/\r?\n/).filter((l) => l.includes("NEEDED"));
+  if (needed.length > 0) fail(`[${stem}] pure-Zed ZABI v1 plugin has forbidden NEEDED deps: ${needed.join("; ")}`);
+  if (!dyn.includes(`[${stem}.so]`)) fail(`[${stem}] readelf -d missing SONAME [${stem}.so]`);
+  const phdrs = run(["readelf", "-l", soPath]);
+  if (phdrs.includes("INTERP")) fail(`[${stem}] plugin has forbidden PT_INTERP`);
+
+  const nmDef = run(["nm", "-D", "--defined-only", soPath]);
+  const exported = [...new Set(
+    nmDef.split(/\r?\n/).map((l) => l.trim().split(/\s+/)).filter((p) => p.length >= 3).map((p) => p[2]),
+  )].sort();
+  if (exported.length !== 3 || REQ_EXPORTS.some((s, i) => exported[i] !== s)) {
+    fail(`[${stem}] ZABI v1 export contract violation: expected=${JSON.stringify(REQ_EXPORTS)} got=${JSON.stringify(exported)}`);
+  }
+
+  const nmU = run(["nm", "-D", "-u", soPath]);
+  const undefs = nmU.split(/\r?\n/).map((l) => l.trim().split(/\s+/)).filter((p) => p.length === 2 && p[0] === "U").map((p) => p[1]);
+  if (undefs.length > 0) fail(`[${stem}] ZABI v1 plugin has unresolved dynamic symbols: ${undefs.join(", ")}`);
+
+  const raw = fs.readFileSync(soPath);
+  if (!raw.includes(MAGIC)) fail(`[${stem}] plugin missing 8-byte ZABI\\0\\1\\0\\0 manifest magic`);
+
+  plugins.push({
+    stem,
+    kind: stem.startsWith("libzed_be_") ? "be" : "os",
+    path: soPath,
+    bytes: raw.length,
+    sha256: crypto.createHash("sha256").update(raw).digest("hex"),
+    soname: `${stem}.so`,
+    needed_count: 0,
+    pt_interp_count: 0,
+    undef_count: 0,
+    zabi_exports: exported,
+    manifest_magic_ok: true,
+  });
+}
+
+const payload = {
+  backends_dir: backendsDir,
+  zero_bin_lib_layout: true,
+  c_compiler_invocations: 0,
+  plugin_count: plugins.length,
+  be_count: plugins.filter((p) => p.kind === "be").length,
+  os_count: plugins.filter((p) => p.kind === "os").length,
+  plugins,
+};
+fs.writeFileSync(outJson, JSON.stringify(payload, null, 2) + "\n", "utf8");
+NODE
+}
+
+boot_write_json_atomic() {
+  local dst_path="$1"
+  local src_json_file="$2"
+  local parent tmp_file
+  parent="$(dirname "$dst_path")"
+  mkdir -p "$parent"
+  tmp_file="$(mktemp "${parent}/.$(basename "$dst_path").XXXXXX")"
+  cp "$src_json_file" "$tmp_file"
+  chmod 0644 "$tmp_file"
+  mv -f "$tmp_file" "$dst_path"
+}
+
+cmd_boot_fixpoint() {
+  local stage0="" out_dir="" jobs="" selfhost_timeout=1800 cmd_timeout=300
+  local ld_override="" allow_shim_present=0 dry_run=0 json_mode=0 keep_workdir=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --stage0) stage0="$2"; shift 2 ;;
+      --out-dir) out_dir="$2"; shift 2 ;;
+      --jobs) jobs="$2"; shift 2 ;;
+      --selfhost-timeout) selfhost_timeout="$2"; shift 2 ;;
+      --timeout) cmd_timeout="$2"; shift 2 ;;
+      --ld) ld_override="$2"; shift 2 ;;
+      --allow-shim-present) allow_shim_present=1; shift 1 ;;
+      --dry-run) dry_run=1; shift 1 ;;
+      --json) json_mode=1; shift 1 ;;
+      --keep-workdir) keep_workdir=1; shift 1 ;;
+      *) die "unknown boot-fixpoint argument: $1" ;;
+    esac
+  done
+
+  [ -n "$stage0" ] || die "--stage0 is required for boot-fixpoint"
+  [ -n "$out_dir" ] || die "--out-dir is required for boot-fixpoint"
+  if [ -z "$jobs" ]; then
+    jobs="$(detect_cpu_jobs)"
+    if [ "$jobs" -gt 8 ]; then jobs=8; fi
+  fi
+  case "$jobs" in ''|*[!0-9]*|0) die "--jobs must be a positive integer (got: ${jobs})" ;; esac
+  case "$selfhost_timeout" in ''|*[!0-9]*|0) die "--selfhost-timeout must be a positive integer (got: ${selfhost_timeout})" ;; esac
+  case "$cmd_timeout" in ''|*[!0-9]*|0) die "--timeout must be a positive integer (got: ${cmd_timeout})" ;; esac
+
+  local host_tgt
+  host_tgt="$(detect_host_target_id)"
+  [ "$host_tgt" = "x86_64-linux" ] || die "boot-fixpoint requires Linux x86_64 host (got: ${host_tgt})"
+  [ -f "$stage0" ] && [ -x "$stage0" ] || die "executable --stage0 compiler not found: ${stage0}"
+  assert_not_bin_lib_prefix "$out_dir"
+  local norm_out="$out_dir"
+  while [ "$norm_out" != "/" ] && [ "${norm_out%/}" != "$norm_out" ]; do
+    norm_out="${norm_out%/}"
+  done
+  case "$norm_out" in
+    bin|./bin|*/bin)
+      die "refusing bin/ as --out-dir (pass install prefix, never bin/): ${out_dir}"
+      ;;
+  esac
+  local ld_bin
+  ld_bin="$(pick_zero_c_shim_linker "$ld_override" "x86_64-linux")"
+  local req_tool
+  for req_tool in ar objcopy readelf nm ldd objdump bash node; do
+    command -v "$req_tool" >/dev/null 2>&1 || die "required host tool missing on PATH for boot-fixpoint: ${req_tool}"
+  done
+
+  local req_src
+  for req_src in \
+    zed/selfhost/stage1_driver/main.zed \
+    scripts/build_backend_dynlibs.sh \
+    zed/backend/zabi_v1/zabi_v1_manifest_table.zed \
+    zed/backend/zabi_v1/zabi_v1_plugin_abi.zed \
+    zed/backend/zabi_v1/zabi_v1_elf64_emit.zed \
+    zed/selfhost/bins/zedc_host/main.zed \
+    zed/selfhost/bins/zedc_cross/main.zed \
+    zed/selfhost/bins/zedi/main.zed \
+    zed/selfhost/bins/zedsh/main.zed; do
+    [ -f "${REPO_ROOT}/${req_src}" ] || die "required repository source missing for boot-fixpoint: ${req_src}"
+  done
+  local stem
+  for stem in "${CANONICAL_BACKEND_DYLIB_STEMS[@]}"; do
+    [ -f "${REPO_ROOT}/zed/backend/plugins/be_${stem#libzed_be_}_plugin.zed" ] \
+      || die "missing backend plugin source: zed/backend/plugins/be_${stem#libzed_be_}_plugin.zed"
+  done
+  for stem in "${CANONICAL_OS_DYLIB_STEMS[@]}"; do
+    [ -f "${REPO_ROOT}/zed/backend/os_plugins/os_${stem#libzed_os_}_plugin.zed" ] \
+      || die "missing OS plugin source: zed/backend/os_plugins/os_${stem#libzed_os_}_plugin.zed"
+  done
+
+  local present_shims
+  present_shims="$(boot_check_legacy_c_shims_absent "$allow_shim_present" "$REPO_ROOT")"
+  local stage0_sha stage0_bytes
+  stage0_sha="$(sha256_file "$stage0" | tr '[:upper:]' '[:lower:]')"
+  stage0_bytes="$(wc -c < "$stage0" | tr -d '[:space:]')"
+
+  if [ "$dry_run" -eq 1 ]; then
+    node - "$REPO_ROOT" "$norm_out" "$stage0" "$stage0_sha" "$stage0_bytes" "$ld_bin" "$jobs" "$selfhost_timeout" "$cmd_timeout" "$present_shims" "$allow_shim_present" <<'NODE'
+const path = require("node:path");
+const [
+  repoRoot, outDir, stage0, stage0Sha, stage0Bytes, ldBin,
+  jobs, selfhostTimeout, cmdTimeout, presentShims, allowShim,
+] = process.argv.slice(2);
+const resolvedOut = path.resolve(outDir);
+const bootDir = path.join(resolvedOut, "boot");
+const binDir = path.join(resolvedOut, "bin");
+const rtDir = path.join(resolvedOut, "lib/zed/rt");
+const beDir = path.join(resolvedOut, "lib/zed/backends");
+const plan = {
+  schema: "zed.boot_v28.zero_c_shim_release_dry_run.v1",
+  dry_run: true,
+  ok: true,
+  repo_root: repoRoot,
+  out_dir: resolvedOut,
+  jobs: Number(jobs),
+  selfhost_timeout_sec: Number(selfhostTimeout),
+  cmd_timeout_sec: Number(cmdTimeout),
+  linker: ldBin,
+  wrap_flags: ["--wrap=__rt_sys_mmap", "--wrap=__rt_sys_munmap"],
+  c_compiler_invocations: 0,
+  zero_c_shim: true,
+  strict_zero_leak_env: { ZED_S1_VERIFY_LIVE_ZERO: "1", ZED_RT_STRICT: "1" },
+  stage0: { path: path.resolve(stage0), sha256: stage0Sha, bytes: Number(stage0Bytes) },
+  stages: {
+    stage1_rt_stage0: {
+      legacy_c_shims_present: Number(presentShims),
+      allow_shim_present: allowShim === "1",
+      outputs: [
+        path.join(bootDir, "rt_stage0/lib/zed/rt/libzed_rt_pure.a"),
+        path.join(bootDir, "rt_stage0/lib/zed/rt/libzed_rt_pure_valgrind.a"),
+        path.join(bootDir, "rt_stage0/lib/zed/rt/zed_start.o"),
+      ],
+      archive_control_0: { default_vg_syms: 0, default_magic_nops: 0, valgrind_vg_syms: 2, valgrind_magic_nops: 1 },
+      captures_readelf_r_rc_baseline: true,
+    },
+    stage2_s2: {
+      entrypoint: "zed/selfhost/stage1_driver/main.zed",
+      obj: path.join(bootDir, "s2.o"),
+      exe: path.join(bootDir, "s2"),
+      wrap_flags: ["--wrap=__rt_sys_mmap", "--wrap=__rt_sys_munmap"],
+    },
+    stage3_rt_s2: {
+      rebuild_rt_with: path.join(bootDir, "s2"),
+      strict_compiler_env: true,
+      outputs: [
+        path.join(rtDir, "libzed_rt_pure.a"),
+        path.join(rtDir, "libzed_rt_pure_valgrind.a"),
+        path.join(rtDir, "zed_start.o"),
+      ],
+      captures_readelf_r_rc_delta_vs_stage0: true,
+    },
+    stage4_fixpoint_s3_s4: {
+      entrypoint: "zed/selfhost/stage1_driver/main.zed",
+      s3_obj: path.join(bootDir, "s3.o"),
+      s3_exe: path.join(bootDir, "s3"),
+      s4_obj: path.join(bootDir, "s4.o"),
+      s4_exe: path.join(bootDir, "s4"),
+      fixpoint_assertions: ["sha256(s3.o) == sha256(s4.o)", "sha256(s3) == sha256(s4)"],
+    },
+    stage5_standalone_4bins: {
+      bin_dir: binDir,
+      binaries: ["zedc", "zedc-cross", "zedi", "zedsh"],
+      audits: [
+        "pre-strip nm tree-shake symbol separation",
+        "size(zedc) < size(zedc-cross)",
+        "zero legacy host-only compiler token byte scan",
+        "0 NEEDED, 0 PT_INTERP, 0 leaks, 4 distinct SHA-256",
+      ],
+    },
+    stage6_zabi_v1_plugins: {
+      backends_dir: beDir,
+      forbids_bin_lib: true,
+      plugin_count: 12,
+      audits: ["0 NEEDED", "exact 3 __zed_zabi_v1_* exports", "ZABI\\0\\1\\0\\0 magic", "zedc-cross --list-backends --json"],
+      receipt_path: path.join(resolvedOut, "boot_receipt.json"),
+    },
+  },
+};
+console.log(JSON.stringify(plan, null, 2));
+NODE
+    return 0
+  fi
+
+  local resolved_out
+  mkdir -p "$norm_out"
+  resolved_out="$(cd "$norm_out" && pwd)"
+  local boot_dir="${resolved_out}/boot"
+  local bin_dir="${resolved_out}/bin"
+  local rt_dir="${resolved_out}/lib/zed/rt"
+  local backends_dir="${resolved_out}/lib/zed/backends"
+  local rt_s0_stage="${boot_dir}/rt_stage0"
+  local rt_s2_stage="${boot_dir}/rt_s2"
+  mkdir -p "$boot_dir" "$bin_dir" "$rt_dir"
+
+  local work_dir
+  work_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_boot_fixpoint.XXXXXX")"
+  if [ "$keep_workdir" -eq 0 ]; then
+    _CLEANUP_BOOT_FIXPOINT_WORK="$work_dir"
+  fi
+
+  local t_all_start t1_start t2_start t3_start t4_start t5_start t6_start
+  local sec_s1 sec_s2 sec_s3 sec_s4 sec_s5 sec_s6 sec_total
+  t_all_start="$(date +%s)"
+
+  local boot_log_fd=1
+  if [ "$json_mode" -eq 1 ]; then boot_log_fd=2; fi
+  _bf_log() {
+    if [ "$json_mode" -eq 1 ]; then
+      echo "$*" >&2
+    else
+      echo "$*"
+    fi
+  }
+
+  local stage0_ver
+  stage0_ver="$("$stage0" --version 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
+
+  # Stage 1: Build RT_stage0 (default + --valgrind-slab) with stage0 + readelf -r RC baseline
+  t1_start="$(date +%s)"
+  _bf_log "[Stage 1/6] Building RT_stage0 (default + --valgrind-slab) with stage0=${stage0} (jobs=${jobs})..."
+  stage_pure_rt_bundle "$rt_s0_stage" "$stage0" "" "" "" 0 "x86_64-linux" 0 0 "$jobs" 0
+  stage_pure_rt_bundle "$rt_s0_stage" "$stage0" "" "" "" 0 "x86_64-linux" 0 1 "$jobs" 0
+  local s0_ar="${rt_s0_stage}/lib/zed/rt/libzed_rt_pure.a"
+  local s0_vg_ar="${rt_s0_stage}/lib/zed/rt/libzed_rt_pure_valgrind.a"
+  local s0_start="${rt_s0_stage}/lib/zed/rt/zed_start.o"
+  boot_audit_readelf_rc_relocs "$s0_ar" "${work_dir}/s1_rt_relocs.json"
+  sec_s1=$(( $(date +%s) - t1_start ))
+  _bf_log "[Stage 1/6] PASS: RT_stage0 default + valgrind archives verified [${sec_s1}s]"
+
+  # Stage 2: Build s2 from stage1_driver/main.zed via stage0 + --wrap=__rt_sys_mmap/munmap
+  t2_start="$(date +%s)"
+  local s2_o="${boot_dir}/s2.o"
+  local s2_exe="${boot_dir}/s2"
+  _bf_log "[Stage 2/6] Emitting zed/selfhost/stage1_driver/main.zed -> s2.o via stage0..."
+  (
+    cd "$REPO_ROOT"
+    boot_run_with_timeout "$selfhost_timeout" env -u ZED_S1_VERIFY_LIVE_ZERO "$stage0" emit-obj "zed/selfhost/stage1_driver/main.zed" "$s2_o"
+  )
+  boot_audit_readelf_rc_relocs "$s2_o" "${work_dir}/s2_o_relocs.json"
+  link_stage_binary_zero_c_shim "$ld_bin" "x86_64-linux" "$s0_start" "$s0_ar" "$s2_o" "$s2_exe" 0
+  boot_audit_static_zero_shim_elf "stage2/s2" "$s2_exe" 0 "${work_dir}/s2_elf_audit.json"
+  local s2_ver
+  s2_ver="$(ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 boot_run_with_timeout "$cmd_timeout" "$s2_exe" --version)"
+  sec_s2=$(( $(date +%s) - t2_start ))
+  _bf_log "[Stage 2/6] PASS: s2 built & audited (version=${s2_ver}) [${sec_s2}s]"
+
+  # Stage 3: Rebuild RT_s2 (default + --valgrind-slab) using s2 under strict zero-leak env + RC reloc delta
+  t3_start="$(date +%s)"
+  _bf_log "[Stage 3/6] Rebuilding RT_s2 (default + --valgrind-slab) using s2 (ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1)..."
+  stage_pure_rt_bundle "$rt_s2_stage" "$s2_exe" "" "" "" 0 "x86_64-linux" 0 0 "$jobs" 1
+  stage_pure_rt_bundle "$rt_s2_stage" "$s2_exe" "" "" "" 0 "x86_64-linux" 0 1 "$jobs" 1
+  local s2_ar="${rt_s2_stage}/lib/zed/rt/libzed_rt_pure.a"
+  local s2_vg_ar="${rt_s2_stage}/lib/zed/rt/libzed_rt_pure_valgrind.a"
+  local s2_start="${rt_s2_stage}/lib/zed/rt/zed_start.o"
+  cp "$s2_ar" "${rt_dir}/libzed_rt_pure.a"
+  cp "$s2_vg_ar" "${rt_dir}/libzed_rt_pure_valgrind.a"
+  cp "$s2_start" "${rt_dir}/zed_start.o"
+  chmod 0644 "${rt_dir}/libzed_rt_pure.a" "${rt_dir}/libzed_rt_pure_valgrind.a" "${rt_dir}/zed_start.o"
+  boot_audit_readelf_rc_relocs "$s2_ar" "${work_dir}/s3_rt_relocs.json"
+  boot_compute_rc_reloc_delta "${work_dir}/s1_rt_relocs.json" "${work_dir}/s3_rt_relocs.json" \
+    "stage0:libzed_rt_pure.a" "s2:libzed_rt_pure.a" "${work_dir}/rt_rc_delta.json"
+  sec_s3=$(( $(date +%s) - t3_start ))
+  _bf_log "[Stage 3/6] PASS: RT_s2 default + valgrind rebuilt & staged into ${rt_dir} [${sec_s3}s]"
+
+  # Stage 4: Fixpoint s3 (via s2) & s4 (via s3) from stage1_driver/main.zed -> sha256(s3.o)==sha256(s4.o) & sha256(s3)==sha256(s4)
+  t4_start="$(date +%s)"
+  local s3_o="${boot_dir}/s3.o"
+  local s3_exe="${boot_dir}/s3"
+  local s4_o="${boot_dir}/s4.o"
+  local s4_exe="${boot_dir}/s4"
+  _bf_log "[Stage 4/6] Emitting s3.o via s2 (hermetic strict 0-leak env)..."
+  (
+    cd "$REPO_ROOT"
+    boot_run_with_timeout "$selfhost_timeout" env -i PATH=/nonexistent ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 \
+      "$s2_exe" emit-obj "zed/selfhost/stage1_driver/main.zed" "$s3_o"
+  )
+  boot_audit_readelf_rc_relocs "$s3_o" "${work_dir}/s3_o_relocs.json"
+  boot_compute_rc_reloc_delta "${work_dir}/s2_o_relocs.json" "${work_dir}/s3_o_relocs.json" \
+    "stage0:s2.o" "s2:s3.o" "${work_dir}/selfhost_rc_delta.json"
+  link_stage_binary_zero_c_shim "$ld_bin" "x86_64-linux" "$s2_start" "$s2_ar" "$s3_o" "$s3_exe" 0
+  boot_audit_static_zero_shim_elf "stage4/s3" "$s3_exe" 0 "${work_dir}/s3_elf_audit.json"
+  local s3_ver
+  s3_ver="$(ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 boot_run_with_timeout "$cmd_timeout" "$s3_exe" --version)"
+
+  _bf_log "[Stage 4/6] Emitting s4.o via s3 (hermetic strict 0-leak env)..."
+  (
+    cd "$REPO_ROOT"
+    boot_run_with_timeout "$selfhost_timeout" env -i PATH=/nonexistent ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 \
+      "$s3_exe" emit-obj "zed/selfhost/stage1_driver/main.zed" "$s4_o"
+  )
+  boot_audit_readelf_rc_relocs "$s4_o" "${work_dir}/s4_o_relocs.json"
+  link_stage_binary_zero_c_shim "$ld_bin" "x86_64-linux" "$s2_start" "$s2_ar" "$s4_o" "$s4_exe" 0
+  boot_audit_static_zero_shim_elf "stage4/s4" "$s4_exe" 0 "${work_dir}/s4_elf_audit.json"
+  local s4_ver
+  s4_ver="$(ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 boot_run_with_timeout "$cmd_timeout" "$s4_exe" --version)"
+
+  boot_verify_fixpoint_equal "$s3_o" "$s4_o" "$s3_exe" "$s4_exe" "$s2_o" "${work_dir}/fixpoint.json"
+  sec_s4=$(( $(date +%s) - t4_start ))
+  _bf_log "[Stage 4/6] FIXPOINT PASS: sha256(s3.o)==sha256(s4.o) & sha256(s3)==sha256(s4) [${sec_s4}s]"
+
+  # Stage 5: 4 standalone tree-shaken binaries (zedc, zedc-cross, zedi, zedsh) + pre-strip nm audit + 0 legacy token
+  t5_start="$(date +%s)"
+  _bf_log "[Stage 5/6] Emitting & linking 4 standalone tree-shaken binaries via s3 + RT_s2..."
+  local -a bin_specs=(
+    "zedc|zed/selfhost/bins/zedc_host/main.zed"
+    "zedc-cross|zed/selfhost/bins/zedc_cross/main.zed"
+    "zedi|zed/selfhost/bins/zedi/main.zed"
+    "zedsh|zed/selfhost/bins/zedsh/main.zed"
+  )
+  local -a emit_pids=()
+  local spec bname bsrc bobj bexe
+  for spec in "${bin_specs[@]}"; do
+    IFS='|' read -r bname bsrc <<< "$spec"
+    bobj="${boot_dir}/${bname}.o"
+    (
+      cd "$REPO_ROOT"
+      boot_run_with_timeout "$selfhost_timeout" env ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 \
+        "$s3_exe" emit-obj "$bsrc" "$bobj"
+    ) &
+    emit_pids+=("$!")
+    if [ "${#emit_pids[@]}" -ge "$jobs" ]; then
+      wait "${emit_pids[0]}" || die "Stage 5 emit-obj failed for one of the 4 standalone binaries"
+      emit_pids=("${emit_pids[@]:1}")
+    fi
+  done
+  local pid
+  for pid in "${emit_pids[@]}"; do
+    wait "$pid" || die "Stage 5 emit-obj failed for one of the 4 standalone binaries"
+  done
+
+  for spec in "${bin_specs[@]}"; do
+    IFS='|' read -r bname bsrc <<< "$spec"
+    bobj="${boot_dir}/${bname}.o"
+    bexe="${bin_dir}/${bname}"
+    boot_audit_readelf_rc_relocs "$bobj" "${work_dir}/bin_${bname}_o_relocs.json"
+    boot_audit_4bin_nm_tree_shake "$bname" "$bobj" "${work_dir}/bin_${bname}_nm_obj.json"
+    link_stage_binary_zero_c_shim "$ld_bin" "x86_64-linux" "$s2_start" "$s2_ar" "$bobj" "$bexe" 0
+    boot_audit_static_zero_shim_elf "stage5/${bname}" "$bexe" 1 "${work_dir}/bin_${bname}_elf.json"
+    boot_audit_4bin_nm_tree_shake "$bname" "$bexe" "${work_dir}/bin_${bname}_nm_exe.json"
+  done
+  sec_s5=$(( $(date +%s) - t5_start ))
+  _bf_log "[Stage 5/6] PASS: 4 standalone binaries built & pre-strip audited [${sec_s5}s]"
+
+  # Stage 6: 12 pure-Zed ZABI v1 plugins + ELF/ZABI/magic audit + zedc-cross --list-backends --json + atomic boot_receipt.json
+  t6_start="$(date +%s)"
+  _bf_log "[Stage 6/6] Building & auditing 12 pure-Zed ZABI v1 plugins into ${backends_dir}..."
+  (
+    cd "$REPO_ROOT"
+    ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 boot_run_with_timeout "$cmd_timeout" \
+      bash "$BUILD_BACKEND_DYNLIBS_SCRIPT" \
+        --out-dir "$resolved_out" \
+        --format elf \
+        --arch x86_64 \
+        --zero-c-shim \
+        --compiler "$s3_exe" \
+        --ld "$ld_bin" \
+        --quiet
+  )
+  boot_audit_12_zabi_plugins "$resolved_out" "${work_dir}/plugins_audit.json"
+  boot_audit_4bin_cli_and_size "$bin_dir" "$boot_dir" "$cmd_timeout" "${work_dir}/cli_and_size.json"
+  sec_s6=$(( $(date +%s) - t6_start ))
+  sec_total=$(( $(date +%s) - t_all_start ))
+
+  local git_head
+  git_head="$(git -C "$REPO_ROOT" rev-parse --short=12 HEAD 2>/dev/null || echo unknown)"
+  local receipt_tmp="${work_dir}/boot_receipt.json"
+  local receipt_dst="${resolved_out}/boot_receipt.json"
+
+  node - "$work_dir" "$receipt_tmp" "$REPO_ROOT" "$resolved_out" "$git_head" "$jobs" "$ld_bin" \
+    "$stage0" "$stage0_sha" "$stage0_bytes" "$stage0_ver" \
+    "$s0_ar" "$s0_vg_ar" "$s0_start" "$s2_ar" "$s2_vg_ar" "$s2_start" \
+    "$s2_ver" "$s3_ver" "$s4_ver" "$present_shims" "$allow_shim_present" \
+    "$sec_s1" "$sec_s2" "$sec_s3" "$sec_s4" "$sec_s5" "$sec_s6" "$sec_total" <<'NODE'
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const [
+  workDir, receiptTmp, repoRoot, resolvedOut, gitHead, jobs, ldBin,
+  stage0, stage0Sha, stage0Bytes, stage0Ver,
+  s0Ar, s0VgAr, s0Start, s2Ar, s2VgAr, s2Start,
+  s2Ver, s3Ver, s4Ver, presentShims, allowShim,
+  secS1, secS2, secS3, secS4, secS5, secS6, secTotal,
+] = process.argv.slice(2);
+
+const readJ = (name) => JSON.parse(fs.readFileSync(path.join(workDir, name), "utf8"));
+const fileMeta = (p) => {
+  const buf = fs.readFileSync(p);
+  return { path: p, bytes: buf.length, sha256: crypto.createHash("sha256").update(buf).digest("hex") };
+};
+
+const cliAndSize = readJ("cli_and_size.json");
+const fourBins = {};
+for (const bname of ["zedc", "zedc-cross", "zedi", "zedsh"]) {
+  fourBins[bname] = {
+    elf_audit: readJ(`bin_${bname}_elf.json`),
+    nm_obj_separation: readJ(`bin_${bname}_nm_obj.json`),
+    nm_exe_separation: readJ(`bin_${bname}_nm_exe.json`),
+    rc_relocs: readJ(`bin_${bname}_o_relocs.json`),
+  };
+}
+
+const receipt = {
+  schema: "zed.boot_v28.zero_c_shim_release_receipt.v1",
+  status: "PASS",
+  generated_utc: new Date().toISOString().replace(/\.\d{3}Z$/, "Z"),
+  host: { system: "Linux", machine: "x86_64" },
+  git_commit: gitHead,
+  repo_root: repoRoot,
+  out_dir: resolvedOut,
+  jobs: Number(jobs),
+  linker: ldBin,
+  wrap_flags: ["--wrap=__rt_sys_mmap", "--wrap=__rt_sys_munmap"],
+  c_compiler_invocations: 0,
+  stage0: { path: path.resolve(stage0), sha256: stage0Sha, bytes: Number(stage0Bytes), version: stage0Ver },
+  stage1_rt_stage0: {
+    legacy_c_shims_present: Number(presentShims),
+    allow_shim_present: allowShim === "1",
+    libzed_rt_pure_a: fileMeta(s0Ar),
+    libzed_rt_pure_valgrind_a: fileMeta(s0VgAr),
+    zed_start_o: fileMeta(s0Start),
+    rc_relocs: readJ("s1_rt_relocs.json"),
+  },
+  stage2_s2: {
+    entrypoint: "zed/selfhost/stage1_driver/main.zed",
+    s2_o_rc_relocs: readJ("s2_o_relocs.json"),
+    s2: { version: s2Ver, elf_audit: readJ("s2_elf_audit.json") },
+  },
+  stage3_rt_s2: {
+    libzed_rt_pure_a: fileMeta(s2Ar),
+    libzed_rt_pure_valgrind_a: fileMeta(s2VgAr),
+    zed_start_o: fileMeta(s2Start),
+    staged_rt_dir: path.join(resolvedOut, "lib/zed/rt"),
+    rc_relocs: readJ("s3_rt_relocs.json"),
+    rt_archive_rc_reloc_delta: readJ("rt_rc_delta.json"),
+  },
+  stage4_fixpoint_s3_s4: {
+    selfhost_obj_rc_reloc_delta: readJ("selfhost_rc_delta.json"),
+    s3_o_rc_relocs: readJ("s3_o_relocs.json"),
+    s3: { version: s3Ver, elf_audit: readJ("s3_elf_audit.json") },
+    s4_o_rc_relocs: readJ("s4_o_relocs.json"),
+    s4: { version: s4Ver, elf_audit: readJ("s4_elf_audit.json") },
+    fixpoint: readJ("fixpoint.json"),
+  },
+  stage5_standalone_4bins: {
+    bin_dir: path.join(resolvedOut, "bin"),
+    zero_legacy_host_only_token: true,
+    distinct_sha256: true,
+    binaries: fourBins,
+    cli_disjointness: cliAndSize.cli_disjointness,
+    tree_shake_size_delta: cliAndSize.tree_shake_size_delta,
+  },
+  stage6_zabi_v1_plugins: readJ("plugins_audit.json"),
+  timings_sec: {
+    stage1_sec: Number(secS1),
+    stage2_sec: Number(secS2),
+    stage3_sec: Number(secS3),
+    stage4_sec: Number(secS4),
+    stage5_sec: Number(secS5),
+    stage6_sec: Number(secS6),
+    total_sec: Number(secTotal),
+  },
+};
+fs.writeFileSync(receiptTmp, JSON.stringify(receipt, null, 2) + "\n", "utf8");
+NODE
+
+  boot_write_json_atomic "$receipt_dst" "$receipt_tmp"
+
+  if [ "$keep_workdir" -eq 0 ]; then
+    cleanup_wasi_stage "$_CLEANUP_BOOT_FIXPOINT_WORK"
+    _CLEANUP_BOOT_FIXPOINT_WORK=""
+  else
+    _bf_log "[boot-fixpoint] Preserved workdir: ${work_dir}"
+  fi
+
+  if [ "$json_mode" -eq 1 ]; then
+    cat "$receipt_dst"
+  else
+    _bf_log "[Stage 6/6] PASS: 12 ZABI v1 plugins + zedc-cross --list-backends --json verified -> ${receipt_dst} [total ${sec_total}s]"
+    echo "BOOT_V28_FIXPOINT_PIPELINE_PASS: receipt=${receipt_dst}"
+  fi
+}
+
+if [ "${ZED_BUILD_RELEASE_SOURCE_ONLY:-0}" != "1" ]; then
 SUBCMD="${1:-}"
-[ -n "$SUBCMD" ] || die "expected subcommand: resolve-tag | resolve-commit | check-version-sync | sync-version | sync-commit | bootstrap | stage-pure-rt | build-native | build-stage1 | stage-backends | stage-libzed-3tier | stage-wasi-bundle | package-archive | test-manifest | test-suite | build-wasi"
+[ -n "$SUBCMD" ] || die "expected subcommand: resolve-tag | resolve-commit | check-version-sync | sync-version | sync-commit | bootstrap | stage-pure-rt | boot-fixpoint | build-native | build-stage1 | stage-backends | stage-libzed-3tier | stage-wasi-bundle | package-archive | test-manifest | test-suite | build-wasi"
 shift
 case "$SUBCMD" in
   resolve-tag) cmd_resolve_tag "$@" ;;
@@ -5842,6 +7400,7 @@ case "$SUBCMD" in
   sync-commit) cmd_sync_commit "$@" ;;
   bootstrap) cmd_bootstrap "$@" ;;
   stage-pure-rt) cmd_stage_pure_rt "$@" ;;
+  boot-fixpoint) cmd_boot_fixpoint "$@" ;;
   build-native) cmd_build_native "$@" ;;
   build-stage1) cmd_build_stage1 "$@" ;;
   stage-backends) cmd_stage_backends "$@" ;;
@@ -5856,3 +7415,4 @@ case "$SUBCMD" in
   link-zero-c-shim) cmd_link_zero_c_shim "$@" ;;
   *) die "unknown subcommand: $SUBCMD" ;;
 esac
+fi
