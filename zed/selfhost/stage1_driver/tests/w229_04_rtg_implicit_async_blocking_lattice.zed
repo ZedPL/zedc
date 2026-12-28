@@ -1,0 +1,492 @@
+//! Wave 229 (`w229_04`) pure-Zed RED->GREEN & Valgrind-slab stress suite (`PortCaps = []`) for: implicit
+//! async + 3-state blocking lattice (`#nonBlocking < #mayBlock < #blocking`) propagation across conditionals,
+//! Low-ZIR park-point emission & zero-overhead elision, and `@nonblocking` O(1) port checks.
+
+PortCaps = [];
+
+import check.order_facet.alias_resolve_a.{order_cap_config_default};
+import check.order_facet.analyze.{analyze_unit_order_cap_with_config};
+import check.order_facet.nonblocking.{
+    NonblockingStatus,
+    check_nonblocking_port_policy,
+    expr_declares_nonblocking_port,
+    extract_decl_nonblocking_flags,
+    is_blocking_builtin_name,
+    make_nonblocking_violation,
+    nonblocking_is_assumed,
+    nonblocking_is_blocking,
+    nonblocking_join,
+    nonblocking_write_hash,
+};
+import check.order_facet.order_rules_a.{e_nonblocking_assumed_strict, e_nonblocking_violation};
+import check.ports as cports;
+import check.shared_s1.effects.{dead_branch_table_empty, dead_branch_table_mark, effect_table_empty};
+import check.shared_s1.ports.{
+    PortKind,
+    PortOverflowPolicy,
+    PortSpec,
+    port_kind_permits_overflow,
+    port_spec_effective_overflow,
+};
+import check.shared_s1.typed_ctx.{ResolvedUnitCtx, resolved_unit_ctx_empty};
+import hash.digest.{digest_eq};
+import hash.hasher.{hasher_new};
+import intern.interner.{StringInterner, interner_intern, interner_new};
+import ir;
+import resolve.model.{DefId};
+import span.types.{file_id_new, span_synthetic};
+import stage1_driver.ir_build.{irb_new};
+import stage1_driver.lower_frames.{ext_pool_new};
+import stage1_driver.lower_park_yield.{
+    BlockClass,
+    PARK_WAIT_CHANNEL,
+    PARK_WAIT_FFI,
+    PARK_WAIT_LOCK,
+    PARK_WAIT_NONE,
+    PARK_WAIT_PORT_FD,
+    PARK_WAIT_TIMER,
+    ParkSiteKind,
+    block_class_join,
+    emit_park_yield_ir,
+    lower_fn_park_stats,
+    plan_park_point,
+};
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+import syntax.ast.decl_annot.{Annot};
+import syntax.ast.ids.{DeclId, ExprId};
+import syntax.parser.{parse_module_with_mode};
+
+local type Str = Utf8String;
+
+local LCG_MOD = 2147483647;
+
+/// Live/dead branch visibility mode for structured conditional blocking-lattice propagation.
+type BranchMode = #bothLive | #thenOnly | #elseOnly;
+
+/// Maps [BlockClass] to its monotone lattice rank (`0 < 1 < 2`).
+local cls_rank(c: BlockClass) -> int = match c { #nonBlocking -> 0, #mayBlock -> 1, #blocking -> 2 };
+
+/// Decodes an integer modulo 3 into a [BlockClass].
+local cls_of(i: int) -> BlockClass = match i { 0 -> #nonBlocking, 1 -> #mayBlock, _ -> #blocking };
+
+/// Decodes an integer modulo 6 into a [ParkSiteKind].
+local site_of(i: int) -> ParkSiteKind = match i {
+    0 -> #none,
+    1 -> #portIo,
+    2 -> #channelWait,
+    3 -> #lockWait,
+    4 -> #timerWait,
+    _ -> #ffiOffload,
+};
+
+/// Evaluates conditional 3-state blocking propagation with dead-branch exclusion.
+local eval_cond_block(
+    cond_cls: BlockClass,
+    then_cls: BlockClass,
+    else_cls: BlockClass,
+    mode: BranchMode,
+) -> BlockClass = block_class_join(
+    cond_cls,
+    match mode {
+        #bothLive -> block_class_join(then_cls, else_cls),
+        #thenOnly -> then_cls,
+        #elseOnly -> else_cls,
+    },
+);
+
+/// Evaluates multi-way `match` / `if-else-if` blocking propagation across live arms only.
+local eval_match_block(scrut_cls: BlockClass, arms: [BlockClass], live: [bool]) -> BlockClass = loop i {
+    initial .acc = scrut_cls;
+    while i < arms.len && i < live.len;
+    if live[i] {
+        acc' = block_class_join(acc, arms[i]);
+    };
+}.acc;
+
+/// Advances a deterministic LCG into `[0, span - 1]`.
+local lcg_next(st: int, span: int) -> (int, int) {
+    ns = ((st * 1664525 + 1013904223) mod LCG_MOD + LCG_MOD) mod LCG_MOD;
+    v = if span > 0 { ns mod span else #divByZero -> @sentinel 0 } else { 0 };
+    (ns, v)
+}
+
+/// Builds a [PortSpec] for O(1) `@nonblocking` port contract testing.
+local mk_port(
+    it: StringInterner,
+    nm: Str,
+    kind: PortKind,
+    ov: PortOverflowPolicy | #none,
+    nb: bool,
+    bnd: int | #none,
+) -> (StringInterner, PortSpec) {
+    (it1, sym) = interner_intern(it, nm);
+    dir = match kind { #output -> #outStream, #call -> #pull, _ -> #inStream };
+    ps = PortSpec(
+        name: sym,
+        direction: dir,
+        kind:,
+        commit_strength: #idempotent,
+        commutes: #none,
+        overflow: ov,
+        bound: bnd,
+        has_coalesce: false,
+        has_timeout: false,
+        nonblocking: nb,
+        failure_action: #bubble,
+        is_log: false,
+        span: span_synthetic(),
+    );
+    (it1, ps)
+}
+
+/// Suite 1: Exhaustive 3-state `BlockClass` lattice laws, 54-case `plan_park_point` matrix, and stats.
+local suite1_block_class_lattice_and_park_matrix() -> int {
+    ax_ok = loop i {
+        initial .ok = true;
+        while i < 3 && ok;
+        a = cls_of(i);
+        id_ok = cls_rank(block_class_join(a, a)) == cls_rank(a)
+            && cls_rank(block_class_join(a, #nonBlocking)) == cls_rank(a)
+            && cls_rank(block_class_join(a, #blocking)) == 2;
+        ok' = loop j {
+            initial .ok2 = id_ok;
+            while j < 3 && ok2;
+            b = cls_of(j);
+            comm = cls_rank(block_class_join(a, b)) == cls_rank(block_class_join(b, a));
+            ord = cls_rank(a) <= cls_rank(b) == (cls_rank(block_class_join(a, b)) == cls_rank(b));
+            ok2' = loop k {
+                initial .ok3 = comm && ord;
+                while k < 3 && ok3;
+                c = cls_of(k);
+                lhs = block_class_join(block_class_join(a, b), c);
+                rhs = block_class_join(a, block_class_join(b, c));
+                ok3' = cls_rank(lhs) == cls_rank(rhs);
+            }.ok3;
+        }.ok2;
+    }.ok;
+    mat_ok = loop ci {
+        initial .ok = true;
+        while ci < 3 && ok;
+        caller = cls_of(ci);
+        ok' = loop cj {
+            initial .ok2 = true;
+            while cj < 3 && ok2;
+            callee = cls_of(cj);
+            ok2' = loop sk {
+                initial .ok3 = true;
+                while sk < 6 && ok3;
+                site = site_of(sk);
+                p = plan_park_point(caller, callee, site);
+                want = !(caller is #nonBlocking) && !(callee is #nonBlocking) && !(site is #none);
+                wk = if !want { PARK_WAIT_NONE } else {
+                    match site {
+                        #portIo -> PARK_WAIT_PORT_FD,
+                        #channelWait -> PARK_WAIT_CHANNEL,
+                        #lockWait -> PARK_WAIT_LOCK,
+                        #timerWait -> PARK_WAIT_TIMER,
+                        #ffiOffload -> PARK_WAIT_FFI,
+                        #none -> PARK_WAIT_NONE,
+                    }
+                };
+                sym = if !want { "" } else {
+                    match site {
+                        #lockWait -> "s1_sched_lock_acquire",
+                        #ffiOffload -> "s1_ffi_offload_submit",
+                        _ -> "s1_sched_park",
+                    }
+                };
+                ok3' = p.emit_park == want
+                    && p.wait_kind == wk
+                    && p.sym_name == sym
+                    && p.offload_ffi == (want && site is #ffiOffload);
+            }.ok3;
+        }.ok2;
+    }.ok;
+    callees: [BlockClass] = [#nonBlocking, #mayBlock, #blocking, #mayBlock, #blocking, #blocking];
+    sites: [ParkSiteKind] = [#portIo, #portIo, #channelWait, #lockWait, #ffiOffload, #none];
+    st_nb = lower_fn_park_stats(#nonBlocking, callees, sites);
+    st_mb = lower_fn_park_stats(#mayBlock, callees, sites);
+    st_bl = lower_fn_park_stats(#blocking, callees, sites);
+    st_ok = st_nb.park_sites_emitted == 0
+        && st_nb.nonblocking_elided == 6
+        && st_nb.ffi_offloads == 0
+        && st_mb.park_sites_emitted == 4
+        && st_mb.nonblocking_elided == 2
+        && st_mb.ffi_offloads == 1
+        && st_bl.park_sites_emitted == 4
+        && st_bl.nonblocking_elided == 2
+        && st_bl.ffi_offloads == 1;
+    if !ax_ok { 10 } else if !mat_ok { 11 } else if !st_ok { 12 } else { 0 }
+}
+
+/// Suite 2: Low-ZIR `emit_park_yield_ir` zero-overhead elision on `#nonBlocking` & live IR emission.
+local suite2_lowzir_park_emission_and_zero_overhead() -> int {
+    p_elide = plan_park_point(#nonBlocking, #blocking, #portIo);
+    (b_nb, e_nb, rv_nb) = emit_park_yield_ir(irb_new(false), ext_pool_new(), 4, p_elide, 1, 2, 3);
+    nb_ok = rv_nb == -1 && b_nb.ops.len == 0 && b_nb.call_args.len == 0 && e_nb.names.len == 0;
+    p1 = plan_park_point(#mayBlock, #blocking, #portIo);
+    p2 = plan_park_point(#blocking, #mayBlock, #channelWait);
+    p3 = plan_park_point(#mayBlock, #mayBlock, #timerWait);
+    p4 = plan_park_point(#blocking, #blocking, #lockWait);
+    p5 = plan_park_point(#blocking, #mayBlock, #ffiOffload);
+    (b1, e1, rv1) = emit_park_yield_ir(b_nb, e_nb, 4, p1, 10, 11, 12);
+    (b2, e2, rv2) = emit_park_yield_ir(b1, e1, 4, p2, 10, 11, 13);
+    (b3, e3, rv3) = emit_park_yield_ir(b2, e2, 4, p3, 10, 11, 14);
+    (b4, e4, rv4) = emit_park_yield_ir(b3, e3, 4, p4, 10, 11, 15);
+    (b5, e5, rv5) = emit_park_yield_ir(b4, e4, 4, p5, 10, 11, 16);
+    emit_ok = rv1 >= 0
+        && rv2 > rv1
+        && rv3 > rv2
+        && rv4 > rv3
+        && rv5 > rv4
+        && b1.ops.len == 2
+        && b3.ops.len == 6
+        && b4.ops.len == 7
+        && b5.ops.len == 9
+        && b5.call_args.len == 19
+        && e1.names.len == 1
+        && e3.names.len == 1
+        && e4.names.len == 2
+        && e5.names.len == 3
+        && (b5.ops[1] else #outOfBounds -> @sentinel -1) == ir.IR_CALL
+        && (b5.ops[6] else #outOfBounds -> @sentinel -1) == ir.IR_CALL
+        && (b5.ops[8] else #outOfBounds -> @sentinel -1) == ir.IR_CALL;
+    if !nb_ok { 20 } else if !emit_ok { 21 } else { 0 }
+}
+
+/// Suite 3: 3-state blocking lattice propagation across conditionals, match diamonds, & dead branches.
+local suite3_conditional_lattice_propagation() -> int {
+    c_pure = eval_cond_block(#nonBlocking, #nonBlocking, #nonBlocking, #bothLive);
+    c_may = eval_cond_block(#nonBlocking, #nonBlocking, #mayBlock, #bothLive);
+    c_blk = eval_cond_block(#nonBlocking, #nonBlocking, #blocking, #bothLive);
+    c_mb_bl = eval_cond_block(#nonBlocking, #mayBlock, #blocking, #bothLive);
+    c_dead_ok = eval_cond_block(#nonBlocking, #nonBlocking, #blocking, #thenOnly);
+    c_dead_flip = eval_cond_block(#nonBlocking, #nonBlocking, #blocking, #elseOnly);
+    c_guard_blk = eval_cond_block(#blocking, #nonBlocking, #nonBlocking, #bothLive);
+    c_guard_may = eval_cond_block(#mayBlock, #nonBlocking, #blocking, #thenOnly);
+    arms: [BlockClass] = [#nonBlocking, #mayBlock, #blocking];
+    m_pruned = eval_match_block(#nonBlocking, arms, [true, false, false]);
+    m_may = eval_match_block(#nonBlocking, arms, [true, true, false]);
+    m_all = eval_match_block(#nonBlocking, arms, [true, true, true]);
+    inner = eval_cond_block(#nonBlocking, #nonBlocking, #mayBlock, #bothLive);
+    outer_live = eval_cond_block(#nonBlocking, inner, #nonBlocking, #bothLive);
+    outer_pruned = eval_cond_block(#nonBlocking, #nonBlocking, inner, #thenOnly);
+    p_dead = plan_park_point(c_dead_ok, #blocking, #channelWait);
+    p_live = plan_park_point(c_dead_flip, #blocking, #channelWait);
+    ok = c_pure is #nonBlocking
+        && c_may is #mayBlock
+        && c_blk is #blocking
+        && c_mb_bl is #blocking
+        && c_dead_ok is #nonBlocking
+        && c_dead_flip is #blocking
+        && c_guard_blk is #blocking
+        && c_guard_may is #mayBlock
+        && m_pruned is #nonBlocking
+        && m_may is #mayBlock
+        && m_all is #blocking
+        && outer_live is #mayBlock
+        && outer_pruned is #nonBlocking
+        && !p_dead.emit_park
+        && p_live.emit_park;
+    if ok { 0 } else { 30 }
+}
+
+/// Finds the first `ExprId` inside a parsed module whose node is `#call` (for dead-branch marking).
+local find_first_call_expr(ast: AstArena) -> ExprId | #none = loop i {
+    initial .found: ExprId | #none = #none;
+    while i < ast.exprs.len && found is #none;
+    match arena_expr(ast, i) {
+        #call(_) -> {
+            found' = i;
+        },
+        _ -> {},
+    };
+}.found;
+
+/// Builds a [ResolvedUnitCtx] registering the top-level annotated function `DeclId` under `DefId(1)`.
+local res_for_top_fn(ast: AstArena, d0: DeclId) -> ResolvedUnitCtx {
+    inner = match arena_decl(ast, d0) { #annotated(da) -> da.decl, _ -> d0 };
+    resolved_unit_ctx_empty() with { decl_defs = Map().set(inner, DefId(raw: 1)) }
+}
+
+/// Suite 4: Real `check.order_facet.analyze` RED->GREEN conditional dead-branch & FFI strictness checks.
+local suite4_order_facet_conditional_and_ffi_e2e() -> int {
+    src_cond = "@nonblocking f(flag: bool) -> int { if flag { readLine(); 1 } else { 2 } }";
+    (it1, po1) = parse_module_with_mode(file_id_new(0), src_cond, interner_new(), #dotAssign);
+    if po1.errors.len > 0 { 40 } else {
+        d0 = po1.top_decls[0] else #outOfBounds -> @sentinel 0;
+        res1 = res_for_top_fn(po1.arena, d0);
+        tbl_live = analyze_unit_order_cap_with_config(
+            po1.arena,
+            po1.top_decls,
+            res1,
+            #none,
+            #none,
+            effect_table_empty(),
+            it1,
+            order_cap_config_default(),
+        );
+        sp = span_synthetic();
+        fb_v = make_nonblocking_violation("", sp, [], #nonblocking);
+        v0 = tbl_live.nonblocking_violations[0] else #outOfBounds -> @sentinel fb_v;
+        red_live_ok = tbl_live.nonblocking_violations.len > 0
+            && v0.diag.code.raw == e_nonblocking_violation();
+        green_dead_ok = match find_first_call_expr(po1.arena) {
+            #none -> false,
+            cid -> {
+                db = dead_branch_table_mark(dead_branch_table_empty(), cid);
+                eff_dead = effect_table_empty() with { dead_branches = db };
+                tbl_dead = analyze_unit_order_cap_with_config(
+                    po1.arena,
+                    po1.top_decls,
+                    res1,
+                    #none,
+                    #none,
+                    eff_dead,
+                    it1,
+                    order_cap_config_default(),
+                );
+                tbl_dead.nonblocking_violations.len == 0
+            },
+        };
+        s_nb: NonblockingStatus = #nonblocking;
+        s_as: NonblockingStatus = #assumedNonblocking("c_fast", sp);
+        s_bl: NonblockingStatus = #blocking(#unannotatedForeign("c_io"), sp);
+        h0 = nonblocking_write_hash(s_nb, hasher_new(#zir)).finish;
+        h1 = nonblocking_write_hash(s_as, hasher_new(#zir)).finish;
+        h2 = nonblocking_write_hash(s_bl, hasher_new(#zir)).finish;
+        lat_ok = !nonblocking_is_blocking(s_nb)
+            && nonblocking_is_assumed(nonblocking_join(s_nb, s_as))
+            && nonblocking_is_blocking(nonblocking_join(s_as, s_bl))
+            && !digest_eq(h0, h1)
+            && !digest_eq(h1, h2)
+            && is_blocking_builtin_name("readLine")
+            && is_blocking_builtin_name("sleep")
+            && !is_blocking_builtin_name("pure_math");
+        (it2, s_st) = interner_intern(it1, "stateless");
+        (it3, s_fg) = interner_intern(it2, "foreign");
+        a_st = Annot(name: s_st, has_parens: false, args: [], span: sp);
+        a_fg = Annot(name: s_fg, has_parens: false, args: [], span: sp);
+        flags = extract_decl_nonblocking_flags([a_st, a_fg], it3);
+        v_strict = make_nonblocking_violation("f", sp, ["f", "c_fast"], s_as);
+        ffi_ok = flags.declared_nonblocking
+            && flags.is_foreign
+            && v_strict.diag.code.raw == e_nonblocking_assumed_strict();
+        if !red_live_ok { 41 } else if !green_dead_ok { 42 } else if !lat_ok { 43 } else if !ffi_ok {
+            44
+        } else { 0 }
+    }
+}
+
+/// Checks whether the first binding in [src] satisfies `expr_declares_nonblocking_port`.
+local src_is_nb_port(src: Str) -> bool {
+    (it, po) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
+    d0 = po.top_decls[0] else #outOfBounds -> @sentinel 0;
+    match arena_decl(po.arena, d0) {
+        #bind(b) -> expr_declares_nonblocking_port(po.arena, b.value, it),
+        _ -> false,
+    }
+}
+
+/// Suite 5: `@nonblocking` O(1) port enforcement RED->GREEN controls & AST `with nonblocking` facet checks.
+local suite5_nonblocking_o1_port_enforcement() -> int {
+    (i1, p_def_blk) = mk_port(interner_new(), "tx", #output, #none, false, 16);
+    (i2, p_nb_blk) = mk_port(i1, "tx_bad", #output, #block, true, 16);
+    (i3, p_nb_full) = mk_port(i2, "tx_full", #output, #full, true, 16);
+    (i4, p_nb_drop) = mk_port(i3, "tx_drop", #output, #dropOldest, true, 16);
+    (i5, p_nb_new) = mk_port(i4, "tx_new", #output, #dropNewest, true, 16);
+    (i6, p_call_ok) = mk_port(i5, "rpc", #call, #full, true, 8);
+    (i7, p_call_bad) = mk_port(i6, "rpc_bad", #call, #dropOldest, true, 8);
+    (i8, p_lst_ok) = mk_port(i7, "srv", #listen, #dropNewest, true, 8);
+    (i9, p_lst_bad) = mk_port(i8, "srv_bad", #listen, #full, true, 8);
+    (i10, p_nps_bad) = mk_port(i9, "irq", #nonPausingSource, #none, true, 8);
+    (it, p_zero_bnd) = mk_port(i10, "zb", #output, #full, true, 0);
+    red_ok = check_nonblocking_port_policy(p_def_blk, true, it).len > 0
+        && cports.check_port_descriptor(p_def_blk, true, it).len > 0
+        && check_nonblocking_port_policy(p_nb_blk, false, it).len > 0
+        && cports.check_port_descriptor(p_nb_blk, false, it).len > 0
+        && check_nonblocking_port_policy(p_call_bad, true, it).len > 0
+        && check_nonblocking_port_policy(p_lst_bad, true, it).len > 0
+        && check_nonblocking_port_policy(p_nps_bad, true, it).len > 0
+        && check_nonblocking_port_policy(p_zero_bnd, true, it).len > 0
+        && !port_kind_permits_overflow(#signals, #dropOldest)
+        && port_spec_effective_overflow(p_def_blk) is #block;
+    green_ok = check_nonblocking_port_policy(p_def_blk, false, it).len == 0
+        && cports.check_port_descriptor(p_def_blk, false, it).len == 0
+        && check_nonblocking_port_policy(p_nb_full, true, it).len == 0
+        && cports.check_port_descriptor(p_nb_full, true, it).len == 0
+        && check_nonblocking_port_policy(p_nb_drop, true, it).len == 0
+        && check_nonblocking_port_policy(p_nb_new, true, it).len == 0
+        && check_nonblocking_port_policy(p_call_ok, true, it).len == 0
+        && check_nonblocking_port_policy(p_lst_ok, true, it).len == 0;
+    ast_ok = src_is_nb_port("p = raw with nonblocking() with overflow(#full);")
+        && src_is_nb_port("p = raw with nonblocking() with overflow(#dropOldest);")
+        && !src_is_nb_port("p = raw with nonblocking() with overflow(#block);")
+        && !src_is_nb_port("p = raw with overflow(#dropOldest);");
+    if !red_ok { 50 } else if !green_ok { 51 } else if !ast_ok { 52 } else { 0 }
+}
+
+/// Suite 6: 128-iteration Valgrind-slab stress churn across conditionals, Low-ZIR park IR, & ports.
+local suite6_valgrind_slab_stress_churn() -> int = loop t {
+    initial .rng = 229041337;
+    initial .err = 0;
+    while t < 128 && err == 0;
+    (r1, c0) = lcg_next(rng, 3);
+    (r2, c1) = lcg_next(r1, 3);
+    (r3, c2) = lcg_next(r2, 3);
+    (r4, md) = lcg_next(r3, 3);
+    (r5, sk) = lcg_next(r4, 6);
+    mode = match md { 0 -> #bothLive, 1 -> #thenOnly, _ -> #elseOnly };
+    eff_cls = eval_cond_block(cls_of(c0), cls_of(c1), cls_of(c2), mode);
+    plan = plan_park_point(eff_cls, cls_of(c2), site_of(sk));
+    (b1, e1, rv) = emit_park_yield_ir(irb_new(false), ext_pool_new(), 8, plan, 1, 2, 3);
+    ir_ok = if plan.emit_park { rv >= 0 && b1.ops.len >= 1 && e1.names.len == 1 } else {
+        rv == -1 && b1.ops.len == 0 && e1.names.len == 0
+    };
+    (it1, p_ok) = mk_port(interner_new(), "p_ok", #output, #dropOldest, true, 32);
+    (it2, p_bad) = mk_port(it1, "p_bad", #output, #block, true, 32);
+    port_ok = check_nonblocking_port_policy(p_ok, true, it2).len == 0
+        && check_nonblocking_port_policy(p_bad, true, it2).len > 0;
+    ast_ok = if t mod 16 == 0 {
+        src = "@nonblocking f(x: bool) -> int { if x { sleep(); 1 } else { 0 } }";
+        (it3, po) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
+        d0 = po.top_decls[0] else #outOfBounds -> @sentinel 0;
+        tbl = analyze_unit_order_cap_with_config(
+            po.arena,
+            po.top_decls,
+            res_for_top_fn(po.arena, d0),
+            #none,
+            #none,
+            effect_table_empty(),
+            it3,
+            order_cap_config_default(),
+        );
+        tbl.nonblocking_violations.len > 0
+    } else { true };
+    rng' = r5;
+    if !ir_ok {
+        err' = 60;
+    } else if !port_ok {
+        err' = 61;
+    } else if !ast_ok {
+        err' = 62;
+    };
+}.err;
+
+/// Native entrypoint returning `0` when all 6 RED->GREEN & Valgrind-slab suites pass.
+main() -> int {
+    r1 = suite1_block_class_lattice_and_park_matrix();
+    if r1 != 0 { r1 } else {
+        r2 = suite2_lowzir_park_emission_and_zero_overhead();
+        if r2 != 0 { r2 } else {
+            r3 = suite3_conditional_lattice_propagation();
+            if r3 != 0 { r3 } else {
+                r4 = suite4_order_facet_conditional_and_ffi_e2e();
+                if r4 != 0 { r4 } else {
+                    r5 = suite5_nonblocking_o1_port_enforcement();
+                    if r5 != 0 { r5 } else { suite6_valgrind_slab_stress_churn() }
+                }
+            }
+        }
+    }
+}

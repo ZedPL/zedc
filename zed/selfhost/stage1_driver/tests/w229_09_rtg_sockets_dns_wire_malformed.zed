@@ -1,0 +1,490 @@
+//! Wave 229 (`w229_09`) pure-Zed RED->GREEN & Valgrind-slab stress suite for TCP/UDP socket state machine,
+//! non-blocking `poll` readiness/wire codecs, `stage1_driver` socket builtin lowering table, and RFC-1035 DNS
+//! wire parser/encoder malformed-packet fuzzing (`PortCaps = []`, 0 OOB, 0 leaks).
+
+PortCaps = [];
+
+import rt_os.os_net_dns_wire.{
+    DNS_FLAG,
+    DNS_TYPE,
+    dns_decode_header,
+    dns_decode_name,
+    dns_decode_packet,
+    dns_encode_name,
+    dns_encode_query,
+    dns_hdr_is_response,
+    dns_hdr_is_truncated,
+    dns_hdr_rcode,
+    dns_parse_host_port,
+    dns_reverse_name,
+    dns_tcp_frame,
+    dns_tcp_unframe,
+};
+import stage1_driver.lower_builtins_table.{lookup_net_rt_sym};
+
+local POLL_F = { #in -> 1, #out -> 4, #err -> 8, #hup -> 16, #nval -> 32 };
+
+type TcpState = #closed
+    | #bound
+    | #listen
+    | #synSent
+    | #synRcvd
+    | #established
+    | #finWait1
+    | #finWait2
+    | #closeWait
+    | #lastAck
+    | #timeWait;
+
+type SockErr = #invalidTransition | #wouldBlock | #brokenPipe | #ebadf | #msgTooBig | #eof;
+
+struct TcpSock {
+    fd: int = -1,
+    st: TcpState = #closed,
+    nonblock: bool = true,
+    rx: [int] = [],
+    tx: [int] = [],
+    tx_cap: int = 16,
+    backlog: int = 0,
+    shut_rd: bool = false,
+    shut_wr: bool = false,
+}
+
+struct UdpDgram { src_port: int = 0, payload: [int] = [] }
+
+struct UdpSock {
+    fd: int = -1,
+    bound: bool = false,
+    nonblock: bool = true,
+    mtu: int = 64,
+    rxq: [UdpDgram] = [],
+}
+
+local lcg(s: int) -> int = bitAnd(s * 1103515245 + 12345, 2147483647);
+
+local gi(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> @sentinel -1;
+
+local be16(v: int) -> [int] = [bitAnd(shr(v, 8), 255), bitAnd(v, 255)];
+
+local enc_pollfd(fd: int, ev: int) -> [int] = [
+    bitAnd(fd, 255),
+    bitAnd(shr(fd, 8), 255),
+    bitAnd(shr(fd, 16), 255),
+    bitAnd(shr(fd, 24), 255),
+    bitAnd(ev, 255),
+    bitAnd(shr(ev, 8), 255),
+    0,
+    0,
+];
+
+local dec_pollfd_revents(bs: [int]) -> int = if bs.len < 8 { 0 } else {
+    bitOr(bitAnd(gi(bs, 6), 255), shl(bitAnd(gi(bs, 7), 255), 8))
+};
+
+local octet_ok(v: int) -> bool = v >= 0 && v <= 255;
+
+local enc_sockaddr_in(ip4: [int], port: int) -> [int] | #badAddr = if ip4.len != 4
+    || port < 0
+    || port > 65535
+    || !octet_ok(gi(ip4, 0))
+    || !octet_ok(gi(ip4, 1))
+    || !octet_ok(gi(ip4, 2))
+    || !octet_ok(gi(ip4, 3)) { #badAddr } else { [2, 0] ++ be16(port) ++ ip4 ++ [0, 0, 0, 0, 0, 0, 0, 0] };
+
+local dec_sockaddr_in(bs: [int]) -> ([int], int) | #badAddr = if bs.len < 16
+    || gi(bs, 0) != 2
+    || gi(bs, 1) != 0 { #badAddr } else {
+    (
+        [gi(bs, 4), gi(bs, 5), gi(bs, 6), gi(bs, 7)],
+        bitOr(shl(bitAnd(gi(bs, 2), 255), 8), bitAnd(gi(bs, 3), 255)),
+    )
+};
+
+local tcp_bind(s: TcpSock) -> #ok(TcpSock) | #err(SockErr) = if s.fd < 0 { #err(#ebadf) } else {
+    match s.st { #closed -> #ok(s with { st = #bound }), _ -> #err(#invalidTransition) }
+};
+
+local tcp_listen(s: TcpSock, q: int) -> #ok(TcpSock) | #err(SockErr) = if s.fd < 0 { #err(#ebadf) } else if q
+    <= 0 { #err(#invalidTransition) } else {
+    match s.st { #bound -> #ok(s with { st = #listen, backlog = q }), _ -> #err(#invalidTransition) }
+};
+
+local tcp_connect(s: TcpSock) -> #ok(TcpSock) | #err(SockErr) = if s.fd < 0 { #err(#ebadf) } else {
+    match s.st { (#closed | #bound) -> #ok(s with { st = #synSent }), _ -> #err(#invalidTransition) }
+};
+
+local tcp_accept_syn(s: TcpSock) -> #ok(TcpSock) | #err(SockErr) = match s.st {
+    #listen -> #ok(s with { st = #synRcvd }),
+    _ -> #err(#invalidTransition),
+};
+
+local tcp_complete_hs(s: TcpSock) -> #ok(TcpSock) | #err(SockErr) = match s.st {
+    (#synSent | #synRcvd) -> #ok(s with { st = #established }),
+    _ -> #err(#invalidTransition),
+};
+
+local tcp_send(s: TcpSock, data: [int]) -> #ok((TcpSock, int)) | #err(SockErr) = if s.fd < 0 {
+    #err(#ebadf)
+} else if s.shut_wr { #err(#brokenPipe) } else {
+    match s.st {
+        (#established | #closeWait) -> {
+            avail = s.tx_cap - s.tx.len;
+            if avail <= 0 { if s.nonblock { #err(#wouldBlock) } else { #err(#brokenPipe) } } else {
+                n = if data.len < avail then data.len else avail;
+                #ok((s with { tx = s.tx ++ data.slice(0, n) }, n))
+            }
+        },
+        _ -> #err(#invalidTransition),
+    }
+};
+
+local tcp_recv(s: TcpSock, max_n: int) -> #ok((TcpSock, [int])) | #err(SockErr) = if s.fd < 0 {
+    #err(#ebadf)
+} else if s.shut_rd { #err(#eof) } else {
+    match s.st {
+        (#established | #finWait1 | #finWait2 | #closeWait) -> if s.rx.len == 0 {
+            if s.st is #closeWait | #finWait2 { #err(#eof) } else if s.nonblock { #err(#wouldBlock) } else {
+                #err(#eof)
+            }
+        } else {
+            n = if max_n < s.rx.len then max_n else s.rx.len;
+            #ok((s with { rx = s.rx.slice(n, s.rx.len) }, s.rx.slice(0, n)))
+        },
+        _ -> #err(#invalidTransition),
+    }
+};
+
+local tcp_shutdown(s: TcpSock, how: int) -> #ok(TcpSock) | #err(SockErr) = if s.fd < 0 { #err(#ebadf) } else {
+    match s.st {
+        #established -> match how {
+            0 -> #ok(s with { shut_rd = true }),
+            1 -> #ok(s with { shut_wr = true, st = #finWait1 }),
+            2 -> #ok(s with { shut_rd = true, shut_wr = true, st = #finWait1 }),
+            _ -> #err(#invalidTransition),
+        },
+        #closeWait -> if how == 1 || how == 2 {
+            #ok(s with { shut_wr = true, shut_rd = s.shut_rd || how == 2, st = #lastAck })
+        } else if how == 0 { #ok(s with { shut_rd = true }) } else { #err(#invalidTransition) },
+        _ -> #err(#invalidTransition),
+    }
+};
+
+local tcp_on_fin(s: TcpSock) -> #ok(TcpSock) | #err(SockErr) = match s.st {
+    #established -> #ok(s with { st = #closeWait }),
+    (#finWait1 | #finWait2) -> #ok(s with { st = #timeWait }),
+    _ -> #err(#invalidTransition),
+};
+
+local tcp_on_fin_ack(s: TcpSock) -> #ok(TcpSock) | #err(SockErr) = match s.st {
+    #finWait1 -> #ok(s with { st = #finWait2 }),
+    #lastAck -> #ok(s with { st = #closed, fd = -1, rx = [], tx = [] }),
+    _ -> #err(#invalidTransition),
+};
+
+local tcp_on_rst(s: TcpSock) -> TcpSock = s with {
+    fd = -1,
+    st = #closed,
+    rx = [],
+    tx = [],
+    shut_rd = true,
+    shut_wr = true,
+};
+
+local tcp_close(s: TcpSock) -> #ok(TcpSock) | #err(SockErr) = if s.fd < 0 || s.st is #closed {
+    #err(#ebadf)
+} else { #ok(tcp_on_rst(s)) };
+
+local tcp_poll_revents(s: TcpSock, req: int) -> int = if s.fd < 0 || s.st is #closed { POLL_F[#nval] } else {
+    can_in = s.rx.len > 0 || s.st is #listen | #closeWait | #timeWait;
+    can_out = !s.shut_wr && s.tx.len < s.tx_cap && s.st is #established | #closeWait;
+    r_in = if can_in && bitAnd(req, POLL_F[#in]) != 0 then POLL_F[#in] else 0;
+    r_out = if can_out && bitAnd(req, POLL_F[#out]) != 0 then POLL_F[#out] else 0;
+    r_hup = if s.st is #closeWait | #timeWait | #lastAck then POLL_F[#hup] else 0;
+    bitOr(bitOr(r_in, r_out), r_hup)
+};
+
+local udp_bind(s: UdpSock) -> #ok(UdpSock) | #err(SockErr) = if s.fd < 0 { #err(#ebadf) } else if s.bound {
+    #err(#invalidTransition)
+} else { #ok(s with { bound = true }) };
+
+local udp_send_to(s: UdpSock, dst_port: int, msg: [int]) -> #ok(int) | #err(SockErr) = if s.fd < 0 {
+    #err(#ebadf)
+} else if dst_port <= 0 || dst_port > 65535 { #err(#invalidTransition) } else if msg.len > s.mtu {
+    #err(#msgTooBig)
+} else { #ok(msg.len) };
+
+local udp_recv_from(s: UdpSock) -> #ok((UdpSock, UdpDgram)) | #err(SockErr) = if s.fd < 0 {
+    #err(#ebadf)
+} else if !s.bound { #err(#invalidTransition) } else if s.rxq.len == 0 { #err(#wouldBlock) } else {
+    d = s.rxq[0] else #outOfBounds -> @sentinel UdpDgram();
+    #ok((s with { rxq = s.rxq.slice(1, s.rxq.len) }, d))
+};
+
+local udp_poll_revents(s: UdpSock, req: int) -> int = if s.fd < 0 { POLL_F[#nval] } else {
+    r_in = if s.bound && s.rxq.len > 0 && bitAnd(req, POLL_F[#in]) != 0 then POLL_F[#in] else 0;
+    r_out = if bitAnd(req, POLL_F[#out]) != 0 then POLL_F[#out] else 0;
+    bitOr(r_in, r_out)
+};
+
+local tcp_ok(r: #ok(TcpSock) | #err(SockErr)) -> TcpSock = match r { #ok(s) -> s, #err(_) -> TcpSock() };
+
+local test_tcp_fsm_and_negative_controls() -> bool {
+    s0 = TcpSock(fd: 7, st: #closed, nonblock: true, tx_cap: 6);
+    neg_pre = tcp_listen(s0, 4) is #err(#invalidTransition)
+        && tcp_accept_syn(s0) is #err(#invalidTransition)
+        && tcp_send(s0, [1, 2]) is #err(#invalidTransition)
+        && tcp_close(s0) is #err(#ebadf);
+    se = tcp_ok(tcp_complete_hs(tcp_ok(tcp_accept_syn(tcp_ok(tcp_listen(tcp_ok(tcp_bind(s0)), 8))))));
+    wr_ok = se.st is #established
+        && tcp_recv(se, 4) is #err(#wouldBlock)
+        && match tcp_send(se, [10, 20, 30, 40]) {
+            #ok((s1, n1)) -> n1 == 4
+                && match tcp_send(s1, [50, 60, 70, 80]) {
+                    #ok((s2, n2)) -> n2 == 2
+                        && tcp_send(s2, [90]) is #err(#wouldBlock)
+                        && {
+                            sf1 = tcp_ok(tcp_shutdown(s2 with { rx = [1, 2, 3] }, 1));
+                            sf1.st is #finWait1
+                                && tcp_send(sf1, [9]) is #err(#brokenPipe)
+                                && match tcp_recv(sf1, 2) {
+                                    #ok((sf1b, got)) -> got == [1, 2]
+                                        && {
+                                            stw = tcp_ok(tcp_on_fin(tcp_ok(tcp_on_fin_ack(sf1b))));
+                                            sc = tcp_ok(tcp_close(stw));
+                                            stw.st is #timeWait && tcp_close(sc) is #err(#ebadf)
+                                        },
+                                    _ -> false,
+                                }
+                        },
+                    _ -> false,
+                },
+            _ -> false,
+        };
+    ce = tcp_ok(tcp_complete_hs(tcp_ok(tcp_connect(TcpSock(fd: 8, st: #closed, nonblock: true)))));
+    cw = tcp_ok(tcp_on_fin(ce));
+    done = tcp_ok(tcp_on_fin_ack(tcp_ok(tcp_shutdown(cw, 1))));
+    rst_s = tcp_on_rst(TcpSock(fd: 9, st: #established, rx: [1, 2], tx: [3]));
+    neg_pre
+        && wr_ok
+        && tcp_recv(cw, 4) is #err(#eof)
+        && done.st is #closed
+        && done.fd == -1
+        && rst_s.st is #closed
+        && rst_s.rx.len == 0
+        && rst_s.tx.len == 0
+}
+
+local test_udp_poll_sockaddr_and_abi() -> bool {
+    u0 = UdpSock(fd: 11, bound: false, mtu: 4);
+    neg_u = udp_recv_from(u0) is #err(#invalidTransition)
+        && udp_send_to(u0, 53, [1, 2, 3, 4, 5]) is #err(#msgTooBig)
+        && udp_send_to(u0, 0, [1]) is #err(#invalidTransition);
+    udp_ok = match udp_bind(u0) {
+        #ok(ub) -> udp_bind(ub) is #err(#invalidTransition)
+            && udp_recv_from(ub) is #err(#wouldBlock)
+            && udp_send_to(ub, 53, [9, 8, 7]) is #ok(3)
+            && {
+                uq = ub with {
+                    rxq = [UdpDgram(src_port: 5300, payload: [1, 2]), UdpDgram(src_port: 5301, payload: [3])],
+                };
+                match udp_recv_from(uq) {
+                    #ok((uq1, d1)) -> d1.src_port == 5300
+                        && d1.payload == [1, 2]
+                        && match udp_recv_from(uq1) {
+                            #ok((uq2, d2)) -> d2.src_port == 5301
+                                && d2.payload == [3]
+                                && udp_recv_from(uq2) is #err(#wouldBlock),
+                            _ -> false,
+                        },
+                    _ -> false,
+                }
+            },
+        _ -> false,
+    };
+    rw = bitOr(POLL_F[#in], POLL_F[#out]);
+    p_est = tcp_poll_revents(TcpSock(fd: 5, st: #established, rx: [42], tx_cap: 8), rw);
+    p_hup = tcp_poll_revents(TcpSock(fd: 6, st: #closeWait, tx_cap: 8), rw);
+    p_inv = tcp_poll_revents(TcpSock(fd: -1, st: #closed), rw);
+    p_udp = udp_poll_revents(UdpSock(fd: 12, bound: true, rxq: [UdpDgram(src_port: 53, payload: [1])]), rw);
+    pfd = enc_pollfd(5, rw).slice(0, 6) ++ [bitAnd(p_est, 255), 0];
+    sa_ok = match enc_sockaddr_in([127, 0, 0, 1], 8080) {
+        #badAddr -> false,
+        bs -> bs.len == 16
+            && match dec_sockaddr_in(bs) {
+                #badAddr -> false,
+                (ip, pt) -> ip == [127, 0, 0, 1] && pt == 8080,
+            },
+    };
+    neg_sa = enc_sockaddr_in([127, 0, 0], 80) is #badAddr
+        && enc_sockaddr_in([127, 0, 0, 1], 65536) is #badAddr
+        && enc_sockaddr_in([256, 0, 0, 1], 53) is #badAddr
+        && dec_sockaddr_in([2, 0, 0, 80]) is #badAddr
+        && dec_sockaddr_in([10, 0, 0, 80, 1, 2, 3, 4, 0, 0, 0, 0, 0, 0, 0, 0]) is #badAddr;
+    abi_ok = lookup_net_rt_sym("netTcpListen") == "s1_net_tcp_listen"
+        && lookup_net_rt_sym("netTcpConnect") == "s1_net_tcp_connect"
+        && lookup_net_rt_sym("netUdpBind") == "s1_net_udp_bind"
+        && lookup_net_rt_sym("netUdpRecvFrom") == "s1_net_udp_recv_from"
+        && lookup_net_rt_sym("netSetNonblocking") == "s1_net_set_nonblocking"
+        && lookup_net_rt_sym("netPoll") == "s1_net_poll"
+        && lookup_net_rt_sym("netClose") == "s1_net_close"
+        && lookup_net_rt_sym("netUnknownOp") == "";
+    neg_u
+        && udp_ok
+        && p_est == rw
+        && bitAnd(p_hup, POLL_F[#hup]) != 0
+        && p_inv == POLL_F[#nval]
+        && p_udp == rw
+        && dec_pollfd_revents(pfd) == p_est
+        && dec_pollfd_revents([1, 2, 3]) == 0
+        && sa_ok
+        && neg_sa
+        && abi_ok
+}
+
+local mk_dns_hdr(id: int, fl: int, qd: int, an: int, ns: int, ar: int) -> [int] = be16(id)
+    ++ be16(fl)
+    ++ be16(qd)
+    ++ be16(an)
+    ++ be16(ns)
+    ++ be16(ar);
+
+local test_dns_wire_valid_roundtrip() -> bool {
+    q_ok = match dns_encode_query(0x4242, "api.zedpl.dev", DNS_TYPE[#a], true) {
+        #ok(q) -> match dns_decode_packet(q) {
+            #ok(p) -> p.header.id == 0x4242
+                && !dns_hdr_is_response(p.header)
+                && !dns_hdr_is_truncated(p.header)
+                && dns_hdr_rcode(p.header) == 0
+                && p.questions.len == 1
+                && match dns_tcp_frame(q) {
+                    #ok(fr) -> match dns_tcp_unframe(fr ++ [99, 100]) {
+                        #ok((body, rest)) -> body == q && rest == [99, 100],
+                        _ -> false,
+                    },
+                    _ -> false,
+                },
+            _ -> false,
+        },
+        _ -> false,
+    };
+    resp_fl = bitOr(DNS_FLAG[#qr], DNS_FLAG[#rd]);
+    resp_pkt = mk_dns_hdr(0x1337, resp_fl, 1, 2, 0, 0)
+        ++ [3, 119, 119, 119, 5, 122, 101, 100, 112, 108, 3, 100, 101, 118, 0, 0, 1, 0, 1]
+        ++ [0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34]
+        ++ [0xC0, 12, 0, 16, 0, 1, 0, 0, 0, 30, 0, 4, 3, 118, 61, 49];
+    resp_ok = match dns_decode_packet(resp_pkt) {
+        #ok(p) -> dns_hdr_is_response(p.header)
+            && p.answers.len == 2
+            && match p.answers[0] else #outOfBounds -> @sentinel p.answers[0] {
+                rr -> rr.name == "www.zedpl.dev" && rr.ttl == 60 && rr.rdata is #a(_),
+            },
+        _ -> false,
+    };
+    q_ok
+        && resp_ok
+        && dns_reverse_name("1.2.3.4") is #ok("4.3.2.1.in-addr.arpa")
+        && dns_parse_host_port("[::1]:53") is #ok(_)
+}
+
+local test_dns_wire_malformed_controls() -> bool {
+    rfl = bitOr(DNS_FLAG[#qr], DNS_FLAG[#rd]);
+    deep_chain = mk_dns_hdr(3, 0, 1, 0, 0, 0)
+        ++ loop i {
+            initial .a: [int] = [];
+            while i < 18;
+            a' = a.push(0xC0).push(12 + (i + 1) * 2);
+        }.a
+        ++ [0, 0, 1, 0, 1];
+    lbl64 = loop i {
+        initial .s = "";
+        while i < 64;
+        s' = s ++ "z";
+    }.s;
+    dns_decode_header([]) is #err(#truncated)
+        && dns_decode_header([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]) is #err(#truncated)
+        && dns_decode_packet(mk_dns_hdr(1, 0, 1, 0, 0, 0) ++ [0xC0, 12, 0, 1, 0, 1]) is #err(#pointerLoop)
+        && dns_decode_packet(mk_dns_hdr(2, 0, 1, 0, 0, 0) ++ [0xC0, 14, 0xC0, 12, 0, 1, 0, 1]) is #err(
+            #pointerLoop,
+        )
+        && dns_decode_packet(deep_chain) is #err(#pointerLoop)
+        && dns_decode_packet(mk_dns_hdr(4, 0, 1, 0, 0, 0) ++ [0xC0, 250, 0, 1, 0, 1]) is #err(#badPointer)
+        && dns_decode_packet(mk_dns_hdr(5, 0, 1, 0, 0, 0) ++ [0xC0]) is #err(#truncated)
+        && dns_decode_packet(mk_dns_hdr(6, 0, 1, 0, 0, 0) ++ [0x40, 1, 97, 0, 0, 1, 0, 1]) is #err(
+            #badPointer,
+        )
+        && dns_decode_packet(mk_dns_hdr(7, 0, 1, 0, 0, 0) ++ [0x80, 1, 97, 0, 0, 1, 0, 1]) is #err(
+            #badPointer,
+        )
+        && dns_decode_packet(
+            mk_dns_hdr(8, rfl, 0, 1, 0, 0) ++ [1, 97, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 3, 1, 2, 3],
+        ) is #err(#formatError)
+        && dns_decode_packet(
+            mk_dns_hdr(9, rfl, 0, 1, 0, 0) ++ [1, 97, 0, 0, 28, 0, 1, 0, 0, 0, 1, 0, 4, 1, 2, 3, 4],
+        ) is #err(#formatError)
+        && dns_decode_packet(
+            mk_dns_hdr(10, rfl, 0, 1, 0, 0) ++ [1, 97, 0, 0, 33, 0, 1, 0, 0, 0, 1, 0, 5, 0, 1, 0, 2, 0],
+        ) is #err(#formatError)
+        && dns_decode_packet(
+            mk_dns_hdr(11, rfl, 0, 1, 0, 0) ++ [1, 97, 0, 0, 16, 0, 1, 0, 0, 0, 1, 0, 3, 5, 65, 66],
+        ) is #err(#formatError)
+        && dns_decode_packet(
+            mk_dns_hdr(12, rfl, 0, 1, 0, 0) ++ [1, 97, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 20, 1, 2],
+        ) is #err(#truncated)
+        && dns_encode_name(lbl64) is #err(#labelTooLong)
+        && dns_encode_name("a..b") is #err(#invalidName)
+        && dns_tcp_unframe([0]) is #err(#truncated)
+        && dns_tcp_unframe([0, 10, 1, 2, 3]) is #err(#truncated)
+}
+
+local gen_fuzz_pkt(seed0: int, idx: int) -> ([int], int) {
+    s1 = lcg(seed0 + idx * 31);
+    n = bitAnd(s1, 127);
+    st = loop j {
+        initial .sd = s1;
+        initial .bs: [int] = [];
+        while j < n;
+        sd' = lcg(sd);
+        raw = bitAnd(shr(sd', 16), 255);
+        b = if bitAnd(j + idx, 15) == 0 then 0xC0 else if bitAnd(j + idx, 31) == 1 then 0x80 else raw;
+        bs' = bs.push(b);
+    };
+    (st.bs, st.sd)
+}
+
+local test_dns_malformed_fuzz_and_slab_stress() -> bool {
+    fz = loop i {
+        initial .sd = 0x5EED229;
+        initial .errs = 0;
+        initial .oks = 0;
+        while i < 256;
+        (pkt, sd1) = gen_fuzz_pkt(sd, i);
+        _h = dns_decode_header(pkt);
+        _n_neg = dns_decode_name(pkt, -1);
+        _n_oob = dns_decode_name(pkt, pkt.len + 7);
+        _n_mid = dns_decode_name(pkt, if pkt.len > 12 then 12 else 0);
+        _u = dns_tcp_unframe(pkt);
+        (ok_d, err_d) = match dns_decode_packet(pkt) { #ok(_) -> (1, 0), #err(_) -> (0, 1) };
+        (sd', oks', errs') = (sd1, oks + ok_d, errs + err_d);
+    };
+    churn = loop k {
+        initial .ok = true;
+        while k < 120 && ok;
+        s0 = TcpSock(fd: 20 + k, st: #closed, nonblock: true, tx_cap: 12);
+        se = tcp_ok(tcp_complete_hs(tcp_ok(tcp_connect(tcp_ok(tcp_bind(s0))))));
+        step_ok = match tcp_send(se, [k, k + 1, k + 2, k + 3]) {
+            #ok((s1, nw)) -> nw == 4
+                && tcp_poll_revents(s1, POLL_F[#out]) == POLL_F[#out]
+                && tcp_ok(tcp_close(s1)).st is #closed,
+            _ -> false,
+        };
+        sa_ok = match enc_sockaddr_in([127, 0, 0, 1], 10000 + k) { #badAddr -> false, bs -> bs.len == 16 };
+        ok' = step_ok && sa_ok;
+    }.ok;
+    fz.errs > 100 && fz.errs + fz.oks == 256 && churn
+}
+
+main() -> int = if !test_tcp_fsm_and_negative_controls() { 1 } else if !test_udp_poll_sockaddr_and_abi() {
+    2
+} else if !test_dns_wire_valid_roundtrip() { 3 } else if !test_dns_wire_malformed_controls() {
+    4
+} else if !test_dns_malformed_fuzz_and_slab_stress() { 5 } else { 0 };

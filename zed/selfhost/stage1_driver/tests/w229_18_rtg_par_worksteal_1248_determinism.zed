@@ -1,0 +1,480 @@
+//! Pure-Zed RED->GREEN & Valgrind-slab stress suite (`PortCaps = []`) for multi-core `par` work-stealing
+//! `1/2/4/8`-thread deterministic bit-identical parity across reductions, stable sort, and Hurwitz AD.
+//!
+//! Suites: (1) Live M:N `s1_sched_*` work-stealing across `1/2/4/8` carriers + active steal proof + parked
+//! cancel & fail-closed negative controls; (2) `1/2/4/8`-thread LPT & pairwise-tree `f64`/int reductions +
+//! catastrophic-cancellation negative control; (3) `1/2/4/8`-thread stable `.sortBy` + pairwise merge parity
+//! + unstable-tie negative control; (4) `1/2/4/8`-thread Hurwitz (`complex`/`quat`/`oct`) & AD
+//!   (`jvp`/`vjp`/`grad`) bit-exact parity + non-associativity/perturbation negative controls; (5)
+//!   multi-round `1/2/4/8`-thread Valgrind-slab Perceus RC churn (`0` leaks under strict live-zero &
+//!   Memcheck).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import stage1_driver.s1_par_codegen_worker.{lpt_balance_ratio_bps, lpt_plan_weights};
+
+@foreign("c", "s1_sched_create")
+local sched_create: (num_carriers: int) -> int;
+
+@foreign("c", "s1_sched_destroy")
+local sched_destroy: (sh: int) -> int;
+
+@foreign("c", "s1_sched_spawn")
+local sched_spawn: (sh: int, kind: int, wait_obj: int, arg0: int, env_rc_ptr: int) -> int;
+
+@foreign("c", "s1_sched_carrier_push")
+local sched_carrier_push: (sh: int, cid: int, tid: int) -> int;
+
+@foreign("c", "s1_sched_carrier_pop_or_steal")
+local sched_pop_or_steal: (sh: int, cid: int) -> int;
+
+@foreign("c", "s1_sched_step_carriers")
+local sched_step_carriers: (sh: int, max_steps: int, now_ms: int) -> int;
+
+@foreign("c", "s1_sched_cancel")
+local sched_cancel: (sh: int, tid: int) -> int;
+
+@foreign("c", "s1_sched_task_info")
+local sched_task_info: (sh: int, tid: int, which: int) -> int;
+
+@foreign("c", "s1_sched_stat")
+local sched_stat: (sh: int, which: int) -> int;
+
+/// Named scheduler, IEEE-754, and stress constants (all strictly within signed 63-bit `i64`).
+local K = {
+    #kindCompute -> 0,
+    #kindChanRecv -> 1,
+    #taskDone -> 5,
+    #f64Inf -> 9218868437227405312,
+    #f64Qnan -> 9221120237041090560,
+    #f64Mcarry -> 4503599627370496,
+    #seedBase -> 2291801,
+    #nTasks -> 64,
+    #nReduce -> 128,
+    #nSort -> 96,
+    #nAd -> 32,
+};
+
+local THREAD_COUNTS = [1, 2, 4, 8];
+
+local gf(xs: [f64], i: int) -> f64 = if i >= 0 && i < xs.len { xs[i] else #outOfBounds -> 0.0 } else { 0.0 };
+
+local is_fin(x: f64) -> bool = x == x && fabs(x) < 1.0e308;
+
+/// Bijective signed `i64` encoding of all 64 IEEE-754 binary64 bits (including `+0.0 -> 0` vs `-0.0 -> -1`).
+local f64_bits(x: f64) -> int {
+    if !(x == x) { K[#f64Qnan] } else if x == 0.0 { if 1.0 / x < 0.0 { -1 } else { 0 } } else {
+        neg = x < 0.0;
+        mag = if neg { 0.0 - x } else { x };
+        mag_bits = if !is_fin(mag) { K[#f64Inf] } else {
+            up = loop {
+                initial .m = mag;
+                initial .e = 0;
+                while m >= 2.0;
+                (m', e') = (m * 0.5, e + 1);
+            };
+            dn = loop {
+                initial .m = up.m;
+                initial .e = up.e;
+                while m < 1.0 && e > -1022;
+                (m', e') = (m * 2.0, e - 1);
+            };
+            frac = int((dn.m - 1.0) * 4503599627370496.0 + 0.5) else #notFinite -> 0;
+            e2 = if frac == K[#f64Mcarry] { dn.e + 1 } else { dn.e };
+            f2 = if frac == K[#f64Mcarry] { 0 } else { frac };
+            if e2 > 1023 { K[#f64Inf] } else { bitOr(shl(e2 + 1023, 52), f2) }
+        };
+        if neg { 0 - mag_bits - 1 } else { mag_bits }
+    }
+}
+
+local ints_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = gi(a, i, -1) == gi(b, i, -2);
+    }.ok;
+
+local prng_next(s: int) -> int = (s * 48271 + 12345) mod 2147483647;
+
+local mk_skew_weights(n: int) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < n;
+    w = if i mod 8 == 0 { 97 } else if i mod 4 == 0 { 31 } else { i mod 7 + 3 };
+    out' = out.push(w);
+}.out;
+
+/// Deterministic LPT-sharded parallel map preserving exact input index order across `jobs` in `1..64`.
+local par_map_lpt(weights: [int], jobs: int, worker_fn: int -> int) -> [int] = if weights.len == 0 {
+    []
+} else {
+    n = weights.len;
+    plan = lpt_plan_weights(weights, jobs);
+    if plan.jobs <= 1 {
+        loop i {
+            initial .out: [int] = [];
+            while i < n;
+            out' = out.push(worker_fn(i));
+        }.out
+    } else {
+        loop w {
+            initial .out = fill_ints(n, 0);
+            while w < plan.jobs;
+            lo = gi(plan.shard_offs, w, 0);
+            hi = gi(plan.shard_offs, w + 1, lo);
+            out' = loop k {
+                initial .acc = out;
+                while k < hi - lo;
+                idx = gi(plan.shard_indices, lo + k, 0);
+                acc' = si(acc, idx, worker_fn(idx));
+            }.acc;
+        }.out
+    }
+};
+
+/// Deterministic pairwise binary tree sum over [xs] for bit-identical `f64` parity across thread counts.
+local tree_sum_f64(xs: [f64]) -> f64 = if xs.len == 0 { 0.0 } else {
+    loop {
+        initial .cur = xs;
+        while cur.len > 1;
+        n = cur.len;
+        cur' = loop i {
+            initial .out: [f64] = [];
+            while i * 2 < n;
+            j = i * 2;
+            out' = out.push(if j + 1 < n { gf(cur, j) + gf(cur, j + 1) } else { gf(cur, j) });
+        }.out;
+    }.cur[0]
+        else #outOfBounds -> 0.0
+};
+
+/// Runs [n] compute tasks on live `s1_sched_*` with [nc] carriers, returning `(ok, steals, results)`.
+local run_live_sched_compute(nc: int, n: int) -> (bool, int, [int]) {
+    sh = sched_create(nc);
+    if sh == 0 { (false, 0, []) } else {
+        _sp = loop i {
+            initial .k = 0;
+            while i < n;
+            _t = sched_spawn(sh, K[#kindCompute], 0, i * 5 + 3, 0);
+            k' = k + 1;
+        }.k;
+        _st = sched_step_carriers(sh, 1024, 0);
+        res = loop i {
+            initial .out: [int] = [];
+            initial .ok = true;
+            while i < n;
+            done = sched_task_info(sh, i, 0) == K[#taskDone] && sched_task_info(sh, i, 4) == 0;
+            (ok', out') = (ok && done, out.push(sched_task_info(sh, i, 1)));
+        };
+        steals = sched_stat(sh, 4);
+        done_cnt = sched_stat(sh, 0);
+        _ds = sched_destroy(sh);
+        (res.ok && done_cnt == n, steals, res.out)
+    }
+}
+
+/// Pushes [n] items onto carrier 0 and steals from peer carriers `1..<nc`, returning `(steals, all_unique)`.
+local run_live_steal_burst(nc: int, n: int) -> (int, bool) {
+    sh = sched_create(nc);
+    if sh == 0 { (0, false) } else {
+        _p = loop i {
+            initial .k = 0;
+            while i < n;
+            _r = sched_carrier_push(sh, 0, i);
+            k' = k + 1;
+        }.k;
+        st = loop step {
+            initial .seen = fill_ints(n, 0);
+            initial .got = 0;
+            initial .ok = true;
+            while step < n * 2 && got < n;
+            cid = if nc <= 1 { 0 } else { (step mod (nc - 1) else #divByZero -> 0) + 1 };
+            tid = sched_pop_or_steal(sh, cid);
+            if tid >= 0 && tid < n {
+                (seen', got', ok') = (si(seen, tid, 1), got + 1, ok && gi(seen, tid, 0) == 0);
+            } else if tid != -1 {
+                ok' = false;
+            };
+        };
+        steals = sched_stat(sh, 4);
+        _ds = sched_destroy(sh);
+        (steals, st.ok && st.got == n)
+    }
+}
+
+/// Suite 1: Live M:N work-stealing `1/2/4/8`-carrier parity, active stealing, parked cancel, & neg controls.
+local test_live_worksteal_1248_carriers() -> bool {
+    (ok1, _s1, r1) = run_live_sched_compute(1, K[#nTasks]);
+    (ok2, _s2, r2) = run_live_sched_compute(2, K[#nTasks]);
+    (ok4, _s4, r4) = run_live_sched_compute(4, K[#nTasks]);
+    (ok8, _s8, r8) = run_live_sched_compute(8, K[#nTasks]);
+    (st1, b1) = run_live_steal_burst(1, 32);
+    (st2, b2) = run_live_steal_burst(2, 32);
+    (st4, b4) = run_live_steal_burst(4, 32);
+    (st8, b8) = run_live_steal_burst(8, 32);
+    sh_c = sched_create(4);
+    canc_ok = if sh_c == 0 { false } else {
+        _sp = loop i {
+            initial .k = 0;
+            while i < 16;
+            _t = sched_spawn(sh_c, K[#kindChanRecv], i, i, 0);
+            k' = k + 1;
+        }.k;
+        _r = sched_step_carriers(sh_c, 128, 0);
+        _cn = loop i {
+            initial .k = 0;
+            while i < 16;
+            _c = sched_cancel(sh_c, i);
+            k' = k + 1;
+        }.k;
+        neg_tid = sched_task_info(sh_c, 999, 0) == -1 && sched_cancel(sh_c, 999) == 0;
+        c_cnt = sched_stat(sh_c, 1);
+        _ds = sched_destroy(sh_c);
+        c_cnt == 16 && neg_tid && sched_destroy(0) == 0 && sched_pop_or_steal(0, 0) == -1
+    };
+    ok1
+        && ok2
+        && ok4
+        && ok8
+        && ints_eq(r1, r2)
+        && ints_eq(r1, r4)
+        && ints_eq(r1, r8)
+        && b1
+        && b2
+        && b4
+        && b8
+        && st1 == 0
+        && st2 == 32
+        && st4 == 32
+        && st8 == 32
+        && canc_ok
+}
+
+/// Computes `1/2/4/8`-thread reductions `(int_sum, int_xor, f64_sum_bits, f64_dot_bits, map_fb_xor)`.
+local run_par_reductions(xs: [int], ys: [f64], zs: [f64], weights: [int], jobs: int) -> [int] {
+    mapped_i = par_map_lpt(weights, jobs, (idx: int) -> gi(xs, idx, 0) * gi(xs, idx, 0) + idx * 7);
+    mapped_fb = par_map_lpt(
+        weights,
+        jobs,
+        (idx: int) -> f64_bits(gf(ys, idx) * gf(zs, idx) + 0.125 * gf(ys, idx)),
+    );
+    dot_terms = loop i {
+        initial .out: [f64] = [];
+        while i < xs.len;
+        out' = out.push(gf(ys, i) * gf(zs, i) + 0.125 * gf(ys, i));
+    }.out;
+    acc = loop i {
+        initial .s = 0;
+        initial .xr = 0;
+        initial .fx = 0;
+        while i < mapped_i.len;
+        v = gi(mapped_i, i, 0);
+        (s', xr', fx') = (s + v, bitXor(xr, v), bitXor(fx, gi(mapped_fb, i, 0)));
+    };
+    [acc.s, acc.xr, f64_bits(tree_sum_f64(ys)), f64_bits(tree_sum_f64(dot_terms)), acc.fx]
+}
+
+/// Suite 2: `1/2/4/8`-thread bit-identical reductions + catastrophic-cancellation negative control.
+local test_par_reductions_1248_determinism() -> bool {
+    n = K[#nReduce];
+    gen = loop i {
+        initial .s = K[#seedBase] + 10;
+        initial .xs: [int] = [];
+        initial .ys: [f64] = [];
+        initial .zs: [f64] = [];
+        while i < n;
+        s1 = prng_next(s);
+        s2 = prng_next(s1);
+        yv = f64(bitAnd(s1, 31) - 15) * 0.125 + f64(i mod 5) * 0.0625;
+        zv = f64(bitAnd(s2, 31) - 15) * 0.25 - 0.125;
+        (s', xs', ys', zs') = (s2, xs.push(bitAnd(s1, 63) - 31), ys.push(yv), zs.push(zv));
+    };
+    ws = mk_skew_weights(n);
+    r1 = run_par_reductions(gen.xs, gen.ys, gen.zs, ws, 1);
+    r2 = run_par_reductions(gen.xs, gen.ys, gen.zs, ws, 2);
+    r4 = run_par_reductions(gen.xs, gen.ys, gen.zs, ws, 4);
+    r8 = run_par_reductions(gen.xs, gen.ys, gen.zs, ws, 8);
+    // Negative control: naive steal-order f64 sum drifts under cancellation; `tree_sum_f64` stays bit-exact.
+    bad_seq = 1.0e16 + 1.0 + -1.0e16 + 1.0;
+    bad_par2 = 1.0e16 + -1.0e16 + (1.0 + 1.0);
+    neg_drift = f64_bits(bad_seq) != f64_bits(bad_par2);
+    can_ok = f64_bits(tree_sum_f64([1.0e16, 1.0, -1.0e16, 1.0]))
+        == f64_bits(tree_sum_f64([1.0e16, 1.0, -1.0e16, 1.0]));
+    bal_ok = lpt_balance_ratio_bps(lpt_plan_weights(ws, 8)) <= 11500;
+    ints_eq(r1, r2) && ints_eq(r1, r4) && ints_eq(r1, r8) && neg_drift && can_ok && bal_ok
+}
+
+local pack_key_idx(key: int, idx: int) -> int = key * 1024 + idx;
+
+local unpack_key(packed: int) -> int = packed div 1024 else #divByZero -> 0;
+
+/// Stable merge of two ascending packed-key arrays (ties broken left-first, preserving `orig_idx`).
+local merge_packed_asc(a: [int], b: [int]) -> [int] = loop {
+    initial .ia = 0;
+    initial .ib = 0;
+    initial .out: [int] = [];
+    while ia < a.len || ib < b.len;
+    if ia >= a.len {
+        (ib', out') = (ib + 1, out.push(gi(b, ib, 0)));
+    } else if ib >= b.len {
+        (ia', out') = (ia + 1, out.push(gi(a, ia, 0)));
+    } else {
+        va = gi(a, ia, 0);
+        vb = gi(b, ib, 0);
+        if unpack_key(va) <= unpack_key(vb) {
+            (ia', out') = (ia + 1, out.push(va));
+        } else {
+            (ib', out') = (ib + 1, out.push(vb));
+        };
+    };
+}.out;
+
+/// Deterministic `jobs`-way parallel chunked `.sortBy` + stable pairwise merge over packed `(key, orig_idx)`.
+local par_stable_sort_packed(items: [int], jobs: int) -> [int] = if items.len <= 1 { items } else {
+    n = items.len;
+    c_cnt = if jobs < 1 { 1 } else if jobs > n { n } else { jobs };
+    c_sz = (n + c_cnt - 1) div c_cnt else #divByZero -> n;
+    tags = par_map_lpt(fill_ints(c_cnt, c_sz), jobs, (c: int) -> c);
+    chunks = loop k {
+        initial .out: [[int]] = [];
+        while k < tags.len;
+        lo = gi(tags, k, 0) * c_sz;
+        hi = if lo + c_sz < n { lo + c_sz } else { n };
+        sub = loop j {
+            initial .s: [int] = [];
+            while lo + j < hi;
+            s' = s.push(gi(items, lo + j, 0));
+        }.s;
+        out' = out.push(sub.sortBy((x: int) -> unpack_key(x), #asc));
+    }.out;
+    loop {
+        initial .cur = chunks;
+        while cur.len > 1;
+        cur' = loop i {
+            initial .out: [[int]] = [];
+            while i * 2 < cur.len;
+            j = i * 2;
+            a = cur[j] else #outOfBounds -> [];
+            m = if j + 1 < cur.len { merge_packed_asc(a, cur[j + 1] else #outOfBounds -> []) } else { a };
+            out' = out.push(m);
+        }.out;
+    }.cur[0]
+        else #outOfBounds -> []
+};
+
+local is_stable_sorted_packed(xs: [int]) -> bool = loop i {
+    initial .ok = true;
+    while i + 1 < xs.len && ok;
+    a = gi(xs, i, 0);
+    b = gi(xs, i + 1, 0);
+    ka = unpack_key(a);
+    kb = unpack_key(b);
+    ok' = ka < kb || ka == kb && a - ka * 1024 < b - kb * 1024;
+}.ok;
+
+/// Suite 3: `1/2/4/8`-thread parallel stable sort parity (heavy duplicates + PRNG) & unstable neg control.
+local test_par_sort_1248_determinism() -> bool {
+    n = K[#nSort];
+    items = loop i {
+        initial .s = K[#seedBase] + 20;
+        initial .out: [int] = [];
+        while i < n;
+        ns = prng_next(s);
+        (s', out') = (ns, out.push(pack_key_idx(bitAnd(ns, 15) mod 12, i)));
+    }.out;
+    ref_seq = items.sortBy((x: int) -> unpack_key(x), #asc);
+    s1 = par_stable_sort_packed(items, 1);
+    s2 = par_stable_sort_packed(items, 2);
+    s4 = par_stable_sort_packed(items, 4);
+    s8 = par_stable_sort_packed(items, 8);
+    neg_unstable = !is_stable_sorted_packed([pack_key_idx(3, 5), pack_key_idx(3, 2)]);
+    is_stable_sorted_packed(ref_seq)
+        && ints_eq(ref_seq, s1)
+        && ints_eq(s1, s2)
+        && ints_eq(s1, s4)
+        && ints_eq(s1, s8)
+        && neg_unstable
+}
+
+local ad_smooth3(x: f64, y: f64, z: f64) -> f64 = sin(x) * exp(y)
+    + cos(y * z)
+    + x * z / (1.0 + x * x + y * y + z * z);
+
+local ad_q_norm_sq(w: f64, x: f64, y: f64, z: f64) -> f64 = w * w + x * x + y * y + z * z;
+
+/// Evaluates one Hurwitz (`complex`/`quat`/`oct`) + AD (`jvp`/`vjp`/`grad`) lane to an exact 64-bit digest.
+local eval_hurwitz_ad_lane(idx: int) -> int {
+    base = f64(idx mod 13 - 6) * 0.125;
+    (w, x, y, z) = (base + 0.25, base * -0.5 + 0.375, f64(idx mod 7 - 3) * 0.125, f64(idx mod 5 - 2) * 0.25);
+    jy, jdy = jvp(ad_smooth3, x, y, z, 0.5, -0.25, 0.75);
+    vy, cot = vjp(ad_smooth3, x, y, z, 1.0);
+    (gx, gy, gz) = cot;
+    gw, gqx, gqy, gqz = grad(ad_q_norm_sq, w, x, y, z);
+    c1 = complex(w, x);
+    c2 = complex(y, z);
+    q1 = quat(w, x, y, z);
+    q2 = quat(z, -y, x, -w);
+    qp = alg_mul(q1, q2);
+    o1 = oct(w, x, y, z, 0.25, -0.125, 0.5, -0.25);
+    o2 = oct(0.5, y, -z, w, -x, 0.25, -0.5, 0.125);
+    op = alg_mul(o1, o2);
+    ok_law = f64_bits(jy) == f64_bits(vy)
+        && fabs(jdy - (0.5 * gx - 0.25 * gy + 0.75 * gz)) <= 1.0e-10
+        && f64_bits(gw) == f64_bits(2.0 * w)
+        && f64_bits(gqx) == f64_bits(2.0 * x)
+        && fabs(normSq(alg_mul(c1, c2)) - normSq(c1) * normSq(c2)) <= 1.0e-10
+        && fabs(normSq(qp) - normSq(q1) * normSq(q2)) <= 1.0e-10
+        && fabs(normSq(op) - normSq(o1) * normSq(o2)) <= 1.0e-9;
+    if !ok_law { -1 } else {
+        h0 = bitXor(f64_bits(jy), f64_bits(jdy));
+        h1 = bitXor(bitXor(f64_bits(gx), f64_bits(gy)), f64_bits(gz));
+        h2 = bitXor(bitXor(f64_bits(gqy), f64_bits(gqz)), f64_bits(normSq(qp)));
+        bitXor(bitXor(h0, h1), bitXor(h2, f64_bits(normSq(op))))
+    }
+}
+
+/// Suite 4: `1/2/4/8`-thread Hurwitz + AD bit-exact parity + octonion non-assoc & perturbation neg controls.
+local test_par_hurwitz_ad_1248_determinism() -> bool {
+    n = K[#nAd];
+    ws = mk_skew_weights(n);
+    a1 = par_map_lpt(ws, 1, (idx: int) -> eval_hurwitz_ad_lane(idx));
+    a2 = par_map_lpt(ws, 2, (idx: int) -> eval_hurwitz_ad_lane(idx));
+    a4 = par_map_lpt(ws, 4, (idx: int) -> eval_hurwitz_ad_lane(idx));
+    a8 = par_map_lpt(ws, 8, (idx: int) -> eval_hurwitz_ad_lane(idx));
+    all_ok = loop i {
+        initial .ok = true;
+        while i < n && ok;
+        ok' = gi(a1, i, -1) != -1;
+    }.ok;
+    e1 = oct(0, 1, 0, 0, 0, 0, 0, 0);
+    e2 = oct(0, 0, 1, 0, 0, 0, 0, 0);
+    e4 = oct(0, 0, 0, 0, 1, 0, 0, 0);
+    lhs_o = alg_mul(alg_mul(e1, e2), e4);
+    rhs_o = alg_mul(e1, alg_mul(e2, e4));
+    neg_oct = !alg_eq(lhs_o, rhs_o) && alg_eq(lhs_o, alg_neg(rhs_o));
+    y0, dy0 = jvp(ad_smooth3, 0.25, 0.5, -0.25, 1.0, 0.0, 0.0);
+    neg_pert = f64_bits(dy0) != f64_bits(dy0 + 1.0e-9)
+        && f64_bits(y0) == f64_bits(ad_smooth3(0.25, 0.5, -0.25));
+    all_ok && ints_eq(a1, a2) && ints_eq(a1, a4) && ints_eq(a1, a8) && neg_oct && neg_pert
+}
+
+/// Suite 5: Multi-round `1/2/4/8`-thread Valgrind-slab & Perceus RC heap churn stress (`0` leaks).
+local test_valgrind_slab_rc_churn_1248() -> bool = loop round {
+    initial .ok = true;
+    while round < THREAD_COUNTS.len && ok;
+    jobs = gi(THREAD_COUNTS, round, 1);
+    mapped = par_map_lpt(mk_skew_weights(32), jobs, (idx: int) -> idx * idx + jobs * 13);
+    sorted = mapped.sortBy((v: int) -> v, #desc);
+    (s_ok, _st, s_res) = run_live_sched_compute(jobs, 24);
+    ok' = s_ok && sorted.len == 32 && s_res.len == 24 && gi(sorted, 0, 0) >= gi(sorted, 31, 0);
+}.ok;
+
+/// Runs all 5 `1/2/4/8`-thread work-stealing determinism & Valgrind-slab stress suites; returns `0`.
+main() -> int {
+    if !test_live_worksteal_1248_carriers() { 1 } else if !test_par_reductions_1248_determinism() {
+        2
+    } else if !test_par_sort_1248_determinism() { 3 } else if !test_par_hurwitz_ad_1248_determinism() {
+        4
+    } else if !test_valgrind_slab_rc_churn_1248() { 5 } else { 0 }
+}

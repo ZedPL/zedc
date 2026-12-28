@@ -1,0 +1,491 @@
+//! Pure-Zed (`PortCaps = []`) RED->GREEN & Valgrind-slab stress suite for STM `atomic` retry/conflict
+//! rollback, nested `with scope` structured cancellation, and Perceus RC zero-leak verification.
+//!
+//! Exercises pure-Zed STM/lock runtime (`s1_stm_*`, `s1_tvar_*`, `s1_lock_*`), Perceus live-object tracking
+//! (`s1_rc_live_objects`), Stage 1 `lower_stm_lock` builtin lowering, and Stage 1 `lower_conc_scope` nursery
+//! state machine + Low-ZIR SSA CFG exit diamonds (`ir_validate`), plus fail-closed negative controls.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{interner_new};
+import ir.{IR_BR_IF, IR_CALL, IR_CALL_INDIRECT, IrFunc};
+import ir_validate.{ir_validate};
+import syntax.ast.{arena_new};
+import stage1_driver.ir_build.{irb_emit_ret_checked, irb_finish, irb_new, irb_param};
+import stage1_driver.lower_conc_scope.{
+    ConcScopeResult,
+    conc_nursery_cancel_all,
+    conc_nursery_complete_child,
+    conc_nursery_enter,
+    conc_nursery_exit,
+    conc_nursery_live_children,
+    conc_nursery_spawn,
+    conc_nursery_track_rc,
+    conc_nursery_verify_clean,
+    emit_conc_scope_exit_cfg,
+    emit_conc_scope_nursery_alloc,
+    lower_conc_scope_builtin,
+};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal, ext_pool_new};
+import stage1_driver.lower_stm_lock.{try_lower_stm_lock_builtin};
+import stage1_driver.s1_types.{S1Type};
+import stage1_driver.types.{CompileErr, ModuleEnv};
+
+@foreign("c", "s1_rc_live_objects")
+local s1_rc_live_objects: () -> int;
+
+@foreign("c", "s1_lock_new")
+local s1_lock_new: () -> int;
+
+@foreign("c", "s1_lock_free")
+local s1_lock_free: (lk: int) -> int;
+
+@foreign("c", "s1_lock_acquire")
+local s1_lock_acquire: (lk: int) -> int;
+
+@foreign("c", "s1_lock_release")
+local s1_lock_release: (lk: int) -> int;
+
+@foreign("c", "s1_lock_is_held")
+local s1_lock_is_held: (lk: int) -> int;
+
+@foreign("c", "s1_lock_acq_count")
+local s1_lock_acq_count: (lk: int) -> int;
+
+@foreign("c", "s1_tvar_new")
+local s1_tvar_new: (init_val: int) -> int;
+
+@foreign("c", "s1_tvar_free")
+local s1_tvar_free: (tv: int) -> int;
+
+@foreign("c", "s1_tvar_peek")
+local s1_tvar_peek: (tv: int) -> int;
+
+@foreign("c", "s1_tvar_version")
+local s1_tvar_version: (tv: int) -> int;
+
+@foreign("c", "s1_stm_bump_tvar_version")
+local s1_stm_bump_tvar_version: (tv: int) -> int;
+
+@foreign("c", "s1_stm_begin")
+local s1_stm_begin: () -> int;
+
+@foreign("c", "s1_stm_read_cur")
+local s1_stm_read_cur: (tv: int) -> int;
+
+@foreign("c", "s1_stm_write")
+local s1_stm_write: (tx: int, tv: int, val: int) -> int;
+
+@foreign("c", "s1_stm_write_cur")
+local s1_stm_write_cur: (tv: int, val: int) -> int;
+
+@foreign("c", "s1_stm_retry")
+local s1_stm_retry: (tx: int) -> int;
+
+@foreign("c", "s1_stm_abort")
+local s1_stm_abort: (tx: int) -> int;
+
+@foreign("c", "s1_stm_commit")
+local s1_stm_commit: (tx: int) -> int;
+
+@foreign("c", "s1_stm_stat_commits")
+local s1_stm_stat_commits: () -> int;
+
+@foreign("c", "s1_stm_stat_retries")
+local s1_stm_stat_retries: () -> int;
+
+@foreign("c", "s1_stm_stat_aborts")
+local s1_stm_stat_aborts: () -> int;
+
+@foreign("c", "s1_stm_cur_tx")
+local s1_stm_cur_tx: () -> int;
+
+/// STM log capacity (`STM_MAX_ENTRIES = 32`) and stress round counts.
+local STM_CFG = { #cap -> 32, #stress -> 96, #churn -> 96 };
+
+/// Heap-allocated Perceus payload built speculatively inside STM/scope retries and dropped on rollback.
+struct SpecPayload { tag: Utf8String, vals: [int], meta: Map(Utf8String, int) }
+
+local empty_me() -> ModuleEnv = ModuleEnv(
+    fns: [],
+    fn_by_name: Map(),
+    fn_overloads: Map(),
+    foreigns: Map(),
+    methods: Map(),
+    structs: [],
+    struct_by_name: Map(),
+    struct_canon: Map(),
+    consts: Map(),
+    str_consts: Map(),
+    f64_consts: Map(),
+    const_fns: Map(),
+    aliases: Map(),
+    alias_canon: Map(),
+    alias_int_ranges: Map(),
+    unit_aliases: Set(),
+    atom_fields: Map(),
+    atom_tag_masks: Map(),
+    lambda_syms: Map(),
+    fnref_syms: Map(),
+);
+
+local count_op(f: IrFunc, target_op: int) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    c' = if gi(f.ops, i, -1) == target_op then c + 1 else c;
+}.c;
+
+local count_calls_by_name(f: IrFunc, names: [Utf8String], target: Utf8String) -> int {
+    sid = loop i {
+        initial .h = -1;
+        while i < names.len && h < 0;
+        h' = if names[i] == target then i else h;
+    }.h;
+    loop i {
+        initial .c = 0;
+        while sid >= 0 && i < f.ops.len;
+        c' = if gi(f.ops, i, -1) == IR_CALL && gi(f.a0, i, -1) == sid then c + 1 else c;
+    }.c
+}
+
+local has_int(xs: [int], want: int) -> bool = loop i {
+    initial .ok = false;
+    while i < xs.len && !ok;
+    ok' = gi(xs, i, -999) == want;
+}.ok;
+
+local make_spec_payload(seed: int) -> SpecPayload = SpecPayload(
+    tag: (if seed mod 2 == 0 then "tx_e_" else "tx_o_") ++ (if seed mod 3 == 0 then "0" else "1"),
+    vals: [seed, seed + 1, seed + 2, seed * 2],
+    meta: Map().set(if seed mod 2 == 0 then "k0" else "k1", seed * 3 + 1),
+);
+
+local alloc_tvars(cnt: int, base_val: int) -> [int] = loop i {
+    initial .xs: [int] = [];
+    while i < cnt;
+    xs' = xs.push(s1_tvar_new(base_val));
+}.xs;
+
+local tvar_fold(tvs: [int], do_free: bool) -> int = loop i {
+    initial .s = 0;
+    while i < tvs.len;
+    tv = gi(tvs, i, 0);
+    s' = s + (if do_free then s1_tvar_free(tv) else s1_tvar_peek(tv));
+}.s;
+
+local step_stm_bi(prev: (Emit, LowerVal) | #notBuiltin | CompileErr, nm: Utf8String, avs: [LowerVal]) -> (
+    Emit,
+    LowerVal,
+)
+    | #notBuiltin
+    | CompileErr = match prev { (e, _) -> try_lower_stm_lock_builtin(0, e, nm, avs), _ -> prev };
+
+/// Suite 1: STM `atomic` multi-TVar conflict/retry/abort rollback + read/write-set overflow controls.
+local test_stm_retry_conflict_rollback() -> bool {
+    tvs = alloc_tvars(8, 1000);
+    (rt0, ab0, c0) = (s1_stm_stat_retries(), s1_stm_stat_aborts(), s1_stm_stat_commits());
+    ok_s = loop i {
+        initial .ok = true;
+        while i < STM_CFG[#stress] && ok;
+        (a, b, mode, amt) = (gi(tvs, i mod 8, 0), gi(tvs, (i + 3) mod 8, 0), i mod 3, i mod 13 + 1);
+        tx = s1_stm_begin();
+        (va, vb) = (s1_stm_read_cur(a), s1_stm_read_cur(b));
+        _ = s1_stm_write_cur(a, va - amt);
+        _ = s1_stm_write_cur(b, vb + amt);
+        _ = if mode == 0 { s1_stm_bump_tvar_version(a) } else if mode == 1 { s1_stm_abort(0) } else {
+            s1_stm_retry(0)
+        };
+        rc1 = s1_stm_commit(tx);
+        if mode == 0 {
+            tx2 = s1_stm_begin();
+            _ = s1_stm_write_cur(a, s1_stm_read_cur(a) - amt);
+            _ = s1_stm_write_cur(b, s1_stm_read_cur(b) + amt);
+            ok' = rc1 == 0 && s1_stm_commit(tx2) == 1 && tvar_fold(tvs, false) == 8000;
+        } else {
+            ok' = rc1 == (if mode == 1 then -1 else 0)
+                && s1_tvar_peek(a) == va
+                && tvar_fold(tvs, false) == 8000;
+        };
+    }.ok;
+    cap1 = STM_CFG[#cap] + 1;
+    ov = alloc_tvars(cap1, 5);
+    tx_r = s1_stm_begin();
+    _ = loop k {
+        initial .s = 0;
+        while k < cap1;
+        s' = s + s1_stm_read_cur(gi(ov, k, 0));
+    }.s;
+    rc_r = s1_stm_commit(tx_r);
+    tx_w = s1_stm_begin();
+    w_last = loop k {
+        initial .last = 0;
+        while k < cap1;
+        last' = s1_stm_write_cur(gi(ov, k, 0), 99);
+    }.last;
+    ov_ok = rc_r == 0 && w_last == -1 && s1_stm_commit(tx_w) == 0 && tvar_fold(ov, false) == cap1 * 5;
+    _ = tvar_fold(ov, true) + tvar_fold(tvs, true);
+    ok_s
+        && ov_ok
+        && s1_stm_stat_commits() == c0 + 32
+        && s1_stm_stat_retries() >= rt0 + 66
+        && s1_stm_stat_aborts() == ab0 + 32
+        && s1_stm_cur_tx() == 0
+}
+
+/// Suite 2: 3-level nested STM rollback + speculative Perceus RC churn verified via `s1_rc_live_objects`.
+local test_stm_nested_rollback_and_rc() -> bool {
+    rc0 = s1_rc_live_objects();
+    (t0, t1, t2) = (s1_tvar_new(10), s1_tvar_new(20), s1_tvar_new(30));
+    ok = loop i {
+        initial .good = true;
+        while i < 64 && good;
+        p_out = make_spec_payload(i);
+        out1 = s1_stm_begin();
+        v0 = s1_stm_read_cur(t0);
+        _ = s1_stm_write_cur(t0, v0 + 1);
+        (mid1, in1) = (s1_stm_begin(), s1_stm_begin());
+        _ = s1_stm_write_cur(t2, 888 + make_spec_payload(i + 1000).vals.len);
+        rc_in1 = s1_stm_commit(in1);
+        _ = s1_stm_write_cur(t1, 777) + s1_stm_abort(0);
+        ok_a = rc_in1 == 1
+            && s1_stm_commit(mid1) == -1
+            && s1_stm_commit(out1) == 1
+            && s1_tvar_peek(t0) == v0 + 1
+            && s1_tvar_peek(t1) == 20
+            && s1_tvar_peek(t2) == 30;
+        out2 = s1_stm_begin();
+        cur0 = s1_stm_read_cur(t0);
+        (mid2, in2) = (s1_stm_begin(), s1_stm_begin());
+        _ = s1_stm_write_cur(t2, 999);
+        rc_in2 = s1_stm_commit(in2);
+        _ = s1_stm_write_cur(t1, 555);
+        rc_m2 = s1_stm_commit(mid2);
+        _ = s1_stm_bump_tvar_version(t0) + s1_stm_write_cur(t0, cur0 + p_out.vals.len);
+        good' = ok_a
+            && rc_in2 == 1
+            && rc_m2 == 1
+            && s1_stm_commit(out2) == 0
+            && s1_tvar_peek(t0) == cur0
+            && s1_tvar_peek(t1) == 20
+            && s1_tvar_peek(t2) == 30;
+    }.good;
+    _ = s1_tvar_free(t0) + s1_tvar_free(t1) + s1_tvar_free(t2);
+    ok && s1_stm_cur_tx() == 0 && s1_rc_live_objects() == rc0
+}
+
+/// Suite 3: Ticket-lock (`with lock`) + STM composition stress & null-handle defensive negative controls.
+local test_ticket_lock_stm_composition() -> bool {
+    rc0 = s1_rc_live_objects();
+    (lk, tv) = (s1_lock_new(), s1_tvar_new(0));
+    ok_loop = loop i {
+        initial .ok = true;
+        while i < 64 && ok;
+        (tk, held) = (s1_lock_acquire(lk), s1_lock_is_held(lk));
+        tx = s1_stm_begin();
+        _ = s1_stm_write_cur(tv, s1_stm_read_cur(tv) + make_spec_payload(i + 500).vals.len);
+        (crc, rel) = (s1_stm_commit(tx), s1_lock_release(lk));
+        ok' = tk == i && held == 1 && crc == 1 && rel == 0 && s1_lock_is_held(lk) == 0;
+    }.ok;
+    tx_n = s1_stm_begin();
+    neg = s1_lock_acquire(0) == -1
+        && s1_lock_release(0) == -1
+        && s1_lock_is_held(0) == 0
+        && s1_lock_acq_count(0) == 0
+        && s1_tvar_version(0) == -1
+        && s1_stm_bump_tvar_version(0) == -1
+        && s1_stm_write(0, tv, 1) == -1
+        && s1_stm_write(tx_n, 0, 1) == -1
+        && s1_stm_commit(0) == -1;
+    _ = s1_stm_commit(tx_n);
+    (final_v, acq) = (s1_tvar_peek(tv), s1_lock_acq_count(lk));
+    _ = s1_lock_free(lk) + s1_tvar_free(tv);
+    ok_loop && neg && final_v == 256 && acq == 64 && s1_rc_live_objects() == rc0
+}
+
+/// Suite 4: 3-level nested `with scope` cancellation cascade, late-spawn rejection, and hook idempotence.
+local test_nested_scope_structured_cancel() -> bool {
+    out0 = conc_nursery_track_rc(conc_nursery_track_rc(conc_nursery_enter(1, false), 10), 11);
+    (out1, _) = conc_nursery_spawn(out0, #mandatory, [100], 101);
+    (out2, _) = conc_nursery_spawn(out1, #speculative, [102], 103);
+    (mid1, _) = conc_nursery_spawn(
+        conc_nursery_track_rc(conc_nursery_enter(2, false), 20),
+        #mandatory,
+        [200],
+        201,
+    );
+    in0 = conc_nursery_track_rc(conc_nursery_track_rc(conc_nursery_enter(3, false), 30), 31);
+    (in1, ic0) = conc_nursery_spawn(in0, #mandatory, [300], 301);
+    (in2, _) = conc_nursery_spawn(in1, #mandatory, [302], 303);
+    (in3, _) = conc_nursery_spawn(in2, #speculative, [304], 305);
+    (in5, _) = conc_nursery_spawn(conc_nursery_complete_child(in3, ic0, #err(404)), #mandatory, [306], 307);
+    in_res = conc_nursery_exit(in5, #ok(0), 31);
+    in_idem = conc_nursery_cancel_all(in_res.nursery);
+    mid_res = conc_nursery_exit(mid1, in_res.exit, -1);
+    out_res = conc_nursery_exit(out2, mid_res.exit, 11);
+    ok_ex = in_res.exit is #err(404) && mid_res.exit is #err(404) && out_res.exit is #err(404);
+    ok_cl = conc_nursery_verify_clean(in_res)
+        && conc_nursery_verify_clean(mid_res)
+        && conc_nursery_verify_clean(out_res)
+        && conc_nursery_live_children(in_res.nursery) == 0
+        && conc_nursery_live_children(mid_res.nursery) == 0
+        && conc_nursery_live_children(out_res.nursery) == 0;
+    ok_hk = in_res.nursery.fired_hooks.len == 3
+        && in_idem.fired_hooks.len == 3
+        && in_idem.dropped_rc_handles.len == in_res.nursery.dropped_rc_handles.len;
+    ok_ex
+        && ok_cl
+        && ok_hk
+        && has_int(in_res.nursery.dropped_rc_handles, 30)
+        && !has_int(in_res.nursery.dropped_rc_handles, 31)
+        && has_int(in_res.nursery.dropped_rc_handles, 306)
+        && has_int(mid_res.nursery.dropped_rc_handles, 200)
+        && has_int(out_res.nursery.dropped_rc_handles, 10)
+        && !has_int(out_res.nursery.dropped_rc_handles, 11)
+}
+
+/// Suite 5: Negative controls proving every single invariant in `conc_nursery_verify_clean` fails closed.
+local test_scope_negative_controls() -> bool {
+    n0 = conc_nursery_track_rc(conc_nursery_track_rc(conc_nursery_enter(9, false), 50), 51);
+    (n1, _) = conc_nursery_spawn(n0, #mandatory, [52], 60);
+    good = conc_nursery_exit(n1, #err(7), 51);
+    n_ok = good.nursery;
+    neg_orphan = ConcScopeResult(
+        exit: #ok(1),
+        nursery: n1 with { dropped_rc_handles = [50] },
+        escaping_rc_handle: 51,
+    );
+    neg_unc = good with { nursery = n_ok with { cancelled = false } };
+    neg_esc = good with { nursery = n_ok with { dropped_rc_handles = n_ok.dropped_rc_handles.push(51) } };
+    neg_leak = good with { nursery = n_ok with { dropped_rc_handles = [52] } };
+    neg_dbl = good with { nursery = n_ok with { dropped_rc_handles = n_ok.dropped_rc_handles.push(50) } };
+    conc_nursery_verify_clean(good)
+        && !conc_nursery_verify_clean(neg_orphan)
+        && !conc_nursery_verify_clean(neg_unc)
+        && !conc_nursery_verify_clean(neg_esc)
+        && !conc_nursery_verify_clean(neg_leak)
+        && !conc_nursery_verify_clean(neg_dbl)
+}
+
+/// Suite 6: Stage 1 `try_lower_stm_lock_builtin` IR validation + fail-closed arity/type negative controls.
+local test_lowzir_stm_lock_lowering_and_neg() -> bool {
+    (b1, p0) = irb_param(irb_new(false), 0, 0);
+    (b2, p1) = irb_param(b1, 1, 0);
+    em0 = Emit(b: b2, exts: ext_pool_new());
+    c1 = try_lower_stm_lock_builtin(0, em0, "lock_new", []);
+    c2 = step_stm_bi(c1, "tvar_new", [#val(p0, #int)]);
+    c3 = step_stm_bi(c2, "stm_read", [#val(p0, #int)]);
+    c4 = step_stm_bi(c3, "stm_write", [#val(p0, #int), #val(p1, #int)]);
+    c5 = step_stm_bi(c4, "stm_retry", []);
+    c6 = step_stm_bi(c5, "stm_abort", []);
+    c7 = step_stm_bi(c6, "stm_bump_version", [#val(p0, #int)]);
+    c8 = step_stm_bi(c7, "lock_is_held", [#val(p0, #int)]);
+    pos_ok = match c8 {
+        (em_fin, #val(rv, #bool)) -> {
+            irf = irb_finish(irb_emit_ret_checked(em_fin.b, rv, []));
+            ir_validate(irf) is [int] && count_op(irf, IR_CALL) == 8
+        },
+        _ -> false,
+    };
+    negs = try_lower_stm_lock_builtin(0, em0, "lock_new", [#val(p0, #int)]) is #err(_)
+        && try_lower_stm_lock_builtin(0, em0, "tvar_new", []) is #err(_)
+        && try_lower_stm_lock_builtin(0, em0, "stm_write", [#val(p0, #int)]) is #err(_)
+        && try_lower_stm_lock_builtin(0, em0, "stm_retry", [#val(p0, #int)]) is #err(_)
+        && try_lower_stm_lock_builtin(0, em0, "tvar_peek", [#val(p0, #str)]) is #err(_)
+        && try_lower_stm_lock_builtin(0, em0, "not_an_stm_builtin", []) is #notBuiltin;
+    pos_ok && negs
+}
+
+/// Suite 7: Nested 2-level Low-ZIR `emit_conc_scope_exit_cfg` + `lower_conc_scope_builtin` SSA validation.
+local test_lowzir_nested_scope_cfg_and_neg() -> bool {
+    me = empty_me();
+    (b1, tv0) = irb_param(irb_new(false), 0, 0);
+    (b2, pv0) = irb_param(b1, 1, 0);
+    (b3, rc0) = irb_param(b2, 2, 0);
+    (b4, rc1) = irb_param(b3, 3, 0);
+    em0 = Emit(b: b4, exts: ext_pool_new());
+    (em1, outer_box) = emit_conc_scope_nursery_alloc(0, em0, 1);
+    (em2, inner_box) = emit_conc_scope_nursery_alloc(0, em1, 2);
+    bty: S1Type = #union([#int, #atom("err"), #atom("cancelled")]);
+    (em3, mid_lv) = emit_conc_scope_exit_cfg(me, em2, inner_box, tv0, pv0, bty, [rc0, pv0]);
+    (mtv, mpv) = match mid_lv { #tagged(t, p, _) -> (t, p), _ -> (-1, -1) };
+    (em4, out_lv) = emit_conc_scope_exit_cfg(me, em3, outer_box, mtv, mpv, bty, [rc1, mpv]);
+    irf = irb_finish(irb_emit_ret_checked(em4.b, match out_lv { #tagged(_, p, _) -> p, _ -> -1 }, []));
+    nested_ok = ir_validate(irf) is [int]
+        && irf.num_blocks == 7
+        && count_op(irf, IR_BR_IF) == 2
+        && count_calls_by_name(irf, em4.exts.names, "s1_box_alloc") == 2
+        && count_calls_by_name(irf, em4.exts.names, "s1_rc_drop") == 8;
+    ro = LowerRo(
+        arena: arena_new(),
+        it: interner_new(),
+        mod_env: me,
+        wipe_vregs: [],
+        is_cryptosafe: false,
+        unit_idx: 0,
+        cur_fn_idx: 0,
+        ret_type: #int,
+    );
+    avs_ok: [LowerVal] = [#val(tv0, #fn([], bty)), #val(pv0, #fn([], #str)), #val(rc0, #fn([], #int))];
+    bi_ok = match lower_conc_scope_builtin(ro, em0, "with_scope", avs_ok) {
+        (em_b, #tagged(_, bp, _)) -> {
+            irf_b = irb_finish(irb_emit_ret_checked(em_b.b, bp, []));
+            ir_validate(irf_b) is [int] && count_op(irf_b, IR_CALL_INDIRECT) == 3
+        },
+        _ -> false,
+    };
+    neg_ca = lower_conc_scope_builtin(
+        ro,
+        em0,
+        "with_scope",
+        [#val(tv0, #fn([], #int)), #val(pv0, #fn([#int], #int))],
+    ) is #err(_);
+    nested_ok && bi_ok && neg_ca
+}
+
+/// Suite 8: Combined Valgrind-slab churn interleaving STM rollbacks, nested `with scope` cancellation, and
+/// Perceus RC allocations with exact `s1_rc_live_objects()` zero-delta check.
+local test_combined_stm_scope_slab_churn() -> bool {
+    rc_start = s1_rc_live_objects();
+    (tvs, lk) = (alloc_tvars(6, 500), s1_lock_new());
+    ok = loop i {
+        initial .good = true;
+        while i < STM_CFG[#churn] && good;
+        n_out = conc_nursery_track_rc(conc_nursery_enter(i * 2, false), 1000 + i);
+        (n_in1, c0) = conc_nursery_spawn(
+            conc_nursery_track_rc(conc_nursery_enter(i * 2 + 1, false), 2000 + i),
+            #mandatory,
+            [3000 + i],
+            4000 + i,
+        );
+        (n_in2, _) = conc_nursery_spawn(n_in1, #speculative, [5000 + i], 6000 + i);
+        _ = s1_lock_acquire(lk);
+        pay = make_spec_payload(i);
+        (t_a, t_b) = (gi(tvs, i mod 6, 0), gi(tvs, (i + 1) mod 6, 0));
+        tx = s1_stm_begin();
+        _ = s1_stm_write_cur(t_a, s1_stm_read_cur(t_a) - 5) + s1_stm_write_cur(t_b, s1_stm_read_cur(t_b) + 5);
+        n_in3 = if i mod 4 == 0 {
+            _ = s1_stm_bump_tvar_version(t_a);
+            conc_nursery_complete_child(n_in2, c0, #err(900 + i))
+        } else { conc_nursery_complete_child(n_in2, c0, #ok(pay.vals.len)) };
+        (crc, _) = (s1_stm_commit(tx), s1_lock_release(lk));
+        in_res = conc_nursery_exit(n_in3, #ok(crc), -1);
+        out_res = conc_nursery_exit(n_out, in_res.exit, -1);
+        good' = crc == (if i mod 4 == 0 then 0 else 1)
+            && tvar_fold(tvs, false) == 3000
+            && conc_nursery_verify_clean(in_res)
+            && conc_nursery_verify_clean(out_res);
+    }.good;
+    _ = s1_lock_free(lk) + tvar_fold(tvs, true);
+    ok && s1_stm_cur_tx() == 0 && s1_rc_live_objects() == rc_start
+}
+
+main() -> int = if !test_stm_retry_conflict_rollback() { 1 } else if !test_stm_nested_rollback_and_rc() {
+    2
+} else if !test_ticket_lock_stm_composition() { 3 } else if !test_nested_scope_structured_cancel() {
+    4
+} else if !test_scope_negative_controls() { 5 } else if !test_lowzir_stm_lock_lowering_and_neg() {
+    6
+} else if !test_lowzir_nested_scope_cfg_and_neg() { 7 } else if !test_combined_stm_scope_slab_churn() {
+    8
+} else { 0 };
