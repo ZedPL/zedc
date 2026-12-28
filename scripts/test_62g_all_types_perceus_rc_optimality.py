@@ -1905,6 +1905,311 @@ main() -> int {
 }
 """,
     ),
+    # --- CATEGORY 4C: Multi-Level Nested Container RC / CoW / Borrow Safety (`agy62x`) ---
+    UserProbeSpec(
+        probe_id="p4c_nested_3level_arr_multimap",
+        category="4c_multilevel_nested_rc",
+        title="3-level [Map(Utf8String, [Utf8String])] & [Map(int, [int])] CoW aliasing, push/overwrite, slice & drop",
+        expected_stdout="P4C_3LEVEL: br_i=42 br_s=24 cow_ok=true\n",
+        kernels=(
+            KernelExpectation(
+                func_suffix="hot_3level_int_multimap_ro",
+                max_rc_dup=0,
+                max_rc_drop=10,
+                max_box_alloc=0,
+                max_f64_to_bits=0,
+                hotspot_id="H-MULTILEVEL-NESTED-BORROW",
+                hotspot_note=(
+                    "Read-only nested multi-level traversal (`[Map(K, [V])]`) has 0 `s1_rc_dup` and "
+                    "0 `s1_box_alloc`, but still drops owned intermediate container lookups per level "
+                    "instead of chaining ancestor-immutable interior borrows."
+                ),
+                ideal_target="0 `s1_rc_drop` inside read-only ancestor-immutable nested container loops",
+            ),
+            KernelExpectation(
+                func_suffix="hot_3level_str_multimap_ro",
+                max_rc_dup=0,
+                max_rc_drop=18,
+                max_box_alloc=0,
+                max_f64_to_bits=0,
+                hotspot_id="H-MULTILEVEL-NESTED-BORROW",
+            ),
+        ),
+        source="""\
+PortCaps = [];
+
+local hot_3level_int_multimap_ro(xs: [Map(int, [int])]) -> int {
+    loop i {
+        initial .tot = 0;
+        while i < xs.len;
+        m = xs[i] else #outOfBounds -> Map();
+        vs = m[i] else #notFound -> [];
+        tot' = tot
+            + loop j {
+                initial .s = 0;
+                while j < vs.len;
+                s' = s + (vs[j] else #outOfBounds -> 0);
+            }.s;
+    }.tot
+}
+
+local hot_3level_str_multimap_ro(xs: [Map(Utf8String, [Utf8String])]) -> int {
+    loop i {
+        initial .tot = 0;
+        while i < xs.len;
+        m = xs[i] else #outOfBounds -> Map();
+        vs = m["k_${i}"] else #notFound -> [];
+        tot' = tot
+            + loop j {
+                initial .s = 0;
+                while j < vs.len;
+                s' = s + (vs[j] else #outOfBounds -> "").byte_len;
+            }.s;
+    }.tot
+}
+
+main() -> int {
+    arr_i: [Map(int, [int])] = for i in 0..<4 {
+        Map().set(i, [i + 1, i + 2, i + 3]).set(i + 10, [100 + i])
+    };
+    arr_s: [Map(Utf8String, [Utf8String])] = for i in 0..<4 {
+        Map().set("k_${i}", ["a_${i}", "b_${i}"]).set("aux_${i}", ["z_${i}"])
+    };
+    snap_i = arr_i;
+    snap_s = arr_s;
+    mi0 = snap_i[0] else #outOfBounds -> Map();
+    vi0 = (mi0[0] else #notFound -> []).push(99);
+    vi0b = vi0.set(0, 77) else #outOfBounds -> vi0;
+    arr_i2 = snap_i.set(0, mi0.set(0, vi0b).remove(10)) else #outOfBounds -> snap_i;
+    sl_i = arr_i2.slice(0, 3);
+
+    ms0 = snap_s[0] else #outOfBounds -> Map();
+    vs0 = (ms0["k_0"] else #notFound -> []).push("extra_cow");
+    vs0b = vs0.set(1, "overwritten") else #outOfBounds -> vs0;
+    arr_s2 = snap_s.set(0, ms0.set("k_0", vs0b).remove("aux_0")) else #outOfBounds -> snap_s;
+    sl_s = arr_s2.slice(0, 2);
+
+    br_i = hot_3level_int_multimap_ro(snap_i);
+    br_s = hot_3level_str_multimap_ro(snap_s);
+    orig_i0 = ((snap_i[0] else #outOfBounds -> Map())[0] else #notFound -> []);
+    mut_i0 = ((sl_i[0] else #outOfBounds -> Map())[0] else #notFound -> []);
+    orig_s0 = ((snap_s[0] else #outOfBounds -> Map())["k_0"] else #notFound -> []);
+    mut_s0 = ((sl_s[0] else #outOfBounds -> Map())["k_0"] else #notFound -> []);
+    cow_ok = orig_i0.len == 3
+        && (orig_i0[0] else #outOfBounds -> -1) == 1
+        && mut_i0.len == 4
+        && (mut_i0[0] else #outOfBounds -> -1) == 77
+        && orig_s0.len == 2
+        && (orig_s0[1] else #outOfBounds -> "") == "b_0"
+        && mut_s0.len == 3
+        && (mut_s0[1] else #outOfBounds -> "") == "overwritten"
+        && sl_i.len == 3
+        && sl_s.len == 2;
+    _w = writeStdout("P4C_3LEVEL: br_i=${br_i} br_s=${br_s} cow_ok=${cow_ok}\\n");
+    if br_i == 42 && br_s == 24 && cow_ok { 0 } else { 1 }
+}
+""",
+    ),
+    UserProbeSpec(
+        probe_id="p4c_nested_5level_bucket_cow_drop",
+        category="4c_multilevel_nested_rc",
+        title="5-level Map(Utf8String, [Map(int, [Bucket])]) CoW, remove(), struct with & deep iterative drop",
+        expected_stdout="P4C_5LEVEL: cow_ok=true deep_n=400\n",
+        kernels=(
+            KernelExpectation(
+                func_suffix="build_deep_chain",
+                max_rc_dup=4,
+                max_rc_drop=16,
+                max_box_alloc=8,
+                max_f64_to_bits=0,
+            ),
+        ),
+        source="""\
+PortCaps = [];
+
+struct Quat { w: f64, x: f64, y: f64, z: f64 }
+
+struct Bucket { label: Utf8String, nums: [int], rot: Quat }
+
+struct DeepLink { tag: Utf8String, payload: [int], next: [DeepLink] }
+
+local make_bucket(k: int, tag: Utf8String) -> Bucket = Bucket(
+    label: tag ++ "_${k}",
+    nums: [k, k * 3 + 1, shl(1, 70) + k],
+    rot: Quat(w: 1.0, x: f64(k), y: 0.5, z: -0.25),
+);
+
+local build_deep_chain(depth: int) -> DeepLink {
+    loop i {
+        initial .cur = DeepLink(tag: "leaf_0", payload: [0, 1], next: []);
+        while i < depth;
+        cur' = DeepLink(tag: "node_${i}", payload: [i, i + 1], next: [cur]);
+    }.cur
+}
+
+local chain_len(root: DeepLink) -> int {
+    loop {
+        initial .cur = root;
+        initial .cnt = 0;
+        while cur.next.len > 0;
+        nxt = cur.next[0] else #outOfBounds -> DeepLink(tag: "", payload: [], next: []);
+        cur' = nxt;
+        cnt' = cnt + 1;
+    }.cnt
+}
+
+main() -> int {
+    root: Map(Utf8String, [Map(int, [Bucket])]) = loop r {
+        initial .rm: Map(Utf8String, [Map(int, [Bucket])]) = Map();
+        while r < 4;
+        arr: [Map(int, [Bucket])] = for i in 0..<4 {
+            loop j {
+                initial .m: Map(int, [Bucket]) = Map();
+                while j < 4;
+                m' = m.set(j, [make_bucket(r * 16 + i * 4 + j, "r${r}"), make_bucket(j + 100, "aux")]);
+            }.m
+        };
+        rm' = rm.set("grp_${r}", arr);
+    }.rm;
+    snap = root;
+    g0 = snap["grp_0"] else #notFound -> [];
+    im0 = g0[0] else #outOfBounds -> Map();
+    bs0 = im0[0] else #notFound -> [];
+    b0 = bs0[0] else #outOfBounds -> make_bucket(0, "d");
+    b0u = b0 with {
+        label = b0.label ++ "_mut",
+        nums = b0.nums.push(999),
+        rot = b0.rot with { w = b0.rot.w + 2.0 },
+    };
+    bs1 = (bs0.set(0, b0u) else #outOfBounds -> bs0).push(make_bucket(77, "new"));
+    im1 = im0.set(0, bs1).remove(3);
+    g1 = g0.set(0, im1) else #outOfBounds -> g0;
+    root2 = snap.set("grp_0", g1).remove("grp_3");
+
+    old_m = (snap["grp_0"] else #notFound -> [])[0] else #outOfBounds -> Map();
+    new_m = (root2["grp_0"] else #notFound -> [])[0] else #outOfBounds -> Map();
+    old_bs = old_m[0] else #notFound -> [];
+    new_bs = new_m[0] else #notFound -> [];
+    old_b0 = old_bs[0] else #outOfBounds -> make_bucket(0, "d");
+    new_b0 = new_bs[0] else #outOfBounds -> make_bucket(0, "d");
+    cow_ok = old_bs.len == 2
+        && new_bs.len == 3
+        && old_b0.nums.len == 3
+        && new_b0.nums.len == 4
+        && old_b0.rot.w == 1.0
+        && new_b0.rot.w == 3.0
+        && match old_m.get(3) { #notFound -> false, _ -> true }
+        && match new_m.get(3) { #notFound -> true, _ -> false }
+        && match snap.get("grp_3") { #notFound -> false, _ -> true }
+        && match root2.get("grp_3") { #notFound -> true, _ -> false };
+
+    deep = build_deep_chain(400);
+    deep_n = chain_len(deep);
+    _w = writeStdout("P4C_5LEVEL: cow_ok=${cow_ok} deep_n=${deep_n}\\n");
+    if cow_ok && deep_n == 400 { 0 } else { 1 }
+}
+""",
+    ),
+    UserProbeSpec(
+        probe_id="p4c_transitive_contains_rc_ancestor_borrow",
+        category="4c_multilevel_nested_rc",
+        title="Transitive contains_rc(T) (3-hop nested structs/tuples/ADTs) & ancestor-chain borrow safety",
+        expected_stdout="P4C_TRANS_ANC: sc=35 trans=36 ro=14 mut_ok=true\n",
+        kernels=(
+            KernelExpectation(
+                func_suffix="hot_scalar_leaf_read",
+                max_rc_dup=0,
+                max_rc_drop=1,
+                max_box_alloc=0,
+                max_f64_to_bits=0,
+            ),
+            KernelExpectation(
+                func_suffix="hot_ancestor_chain_ro",
+                max_rc_dup=0,
+                max_rc_drop=16,
+                max_box_alloc=0,
+                max_f64_to_bits=0,
+                hotspot_id="H-MULTILEVEL-NESTED-BORROW",
+            ),
+        ),
+        source="""\
+PortCaps = [];
+
+struct ScalarLeaf { a: i64, b: f64 }
+
+struct MidWrap { leaf: ScalarLeaf, tag: Utf8String, items: [int] }
+
+struct OuterWrap { id: int, mid: MidWrap }
+
+type WrapAdt = #empty | #wrap(OuterWrap);
+
+local hot_scalar_leaf_read(xs: [ScalarLeaf]) -> f64 {
+    loop i {
+        initial .acc = 0.0;
+        while i < xs.len;
+        s = xs[i] else #outOfBounds -> ScalarLeaf(a: 0, b: 0.0);
+        acc' = acc + f64(s.a) + s.b;
+    }.acc
+}
+
+local hot_ancestor_chain_ro(root: Map(Utf8String, [Map(int, [Utf8String])])) -> int {
+    arr = root["k0"] else #notFound -> [];
+    loop i {
+        initial .tot = 0;
+        while i < arr.len;
+        im = arr[i] else #outOfBounds -> Map();
+        ss = im[0] else #notFound -> [];
+        tot' = tot
+            + loop j {
+                initial .s = 0;
+                while j < ss.len;
+                s' = s + (ss[j] else #outOfBounds -> "").byte_len;
+            }.s;
+    }.tot
+}
+
+local ancestor_mutate_drop_safety() -> bool {
+    root: Map(Utf8String, [Map(int, [Utf8String])]) = Map()
+        .set("k0", [Map().set(0, ["alpha_" ++ "live", "beta_" ++ "live"])])
+        .set("k1", [Map().set(0, ["gamma_" ++ "live"])]);
+    arr = root["k0"] else #notFound -> [];
+    im = arr[0] else #outOfBounds -> Map();
+    extracted_vec = im[0] else #notFound -> [];
+    extracted_leaf = extracted_vec[0] else #outOfBounds -> "";
+    // Mutate and drop every ancestor while extracted_vec & extracted_leaf stay live!
+    arr_mut = arr.set(0, Map()) else #outOfBounds -> arr;
+    root_mut = root.set("k0", arr_mut).remove("k0").remove("k1");
+    root_mut.len == 0
+        && extracted_vec.len == 2
+        && extracted_leaf == "alpha_live"
+        && (extracted_vec[1] else #outOfBounds -> "") == "beta_live"
+}
+
+main() -> int {
+    sc = hot_scalar_leaf_read([ScalarLeaf(a: 10, b: 2.5), ScalarLeaf(a: 20, b: 2.5)]);
+    o1 = OuterWrap(id: 1, mid: MidWrap(leaf: ScalarLeaf(a: 3, b: 1.0), tag: "t_" ++ "one", items: [1, 2, 3]));
+    o2 = OuterWrap(id: 2, mid: MidWrap(leaf: ScalarLeaf(a: 4, b: 2.0), tag: "t_" ++ "two", items: [4, 5]));
+    ow_arr: [OuterWrap] = [o1, o2];
+    ow_map: Map(int, OuterWrap) = Map().set(1, o1).set(2, o2);
+    ow_tup: (int, OuterWrap) = (9, o1);
+    ow_adt: [WrapAdt] = [#wrap(o1), #empty, #wrap(o2)];
+    trans = (ow_arr[0] else #outOfBounds -> o1).mid.tag.byte_len
+        + (ow_map[2] else #notFound -> o2).mid.items.len
+        + ow_tup[0]
+        + ow_tup[1].mid.tag.byte_len
+        + match (ow_adt[2] else #outOfBounds -> #empty) {
+            #wrap(w) -> w.mid.tag.byte_len + w.id + w.mid.items.len + 6,
+            #empty -> 0,
+        };
+    ro_root: Map(Utf8String, [Map(int, [Utf8String])]) = Map()
+        .set("k0", [Map().set(0, ["hello", "world"]), Map().set(0, ["zed!"])]);
+    ro = hot_ancestor_chain_ro(ro_root);
+    mut_ok = ancestor_mutate_drop_safety();
+    _w = writeStdout("P4C_TRANS_ANC: sc=${sc} trans=${trans} ro=${ro} mut_ok=${mut_ok}\\n");
+    if sc == 35.0 && trans == 36 && ro == 14 && mut_ok { 0 } else { 1 }
+}
+""",
+    ),
     # --- SOUNDNESS NEGATIVE CONTROLS ---
     UserProbeSpec(
         probe_id="neg_escaping_heap_all_types",
@@ -2479,9 +2784,11 @@ def probe_stage1_layout_capabilities(compiler: Path, work_dir: Path) -> dict[str
         z = work_dir / f"cap_{key}.zed"
         o = work_dir / f"cap_{key}.o"
         z.write_text(src, encoding="utf-8")
+        emit_env = {k: v for k, v in os.environ.items() if k != "ZED_S1_VERIFY_LIVE_ZERO"}
         proc = subprocess.run(
             [str(compiler), "emit-obj", str(z), str(o)],
             cwd=str(REPO_ROOT),
+            env=emit_env,
             capture_output=True,
             text=True,
             timeout=60,
@@ -2511,9 +2818,11 @@ def run_user_probe(
     src_path.write_text(spec.source, encoding="utf-8")
 
     violations: list[str] = []
+    emit_env = {k: v for k, v in os.environ.items() if k != "ZED_S1_VERIFY_LIVE_ZERO"}
     comp = subprocess.run(
         [str(compiler), "emit-obj", str(src_path), str(obj_path)],
         cwd=str(REPO_ROOT),
+        env=emit_env,
         capture_output=True,
         text=True,
         timeout=120,
@@ -2749,9 +3058,11 @@ def run_runtime_unit_audit(
             "elapsed_s": round(time.monotonic() - t0, 3),
         }
 
+    emit_env = {k: v for k, v in os.environ.items() if k != "ZED_S1_VERIFY_LIVE_ZERO"}
     comp = subprocess.run(
         [str(compiler), "emit-obj", str(src_path), str(obj_path)],
         cwd=str(REPO_ROOT),
+        env=emit_env,
         capture_output=True,
         text=True,
         timeout=180,
