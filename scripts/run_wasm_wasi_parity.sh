@@ -115,7 +115,7 @@ fi
 [ -n "$WASM_VALIDATE_BIN" ] || die "wasm-validate not found on PATH: install wabt (wasm-validate) or pass --wasm-validate <path> / set WASM_VALIDATE_BIN=<path>"
 [ -x "$WASM_VALIDATE_BIN" ] || die "wasm-validate not found or not executable: $WASM_VALIDATE_BIN"
 [ -f "$TEST_ZED" ] || die "parity suite not found: $TEST_ZED"
-command -v python3 >/dev/null 2>&1 || die "python3 not found on PATH"
+command -v node >/dev/null 2>&1 || die "node not found on PATH"
 
 COMPILER_VERSION="$("$COMPILER" version 2>/dev/null | head -n 1 || "$COMPILER" --version 2>/dev/null | head -n 1 || echo "unknown")"
 echo "Compiler: $COMPILER ($COMPILER_VERSION)"
@@ -296,27 +296,46 @@ chmod 0755 "$TMP_DIR/extract_bin"
 
 echo "[3/5] Extracting emitted WASM32-WASI binaries & native x86-64 oracles..."
 ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$TMP_DIR/extract_bin" > "$TMP_DIR/extracted.txt"
-python3 - "$TMP_DIR/extracted.txt" "$TMP_DIR" <<'PY'
-import sys
-from pathlib import Path
+node - "$TMP_DIR/extracted.txt" "$TMP_DIR" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
 
-in_txt, out_dir = Path(sys.argv[1]), Path(sys.argv[2])
-for line in in_txt.read_text(encoding="utf-8").splitlines():
-    if line.startswith("COUNT:"):
-        (out_dir / "count.txt").write_text(line.split(":", 1)[1] + "\n", encoding="utf-8")
-    elif line.startswith("CASE_WASM:"):
-        _, idx, hx = line.split(":", 2)
-        (out_dir / f"case_{idx}.wasm").write_bytes(bytes.fromhex(hx))
-    elif line.startswith("CASE_STDOUT:"):
-        _, idx, hx = line.split(":", 2)
-        (out_dir / f"case_{idx}.exp_stdout").write_bytes(bytes.fromhex(hx))
-    elif line.startswith("CASE_EXIT:"):
-        _, idx, ex = line.split(":", 2)
-        (out_dir / f"case_{idx}.exp_exit").write_text(ex + "\n", encoding="utf-8")
-    elif line.startswith("DEMO_WASM:"):
-        _, idx, hx = line.split(":", 2)
-        (out_dir / f"demo_{idx}.wasm").write_bytes(bytes.fromhex(hx))
-PY
+const [inTxt, outDir] = process.argv.slice(2);
+for (const line of fs.readFileSync(inTxt, "utf8").split(/\r?\n/)) {
+  if (line.startsWith("COUNT:")) {
+    fs.writeFileSync(path.join(outDir, "count.txt"), line.slice(6) + "\n", "utf8");
+  } else if (line.startsWith("CASE_WASM:")) {
+    const rest = line.slice(10);
+    const sep = rest.indexOf(":");
+    const idx = rest.slice(0, sep);
+    const hx = rest.slice(sep + 1);
+    fs.writeFileSync(path.join(outDir, `case_${idx}.wasm`), Buffer.from(hx, "hex"));
+  } else if (line.startsWith("CASE_STDOUT:")) {
+    const rest = line.slice(12);
+    const sep = rest.indexOf(":");
+    const idx = rest.slice(0, sep);
+    const hx = rest.slice(sep + 1);
+    fs.writeFileSync(path.join(outDir, `case_${idx}.exp_stdout`), Buffer.from(hx, "hex"));
+  } else if (line.startsWith("CASE_EXIT:")) {
+    const rest = line.slice(10);
+    const sep = rest.indexOf(":");
+    const idx = rest.slice(0, sep);
+    const ex = rest.slice(sep + 1);
+    fs.writeFileSync(path.join(outDir, `case_${idx}.exp_exit`), ex + "\n", "utf8");
+  } else if (line.startsWith("DEMO_WASM:")) {
+    const rest = line.slice(10);
+    const sep = rest.indexOf(":");
+    const idx = rest.slice(0, sep);
+    const hx = rest.slice(sep + 1);
+    fs.writeFileSync(path.join(outDir, `demo_${idx}.wasm`), Buffer.from(hx, "hex"));
+  }
+}
+NODE
+if [ -x "${ZED_REPO_GATE_BIN:-}" ] || command -v zed_repo_gate >/dev/null 2>&1; then
+  for wf_bin in "$TMP_DIR"/case_*.wasm "$TMP_DIR"/demo_*.wasm; do
+    [ -f "$wf_bin" ] && bash "$REPO_ROOT/scripts/lib_zed_repo_gate.sh" check-wasm-magic "$wf_bin" >/dev/null
+  done
+fi
 CASE_COUNT="$(cat "$TMP_DIR/count.txt")"
 [ "$CASE_COUNT" -ge 10 ] || die "expected >= 10 parity cases, got $CASE_COUNT"
 

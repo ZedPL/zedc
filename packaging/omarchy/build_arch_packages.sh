@@ -261,49 +261,57 @@ build_pkg() {
         --options='!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link' \
         .PKGINFO .INSTALL usr
     )
-  elif command -v python3 >/dev/null 2>&1; then
-    python3 - "$pkgroot" <<'PY'
-import gzip, hashlib, os, stat, sys
-from pathlib import Path
+  elif command -v node >/dev/null 2>&1; then
+    node - "$pkgroot" <<'NODE'
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+const zlib = require("node:zlib");
 
-root = Path(sys.argv[1])
-lines = ["#mtree", "/set type=file uid=0 gid=0 mode=644"]
+const root = process.argv[2];
+const lines = ["#mtree", "/set type=file uid=0 gid=0 mode=644"];
 
-def esc(s: str) -> str:
-    out = []
-    for b in s.encode("utf-8"):
-        if b <= 0x20 or b >= 0x7f or b in (ord("\\"), ord("#")):
-            out.append(f"\\{b:03o}")
-        else:
-            out.append(chr(b))
-    return "".join(out)
+function esc(s) {
+  let out = "";
+  for (const b of Buffer.from(s, "utf8")) {
+    if (b <= 0x20 || b >= 0x7f || b === 0x5c || b === 0x23) {
+      out += "\\" + b.toString(8).padStart(3, "0");
+    } else {
+      out += String.fromCharCode(b);
+    }
+  }
+  return out;
+}
 
-def emit(rel: Path) -> None:
-    full = root / rel
-    st = full.lstat()
-    mtime = f"{int(st.st_mtime)}.{st.st_mtime_ns % 1000000000}"
-    mode_oct = format(stat.S_IMODE(st.st_mode), "o")
-    key = "./" + esc(rel.as_posix())
-    if stat.S_ISDIR(st.st_mode):
-        lines.append(f"{key} time={mtime} mode={mode_oct} type=dir")
-        for child in sorted(full.iterdir(), key=lambda x: x.name):
-            emit(rel / child.name)
-    elif stat.S_ISLNK(st.st_mode):
-        lines.append(f"{key} time={mtime} mode=777 type=link link={esc(os.readlink(full))}")
-    else:
-        raw = full.read_bytes()
-        md5 = hashlib.md5(raw).hexdigest()
-        sha = hashlib.sha256(raw).hexdigest()
-        m_tok = f" mode={mode_oct}" if mode_oct != "644" else ""
-        lines.append(f"{key} time={mtime}{m_tok} size={len(raw)} md5digest={md5} sha256digest={sha}")
+function emit(rel) {
+  const full = path.join(root, rel);
+  const st = fs.lstatSync(full, { bigint: true });
+  const sec = st.mtimeNs / 1000000000n;
+  const ns = st.mtimeNs % 1000000000n;
+  const mtime = `${sec}.${ns}`;
+  const modeOct = Number(st.mode & 0o7777n).toString(8);
+  const key = "./" + esc(rel.split(path.sep).join("/"));
+  if (st.isDirectory()) {
+    lines.push(`${key} time=${mtime} mode=${modeOct} type=dir`);
+    for (const child of fs.readdirSync(full).sort()) {
+      emit(path.join(rel, child));
+    }
+  } else if (st.isSymbolicLink()) {
+    lines.push(`${key} time=${mtime} mode=777 type=link link=${esc(fs.readlinkSync(full))}`);
+  } else {
+    const raw = fs.readFileSync(full);
+    const md5 = crypto.createHash("md5").update(raw).digest("hex");
+    const sha = crypto.createHash("sha256").update(raw).digest("hex");
+    const mTok = modeOct !== "644" ? ` mode=${modeOct}` : "";
+    lines.push(`${key} time=${mtime}${mTok} size=${raw.length} md5digest=${md5} sha256digest=${sha}`);
+  }
+}
 
-for top in (".PKGINFO", ".INSTALL", "usr"):
-    emit(Path(top))
-
-(root / ".MTREE").write_bytes(gzip.compress(("\n".join(lines) + "\n").encode("utf-8"), mtime=0))
-PY
+for (const top of [".PKGINFO", ".INSTALL", "usr"]) emit(top);
+fs.writeFileSync(path.join(root, ".MTREE"), zlib.gzipSync(Buffer.from(lines.join("\n") + "\n", "utf8")));
+NODE
   else
-    die "either bsdtar (libarchive) or python3 is required to generate .MTREE"
+    die "either bsdtar (libarchive) or node is required to generate .MTREE"
   fi
   chmod 0644 "${pkgroot}/.MTREE"
 

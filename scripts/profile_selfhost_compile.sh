@@ -135,11 +135,37 @@ if [[ ! -f "$TARGET_ZED" ]]; then
         die "TARGET_ZED not found: $TARGET_ZED"
     fi
 fi
-command -v python3 >/dev/null 2>&1 || die "python3 is required for report generation"
+command -v node >/dev/null 2>&1 || die "node is required for report generation"
+
+resolve_realpath() {
+    local p="$1"
+    if command -v realpath >/dev/null 2>&1; then
+        realpath -m "$p" 2>/dev/null && return 0
+        if [[ -e "$p" ]]; then
+            realpath "$p" 2>/dev/null && return 0
+        fi
+    fi
+    local cur="$p" tail=""
+    [[ "$cur" == /* ]] || cur="$PWD/$cur"
+    while [[ ! -e "$cur" && "$cur" != "/" ]]; do
+        tail="/$(basename "$cur")$tail"
+        cur="$(dirname "$cur")"
+    done
+    if [[ -d "$cur" ]]; then
+        cur="$(cd "$cur" && pwd -P)"
+    elif [[ -e "$cur" ]]; then
+        cur="$(cd "$(dirname "$cur")" && pwd -P)/$(basename "$cur")"
+    fi
+    if [[ "$cur" == "/" ]]; then
+        printf '%s\n' "${tail:-/}"
+    else
+        printf '%s%s\n' "$cur" "$tail"
+    fi
+}
 
 # Safety guard: NEVER write reports or artifacts inside the git repository
-REPO_ROOT_ABS="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$REPO_ROOT")"
-OUT_DIR_ABS="$(python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$OUT_DIR")"
+REPO_ROOT_ABS="$(resolve_realpath "$REPO_ROOT")"
+OUT_DIR_ABS="$(resolve_realpath "$OUT_DIR")"
 if [[ "$OUT_DIR_ABS" == "$REPO_ROOT_ABS" || "$OUT_DIR_ABS" == "$REPO_ROOT_ABS/"* ]]; then
     die "OUT_DIR ('$OUT_DIR_ABS') must NOT be inside the git repository ('$REPO_ROOT_ABS')"
 fi
@@ -335,59 +361,60 @@ if [[ "$HAVE_PERF_RECORD" -eq 1 ]]; then
             >"$PERF_HOTSPOTS" 2>"$WORK_DIR/pass2_report.err" || true
 
         # Extract top-20 unique user-space hotspot symbols (ranked by instructions:u, then cycles:u)
-        python3 - "$PERF_HOTSPOTS" "$TOP20_SYMS_FILE" <<'PY'
-import re, sys
+        node - "$PERF_HOTSPOTS" "$TOP20_SYMS_FILE" <<'NODE'
+const fs = require("fs");
 
-hotspots_path, out_path = sys.argv[1], sys.argv[2]
-event_re = re.compile(r"^#\s*Samples:\s*\d+\S*\s+of event\s+'([^']+)'")
-row_re = re.compile(r"^\s*([0-9]+\.[0-9]+)%\s+(\S+)\s+(\S+)\s+\[([^\]]+)\]\s+(.+?)\s*$")
+const [hotspotsPath, outPath] = process.argv.slice(2);
+const eventRe = /^#\s*Samples:\s*\d+\S*\s+of event\s+'([^']+)'/;
+const rowRe = /^\s*([0-9]+\.[0-9]+)%\s+(\S+)\s+(\S+)\s+\[([^\]]+)\]\s+(.+?)\s*$/;
+const hexSymRe = /^(?:0x)?[0-9a-fA-F]{8,}$/;
 
-cur_ev = None
-by_ev = {"instructions": [], "cycles": []}
-try:
-    text = open(hotspots_path, "r", errors="replace").read()
-except OSError:
-    text = ""
+let curEv = null;
+const byEv = { instructions: [], cycles: [] };
+let text = "";
+try {
+  text = fs.readFileSync(hotspotsPath, "utf8");
+} catch {
+  text = "";
+}
 
-for line in text.splitlines():
-    m = event_re.match(line)
-    if m:
-        ev = m.group(1)
-        if "instruction" in ev:
-            cur_ev = "instructions"
-        elif "cycle" in ev:
-            cur_ev = "cycles"
-        else:
-            cur_ev = None
-        continue
-    if cur_ev is None:
-        continue
-    rm = row_re.match(line)
-    if rm:
-        pct = float(rm.group(1))
-        dso = rm.group(3)
-        dom = rm.group(4)
-        sym = rm.group(5).strip()
-        if dom == "k" or dso == "[unknown]" or re.match(r"^(?:0x)?[0-9a-fA-F]{8,}$", sym):
-            continue
-        by_ev[cur_ev].append((pct, dso, sym))
+for (const line of text.split(/\r?\n/)) {
+  const m = line.match(eventRe);
+  if (m) {
+    const ev = m[1];
+    if (ev.includes("instruction")) curEv = "instructions";
+    else if (ev.includes("cycle")) curEv = "cycles";
+    else curEv = null;
+    continue;
+  }
+  if (curEv === null) continue;
+  const rm = line.match(rowRe);
+  if (rm) {
+    const pct = parseFloat(rm[1]);
+    const dso = rm[3];
+    const dom = rm[4];
+    const sym = rm[5].trim();
+    if (dom === "k" || dso === "[unknown]" || hexSymRe.test(sym)) continue;
+    byEv[curEv].push([pct, dso, sym]);
+  }
+}
 
-seen = set()
-ordered = []
-for ev in ("instructions", "cycles"):
-    for pct, dso, sym in sorted(by_ev[ev], key=lambda x: -x[0]):
-        if sym not in seen:
-            seen.add(sym)
-            ordered.append(sym)
-        if len(ordered) >= 20:
-            break
-    if len(ordered) >= 20:
-        break
+const seen = new Set();
+const ordered = [];
+for (const ev of ["instructions", "cycles"]) {
+  const sorted = byEv[ev].slice().sort((a, b) => b[0] - a[0]);
+  for (const [, , sym] of sorted) {
+    if (!seen.has(sym)) {
+      seen.add(sym);
+      ordered.push(sym);
+    }
+    if (ordered.length >= 20) break;
+  }
+  if (ordered.length >= 20) break;
+}
 
-with open(out_path, "w") as f:
-    for s in ordered:
-        f.write(s + "\n")
-PY
+fs.writeFileSync(outPath, ordered.map((s) => s + "\n").join(""), "utf8");
+NODE
 
         echo "[Pass 2/4] Annotating top-20 hotspots into $PERF_TOP20_ANNOTATE..." >&2
         : > "$PERF_TOP20_ANNOTATE"
@@ -513,539 +540,624 @@ fi
 SUMMARY_JSON="$OUT_DIR/summary.json"
 REPORT_MD="$OUT_DIR/report.md"
 
-python3 - \
+node - \
     "$OUT_DIR" "$WORK_DIR" "$SUMMARY_JSON" "$REPORT_MD" \
     "$ZEDC" "$ZEDC_VERSION" "$TARGET_ZED" "$CPU_MODEL" "$KERNEL_REL" \
     "$TIMESTAMP_UTC" "$CORE_PINNED" "$PIN_CORE" "$PERF_FREQ" \
     "$PERF_STAT_EVENTS" "$OBJ_IDENTICAL" "$PASS2_STATUS" "$PASS3_STATUS" "$PASS4_STATUS" \
     "$ENABLE_VALGRIND" "$ENABLE_DEBUG_MODE" \
-<<'PY'
-import json
-import os
-import re
-import sys
+<<'NODE'
+const fs = require("fs");
+const path = require("path");
 
-(
-    out_dir, work_dir, summary_json, report_md,
-    zedc, zedc_version, target_zed, cpu_model, kernel_rel,
-    timestamp_utc, core_pinned, pin_core, perf_freq,
-    perf_stat_events, obj_identical, pass2_status, pass3_status, pass4_status,
-    enable_valgrind, enable_debug_mode
-) = sys.argv[1:21]
+const [
+  outDir, workDir, summaryJson, reportMd,
+  zedc, zedcVersion, targetZed, cpuModel, kernelRel,
+  timestampUtc, corePinnedStr, pinCoreStr, perfFreqStr,
+  perfStatEvents, objIdenticalStr, pass2Status, pass3Status, pass4Status,
+  enableValgrindStr, enableDebugModeStr,
+] = process.argv.slice(2, 22);
 
-core_pinned = core_pinned == "1"
-pin_core = int(pin_core)
-perf_freq = int(perf_freq)
-obj_identical = obj_identical == "true"
-enable_valgrind = enable_valgrind == "1"
-enable_debug_mode = enable_debug_mode == "1"
+const corePinned = corePinnedStr === "1";
+const pinCore = parseInt(pinCoreStr, 10);
+const perfFreq = parseInt(perfFreqStr, 10);
+const objIdentical = objIdenticalStr === "true";
+const enableValgrind = enableValgrindStr === "1";
+const enableDebugMode = enableDebugModeStr === "1";
 
-
-def read_kv(path):
-    res = {}
-    if not os.path.isfile(path):
-        return res
-    with open(path, "r", errors="replace") as f:
-        for line in f:
-            line = line.rstrip("\n")
-            if "=" in line:
-                k, v = line.split("=", 1)
-                res[k.strip()] = v.strip()
-    return res
-
-
-def parse_perf_csv(path):
-    metrics = {}
-    if not path or not os.path.isfile(path):
-        return metrics
-    with open(path, "r", errors="replace") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            parts = line.split(",")
-            if len(parts) < 3:
-                continue
-            val_s = parts[0].strip()
-            ev_raw = parts[2].strip()
-            # Normalize event key (strip :u/:k suffix and cpu_core/.../ wrapper if hybrid)
-            ev = ev_raw
-            m_hyb = re.match(r"^[^/]+/([^/]+)/", ev)
-            if m_hyb:
-                ev = m_hyb.group(1)
-            ev = ev.split(":")[0]
-            try:
-                val = int(val_s)
-            except ValueError:
-                try:
-                    val = float(val_s)
-                except ValueError:
-                    val = None
-            pct_running = None
-            if len(parts) >= 5 and parts[4].strip():
-                try:
-                    pct_running = float(parts[4].strip())
-                except ValueError:
-                    pct_running = None
-            if val is not None:
-                metrics[ev] = {"count": val, "pct_running": pct_running, "raw_event": ev_raw}
-    return metrics
-
-
-def load_run_record(tag):
-    meta = read_kv(os.path.join(work_dir, f"{tag}.meta"))
-    if not meta:
-        return None
-    wall_ns = int(meta.get("wall_ns", "0") or "0")
-    perf = parse_perf_csv(meta.get("perf_csv", ""))
-
-    def ev_cnt(name):
-        entry = perf.get(name)
-        return entry["count"] if entry else None
-
-    insns = ev_cnt("instructions")
-    cycles = ev_cnt("cycles")
-    ipc = round(insns / cycles, 3) if (insns is not None and cycles and cycles > 0) else None
-    return {
-        "tag": tag,
-        "exit_code": int(meta.get("exit_code", "-1")),
-        "wall_ms": round(wall_ns / 1_000_000.0, 3),
-        "wall_ns": wall_ns,
-        "obj_bytes": int(meta.get("obj_bytes", "0") or "0"),
-        "obj_sha256": meta.get("obj_sha256", ""),
-        "instructions": insns,
-        "cycles": cycles,
-        "ipc": ipc,
-        "cache_misses": ev_cnt("cache-misses"),
-        "branch_misses": ev_cnt("branch-misses"),
-        "l1_icache_load_misses": ev_cnt("L1-icache-load-misses"),
-        "perf_raw": perf,
-    }
-
-
-def parse_perf_hotspots(path):
-    event_re = re.compile(r"^#\s*Samples:\s*(\d+\S*)\s+of event\s+'([^']+)'")
-    count_re = re.compile(r"^#\s*Event count \(approx\.\):\s*(\d+)")
-    row_re = re.compile(r"^\s*([0-9]+\.[0-9]+)%\s+(\S+)\s+(\S+)\s+\[([^\]]+)\]\s+(.+?)\s*$")
-
-    cur_ev = None
-    event_meta = {}
-    entries = {"instructions": [], "cycles": []}
-
-    if not os.path.isfile(path):
-        return event_meta, [], []
-
-    with open(path, "r", errors="replace") as f:
-        for line in f:
-            em = event_re.match(line)
-            if em:
-                samples_s, ev_name = em.group(1), em.group(2)
-                if "instruction" in ev_name:
-                    cur_ev = "instructions"
-                elif "cycle" in ev_name:
-                    cur_ev = "cycles"
-                else:
-                    cur_ev = None
-                if cur_ev:
-                    event_meta[cur_ev] = {"event": ev_name, "samples": samples_s, "approx_count": None}
-                continue
-            cm = count_re.match(line)
-            if cm and cur_ev and cur_ev in event_meta:
-                event_meta[cur_ev]["approx_count"] = int(cm.group(1))
-                continue
-            if cur_ev is None:
-                continue
-            rm = row_re.match(line)
-            if rm:
-                entries[cur_ev].append({
-                    "pct": float(rm.group(1)),
-                    "command": rm.group(2),
-                    "dso": rm.group(3),
-                    "domain": rm.group(4),
-                    "symbol": rm.group(5).strip(),
-                })
-
-    insns_map = {(e["dso"], e["symbol"]): e["pct"] for e in entries["instructions"]}
-    cycles_map = {(e["dso"], e["symbol"]): e["pct"] for e in entries["cycles"]}
-
-    top25_insns = []
-    for idx, e in enumerate(sorted(entries["instructions"], key=lambda x: -x["pct"])[:25], 1):
-        top25_insns.append({
-            "rank": idx,
-            "symbol": e["symbol"],
-            "dso": e["dso"],
-            "domain": e["domain"],
-            "pct_instructions": e["pct"],
-            "pct_cycles": cycles_map.get((e["dso"], e["symbol"])),
-        })
-
-    top25_cycles = []
-    for idx, e in enumerate(sorted(entries["cycles"], key=lambda x: -x["pct"])[:25], 1):
-        top25_cycles.append({
-            "rank": idx,
-            "symbol": e["symbol"],
-            "dso": e["dso"],
-            "domain": e["domain"],
-            "pct_cycles": e["pct"],
-            "pct_instructions": insns_map.get((e["dso"], e["symbol"])),
-        })
-
-    return event_meta, top25_insns, top25_cycles
-
-
-def parse_callgrind_annotate(path):
-    res = {"total_ir": None, "top_functions": []}
-    if not os.path.isfile(path):
-        return res
-    total_re = re.compile(r"^\s*([0-9,]+)\s+\(100\.0+%?\)\s+PROGRAM TOTALS")
-    fn_re = re.compile(r"^\s*([0-9,]+)\s+\(\s*([0-9.]+)%\)\s+(.+?)\s*$")
-    in_table = False
-    with open(path, "r", errors="replace") as f:
-        for line in f:
-            tm = total_re.match(line)
-            if tm:
-                res["total_ir"] = int(tm.group(1).replace(",", ""))
-                in_table = True
-                continue
-            if not in_table:
-                continue
-            if line.startswith("-- Auto-annotated") or line.startswith("------"):
-                if res["top_functions"]:
-                    break
-                continue
-            fm = fn_re.match(line)
-            if fm:
-                ir = int(fm.group(1).replace(",", ""))
-                pct = float(fm.group(2))
-                fn = fm.group(3).strip()
-                if fn != "PROGRAM TOTALS":
-                    res["top_functions"].append({"ir": ir, "pct": pct, "function": fn})
-                    if len(res["top_functions"]) >= 25:
-                        break
-    return res
-
-
-def parse_massif(massif_out_path, massif_txt_path):
-    res = {
-        "peak_snapshot": None,
-        "peak_heap_bytes": None,
-        "peak_heap_extra_bytes": None,
-        "peak_stacks_bytes": None,
-        "peak_total_bytes": None,
-        "top_peak_allocators": [],
-    }
-    if os.path.isfile(massif_out_path):
-        snaps = []
-        cur = {}
-        with open(massif_out_path, "r", errors="replace") as f:
-            for line in f:
-                line = line.strip()
-                if line.startswith("snapshot="):
-                    if cur:
-                        snaps.append(cur)
-                    cur = {"snapshot": int(line.split("=", 1)[1])}
-                elif "=" in line and cur:
-                    k, v = line.split("=", 1)
-                    if k in ("mem_heap_B", "mem_heap_extra_B", "mem_stacks_B"):
-                        try:
-                            cur[k] = int(v)
-                        except ValueError:
-                            pass
-                    elif k == "heap_tree":
-                        cur[k] = v
-            if cur:
-                snaps.append(cur)
-        best = None
-        for s in snaps:
-            tot = s.get("mem_heap_B", 0) + s.get("mem_heap_extra_B", 0) + s.get("mem_stacks_B", 0)
-            s["total"] = tot
-            if best is None or tot > best["total"]:
-                best = s
-        if best:
-            res["peak_snapshot"] = best.get("snapshot")
-            res["peak_heap_bytes"] = best.get("mem_heap_B", 0)
-            res["peak_heap_extra_bytes"] = best.get("mem_heap_extra_B", 0)
-            res["peak_stacks_bytes"] = best.get("mem_stacks_B", 0)
-            res["peak_total_bytes"] = best["total"]
-
-    if os.path.isfile(massif_txt_path):
-        # Extract top-level allocation callers from the exact peak snapshot tree
-        alloc_re = re.compile(r"^->([0-9.]+)%\s+\(([0-9,]+)B\)\s+(.+?)\s*$")
-        sub_alloc_re = re.compile(r"^\| ->([0-9.]+)%\s+\(([0-9,]+)B\)\s+(.+?)\s*$")
-        with open(massif_txt_path, "r", errors="replace") as f:
-            lines = f.readlines()
-        peak_snap = res.get("peak_snapshot")
-        peak_idx = -1
-        if peak_snap is not None:
-            snap_re = re.compile(rf"^\s*{peak_snap}\s+[0-9,]+\s+[0-9,]+")
-            for i, line in enumerate(lines):
-                if snap_re.match(line) and i + 1 < len(lines) and "heap allocation functions" in lines[i + 1]:
-                    peak_idx = i + 1
-                    break
-        if peak_idx >= 0:
-            scan = []
-            for line in lines[peak_idx + 1:]:
-                if line.startswith("-------"):
-                    break
-                scan.append(line)
-        else:
-            scan = lines
-        seen_alloc = set()
-        for line in scan:
-            am = alloc_re.match(line) or sub_alloc_re.match(line)
-            if am:
-                pct = float(am.group(1))
-                b = int(am.group(2).replace(",", ""))
-                site = am.group(3).strip()
-                if "below ms_print's threshold" in site or "below massif's threshold" in site:
-                    continue
-                key = (pct, b, site)
-                if key not in seen_alloc:
-                    seen_alloc.add(key)
-                    res["top_peak_allocators"].append({"pct": pct, "bytes": b, "site": site})
-                    if len(res["top_peak_allocators"]) >= 15:
-                        break
-    return res
-
-
-def safe_ratio(num, den):
-    if num is None or den is None or den == 0:
-        return None
-    return round(num / den, 3)
-
-
-def fmt_int(v):
-    return f"{v:,}" if isinstance(v, int) else "n/a"
-
-
-def fmt_float(v, suffix=""):
-    return f"{v:.3f}{suffix}" if isinstance(v, (int, float)) else "n/a"
-
-
-def fmt_pct(v):
-    return f"{v:.2f}%" if isinstance(v, (int, float)) else "n/a"
-
-
-cold = load_run_record("cold")
-warm_pop = load_run_record("warm_populate")
-warm = load_run_record("warm")
-
-speedup_wall_x = safe_ratio(cold["wall_ns"] if cold else None, warm["wall_ns"] if warm else None)
-speedup_insns_x = safe_ratio(cold["instructions"] if cold else None, warm["instructions"] if warm else None)
-speedup_cycles_x = safe_ratio(cold["cycles"] if cold else None, warm["cycles"] if warm else None)
-
-hotspots_path = os.path.join(out_dir, "perf_hotspots.txt")
-event_meta, top25_insns, top25_cycles = parse_perf_hotspots(hotspots_path)
-
-top20_syms = []
-top20_path = os.path.join(work_dir, "top20_syms.txt")
-if os.path.isfile(top20_path):
-    with open(top20_path, "r", errors="replace") as f:
-        top20_syms = [l.strip() for l in f if l.strip()]
-
-pass3_data = {"enabled": enable_valgrind, "status": pass3_status}
-if enable_valgrind:
-    vg_meta = read_kv(os.path.join(work_dir, "valgrind.meta"))
-    pass3_data.update({
-        "callgrind_wall_ms": round(int(vg_meta.get("callgrind_wall_ns", "0") or "0") / 1_000_000.0, 3),
-        "massif_wall_ms": round(int(vg_meta.get("massif_wall_ns", "0") or "0") / 1_000_000.0, 3),
-        "callgrind": parse_callgrind_annotate(os.path.join(out_dir, "callgrind_annotate.txt")),
-        "massif": parse_massif(os.path.join(out_dir, "massif.out"), os.path.join(out_dir, "massif_report.txt")),
-        "files": {
-            "callgrind_out": os.path.join(out_dir, "callgrind.out"),
-            "callgrind_annotate": os.path.join(out_dir, "callgrind_annotate.txt"),
-            "massif_out": os.path.join(out_dir, "massif.out"),
-            "massif_report": os.path.join(out_dir, "massif_report.txt"),
-        },
-    })
-
-pass4_data = {"enabled": enable_debug_mode, "status": pass4_status, "tiers": {}}
-if enable_debug_mode:
-    t_o3 = load_run_record("tier_o3")
-    t_o1 = load_run_record("tier_o1")
-    t_o0 = load_run_record("tier_o0")
-    pass4_data["tiers"] = {"O3": t_o3, "O1": t_o1, "O0": t_o0}
-    pass4_data["ratios_vs_o3"] = {
-        "O1_speedup_wall_x": safe_ratio(t_o3["wall_ns"] if t_o3 else None, t_o1["wall_ns"] if t_o1 else None),
-        "O0_speedup_wall_x": safe_ratio(t_o3["wall_ns"] if t_o3 else None, t_o0["wall_ns"] if t_o0 else None),
-        "O1_speedup_insns_x": safe_ratio(t_o3["instructions"] if t_o3 else None, t_o1["instructions"] if t_o1 else None),
-        "O0_speedup_insns_x": safe_ratio(t_o3["instructions"] if t_o3 else None, t_o0["instructions"] if t_o0 else None),
-    }
-
-summary = {
-    "schema_version": 1,
-    "tool": "profile_selfhost_compile.sh",
-    "timestamp_utc": timestamp_utc,
-    "host": {
-        "cpu_model": cpu_model,
-        "kernel": kernel_rel,
-        "core_pinned": core_pinned,
-        "pin_core": pin_core,
-        "perf_stat_events": perf_stat_events.split(",") if perf_stat_events else [],
-        "perf_freq_hz": perf_freq,
-    },
-    "target": {
-        "zedc": zedc,
-        "zedc_version": zedc_version,
-        "target_zed": target_zed,
-        "out_dir": out_dir,
-    },
-    "pass1_cache_perf": {
-        "cold": cold,
-        "warm_populate": warm_pop,
-        "warm": warm,
-        "obj_identical": obj_identical,
-        "speedup_wall_x": speedup_wall_x,
-        "speedup_insns_x": speedup_insns_x,
-        "speedup_cycles_x": speedup_cycles_x,
-    },
-    "pass2_perf_hotspots": {
-        "status": pass2_status,
-        "event_meta": event_meta,
-        "top25_by_instructions": top25_insns,
-        "top25_by_cycles": top25_cycles,
-        "top20_annotated_symbols": top20_syms,
-        "files": {
-            "perf_data": os.path.join(out_dir, "perf.data"),
-            "perf_hotspots": os.path.join(out_dir, "perf_hotspots.txt"),
-            "perf_top20_annotate": os.path.join(out_dir, "perf_top20_annotate.txt"),
-        },
-    },
-    "pass3_valgrind": pass3_data,
-    "pass4_debug_mode": pass4_data,
+function isFile(p) {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
 }
 
-with open(summary_json, "w") as f:
-    json.dump(summary, f, indent=2)
-    f.write("\n")
+function round3(x) {
+  return Number(x.toFixed(3));
+}
 
-# Build Markdown report
-md = []
-md.append("# Top-Down Self-Compilation Profile Report")
-md.append("")
-md.append(f"- **Timestamp (UTC):** `{timestamp_utc}`")
-md.append(f"- **Compiler (`ZEDC`):** `{zedc}` (`{zedc_version}`)")
-md.append(f"- **Target (`TARGET_ZED`):** `{target_zed}`")
-md.append(f"- **Host CPU:** `{cpu_model}` (Linux `{kernel_rel}`, Core-0 pinned: `{core_pinned}` core `{pin_core}`)")
-md.append(f"- **Output Directory:** `{out_dir}`")
-md.append("")
+function parseStrictNumber(s) {
+  if (/^[+-]?\d+$/.test(s)) return Number(s);
+  if (/^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(s)) {
+    const n = Number(s);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
 
-md.append("## Pass 1: Cold (`ZED_NO_CACHE=1`) vs Warm Incremental Cache + PMU")
-md.append("")
-md.append("| Mode | Wall (ms) | Instructions | Cycles | IPC | Cache Misses | Branch Misses | L1-icache Misses | `.o` Bytes |")
-md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
-for label, rec in (("Cold (`ZED_NO_CACHE=1`)", cold), ("Warm Populate", warm_pop), ("Warm Cache Hit", warm)):
-    if not rec:
-        continue
-    md.append(
-        f"| {label} | {fmt_float(rec['wall_ms'])} | {fmt_int(rec['instructions'])} | "
-        f"{fmt_int(rec['cycles'])} | {fmt_float(rec['ipc'])} | {fmt_int(rec['cache_misses'])} | "
-        f"{fmt_int(rec['branch_misses'])} | {fmt_int(rec['l1_icache_load_misses'])} | {fmt_int(rec['obj_bytes'])} |"
-    )
-md.append("")
-md.append(f"- **Byte-Exact Object Parity (Cold vs Warm):** `{'PASS' if obj_identical else 'DIFF'}`")
-md.append(f"- **Warm Cache Speedup:** Wall `{fmt_float(speedup_wall_x, 'x')}` | Instructions `{fmt_float(speedup_insns_x, 'x')}` | Cycles `{fmt_float(speedup_cycles_x, 'x')}`")
-md.append("")
+function readKv(filePath) {
+  const res = {};
+  if (!isFile(filePath)) return res;
+  const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+  for (const line of lines) {
+    const eq = line.indexOf("=");
+    if (eq !== -1) {
+      res[line.slice(0, eq).trim()] = line.slice(eq + 1).trim();
+    }
+  }
+  return res;
+}
 
-md.append("## Pass 2: Top-25 Hotspots (`perf record -e instructions:u,cycles:u -F " + str(perf_freq) + " -g --call-graph dwarf`)")
-md.append("")
-md.append(f"- **Status:** `{pass2_status}` (cutoff `>= 0.5%` per `perf report --stdio --no-children --percent-limit 0.5`)")
-if event_meta:
-    for k, v in event_meta.items():
-        md.append(f"- **Event `{v['event']}`:** `{v['samples']}` samples (approx count `{fmt_int(v['approx_count'])}`)")
-md.append("")
+function parsePerfCsv(filePath) {
+  const metrics = {};
+  if (!filePath || !isFile(filePath)) return metrics;
+  const hybRe = /^[^/]+\/([^/]+)\//;
+  const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+  for (const rawLine of lines) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const parts = line.split(",");
+    if (parts.length < 3) continue;
+    const valS = parts[0].trim();
+    const evRaw = parts[2].trim();
+    let ev = evRaw;
+    const mHyb = ev.match(hybRe);
+    if (mHyb) ev = mHyb[1];
+    ev = ev.split(":")[0];
+    const val = parseStrictNumber(valS);
+    let pctRunning = null;
+    if (parts.length >= 5 && parts[4].trim()) {
+      pctRunning = parseStrictNumber(parts[4].trim());
+    }
+    if (val !== null) {
+      metrics[ev] = { count: val, pct_running: pctRunning, raw_event: evRaw };
+    }
+  }
+  return metrics;
+}
 
-md.append("### Top-25 Functions Ranked by `% instructions`")
-md.append("")
-if top25_insns:
-    md.append("| Rank | `% instructions` | `% cycles` | DSO | Symbol |")
-    md.append("|---:|---:|---:|---|---|")
-    for r in top25_insns:
-        md.append(f"| {r['rank']} | {fmt_pct(r['pct_instructions'])} | {fmt_pct(r['pct_cycles'])} | `{r['dso']}` | `{r['symbol']}` |")
-else:
-    md.append("_No functions above 0.5% threshold recorded for `instructions:u`._")
-md.append("")
+function loadRunRecord(tag) {
+  const meta = readKv(path.join(workDir, `${tag}.meta`));
+  if (Object.keys(meta).length === 0) return null;
+  const wallNs = parseInt(meta.wall_ns || "0", 10);
+  const perf = parsePerfCsv(meta.perf_csv || "");
 
-md.append("### Top-25 Functions Ranked by `% cycles`")
-md.append("")
-if top25_cycles:
-    md.append("| Rank | `% cycles` | `% instructions` | DSO | Symbol |")
-    md.append("|---:|---:|---:|---|---|")
-    for r in top25_cycles:
-        md.append(f"| {r['rank']} | {fmt_pct(r['pct_cycles'])} | {fmt_pct(r['pct_instructions'])} | `{r['dso']}` | `{r['symbol']}` |")
-else:
-    md.append("_No functions above 0.5% threshold recorded for `cycles:u`._")
-md.append("")
+  const evCnt = (name) => (perf[name] ? perf[name].count : null);
+  const insns = evCnt("instructions");
+  const cycles = evCnt("cycles");
+  const ipc = insns !== null && cycles && cycles > 0 ? round3(insns / cycles) : null;
+  return {
+    tag,
+    exit_code: parseInt(meta.exit_code !== undefined ? meta.exit_code : "-1", 10),
+    wall_ms: round3(wallNs / 1000000.0),
+    wall_ns: wallNs,
+    obj_bytes: parseInt(meta.obj_bytes || "0", 10),
+    obj_sha256: meta.obj_sha256 || "",
+    instructions: insns,
+    cycles,
+    ipc,
+    cache_misses: evCnt("cache-misses"),
+    branch_misses: evCnt("branch-misses"),
+    l1_icache_load_misses: evCnt("L1-icache-load-misses"),
+    perf_raw: perf,
+  };
+}
 
-if enable_valgrind:
-    md.append("## Pass 3: Valgrind Callgrind + Massif Allocation Hotspots")
-    md.append("")
-    md.append(f"- **Status:** `{pass3_status}`")
-    cg = pass3_data.get("callgrind", {})
-    ms = pass3_data.get("massif", {})
-    md.append(f"- **Callgrind Total Ir:** `{fmt_int(cg.get('total_ir'))}` (wall `{fmt_float(pass3_data.get('callgrind_wall_ms'), ' ms')}`)")
-    md.append(
-        f"- **Massif Peak Memory:** Total `{fmt_int(ms.get('peak_total_bytes'))} B` "
-        f"(Heap `{fmt_int(ms.get('peak_heap_bytes'))} B`, Extra `{fmt_int(ms.get('peak_heap_extra_bytes'))} B`, "
-        f"Stack `{fmt_int(ms.get('peak_stacks_bytes'))} B`, snapshot `#{ms.get('peak_snapshot')}`)"
-    )
-    md.append("")
-    if cg.get("top_functions"):
-        md.append("### Callgrind Top Functions (Ir)")
-        md.append("")
-        md.append("| Rank | `% Ir` | Ir Count | Function |")
-        md.append("|---:|---:|---:|---|")
-        for idx, fn in enumerate(cg["top_functions"][:15], 1):
-            md.append(f"| {idx} | {fmt_pct(fn['pct'])} | {fmt_int(fn['ir'])} | `{fn['function']}` |")
-        md.append("")
-    if ms.get("top_peak_allocators"):
-        md.append("### Massif Peak Heap Allocation Callers")
-        md.append("")
-        md.append("| `% Peak` | Bytes | Allocation Site |")
-        md.append("|---:|---:|---|")
-        for al in ms["top_peak_allocators"][:15]:
-            md.append(f"| {fmt_pct(al['pct'])} | {fmt_int(al['bytes'])} | `{al['site']}` |")
-        md.append("")
+function parsePerfHotspots(filePath) {
+  const eventRe = /^#\s*Samples:\s*(\d+\S*)\s+of event\s+'([^']+)'/;
+  const countRe = /^#\s*Event count \(approx\.\):\s*(\d+)/;
+  const rowRe = /^\s*([0-9]+\.[0-9]+)%\s+(\S+)\s+(\S+)\s+\[([^\]]+)\]\s+(.+?)\s*$/;
 
-if enable_debug_mode:
-    md.append("## Pass 4: Optimization Tiers (`-O3` vs `-O1` vs `-O0`)")
-    md.append("")
-    md.append(f"- **Status:** `{pass4_status}`")
-    md.append("")
-    md.append("| Tier | `ZED_OPT_LEVEL` | Wall (ms) | Instructions | Cycles | IPC | Cache Misses | Branch Misses | L1-icache Misses | `.o` Bytes |")
-    md.append("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|")
-    for label, lvl, key in (("-O3 (default)", "3", "O3"), ("-O1 (dev-fast)", "1", "O1"), ("-O0 (unopt)", "0", "O0")):
-        rec = pass4_data["tiers"].get(key)
-        if not rec:
-            continue
-        md.append(
-            f"| {label} | `{lvl}` | {fmt_float(rec['wall_ms'])} | {fmt_int(rec['instructions'])} | "
-            f"{fmt_int(rec['cycles'])} | {fmt_float(rec['ipc'])} | {fmt_int(rec['cache_misses'])} | "
-            f"{fmt_int(rec['branch_misses'])} | {fmt_int(rec['l1_icache_load_misses'])} | {fmt_int(rec['obj_bytes'])} |"
-        )
-    ratios = pass4_data.get("ratios_vs_o3", {})
-    md.append("")
-    md.append(
-        f"- **Tier Speedups vs `-O3`:** "
-        f"`-O1` wall `{fmt_float(ratios.get('O1_speedup_wall_x'), 'x')}` / insns `{fmt_float(ratios.get('O1_speedup_insns_x'), 'x')}` | "
-        f"`-O0` wall `{fmt_float(ratios.get('O0_speedup_wall_x'), 'x')}` / insns `{fmt_float(ratios.get('O0_speedup_insns_x'), 'x')}`"
-    )
-    md.append("")
+  let curEv = null;
+  const eventMeta = {};
+  const entries = { instructions: [], cycles: [] };
 
-md.append("## Artifacts")
-md.append("")
-md.append(f"- JSON summary: `{summary_json}`")
-md.append(f"- Markdown report: `{report_md}`")
-md.append(f"- Perf data: `{os.path.join(out_dir, 'perf.data')}`")
-md.append(f"- Perf hotspots: `{os.path.join(out_dir, 'perf_hotspots.txt')}`")
-md.append(f"- Perf top-20 annotate: `{os.path.join(out_dir, 'perf_top20_annotate.txt')}`")
-if enable_valgrind:
-    md.append(f"- Valgrind callgrind: `{os.path.join(out_dir, 'callgrind.out')}` -> `{os.path.join(out_dir, 'callgrind_annotate.txt')}`")
-    md.append(f"- Valgrind massif: `{os.path.join(out_dir, 'massif.out')}` -> `{os.path.join(out_dir, 'massif_report.txt')}`")
-md.append("")
+  if (!isFile(filePath)) return [eventMeta, [], []];
 
-with open(report_md, "w") as f:
-    f.write("\n".join(md))
+  const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+  for (const line of lines) {
+    const em = line.match(eventRe);
+    if (em) {
+      const [, samplesS, evName] = em;
+      if (evName.includes("instruction")) curEv = "instructions";
+      else if (evName.includes("cycle")) curEv = "cycles";
+      else curEv = null;
+      if (curEv) {
+        eventMeta[curEv] = { event: evName, samples: samplesS, approx_count: null };
+      }
+      continue;
+    }
+    const cm = line.match(countRe);
+    if (cm && curEv && eventMeta[curEv]) {
+      eventMeta[curEv].approx_count = parseInt(cm[1], 10);
+      continue;
+    }
+    if (curEv === null) continue;
+    const rm = line.match(rowRe);
+    if (rm) {
+      entries[curEv].push({
+        pct: parseFloat(rm[1]),
+        command: rm[2],
+        dso: rm[3],
+        domain: rm[4],
+        symbol: rm[5].trim(),
+      });
+    }
+  }
 
-print(f"[profile_selfhost_compile] Wrote {summary_json} and {report_md}", file=sys.stderr)
-PY
+  const insnsMap = new Map();
+  for (const e of entries.instructions) {
+    insnsMap.set(`${e.dso}\0${e.symbol}`, e.pct);
+  }
+  const cyclesMap = new Map();
+  for (const e of entries.cycles) {
+    cyclesMap.set(`${e.dso}\0${e.symbol}`, e.pct);
+  }
+
+  const top25Insns = entries.instructions
+    .slice()
+    .sort((a, b) => b.pct - a.pct)
+    .slice(0, 25)
+    .map((e, i) => ({
+      rank: i + 1,
+      symbol: e.symbol,
+      dso: e.dso,
+      domain: e.domain,
+      pct_instructions: e.pct,
+      pct_cycles: cyclesMap.has(`${e.dso}\0${e.symbol}`)
+        ? cyclesMap.get(`${e.dso}\0${e.symbol}`)
+        : null,
+    }));
+
+  const top25Cycles = entries.cycles
+    .slice()
+    .sort((a, b) => b.pct - a.pct)
+    .slice(0, 25)
+    .map((e, i) => ({
+      rank: i + 1,
+      symbol: e.symbol,
+      dso: e.dso,
+      domain: e.domain,
+      pct_cycles: e.pct,
+      pct_instructions: insnsMap.has(`${e.dso}\0${e.symbol}`)
+        ? insnsMap.get(`${e.dso}\0${e.symbol}`)
+        : null,
+    }));
+
+  return [eventMeta, top25Insns, top25Cycles];
+}
+
+function parseCallgrindAnnotate(filePath) {
+  const res = { total_ir: null, top_functions: [] };
+  if (!isFile(filePath)) return res;
+  const totalRe = /^\s*([0-9,]+)\s+\(100\.0+%?\)\s+PROGRAM TOTALS/;
+  const fnRe = /^\s*([0-9,]+)\s+\(\s*([0-9.]+)%\)\s+(.+?)\s*$/;
+  let inTable = false;
+  const lines = fs.readFileSync(filePath, "utf8").split(/\r?\n/);
+  for (const line of lines) {
+    const tm = line.match(totalRe);
+    if (tm) {
+      res.total_ir = parseInt(tm[1].replaceAll(",", ""), 10);
+      inTable = true;
+      continue;
+    }
+    if (!inTable) continue;
+    if (line.startsWith("-- Auto-annotated") || line.startsWith("------")) {
+      if (res.top_functions.length > 0) break;
+      continue;
+    }
+    const fm = line.match(fnRe);
+    if (fm) {
+      const ir = parseInt(fm[1].replaceAll(",", ""), 10);
+      const pct = parseFloat(fm[2]);
+      const fn = fm[3].trim();
+      if (fn !== "PROGRAM TOTALS") {
+        res.top_functions.push({ ir, pct, function: fn });
+        if (res.top_functions.length >= 25) break;
+      }
+    }
+  }
+  return res;
+}
+
+function parseMassif(massifOutPath, massifTxtPath) {
+  const res = {
+    peak_snapshot: null,
+    peak_heap_bytes: null,
+    peak_heap_extra_bytes: null,
+    peak_stacks_bytes: null,
+    peak_total_bytes: null,
+    top_peak_allocators: [],
+  };
+  if (isFile(massifOutPath)) {
+    const snaps = [];
+    let cur = null;
+    for (const rawLine of fs.readFileSync(massifOutPath, "utf8").split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (line.startsWith("snapshot=")) {
+        if (cur) snaps.push(cur);
+        cur = { snapshot: parseInt(line.slice("snapshot=".length), 10) };
+      } else if (line.includes("=") && cur) {
+        const eq = line.indexOf("=");
+        const k = line.slice(0, eq);
+        const v = line.slice(eq + 1);
+        if (k === "mem_heap_B" || k === "mem_heap_extra_B" || k === "mem_stacks_B") {
+          const parsedInt = parseStrictNumber(v);
+          if (parsedInt !== null && Number.isInteger(parsedInt)) cur[k] = parsedInt;
+        } else if (k === "heap_tree") {
+          cur[k] = v;
+        }
+      }
+    }
+    if (cur) snaps.push(cur);
+    let best = null;
+    for (const s of snaps) {
+      const tot = (s.mem_heap_B || 0) + (s.mem_heap_extra_B || 0) + (s.mem_stacks_B || 0);
+      s.total = tot;
+      if (best === null || tot > best.total) best = s;
+    }
+    if (best) {
+      res.peak_snapshot = best.snapshot !== undefined ? best.snapshot : null;
+      res.peak_heap_bytes = best.mem_heap_B || 0;
+      res.peak_heap_extra_bytes = best.mem_heap_extra_B || 0;
+      res.peak_stacks_bytes = best.mem_stacks_B || 0;
+      res.peak_total_bytes = best.total;
+    }
+  }
+
+  if (isFile(massifTxtPath)) {
+    const allocRe = /^->([0-9.]+)%\s+\(([0-9,]+)B\)\s+(.+?)\s*$/;
+    const subAllocRe = /^\| ->([0-9.]+)%\s+\(([0-9,]+)B\)\s+(.+?)\s*$/;
+    const lines = fs.readFileSync(massifTxtPath, "utf8").split(/\r?\n/);
+    const peakSnap = res.peak_snapshot;
+    let peakIdx = -1;
+    if (peakSnap !== null) {
+      const snapRe = new RegExp(`^\\s*${peakSnap}\\s+[0-9,]+\\s+[0-9,]+`);
+      for (let i = 0; i < lines.length; i++) {
+        if (
+          snapRe.test(lines[i]) &&
+          i + 1 < lines.length &&
+          lines[i + 1].includes("heap allocation functions")
+        ) {
+          peakIdx = i + 1;
+          break;
+        }
+      }
+    }
+    let scan;
+    if (peakIdx >= 0) {
+      scan = [];
+      for (let i = peakIdx + 1; i < lines.length; i++) {
+        if (lines[i].startsWith("-------")) break;
+        scan.push(lines[i]);
+      }
+    } else {
+      scan = lines;
+    }
+    const seenAlloc = new Set();
+    for (const line of scan) {
+      const am = line.match(allocRe) || line.match(subAllocRe);
+      if (am) {
+        const pct = parseFloat(am[1]);
+        const b = parseInt(am[2].replaceAll(",", ""), 10);
+        const site = am[3].trim();
+        if (
+          site.includes("below ms_print's threshold") ||
+          site.includes("below massif's threshold")
+        ) {
+          continue;
+        }
+        const key = `${pct}\0${b}\0${site}`;
+        if (!seenAlloc.has(key)) {
+          seenAlloc.add(key);
+          res.top_peak_allocators.push({ pct, bytes: b, site });
+          if (res.top_peak_allocators.length >= 15) break;
+        }
+      }
+    }
+  }
+  return res;
+}
+
+function safeRatio(num, den) {
+  if (num === null || num === undefined || den === null || den === undefined || den === 0) {
+    return null;
+  }
+  return round3(num / den);
+}
+
+function fmtInt(v) {
+  if (typeof v !== "number" || !Number.isInteger(v)) return "n/a";
+  return v.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ",");
+}
+
+function fmtFloat(v, suffix = "") {
+  if (typeof v !== "number" || Number.isNaN(v)) return "n/a";
+  return v.toFixed(3) + suffix;
+}
+
+function fmtPct(v) {
+  if (typeof v !== "number" || Number.isNaN(v)) return "n/a";
+  return v.toFixed(2) + "%";
+}
+
+const cold = loadRunRecord("cold");
+const warmPop = loadRunRecord("warm_populate");
+const warm = loadRunRecord("warm");
+
+const speedupWallX = safeRatio(cold ? cold.wall_ns : null, warm ? warm.wall_ns : null);
+const speedupInsnsX = safeRatio(cold ? cold.instructions : null, warm ? warm.instructions : null);
+const speedupCyclesX = safeRatio(cold ? cold.cycles : null, warm ? warm.cycles : null);
+
+const hotspotsPath = path.join(outDir, "perf_hotspots.txt");
+const [eventMeta, top25Insns, top25Cycles] = parsePerfHotspots(hotspotsPath);
+
+let top20Syms = [];
+const top20Path = path.join(workDir, "top20_syms.txt");
+if (isFile(top20Path)) {
+  top20Syms = fs
+    .readFileSync(top20Path, "utf8")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+}
+
+const pass3Data = { enabled: enableValgrind, status: pass3Status };
+if (enableValgrind) {
+  const vgMeta = readKv(path.join(workDir, "valgrind.meta"));
+  Object.assign(pass3Data, {
+    callgrind_wall_ms: round3(parseInt(vgMeta.callgrind_wall_ns || "0", 10) / 1000000.0),
+    massif_wall_ms: round3(parseInt(vgMeta.massif_wall_ns || "0", 10) / 1000000.0),
+    callgrind: parseCallgrindAnnotate(path.join(outDir, "callgrind_annotate.txt")),
+    massif: parseMassif(path.join(outDir, "massif.out"), path.join(outDir, "massif_report.txt")),
+    files: {
+      callgrind_out: path.join(outDir, "callgrind.out"),
+      callgrind_annotate: path.join(outDir, "callgrind_annotate.txt"),
+      massif_out: path.join(outDir, "massif.out"),
+      massif_report: path.join(outDir, "massif_report.txt"),
+    },
+  });
+}
+
+const pass4Data = { enabled: enableDebugMode, status: pass4Status, tiers: {} };
+if (enableDebugMode) {
+  const tO3 = loadRunRecord("tier_o3");
+  const tO1 = loadRunRecord("tier_o1");
+  const tO0 = loadRunRecord("tier_o0");
+  pass4Data.tiers = { O3: tO3, O1: tO1, O0: tO0 };
+  pass4Data.ratios_vs_o3 = {
+    O1_speedup_wall_x: safeRatio(tO3 ? tO3.wall_ns : null, tO1 ? tO1.wall_ns : null),
+    O0_speedup_wall_x: safeRatio(tO3 ? tO3.wall_ns : null, tO0 ? tO0.wall_ns : null),
+    O1_speedup_insns_x: safeRatio(tO3 ? tO3.instructions : null, tO1 ? tO1.instructions : null),
+    O0_speedup_insns_x: safeRatio(tO3 ? tO3.instructions : null, tO0 ? tO0.instructions : null),
+  };
+}
+
+const summary = {
+  schema_version: 1,
+  tool: "profile_selfhost_compile.sh",
+  timestamp_utc: timestampUtc,
+  host: {
+    cpu_model: cpuModel,
+    kernel: kernelRel,
+    core_pinned: corePinned,
+    pin_core: pinCore,
+    perf_stat_events: perfStatEvents ? perfStatEvents.split(",") : [],
+    perf_freq_hz: perfFreq,
+  },
+  target: {
+    zedc,
+    zedc_version: zedcVersion,
+    target_zed: targetZed,
+    out_dir: outDir,
+  },
+  pass1_cache_perf: {
+    cold,
+    warm_populate: warmPop,
+    warm,
+    obj_identical: objIdentical,
+    speedup_wall_x: speedupWallX,
+    speedup_insns_x: speedupInsnsX,
+    speedup_cycles_x: speedupCyclesX,
+  },
+  pass2_perf_hotspots: {
+    status: pass2Status,
+    event_meta: eventMeta,
+    top25_by_instructions: top25Insns,
+    top25_by_cycles: top25Cycles,
+    top20_annotated_symbols: top20Syms,
+    files: {
+      perf_data: path.join(outDir, "perf.data"),
+      perf_hotspots: path.join(outDir, "perf_hotspots.txt"),
+      perf_top20_annotate: path.join(outDir, "perf_top20_annotate.txt"),
+    },
+  },
+  pass3_valgrind: pass3Data,
+  pass4_debug_mode: pass4Data,
+};
+
+fs.writeFileSync(summaryJson, JSON.stringify(summary, null, 2) + "\n", "utf8");
+
+// Build Markdown report
+const md = [];
+md.push("# Top-Down Self-Compilation Profile Report");
+md.push("");
+md.push(`- **Timestamp (UTC):** \`${timestampUtc}\``);
+md.push(`- **Compiler (\`ZEDC\`):** \`${zedc}\` (\`${zedcVersion}\`)`);
+md.push(`- **Target (\`TARGET_ZED\`):** \`${targetZed}\``);
+md.push(`- **Host CPU:** \`${cpuModel}\` (Linux \`${kernelRel}\`, Core-0 pinned: \`${corePinned}\` core \`${pinCore}\`)`);
+md.push(`- **Output Directory:** \`${outDir}\``);
+md.push("");
+
+md.push("## Pass 1: Cold (`ZED_NO_CACHE=1`) vs Warm Incremental Cache + PMU");
+md.push("");
+md.push("| Mode | Wall (ms) | Instructions | Cycles | IPC | Cache Misses | Branch Misses | L1-icache Misses | `.o` Bytes |");
+md.push("|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+for (const [label, rec] of [
+  ["Cold (`ZED_NO_CACHE=1`)", cold],
+  ["Warm Populate", warmPop],
+  ["Warm Cache Hit", warm],
+]) {
+  if (!rec) continue;
+  md.push(
+    `| ${label} | ${fmtFloat(rec.wall_ms)} | ${fmtInt(rec.instructions)} | ` +
+      `${fmtInt(rec.cycles)} | ${fmtFloat(rec.ipc)} | ${fmtInt(rec.cache_misses)} | ` +
+      `${fmtInt(rec.branch_misses)} | ${fmtInt(rec.l1_icache_load_misses)} | ${fmtInt(rec.obj_bytes)} |`
+  );
+}
+md.push("");
+md.push(`- **Byte-Exact Object Parity (Cold vs Warm):** \`${objIdentical ? "PASS" : "DIFF"}\``);
+md.push(
+  `- **Warm Cache Speedup:** Wall \`${fmtFloat(speedupWallX, "x")}\` | Instructions \`${fmtFloat(
+    speedupInsnsX,
+    "x"
+  )}\` | Cycles \`${fmtFloat(speedupCyclesX, "x")}\``
+);
+md.push("");
+
+md.push(
+  `## Pass 2: Top-25 Hotspots (\`perf record -e instructions:u,cycles:u -F ${perfFreq} -g --call-graph dwarf\`)`
+);
+md.push("");
+md.push(`- **Status:** \`${pass2Status}\` (cutoff \`>= 0.5%\` per \`perf report --stdio --no-children --percent-limit 0.5\`)`);
+for (const v of Object.values(eventMeta)) {
+  md.push(`- **Event \`${v.event}\`:** \`${v.samples}\` samples (approx count \`${fmtInt(v.approx_count)}\`)`);
+}
+md.push("");
+
+md.push("### Top-25 Functions Ranked by `% instructions`");
+md.push("");
+if (top25Insns.length > 0) {
+  md.push("| Rank | `% instructions` | `% cycles` | DSO | Symbol |");
+  md.push("|---:|---:|---:|---|---|");
+  for (const r of top25Insns) {
+    md.push(
+      `| ${r.rank} | ${fmtPct(r.pct_instructions)} | ${fmtPct(r.pct_cycles)} | \`${r.dso}\` | \`${r.symbol}\` |`
+    );
+  }
+} else {
+  md.push("_No functions above 0.5% threshold recorded for `instructions:u`._");
+}
+md.push("");
+
+md.push("### Top-25 Functions Ranked by `% cycles`");
+md.push("");
+if (top25Cycles.length > 0) {
+  md.push("| Rank | `% cycles` | `% instructions` | DSO | Symbol |");
+  md.push("|---:|---:|---:|---|---|");
+  for (const r of top25Cycles) {
+    md.push(
+      `| ${r.rank} | ${fmtPct(r.pct_cycles)} | ${fmtPct(r.pct_instructions)} | \`${r.dso}\` | \`${r.symbol}\` |`
+    );
+  }
+} else {
+  md.push("_No functions above 0.5% threshold recorded for `cycles:u`._");
+}
+md.push("");
+
+if (enableValgrind) {
+  md.push("## Pass 3: Valgrind Callgrind + Massif Allocation Hotspots");
+  md.push("");
+  md.push(`- **Status:** \`${pass3Status}\``);
+  const cg = pass3Data.callgrind || {};
+  const ms = pass3Data.massif || {};
+  md.push(
+    `- **Callgrind Total Ir:** \`${fmtInt(cg.total_ir)}\` (wall \`${fmtFloat(
+      pass3Data.callgrind_wall_ms,
+      " ms"
+    )}\`)`
+  );
+  md.push(
+    `- **Massif Peak Memory:** Total \`${fmtInt(ms.peak_total_bytes)} B\` ` +
+      `(Heap \`${fmtInt(ms.peak_heap_bytes)} B\`, Extra \`${fmtInt(ms.peak_heap_extra_bytes)} B\`, ` +
+      `Stack \`${fmtInt(ms.peak_stacks_bytes)} B\`, snapshot \`#${
+        ms.peak_snapshot !== null && ms.peak_snapshot !== undefined ? ms.peak_snapshot : "n/a"
+      }\`)`
+  );
+  md.push("");
+  if (cg.top_functions && cg.top_functions.length > 0) {
+    md.push("### Callgrind Top Functions (Ir)");
+    md.push("");
+    md.push("| Rank | `% Ir` | Ir Count | Function |");
+    md.push("|---:|---:|---:|---|");
+    cg.top_functions.slice(0, 15).forEach((fn, idx) => {
+      md.push(`| ${idx + 1} | ${fmtPct(fn.pct)} | ${fmtInt(fn.ir)} | \`${fn.function}\` |`);
+    });
+    md.push("");
+  }
+  if (ms.top_peak_allocators && ms.top_peak_allocators.length > 0) {
+    md.push("### Massif Peak Heap Allocation Callers");
+    md.push("");
+    md.push("| `% Peak` | Bytes | Allocation Site |");
+    md.push("|---:|---:|---|");
+    for (const al of ms.top_peak_allocators.slice(0, 15)) {
+      md.push(`| ${fmtPct(al.pct)} | ${fmtInt(al.bytes)} | \`${al.site}\` |`);
+    }
+    md.push("");
+  }
+}
+
+if (enableDebugMode) {
+  md.push("## Pass 4: Optimization Tiers (`-O3` vs `-O1` vs `-O0`)");
+  md.push("");
+  md.push(`- **Status:** \`${pass4Status}\``);
+  md.push("");
+  md.push("| Tier | `ZED_OPT_LEVEL` | Wall (ms) | Instructions | Cycles | IPC | Cache Misses | Branch Misses | L1-icache Misses | `.o` Bytes |");
+  md.push("|---|---|---:|---:|---:|---:|---:|---:|---:|---:|");
+  for (const [label, lvl, key] of [
+    ["-O3 (default)", "3", "O3"],
+    ["-O1 (dev-fast)", "1", "O1"],
+    ["-O0 (unopt)", "0", "O0"],
+  ]) {
+    const rec = pass4Data.tiers[key];
+    if (!rec) continue;
+    md.push(
+      `| ${label} | \`${lvl}\` | ${fmtFloat(rec.wall_ms)} | ${fmtInt(rec.instructions)} | ` +
+        `${fmtInt(rec.cycles)} | ${fmtFloat(rec.ipc)} | ${fmtInt(rec.cache_misses)} | ` +
+        `${fmtInt(rec.branch_misses)} | ${fmtInt(rec.l1_icache_load_misses)} | ${fmtInt(rec.obj_bytes)} |`
+    );
+  }
+  const ratios = pass4Data.ratios_vs_o3 || {};
+  md.push("");
+  md.push(
+    `- **Tier Speedups vs \`-O3\`:** ` +
+      `\`-O1\` wall \`${fmtFloat(ratios.O1_speedup_wall_x, "x")}\` / insns \`${fmtFloat(
+        ratios.O1_speedup_insns_x,
+        "x"
+      )}\` | ` +
+      `\`-O0\` wall \`${fmtFloat(ratios.O0_speedup_wall_x, "x")}\` / insns \`${fmtFloat(
+        ratios.O0_speedup_insns_x,
+        "x"
+      )}\``
+  );
+  md.push("");
+}
+
+md.push("## Artifacts");
+md.push("");
+md.push(`- JSON summary: \`${summaryJson}\``);
+md.push(`- Markdown report: \`${reportMd}\``);
+md.push(`- Perf data: \`${path.join(outDir, "perf.data")}\``);
+md.push(`- Perf hotspots: \`${path.join(outDir, "perf_hotspots.txt")}\``);
+md.push(`- Perf top-20 annotate: \`${path.join(outDir, "perf_top20_annotate.txt")}\``);
+if (enableValgrind) {
+  md.push(`- Valgrind callgrind: \`${path.join(outDir, "callgrind.out")}\` -> \`${path.join(outDir, "callgrind_annotate.txt")}\``);
+  md.push(`- Valgrind massif: \`${path.join(outDir, "massif.out")}\` -> \`${path.join(outDir, "massif_report.txt")}\``);
+}
+md.push("");
+
+fs.writeFileSync(reportMd, md.join("\n"), "utf8");
+
+console.error(`[profile_selfhost_compile] Wrote ${summaryJson} and ${reportMd}`);
+NODE

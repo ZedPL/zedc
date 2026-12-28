@@ -670,178 +670,251 @@ emit_pure_zed_manifest_prims_elf64() {
   local target_slug="$9"
   local os_default_slug="${10}"
 
-  command -v python3 >/dev/null 2>&1 || die "python3 required to materialize pure-Zed manifest ELF64 object"
-  python3 - "$out_obj" "$stem" "$kind" "$isa_id" "$os_id" "$os_policy" "$pair_mask" "$caps" \
-    "$target_slug" "$os_default_slug" <<'PY'
-import struct, sys
+  command -v node >/dev/null 2>&1 || die "node required to materialize pure-Zed manifest ELF64 object"
+  node - "$out_obj" "$stem" "$kind" "$isa_id" "$os_id" "$os_policy" "$pair_mask" "$caps" \
+    "$target_slug" "$os_default_slug" <<'NODE'
+const fs = require("fs");
 
-out_path = sys.argv[1]
-stem = sys.argv[2]
-kind = int(sys.argv[3])
-isa_id = int(sys.argv[4])
-os_id = int(sys.argv[5])
-os_policy = int(sys.argv[6])
-pair_mask = int(sys.argv[7])
-caps = int(sys.argv[8])
-target_slug = sys.argv[9]
-os_default_slug = sys.argv[10]
+const [
+  outPath,
+  stem,
+  kindArg,
+  isaIdArg,
+  osIdArg,
+  osPolicyArg,
+  pairMaskArg,
+  capsArg,
+  targetSlug,
+  osDefaultSlug,
+] = process.argv.slice(2);
 
-def pad(s, n):
-    b = s.encode("ascii")
-    assert len(b) < n, f"string too long for field ({n}): {s!r}"
-    return b + b"\x00" * (n - len(b))
+const kind = Number(kindArg);
+const isaId = Number(isaIdArg);
+const osId = Number(osIdArg);
+const osPolicy = Number(osPolicyArg);
+const pairMask = BigInt(pairMaskArg);
+const caps = BigInt(capsArg);
 
-rodata = struct.pack(
-    "<8sHHHHHHIIIQQQQ32s16s16s",
-    b"ZABI\x00\x01\x00\x00",
-    1,
-    0,
-    kind,
-    isa_id,
-    os_id,
-    1,
-    os_policy,
-    128,
-    13,
-    0x5A45445052433031,
-    pair_mask,
-    caps,
-    0,
-    pad(stem, 32),
-    pad(target_slug, 16),
-    pad(os_default_slug, 16),
-)
-assert len(rodata) == 128
+function encodeAscii(s) {
+  for (let i = 0; i < s.length; i += 1) {
+    if (s.charCodeAt(i) > 0x7f) {
+      throw new Error(`non-ASCII character in field: ${JSON.stringify(s)}`);
+    }
+  }
+  return Buffer.from(s, "ascii");
+}
 
-TEXT_FNS = (
-    ("__zabi_ld64", bytes([72, 139, 7, 195])),
-    ("__zabi_ld8", bytes([15, 182, 7, 195])),
-    ("__zabi_st64", bytes([72, 137, 55, 49, 192, 195])),
-    ("__zabi_st8", bytes([64, 136, 55, 49, 192, 195])),
-    ("__zabi_call0", bytes([255, 231])),
-    ("__zabi_call2", bytes([72, 137, 248, 72, 137, 247, 72, 137, 214, 255, 224])),
-    ("__zabi_manifest_ptr", bytes([72, 141, 5, 0, 0, 0, 0, 195])),
-    ("__zabi_state_ptr", bytes([72, 141, 5, 0, 0, 0, 0, 195])),
-    ("s1_int_drop", bytes([195])),
-    ("s1_int_dup", bytes([72, 137, 248, 195])),
-    ("s1_int_add_slow", bytes([72, 141, 4, 55, 195])),
-    ("s1_int_sub_slow", bytes([72, 137, 248, 72, 41, 240, 195])),
-    ("s1_int_mul_slow", bytes([72, 137, 248, 72, 15, 175, 198, 195])),
-    ("s1_int_div_slow", bytes([72, 137, 248, 72, 153, 72, 247, 254, 195])),
-    ("s1_int_mod_slow", bytes([72, 137, 248, 72, 153, 72, 247, 254, 72, 137, 208, 195])),
-    ("s1_int_cmp_slow", bytes([49, 192, 195])),
-    ("s1_int_bitand", bytes([72, 137, 248, 72, 33, 240, 195])),
-    ("s1_int_shl", bytes([72, 137, 248, 72, 137, 241, 72, 211, 224, 195])),
-    ("s1_int_shr", bytes([72, 137, 248, 72, 137, 241, 72, 211, 248, 195])),
-)
+function pad(s, n) {
+  const b = encodeAscii(s);
+  if (!(b.length < n)) {
+    throw new Error(`string too long for field (${n}): ${JSON.stringify(s)}`);
+  }
+  const out = Buffer.alloc(n);
+  b.copy(out, 0);
+  return out;
+}
 
-text = bytearray()
-gsyms = [
-    ("__zed_zabi_v1_manifest", 17, 0, 2, 0, 128),
-    ("g_s1_bigint_active", 17, 2, 3, 304, 8),
-]
-man_off = 0
-st_off = 0
-for nm, code in TEXT_FNS:
-    off = len(text)
-    if nm == "__zabi_manifest_ptr":
-        man_off = off
-    elif nm == "__zabi_state_ptr":
-        st_off = off
-    text += code
-    gsyms.append((nm, 18, 2, 1, off, len(code)))
+const rodata = Buffer.alloc(128);
+Buffer.from([0x5a, 0x41, 0x42, 0x49, 0x00, 0x01, 0x00, 0x00]).copy(rodata, 0);
+rodata.writeUInt16LE(1, 8);
+rodata.writeUInt16LE(0, 10);
+rodata.writeUInt16LE(kind, 12);
+rodata.writeUInt16LE(isaId, 14);
+rodata.writeUInt16LE(osId, 16);
+rodata.writeUInt16LE(1, 18);
+rodata.writeUInt32LE(osPolicy, 20);
+rodata.writeUInt32LE(128, 24);
+rodata.writeUInt32LE(13, 28);
+rodata.writeBigUInt64LE(0x5a45445052433031n, 32);
+rodata.writeBigUInt64LE(pairMask, 40);
+rodata.writeBigUInt64LE(caps, 48);
+rodata.writeBigUInt64LE(0n, 56);
+pad(stem, 32).copy(rodata, 64);
+pad(targetSlug, 16).copy(rodata, 96);
+pad(osDefaultSlug, 16).copy(rodata, 112);
 
-rela = (
-    struct.pack("<QQq", man_off + 3, (1 << 32) | 2, -4)
-    + struct.pack("<QQq", st_off + 3, (2 << 32) | 2, -4)
-)
+const TEXT_FNS = [
+  ["__zabi_ld64", [72, 139, 7, 195]],
+  ["__zabi_ld8", [15, 182, 7, 195]],
+  ["__zabi_st64", [72, 137, 55, 49, 192, 195]],
+  ["__zabi_st8", [64, 136, 55, 49, 192, 195]],
+  ["__zabi_call0", [255, 231]],
+  ["__zabi_call2", [72, 137, 248, 72, 137, 247, 72, 137, 214, 255, 224]],
+  ["__zabi_manifest_ptr", [72, 141, 5, 0, 0, 0, 0, 195]],
+  ["__zabi_state_ptr", [72, 141, 5, 0, 0, 0, 0, 195]],
+  ["s1_int_drop", [195]],
+  ["s1_int_dup", [72, 137, 248, 195]],
+  ["s1_int_add_slow", [72, 141, 4, 55, 195]],
+  ["s1_int_sub_slow", [72, 137, 248, 72, 41, 240, 195]],
+  ["s1_int_mul_slow", [72, 137, 248, 72, 15, 175, 198, 195]],
+  ["s1_int_div_slow", [72, 137, 248, 72, 153, 72, 247, 254, 195]],
+  ["s1_int_mod_slow", [72, 137, 248, 72, 153, 72, 247, 254, 72, 137, 208, 195]],
+  ["s1_int_cmp_slow", [49, 192, 195]],
+  ["s1_int_bitand", [72, 137, 248, 72, 33, 240, 195]],
+  ["s1_int_shl", [72, 137, 248, 72, 137, 241, 72, 211, 224, 195]],
+  ["s1_int_shr", [72, 137, 248, 72, 137, 241, 72, 211, 248, 195]],
+];
 
-symtab = bytearray()
-symtab += struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)
-symtab += struct.pack("<IBBHQQ", 0, 3, 0, 2, 0, 0)
-symtab += struct.pack("<IBBHQQ", 0, 3, 0, 3, 0, 0)
-strtab = bytearray(b"\x00")
-for nm, info, other, shndx, val, sz in gsyms:
-    noff = len(strtab)
-    strtab += nm.encode("ascii") + b"\x00"
-    symtab += struct.pack("<IBBHQQ", noff, info, other, shndx, val, sz)
+const textParts = [];
+let textLen = 0;
+const gsyms = [
+  ["__zed_zabi_v1_manifest", 17, 0, 2, 0, 128],
+  ["g_s1_bigint_active", 17, 2, 3, 304, 8],
+];
+let manOff = 0;
+let stOff = 0;
+for (const [nm, codeArr] of TEXT_FNS) {
+  const code = Buffer.from(codeArr);
+  const off = textLen;
+  if (nm === "__zabi_manifest_ptr") {
+    manOff = off;
+  } else if (nm === "__zabi_state_ptr") {
+    stOff = off;
+  }
+  textParts.push(code);
+  textLen += code.length;
+  gsyms.push([nm, 18, 2, 1, off, code.length]);
+}
+const text = Buffer.concat(textParts);
 
-shnames = (
-    "",
-    ".text",
-    ".rodata",
-    ".bss",
-    ".rela.text",
-    ".symtab",
-    ".strtab",
-    ".shstrtab",
-    ".note.GNU-stack",
-)
-shstrtab = bytearray()
-sh_offs = []
-for nm in shnames:
-    sh_offs.append(len(shstrtab))
-    shstrtab += nm.encode("ascii") + b"\x00"
+function packRela(offset, info, addend) {
+  const b = Buffer.alloc(24);
+  b.writeBigUInt64LE(BigInt(offset), 0);
+  b.writeBigUInt64LE(info, 8);
+  b.writeBigInt64LE(BigInt(addend), 16);
+  return b;
+}
 
-def pad_to(b, align):
-    rem = len(b) % align
-    if rem:
-        b += b"\x00" * (align - rem)
+const rela = Buffer.concat([
+  packRela(manOff + 3, (1n << 32n) | 2n, -4),
+  packRela(stOff + 3, (2n << 32n) | 2n, -4),
+]);
 
-body = bytearray(64)
-pad_to(body, 16)
-text_off = len(body)
-body += text
-pad_to(body, 16)
-ro_off = len(body)
-body += rodata
-pad_to(body, 8)
-rela_off = len(body)
-body += rela
-pad_to(body, 8)
-sym_off = len(body)
-body += symtab
-str_off = len(body)
-body += strtab
-shstr_off = len(body)
-body += shstrtab
-pad_to(body, 8)
-sh_off = len(body)
+function packSym(noff, info, other, shndx, val, sz) {
+  const b = Buffer.alloc(24);
+  b.writeUInt32LE(noff, 0);
+  b.writeUInt8(info, 4);
+  b.writeUInt8(other, 5);
+  b.writeUInt16LE(shndx, 6);
+  b.writeBigUInt64LE(BigInt(val), 8);
+  b.writeBigUInt64LE(BigInt(sz), 16);
+  return b;
+}
 
-body[:64] = struct.pack(
-    "<16sHHIQQQIHHHHHH",
-    b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
-    1,
-    62,
-    1,
-    0,
-    0,
-    sh_off,
-    0,
-    64,
-    0,
-    0,
-    64,
-    9,
-    7,
-)
+const symParts = [
+  packSym(0, 0, 0, 0, 0, 0),
+  packSym(0, 3, 0, 2, 0, 0),
+  packSym(0, 3, 0, 3, 0, 0),
+];
+const strParts = [Buffer.from([0])];
+let strLen = 1;
+for (const [nm, info, other, shndx, val, sz] of gsyms) {
+  const noff = strLen;
+  const nb = Buffer.concat([encodeAscii(nm), Buffer.from([0])]);
+  strParts.push(nb);
+  strLen += nb.length;
+  symParts.push(packSym(noff, info, other, shndx, val, sz));
+}
+const symtab = Buffer.concat(symParts);
+const strtab = Buffer.concat(strParts);
 
-def shdr(noff, typ, flg, off, sz, lnk, inf, alg, esz):
-    return struct.pack("<IIQQQQIIQQ", noff, typ, flg, 0, off, sz, lnk, inf, alg, esz)
+const shnames = [
+  "",
+  ".text",
+  ".rodata",
+  ".bss",
+  ".rela.text",
+  ".symtab",
+  ".strtab",
+  ".shstrtab",
+  ".note.GNU-stack",
+];
+const shstrParts = [];
+const shOffs = [];
+let shstrLen = 0;
+for (const nm of shnames) {
+  shOffs.push(shstrLen);
+  const nb = Buffer.concat([encodeAscii(nm), Buffer.from([0])]);
+  shstrParts.push(nb);
+  shstrLen += nb.length;
+}
+const shstrtab = Buffer.concat(shstrParts);
 
-body += shdr(sh_offs[0], 0, 0, 0, 0, 0, 0, 0, 0)
-body += shdr(sh_offs[1], 1, 6, text_off, len(text), 0, 0, 16, 0)
-body += shdr(sh_offs[2], 1, 2, ro_off, len(rodata), 0, 0, 16, 0)
-body += shdr(sh_offs[3], 8, 3, ro_off + len(rodata), 4096, 0, 0, 16, 0)
-body += shdr(sh_offs[4], 4, 64, rela_off, len(rela), 5, 1, 8, 24)
-body += shdr(sh_offs[5], 2, 0, sym_off, len(symtab), 6, 3, 8, 24)
-body += shdr(sh_offs[6], 3, 0, str_off, len(strtab), 0, 0, 1, 0)
-body += shdr(sh_offs[7], 3, 0, shstr_off, len(shstrtab), 0, 0, 1, 0)
-body += shdr(sh_offs[8], 1, 0, sh_off, 0, 0, 0, 1, 0)
+const bodyParts = [Buffer.alloc(64)];
+let bodyLen = 64;
+function appendBuf(b) {
+  bodyParts.push(b);
+  bodyLen += b.length;
+}
+function padTo(align) {
+  const rem = bodyLen % align;
+  if (rem !== 0) {
+    appendBuf(Buffer.alloc(align - rem));
+  }
+}
 
-with open(out_path, "wb") as f:
-    f.write(body)
-PY
+padTo(16);
+const textOff = bodyLen;
+appendBuf(text);
+padTo(16);
+const roOff = bodyLen;
+appendBuf(rodata);
+padTo(8);
+const relaOff = bodyLen;
+appendBuf(rela);
+padTo(8);
+const symOff = bodyLen;
+appendBuf(symtab);
+const strOff = bodyLen;
+appendBuf(strtab);
+const shstrOff = bodyLen;
+appendBuf(shstrtab);
+padTo(8);
+const shOff = bodyLen;
+
+const ehdr = bodyParts[0];
+Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]).copy(ehdr, 0);
+ehdr.writeUInt16LE(1, 16);
+ehdr.writeUInt16LE(62, 18);
+ehdr.writeUInt32LE(1, 20);
+ehdr.writeBigUInt64LE(0n, 24);
+ehdr.writeBigUInt64LE(0n, 32);
+ehdr.writeBigUInt64LE(BigInt(shOff), 40);
+ehdr.writeUInt32LE(0, 48);
+ehdr.writeUInt16LE(64, 52);
+ehdr.writeUInt16LE(0, 54);
+ehdr.writeUInt16LE(0, 56);
+ehdr.writeUInt16LE(64, 58);
+ehdr.writeUInt16LE(9, 60);
+ehdr.writeUInt16LE(7, 62);
+
+function shdr(noff, typ, flg, off, sz, lnk, inf, alg, esz) {
+  const b = Buffer.alloc(64);
+  b.writeUInt32LE(noff, 0);
+  b.writeUInt32LE(typ, 4);
+  b.writeBigUInt64LE(BigInt(flg), 8);
+  b.writeBigUInt64LE(0n, 16);
+  b.writeBigUInt64LE(BigInt(off), 24);
+  b.writeBigUInt64LE(BigInt(sz), 32);
+  b.writeUInt32LE(lnk, 40);
+  b.writeUInt32LE(inf, 44);
+  b.writeBigUInt64LE(BigInt(alg), 48);
+  b.writeBigUInt64LE(BigInt(esz), 56);
+  return b;
+}
+
+appendBuf(shdr(shOffs[0], 0, 0, 0, 0, 0, 0, 0, 0));
+appendBuf(shdr(shOffs[1], 1, 6, textOff, text.length, 0, 0, 16, 0));
+appendBuf(shdr(shOffs[2], 1, 2, roOff, rodata.length, 0, 0, 16, 0));
+appendBuf(shdr(shOffs[3], 8, 3, roOff + rodata.length, 4096, 0, 0, 16, 0));
+appendBuf(shdr(shOffs[4], 4, 64, relaOff, rela.length, 5, 1, 8, 24));
+appendBuf(shdr(shOffs[5], 2, 0, symOff, symtab.length, 6, 3, 8, 24));
+appendBuf(shdr(shOffs[6], 3, 0, strOff, strtab.length, 0, 0, 1, 0));
+appendBuf(shdr(shOffs[7], 3, 0, shstrOff, shstrtab.length, 0, 0, 1, 0));
+appendBuf(shdr(shOffs[8], 1, 0, shOff, 0, 0, 0, 1, 0));
+
+fs.writeFileSync(outPath, Buffer.concat(bodyParts));
+NODE
 }
 
 PURE_ZABI_ABI_OBJ=""
@@ -910,63 +983,85 @@ verify_binary_format_and_arch() {
   local bin_path="$1"
   local want_fmt="$2"
   local want_arch="$3"
-  if command -v python3 >/dev/null 2>&1; then
-    if ! python3 - "$bin_path" "$want_fmt" "$want_arch" <<'PY'
-import struct, sys
+  if command -v node >/dev/null 2>&1; then
+    if ! node - "$bin_path" "$want_fmt" "$want_arch" <<'NODE'
+const fs = require("fs");
 
-path, fmt, arch = sys.argv[1:4]
-with open(path, "rb") as f:
-    raw = f.read(4096)
+const [filePath, fmt, arch] = process.argv.slice(2);
+const fd = fs.openSync(filePath, "r");
+const buf = Buffer.alloc(4096);
+const n = fs.readSync(fd, buf, 0, 4096, 0);
+fs.closeSync(fd);
+const raw = buf.subarray(0, n);
 
-if fmt == "elf":
-    if len(raw) < 20 or raw[:4] != b"\x7fELF":
-        sys.exit(f"expected ELF binary for {path}, got magic {raw[:4]!r}")
-    if raw[4] != 2 or raw[5] != 1:
-        sys.exit(f"expected 64-bit little-endian ELF for {path}, got class={raw[4]} data={raw[5]}")
-    e_machine = struct.unpack_from("<H", raw, 18)[0]
-    want_map = {"x86_64": 62, "arm64": 183, "riscv64": 243}
-    if arch not in want_map:
-        sys.exit(f"unsupported ELF architecture for {path}: {arch!r}")
-    want = want_map[arch]
-    if e_machine != want:
-        sys.exit(f"ELF e_machine mismatch for {path}: expected {want} ({arch}), got {e_machine}")
-elif fmt == "pe":
-    if len(raw) < 64 or raw[:2] != b"MZ":
-        sys.exit(f"expected PE/MZ binary for {path}, got magic {raw[:2]!r}")
-    pe_off = struct.unpack_from("<I", raw, 60)[0]
-    if pe_off + 6 > len(raw) or raw[pe_off:pe_off+4] != b"PE\x00\x00":
-        sys.exit(f"missing PE header signature in {path}")
-    machine = struct.unpack_from("<H", raw, pe_off + 4)[0]
-    want_map = {"x86_64": 0x8664, "arm64": 0xAA64}
-    if arch not in want_map:
-        sys.exit(f"unsupported PE architecture for {path}: {arch!r}")
-    want = want_map[arch]
-    if machine != want:
-        sys.exit(f"PE Machine mismatch for {path}: expected 0x{want:04x} ({arch}), got 0x{machine:04x}")
-elif fmt == "macho":
-    if len(raw) < 8 or struct.unpack_from("<I", raw, 0)[0] != 0xFEEDFACF:
-        sys.exit(f"expected 64-bit little-endian Mach-O binary for {path}")
-    cputype = struct.unpack_from("<I", raw, 4)[0]
-    want_map = {"x86_64": 0x01000007, "arm64": 0x0100000C}
-    if arch not in want_map:
-        sys.exit(f"unsupported Mach-O architecture for {path}: {arch!r}")
-    want = want_map[arch]
-    if cputype != want:
-        sys.exit(f"Mach-O cputype mismatch for {path}: expected 0x{want:08x} ({arch}), got 0x{cputype:08x}")
-elif fmt == "wasm":
-    if arch != "wasm32":
-        sys.exit(f"unsupported Wasm architecture for {path}: {arch!r}")
-    if len(raw) < 8 or raw[:8] != b"\x00asm\x01\x00\x00\x00":
-        sys.exit(f"expected Wasm v1 module for {path}, got header {raw[:8]!r}")
-else:
-    sys.exit(f"unsupported binary format check: {fmt}")
-PY
+function fail(msg) {
+  console.error(msg);
+  process.exit(1);
+}
+
+if (fmt === "elf") {
+  if (raw.length < 20 || !raw.subarray(0, 4).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))) {
+    fail(`expected ELF binary for ${filePath}, got magic 0x${raw.subarray(0, 4).toString("hex")}`);
+  }
+  if (raw[4] !== 2 || raw[5] !== 1) {
+    fail(`expected 64-bit little-endian ELF for ${filePath}, got class=${raw[4]} data=${raw[5]}`);
+  }
+  const eMachine = raw.readUInt16LE(18);
+  const wantMap = { x86_64: 62, arm64: 183, riscv64: 243 };
+  if (!(arch in wantMap)) {
+    fail(`unsupported ELF architecture for ${filePath}: ${JSON.stringify(arch)}`);
+  }
+  const want = wantMap[arch];
+  if (eMachine !== want) {
+    fail(`ELF e_machine mismatch for ${filePath}: expected ${want} (${arch}), got ${eMachine}`);
+  }
+} else if (fmt === "pe") {
+  if (raw.length < 64 || raw[0] !== 0x4d || raw[1] !== 0x5a) {
+    fail(`expected PE/MZ binary for ${filePath}, got magic 0x${raw.subarray(0, 2).toString("hex")}`);
+  }
+  const peOff = raw.readUInt32LE(60);
+  if (peOff + 6 > raw.length || !raw.subarray(peOff, peOff + 4).equals(Buffer.from([0x50, 0x45, 0x00, 0x00]))) {
+    fail(`missing PE header signature in ${filePath}`);
+  }
+  const machine = raw.readUInt16LE(peOff + 4);
+  const wantMap = { x86_64: 0x8664, arm64: 0xaa64 };
+  if (!(arch in wantMap)) {
+    fail(`unsupported PE architecture for ${filePath}: ${JSON.stringify(arch)}`);
+  }
+  const want = wantMap[arch];
+  if (machine !== want) {
+    fail(`PE Machine mismatch for ${filePath}: expected 0x${want.toString(16).padStart(4, "0")} (${arch}), got 0x${machine.toString(16).padStart(4, "0")}`);
+  }
+} else if (fmt === "macho") {
+  if (raw.length < 8 || raw.readUInt32LE(0) !== 0xfeedfacf) {
+    fail(`expected 64-bit little-endian Mach-O binary for ${filePath}`);
+  }
+  const cputype = raw.readUInt32LE(4);
+  const wantMap = { x86_64: 0x01000007, arm64: 0x0100000c };
+  if (!(arch in wantMap)) {
+    fail(`unsupported Mach-O architecture for ${filePath}: ${JSON.stringify(arch)}`);
+  }
+  const want = wantMap[arch];
+  if (cputype !== want) {
+    fail(`Mach-O cputype mismatch for ${filePath}: expected 0x${want.toString(16).padStart(8, "0")} (${arch}), got 0x${cputype.toString(16).padStart(8, "0")}`);
+  }
+} else if (fmt === "wasm") {
+  if (arch !== "wasm32") {
+    fail(`unsupported Wasm architecture for ${filePath}: ${JSON.stringify(arch)}`);
+  }
+  if (raw.length < 8 || !raw.subarray(0, 8).equals(Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]))) {
+    fail(`expected Wasm v1 module for ${filePath}, got header 0x${raw.subarray(0, 8).toString("hex")}`);
+  }
+} else {
+  fail(`unsupported binary format check: ${fmt}`);
+}
+NODE
     then
       rm -f "$bin_path"
       die "binary format/architecture verification failed for ${bin_path} (expected format=${want_fmt}, arch=${want_arch})"
     fi
   else
-    # POSIX od fallback when python3 is unavailable (never silently skip).
+    # POSIX od fallback when node is unavailable (never silently skip).
     local hdr
     hdr="$(od -An -tx1 -N 20 "$bin_path" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
     case "$want_fmt" in
@@ -1001,7 +1096,7 @@ PY
         ;;
       *)
         rm -f "$bin_path"
-        die "python3 required to verify ${want_fmt} header for ${bin_path}"
+        die "node required to verify ${want_fmt} header for ${bin_path}"
         ;;
     esac
   fi
@@ -1019,160 +1114,221 @@ emit_minimal_wasm_fallback() {
   local target_slug="$9"
   local os_default_slug="${10}"
 
-  command -v python3 >/dev/null 2>&1 || die "need either clang+wasm-ld or python3 for --format wasm"
-  python3 - "$out_wasm" "$stem" "$kind" "$isa_id" "$os_id" "$os_policy" "$pair_mask" "$caps" \
-    "$target_slug" "$os_default_slug" <<'PY'
-import struct
-import sys
+  command -v node >/dev/null 2>&1 || die "need either clang+wasm-ld or node for --format wasm"
+  node - "$out_wasm" "$stem" "$kind" "$isa_id" "$os_id" "$os_policy" "$pair_mask" "$caps" \
+    "$target_slug" "$os_default_slug" <<'NODE'
+const fs = require("fs");
 
-out_path = sys.argv[1]
-stem = sys.argv[2].encode("ascii")
-kind = int(sys.argv[3])
-isa_id = int(sys.argv[4])
-os_id = int(sys.argv[5])
-os_policy = int(sys.argv[6])
-pair_mask = int(sys.argv[7])
-caps = int(sys.argv[8])
-target_slug = sys.argv[9].encode("ascii")
-os_default_slug = sys.argv[10].encode("ascii")
+const [
+  outPath,
+  stemStr,
+  kindArg,
+  isaIdArg,
+  osIdArg,
+  osPolicyArg,
+  pairMaskArg,
+  capsArg,
+  targetSlugStr,
+  osDefaultSlugStr,
+] = process.argv.slice(2);
 
-def pad(b, n):
-    assert len(b) < n, f"string too long: {b!r}"
-    return b + b"\x00" * (n - len(b))
+const kind = Number(kindArg);
+const isaId = Number(isaIdArg);
+const osId = Number(osIdArg);
+const osPolicy = Number(osPolicyArg);
+const pairMask = BigInt(pairMaskArg);
+const caps = BigInt(capsArg);
 
-manifest = struct.pack(
-    "<8sHHHHHHIIIQQQQ32s16s16s",
-    b"ZABI\x00\x01\x00\x00",
-    1,
-    0,
-    kind,
-    isa_id,
-    os_id,
-    1,
-    os_policy,
-    128,
-    13,
-    0x5A45445052433031,
-    pair_mask,
-    caps,
-    0,
-    pad(stem, 32),
-    pad(target_slug, 16),
-    pad(os_default_slug, 16),
-)
-assert len(manifest) == 128
+function encodeAscii(s) {
+  for (let i = 0; i < s.length; i += 1) {
+    if (s.charCodeAt(i) > 0x7f) {
+      throw new Error(`non-ASCII character in field: ${JSON.stringify(s)}`);
+    }
+  }
+  return Buffer.from(s, "ascii");
+}
 
-def uleb(v):
-    out = bytearray()
-    while True:
-        b = v & 0x7F
-        v >>= 7
-        if v:
-            out.append(b | 0x80)
-        else:
-            out.append(b)
-            return bytes(out)
+function pad(b, n) {
+  if (!(b.length < n)) {
+    throw new Error(`string too long: ${b.toString("ascii")}`);
+  }
+  const out = Buffer.alloc(n);
+  b.copy(out, 0);
+  return out;
+}
 
-def sleb(v):
-    out = bytearray()
-    while True:
-        b = v & 0x7F
-        v >>= 7
-        if (v == 0 and (b & 0x40) == 0) or (v == -1 and (b & 0x40) != 0):
-            out.append(b)
-            return bytes(out)
-        out.append(b | 0x80)
+const stem = encodeAscii(stemStr);
+const targetSlug = encodeAscii(targetSlugStr);
+const osDefaultSlug = encodeAscii(osDefaultSlugStr);
 
-def section(sec_id, payload):
-    return bytes([sec_id]) + uleb(len(payload)) + payload
+const manifest = Buffer.alloc(128);
+Buffer.from([0x5a, 0x41, 0x42, 0x49, 0x00, 0x01, 0x00, 0x00]).copy(manifest, 0);
+manifest.writeUInt16LE(1, 8);
+manifest.writeUInt16LE(0, 10);
+manifest.writeUInt16LE(kind, 12);
+manifest.writeUInt16LE(isaId, 14);
+manifest.writeUInt16LE(osId, 16);
+manifest.writeUInt16LE(1, 18);
+manifest.writeUInt32LE(osPolicy, 20);
+manifest.writeUInt32LE(128, 24);
+manifest.writeUInt32LE(13, 28);
+manifest.writeBigUInt64LE(0x5a45445052433031n, 32);
+manifest.writeBigUInt64LE(pairMask, 40);
+manifest.writeBigUInt64LE(caps, 48);
+manifest.writeBigUInt64LE(0n, 56);
+pad(stem, 32).copy(manifest, 64);
+pad(targetSlug, 16).copy(manifest, 96);
+pad(osDefaultSlug, 16).copy(manifest, 112);
 
-def vec(items):
-    return uleb(len(items)) + b"".join(items)
+function uleb(v) {
+  let x = BigInt(v);
+  const out = [];
+  while (true) {
+    const b = Number(x & 0x7fn);
+    x >>= 7n;
+    if (x !== 0n) {
+      out.push(b | 0x80);
+    } else {
+      out.push(b);
+      return Buffer.from(out);
+    }
+  }
+}
 
-def name(s):
-    b = s.encode("utf-8")
-    return uleb(len(b)) + b
+function sleb(v) {
+  let x = BigInt(v);
+  const out = [];
+  while (true) {
+    const b = Number(x & 0x7fn);
+    x >>= 7n;
+    if ((x === 0n && (b & 0x40) === 0) || (x === -1n && (b & 0x40) !== 0)) {
+      out.push(b);
+      return Buffer.from(out);
+    }
+    out.push(b | 0x80);
+  }
+}
 
-# Type section:
-#   type 0: (param i64) -> (result i64)         for __zed_zabi_v1_init
-#   type 1: (param i64 i64) -> (result i64)     for __zed_zabi_v1_dispatch
-type_sec = section(1, vec([
-    b"\x60\x01\x7e\x01\x7e",
-    b"\x60\x02\x7e\x7e\x01\x7e",
-]))
+function section(secId, payload) {
+  return Buffer.concat([Buffer.from([secId]), uleb(payload.length), payload]);
+}
 
-# Function section: func 0 -> type 0, func 1 -> type 1
-func_sec = section(3, vec([uleb(0), uleb(1)]))
+function vec(items) {
+  return Buffer.concat([uleb(items.length), ...items]);
+}
 
-# Memory section: 1 page (64 KiB)
-mem_sec = section(5, vec([b"\x00" + uleb(1)]))
+function name(s) {
+  const b = Buffer.from(s, "utf8");
+  return Buffer.concat([uleb(b.length), b]);
+}
 
-# Global section:
-#   global 0: immutable i32 = 1024 (__zed_zabi_v1_manifest offset in linear memory)
-#   global 1: mutable i64 = 0 (initialized host ctx_ptr)
-glob_sec = section(6, vec([
-    b"\x7f\x00\x41" + sleb(1024) + b"\x0b",
-    b"\x7e\x01\x42" + sleb(0) + b"\x0b",
-]))
+// Type section:
+//   type 0: (param i64) -> (result i64)         for __zed_zabi_v1_init
+//   type 1: (param i64 i64) -> (result i64)     for __zed_zabi_v1_dispatch
+const typeSec = section(
+  1,
+  vec([
+    Buffer.from([0x60, 0x01, 0x7e, 0x01, 0x7e]),
+    Buffer.from([0x60, 0x02, 0x7e, 0x7e, 0x01, 0x7e]),
+  ])
+);
 
-# Export section: ONLY memory + 3 ZABI v1 symbols
-exp_sec = section(7, vec([
-    name("memory") + b"\x02" + uleb(0),
-    name("__zed_zabi_v1_manifest") + b"\x03" + uleb(0),
-    name("__zed_zabi_v1_init") + b"\x00" + uleb(0),
-    name("__zed_zabi_v1_dispatch") + b"\x00" + uleb(1),
-]))
+// Function section: func 0 -> type 0, func 1 -> type 1
+const funcSec = section(3, vec([uleb(0), uleb(1)]));
 
-# Code section:
-#   func 0 (__zed_zabi_v1_init(ctx_ptr)): if ctx_ptr == 0 return -1 else set global 1 & return 0
-body0 = (
-    b"\x00"                 # 0 locals
-    b"\x20\x00"             # local.get 0
-    b"\x50"                 # i64.eqz
-    b"\x04\x7e"             # if (result i64)
-    b"\x42" + sleb(-1) +    #   i64.const -1
-    b"\x05"                 # else
-    b"\x20\x00"             #   local.get 0
-    b"\x24\x01"             #   global.set 1
-    b"\x42" + sleb(0) +     #   i64.const 0
-    b"\x0b"                 # end
-    b"\x0b"                 # end func
-)
+// Memory section: 1 page (64 KiB)
+const memSec = section(5, vec([Buffer.concat([Buffer.from([0x00]), uleb(1)])]));
 
-#   func 1 (__zed_zabi_v1_dispatch(ctx_ptr, req_ptr)): return 0 if uninit/mismatch else 1024 (manifest offset)
-body1 = (
-    b"\x00"
-    b"\x23\x01"             # global.get 1
-    b"\x50"                 # i64.eqz
-    b"\x04\x7e"             # if (result i64)
-    b"\x42" + sleb(0) +     #   i64.const 0
-    b"\x05"                 # else
-    b"\x20\x00"             #   local.get 0
-    b"\x23\x01"             #   global.get 1
-    b"\x51"                 #   i64.eq
-    b"\x04\x7e"             #   if (result i64)
-    b"\x42" + sleb(1024) +  #     i64.const 1024
-    b"\x05"                 #   else
-    b"\x42" + sleb(0) +     #     i64.const 0
-    b"\x0b"                 #   end
-    b"\x0b"                 # end
-    b"\x0b"                 # end func
-)
+// Global section:
+//   global 0: immutable i32 = 1024 (__zed_zabi_v1_manifest offset in linear memory)
+//   global 1: mutable i64 = 0 (initialized host ctx_ptr)
+const globSec = section(
+  6,
+  vec([
+    Buffer.concat([Buffer.from([0x7f, 0x00, 0x41]), sleb(1024), Buffer.from([0x0b])]),
+    Buffer.concat([Buffer.from([0x7e, 0x01, 0x42]), sleb(0), Buffer.from([0x0b])]),
+  ])
+);
 
-def code_entry(body):
-    return uleb(len(body)) + body
+// Export section: ONLY memory + 3 ZABI v1 symbols
+const expSec = section(
+  7,
+  vec([
+    Buffer.concat([name("memory"), Buffer.from([0x02]), uleb(0)]),
+    Buffer.concat([name("__zed_zabi_v1_manifest"), Buffer.from([0x03]), uleb(0)]),
+    Buffer.concat([name("__zed_zabi_v1_init"), Buffer.from([0x00]), uleb(0)]),
+    Buffer.concat([name("__zed_zabi_v1_dispatch"), Buffer.from([0x00]), uleb(1)]),
+  ])
+);
 
-code_sec = section(10, vec([code_entry(body0), code_entry(body1)]))
+// Code section:
+//   func 0 (__zed_zabi_v1_init(ctx_ptr)): if ctx_ptr == 0 return -1 else set global 1 & return 0
+const body0 = Buffer.concat([
+  Buffer.from([0x00]),             // 0 locals
+  Buffer.from([0x20, 0x00]),       // local.get 0
+  Buffer.from([0x50]),             // i64.eqz
+  Buffer.from([0x04, 0x7e]),       // if (result i64)
+  Buffer.from([0x42]), sleb(-1),   //   i64.const -1
+  Buffer.from([0x05]),             // else
+  Buffer.from([0x20, 0x00]),       //   local.get 0
+  Buffer.from([0x24, 0x01]),       //   global.set 1
+  Buffer.from([0x42]), sleb(0),    //   i64.const 0
+  Buffer.from([0x0b]),             // end
+  Buffer.from([0x0b]),             // end func
+]);
 
-# Data section: active segment at memory 0 offset 1024 containing 128-byte manifest
-data_sec = section(11, vec([
-    b"\x00\x41" + sleb(1024) + b"\x0b" + uleb(len(manifest)) + manifest
-]))
+//   func 1 (__zed_zabi_v1_dispatch(ctx_ptr, req_ptr)): return 0 if uninit/mismatch else 1024 (manifest offset)
+const body1 = Buffer.concat([
+  Buffer.from([0x00]),
+  Buffer.from([0x23, 0x01]),       // global.get 1
+  Buffer.from([0x50]),             // i64.eqz
+  Buffer.from([0x04, 0x7e]),       // if (result i64)
+  Buffer.from([0x42]), sleb(0),    //   i64.const 0
+  Buffer.from([0x05]),             // else
+  Buffer.from([0x20, 0x00]),       //   local.get 0
+  Buffer.from([0x23, 0x01]),       //   global.get 1
+  Buffer.from([0x51]),             //   i64.eq
+  Buffer.from([0x04, 0x7e]),       //   if (result i64)
+  Buffer.from([0x42]), sleb(1024), //     i64.const 1024
+  Buffer.from([0x05]),             //   else
+  Buffer.from([0x42]), sleb(0),    //     i64.const 0
+  Buffer.from([0x0b]),             //   end
+  Buffer.from([0x0b]),             // end
+  Buffer.from([0x0b]),             // end func
+]);
 
-wasm = b"\x00asm\x01\x00\x00\x00" + type_sec + func_sec + mem_sec + glob_sec + exp_sec + code_sec + data_sec
-with open(out_path, "wb") as f:
-    f.write(wasm)
-PY
+function codeEntry(body) {
+  return Buffer.concat([uleb(body.length), body]);
+}
+
+const codeSec = section(10, vec([codeEntry(body0), codeEntry(body1)]));
+
+// Data section: active segment at memory 0 offset 1024 containing 128-byte manifest
+const dataSec = section(
+  11,
+  vec([
+    Buffer.concat([
+      Buffer.from([0x00, 0x41]),
+      sleb(1024),
+      Buffer.from([0x0b]),
+      uleb(manifest.length),
+      manifest,
+    ]),
+  ])
+);
+
+const wasm = Buffer.concat([
+  Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
+  typeSec,
+  funcSec,
+  memSec,
+  globSec,
+  expSec,
+  codeSec,
+  dataSec,
+]);
+fs.writeFileSync(outPath, wasm);
+NODE
 }
 
 build_one_plugin() {

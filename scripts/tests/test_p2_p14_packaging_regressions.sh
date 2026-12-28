@@ -56,108 +56,115 @@ for f in \
   node --check "${REPO_ROOT}/${f}" || fail "node --check failed for ${f}"
 done
 
-python3 - "${REPO_ROOT}" <<'PY'
-import glob, os, re, sys, yaml
-
-repo = sys.argv[1]
-wf_paths = sorted(glob.glob(os.path.join(repo, ".github/workflows/*.yml")))
-assert len(wf_paths) >= 7, f"expected >=7 workflow files, found {len(wf_paths)}"
-sha_re = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$")
-legacy_node20_comment_re = re.compile(
-    r"uses:\s*(?:"
-    r"actions/(?:checkout|setup-node|cache|upload-artifact|download-artifact)@[^\n]*#\s*v[1-4]\b"
-    r"|actions/attest-build-provenance@[^\n]*#\s*v[1-3]\b"
-    r"|docker/(?:setup-qemu-action|setup-buildx-action|login-action)@[^\n]*#\s*v[1-3]\b"
-    r"|docker/build-push-action@[^\n]*#\s*v[1-6]\b"
-    r"|azure/login@[^\n]*#\s*v[1-2]\b"
-    r"|azure/artifact-signing-action@[^\n]*#\s*v1\b"
-    r")"
-)
+ruby -ryaml - "${REPO_ROOT}" <<'RB'
+repo = ARGV[0]
+wf_paths = Dir.glob(File.join(repo, ".github/workflows/*.yml")).sort
+raise "expected >=7 workflow files, found #{wf_paths.length}" unless wf_paths.length >= 7
+sha_re = %r{\A[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}\z}
+legacy_node20_comment_re = /uses:\s*(?:actions\/(?:checkout|setup-node|cache|upload-artifact|download-artifact)@[^\n]*#\s*v[1-4]\b|actions\/attest-build-provenance@[^\n]*#\s*v[1-3]\b|docker\/(?:setup-qemu-action|setup-buildx-action|login-action)@[^\n]*#\s*v[1-3]\b|docker\/build-push-action@[^\n]*#\s*v[1-6]\b|azure\/login@[^\n]*#\s*v[1-2]\b|azure\/artifact-signing-action@[^\n]*#\s*v1\b)/
 
 docs = {}
 raws = {}
-for p in wf_paths:
-    name = os.path.basename(p)
-    raw = open(p, "r", encoding="utf-8").read()
-    doc = yaml.safe_load(raw)
-    assert isinstance(doc, dict) and "jobs" in doc, f"invalid workflow YAML: {name}"
-    docs[name] = doc
-    raws[name] = raw
+wf_paths.each do |p|
+  name = File.basename(p)
+  raw = File.read(p, encoding: "utf-8")
+  doc = YAML.safe_load(raw, aliases: true)
+  raise "invalid workflow YAML: #{name}" unless doc.is_a?(Hash) && doc.key?("jobs")
+  docs[name] = doc
+  raws[name] = raw
 
-    # User Req #18: Node 24 enforcement + zero legacy Node 20 major tags
-    assert str((doc.get("env") or {}).get("FORCE_JAVASCRIPT_ACTIONS_TO_NODE24", "")) == "true", (
-        f"Node24: {name} missing env.FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true"
-    )
-    assert not legacy_node20_comment_re.search(raw), f"Node24: {name} references legacy Node 20 action major"
-    for jname, job in doc["jobs"].items():
-        juses = job.get("uses")
-        if isinstance(juses, str) and not juses.startswith("./"):
-            assert sha_re.match(juses), f"P7: unpinned job uses in {name}:{jname}: {juses}"
-        for step in job.get("steps") or []:
-            suses = step.get("uses")
-            if isinstance(suses, str) and not suses.startswith("./"):
-                assert sha_re.match(suses), f"P7: unpinned step uses in {name}:{jname}: {suses}"
-                if suses.startswith("actions/setup-node@"):
-                    nv = str((step.get("with") or {}).get("node-version", ""))
-                    assert nv == "24", f"Node24: {name}:{jname} setup-node expected 24, got {nv}"
+  # User Req #18: Node 24 enforcement + zero legacy Node 20 major tags
+  env_val = (doc["env"] || {})["FORCE_JAVASCRIPT_ACTIONS_TO_NODE24"]
+  raise "Node24: #{name} missing env.FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true" unless env_val.to_s == "true"
+  raise "Node24: #{name} references legacy Node 20 action major" if legacy_node20_comment_re.match?(raw)
 
-    # P16: Zero broken `trap ... EXIT INT TERM` and zero token-in-URL across all workflows
-    assert not re.search(r"trap\s+[^\n]*EXIT\s+INT\s+TERM", raw), f"P16: broken trap in {name}"
-    assert "x-access-token:${" not in raw and "x-access-token:$" not in raw, f"P16: token embedded in URL in {name}"
+  doc["jobs"].each do |jname, job|
+    juses = job["uses"]
+    if juses.is_a?(String) && !juses.start_with?("./")
+      raise "P7: unpinned job uses in #{name}:#{jname}: #{juses}" unless sha_re.match?(juses)
+    end
+    (job["steps"] || []).each do |step|
+      suses = step["uses"]
+      if suses.is_a?(String) && !suses.start_with?("./")
+        raise "P7: unpinned step uses in #{name}:#{jname}: #{suses}" unless sha_re.match?(suses)
+        if suses.start_with?("actions/setup-node@")
+          nv = ((step["with"] || {})["node-version"] || "").to_s
+          raise "Node24: #{name}:#{jname} setup-node expected 24, got #{nv}" unless nv == "24"
+        end
+      end
+    end
+  end
+
+  # P16: Zero broken `trap ... EXIT INT TERM` and zero token-in-URL across all workflows
+  raise "P16: broken trap in #{name}" if /trap\s+[^\n]*EXIT\s+INT\s+TERM/.match?(raw)
+  if raw.include?("x-access-token:${") || raw.include?("x-access-token:$")
+    raise "P16: token embedded in URL in #{name}"
+  end
+end
 
 # Also validate packaging/setup-zed/action.yml
-setup_zed = yaml.safe_load(open(os.path.join(repo, "packaging/setup-zed/action.yml"), "r", encoding="utf-8"))
-assert setup_zed.get("runs", {}).get("using") == "composite", "setup-zed action.yml must be composite"
+setup_zed = YAML.safe_load(File.read(File.join(repo, "packaging/setup-zed/action.yml"), encoding: "utf-8"), aliases: true)
+raise "setup-zed action.yml must be composite" unless (setup_zed["runs"] || {})["using"] == "composite"
 
 # P2: publish_omarchy permissions: contents: write in release.yml & publish-single-channel.yml
-for wf in ("release.yml", "publish-single-channel.yml"):
-    perms = (docs[wf]["jobs"]["publish_omarchy"].get("permissions") or {})
-    assert perms.get("contents") == "write", f"P2: {wf} publish_omarchy must set permissions.contents=write"
+%w[release.yml publish-single-channel.yml].each do |wf|
+  perms = docs[wf]["jobs"]["publish_omarchy"]["permissions"] || {}
+  raise "P2: #{wf} publish_omarchy must set permissions.contents=write" unless perms["contents"] == "write"
+end
 
 # P6: deploy-docs-firebase.yml removes dead release trigger & fails closed on missing assets
 ddf = docs["deploy-docs-firebase.yml"]
-ddf_on = ddf.get("on") or ddf.get(True)
-assert "release" not in ddf_on, "P6: deploy-docs-firebase.yml must not keep dead release trigger"
-assert "workflow_dispatch" in ddf_on and "release_tag" in (ddf_on["workflow_dispatch"].get("inputs") or {}), (
-    "P6: deploy-docs-firebase.yml must keep workflow_dispatch.inputs.release_tag"
-)
-assert (ddf.get("concurrency") or {}).get("cancel-in-progress") is False, "P6: cancel-in-progress must be false"
-assert "github.event.release" not in raws["deploy-docs-firebase.yml"], "P6: dead github.event.release reference remains"
-assert "falling back to repo-staged" not in raws["deploy-docs-firebase.yml"], "P6: silent repo-staged fallback remains"
+ddf_on = ddf["on"] || ddf[true]
+raise "P6: deploy-docs-firebase.yml must not keep dead release trigger" if ddf_on.key?("release")
+wd = ddf_on["workflow_dispatch"]
+unless wd.is_a?(Hash) && (wd["inputs"] || {}).key?("release_tag")
+  raise "P6: deploy-docs-firebase.yml must keep workflow_dispatch.inputs.release_tag"
+end
+raise "P6: cancel-in-progress must be false" unless (ddf["concurrency"] || {})["cancel-in-progress"] == false
+raise "P6: dead github.event.release reference remains" if raws["deploy-docs-firebase.yml"].include?("github.event.release")
+raise "P6: silent repo-staged fallback remains" if raws["deploy-docs-firebase.yml"].include?("falling back to repo-staged")
 
 # P8: cross-os-isa-syscalls.yml triggers & dynamic version
 cross = docs["cross-os-isa-syscalls.yml"]
-cross_on = cross.get("on") or cross.get(True)
-assert cross_on.get("schedule") and cross_on["schedule"][0].get("cron"), "P8: missing nightly schedule"
-pr_paths = (cross_on.get("pull_request") or {}).get("paths") or []
-for req_p in (
-    "zed/backend/**",
-    "zed/prelude/rt_core/**",
-    "zed/selfhost/codegen/rt_zero_shim/**",
-    "zed/selfhost/stage1_driver/**",
-    "zed/selfhost/zedc_full/zero_shim_cli_bridge.zed",
-    "scripts/build_and_test_unified_libzed_rt_pure.py",
-):
-    assert req_p in pr_paths, f"P8: pull_request paths missing {req_p}"
-assert not any("rt_shim" in p or "mcp_tty_bridge" in p for p in pr_paths), (
-    f"P8: pull_request paths must not keep legacy C-shim paths: {pr_paths}"
-)
-assert "v0.9.1" not in raws["cross-os-isa-syscalls.yml"], "P8: hardcoded v0.9.1 found"
-assert raws["cross-os-isa-syscalls.yml"].count("scripts/build_pure_zed_release.sh resolve-tag") == 3, "P8: expected 3 resolve-tag calls"
+cross_on = cross["on"] || cross[true]
+sched = cross_on["schedule"]
+raise "P8: missing nightly schedule" unless sched.is_a?(Array) && sched[0] && sched[0]["cron"]
+pr_paths = (cross_on["pull_request"] || {})["paths"] || []
+[
+  "zed/backend/**",
+  "zed/prelude/rt_core/**",
+  "zed/selfhost/codegen/rt_zero_shim/**",
+  "zed/selfhost/stage1_driver/**",
+  "zed/selfhost/zedc_full/zero_shim_cli_bridge.zed",
+  "zed/selfhost/tooling/py_migrated/tests_s2/**",
+  "zed/selfhost/tooling/py_migrated/boot_gates/**",
+].each do |req_p|
+  raise "P8: pull_request paths missing #{req_p}" unless pr_paths.include?(req_p)
+end
+if pr_paths.any? { |p| p.include?("rt_shim") || p.include?("mcp_tty_bridge") }
+  raise "P8: pull_request paths must not keep legacy C-shim paths: #{pr_paths.inspect}"
+end
+raise "P8: hardcoded v0.9.1 found" if raws["cross-os-isa-syscalls.yml"].include?("v0.9.1")
+cnt = raws["cross-os-isa-syscalls.yml"].scan("scripts/build_pure_zed_release.sh resolve-tag").length
+raise "P8: expected 3 resolve-tag calls, got #{cnt}" unless cnt == 3
 
 # P9: PyPI skip-existing & idempotent npm script
 pypi_steps = docs["release.yml"]["jobs"]["publish_pypi"]["steps"]
-pypi_pub = [s for s in pypi_steps if str(s.get("uses", "")).startswith("pypa/gh-action-pypi-publish@")]
-assert pypi_pub and (pypi_pub[0].get("with") or {}).get("skip-existing") is True, "P9: PyPI skip-existing must be true"
-for wf in ("release.yml", "publish-single-channel.yml"):
-    assert "packaging/npm/publish_npm_tarballs.sh" in raws[wf], f"P9: {wf} must use publish_npm_tarballs.sh"
+pypi_pub = pypi_steps.select { |s| s["uses"].to_s.start_with?("pypa/gh-action-pypi-publish@") }
+unless !pypi_pub.empty? && (pypi_pub[0]["with"] || {})["skip-existing"] == true
+  raise "P9: PyPI skip-existing must be true"
+end
+%w[release.yml publish-single-channel.yml].each do |wf|
+  raise "P9: #{wf} must use publish_npm_tarballs.sh" unless raws[wf].include?("packaging/npm/publish_npm_tarballs.sh")
+end
 
 # P14: early RELEASE_NOTES check in both concurrent Step 1 jobs of release.yml
-for jname in ("cross_os_isa_qemu", "build"):
-    steps = docs["release.yml"]["jobs"][jname]["steps"]
-    idx = next((i for i, s in enumerate(steps) if "docs/RELEASE_NOTES_${TAG_NAME}.md" in str(s.get("run", ""))), -1)
-    assert 0 < idx <= 2, f"P14: release.yml:{jname} must check docs/RELEASE_NOTES_${{TAG_NAME}}.md early (idx={idx})"
-PY
+%w[cross_os_isa_qemu build].each do |jname|
+  steps = docs["release.yml"]["jobs"][jname]["steps"]
+  idx = steps.index { |s| s["run"].to_s.include?("docs/RELEASE_NOTES_${TAG_NAME}.md") } || -1
+  raise "P14: release.yml:#{jname} must check docs/RELEASE_NOTES_${TAG_NAME}.md early (idx=#{idx})" unless idx > 0 && idx <= 2
+end
+RB
 pass "Syntax, YAML, P2, P8, P9, P14, P16, and User Req #18 (Node 24 + 40-char SHA pinning)"
 
 # ============================================================================
@@ -167,14 +174,12 @@ pass "Syntax, YAML, P2, P8, P9, P14, P16, and User Req #18 (Node 24 + 40-char SH
 P6_DIR="${TMP_ROOT}/p6_sandbox"
 mkdir -p "${P6_DIR}/mock_bin" "${P6_DIR}/work/scripts" "${P6_DIR}/work/docs/site/api" "${P6_DIR}/work/docs/site/wasm"
 
-python3 - "${REPO_ROOT}/.github/workflows/deploy-docs-firebase.yml" "${P6_DIR}/refresh_step.sh" <<'PY'
-import sys, yaml
-doc = yaml.safe_load(open(sys.argv[1], "r", encoding="utf-8"))
-step = next(s for s in doc["jobs"]["deploy"]["steps"] if "scripts/update_docs_site_release.sh" in str(s.get("run", "")))
-with open(sys.argv[2], "w", encoding="utf-8") as f:
-    f.write("#!/usr/bin/env bash\n")
-    f.write(step["run"])
-PY
+ruby -ryaml - "${REPO_ROOT}/.github/workflows/deploy-docs-firebase.yml" "${P6_DIR}/refresh_step.sh" <<'RB'
+doc = YAML.safe_load(File.read(ARGV[0], encoding: "utf-8"), aliases: true)
+step = doc["jobs"]["deploy"]["steps"].find { |s| s["run"].to_s.include?("scripts/update_docs_site_release.sh") }
+raise "missing refresh step in deploy-docs-firebase.yml" unless step
+File.write(ARGV[1], "#!/usr/bin/env bash\n" + step["run"])
+RB
 chmod +x "${P6_DIR}/refresh_step.sh"
 bash -n "${P6_DIR}/refresh_step.sh" || fail "P6 extracted refresh step failed bash -n"
 

@@ -151,7 +151,9 @@ if [ -z "$LD_BIN" ]; then
   done
 fi
 [ -n "$LD_BIN" ] || die "no pure static ELF linker (ld.lld or ld) found on PATH"
-command -v python3 >/dev/null 2>&1 || die "python3 is required to decode emitted wasm hex"
+if [ ! -x "${ZED_REPO_GATE_BIN:-}" ] && ! command -v zed_repo_gate >/dev/null 2>&1 && ! command -v node >/dev/null 2>&1; then
+  die "zed_repo_gate or node is required to decode emitted wasm hex"
+fi
 if [ "$SKIP_E2E" -eq 0 ]; then
   command -v node >/dev/null 2>&1 || die "node is required for WebAssembly.validate + execution E2E"
 fi
@@ -343,13 +345,20 @@ emit_zed_to_wasm() {
   local out_wasm="$4"
   local hex_out="$STAGE_DIR/emitted.hex"
   ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$HARNESS_BIN" "$kind" "$mode" "$src_file" > "$hex_out"
-  python3 - "$hex_out" "$out_wasm" <<'PY'
-import sys
-hx = open(sys.argv[1], encoding="utf-8").read().strip()
-raw = bytes.fromhex(hx)
-assert len(raw) >= 8, f"emitted wasm too short: {len(raw)}"
-open(sys.argv[2], "wb").write(raw)
-PY
+  if [ -x "${ZED_REPO_GATE_BIN:-}" ] || command -v zed_repo_gate >/dev/null 2>&1; then
+    bash "$REPO_ROOT/scripts/lib_zed_repo_gate.sh" hex-decode-wasm "$hex_out" "$out_wasm" >/dev/null
+  else
+    node - "$hex_out" "$out_wasm" <<'NODE'
+const fs = require("node:fs");
+const [hexPath, outPath] = process.argv.slice(2);
+const hx = fs.readFileSync(hexPath, "utf8").trim();
+const raw = Buffer.from(hx, "hex");
+if (raw.length < 8) {
+  throw new Error(`emitted wasm too short: ${raw.length}`);
+}
+fs.writeFileSync(outPath, raw);
+NODE
+  fi
   [ -s "$out_wasm" ] || die "failed to emit non-empty wasm binary: $out_wasm"
 }
 

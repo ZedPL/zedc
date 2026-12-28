@@ -3,7 +3,7 @@
 # (the FPGA equivalent of QEMU for ARM64/RISC-V).
 #
 # Pipeline:
-#   Stage 0: Pure-Python silicon-exact `.bit` validation (13-byte magic, `a..e` TLV header,
+#   Stage 0: Silicon-exact `.bit` validation via Node.js (13-byte magic, `a..e` TLV header,
 #            sync word `0xAA995566`, Type-1/Type-2 packets, `IDCODE`, word-50 Hamming `icap_ecc`,
 #            2-zero-frame row separators, 37-bit reflected `CRC32-C`, and `DESYNC` tail).
 #   Stage 1: Project X-Ray `bitread` (`.bit` -> `.bits` frame/bit coordinates).
@@ -31,7 +31,7 @@ usage() {
 Usage: scripts/test_kintex7_bitstream_sim.sh [OPTIONS]
 
 External Xilinx Series-7 / Kintex-7 bitstream verification & simulation harness:
-  .bit -> [Python TLV/Sync/ECC/CRC32-C] -> bitread -> bit2fasm -> xc-fasm2bels -> verilator|iverilog
+  .bit -> [Stage-0 TLV/Sync/ECC/CRC32-C] -> bitread -> bit2fasm -> xc-fasm2bels -> verilator|iverilog
 
 Options:
   --bit <file>          Path to Xilinx Series-7 `.bit` bitstream file
@@ -177,8 +177,9 @@ print_install_instructions() {
      export PRJXRAY_DB_DIR=/opt/prjxray-db/kintex7
 
 3. f4pga-xc-fasm2bels (`xc-fasm2bels` — FASM to Series-7 structural Verilog netlist):
-     python3 -m pip install --upgrade pip
-     python3 -m pip install "git+https://github.com/f4pga/f4pga-xc-fasm2bels.git"
+     # Install xc-fasm2bels from the upstream repository:
+     #   https://github.com/f4pga/f4pga-xc-fasm2bels
+     # Follow the upstream repository instructions to install the `xc-fasm2bels` CLI on PATH.
      # Verify CLI entrypoint:
      xc-fasm2bels --help
 
@@ -299,8 +300,8 @@ resolve_simulator() {
 
 check_tools_report() {
   local missing=0
-  local p_python p_bitread p_bit2fasm p_f2b p_verilator p_iverilog p_vvp p_cells p_db
-  p_python="$(command -v python3 2>/dev/null || true)"
+  local p_node p_bitread p_bit2fasm p_f2b p_verilator p_iverilog p_vvp p_cells p_db
+  p_node="$(command -v node 2>/dev/null || true)"
   p_bitread="$(command -v bitread 2>/dev/null || true)"
   p_bit2fasm="$(command -v bit2fasm 2>/dev/null || true)"
   p_f2b="$(find_fasm2bels 2>/dev/null || true)"
@@ -311,7 +312,7 @@ check_tools_report() {
   p_db="$(find_prjxray_db 2>/dev/null || true)"
 
   echo "=== Kintex-7 External Bitstream Simulator Tool Check (--sim ${SIM_BACKEND}, --part ${PART}) ==="
-  printf '  %-20s : %s\n' "python3" "${p_python:-MISSING}"
+  printf '  %-20s : %s\n' "node" "${p_node:-MISSING}"
   printf '  %-20s : %s\n' "bitread (prjxray)" "${p_bitread:-MISSING}"
   printf '  %-20s : %s\n' "bit2fasm (prjxray)" "${p_bit2fasm:-MISSING}"
   printf '  %-20s : %s\n' "xc-fasm2bels" "${p_f2b:-MISSING}"
@@ -321,7 +322,7 @@ check_tools_report() {
   printf '  %-20s : %s\n' "xilinx cells_sim.v" "${p_cells:-MISSING}"
   printf '  %-20s : %s\n' "prjxray-db (kintex7)" "${p_db:-MISSING}"
 
-  [ -n "$p_python" ] || missing=1
+  [ -n "$p_node" ] || missing=1
   [ -n "$p_bitread" ] || missing=1
   [ -n "$p_bit2fasm" ] || missing=1
   [ -n "$p_f2b" ] || missing=1
@@ -347,319 +348,406 @@ check_tools_report() {
   return 0
 }
 
-validate_bitstream_python() {
+validate_bitstream_stage0() {
   local bit_path="$1"
   local part_base="$2"
   local check_ecc="$3"
 
-  command -v python3 >/dev/null 2>&1 || die "python3 is required for Stage 0 .bit validation"
+  command -v node >/dev/null 2>&1 || die "node is required for Stage 0 .bit validation"
   [ -f "$bit_path" ] || die "Bitstream file not found: $bit_path"
 
-  python3 - "$bit_path" "$part_base" "$check_ecc" <<'PY'
-import struct
-import sys
+  node - "$bit_path" "$part_base" "$check_ecc" <<'NODE'
+const fs = require("fs");
 
-bit_path = sys.argv[1]
-part_base = sys.argv[2]
-check_ecc = int(sys.argv[3]) != 0
+const bitPath = process.argv[2];
+const partBase = process.argv[3];
+const checkEcc = parseInt(process.argv[4], 10) !== 0;
 
-PART_IDCODES = {
-    "xc7k70t":  0x03647093,
-    "xc7k160t": 0x0364C093,
-    "xc7k325t": 0x03651093,
-    "xc7k410t": 0x03656093,
-    "xc7k480t": 0x0365B093,
+const PART_IDCODES = {
+  xc7k70t: 0x03647093,
+  xc7k160t: 0x0364c093,
+  xc7k325t: 0x03651093,
+  xc7k410t: 0x03656093,
+  xc7k480t: 0x0365b093,
+};
+
+const K7_SYNC_WORD = 0xaa995566;
+const K7_CRC32C_POLY = 0x82f63b78;
+const K7_FRAME_WORDS = 101;
+const K7_ECC_WORD_IDX = 50;
+const K7_ROW_SEP_FRAMES = 2;
+const K7_NOOP_WORD = 0x20000000;
+const K7_DUMMY_WORD = 0xffffffff;
+const K7_BUS_WIDTH_SYNC = 0x000000bb;
+const K7_BUS_WIDTH_DETECT = 0x11220044;
+const K7_KNOWN_REG_MASK = 0x815b7fff;
+
+const BIT_MAGIC = Buffer.from([
+  0x00, 0x09,
+  0x0f, 0xf0, 0x0f, 0xf0, 0x0f, 0xf0, 0x0f, 0xf0,
+  0x00, 0x00, 0x01,
+]);
+
+function hex(val, width) {
+  return (val >>> 0).toString(16).padStart(width, "0");
 }
 
-K7_SYNC_WORD        = 0xAA995566
-K7_CRC32C_POLY      = 0x82F63B78
-K7_FRAME_WORDS      = 101
-K7_ECC_WORD_IDX     = 50
-K7_ROW_SEP_FRAMES   = 2
-K7_NOOP_WORD        = 0x20000000
-K7_DUMMY_WORD       = 0xFFFFFFFF
-K7_BUS_WIDTH_SYNC   = 0x000000BB
-K7_BUS_WIDTH_DETECT = 0x11220044
-K7_KNOWN_REG_MASK   = 0x815B7FFF
+function fail(code, detail) {
+  process.stderr.write(`[bit-validate] FAIL (${code}): ${detail}\n`);
+  process.exit(1);
+}
 
-BIT_MAGIC = bytes([
-    0x00, 0x09,
-    0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0, 0x0F, 0xF0,
-    0x00, 0x00, 0x01,
-])
+function crc32cStep37(crc, regAddr, dataWord) {
+  let c = crc >>> 0;
+  const lo = dataWord >>> 0;
+  const hi = regAddr & 0x1f;
+  for (let k = 0; k < 32; k++) {
+    const bitIn = (lo >>> k) & 1;
+    const shifted = c >>> 1;
+    c = (c ^ bitIn) & 1 ? (shifted ^ K7_CRC32C_POLY) >>> 0 : shifted;
+  }
+  for (let k = 0; k < 5; k++) {
+    const bitIn = (hi >>> k) & 1;
+    const shifted = c >>> 1;
+    c = (c ^ bitIn) & 1 ? (shifted ^ K7_CRC32C_POLY) >>> 0 : shifted;
+  }
+  return c >>> 0;
+}
 
-def fail(code: str, detail: str) -> None:
-    sys.stderr.write(f"[bit-validate] FAIL ({code}): {detail}\n")
-    sys.exit(1)
+function icapEccWord(idx, word, ecc) {
+  let base;
+  if (idx > 37) base = idx * 32 + 4960;
+  else if (idx > 6) base = idx * 32 + 4928;
+  else base = idx * 32 + 4896;
+  const masked = (idx === K7_ECC_WORD_IDX ? word & 0xffffe000 : word) >>> 0;
+  let e = ecc;
+  for (let b = 0; b < 32; b++) {
+    if ((masked >>> b) & 1) {
+      e ^= base + b;
+    }
+  }
+  return e;
+}
 
-def crc32c_step_37(crc: int, reg_addr: int, data_word: int) -> int:
-    val37 = (data_word & 0xFFFFFFFF) | ((reg_addr & 0x1F) << 32)
-    c = crc & 0xFFFFFFFF
-    for k in range(37):
-        bit_in = (val37 >> k) & 1
-        shifted = c >> 1
-        if (c ^ bit_in) & 1:
-            c = shifted ^ K7_CRC32C_POLY
-        else:
-            c = shifted
-    return c
+function computeFrameEcc(words, frameBase) {
+  let raw = 0;
+  for (let idx = 0; idx < K7_FRAME_WORDS; idx++) {
+    raw = icapEccWord(idx, words[frameBase + idx], raw);
+  }
+  let p12 = 0;
+  for (let k = 0; k < 12; k++) {
+    p12 ^= (raw >>> k) & 1;
+  }
+  return raw ^ (p12 << 12);
+}
 
-def icap_ecc_word(idx: int, word: int, ecc: int) -> int:
-    if idx > 37:
-        base = idx * 32 + 4960
-    elif idx > 6:
-        base = idx * 32 + 4928
-    else:
-        base = idx * 32 + 4896
-    masked = (word & 0xFFFFE000) if idx == K7_ECC_WORD_IDX else (word & 0xFFFFFFFF)
-    e = ecc
-    for b in range(32):
-        if (masked >> b) & 1:
-            e ^= (base + b)
-    return e
+function isZeroFrame(words, frameBase) {
+  for (let i = 0; i < K7_FRAME_WORDS; i++) {
+    if (words[frameBase + i] !== 0) return false;
+  }
+  return true;
+}
 
-def compute_frame_ecc(words, frame_base: int) -> int:
-    raw = 0
-    for idx in range(K7_FRAME_WORDS):
-        raw = icap_ecc_word(idx, words[frame_base + idx], raw)
-    p12 = 0
-    for k in range(12):
-        p12 ^= (raw >> k) & 1
-    return raw ^ (p12 << 12)
+const data = fs.readFileSync(bitPath);
 
-def is_zero_frame(words, frame_base: int) -> bool:
-    for i in range(K7_FRAME_WORDS):
-        if words[frame_base + i] != 0:
-            return False
-    return True
+if (data.length === 0) {
+  fail("emptyInput", "bitstream file is empty");
+}
 
-with open(bit_path, "rb") as f:
-    data = f.read()
+if (data.length < 13 || !data.subarray(0, 13).equals(BIT_MAGIC)) {
+  fail("invalidHeaderMagic", "missing 13-byte Xilinx .bit magic preamble");
+}
 
-if not data:
-    fail("emptyInput", "bitstream file is empty")
+let pos = 13;
+const tlvStrings = {};
+for (const expectedKey of ["a", "b", "c", "d"]) {
+  if (pos + 3 > data.length) {
+    fail("truncatedTlv", `truncated TLV header before key '${expectedKey}'`);
+  }
+  const keyByte = data[pos];
+  if (keyByte !== expectedKey.charCodeAt(0)) {
+    fail("invalidTlvKey", `expected TLV key '${expectedKey}', got 0x${hex(keyByte, 2)}`);
+  }
+  const slen = data.readUInt16BE(pos + 1);
+  const endPos = pos + 3 + slen;
+  if (slen < 1 || endPos > data.length) {
+    fail("truncatedTlv", `TLV key '${expectedKey}' length ${slen} exceeds file size`);
+  }
+  if (data[endPos - 1] !== 0) {
+    fail("unterminatedTlvStr", `TLV key '${expectedKey}' string is not NUL-terminated`);
+  }
+  tlvStrings[expectedKey] = data.subarray(pos + 3, endPos - 1).toString("utf8");
+  pos = endPos;
+}
 
-if len(data) < 13 or data[:13] != BIT_MAGIC:
-    fail("invalidHeaderMagic", "missing 13-byte Xilinx .bit magic preamble")
+if (pos + 5 > data.length) {
+  fail("truncatedTlv", "truncated TLV header before payload key 'e'");
+}
+if (data[pos] !== 0x65) {
+  fail("invalidTlvKey", `expected payload TLV key 'e', got 0x${hex(data[pos], 2)}`);
+}
 
-pos = 13
-tlv_strings = {}
-for expected_key in (b"a", b"b", b"c", b"d"):
-    if pos + 3 > len(data):
-        fail("truncatedTlv", f"truncated TLV header before key '{expected_key.decode()}'")
-    key = data[pos:pos + 1]
-    if key != expected_key:
-        fail("invalidTlvKey", f"expected TLV key '{expected_key.decode()}', got 0x{key[0]:02x}")
-    slen = struct.unpack(">H", data[pos + 1:pos + 3])[0]
-    end_pos = pos + 3 + slen
-    if slen < 1 or end_pos > len(data):
-        fail("truncatedTlv", f"TLV key '{expected_key.decode()}' length {slen} exceeds file size")
-    if data[end_pos - 1] != 0:
-        fail("unterminatedTlvStr", f"TLV key '{expected_key.decode()}' string is not NUL-terminated")
-    tlv_strings[expected_key.decode()] = data[pos + 3:end_pos - 1].decode("utf-8", errors="replace")
-    pos = end_pos
+const plen = data.readUInt32BE(pos + 1);
+const poff = pos + 5;
+if (plen === 0 || plen % 4 !== 0) {
+  fail("invalidPayloadLen", `payload length ${plen} must be positive and 4-byte aligned`);
+}
+if (poff + plen > data.length) {
+  fail("truncatedTlv", `payload length ${plen} exceeds file size`);
+}
+if (poff + plen < data.length) {
+  fail("trailingBytes", `${data.length - (poff + plen)} trailing byte(s) after payload`);
+}
 
-if pos + 5 > len(data):
-    fail("truncatedTlv", "truncated TLV header before payload key 'e'")
-if data[pos:pos + 1] != b"e":
-    fail("invalidTlvKey", f"expected payload TLV key 'e', got 0x{data[pos]:02x}")
+const nwords = plen / 4;
+const words = new Uint32Array(nwords);
+for (let i = 0; i < nwords; i++) {
+  words[i] = data.readUInt32BE(poff + i * 4);
+}
 
-plen = struct.unpack(">I", data[pos + 1:pos + 5])[0]
-poff = pos + 5
-if plen == 0 or (plen % 4) != 0:
-    fail("invalidPayloadLen", f"payload length {plen} must be positive and 4-byte aligned")
-if poff + plen > len(data):
-    fail("truncatedTlv", f"payload length {plen} exceeds file size")
-if poff + plen < len(data):
-    fail("trailingBytes", f"{len(data) - (poff + plen)} trailing byte(s) after payload")
+// Strict pre-sync scan
+let syncIdx = -1;
+for (let i = 0; i < nwords; i++) {
+  const w = words[i];
+  if (w === K7_SYNC_WORD) {
+    syncIdx = i;
+    break;
+  }
+  if (
+    w !== K7_DUMMY_WORD &&
+    w !== K7_BUS_WIDTH_SYNC &&
+    w !== K7_BUS_WIDTH_DETECT &&
+    w !== K7_NOOP_WORD
+  ) {
+    fail("invalidPreSyncWord", `unexpected word 0x${hex(w, 8)} at payload word ${i} before sync word`);
+  }
+}
+if (syncIdx < 0) {
+  fail("missingSyncWord", "Xilinx Series-7 sync word 0xAA995566 not found");
+}
 
-nwords = plen // 4
-words = struct.unpack(f">{nwords}I", data[poff:poff + plen])
+const expectedIdcode = PART_IDCODES[partBase];
+let crc = 0;
+let crcChecks = 0;
+let idcode = 0;
+let idcodeSeen = false;
+let wcfgSeen = false;
+let frames = 0;
+let rowSeps = 0;
+let desynced = false;
+let postNoops = 0;
+let expectT2 = false;
+let t1Reg = -1;
+let pkts = 0;
 
-# Strict pre-sync scan
-sync_idx = -1
-for i, w in enumerate(words):
-    if w == K7_SYNC_WORD:
-        sync_idx = i
-        break
-    if w not in (K7_DUMMY_WORD, K7_BUS_WIDTH_SYNC, K7_BUS_WIDTH_DETECT, K7_NOOP_WORD):
-        fail("invalidPreSyncWord", f"unexpected word 0x{w:08x} at payload word {i} before sync word")
-if sync_idx < 0:
-    fail("missingSyncWord", "Xilinx Series-7 sync word 0xAA995566 not found")
+function applyRegWrite(reg, base, wc) {
+  if (reg < 0 || reg > 31 || (((1 << reg) & K7_KNOWN_REG_MASK) >>> 0) === 0) {
+    fail("invalidHeaderType", `unknown Series-7 configuration register ${reg}`);
+  }
+  if (reg === 0) {
+    // CRC
+    if (wc !== 1) {
+      fail("invalidWordCount", `CRC write requires 1 word, got ${wc}`);
+    }
+    const w = words[base];
+    if (w !== crc || crc32cStep37(crc, 0, w) !== 0) {
+      fail("crcMismatch", `CRC32-C mismatch: expected 0x${hex(crc, 8)}, got 0x${hex(w, 8)}`);
+    }
+    crc = 0;
+    crcChecks += 1;
+  } else if (reg === 4) {
+    // CMD
+    if (wc !== 1) {
+      fail("invalidWordCount", `CMD write requires 1 word, got ${wc}`);
+    }
+    const cmd = words[base];
+    if (cmd === 7) {
+      // RCRC
+      crc = 0;
+    } else {
+      crc = crc32cStep37(crc, 4, cmd);
+      if (cmd === 1) {
+        // WCFG
+        wcfgSeen = true;
+      } else if (cmd === 13) {
+        // DESYNC
+        desynced = true;
+      }
+    }
+  } else if (reg === 12) {
+    // IDCODE
+    if (wc !== 1) {
+      fail("invalidWordCount", `IDCODE write requires 1 word, got ${wc}`);
+    }
+    const w = words[base];
+    if (((w & 0x0fffffff) >>> 0) !== ((expectedIdcode & 0x0fffffff) >>> 0)) {
+      fail(
+        "idcodeMismatch",
+        `IDCODE mismatch for ${partBase}: expected 0x${hex(expectedIdcode, 8)}, got 0x${hex(w, 8)}`
+      );
+    }
+    crc = crc32cStep37(crc, 12, w);
+    idcode = w;
+    idcodeSeen = true;
+  } else if (reg === 2) {
+    // FDRI
+    if (!idcodeSeen) {
+      fail("missingIdcode", "FDRI write before IDCODE");
+    }
+    if (!wcfgSeen) {
+      fail("missingWcfg", "FDRI write before CMD=WCFG");
+    }
+    if (wc <= 0 || wc % K7_FRAME_WORDS !== 0) {
+      fail("invalidFrameLen", `FDRI word count ${wc} is not a positive multiple of ${K7_FRAME_WORDS}`);
+    }
+    const nframes = wc / K7_FRAME_WORDS;
+    if (nframes < K7_ROW_SEP_FRAMES) {
+      fail("missingRowSeparator", `FDRI burst has ${nframes} frame(s), need >= ${K7_ROW_SEP_FRAMES}`);
+    }
+    if (checkEcc) {
+      for (let fidx = 0; fidx < nframes; fidx++) {
+        const fbase = base + fidx * K7_FRAME_WORDS;
+        const storedEcc = words[fbase + K7_ECC_WORD_IDX] & 0x1fff;
+        const calcEcc = computeFrameEcc(words, fbase);
+        if (storedEcc !== calcEcc) {
+          fail(
+            "eccMismatch",
+            `frame ${fidx} word-50 icap_ecc mismatch: stored 0x${hex(storedEcc, 4)}, expected 0x${hex(calcEcc, 4)}`
+          );
+        }
+      }
+    }
+    if (
+      !(
+        isZeroFrame(words, base + (nframes - 2) * K7_FRAME_WORDS) &&
+        isZeroFrame(words, base + (nframes - 1) * K7_FRAME_WORDS)
+      )
+    ) {
+      fail("missingRowSeparator", "FDRI burst missing trailing 2-zero-frame pipeline flush separator");
+    }
+    let fidx = 0;
+    while (fidx + 1 < nframes) {
+      if (
+        isZeroFrame(words, base + fidx * K7_FRAME_WORDS) &&
+        isZeroFrame(words, base + (fidx + 1) * K7_FRAME_WORDS)
+      ) {
+        rowSeps += 1;
+        fidx += 2;
+      } else {
+        fidx += 1;
+      }
+    }
+    for (let k = 0; k < wc; k++) {
+      crc = crc32cStep37(crc, 2, words[base + k]);
+    }
+    frames += nframes;
+  } else {
+    for (let k = 0; k < wc; k++) {
+      crc = crc32cStep37(crc, reg, words[base + k]);
+    }
+  }
+}
 
-expected_idcode = PART_IDCODES[part_base]
-crc = 0
-crc_checks = 0
-idcode = 0
-idcode_seen = False
-wcfg_seen = False
-frames = 0
-row_seps = 0
-desynced = False
-post_noops = 0
-expect_t2 = False
-t1_reg = -1
-pkts = 0
+let idx = syncIdx + 1;
+while (idx < nwords) {
+  const hdr = words[idx];
+  if (desynced) {
+    if (hdr !== K7_NOOP_WORD) {
+      fail("postDesyncPacket", `non-NOOP word 0x${hex(hdr, 8)} at word ${idx} after DESYNC`);
+    }
+    idx += 1;
+    pkts += 1;
+    postNoops += 1;
+    continue;
+  }
 
-def apply_reg_write(reg: int, base: int, wc: int) -> None:
-    global crc, crc_checks, idcode, idcode_seen, wcfg_seen, frames, row_seps, desynced
-    if reg < 0 or reg > 31 or ((1 << reg) & K7_KNOWN_REG_MASK) == 0:
-        fail("invalidHeaderType", f"unknown Series-7 configuration register {reg}")
-    if reg == 0:  # CRC
-        if wc != 1:
-            fail("invalidWordCount", f"CRC write requires 1 word, got {wc}")
-        w = words[base]
-        if w != crc or crc32c_step_37(crc, 0, w) != 0:
-            fail("crcMismatch", f"CRC32-C mismatch: expected 0x{crc:08x}, got 0x{w:08x}")
-        crc = 0
-        crc_checks += 1
-    elif reg == 4:  # CMD
-        if wc != 1:
-            fail("invalidWordCount", f"CMD write requires 1 word, got {wc}")
-        cmd = words[base]
-        if cmd == 7:  # RCRC
-            crc = 0
-        else:
-            crc = crc32c_step_37(crc, 4, cmd)
-            if cmd == 1:  # WCFG
-                wcfg_seen = True
-            elif cmd == 13:  # DESYNC
-                desynced = True
-    elif reg == 12:  # IDCODE
-        if wc != 1:
-            fail("invalidWordCount", f"IDCODE write requires 1 word, got {wc}")
-        w = words[base]
-        if (w & 0x0FFFFFFF) != (expected_idcode & 0x0FFFFFFF):
-            fail(
-                "idcodeMismatch",
-                f"IDCODE mismatch for {part_base}: expected 0x{expected_idcode:08x}, got 0x{w:08x}",
-            )
-        crc = crc32c_step_37(crc, 12, w)
-        idcode = w
-        idcode_seen = True
-    elif reg == 2:  # FDRI
-        if not idcode_seen:
-            fail("missingIdcode", "FDRI write before IDCODE")
-        if not wcfg_seen:
-            fail("missingWcfg", "FDRI write before CMD=WCFG")
-        if wc <= 0 or (wc % K7_FRAME_WORDS) != 0:
-            fail("invalidFrameLen", f"FDRI word count {wc} is not a positive multiple of {K7_FRAME_WORDS}")
-        nframes = wc // K7_FRAME_WORDS
-        if nframes < K7_ROW_SEP_FRAMES:
-            fail("missingRowSeparator", f"FDRI burst has {nframes} frame(s), need >= {K7_ROW_SEP_FRAMES}")
-        if check_ecc:
-            for fidx in range(nframes):
-                fbase = base + fidx * K7_FRAME_WORDS
-                stored_ecc = words[fbase + K7_ECC_WORD_IDX] & 0x1FFF
-                calc_ecc = compute_frame_ecc(words, fbase)
-                if stored_ecc != calc_ecc:
-                    fail(
-                        "eccMismatch",
-                        f"frame {fidx} word-50 icap_ecc mismatch: stored 0x{stored_ecc:04x}, expected 0x{calc_ecc:04x}",
-                    )
-        if not (
-            is_zero_frame(words, base + (nframes - 2) * K7_FRAME_WORDS)
-            and is_zero_frame(words, base + (nframes - 1) * K7_FRAME_WORDS)
-        ):
-            fail("missingRowSeparator", "FDRI burst missing trailing 2-zero-frame pipeline flush separator")
-        fidx = 0
-        while fidx + 1 < nframes:
-            if is_zero_frame(words, base + fidx * K7_FRAME_WORDS) and is_zero_frame(
-                words, base + (fidx + 1) * K7_FRAME_WORDS
-            ):
-                row_seps += 1
-                fidx += 2
-            else:
-                fidx += 1
-        for k in range(wc):
-            crc = crc32c_step_37(crc, 2, words[base + k])
-        frames += nframes
-    else:
-        for k in range(wc):
-            crc = crc32c_step_37(crc, reg, words[base + k])
+  const htype = (hdr >>> 29) & 0x7;
+  const op = (hdr >>> 27) & 0x3;
+  if (expectT2 && htype !== 2) {
+    fail("orphanType2", `expected Type-2 packet after zero-count Type-1 at word ${idx}`);
+  }
 
-idx = sync_idx + 1
-while idx < nwords:
-    hdr = words[idx]
-    if desynced:
-        if hdr != K7_NOOP_WORD:
-            fail("postDesyncPacket", f"non-NOOP word 0x{hdr:08x} at word {idx} after DESYNC")
-        idx += 1
-        pkts += 1
-        post_noops += 1
-        continue
+  if (htype === 1) {
+    if (((hdr >>> 18) & 0x1ff) !== 0 || ((hdr >>> 11) & 0x3) !== 0) {
+      fail("reservedBitsSet", `reserved bits set in Type-1 header 0x${hex(hdr, 8)} at word ${idx}`);
+    }
+    const reg = (hdr >>> 13) & 0x1f;
+    const wc = hdr & 0x7ff;
+    if (op === 0) {
+      if (wc !== 0) {
+        fail("invalidWordCount", `NOOP packet has non-zero word count ${wc}`);
+      }
+      idx += 1;
+      pkts += 1;
+      expectT2 = false;
+    } else if (op === 2) {
+      if (wc === 0) {
+        idx += 1;
+        pkts += 1;
+        expectT2 = true;
+        t1Reg = reg;
+      } else {
+        if (idx + 1 + wc > nwords) {
+          fail("truncatedPacket", `Type-1 packet at word ${idx} truncated (needs ${wc} words)`);
+        }
+        applyRegWrite(reg, idx + 1, wc);
+        idx += 1 + wc;
+        pkts += 1;
+        expectT2 = false;
+        t1Reg = reg;
+      }
+    } else {
+      fail("invalidOpcode", `unsupported Type-1 opcode ${op} at word ${idx}`);
+    }
+  } else if (htype === 2) {
+    if (!expectT2) {
+      fail("orphanType2", `unexpected Type-2 packet without preceding Type-1 at word ${idx}`);
+    }
+    if (op !== 2) {
+      fail("invalidOpcode", `unsupported Type-2 opcode ${op} at word ${idx}`);
+    }
+    const wc = hdr & 0x07ffffff;
+    if (wc <= 0) {
+      fail("invalidWordCount", `Type-2 packet at word ${idx} has zero word count`);
+    }
+    if (idx + 1 + wc > nwords) {
+      fail("truncatedPacket", `Type-2 packet at word ${idx} truncated (needs ${wc} words)`);
+    }
+    applyRegWrite(t1Reg, idx + 1, wc);
+    idx += 1 + wc;
+    pkts += 1;
+    expectT2 = false;
+  } else {
+    fail("invalidHeaderType", `invalid packet header type ${htype} at word ${idx}`);
+  }
+}
 
-    htype = (hdr >> 29) & 0x7
-    op = (hdr >> 27) & 0x3
-    if expect_t2 and htype != 2:
-        fail("orphanType2", f"expected Type-2 packet after zero-count Type-1 at word {idx}")
+if (!idcodeSeen) {
+  fail("missingIdcode", "bitstream missing IDCODE register write");
+}
+if (crcChecks === 0) {
+  fail("missingCrcCheck", "bitstream missing CRC32-C verification packet");
+}
+if (!desynced) {
+  fail("missingDesync", "bitstream missing CMD=DESYNC tail");
+}
+if (expectT2) {
+  fail("orphanType2", "stream ended while expecting Type-2 packet");
+}
 
-    if htype == 1:
-        if ((hdr >> 18) & 0x1FF) != 0 or ((hdr >> 11) & 0x3) != 0:
-            fail("reservedBitsSet", f"reserved bits set in Type-1 header 0x{hdr:08x} at word {idx}")
-        reg = (hdr >> 13) & 0x1F
-        wc = hdr & 0x7FF
-        if op == 0:
-            if wc != 0:
-                fail("invalidWordCount", f"NOOP packet has non-zero word count {wc}")
-            idx += 1
-            pkts += 1
-            expect_t2 = False
-        elif op == 2:
-            if wc == 0:
-                idx += 1
-                pkts += 1
-                expect_t2 = True
-                t1_reg = reg
-            else:
-                if idx + 1 + wc > nwords:
-                    fail("truncatedPacket", f"Type-1 packet at word {idx} truncated (needs {wc} words)")
-                apply_reg_write(reg, idx + 1, wc)
-                idx += 1 + wc
-                pkts += 1
-                expect_t2 = False
-                t1_reg = reg
-        else:
-            fail("invalidOpcode", f"unsupported Type-1 opcode {op} at word {idx}")
-    elif htype == 2:
-        if not expect_t2:
-            fail("orphanType2", f"unexpected Type-2 packet without preceding Type-1 at word {idx}")
-        if op != 2:
-            fail("invalidOpcode", f"unsupported Type-2 opcode {op} at word {idx}")
-        wc = hdr & 0x07FFFFFF
-        if wc <= 0:
-            fail("invalidWordCount", f"Type-2 packet at word {idx} has zero word count")
-        if idx + 1 + wc > nwords:
-            fail("truncatedPacket", f"Type-2 packet at word {idx} truncated (needs {wc} words)")
-        apply_reg_write(t1_reg, idx + 1, wc)
-        idx += 1 + wc
-        pkts += 1
-        expect_t2 = False
-    else:
-        fail("invalidHeaderType", f"invalid packet header type {htype} at word {idx}")
-
-if not idcode_seen:
-    fail("missingIdcode", "bitstream missing IDCODE register write")
-if crc_checks == 0:
-    fail("missingCrcCheck", "bitstream missing CRC32-C verification packet")
-if not desynced:
-    fail("missingDesync", "bitstream missing CMD=DESYNC tail")
-if expect_t2:
-    fail("orphanType2", "stream ended while expecting Type-2 packet")
-
-print(
-    f"[bit-validate] OK: design={tlv_strings['a']} part={tlv_strings['b']} "
-    f"date={tlv_strings['c']} time={tlv_strings['d']} "
-    f"idcode=0x{idcode:08x} words={nwords} sync_idx={sync_idx} "
-    f"packets={pkts} frames={frames} row_seps={row_seps} "
-    f"crc_checks={crc_checks} post_desync_noops={post_noops} ecc={'on' if check_ecc else 'off'}"
-)
-PY
+console.log(
+  `[bit-validate] OK: design=${tlvStrings.a} part=${tlvStrings.b} ` +
+    `date=${tlvStrings.c} time=${tlvStrings.d} ` +
+    `idcode=0x${hex(idcode, 8)} words=${nwords} sync_idx=${syncIdx} ` +
+    `packets=${pkts} frames=${frames} row_seps=${rowSeps} ` +
+    `crc_checks=${crcChecks} post_desync_noops=${postNoops} ecc=${checkEcc ? "on" : "off"}`
+);
+NODE
 }
 
 if [ "$CHECK_TOOLS" -eq 1 ]; then
   if [ -n "$BIT_FILE" ]; then
-    validate_bitstream_python "$BIT_FILE" "$PART_BASE" "$CHECK_ECC"
+    validate_bitstream_stage0 "$BIT_FILE" "$PART_BASE" "$CHECK_ECC"
   fi
   check_tools_report
   exit $?
@@ -667,7 +755,7 @@ fi
 
 if [ "$DRY_RUN" -eq 1 ]; then
   if [ -n "$BIT_FILE" ]; then
-    validate_bitstream_python "$BIT_FILE" "$PART_BASE" "$CHECK_ECC"
+    validate_bitstream_stage0 "$BIT_FILE" "$PART_BASE" "$CHECK_ECC"
   fi
   DB_DISPLAY="${PRJXRAY_DB:-<PRJXRAY_DB_DIR>}"
   CELLS_DISPLAY="$(find_cells_sim 2>/dev/null || printf '<yosys>/xilinx/cells_sim.v')"
@@ -678,7 +766,7 @@ if [ "$DRY_RUN" -eq 1 ]; then
 
   cat <<EOF
 [dry-run] Planned Series-7 Bitstream Simulation Pipeline (part=${PART}, base=${PART_BASE}, sim=${SIM_DISPLAY}):
-  Stage 0 (Python)      : validate TLV/sync/IDCODE/ECC/CRC32-C on ${BIT_DISPLAY}
+  Stage 0 (validator)   : validate TLV/sync/IDCODE/ECC/CRC32-C on ${BIT_DISPLAY}
   Stage 1 (bitread)     : bitread --part_file ${DB_DISPLAY}/${PART}/part.yaml -o <work>/design.bits -z -y ${BIT_DISPLAY}
   Stage 2 (bit2fasm)    : bit2fasm --db-root ${DB_DISPLAY} --part ${PART} --bitread bitread ${BIT_DISPLAY} > <work>/design.fasm
   Stage 3 (fasm2bels)   : xc-fasm2bels --db_root ${DB_DISPLAY} --part ${PART} --fasm_file <work>/design.fasm --verilog_file <work>/design_reconstructed.v --xdc_file <work>/design_reconstructed.xdc
@@ -693,8 +781,8 @@ fi
 [ -n "$TB_FILE" ] || die_usage "--tb <verilog_tb> is required for full bitstream simulation"
 [ -f "$TB_FILE" ] || die "Verilog testbench file not found: $TB_FILE"
 
-# Stage 0: Pure-Python silicon-exact `.bit` validation (always runs first!)
-validate_bitstream_python "$BIT_FILE" "$PART_BASE" "$CHECK_ECC"
+# Stage 0: Silicon-exact `.bit` validation (always runs first!)
+validate_bitstream_stage0 "$BIT_FILE" "$PART_BASE" "$CHECK_ECC"
 
 # Verify all required external EDA tools before launching Stages 1..4
 BITREAD_BIN="$(command -v bitread 2>/dev/null || true)"

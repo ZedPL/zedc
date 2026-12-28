@@ -178,49 +178,67 @@ verify_binary_format_and_arch() {
   local bin_path="$1"
   local want_fmt="$2"
   local want_arch="$3"
-  if command -v python3 >/dev/null 2>&1; then
-    if ! python3 - "$bin_path" "$want_fmt" "$want_arch" <<'PY'
-import struct, sys
+  if command -v node >/dev/null 2>&1; then
+    if ! node - "$bin_path" "$want_fmt" "$want_arch" <<'NODE'
+const fs = require("fs");
 
-path, fmt, arch = sys.argv[1:4]
-with open(path, "rb") as f:
-    raw = f.read(4096)
+const [filePath, fmt, arch] = process.argv.slice(2);
+const fd = fs.openSync(filePath, "r");
+const buf = Buffer.alloc(4096);
+const n = fs.readSync(fd, buf, 0, 4096, 0);
+fs.closeSync(fd);
+const raw = buf.subarray(0, n);
 
-if fmt == "elf":
-    if len(raw) < 20 or raw[:4] != b"\x7fELF":
-        sys.exit(f"expected ELF binary for {path}, got magic {raw[:4]!r}")
-    if raw[4] != 2 or raw[5] != 1:
-        sys.exit(f"expected 64-bit little-endian ELF for {path}, got class={raw[4]} data={raw[5]}")
-    e_machine = struct.unpack_from("<H", raw, 18)[0]
-    want_map = {"x86_64": 62, "arm64": 183, "riscv64": 243}
-    want = want_map.get(arch)
-    if want is not None and e_machine != want:
-        sys.exit(f"ELF e_machine mismatch for {path}: expected {want} ({arch}), got {e_machine}")
-elif fmt == "pe":
-    if len(raw) < 64 or raw[:2] != b"MZ":
-        sys.exit(f"expected PE/MZ binary for {path}, got magic {raw[:2]!r}")
-    pe_off = struct.unpack_from("<I", raw, 60)[0]
-    if pe_off + 6 > len(raw) or raw[pe_off:pe_off+4] != b"PE\x00\x00":
-        sys.exit(f"missing PE header signature in {path}")
-    machine = struct.unpack_from("<H", raw, pe_off + 4)[0]
-    want_map = {"x86_64": 0x8664, "arm64": 0xAA64}
-    want = want_map.get(arch)
-    if want is not None and machine != want:
-        sys.exit(f"PE Machine mismatch for {path}: expected 0x{want:04x} ({arch}), got 0x{machine:04x}")
-elif fmt == "macho":
-    if len(raw) < 8 or struct.unpack_from("<I", raw, 0)[0] != 0xFEEDFACF:
-        sys.exit(f"expected 64-bit little-endian Mach-O binary for {path}")
-    cputype = struct.unpack_from("<I", raw, 4)[0]
-    want_map = {"x86_64": 0x01000007, "arm64": 0x0100000C}
-    want = want_map.get(arch)
-    if want is not None and cputype != want:
-        sys.exit(f"Mach-O cputype mismatch for {path}: expected 0x{want:08x} ({arch}), got 0x{cputype:08x}")
-elif fmt == "wasm":
-    if len(raw) < 8 or raw[:8] != b"\x00asm\x01\x00\x00\x00":
-        sys.exit(f"expected Wasm v1 module for {path}, got header {raw[:8]!r}")
-else:
-    sys.exit(f"unsupported binary format check: {fmt}")
-PY
+function fail(msg) {
+  console.error(msg);
+  process.exit(1);
+}
+
+if (fmt === "elf") {
+  if (raw.length < 20 || !raw.subarray(0, 4).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46]))) {
+    fail(`expected ELF binary for ${filePath}, got magic 0x${raw.subarray(0, 4).toString("hex")}`);
+  }
+  if (raw[4] !== 2 || raw[5] !== 1) {
+    fail(`expected 64-bit little-endian ELF for ${filePath}, got class=${raw[4]} data=${raw[5]}`);
+  }
+  const eMachine = raw.readUInt16LE(18);
+  const wantMap = { x86_64: 62, arm64: 183, riscv64: 243 };
+  const want = wantMap[arch];
+  if (want !== undefined && eMachine !== want) {
+    fail(`ELF e_machine mismatch for ${filePath}: expected ${want} (${arch}), got ${eMachine}`);
+  }
+} else if (fmt === "pe") {
+  if (raw.length < 64 || raw[0] !== 0x4d || raw[1] !== 0x5a) {
+    fail(`expected PE/MZ binary for ${filePath}, got magic 0x${raw.subarray(0, 2).toString("hex")}`);
+  }
+  const peOff = raw.readUInt32LE(60);
+  if (peOff + 6 > raw.length || !raw.subarray(peOff, peOff + 4).equals(Buffer.from([0x50, 0x45, 0x00, 0x00]))) {
+    fail(`missing PE header signature in ${filePath}`);
+  }
+  const machine = raw.readUInt16LE(peOff + 4);
+  const wantMap = { x86_64: 0x8664, arm64: 0xaa64 };
+  const want = wantMap[arch];
+  if (want !== undefined && machine !== want) {
+    fail(`PE Machine mismatch for ${filePath}: expected 0x${want.toString(16).padStart(4, "0")} (${arch}), got 0x${machine.toString(16).padStart(4, "0")}`);
+  }
+} else if (fmt === "macho") {
+  if (raw.length < 8 || raw.readUInt32LE(0) !== 0xfeedfacf) {
+    fail(`expected 64-bit little-endian Mach-O binary for ${filePath}`);
+  }
+  const cputype = raw.readUInt32LE(4);
+  const wantMap = { x86_64: 0x01000007, arm64: 0x0100000c };
+  const want = wantMap[arch];
+  if (want !== undefined && cputype !== want) {
+    fail(`Mach-O cputype mismatch for ${filePath}: expected 0x${want.toString(16).padStart(8, "0")} (${arch}), got 0x${cputype.toString(16).padStart(8, "0")}`);
+  }
+} else if (fmt === "wasm") {
+  if (raw.length < 8 || !raw.subarray(0, 8).equals(Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]))) {
+    fail(`expected Wasm v1 module for ${filePath}, got header 0x${raw.subarray(0, 8).toString("hex")}`);
+  }
+} else {
+  fail(`unsupported binary format check: ${fmt}`);
+}
+NODE
     then
       rm -f "$bin_path"
       die "output binary format/architecture mismatch for ${bin_path} (expected format=${want_fmt}, arch=${want_arch})"
@@ -255,7 +273,7 @@ PY
         ;;
       *)
         rm -f "$bin_path"
-        die "python3 required to verify ${want_fmt} header for ${bin_path}"
+        die "node required to verify ${want_fmt} header for ${bin_path}"
         ;;
     esac
   fi
@@ -288,230 +306,398 @@ sign_macho_pure_zed_spec() {
   local macho_path="$1"
   local ident="$2"
   local plist_path="$3"
-  command -v python3 >/dev/null 2>&1 || die "python3 required for pure-zed Mach-O JIT signing"
-  python3 - "$macho_path" "$ident" "$plist_path" <<'PY'
-import hashlib, os, plistlib, stat, struct, sys
+  command -v node >/dev/null 2>&1 || die "node required for pure-zed Mach-O JIT signing"
+  node - "$macho_path" "$ident" "$plist_path" <<'NODE'
+const crypto = require("crypto");
+const fs = require("fs");
 
-macho_path, ident, plist_path = sys.argv[1:4]
-with open(macho_path, "rb") as f:
-    raw = bytearray(f.read())
+const [machoPath, ident, plistPath] = process.argv.slice(2);
 
-if len(raw) < 32 or struct.unpack_from("<I", raw, 0)[0] != 0xFEEDFACF:
-    sys.exit(f"not a 64-bit little-endian Mach-O binary: {macho_path}")
+function fail(msg) {
+  console.error(msg);
+  process.exit(1);
+}
 
-with open(plist_path, "rb") as pf:
-    xml_bytes = pf.read()
+function parseXmlPlistDict(xmlBytes) {
+  let xml = xmlBytes.toString("utf8").replace(/^\uFEFF/, "");
+  xml = xml.replace(/<!--[\s\S]*?-->/g, "");
+  xml = xml.replace(/<\?[\s\S]*?\?>/g, "");
+  xml = xml.replace(/<!DOCTYPE[\s\S]*?>/gi, "");
+  let i = 0;
+  const n = xml.length;
+  function skipWs() {
+    while (i < n && /\s/.test(xml[i])) i++;
+  }
+  function unescapeXml(s) {
+    return s
+      .replace(/&lt;/g, "<")
+      .replace(/&gt;/g, ">")
+      .replace(/&quot;/g, '"')
+      .replace(/&apos;/g, "'")
+      .replace(/&amp;/g, "&");
+  }
+  function readTag() {
+    skipWs();
+    if (i >= n || xml[i] !== "<") throw new Error("expected '<'");
+    const end = xml.indexOf(">", i + 1);
+    if (end < 0) throw new Error("unterminated tag");
+    const raw = xml.slice(i + 1, end).trim();
+    i = end + 1;
+    return raw;
+  }
+  function readTextUntil(closeTag) {
+    const marker = `</${closeTag}>`;
+    const end = xml.indexOf(marker, i);
+    if (end < 0) throw new Error(`missing ${marker}`);
+    const txt = xml.slice(i, end);
+    i = end + marker.length;
+    return unescapeXml(txt);
+  }
+  function parseValue() {
+    const raw = readTag();
+    if (raw === "true/" || raw === "true /") return true;
+    if (raw === "false/" || raw === "false /") return false;
+    if (raw === "dict/" || raw === "dict /") return {};
+    if (raw === "array/" || raw === "array /") return [];
+    if (raw === "string/" || raw === "string /") return "";
+    if (raw === "dict") {
+      const obj = {};
+      while (true) {
+        skipWs();
+        if (xml.startsWith("</dict>", i)) {
+          i += 7;
+          return obj;
+        }
+        const kt = readTag();
+        if (kt !== "key") throw new Error(`expected <key>, got <${kt}>`);
+        const k = readTextUntil("key");
+        obj[k] = parseValue();
+      }
+    }
+    if (raw === "array") {
+      const arr = [];
+      while (true) {
+        skipWs();
+        if (xml.startsWith("</array>", i)) {
+          i += 8;
+          return arr;
+        }
+        arr.push(parseValue());
+      }
+    }
+    if (raw === "string" || raw === "data" || raw === "date") return readTextUntil(raw);
+    if (raw === "integer") return parseInt(readTextUntil("integer").trim(), 10);
+    if (raw === "real") return parseFloat(readTextUntil("real").trim());
+    throw new Error(`unexpected plist tag <${raw}>`);
+  }
+  const openPlist = readTag();
+  if (!/^plist(\s|$)/.test(openPlist)) throw new Error("missing <plist> root");
+  if (openPlist.endsWith("/")) throw new Error("empty <plist/>");
+  const root = parseValue();
+  const closePlist = readTag();
+  if (closePlist !== "/plist") throw new Error("missing </plist>");
+  skipWs();
+  if (i !== n) throw new Error("trailing content after </plist>");
+  if (root === null || typeof root !== "object" || Array.isArray(root)) return null;
+  return root;
+}
 
-ncmds, sizeofcmds = struct.unpack_from("<II", raw, 16)
-end_cmds = 32 + sizeofcmds
-if end_cmds > len(raw):
-    sys.exit("invalid Mach-O 64 load command bounds")
+let raw = Buffer.from(fs.readFileSync(machoPath));
+if (raw.length < 32 || raw.readUInt32LE(0) !== 0xfeedfacf) {
+  fail(`not a 64-bit little-endian Mach-O binary: ${machoPath}`);
+}
 
-cs_lc_off = None
-cs_dataoff = None
-text_fileoff = 0
-text_filesize = 0
-le_lc_off = None
-le_fileoff = None
-min_sect_off = len(raw)
+const xmlBytes = fs.readFileSync(plistPath);
+const ncmds = raw.readUInt32LE(16);
+const sizeofcmds = raw.readUInt32LE(20);
+const endCmds = 32 + sizeofcmds;
+if (endCmds > raw.length) {
+  fail("invalid Mach-O 64 load command bounds");
+}
 
-off = 32
-for _ in range(ncmds):
-    if off + 8 > end_cmds:
-        break
-    cmd, csz = struct.unpack_from("<II", raw, off)
-    if csz < 8 or off + csz > end_cmds:
-        break
-    if cmd == 0x1D and csz >= 16:
-        cs_lc_off = off
-        cs_dataoff = struct.unpack_from("<I", raw, off + 8)[0]
-    elif cmd == 0x19 and csz >= 72:
-        segname = bytes(raw[off + 8 : off + 24]).split(b"\x00", 1)[0]
-        fileoff, filesize = struct.unpack_from("<QQ", raw, off + 40)
-        nsects = struct.unpack_from("<I", raw, off + 64)[0]
-        if filesize > 0 and fileoff > 0 and fileoff < min_sect_off:
-            min_sect_off = fileoff
-        if segname == b"__TEXT":
-            text_fileoff, text_filesize = fileoff, filesize
-            for s in range(nsects):
-                soff = off + 72 + s * 80
-                if soff + 80 <= off + csz:
-                    sec_foff = struct.unpack_from("<I", raw, soff + 48)[0]
-                    if sec_foff > 0 and sec_foff < min_sect_off:
-                        min_sect_off = sec_foff
-        elif segname == b"__LINKEDIT":
-            le_lc_off = off
-            le_fileoff = fileoff
-    off += csz
+let csLcOff = null;
+let csDataoff = null;
+let textFileoff = 0n;
+let textFilesize = 0n;
+let leLcOff = null;
+let leFileoff = null;
+let minSectOff = raw.length;
 
-if le_lc_off is None or le_fileoff is None:
-    sys.exit("Mach-O 64 missing __LINKEDIT segment")
+let off = 32;
+for (let idx = 0; idx < ncmds; idx++) {
+  if (off + 8 > endCmds) break;
+  const cmd = raw.readUInt32LE(off);
+  const csz = raw.readUInt32LE(off + 4);
+  if (csz < 8 || off + csz > endCmds) break;
+  if (cmd === 0x1d && csz >= 16) {
+    csLcOff = off;
+    csDataoff = raw.readUInt32LE(off + 8);
+  } else if (cmd === 0x19 && csz >= 72) {
+    const segRaw = raw.subarray(off + 8, off + 24);
+    const nulIdx = segRaw.indexOf(0);
+    const segname = segRaw.subarray(0, nulIdx >= 0 ? nulIdx : segRaw.length).toString("latin1");
+    const fileoffBig = raw.readBigUInt64LE(off + 40);
+    const filesizeBig = raw.readBigUInt64LE(off + 48);
+    const fileoffNum = Number(fileoffBig);
+    const nsects = raw.readUInt32LE(off + 64);
+    if (filesizeBig > 0n && fileoffBig > 0n && fileoffNum < minSectOff) {
+      minSectOff = fileoffNum;
+    }
+    if (segname === "__TEXT") {
+      textFileoff = fileoffBig;
+      textFilesize = filesizeBig;
+      for (let s = 0; s < nsects; s++) {
+        const soff = off + 72 + s * 80;
+        if (soff + 80 <= off + csz) {
+          const secFoff = raw.readUInt32LE(soff + 48);
+          if (secFoff > 0 && secFoff < minSectOff) {
+            minSectOff = secFoff;
+          }
+        }
+      }
+    } else if (segname === "__LINKEDIT") {
+      leLcOff = off;
+      leFileoff = fileoffBig;
+    }
+  }
+  off += csz;
+}
 
-def align_up(v, a):
-    return (v + a - 1) // a * a
+if (leLcOff === null || leFileoff === null) {
+  fail("Mach-O 64 missing __LINKEDIT segment");
+}
 
-if cs_lc_off is None:
-    if end_cmds + 16 > min_sect_off:
-        sys.exit("Mach-O 64 lacks header padding to append LC_CODE_SIGNATURE")
-    cs_dataoff = align_up(len(raw), 16)
-    if cs_dataoff > len(raw):
-        raw.extend(b"\x00" * (cs_dataoff - len(raw)))
-    cs_lc_off = end_cmds
-    struct.pack_into("<IIII", raw, cs_lc_off, 0x1D, 16, cs_dataoff, 0)
-    struct.pack_into("<II", raw, 16, ncmds + 1, sizeofcmds + 16)
-else:
-    if (
-        cs_dataoff <= 0
-        or cs_dataoff > len(raw)
-        or (cs_dataoff % 16) != 0
-        or cs_dataoff < end_cmds
-        or cs_dataoff < le_fileoff
-    ):
-        sys.exit("Mach-O 64 invalid LC_CODE_SIGNATURE dataoff")
-    del raw[cs_dataoff:]
+const alignUp = (v, a) => Math.floor((v + a - 1) / a) * a;
+const alignUpBig = (v, a) => ((v + a - 1n) / a) * a;
 
-code_limit = cs_dataoff
-page_size = 4096
-n_code_slots = (code_limit + page_size - 1) // page_size
-n_special_slots = 5
-ident_bytes = ident.encode("utf-8") + b"\x00"
-ent_blob = struct.pack(">II", 0xFADE7171, 8 + len(xml_bytes)) + xml_bytes
-ent_hash = hashlib.sha256(ent_blob).digest()
-hash_off = 88 + len(ident_bytes) + 32 * n_special_slots
-cd_len = hash_off + 32 * n_code_slots
-sb_hdr = 28
-sb_len = sb_hdr + cd_len + len(ent_blob)
-sig_size = align_up(sb_len, 16)
+if (csLcOff === null) {
+  if (endCmds + 16 > minSectOff) {
+    fail("Mach-O 64 lacks header padding to append LC_CODE_SIGNATURE");
+  }
+  csDataoff = alignUp(raw.length, 16);
+  if (csDataoff > raw.length) {
+    raw = Buffer.concat([raw, Buffer.alloc(csDataoff - raw.length)]);
+  }
+  csLcOff = endCmds;
+  raw.writeUInt32LE(0x1d, csLcOff);
+  raw.writeUInt32LE(16, csLcOff + 4);
+  raw.writeUInt32LE(csDataoff, csLcOff + 8);
+  raw.writeUInt32LE(0, csLcOff + 12);
+  raw.writeUInt32LE(ncmds + 1, 16);
+  raw.writeUInt32LE(sizeofcmds + 16, 20);
+} else {
+  if (
+    csDataoff <= 0 ||
+    csDataoff > raw.length ||
+    csDataoff % 16 !== 0 ||
+    csDataoff < endCmds ||
+    BigInt(csDataoff) < leFileoff
+  ) {
+    fail("Mach-O 64 invalid LC_CODE_SIGNATURE dataoff");
+  }
+  raw = Buffer.from(raw.subarray(0, csDataoff));
+}
 
-new_le_fsz = code_limit + sig_size - le_fileoff
-new_le_vsz = align_up(new_le_fsz, 16384)
-struct.pack_into("<I", raw, cs_lc_off + 12, sig_size)
-struct.pack_into("<Q", raw, le_lc_off + 48, new_le_fsz)
-struct.pack_into("<Q", raw, le_lc_off + 32, new_le_vsz)
+const codeLimit = csDataoff;
+const pageSize = 4096;
+const nCodeSlots = Math.floor((codeLimit + pageSize - 1) / pageSize);
+const nSpecialSlots = 5;
+const identBytes = Buffer.from(ident + "\0", "utf8");
+const entHdr = Buffer.alloc(8);
+entHdr.writeUInt32BE(0xfade7171, 0);
+entHdr.writeUInt32BE(8 + xmlBytes.length, 4);
+const entBlob = Buffer.concat([entHdr, xmlBytes]);
+const entHash = crypto.createHash("sha256").update(entBlob).digest();
+const hashOff = 88 + identBytes.length + 32 * nSpecialSlots;
+const cdLen = hashOff + 32 * nCodeSlots;
+const sbHdr = 28;
+const sbLen = sbHdr + cdLen + entBlob.length;
+const sigSize = alignUp(sbLen, 16);
 
-try:
-    ent_dict = plistlib.loads(xml_bytes)
-    if not isinstance(ent_dict, dict):
-        sys.exit("invalid Mach-O entitlements plist root")
-except Exception as exc:
-    sys.exit(f"invalid Mach-O entitlements plist: {exc}")
+const newLeFsz = BigInt(codeLimit) + BigInt(sigSize) - leFileoff;
+const newLeVsz = alignUpBig(newLeFsz, 16384n);
+raw.writeUInt32LE(sigSize, csLcOff + 12);
+raw.writeBigUInt64LE(newLeFsz, leLcOff + 48);
+raw.writeBigUInt64LE(newLeVsz, leLcOff + 32);
 
-filetype = struct.unpack_from("<I", raw, 12)[0]
-cs_flags = 0x00010002  # CS_ADHOC | CS_RUNTIME
-execseg_flags = 0x0001 if filetype == 2 else 0  # CS_EXECSEG_MAIN_BINARY for MH_EXECUTE
-if filetype == 2:
-    if ent_dict.get("com.apple.security.cs.allow-jit") is True:
-        execseg_flags |= 0x0040  # CS_EXECSEG_JIT
-    if ent_dict.get("com.apple.security.cs.allow-unsigned-executable-memory") is True:
-        execseg_flags |= 0x0010  # CS_EXECSEG_ALLOW_UNSIGNED
+let entDict;
+try {
+  entDict = parseXmlPlistDict(xmlBytes);
+  if (!entDict) fail("invalid Mach-O entitlements plist root");
+} catch (exc) {
+  fail(`invalid Mach-O entitlements plist: ${exc.message}`);
+}
 
-sb = bytearray()
-sb += struct.pack(">III", 0xFADE0CC0, sb_len, 2)
-sb += struct.pack(">II", 0, sb_hdr)
-sb += struct.pack(">II", 5, sb_hdr + cd_len)
-sb += struct.pack(
-    ">IIIIIIIIIBBBBIIIIQQQQ",
-    0xFADE0C02, cd_len, 0x00020400, cs_flags,
-    hash_off, 88, n_special_slots, n_code_slots, code_limit,
-    32, 2, 0, 12,
-    0, 0, 0, 0,
-    0, text_fileoff, text_filesize, execseg_flags,
-)
-sb += ident_bytes
-sb += ent_hash
-sb += b"\x00" * (32 * (n_special_slots - 1))
+const filetype = raw.readUInt32LE(12);
+const csFlags = 0x00010002; // CS_ADHOC | CS_RUNTIME
+let execsegFlags = filetype === 2 ? 0x0001n : 0n; // CS_EXECSEG_MAIN_BINARY for MH_EXECUTE
+if (filetype === 2) {
+  if (entDict["com.apple.security.cs.allow-jit"] === true) {
+    execsegFlags |= 0x0040n; // CS_EXECSEG_JIT
+  }
+  if (entDict["com.apple.security.cs.allow-unsigned-executable-memory"] === true) {
+    execsegFlags |= 0x0010n; // CS_EXECSEG_ALLOW_UNSIGNED
+  }
+}
 
-for p in range(n_code_slots):
-    start = p * page_size
-    chunk = bytes(raw[start : min(start + page_size, code_limit)])
-    sb += hashlib.sha256(chunk).digest()
+const sbPrefix = Buffer.alloc(28 + 88);
+sbPrefix.writeUInt32BE(0xfade0cc0, 0);
+sbPrefix.writeUInt32BE(sbLen, 4);
+sbPrefix.writeUInt32BE(2, 8);
+sbPrefix.writeUInt32BE(0, 12);
+sbPrefix.writeUInt32BE(sbHdr, 16);
+sbPrefix.writeUInt32BE(5, 20);
+sbPrefix.writeUInt32BE(sbHdr + cdLen, 24);
 
-sb += ent_blob
-if len(sb) < sig_size:
-    sb += b"\x00" * (sig_size - len(sb))
+sbPrefix.writeUInt32BE(0xfade0c02, 28);
+sbPrefix.writeUInt32BE(cdLen, 32);
+sbPrefix.writeUInt32BE(0x00020400, 36);
+sbPrefix.writeUInt32BE(csFlags, 40);
+sbPrefix.writeUInt32BE(hashOff, 44);
+sbPrefix.writeUInt32BE(88, 48);
+sbPrefix.writeUInt32BE(nSpecialSlots, 52);
+sbPrefix.writeUInt32BE(nCodeSlots, 56);
+sbPrefix.writeUInt32BE(codeLimit, 60);
+sbPrefix.writeUInt8(32, 64);
+sbPrefix.writeUInt8(2, 65);
+sbPrefix.writeUInt8(0, 66);
+sbPrefix.writeUInt8(12, 67);
+sbPrefix.writeUInt32BE(0, 68);
+sbPrefix.writeUInt32BE(0, 72);
+sbPrefix.writeUInt32BE(0, 76);
+sbPrefix.writeUInt32BE(0, 80);
+sbPrefix.writeBigUInt64BE(0n, 84);
+sbPrefix.writeBigUInt64BE(textFileoff, 92);
+sbPrefix.writeBigUInt64BE(textFilesize, 100);
+sbPrefix.writeBigUInt64BE(execsegFlags, 108);
 
-raw += sb
-tmp_path = f"{macho_path}.zedsign.{os.getpid()}.tmp"
-with open(tmp_path, "wb") as out:
-    out.write(raw)
-os.chmod(tmp_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
-os.replace(tmp_path, macho_path)
-PY
+const sbParts = [sbPrefix, identBytes, entHash, Buffer.alloc(32 * (nSpecialSlots - 1))];
+for (let p = 0; p < nCodeSlots; p++) {
+  const start = p * pageSize;
+  const chunk = raw.subarray(start, Math.min(start + pageSize, codeLimit));
+  sbParts.push(crypto.createHash("sha256").update(chunk).digest());
+}
+sbParts.push(entBlob);
+let sb = Buffer.concat(sbParts);
+if (sb.length < sigSize) {
+  sb = Buffer.concat([sb, Buffer.alloc(sigSize - sb.length)]);
+}
+
+const outBuf = Buffer.concat([raw, sb]);
+const tmpPath = `${machoPath}.zedsign.${process.pid}.tmp`;
+fs.writeFileSync(tmpPath, outBuf);
+fs.chmodSync(tmpPath, 0o755);
+fs.renameSync(tmpPath, machoPath);
+NODE
 }
 
 # Zero-xcode-tools Mach-O 64 LC_CODE_SIGNATURE + Hardened Runtime JIT verifier.
 verify_macho_jit_signature() {
   local macho_path="$1"
-  command -v python3 >/dev/null 2>&1 || die "python3 required to verify Mach-O JIT signature"
-  python3 - "$macho_path" <<'PY'
-import hashlib, struct, sys
+  command -v node >/dev/null 2>&1 || die "node required to verify Mach-O JIT signature"
+  node - "$macho_path" <<'NODE'
+const crypto = require("crypto");
+const fs = require("fs");
 
-path = sys.argv[1]
-raw = open(path, "rb").read()
-if len(raw) < 32 or struct.unpack_from("<I", raw, 0)[0] != 0xFEEDFACF:
-    sys.exit(f"verify_macho_jit_signature: not a Mach-O 64 binary: {path}")
+const [filePath] = process.argv.slice(2);
+function fail(msg) {
+  console.error(msg);
+  process.exit(1);
+}
 
-ncmds, sizeofcmds = struct.unpack_from("<II", raw, 16)
-off = 32
-end_cmds = 32 + sizeofcmds
-cs_off = cs_sz = None
-for _ in range(ncmds):
-    cmd, csz = struct.unpack_from("<II", raw, off)
-    if cmd == 0x1D and csz >= 16:
-        cs_off, cs_sz = struct.unpack_from("<II", raw, off + 8)
-        break
-    off += csz
+const raw = fs.readFileSync(filePath);
+if (raw.length < 32 || raw.readUInt32LE(0) !== 0xfeedfacf) {
+  fail(`verify_macho_jit_signature: not a Mach-O 64 binary: ${filePath}`);
+}
 
-if cs_off is None or cs_sz is None or cs_off + cs_sz > len(raw):
-    sys.exit(f"verify_macho_jit_signature: missing or out-of-bounds LC_CODE_SIGNATURE in {path}")
+const ncmds = raw.readUInt32LE(16);
+let off = 32;
+let csOff = null;
+let csSz = null;
+for (let idx = 0; idx < ncmds; idx++) {
+  const cmd = raw.readUInt32LE(off);
+  const csz = raw.readUInt32LE(off + 4);
+  if (cmd === 0x1d && csz >= 16) {
+    csOff = raw.readUInt32LE(off + 8);
+    csSz = raw.readUInt32LE(off + 12);
+    break;
+  }
+  off += csz;
+}
 
-blob = raw[cs_off : cs_off + cs_sz]
-sb_magic, sb_len, sb_count = struct.unpack_from(">III", blob, 0)
-if sb_magic != 0xFADE0CC0 or sb_count < 2:
-    sys.exit(f"verify_macho_jit_signature: invalid CS_SuperBlob header in {path}")
+if (csOff === null || csSz === null || csOff + csSz > raw.length) {
+  fail(`verify_macho_jit_signature: missing or out-of-bounds LC_CODE_SIGNATURE in ${filePath}`);
+}
 
-slots = {}
-for i in range(sb_count):
-    st, so = struct.unpack_from(">II", blob, 12 + i * 8)
-    slots[st] = so
+const blob = raw.subarray(csOff, csOff + csSz);
+const sbMagic = blob.readUInt32BE(0);
+const sbLen = blob.readUInt32BE(4);
+const sbCount = blob.readUInt32BE(8);
+if (sbMagic !== 0xfade0cc0 || sbCount < 2) {
+  fail(`verify_macho_jit_signature: invalid CS_SuperBlob header in ${filePath}`);
+}
 
-if 0 not in slots or 5 not in slots:
-    sys.exit(f"verify_macho_jit_signature: missing CodeDirectory(0) or Entitlements(5) slot in {path}")
+const slots = new Map();
+for (let i = 0; i < sbCount; i++) {
+  const st = blob.readUInt32BE(12 + i * 8);
+  const so = blob.readUInt32BE(16 + i * 8);
+  slots.set(st, so);
+}
 
-cd_off = slots[0]
-ent_off = slots[5]
-cd_magic, cd_len, cd_ver, cs_flags, hash_off, _ident_off, n_spec, n_code, code_limit = struct.unpack_from(
-    ">IIIIIIIII", blob, cd_off
-)
-if cd_magic != 0xFADE0C02 or code_limit != cs_off:
-    sys.exit(f"verify_macho_jit_signature: CodeDirectory magic/codeLimit mismatch in {path}")
-if (cs_flags & 0x00010002) != 0x00010002:
-    sys.exit(f"verify_macho_jit_signature: CS_ADHOC|CS_RUNTIME not set (flags=0x{cs_flags:x})")
-if n_spec < 5:
-    sys.exit(f"verify_macho_jit_signature: nSpecialSlots={n_spec} < 5")
+if (!slots.has(0) || !slots.has(5)) {
+  fail(`verify_macho_jit_signature: missing CodeDirectory(0) or Entitlements(5) slot in ${filePath}`);
+}
 
-ent_magic, ent_len = struct.unpack_from(">II", blob, ent_off)
-if ent_magic != 0xFADE7171 or ent_off + ent_len > sb_len:
-    sys.exit(f"verify_macho_jit_signature: invalid embedded entitlements blob in {path}")
+const cdOff = slots.get(0);
+const entOff = slots.get(5);
+const cdMagic = blob.readUInt32BE(cdOff);
+const csFlags = blob.readUInt32BE(cdOff + 12);
+const hashOff = blob.readUInt32BE(cdOff + 16);
+const nSpec = blob.readUInt32BE(cdOff + 24);
+const nCode = blob.readUInt32BE(cdOff + 28);
+const codeLimit = blob.readUInt32BE(cdOff + 32);
 
-ent_blob = blob[ent_off : ent_off + ent_len]
-xml_txt = ent_blob[8:].decode("utf-8", errors="replace")
-if "<key>com.apple.security.cs.allow-jit</key>" not in xml_txt:
-    sys.exit(f"verify_macho_jit_signature: missing com.apple.security.cs.allow-jit in {path}")
+if (cdMagic !== 0xfade0c02 || codeLimit !== csOff) {
+  fail(`verify_macho_jit_signature: CodeDirectory magic/codeLimit mismatch in ${filePath}`);
+}
+if ((csFlags & 0x00010002) !== 0x00010002) {
+  fail(`verify_macho_jit_signature: CS_ADHOC|CS_RUNTIME not set (flags=0x${csFlags.toString(16)})`);
+}
+if (nSpec < 5) {
+  fail(`verify_macho_jit_signature: nSpecialSlots=${nSpec} < 5`);
+}
 
-want_ent_hash = hashlib.sha256(ent_blob).digest()
-slot5_off = cd_off + hash_off - 5 * 32
-if blob[slot5_off : slot5_off + 32] != want_ent_hash:
-    sys.exit(f"verify_macho_jit_signature: special slot -5 SHA-256 mismatch in {path}")
+const entMagic = blob.readUInt32BE(entOff);
+const entLen = blob.readUInt32BE(entOff + 4);
+if (entMagic !== 0xfade7171 || entOff + entLen > sbLen) {
+  fail(`verify_macho_jit_signature: invalid embedded entitlements blob in ${filePath}`);
+}
 
-page_sz = 4096
-for p in range(n_code):
-    start = p * page_sz
-    want = hashlib.sha256(raw[start : min(start + page_sz, code_limit)]).digest()
-    got = blob[cd_off + hash_off + p * 32 : cd_off + hash_off + (p + 1) * 32]
-    if got != want:
-        sys.exit(f"verify_macho_jit_signature: code page {p} SHA-256 mismatch in {path}")
-PY
+const entBlob = blob.subarray(entOff, entOff + entLen);
+const xmlTxt = entBlob.subarray(8).toString("utf8");
+if (!xmlTxt.includes("<key>com.apple.security.cs.allow-jit</key>")) {
+  fail(`verify_macho_jit_signature: missing com.apple.security.cs.allow-jit in ${filePath}`);
+}
+
+const wantEntHash = crypto.createHash("sha256").update(entBlob).digest();
+const slot5Off = cdOff + hashOff - 5 * 32;
+if (!blob.subarray(slot5Off, slot5Off + 32).equals(wantEntHash)) {
+  fail(`verify_macho_jit_signature: special slot -5 SHA-256 mismatch in ${filePath}`);
+}
+
+const pageSz = 4096;
+for (let p = 0; p < nCode; p++) {
+  const start = p * pageSz;
+  const want = crypto
+    .createHash("sha256")
+    .update(raw.subarray(start, Math.min(start + pageSz, codeLimit)))
+    .digest();
+  const got = blob.subarray(cdOff + hashOff + p * 32, cdOff + hashOff + (p + 1) * 32);
+  if (!got.equals(want)) {
+    fail(`verify_macho_jit_signature: code page ${p} SHA-256 mismatch in ${filePath}`);
+  }
+}
+NODE
 }
 
 # Applies macOS Hardened Runtime JIT entitlements WITHOUT xcode-tools.

@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# Shared pure-Zed CI & repository gate launcher (Zero-Python).
+# Resolves a prebuilt `zed_repo_gate` binary or builds/runs
+# `zed/selfhost/tooling/zed_repo_gate.zed` directly via `zedc` + pure-RT.
+set -euo pipefail
+
+_zed_gate_repo_root() {
+  if [ -n "${REPO_ROOT:-}" ] && [ -d "${REPO_ROOT}/zed/selfhost/tooling" ]; then
+    printf '%s\n' "${REPO_ROOT}"
+  else
+    cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd
+  fi
+}
+
+_zed_gate_find_compiler() {
+  local cand
+  for cand in "${ZED_COMPILER:-}" "${ZEDC:-}" "${ZEDC_BIN:-}" "$(command -v zedc 2>/dev/null || true)"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      printf '%s\n' "$cand"
+      return 0
+    fi
+  done
+  return 1
+}
+
+_zed_gate_build_cached() {
+  local src_zed="$1"
+  local bin_name="$2"
+  local repo_root comp cache_dir out_bin obj_file ld_bin rt_a start_o sib_rt
+  repo_root="$(_zed_gate_repo_root)"
+  cache_dir="${ZED_REPO_GATE_CACHE:-${TMPDIR:-/tmp}/zed_repo_gate_cache}"
+  out_bin="${cache_dir}/${bin_name}"
+
+  if [ -x "$out_bin" ] && [ "$out_bin" -nt "$src_zed" ]; then
+    if [ "$bin_name" != "zed_repo_gate" ] || [ "$out_bin" -nt "${repo_root}/zed/selfhost/tooling/zed_repo_gate_core.zed" ]; then
+      printf '%s\n' "$out_bin"
+      return 0
+    fi
+  fi
+
+  comp="$(_zed_gate_find_compiler)" || return 1
+  rt_a="${ZED_RT_PURE_ARCHIVE:-${STAGE_PURE_RT_ARCHIVE:-}}"
+  start_o="${ZED_START_OBJ:-${STAGE_PURE_START_OBJ:-}}"
+  if [ -z "$rt_a" ] || [ -z "$start_o" ]; then
+    sib_rt="$(cd "$(dirname "$comp")/.." 2>/dev/null && pwd)/lib/zed/rt"
+    if [ -s "${sib_rt}/libzed_rt_pure.a" ] && [ -s "${sib_rt}/zed_start.o" ]; then
+      rt_a="${sib_rt}/libzed_rt_pure.a"
+      start_o="${sib_rt}/zed_start.o"
+    fi
+  fi
+  ld_bin="${ZED_LD:-$(command -v ld.lld 2>/dev/null || command -v ld 2>/dev/null || true)}"
+  if [ -n "$rt_a" ] && [ -s "$rt_a" ] && [ -n "$start_o" ] && [ -s "$start_o" ] && [ -n "$ld_bin" ]; then
+    mkdir -p "$cache_dir"
+    obj_file="${cache_dir}/${bin_name}.$$.o"
+    local tmp_bin="${cache_dir}/${bin_name}.$$.tmp"
+    local -a wrap_flags=()
+    if command -v nm >/dev/null 2>&1 && nm -g --defined-only "$rt_a" 2>/dev/null \
+      | awk '{print $3}' | grep -Fxq '__wrap___rt_sys_mmap'; then
+      wrap_flags=(--wrap=__rt_sys_mmap --wrap=__rt_sys_munmap)
+    fi
+    if (cd "$repo_root" && "$comp" emit-obj "$src_zed" "$obj_file" >/dev/null); then
+      if "$ld_bin" -static -nostdlib --build-id=none -e _start "${wrap_flags[@]}" \
+        "$start_o" "$obj_file" --start-group "$rt_a" --end-group -o "$tmp_bin" 2>/dev/null; then
+        chmod 0755 "$tmp_bin"
+        mv -f "$tmp_bin" "$out_bin"
+        rm -f "$obj_file"
+        printf '%s\n' "$out_bin"
+        return 0
+      fi
+    fi
+    rm -f "$obj_file" "$tmp_bin"
+  fi
+  return 1
+}
+
+zed_repo_gate_exec() {
+  local repo_root gate_bin comp
+  repo_root="$(_zed_gate_repo_root)"
+  if [ -n "${ZED_REPO_GATE_BIN:-}" ] && [ -x "${ZED_REPO_GATE_BIN}" ]; then
+    "${ZED_REPO_GATE_BIN}" "$@"
+    return $?
+  fi
+  if command -v zed_repo_gate >/dev/null 2>&1; then
+    zed_repo_gate "$@"
+    return $?
+  fi
+  if gate_bin="$(_zed_gate_build_cached "${repo_root}/zed/selfhost/tooling/zed_repo_gate.zed" "zed_repo_gate")"; then
+    "$gate_bin" "$@"
+    return $?
+  fi
+  if comp="$(_zed_gate_find_compiler)"; then
+    (cd "$repo_root" && "$comp" run "zed/selfhost/tooling/zed_repo_gate.zed" -- "$@")
+    return $?
+  fi
+  echo "ERROR: zed_repo_gate unavailable (set ZED_REPO_GATE_BIN, put zed_repo_gate on PATH, or provide ZED_COMPILER/zedc)" >&2
+  return 2
+}
+
+zed_check_zero_python_exec() {
+  local repo_root zp_bin comp
+  repo_root="$(_zed_gate_repo_root)"
+  if [ -n "${ZED_ZERO_PYTHON_BIN:-}" ] && [ -x "${ZED_ZERO_PYTHON_BIN}" ]; then
+    "${ZED_ZERO_PYTHON_BIN}" "$@"
+    return $?
+  fi
+  if command -v check_zero_python >/dev/null 2>&1; then
+    check_zero_python "$@"
+    return $?
+  fi
+  if zp_bin="$(_zed_gate_build_cached "${repo_root}/zed/selfhost/tooling/check_zero_python.zed" "check_zero_python")"; then
+    "$zp_bin" "$@"
+    return $?
+  fi
+  if comp="$(_zed_gate_find_compiler)"; then
+    (cd "$repo_root" && "$comp" run "zed/selfhost/tooling/check_zero_python.zed" -- "$@")
+    return $?
+  fi
+  zed_repo_gate_exec check-zero-python "$@"
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  if [ "${1:-}" = "--zero-python" ]; then
+    shift
+    zed_check_zero_python_exec "$@"
+  else
+    zed_repo_gate_exec "$@"
+  fi
+fi

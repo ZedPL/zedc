@@ -80,26 +80,30 @@ fi
 chmod 0755 "$WORKDIR/dump_bin"
 
 ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$WORKDIR/dump_bin" > "$WORKDIR/mods.hex"
-python3 - "$WORKDIR/mods.hex" "$WORKDIR" << 'PYEOF'
-import sys
-from pathlib import Path
-lines = [ln.strip() for ln in Path(sys.argv[1]).read_text(encoding="utf-8").splitlines() if ln.strip()]
-assert len(lines) == 3, f"expected 3 wasm modules, got {len(lines)}"
-for n, hx in zip((1, 129, 1024), lines):
-    Path(sys.argv[2], f"mod_{n}.wasm").write_bytes(bytes.fromhex(hx))
-PYEOF
+node - "$WORKDIR/mods.hex" "$WORKDIR" << 'NODEEOF'
+const fs = require("node:fs");
+const path = require("node:path");
+const lines = fs.readFileSync(process.argv[2], "utf8").split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+if (lines.length !== 3) throw new Error(`expected 3 wasm modules, got ${lines.length}`);
+const sizes = [1, 129, 1024];
+for (let i = 0; i < 3; i += 1) {
+  fs.writeFileSync(path.join(process.argv[3], `mod_${sizes[i]}.wasm`), Buffer.from(lines[i], "hex"));
+}
+NODEEOF
 
 for N in 1 129 1024; do
   if command -v wasm-validate >/dev/null 2>&1; then
     wasm-validate "$WORKDIR/mod_${N}.wasm"
   fi
   "$WASMTIME" "$WORKDIR/mod_${N}.wasm" > "$WORKDIR/out_${N}.txt"
-  python3 - "$N" "$WORKDIR/out_${N}.txt" << 'PYEOF'
-import sys
-n = int(sys.argv[1])
-got = open(sys.argv[2], "rb").read()
-exp = b"X" if n == 1 else (b"A" * (n - 1) + b"\n")
-assert got == exp, f"banner len={n}: got len={len(got)} exp len={len(exp)}"
-print(f"PASS: wasmtime E369 banner len={n} exact ({len(got)} bytes, rc=0)")
-PYEOF
+  node - "$N" "$WORKDIR/out_${N}.txt" << 'NODEEOF'
+const fs = require("node:fs");
+const n = Number(process.argv[2]);
+const got = fs.readFileSync(process.argv[3]);
+const exp = n === 1 ? Buffer.from("X") : Buffer.from("A".repeat(n - 1) + "\n");
+if (!got.equals(exp)) {
+  throw new Error(`banner len=${n}: got len=${got.length} exp len=${exp.length}`);
+}
+console.log(`PASS: wasmtime E369 banner len=${n} exact (${got.length} bytes, rc=0)`);
+NODEEOF
 done

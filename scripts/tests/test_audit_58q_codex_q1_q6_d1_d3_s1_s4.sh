@@ -27,12 +27,12 @@ pass() {
 [ -x "$STAGE2" ] || fail "stage2 compiler not executable: $STAGE2"
 [ -n "$LD_BIN" ] || fail "no pure static ELF linker (ld.lld or ld) found on PATH"
 
-# Build/resolve pure-Zed libzed_rt_pure_full.a + z20a_start.o once (ZERO rt_shim.c, ZERO gcc!).
+# Build/resolve pure-Zed libzed_rt_pure.a + zed_start.o once (ZERO rt_shim.c, ZERO gcc, ZERO Python!).
 if [ -z "$PURE_RT_ARCHIVE" ] || [ -z "$PURE_START_OBJ" ] || [ ! -s "$PURE_RT_ARCHIVE" ] || [ ! -s "$PURE_START_OBJ" ]; then
-  mapfile -t _rt_paths < <(python3 "$REPO_ROOT/scripts/pure_zed_rt_link_helper.py" build-rt \
-    --compiler "$STAGE2" --out-dir "$TMP_DIR/pure_rt")
-  PURE_RT_ARCHIVE="${_rt_paths[0]:-}"
-  PURE_START_OBJ="${_rt_paths[1]:-}"
+  bash "$REPO_ROOT/scripts/build_pure_zed_release.sh" stage-pure-rt \
+    --stage-dir "$TMP_DIR/pure_rt" --compiler "$STAGE2" >/dev/null
+  PURE_RT_ARCHIVE="$TMP_DIR/pure_rt/lib/zed/rt/libzed_rt_pure.a"
+  PURE_START_OBJ="$TMP_DIR/pure_rt/lib/zed/rt/zed_start.o"
 fi
 [ -s "$PURE_RT_ARCHIVE" ] || fail "missing pure-Zed runtime archive: $PURE_RT_ARCHIVE"
 [ -s "$PURE_START_OBJ" ] || fail "missing pure-Zed startup object: $PURE_START_OBJ"
@@ -142,17 +142,33 @@ clang -O2 -Wall -Wextra -Werror -Wself-assign \
 "$TMP_DIR/viterbi_c" 1 >/dev/null 2>&1 || fail "S2: viterbi_hmm.c run failed"
 
 # Verify 0 nonblank lines with trailing whitespace across all .zed files (S2).
-python3 - "$REPO_ROOT" <<'PY'
-import pathlib, sys
-root = pathlib.Path(sys.argv[1])
-hits = []
-for p in root.rglob("*.zed"):
-    for idx, line in enumerate(p.read_text(errors="replace").splitlines(), 1):
-        if line.strip() and line != line.rstrip(" \t"):
-            hits.append(f"{p.relative_to(root)}:{idx}")
-if hits:
-    raise SystemExit(f"S2 trailing whitespace found: {hits[:10]}")
-PY
+node - "$REPO_ROOT" <<'NODE'
+const fs = require("node:fs");
+const path = require("node:path");
+const root = process.argv[2];
+const hits = [];
+function walk(dir) {
+  for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (ent.name === ".git" || ent.name === "node_modules") continue;
+    const full = path.join(dir, ent.name);
+    if (ent.isDirectory()) walk(full);
+    else if (ent.name.endsWith(".zed")) {
+      const lines = fs.readFileSync(full, "utf8").split(/\r?\n/);
+      for (let i = 0; i < lines.length; i += 1) {
+        const line = lines[i];
+        if (line.trim() && line !== line.replace(/[ \t]+$/, "")) {
+          hits.push(`${path.relative(root, full)}:${i + 1}`);
+        }
+      }
+    }
+  }
+}
+walk(root);
+if (hits.length > 0) {
+  console.error(`S2 trailing whitespace found: ${JSON.stringify(hits.slice(0, 10))}`);
+  process.exit(1);
+}
+NODE
 pass "S1 & S2: cnn_backprop_im2col & suffix_arr check OK, viterbi_hmm 0 -Wself-assign warnings, 0 trailing WS"
 
 # ============================================================================

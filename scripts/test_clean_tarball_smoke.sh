@@ -95,242 +95,325 @@ verify_artifact_header() {
   local kind="$1"
   local path="$2"
   [ -s "$path" ] || die "${kind}: output file missing or empty: ${path}"
-  python3 - "$kind" "$path" <<'PY'
-import os, struct, sys
+  node - "$kind" "$path" <<'NODE'
+const fs = require("fs");
+const os = require("os");
 
-kind, path = sys.argv[1], sys.argv[2]
-data = open(path, "rb").read()
-if len(data) < 8:
-    sys.exit(f"{kind}: artifact too small ({len(data)} bytes): {path}")
+const [, , kind, filePath] = process.argv;
+const fail = (msg) => {
+  console.error(msg);
+  process.exit(1);
+};
 
-if kind == "native-exec":
-    if not os.access(path, os.X_OK):
-        sys.exit(f"{kind}: output is not executable (chmod +x missing): {path}")
-    if sys.platform.startswith("linux"):
-        if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
-            sys.exit(f"{kind}: expected ELF64 little-endian binary, got magic={data[:8].hex()}")
-        e_type = struct.unpack_from("<H", data, 16)[0]
-        if e_type == 1:
-            sys.exit(f"{kind}: REFUSED relocatable object (e_type=1 ET_REL, not an executable!): {path}")
-        if e_type not in (2, 3):
-            sys.exit(f"{kind}: unexpected ELF64 e_type={e_type} (expected 2=ET_EXEC or 3=ET_DYN): {path}")
-        print(f"verified ELF64 executable (e_type={e_type}, {len(data)} bytes)")
-    elif sys.platform == "darwin":
-        if len(data) < 32 or struct.unpack_from("<I", data, 0)[0] != 0xFEEDFACF:
-            sys.exit(f"{kind}: expected Mach-O 64 binary, got magic={data[:4].hex()}")
-        filetype = struct.unpack_from("<I", data, 12)[0]
-        if filetype == 1:
-            sys.exit(f"{kind}: REFUSED Mach-O relocatable object (filetype=1 MH_OBJECT): {path}")
-        if filetype != 2:
-            sys.exit(f"{kind}: unexpected Mach-O filetype={filetype} (expected 2=MH_EXECUTE): {path}")
-        print(f"verified Mach-O 64 executable (filetype={filetype}, {len(data)} bytes)")
-    else:
-        print(f"verified native executable ({len(data)} bytes)")
-elif kind == "pure-rt-archive":
-    if len(data) < 68 or data[:8] != b"!<arch>\n":
-        sys.exit(f"{kind}: lib/zed/rt/libzed_rt_pure.a is not a valid ar archive (magic={data[:8]!r})")
-    print(f"verified pure-Zed static runtime archive libzed_rt_pure.a ({len(data)} bytes)")
-elif kind == "pure-start-obj":
-    ok_elf = len(data) >= 64 and data[:4] == b"\x7fELF" and data[4] == 2 and struct.unpack_from("<H", data, 16)[0] == 1
-    ok_macho = len(data) >= 32 and struct.unpack_from("<I", data, 0)[0] == 0xFEEDFACF and struct.unpack_from("<I", data, 12)[0] == 1
-    ok_coff = len(data) >= 20 and struct.unpack_from("<H", data, 0)[0] in (0x8664, 0xAA64) and struct.unpack_from("<H", data, 16)[0] == 0
-    if not (ok_elf or ok_macho or ok_coff):
-        sys.exit(f"{kind}: lib/zed/rt/zed_start.o is not a valid ELF64/Mach-O64/COFF object (magic={data[:8].hex()})")
-    print(f"verified pure-Zed CRT-free zed_start.o ({len(data)} bytes)")
-elif kind == "aarch64-linux":
-    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
-        sys.exit(f"{kind}: expected ELF64 little-endian artifact, got magic={data[:8].hex()}")
-    e_type, e_machine = struct.unpack_from("<HH", data, 16)
-    if e_machine != 183:
-        sys.exit(f"{kind}: expected e_machine=183 (EM_AARCH64), got {e_machine}")
-    if e_type not in (1, 2, 3):
-        sys.exit(f"{kind}: unexpected ELF64 e_type={e_type}")
-    print(f"verified aarch64-linux ELF64 (e_type={e_type}, e_machine={e_machine}, {len(data)} bytes)")
-elif kind == "riscv64-linux":
-    if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
-        sys.exit(f"{kind}: expected ELF64 little-endian artifact, got magic={data[:8].hex()}")
-    e_type, e_machine = struct.unpack_from("<HH", data, 16)
-    if e_machine != 243:
-        sys.exit(f"{kind}: expected e_machine=243 (EM_RISCV), got {e_machine}")
-    if e_type not in (1, 2, 3):
-        sys.exit(f"{kind}: unexpected ELF64 e_type={e_type}")
-    print(f"verified riscv64-linux ELF64 (e_type={e_type}, e_machine={e_machine}, {len(data)} bytes)")
-elif kind == "aarch64-macos":
-    if len(data) < 32 or struct.unpack_from("<I", data, 0)[0] != 0xFEEDFACF:
-        sys.exit(f"{kind}: expected Mach-O 64 magic 0xfeedfacf, got {data[:4].hex()}")
-    cputype = struct.unpack_from("<I", data, 4)[0]
-    filetype = struct.unpack_from("<I", data, 12)[0]
-    if cputype != 0x0100000C:
-        sys.exit(f"{kind}: expected CPU_TYPE_ARM64 (0x0100000c), got 0x{cputype:08x}")
-    if filetype not in (1, 2):
-        sys.exit(f"{kind}: unexpected Mach-O filetype={filetype}")
-    print(f"verified aarch64-macos Mach-O 64 (cputype=0x{cputype:08x}, filetype={filetype}, {len(data)} bytes)")
-elif kind == "x86_64-windows":
-    is_pe = False
-    if len(data) >= 64 and data[:2] == b"MZ":
-        lfanew = struct.unpack_from("<I", data, 60)[0]
-        if lfanew + 6 <= len(data) and data[lfanew:lfanew + 4] == b"PE\x00\x00":
-            mach = struct.unpack_from("<H", data, lfanew + 4)[0]
-            if mach == 0x8664:
-                is_pe = True
-                print(f"verified x86_64-windows PE32+ (machine=0x{mach:04x}, {len(data)} bytes)")
-    is_coff = len(data) >= 20 and struct.unpack_from("<H", data, 0)[0] == 0x8664 and struct.unpack_from("<H", data, 16)[0] == 0
-    if is_coff and not is_pe:
-        print(f"verified x86_64-windows COFF object (machine=0x8664, {len(data)} bytes)")
-    if not (is_pe or is_coff):
-        sys.exit(f"{kind}: expected PE32+ (MZ/PE AMD64) or COFF AMD64 object, got magic={data[:8].hex()}")
-elif kind == "native-dylib":
-    if sys.platform.startswith("linux"):
-        if len(data) < 64 or data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
-            sys.exit(f"{kind}: expected ELF64 little-endian shared library, got magic={data[:8].hex()}")
-        e_type, e_machine = struct.unpack_from("<HH", data, 16)
-        if e_type != 3:
-            sys.exit(f"{kind}: expected ELF64 ET_DYN (e_type=3), got e_type={e_type}: {path}")
-        host_m = os.uname().machine
-        want_em = {"x86_64": 62, "amd64": 62, "aarch64": 183, "arm64": 183, "riscv64": 243}.get(host_m)
-        if want_em is not None and e_machine != want_em:
-            sys.exit(f"{kind}: host machine mismatch (expected e_machine={want_em}, got {e_machine}): {path}")
-        print(f"verified ELF64 shared library (ET_DYN, e_machine={e_machine}, {len(data)} bytes)")
-    elif sys.platform == "darwin":
-        if len(data) < 32 or struct.unpack_from("<I", data, 0)[0] != 0xFEEDFACF:
-            sys.exit(f"{kind}: expected Mach-O 64 dylib, got magic={data[:4].hex()}")
-        filetype = struct.unpack_from("<I", data, 12)[0]
-        if filetype != 6:
-            sys.exit(f"{kind}: expected Mach-O MH_DYLIB (filetype=6), got filetype={filetype}: {path}")
-        print(f"verified Mach-O 64 dylib (MH_DYLIB, {len(data)} bytes)")
-    else:
-        ok_dll = False
-        if len(data) >= 64 and data[:2] == b"MZ":
-            lfanew = struct.unpack_from("<I", data, 60)[0]
-            if lfanew + 24 <= len(data) and data[lfanew:lfanew + 4] == b"PE\x00\x00":
-                chars = struct.unpack_from("<H", data, lfanew + 22)[0]
-                if (chars & 0x2000) != 0:
-                    ok_dll = True
-        if not ok_dll:
-            sys.exit(f"{kind}: expected PE32+ DLL (IMAGE_FILE_DLL), got magic={data[:8].hex()}: {path}")
-        print(f"verified PE32+ DLL ({len(data)} bytes)")
-elif kind == "wasm32-wasi":
-    if data[:8] != b"\x00asm\x01\x00\x00\x00":
-        sys.exit(f"{kind}: expected WebAssembly v1 magic 0061736d01000000, got {data[:8].hex()}")
-    print(f"verified wasm32-wasi module ({len(data)} bytes)")
-else:
-    sys.exit(f"unknown verification kind: {kind}")
-PY
+const data = fs.readFileSync(filePath);
+if (data.length < 8) {
+  fail(`${kind}: artifact too small (${data.length} bytes): ${filePath}`);
+}
+
+const ELF_MAGIC = Buffer.from([0x7f, 0x45, 0x4c, 0x46]);
+const PE_MAGIC = Buffer.from([0x50, 0x45, 0x00, 0x00]);
+const WASM_MAGIC = Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]);
+const AR_MAGIC = Buffer.from("!<arch>\n", "ascii");
+
+if (kind === "native-exec") {
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK);
+  } catch {
+    fail(`${kind}: output is not executable (chmod +x missing): ${filePath}`);
+  }
+  if (process.platform === "linux") {
+    if (data.length < 64 || !data.subarray(0, 4).equals(ELF_MAGIC) || data[4] !== 2 || data[5] !== 1) {
+      fail(`${kind}: expected ELF64 little-endian binary, got magic=${data.subarray(0, 8).toString("hex")}`);
+    }
+    const eType = data.readUInt16LE(16);
+    if (eType === 1) {
+      fail(`${kind}: REFUSED relocatable object (e_type=1 ET_REL, not an executable!): ${filePath}`);
+    }
+    if (eType !== 2 && eType !== 3) {
+      fail(`${kind}: unexpected ELF64 e_type=${eType} (expected 2=ET_EXEC or 3=ET_DYN): ${filePath}`);
+    }
+    console.log(`verified ELF64 executable (e_type=${eType}, ${data.length} bytes)`);
+  } else if (process.platform === "darwin") {
+    if (data.length < 32 || data.readUInt32LE(0) !== 0xfeedfacf) {
+      fail(`${kind}: expected Mach-O 64 binary, got magic=${data.subarray(0, 4).toString("hex")}`);
+    }
+    const filetype = data.readUInt32LE(12);
+    if (filetype === 1) {
+      fail(`${kind}: REFUSED Mach-O relocatable object (filetype=1 MH_OBJECT): ${filePath}`);
+    }
+    if (filetype !== 2) {
+      fail(`${kind}: unexpected Mach-O filetype=${filetype} (expected 2=MH_EXECUTE): ${filePath}`);
+    }
+    console.log(`verified Mach-O 64 executable (filetype=${filetype}, ${data.length} bytes)`);
+  } else {
+    console.log(`verified native executable (${data.length} bytes)`);
+  }
+} else if (kind === "pure-rt-archive") {
+  if (data.length < 68 || !data.subarray(0, 8).equals(AR_MAGIC)) {
+    fail(`${kind}: lib/zed/rt/libzed_rt_pure.a is not a valid ar archive (magic=${JSON.stringify(data.subarray(0, 8).toString("latin1"))})`);
+  }
+  console.log(`verified pure-Zed static runtime archive libzed_rt_pure.a (${data.length} bytes)`);
+} else if (kind === "pure-start-obj") {
+  const okElf = data.length >= 64 && data.subarray(0, 4).equals(ELF_MAGIC) && data[4] === 2 && data.readUInt16LE(16) === 1;
+  const okMacho = data.length >= 32 && data.readUInt32LE(0) === 0xfeedfacf && data.readUInt32LE(12) === 1;
+  const okCoff = data.length >= 20 && (data.readUInt16LE(0) === 0x8664 || data.readUInt16LE(0) === 0xaa64) && data.readUInt16LE(16) === 0;
+  if (!(okElf || okMacho || okCoff)) {
+    fail(`${kind}: lib/zed/rt/zed_start.o is not a valid ELF64/Mach-O64/COFF object (magic=${data.subarray(0, 8).toString("hex")})`);
+  }
+  console.log(`verified pure-Zed CRT-free zed_start.o (${data.length} bytes)`);
+} else if (kind === "aarch64-linux") {
+  if (data.length < 64 || !data.subarray(0, 4).equals(ELF_MAGIC) || data[4] !== 2 || data[5] !== 1) {
+    fail(`${kind}: expected ELF64 little-endian artifact, got magic=${data.subarray(0, 8).toString("hex")}`);
+  }
+  const eType = data.readUInt16LE(16);
+  const eMachine = data.readUInt16LE(18);
+  if (eMachine !== 183) {
+    fail(`${kind}: expected e_machine=183 (EM_AARCH64), got ${eMachine}`);
+  }
+  if (eType !== 1 && eType !== 2 && eType !== 3) {
+    fail(`${kind}: unexpected ELF64 e_type=${eType}`);
+  }
+  console.log(`verified aarch64-linux ELF64 (e_type=${eType}, e_machine=${eMachine}, ${data.length} bytes)`);
+} else if (kind === "riscv64-linux") {
+  if (data.length < 64 || !data.subarray(0, 4).equals(ELF_MAGIC) || data[4] !== 2 || data[5] !== 1) {
+    fail(`${kind}: expected ELF64 little-endian artifact, got magic=${data.subarray(0, 8).toString("hex")}`);
+  }
+  const eType = data.readUInt16LE(16);
+  const eMachine = data.readUInt16LE(18);
+  if (eMachine !== 243) {
+    fail(`${kind}: expected e_machine=243 (EM_RISCV), got ${eMachine}`);
+  }
+  if (eType !== 1 && eType !== 2 && eType !== 3) {
+    fail(`${kind}: unexpected ELF64 e_type=${eType}`);
+  }
+  console.log(`verified riscv64-linux ELF64 (e_type=${eType}, e_machine=${eMachine}, ${data.length} bytes)`);
+} else if (kind === "aarch64-macos") {
+  if (data.length < 32 || data.readUInt32LE(0) !== 0xfeedfacf) {
+    fail(`${kind}: expected Mach-O 64 magic 0xfeedfacf, got ${data.subarray(0, 4).toString("hex")}`);
+  }
+  const cputype = data.readUInt32LE(4);
+  const filetype = data.readUInt32LE(12);
+  if (cputype !== 0x0100000c) {
+    fail(`${kind}: expected CPU_TYPE_ARM64 (0x0100000c), got 0x${cputype.toString(16).padStart(8, "0")}`);
+  }
+  if (filetype !== 1 && filetype !== 2) {
+    fail(`${kind}: unexpected Mach-O filetype=${filetype}`);
+  }
+  console.log(`verified aarch64-macos Mach-O 64 (cputype=0x${cputype.toString(16).padStart(8, "0")}, filetype=${filetype}, ${data.length} bytes)`);
+} else if (kind === "x86_64-windows") {
+  let isPe = false;
+  if (data.length >= 64 && data[0] === 0x4d && data[1] === 0x5a) {
+    const lfanew = data.readUInt32LE(60);
+    if (lfanew + 6 <= data.length && data.subarray(lfanew, lfanew + 4).equals(PE_MAGIC)) {
+      const mach = data.readUInt16LE(lfanew + 4);
+      if (mach === 0x8664) {
+        isPe = true;
+        console.log(`verified x86_64-windows PE32+ (machine=0x${mach.toString(16).padStart(4, "0")}, ${data.length} bytes)`);
+      }
+    }
+  }
+  const isCoff = data.length >= 20 && data.readUInt16LE(0) === 0x8664 && data.readUInt16LE(16) === 0;
+  if (isCoff && !isPe) {
+    console.log(`verified x86_64-windows COFF object (machine=0x8664, ${data.length} bytes)`);
+  }
+  if (!(isPe || isCoff)) {
+    fail(`${kind}: expected PE32+ (MZ/PE AMD64) or COFF AMD64 object, got magic=${data.subarray(0, 8).toString("hex")}`);
+  }
+} else if (kind === "native-dylib") {
+  if (process.platform === "linux") {
+    if (data.length < 64 || !data.subarray(0, 4).equals(ELF_MAGIC) || data[4] !== 2 || data[5] !== 1) {
+      fail(`${kind}: expected ELF64 little-endian shared library, got magic=${data.subarray(0, 8).toString("hex")}`);
+    }
+    const eType = data.readUInt16LE(16);
+    const eMachine = data.readUInt16LE(18);
+    if (eType !== 3) {
+      fail(`${kind}: expected ELF64 ET_DYN (e_type=3), got e_type=${eType}: ${filePath}`);
+    }
+    const hostM = typeof os.machine === "function" ? os.machine() : "";
+    const wantEm = { x86_64: 62, amd64: 62, aarch64: 183, arm64: 183, riscv64: 243 }[hostM];
+    if (wantEm !== undefined && eMachine !== wantEm) {
+      fail(`${kind}: host machine mismatch (expected e_machine=${wantEm}, got ${eMachine}): ${filePath}`);
+    }
+    console.log(`verified ELF64 shared library (ET_DYN, e_machine=${eMachine}, ${data.length} bytes)`);
+  } else if (process.platform === "darwin") {
+    if (data.length < 32 || data.readUInt32LE(0) !== 0xfeedfacf) {
+      fail(`${kind}: expected Mach-O 64 dylib, got magic=${data.subarray(0, 4).toString("hex")}`);
+    }
+    const filetype = data.readUInt32LE(12);
+    if (filetype !== 6) {
+      fail(`${kind}: expected Mach-O MH_DYLIB (filetype=6), got filetype=${filetype}: ${filePath}`);
+    }
+    console.log(`verified Mach-O 64 dylib (MH_DYLIB, ${data.length} bytes)`);
+  } else {
+    let okDll = false;
+    if (data.length >= 64 && data[0] === 0x4d && data[1] === 0x5a) {
+      const lfanew = data.readUInt32LE(60);
+      if (lfanew + 24 <= data.length && data.subarray(lfanew, lfanew + 4).equals(PE_MAGIC)) {
+        const chars = data.readUInt16LE(lfanew + 22);
+        if ((chars & 0x2000) !== 0) {
+          okDll = true;
+        }
+      }
+    }
+    if (!okDll) {
+      fail(`${kind}: expected PE32+ DLL (IMAGE_FILE_DLL), got magic=${data.subarray(0, 8).toString("hex")}: ${filePath}`);
+    }
+    console.log(`verified PE32+ DLL (${data.length} bytes)`);
+  }
+} else if (kind === "wasm32-wasi") {
+  if (!data.subarray(0, 8).equals(WASM_MAGIC)) {
+    fail(`${kind}: expected WebAssembly v1 magic 0061736d01000000, got ${data.subarray(0, 8).toString("hex")}`);
+  }
+  console.log(`verified wasm32-wasi module (${data.length} bytes)`);
+} else {
+  fail(`unknown verification kind: ${kind}`);
+}
+NODE
 }
 
 verify_host_zedc_no_backend_dylib_deps() {
   local bin_path="$1"
   [ -s "$bin_path" ] || die "host zedc binary missing or empty: ${bin_path}"
-  python3 - "$bin_path" <<'PY'
-import struct, sys
+  node - "$bin_path" <<'NODE'
+const fs = require("fs");
 
-path = sys.argv[1]
-data = open(path, "rb").read()
+const filePath = process.argv[2];
+const data = fs.readFileSync(filePath);
+const ELF_MAGIC = Buffer.from([0x7f, 0x45, 0x4c, 0x46]);
 
-def check_bad_dep(name: str) -> None:
-    base = name.rsplit("/", 1)[-1]
-    if base.startswith("libzed_be_") or base.startswith("libzed_os_"):
-        sys.exit(f"host-only static zedc MUST NOT dynamically link compiler backend dylib '{name}': {path}")
+function checkBadDep(name) {
+  const idx = name.lastIndexOf("/");
+  const base = idx === -1 ? name : name.slice(idx + 1);
+  if (base.startsWith("libzed_be_") || base.startsWith("libzed_os_")) {
+    console.error(`host-only static zedc MUST NOT dynamically link compiler backend dylib '${name}': ${filePath}`);
+    process.exit(1);
+  }
+}
 
-if len(data) >= 64 and data[:4] == b"\x7fELF" and data[4] == 2 and data[5] == 1:
-    e_phoff, e_shoff = struct.unpack_from("<QQ", data, 32)
-    e_phentsize, e_phnum, e_shentsize, e_shnum = struct.unpack_from("<HHHH", data, 54)
-    loads = []
-    dyn_segs = []
-    if e_phoff and e_phentsize >= 56:
-        for i in range(e_phnum):
-            off = e_phoff + i * e_phentsize
-            if off + 56 > len(data):
-                break
-            p_type, p_flags, p_offset, p_vaddr, _, p_filesz, _, _ = struct.unpack_from("<IIQQQQQQ", data, off)
-            if p_type == 1:
-                loads.append((p_vaddr, p_offset, p_filesz))
-            elif p_type == 2:
-                dyn_segs.append((p_offset, p_filesz))
+function readCStr(start, end) {
+  let z = data.indexOf(0, start);
+  if (z === -1 || z > end) z = end;
+  return data.subarray(start, z).toString("utf8");
+}
 
-    def vaddr_to_off(vaddr: int):
-        for pv, po, pf in loads:
-            if pv <= vaddr < pv + pf:
-                return po + (vaddr - pv)
-        if 0 <= vaddr < len(data):
-            return vaddr
-        return None
+if (data.length >= 64 && data.subarray(0, 4).equals(ELF_MAGIC) && data[4] === 2 && data[5] === 1) {
+  const ePhoff = Number(data.readBigUInt64LE(32));
+  const eShoff = Number(data.readBigUInt64LE(40));
+  const ePhentsize = data.readUInt16LE(54);
+  const ePhnum = data.readUInt16LE(56);
+  const eShentsize = data.readUInt16LE(58);
+  const eShnum = data.readUInt16LE(60);
+  const loads = [];
+  const dynSegs = [];
+  if (ePhoff && ePhentsize >= 56) {
+    for (let i = 0; i < ePhnum; i++) {
+      const off = ePhoff + i * ePhentsize;
+      if (off + 56 > data.length) break;
+      const pType = data.readUInt32LE(off);
+      const pOffset = Number(data.readBigUInt64LE(off + 8));
+      const pVaddr = Number(data.readBigUInt64LE(off + 16));
+      const pFilesz = Number(data.readBigUInt64LE(off + 32));
+      if (pType === 1) {
+        loads.push([pVaddr, pOffset, pFilesz]);
+      } else if (pType === 2) {
+        dynSegs.push([pOffset, pFilesz]);
+      }
+    }
+  }
 
-    for doff, dsz in dyn_segs:
-        dt_strtab = None
-        dt_strsz = None
-        needed_offs = []
-        pos = doff
-        end = min(doff + dsz, len(data))
-        while pos + 16 <= end:
-            tag, val = struct.unpack_from("<qQ", data, pos)
-            pos += 16
-            if tag == 0:
-                break
-            elif tag == 1:
-                needed_offs.append(val)
-            elif tag == 5:
-                dt_strtab = val
-            elif tag == 10:
-                dt_strsz = val
-        if dt_strtab is not None and needed_offs:
-            str_off = vaddr_to_off(dt_strtab)
-            if str_off is not None:
-                str_end = min(len(data), str_off + dt_strsz) if dt_strsz else len(data)
-                for noff in needed_offs:
-                    s = str_off + noff
-                    if s < str_end:
-                        z = data.find(b"\x00", s, str_end)
-                        if z == -1:
-                            z = str_end
-                        check_bad_dep(data[s:z].decode("utf-8", errors="replace"))
+  function vaddrToOff(vaddr) {
+    for (const [pv, po, pf] of loads) {
+      if (pv <= vaddr && vaddr < pv + pf) {
+        return po + (vaddr - pv);
+      }
+    }
+    if (vaddr >= 0 && vaddr < data.length) return vaddr;
+    return null;
+  }
 
-    if e_shoff and e_shentsize >= 64:
-        shdrs = []
-        for i in range(e_shnum):
-            off = e_shoff + i * e_shentsize
-            if off + 64 > len(data):
-                break
-            shdrs.append(struct.unpack_from("<IIQQQQIIQQ", data, off))
-        for sh in shdrs:
-            if sh[1] == 6:  # SHT_DYNAMIC
-                link_idx = sh[6]
-                if 0 <= link_idx < len(shdrs):
-                    str_sh = shdrs[link_idx]
-                    str_off, str_sz = str_sh[4], str_sh[5]
-                    pos, end = sh[4], min(sh[4] + sh[5], len(data))
-                    while pos + 16 <= end:
-                        tag, val = struct.unpack_from("<qQ", data, pos)
-                        pos += 16
-                        if tag == 0:
-                            break
-                        if tag == 1:
-                            s = str_off + val
-                            if s < min(len(data), str_off + str_sz):
-                                z = data.find(b"\x00", s, min(len(data), str_off + str_sz))
-                                if z == -1:
-                                    z = min(len(data), str_off + str_sz)
-                                check_bad_dep(data[s:z].decode("utf-8", errors="replace"))
-elif len(data) >= 32 and struct.unpack_from("<I", data, 0)[0] == 0xFEEDFACF:
-    ncmds = struct.unpack_from("<I", data, 16)[0]
-    pos = 32
-    for _ in range(ncmds):
-        if pos + 8 > len(data):
-            break
-        cmd, cmdsize = struct.unpack_from("<II", data, pos)
-        if cmdsize < 8 or pos + cmdsize > len(data):
-            break
-        if cmd in (0x0C, 0x80000018, 0x8000001F, 0x80000023):
-            if cmdsize >= 24:
-                name_off = struct.unpack_from("<I", data, pos + 8)[0]
-                if name_off < cmdsize:
-                    s = pos + name_off
-                    z = data.find(b"\x00", s, pos + cmdsize)
-                    if z == -1:
-                        z = pos + cmdsize
-                    check_bad_dep(data[s:z].decode("utf-8", errors="replace"))
-        pos += cmdsize
-PY
+  for (const [doff, dsz] of dynSegs) {
+    let dtStrtab = null;
+    let dtStrsz = null;
+    const neededOffs = [];
+    let pos = doff;
+    const end = Math.min(doff + dsz, data.length);
+    while (pos + 16 <= end) {
+      const tag = data.readBigInt64LE(pos);
+      const val = Number(data.readBigUInt64LE(pos + 8));
+      pos += 16;
+      if (tag === 0n) break;
+      if (tag === 1n) neededOffs.push(val);
+      else if (tag === 5n) dtStrtab = val;
+      else if (tag === 10n) dtStrsz = val;
+    }
+    if (dtStrtab !== null && neededOffs.length > 0) {
+      const strOff = vaddrToOff(dtStrtab);
+      if (strOff !== null) {
+        const strEnd = dtStrsz ? Math.min(data.length, strOff + dtStrsz) : data.length;
+        for (const noff of neededOffs) {
+          const s = strOff + noff;
+          if (s < strEnd) {
+            checkBadDep(readCStr(s, strEnd));
+          }
+        }
+      }
+    }
+  }
+
+  if (eShoff && eShentsize >= 64) {
+    const shdrs = [];
+    for (let i = 0; i < eShnum; i++) {
+      const off = eShoff + i * eShentsize;
+      if (off + 64 > data.length) break;
+      shdrs.push({
+        type: data.readUInt32LE(off + 4),
+        offset: Number(data.readBigUInt64LE(off + 24)),
+        size: Number(data.readBigUInt64LE(off + 32)),
+        link: data.readUInt32LE(off + 40),
+      });
+    }
+    for (const sh of shdrs) {
+      if (sh.type === 6) {
+        if (sh.link >= 0 && sh.link < shdrs.length) {
+          const strSh = shdrs[sh.link];
+          const strEnd = Math.min(data.length, strSh.offset + strSh.size);
+          let pos = sh.offset;
+          const end = Math.min(sh.offset + sh.size, data.length);
+          while (pos + 16 <= end) {
+            const tag = data.readBigInt64LE(pos);
+            const val = Number(data.readBigUInt64LE(pos + 8));
+            pos += 16;
+            if (tag === 0n) break;
+            if (tag === 1n) {
+              const s = strSh.offset + val;
+              if (s < strEnd) {
+                checkBadDep(readCStr(s, strEnd));
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+} else if (data.length >= 32 && data.readUInt32LE(0) === 0xfeedfacf) {
+  const ncmds = data.readUInt32LE(16);
+  let pos = 32;
+  const loadDylibCmds = new Set([0x0c, 0x80000018, 0x8000001f, 0x80000023]);
+  for (let i = 0; i < ncmds; i++) {
+    if (pos + 8 > data.length) break;
+    const cmd = data.readUInt32LE(pos);
+    const cmdsize = data.readUInt32LE(pos + 4);
+    if (cmdsize < 8 || pos + cmdsize > data.length) break;
+    if (loadDylibCmds.has(cmd) && cmdsize >= 24) {
+      const nameOff = data.readUInt32LE(pos + 8);
+      if (nameOff < cmdsize) {
+        checkBadDep(readCStr(pos + nameOff, pos + cmdsize));
+      }
+    }
+    pos += cmdsize;
+  }
+}
+NODE
 }
 
 find_backends_dir_in_root() {
@@ -609,22 +692,24 @@ run_self_test() {
   local rel_obj="$SMOKE_ROOT/reloc.o"
   local exec_bin="$SMOKE_ROOT/exec.bin"
   local noexec_bin="$SMOKE_ROOT/noexec.bin"
-  python3 - "$rel_obj" "$exec_bin" "$noexec_bin" <<'PY'
-import os, struct, sys
-def mk_elf(e_type, e_machine):
-    buf = bytearray(64)
-    buf[0:4] = b"\x7fELF"
-    buf[4] = 2  # ELFCLASS64
-    buf[5] = 1  # ELFDATA2LSB
-    struct.pack_into("<HH", buf, 16, e_type, e_machine)
-    return buf
-open(sys.argv[1], "wb").write(mk_elf(1, 62))   # ET_REL, EM_X86_64
-os.chmod(sys.argv[1], 0o755)
-open(sys.argv[2], "wb").write(mk_elf(2, 62))   # ET_EXEC, EM_X86_64
-os.chmod(sys.argv[2], 0o755)
-open(sys.argv[3], "wb").write(mk_elf(2, 62))   # ET_EXEC, non-executable
-os.chmod(sys.argv[3], 0o644)
-PY
+  node - "$rel_obj" "$exec_bin" "$noexec_bin" <<'NODE'
+const fs = require("fs");
+function mkElf(eType, eMachine) {
+  const buf = Buffer.alloc(64);
+  buf[0] = 0x7f; buf[1] = 0x45; buf[2] = 0x4c; buf[3] = 0x46;
+  buf[4] = 2; // ELFCLASS64
+  buf[5] = 1; // ELFDATA2LSB
+  buf.writeUInt16LE(eType, 16);
+  buf.writeUInt16LE(eMachine, 18);
+  return buf;
+}
+fs.writeFileSync(process.argv[2], mkElf(1, 62)); // ET_REL, EM_X86_64
+fs.chmodSync(process.argv[2], 0o755);
+fs.writeFileSync(process.argv[3], mkElf(2, 62)); // ET_EXEC, EM_X86_64
+fs.chmodSync(process.argv[3], 0o755);
+fs.writeFileSync(process.argv[4], mkElf(2, 62)); // ET_EXEC, non-executable
+fs.chmodSync(process.argv[4], 0o644);
+NODE
   if ( verify_artifact_header "native-exec" "$rel_obj" ) >/dev/null 2>&1; then
     die "self-test FAILED: verify_artifact_header accepted an ET_REL relocatable object!"
   fi
@@ -638,11 +723,11 @@ PY
 
   local valid_ar="$SMOKE_ROOT/valid_libzed_rt_pure.a"
   local invalid_ar="$SMOKE_ROOT/invalid_libzed_rt_pure.a"
-  python3 - "$valid_ar" "$invalid_ar" <<'PY'
-import sys
-open(sys.argv[1], "wb").write(b"!<arch>\n" + b" " * 64)
-open(sys.argv[2], "wb").write(b"NOT_AN_ARCHIVE_HEADER" + b"\x00" * 64)
-PY
+  node - "$valid_ar" "$invalid_ar" <<'NODE'
+const fs = require("fs");
+fs.writeFileSync(process.argv[2], Buffer.from("!<arch>\n" + " ".repeat(64), "ascii"));
+fs.writeFileSync(process.argv[3], Buffer.concat([Buffer.from("NOT_AN_ARCHIVE_HEADER", "ascii"), Buffer.alloc(64)]));
+NODE
   verify_artifact_header "pure-rt-archive" "$valid_ar" >/dev/null
   if ( verify_artifact_header "pure-rt-archive" "$invalid_ar" ) >/dev/null 2>&1; then
     die "self-test FAILED: verify_artifact_header pure-rt-archive accepted corrupt archive!"
@@ -681,15 +766,15 @@ PY
   local bad_wasm="$SMOKE_ROOT/bad.wasm"
   local good_pe="$SMOKE_ROOT/good_pe.exe"
   printf 'not-wasm-at-all' > "$bad_wasm"
-  python3 - "$good_pe" <<'PY'
-import struct, sys
-buf = bytearray(128)
-buf[0:2] = b"MZ"
-struct.pack_into("<I", buf, 60, 64)
-buf[64:68] = b"PE\x00\x00"
-struct.pack_into("<H", buf, 68, 0x8664)
-open(sys.argv[1], "wb").write(buf)
-PY
+  node - "$good_pe" <<'NODE'
+const fs = require("fs");
+const buf = Buffer.alloc(128);
+buf.write("MZ", 0, "ascii");
+buf.writeUInt32LE(64, 60);
+buf.write("PE\0\0", 64, "latin1");
+buf.writeUInt16LE(0x8664, 68);
+fs.writeFileSync(process.argv[2], buf);
+NODE
   if ( verify_artifact_header "wasm32-wasi" "$bad_wasm" ) >/dev/null 2>&1; then
     die "self-test FAILED: invalid wasm header was accepted!"
   fi
@@ -710,40 +795,51 @@ PY
   # 4. Two-binary layout, native-dylib validation, DT_NEEDED isolation, and non-bin/lib checks
   local dyn_lib="$SMOKE_ROOT/good_dyn.so"
   local bad_dep_bin="$SMOKE_ROOT/bad_dep_zedc"
-  python3 - "$dyn_lib" "$bad_dep_bin" <<'PY'
-import os, struct, sys
+  node - "$dyn_lib" "$bad_dep_bin" <<'NODE'
+const fs = require("fs");
+const os = require("os");
 
-host_m = os.uname().machine if hasattr(os, "uname") else "x86_64"
-em = {"x86_64": 62, "amd64": 62, "aarch64": 183, "arm64": 183, "riscv64": 243}.get(host_m, 62)
+const hostM = typeof os.machine === "function" ? os.machine() : "x86_64";
+const em = { x86_64: 62, amd64: 62, aarch64: 183, arm64: 183, riscv64: 243 }[hostM] ?? 62;
 
-# Valid host ELF64 ET_DYN shared library header
-dyn = bytearray(64)
-dyn[0:4] = b"\x7fELF"
-dyn[4] = 2
-dyn[5] = 1
-struct.pack_into("<HH", dyn, 16, 3, em)
-open(sys.argv[1], "wb").write(dyn)
+// Valid host ELF64 ET_DYN shared library header
+const dyn = Buffer.alloc(64);
+dyn[0] = 0x7f; dyn[1] = 0x45; dyn[2] = 0x4c; dyn[3] = 0x46;
+dyn[4] = 2;
+dyn[5] = 1;
+dyn.writeUInt16LE(3, 16);
+dyn.writeUInt16LE(em, 18);
+fs.writeFileSync(process.argv[2], dyn);
 
-# Synthetic ELF64 ET_EXEC with PT_DYNAMIC -> DT_NEEDED "libzed_be_x64.so"
-buf = bytearray(256)
-buf[0:4] = b"\x7fELF"
-buf[4] = 2
-buf[5] = 1
-struct.pack_into("<HH", buf, 16, 2, em)
-struct.pack_into("<Q", buf, 32, 64)   # e_phoff = 64
-struct.pack_into("<HH", buf, 54, 56, 1)  # e_phentsize=56, e_phnum=1
-# PT_DYNAMIC at file off 128, size 64
-struct.pack_into("<IIQQQQQQ", buf, 64, 2, 6, 128, 128, 128, 64, 64, 8)
-# Dynamic entries at 128: DT_STRTAB=192, DT_STRSZ=32, DT_NEEDED=1, DT_NULL=0
-struct.pack_into("<qQ", buf, 128, 5, 192)
-struct.pack_into("<qQ", buf, 144, 10, 32)
-struct.pack_into("<qQ", buf, 160, 1, 1)
-struct.pack_into("<qQ", buf, 176, 0, 0)
-strtab = b"\x00libzed_be_x64.so\x00"
-buf[192:192 + len(strtab)] = strtab
-open(sys.argv[2], "wb").write(buf)
-os.chmod(sys.argv[2], 0o755)
-PY
+// Synthetic ELF64 ET_EXEC with PT_DYNAMIC -> DT_NEEDED "libzed_be_x64.so"
+const buf = Buffer.alloc(256);
+buf[0] = 0x7f; buf[1] = 0x45; buf[2] = 0x4c; buf[3] = 0x46;
+buf[4] = 2;
+buf[5] = 1;
+buf.writeUInt16LE(2, 16);
+buf.writeUInt16LE(em, 18);
+buf.writeBigUInt64LE(64n, 32);    // e_phoff = 64
+buf.writeUInt16LE(56, 54);        // e_phentsize = 56
+buf.writeUInt16LE(1, 56);         // e_phnum = 1
+// PT_DYNAMIC at file off 128, size 64
+buf.writeUInt32LE(2, 64);         // p_type = PT_DYNAMIC
+buf.writeUInt32LE(6, 68);         // p_flags
+buf.writeBigUInt64LE(128n, 72);   // p_offset
+buf.writeBigUInt64LE(128n, 80);   // p_vaddr
+buf.writeBigUInt64LE(128n, 88);   // p_paddr
+buf.writeBigUInt64LE(64n, 96);    // p_filesz
+buf.writeBigUInt64LE(64n, 104);   // p_memsz
+buf.writeBigUInt64LE(8n, 112);    // p_align
+// Dynamic entries at 128: DT_STRTAB=192, DT_STRSZ=32, DT_NEEDED=1, DT_NULL=0
+buf.writeBigInt64LE(5n, 128);  buf.writeBigUInt64LE(192n, 136);
+buf.writeBigInt64LE(10n, 144); buf.writeBigUInt64LE(32n, 152);
+buf.writeBigInt64LE(1n, 160);  buf.writeBigUInt64LE(1n, 168);
+buf.writeBigInt64LE(0n, 176);  buf.writeBigUInt64LE(0n, 184);
+const strtab = Buffer.from("\0libzed_be_x64.so\0", "ascii");
+strtab.copy(buf, 192);
+fs.writeFileSync(process.argv[3], buf);
+fs.chmodSync(process.argv[3], 0o755);
+NODE
 
   if [ "$(uname -s)" = "Linux" ]; then
     if ( verify_artifact_header "native-dylib" "$rel_obj" ) >/dev/null 2>&1; then

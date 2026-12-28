@@ -47,10 +47,12 @@ async function withServer(handler, fn) {
 
 function parseYamlViaPython(filePath) {
   const out = execFileSync(
-    "python3",
+    "ruby",
     [
-      "-c",
-      "import json, sys, yaml; print(json.dumps(yaml.safe_load(open(sys.argv[1], encoding='utf-8'))))",
+      "-ryaml",
+      "-rjson",
+      "-e",
+      "puts JSON.generate(YAML.safe_load(File.read(ARGV[0], encoding: 'utf-8'), aliases: true))",
       filePath,
     ],
     { encoding: "utf8" },
@@ -303,7 +305,8 @@ console.log(`PASS: P7 YAML parsing, 40-char SHA pinning & Node 24 across all ${w
       "zed/selfhost/stage1_driver/**",
       "zed/selfhost/zedc_full/zero_shim_cli_bridge.zed",
       "scripts/build_pure_zed_release.sh",
-      "scripts/build_and_test_unified_libzed_rt_pure.py",
+      "zed/selfhost/tooling/py_migrated/tests_s2/**",
+      "zed/selfhost/tooling/py_migrated/boot_gates/**",
     ]) {
       assert.ok(paths.includes(requiredPath), `P8: cross-os-isa-syscalls.yml trigger missing path ${requiredPath}`);
     }

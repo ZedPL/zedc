@@ -1,9 +1,8 @@
 #!/usr/bin/env node
-// Standalone RED -> GREEN regression test for Codex PK1 remaining gap:
+// Standalone RED -> GREEN regression test for Codex PK1 (Zero-Python cutover):
 // `flake.nix` invokes `scripts/build_pure_zed_release.sh build-native --zero-c-shim`
-// on both Linux and macOS, and `--zero-c-shim` unconditionally requires `python3`
-// (for pure-RT archive & pre-compile/pre-link symbol audits). Therefore `pkgs.python3`
-// must be in `zedpl`'s unconditional `nativeBuildInputs` (not Darwin-only).
+// on both Linux and macOS with ZERO Python dependency (`pkgs.nodejs_24` in
+// unconditional `nativeBuildInputs`, never `pkgs.python3`).
 
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -19,16 +18,11 @@ const releaseScript = fs.readFileSync(
   "utf8",
 );
 
-// 1. Confirm scripts/build_pure_zed_release.sh --zero-c-shim genuinely requires python3 on Linux.
-assert.match(
+// 1. Confirm scripts/build_pure_zed_release.sh has zero python3 requirement after cutover.
+assert.doesNotMatch(
   releaseScript,
-  /command -v python3 >\/dev\/null 2>&1 \|\| die "python3 is required to audit pure-Zed runtime archive"/,
-  "expected pure-Zed runtime audit to require python3",
-);
-assert.match(
-  releaseScript,
-  /die "python3 is required for --zero-c-shim pre-compile symbol audit"/,
-  "expected --zero-c-shim pre-compile audit to require python3",
+  /\bpython3\b/,
+  "expected scripts/build_pure_zed_release.sh to have zero python3 invocations",
 );
 
 // 2. Extract zedpl's nativeBuildInputs block from flake.nix.
@@ -44,16 +38,15 @@ const baseListMatch = nbiExpr.match(/^\s*\[([^\]]*)\]/);
 assert.ok(baseListMatch, "nativeBuildInputs must start with an unconditional list");
 const baseInputs = baseListMatch[1].trim().split(/\s+/).filter(Boolean);
 
-for (const req of ["pkgs.bash", "pkgs.clang", "pkgs.coreutils", "pkgs.python3"]) {
+for (const req of ["pkgs.bash", "pkgs.clang", "pkgs.coreutils", "pkgs.nodejs_24"]) {
   assert.ok(
     baseInputs.includes(req),
     `PK1: ${req} missing from unconditional nativeBuildInputs: [${baseInputs.join(", ")}]`,
   );
 }
-assert.doesNotMatch(
-  nbiExpr,
-  /isDarwin\s*\[\s*pkgs\.python3\s*\]/,
-  "PK1: pkgs.python3 must not be gated behind pkgs.stdenv.isDarwin",
+assert.ok(
+  !baseInputs.includes("pkgs.python3") && !/\bpkgs\.python3\b/.test(nbiExpr),
+  "PK1: pkgs.python3 must not be declared in zero-Python flake.nix nativeBuildInputs",
 );
 
 // 4. Verify core PK1 pinned bootstrap & staged bin install invariants remain intact.

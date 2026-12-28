@@ -47,10 +47,12 @@ async function withServer(handler, fn) {
 
 function parseYamlViaPython(filePath) {
   const out = execFileSync(
-    "python3",
+    "ruby",
     [
-      "-c",
-      "import json, sys, yaml; print(json.dumps(yaml.safe_load(open(sys.argv[1], encoding='utf-8'))))",
+      "-ryaml",
+      "-rjson",
+      "-e",
+      "puts JSON.generate(YAML.safe_load(File.read(ARGV[0], encoding: 'utf-8'), aliases: true))",
       filePath,
     ],
     { encoding: "utf8" },
@@ -298,8 +300,8 @@ function parseYamlViaPython(filePath) {
 
     // Verify WHEEL metadata inside the zip
     const wheelMeta = execFileSync(
-      "python3",
-      ["-c", "import sys, zipfile; print(zipfile.ZipFile(sys.argv[1]).read('zedpl-0.9.1.dist-info/WHEEL').decode())", path.join(outPypi, "zedpl-0.9.1-py3-none-manylinux_2_34_x86_64.whl")],
+      "unzip",
+      ["-p", path.join(outPypi, "zedpl-0.9.1-py3-none-manylinux_2_34_x86_64.whl"), "zedpl-0.9.1.dist-info/WHEEL"],
       { encoding: "utf8" },
     );
     assert.ok(wheelMeta.includes("Tag: py3-none-manylinux_2_34_x86_64"), "P4: WHEEL metadata must declare manylinux_2_34_x86_64");

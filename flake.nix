@@ -74,7 +74,7 @@
             pname = "zedpl";
             inherit version;
             src = ./.;
-            nativeBuildInputs = [ pkgs.bash pkgs.clang pkgs.coreutils pkgs.python3 ]
+            nativeBuildInputs = [ pkgs.bash pkgs.clang pkgs.coreutils pkgs.nodejs_24 ]
               ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.lld ];
             dontConfigure = true;
             buildPhase = ''

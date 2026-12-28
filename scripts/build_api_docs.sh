@@ -399,644 +399,891 @@ else
 fi
 
 echo "==> Wiring [symbol] links (LSP F12/hover semantics), externalizing CSP-safe api.js, and validating all generated HTML/CSS/anchors (strict=$STRICT_LINKS) ..."
-python3 - "$WORK_OUT_DIR" "$MANIFEST" "$REPO_ROOT" "$STRICT_LINKS" "$RUN_ROOT" <<'PY'
-import html
-import os
-import re
-import sys
+if ! command -v node >/dev/null 2>&1; then
+  echo "error: node is required for API docs post-processing and link validation" >&2
+  exit 1
+fi
+node - "$WORK_OUT_DIR" "$MANIFEST" "$REPO_ROOT" "$STRICT_LINKS" "$RUN_ROOT" <<'NODE'
+const fs = require("fs");
+const path = require("path");
 
-out_dir = os.path.abspath(sys.argv[1])
-manifest_path = sys.argv[2]
-repo_root = os.path.abspath(sys.argv[3])
-strict_links = sys.argv[4] == "1" if len(sys.argv) > 4 else False
-run_root = os.path.abspath(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else repo_root
-site_parent_fallback = os.path.join(repo_root, "docs", "site")
+const outDir = path.resolve(process.argv[2]);
+const manifestPath = process.argv[3] || "";
+const repoRoot = path.resolve(process.argv[4]);
+const strictLinks = process.argv.length > 5 && process.argv[5] === "1";
+const runRoot =
+  process.argv.length > 6 && process.argv[6]
+    ? path.resolve(process.argv[6])
+    : repoRoot;
+const siteParentFallback = path.join(repoRoot, "docs", "site");
 
-# Ensure every generated HTML symbol/param anchor carries the canonical `doc-sym-link` class
-# (preserving existing `doc-sym` and `doc-param` classes and CSS styling).
-css_path = os.path.join(out_dir, "style.css")
-if os.path.isfile(css_path):
-    css_raw = open(css_path, encoding="utf-8").read()
-    css_upd = css_raw
-    if ".doc-sym-link" not in css_upd:
-        css_upd = css_upd.replace(".doc-sym{", ".doc-sym,.doc-sym-link{").replace(
-            ".doc-sym:hover{", ".doc-sym:hover,.doc-sym-link:hover{"
-        )
-    if ".doc-local-sym" not in css_upd:
-        css_upd += "\n.doc-local-sym{color:var(--muted);border-bottom:1px dashed var(--border);}\n"
-    if css_upd != css_raw:
-        open(css_path, "w", encoding="utf-8").write(css_upd)
-
-BUILTINS = {
-    "Utf8String": "Built-in immutable UTF-8 string value.",
-    "Bytes": "Built-in immutable byte buffer ([int[0..=255]]).",
-    "int": "Built-in arbitrary-precision signed integer (inline 64-bit fast path with transparent BigInt promotion).",
-    "f64": "Built-in IEEE-754 binary64 floating-point number.",
-    "f32": "Built-in IEEE-754 binary32 floating-point number.",
-    "bool": "Built-in boolean (true | false).",
-    "char": "Built-in Unicode scalar value.",
-    "char32": "Built-in 32-bit Unicode scalar value.",
-    "Map": "Built-in persistent key-value map.",
-    "Set": "Built-in persistent value set.",
-    "Vec": "Built-in persistent indexed vector.",
-    "Never": "Built-in uninhabited bottom type.",
-    "MainArgs": "Built-in entrypoint port and argument record.",
+function isFile(p) {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
 }
 
-h1_mod_re = re.compile(r'<header class="topic-header"[^>]*>.*?<h1><code>([^<]+)</code></h1>', re.S)
-art_re = re.compile(r'(<article class="card api-item" id="([^"]+)"[^>]*>)(.*?)(</article>)', re.S)
-sig_re = re.compile(r'<pre class="sig-block"><code>(.*?)</code></pre>', re.S)
-hdr_re = re.compile(r'(<header class="topic-header"[^>]*>)(.*?)(</header>)', re.S)
-doc_re = re.compile(r'(<div class="doc-body">)(.*?)(</div>)', re.S)
-script_re = re.compile(r'<script>((?:(?!</script>).)*)</script>', re.S)
-# Preserves existing <a> tags, fenced code blocks (``` / ~~~), inline code spans (`...`),
-# escaped brackets (\[), and Markdown links ([text](url)); matches intra-doc [symbol] refs
-# including dotted and :: qualified paths (matching LSP F12 / hover semantics).
-tok_re = re.compile(
-    r'(<a\b[^>]*>.*?</a>|```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`]*`|\\\[|(?<![\w)\]\'"\}?;])\[([A-Za-z_][A-Za-z0-9_.:]*)\](?!\())',
-    re.S,
-)
-seg_re = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
-param_type_re = re.compile(r'\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z_][A-Za-z0-9_]*)')
-local_decl_re = re.compile(
-    r'^local\s+(?:(struct|type)\s+([A-Za-z_][A-Za-z0-9_]*)\b|([A-Za-z_][A-Za-z0-9_]*)\s*(\(|[:=]))',
-    re.M,
-)
-
-struct_fields = {}
-struct_field_types = {}
-mod_struct_fields = {}
-global_syms = {}
-mod_syms = {}
-module_pages = {}
-local_syms_by_page = {}
-expected_pages = set()
-
-
-def base_slug_for_manifest_entry(raw_entry):
-    mod = raw_entry[:-4] if raw_entry.endswith(".zed") else raw_entry
-    parts = [p for p in re.split(r"[./\\]+", mod) if p]
-    dot = ".".join(parts)
-    if not dot:
-        return "module"
-    bs = dot.encode("utf-8")
-    out = []
-    for b in bs:
-        if (65 <= b <= 90) or (97 <= b <= 122) or (48 <= b <= 57) or b in (95, 45):
-            out.append(chr(b))
-        else:
-            out.append("_")
-    return "".join(out)
-
-
-used_slugs = {"index"}
-slug_counts = {"index": 1}
-
-
-def alloc_page_fn(raw_entry):
-    base = base_slug_for_manifest_entry(raw_entry)
-    if base not in used_slugs:
-        chosen = base
-        slug_counts[base] = 1
-    else:
-        k = slug_counts.get(base, 1) + 1
-        while f"{base}-{k}" in used_slugs:
-            k += 1
-        chosen = f"{base}-{k}"
-        slug_counts[base] = k
-    used_slugs.add(chosen)
-    return chosen + ".html"
-
-
-if manifest_path and os.path.isfile(manifest_path):
-    with open(manifest_path, encoding="utf-8") as mf:
-        for line in mf:
-            raw_ln = line.strip()
-            if not raw_ln or raw_ln.startswith("#"):
-                continue
-            if "\t" in raw_ln:
-                mod_col, path_col = raw_ln.split("\t", 1)
-                page_fn = alloc_page_fn(mod_col.strip())
-                rel_disk = path_col.strip()
-            else:
-                page_fn = alloc_page_fn(raw_ln)
-                rel_disk = raw_ln
-            expected_pages.add(page_fn)
-            src_path = rel_disk if os.path.isabs(rel_disk) else os.path.join(run_root, rel_disk)
-            if os.path.isfile(src_path):
-                src_txt = open(src_path, encoding="utf-8").read()
-                lmap = local_syms_by_page.setdefault(page_fn, {})
-                for lm in local_decl_re.finditer(src_txt):
-                    if lm.group(1):
-                        lmap[lm.group(2)] = f"local {lm.group(1)} {lm.group(2)}"
-                    else:
-                        kind_lbl = "fn" if lm.group(4) == "(" else "const"
-                        lmap[lm.group(3)] = f"local {kind_lbl} {lm.group(3)}"
-
-
-def module_keys_for(mod_dot):
-    parts = [p for p in mod_dot.split(".") if p]
-    keys = set()
-    for i in range(len(parts)):
-        keys.add(".".join(parts[i:]))
-    return keys
-
-
-def parse_param_types(sig_text):
-    out = {}
-    is_struct = sig_text.lstrip().startswith("struct ")
-    open_ch, close_ch = ("{", "}") if is_struct else ("(", ")")
-    start = sig_text.find(open_ch)
-    if start < 0:
-        alt_open, alt_close = ("(", ")") if is_struct else ("{", "}")
-        start = sig_text.find(alt_open)
-        if start < 0:
-            return out
-        open_ch, close_ch = alt_open, alt_close
-    depth = 0
-    end = len(sig_text)
-    for i in range(start, len(sig_text)):
-        ch = sig_text[i]
-        if ch == open_ch:
-            depth += 1
-        elif ch == close_ch:
-            depth -= 1
-            if depth == 0:
-                end = i
-                break
-    body = sig_text[start + 1 : end]
-    for pm in param_type_re.finditer(body):
-        out[pm.group(1)] = pm.group(2)
-    return out
-
-
-def main_slice(txt):
-    idx = txt.find("<main")
-    return (txt[:idx], txt[idx:]) if idx >= 0 else ("", txt)
-
-
-html_files = sorted(f for f in os.listdir(out_dir) if f.endswith(".html"))
-mod_html_files = [f for f in html_files if f != "index.html"]
-
-# Pass 1: Index declarations, struct fields, and field types from <main> only (skips repeated sidebars).
-for fname in mod_html_files:
-    txt = open(os.path.join(out_dir, fname), encoding="utf-8").read()
-    _, body_part = main_slice(txt)
-    hm = h1_mod_re.search(body_part)
-    mod_dot = html.unescape(hm.group(1)).strip() if hm else fname[:-5].replace("_", ".")
-    mkeys = module_keys_for(mod_dot)
-    for mk in mkeys:
-        module_pages.setdefault(mk, []).append((fname, f"module {mod_dot}"))
-
-    for am in art_re.finditer(body_part):
-        item_id = am.group(2)
-        inner = am.group(3)
-        sm = sig_re.search(inner)
-        sig_txt = html.unescape(sm.group(1)).strip() if sm else item_id
-        for pref in ("fn-", "struct-", "type-", "const-"):
-            if item_id.startswith(pref):
-                short_name = item_id[len(pref):]
-                global_syms.setdefault(short_name, []).append((fname, item_id, sig_txt))
-                for mk in mkeys:
-                    mod_syms.setdefault((mk, short_name), []).append((fname, item_id, sig_txt))
-                if pref == "struct-":
-                    f_types = parse_param_types(sig_txt)
-                    for fld in re.findall(rf'id="{re.escape(item_id)}-param-([^"]+)"', inner):
-                        ft = f_types.get(fld)
-                        ftip = f"field {short_name}.{fld}: {ft}" if ft else f"field {short_name}.{fld}"
-                        entry = (fname, f"{item_id}-param-{fld}", ftip)
-                        struct_fields.setdefault((short_name, fld), []).append(entry)
-                        if ft:
-                            struct_field_types.setdefault((short_name, fld), []).append((fname, ft))
-                        for mk in mkeys:
-                            mod_struct_fields.setdefault((mk, short_name, fld), []).append(entry)
-                break
-
-
-def pick_candidate(cands, cur_fname):
-    if not cands:
-        return None
-    same = [c for c in cands if c[0] == cur_fname]
-    if len(same) == 1:
-        return same[0]
-    if len(cands) == 1:
-        return cands[0]
-    return None
-
-
-def make_sym_anchor(sym, href, tooltip="", extra_cls=""):
-    cls = "doc-sym doc-sym-link" + (f" {extra_cls}" if extra_cls else "")
-    t_attr = f' title="{html.escape(tooltip, quote=True)}"' if tooltip else ""
-    return f'<a class="{cls}" href="{html.escape(href, quote=True)}"{t_attr}><code>{html.escape(sym)}</code></a>'
-
-
-def normalize_sym_ref(raw):
-    if "::" in raw:
-        raw = raw.replace("::", ".")
-    if ":" in raw:
-        return None
-    parts = raw.split(".")
-    if not parts or any(not seg_re.match(p) for p in parts):
-        return None
-    return ".".join(parts)
-
-
-used_builtins = set()
-unresolved_refs = []
-
-
-def resolve_param_field_chain(fname, parts, param_types):
-    cur_ty = param_types.get(parts[0])
-    if not cur_ty:
-        return None
-    cur_page = fname
-    hit = None
-    for fld in parts[1:]:
-        hit = pick_candidate(struct_fields.get((cur_ty, fld)), cur_page)
-        if not hit:
-            return None
-        cur_page = hit[0]
-        ft_hit = pick_candidate(struct_field_types.get((cur_ty, fld)), cur_page)
-        cur_ty = ft_hit[1] if ft_hit else None
-        if cur_ty is None and fld is not parts[-1]:
-            pass
-    return hit
-
-
-def link_doc_body(fname, item_id, item_params, param_types, body):
-    local_syms = local_syms_by_page.get(fname)
-
-    def repl(m):
-        full = m.group(1)
-        raw_sym = m.group(2)
-        if raw_sym is None:
-            return full
-        norm = normalize_sym_ref(raw_sym)
-        if norm is None:
-            return full
-
-        if "." not in norm:
-            # 1. Owning item parameter or struct field (matches LSP local scope priority).
-            if norm in item_params:
-                pt = param_types.get(norm)
-                ptip = f"param {norm}: {pt}" if pt else f"param {norm}"
-                return make_sym_anchor(raw_sym, f"#{item_id}-param-{norm}", ptip, "doc-param")
-            # 2. Same-module `local` declaration directly after parameters (before other modules' public symbols).
-            if local_syms and norm in local_syms:
-                tip = html.escape(local_syms[norm], quote=True)
-                return f'<code class="doc-local-sym" title="{tip}">{html.escape(raw_sym)}</code>'
-            # 3. Same-module public declaration first, then unambiguous global declaration.
-            hit = pick_candidate(global_syms.get(norm), fname)
-            if hit:
-                target_page, target_id, sig_txt = hit
-                href = f"#{target_id}" if target_page == fname else f"{target_page}#{target_id}"
-                return make_sym_anchor(raw_sym, href, sig_txt)
-            # 4. Built-in prelude type.
-            if norm in BUILTINS:
-                used_builtins.add(norm)
-                return make_sym_anchor(raw_sym, f"index.html#builtin-{norm}", BUILTINS[norm])
-            # 5. Unambiguous module short name.
-            mhit = pick_candidate(module_pages.get(norm), fname)
-            if mhit:
-                target_page, mtip = mhit
-                return make_sym_anchor(raw_sym, target_page, mtip)
-            unresolved_refs.append((fname, item_id, raw_sym))
-            return full
-
-        parts = norm.split(".")
-        # Qualified reference (`Struct.field`, `param.field[.subfield...]`, `mod.sym`, `mod.Struct.field`, `a.b.mod`).
-        if len(parts) == 2:
-            lhs, rhs = parts
-            fhit = pick_candidate(struct_fields.get((lhs, rhs)), fname)
-            if fhit:
-                target_page, target_id, ftip = fhit
-                href = f"#{target_id}" if target_page == fname else f"{target_page}#{target_id}"
-                return make_sym_anchor(raw_sym, href, ftip)
-
-        if parts[0] in item_params:
-            chain_hit = resolve_param_field_chain(fname, parts, param_types)
-            if chain_hit:
-                target_page, target_id, ftip = chain_hit
-                href = f"#{target_id}" if target_page == fname else f"{target_page}#{target_id}"
-                return make_sym_anchor(raw_sym, href, ftip)
-            if len(parts) == 2:
-                return make_sym_anchor(raw_sym, f"#{item_id}-param-{parts[0]}", f"param {parts[0]}", "doc-param")
-
-        if len(parts) >= 3:
-            mpfx = ".".join(parts[:-2])
-            st_name, fld_name = parts[-2], parts[-1]
-            mfhit = pick_candidate(mod_struct_fields.get((mpfx, st_name, fld_name)), fname)
-            if mfhit:
-                target_page, target_id, ftip = mfhit
-                href = f"#{target_id}" if target_page == fname else f"{target_page}#{target_id}"
-                return make_sym_anchor(raw_sym, href, ftip)
-
-        mod_pfx, leaf = norm.rsplit(".", 1)
-        mshit = pick_candidate(mod_syms.get((mod_pfx, leaf)), fname)
-        if mshit:
-            target_page, target_id, sig_txt = mshit
-            href = f"#{target_id}" if target_page == fname else f"{target_page}#{target_id}"
-            return make_sym_anchor(raw_sym, href, sig_txt)
-
-        mphit = pick_candidate(module_pages.get(norm), fname)
-        if mphit:
-            target_page, mtip = mphit
-            return make_sym_anchor(raw_sym, target_page, mtip)
-
-        unresolved_refs.append((fname, item_id, raw_sym))
-        return full
-
-    return tok_re.sub(repl, body)
-
-
-comment_re = re.compile(r'<!--[\s\S]*?-->')
-tag_attr_re = re.compile(r'<([a-zA-Z][a-zA-Z0-9:-]*)\s+([^>]+)>')
-quoted_val_re = re.compile(r'"[^"]*"|\'[^\']*\'')
-id_val_re = re.compile(r'\bid\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', re.I)
-href_val_re = re.compile(r'\bhref\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', re.I)
-src_val_re = re.compile(r'\bsrc\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', re.I)
-cls_val_re = re.compile(r'\bclass\s*=\s*(?:"([^"]*)"|\'([^\']*)\')', re.I)
-style_attr_re = re.compile(r'(?:^|\s)style\s*=', re.I)
-on_attr_re = re.compile(r'(?:^|\s)on[a-z]+\s*=', re.I)
-stale_path_re = re.compile(
-    r'(?:crates/zed(?:c|-)|target/(?:release|debug)/|cargo\s+(?:build|run|test)|/(?:home|working_dir)/)',
-    re.I,
-)
-inline_script_re = re.compile(r'<script\b(?![^>]*\bsrc=)[^>]*>', re.I)
-inline_style_tag_re = re.compile(r'<style\b', re.I)
-version_chrome_re = re.compile(r'\bv0\.\d+\.\d+\b', re.I)
-
-
-def collect_html_refs(txt):
-    scan = comment_re.sub("", txt) if "<!--" in txt else txt
-    ids = set()
-    dup_ids = []
-    hrefs = []
-    srcs = []
-    sym_links = 0
-    param_links = 0
-    param_chips = 0
-    has_style_attr = False
-    has_on_attr = False
-    for m in tag_attr_re.finditer(scan):
-        tag = m.group(1).lower()
-        attrs = m.group(2)
-        if not has_style_attr and ("style" in attrs or "STYLE" in attrs):
-            if style_attr_re.search(attrs) and style_attr_re.search(quoted_val_re.sub('""', attrs)):
-                has_style_attr = True
-        if not has_on_attr and ("on" in attrs or "ON" in attrs):
-            if on_attr_re.search(attrs) and on_attr_re.search(quoted_val_re.sub('""', attrs)):
-                has_on_attr = True
-        if "id" in attrs or "ID" in attrs or "Id" in attrs:
-            im = id_val_re.search(attrs)
-            if im:
-                ident = html.unescape(im.group(1) if im.group(1) is not None else im.group(2))
-                if ident in ids:
-                    dup_ids.append(ident)
-                ids.add(ident)
-        if tag == "code" and "param-chip" in attrs:
-            cm = cls_val_re.search(attrs)
-            if cm:
-                cls = cm.group(1) if cm.group(1) is not None else cm.group(2)
-                if "param-chip" in cls.split():
-                    param_chips += 1
-        elif tag in ("a", "link") and ("href" in attrs or "HREF" in attrs or "Href" in attrs):
-            hm = href_val_re.search(attrs)
-            if hm:
-                href = html.unescape(hm.group(1) if hm.group(1) is not None else hm.group(2))
-                hrefs.append((tag, href))
-                if tag == "a" and "doc-sym-link" in attrs:
-                    cm = cls_val_re.search(attrs)
-                    if cm:
-                        classes = (cm.group(1) if cm.group(1) is not None else cm.group(2)).split()
-                        if "doc-sym-link" in classes:
-                            if "doc-param" in classes:
-                                param_links += 1
-                            else:
-                                sym_links += 1
-        elif tag in ("script", "img") and ("src" in attrs or "SRC" in attrs or "Src" in attrs):
-            sm = src_val_re.search(attrs)
-            if sm:
-                src = html.unescape(sm.group(1) if sm.group(1) is not None else sm.group(2))
-                srcs.append((tag, src))
-    return ids, dup_ids, hrefs, srcs, sym_links, param_links, param_chips, has_style_attr, has_on_attr
-
-
-errors = []
-parsed = {}
-total_hrefs = 0
-total_sym_links = 0
-total_param_links = 0
-total_param_chips = 0
-api_js_body = None
-uses_api_js = False
-
-# Pass 2+3 combined: rewrite [symbol] links, externalize api.js, and collect IDs/links in one read per file.
-# Process index.html last so used_builtins is complete before rendering #builtin-types.
-ordered_files = mod_html_files + (["index.html"] if "index.html" in html_files else [])
-
-for fname in ordered_files:
-    fpath = os.path.join(out_dir, fname)
-    raw = open(fpath, encoding="utf-8").read()
-    upd = (
-        raw.replace('<a class="doc-sym doc-param"', '<a class="doc-sym doc-sym-link doc-param"')
-        .replace('<a class="doc-sym"', '<a class="doc-sym doc-sym-link"')
-        .replace('<a class="zed-doc-link"', '<a class="doc-sym doc-sym-link"')
-        .replace('<a class="nav-pill" href="../index.html">Zed Docs</a>',
-                 '<a class="nav-pill" href="../index.html">Zed Docs &amp; Playground</a>')
-    )
-    if "<script>" in upd:
-        sm = script_re.search(upd)
-        if sm and sm.group(1).strip():
-            if api_js_body is None:
-                api_js_body = sm.group(1).strip() + "\n"
-            upd = script_re.sub('<script src="api.js" defer></script>', upd)
-
-    if fname != "index.html":
-        prefix, body_part = main_slice(upd)
-
-        def fix_hdr(hm):
-            inner2 = doc_re.sub(
-                lambda dm: dm.group(1) + link_doc_body(fname, "module", set(), {}, dm.group(2)) + dm.group(3),
-                hm.group(2),
-            )
-            return hm.group(1) + inner2 + hm.group(3)
-
-        def fix_art(am):
-            open_t, item_id, inner, close_t = am.group(1), am.group(2), am.group(3), am.group(4)
-            params = set(re.findall(rf'id="{re.escape(item_id)}-param-([^"]+)"', inner))
-            sgm = sig_re.search(inner)
-            p_types = parse_param_types(html.unescape(sgm.group(1))) if sgm else {}
-            inner2 = doc_re.sub(
-                lambda dm: dm.group(1) + link_doc_body(fname, item_id, params, p_types, dm.group(2)) + dm.group(3),
-                inner,
-            )
-            return open_t + inner2 + close_t
-
-        body_part = hdr_re.sub(fix_hdr, body_part)
-        body_part = art_re.sub(fix_art, body_part)
-        upd = prefix + body_part
-    elif used_builtins and "</main>" in upd and 'id="builtin-types"' not in upd:
-        items_html = "".join(
-            f'<div class="sym-row" id="builtin-{b}"><code>{b}</code>'
-            f'<span class="sym-sig">{html.escape(BUILTINS[b])}</span></div>'
-            for b in sorted(used_builtins)
-        )
-        sec = (
-            '<section class="card" id="builtin-types" aria-label="Built-in Prelude Types">'
-            f'<h2>Built-in Prelude Types</h2>{items_html}</section>'
-        )
-        upd = upd.replace("</main>", sec + "</main>", 1)
-
-    if upd != raw:
-        open(fpath, "w", encoding="utf-8").write(upd)
-
-    if inline_style_tag_re.search(upd):
-        errors.append(f"{fname}: expected externalized style.css link, found inline <style>")
-    if inline_script_re.search(upd):
-        errors.append(f"{fname}: expected externalized api.js script, found inline <script>")
-    sm_stale = stale_path_re.search(upd)
-    if sm_stale:
-        errors.append(f"{fname}: stale Rust or host path detected ({sm_stale.group(0)!r})")
-    if fname == "index.html":
-        hdr_m = re.search(r'<title>.*?</title>|<header\b[^>]*>.*?</header>', upd, re.S)
-        if hdr_m and version_chrome_re.search(hdr_m.group(0)):
-            errors.append(f"{fname}: stale version number leaked in API landing chrome")
-    ids, dup_ids, hrefs, srcs, sl, pl, pc, has_style_attr, has_on_attr = collect_html_refs(upd)
-    if has_style_attr:
-        errors.append(f"{fname}: CSP violation: found inline style= attribute")
-    if has_on_attr:
-        errors.append(f"{fname}: CSP violation: found inline event handler on*= attribute")
-    for dup in dup_ids:
-        errors.append(f"{fname}: duplicate HTML id={dup!r}")
-    if any(src == "api.js" for _, src in srcs):
-        uses_api_js = True
-    parsed[fname] = (ids, hrefs, srcs)
-    total_sym_links += sl
-    total_param_links += pl
-    total_param_chips += pc
-
-api_js_path = os.path.join(out_dir, "api.js")
-if api_js_body is not None:
-    open(api_js_path, "w", encoding="utf-8").write(api_js_body)
-
-if uses_api_js:
-    if not os.path.isfile(api_js_path) or os.path.getsize(api_js_path) == 0:
-        errors.append(f"missing or empty external script: {api_js_path}")
-    else:
-        js_txt = open(api_js_path, encoding="utf-8").read()
-        for bad_tok in ("eval(", "new Function", "innerHTML", "outerHTML", "document.write", "http://", "https://"):
-            if bad_tok in js_txt:
-                errors.append(f"api.js CSP/security violation: forbidden token {bad_tok!r}")
-
-idx_path = os.path.join(out_dir, "index.html")
-if not os.path.isfile(css_path) or os.path.getsize(css_path) == 0:
-    errors.append(f"missing or empty stylesheet: {css_path}")
-else:
-    css_txt = open(css_path, encoding="utf-8").read()
-    for tok in ("--bg:#0c111b", "--accent:#38bdf8", 'html[data-theme="light"]', "--bg:#f6f8fc"):
-        if tok not in css_txt:
-            errors.append(f"style.css missing expected theme token: {tok}")
-    if "http://" in css_txt or "https://" in css_txt:
-        errors.append("style.css contains external network URL")
-
-if not os.path.isfile(idx_path) or os.path.getsize(idx_path) == 0:
-    errors.append(f"missing or empty index page: {idx_path}")
-
-html_set = set(html_files)
-missing_pages = sorted(expected_pages - html_set)
-for mp in missing_pages:
-    errors.append(f"missing expected module HTML page: {mp}")
-
-if "index.html" in parsed:
-    idx_hrefs = [h for _, h in parsed["index.html"][1]]
-    if not any(h == "../index.html" or h.startswith("../index.html#") for h in idx_hrefs):
-        errors.append("index.html: missing link back to Docs & Playground (../index.html)")
-
-ext_ids_cache = {}
-file_exists_cache = {}
-for fname, (col_ids, col_hrefs, col_srcs) in parsed.items():
-    for tag, ref in col_hrefs + col_srcs:
-        total_hrefs += 1
-        low = ref.strip().lower()
-        if not low:
-            errors.append(f"{fname}: empty {tag} link attribute")
-            continue
-        if low.startswith(("javascript:", "vbscript:", "data:")):
-            errors.append(f"{fname}: unsafe scheme in {tag} ref={ref!r}")
-            continue
-        if low.startswith(("http://", "https://", "mailto:")):
-            continue
-        if "#" in ref:
-            path_part, frag_part = ref.split("#", 1)
-        else:
-            path_part, frag_part = ref, ""
-        if path_part == "":
-            if frag_part and frag_part not in col_ids:
-                errors.append(f"{fname}: broken same-page anchor #{frag_part}")
-        else:
-            if path_part in parsed:
-                if frag_part and frag_part not in parsed[path_part][0]:
-                    errors.append(f"{fname}: broken cross-page anchor {ref!r}")
-                continue
-            target = file_exists_cache.get(path_part)
-            if target is None:
-                cand = os.path.normpath(os.path.join(out_dir, path_part))
-                if not os.path.isfile(cand) and path_part.startswith("../"):
-                    fb = os.path.normpath(os.path.join(site_parent_fallback, path_part[3:]))
-                    if os.path.isfile(fb):
-                        cand = fb
-                target = cand if os.path.isfile(cand) else ""
-                file_exists_cache[path_part] = target
-            if not target:
-                errors.append(f"{fname}: broken relative link {ref!r} -> missing {os.path.normpath(os.path.join(out_dir, path_part))}")
-            elif frag_part:
-                tdir = os.path.dirname(target)
-                tbase = os.path.basename(target)
-                if tdir == out_dir and tbase in parsed:
-                    if frag_part not in parsed[tbase][0]:
-                        errors.append(f"{fname}: broken cross-page anchor {ref!r}")
-                else:
-                    tids = ext_ids_cache.get(target)
-                    if tids is None:
-                        tids = collect_html_refs(open(target, encoding="utf-8").read())[0]
-                        ext_ids_cache[target] = tids
-                    if frag_part not in tids:
-                        errors.append(f"{fname}: broken external-page anchor {ref!r}")
-
-if total_sym_links == 0:
-    errors.append("generated HTML site contains 0 clickable [symbol] hyperlinks")
-if total_param_chips > 0 and total_param_links == 0:
-    errors.append("generated HTML site contains 0 clickable [param] hyperlinks")
-if strict_links and unresolved_refs:
-    for u_fn, u_item, u_sym in unresolved_refs:
-        errors.append(f"{u_fn}: unresolved doc link [{u_sym}] in #{u_item}")
-
-if errors:
-    for e in errors[:50]:
-        print(f"LINK_CHECK_FAIL: {e}", file=sys.stderr)
-    print(f"error: {len(errors)} validation failure(s) in {out_dir}", file=sys.stderr)
-    sys.exit(1)
-
-if unresolved_refs:
-    sample_names = []
-    for _, _, u_sym in unresolved_refs:
-        if u_sym not in sample_names:
-            sample_names.append(u_sym)
-        if len(sample_names) >= 5:
-            break
-    unresolved_note = f", {len(unresolved_refs)} unresolved ref(s) ({', '.join(sample_names)})"
-else:
-    unresolved_note = ", 0 unresolved refs"
-
-print(
-    f"==> Link validation PASS: {len(html_files)} HTML pages "
-    f"({len(expected_pages) if expected_pages else max(0, len(html_files) - 1)} modules + index.html), "
-    f"{total_hrefs} internal/external refs verified, "
-    f"{total_sym_links} [symbol] links, {total_param_links} [param] links, 0 broken links"
-    f"{unresolved_note}."
-)
-PY
+function fileSize(p) {
+  try {
+    return fs.statSync(p).size;
+  } catch {
+    return 0;
+  }
+}
+
+function normPath(p) {
+  let n = path.normalize(p);
+  while (n.length > 1 && n.endsWith(path.sep)) {
+    n = n.slice(0, -1);
+  }
+  return n;
+}
+
+function escapeRegex(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function htmlEscape(s) {
+  return String(s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#x27;");
+}
+
+const HTML_ENTITIES = new Map([
+  ["amp", "&"],
+  ["lt", "<"],
+  ["gt", ">"],
+  ["quot", '"'],
+  ["apos", "'"],
+  ["nbsp", "\u00a0"],
+  ["ndash", "\u2013"],
+  ["mdash", "\u2014"],
+  ["lsquo", "\u2018"],
+  ["rsquo", "\u2019"],
+  ["ldquo", "\u201c"],
+  ["rdquo", "\u201d"],
+  ["hellip", "\u2026"],
+  ["bull", "\u2022"],
+  ["middot", "\u00b7"],
+  ["larr", "\u2190"],
+  ["rarr", "\u2192"],
+  ["harr", "\u2194"],
+  ["rArr", "\u21d2"],
+  ["times", "\u00d7"],
+  ["divide", "\u00f7"],
+  ["plusmn", "\u00b1"],
+  ["le", "\u2264"],
+  ["ge", "\u2265"],
+  ["ne", "\u2260"],
+  ["copy", "\u00a9"],
+]);
+
+function htmlUnescape(s) {
+  if (!s || !s.includes("&")) return s;
+  return s.replace(/&(#x[0-9a-fA-F]+|#[0-9]+|[A-Za-z][A-Za-z0-9]+);/g, (m, ent) => {
+    if (ent[0] === "#") {
+      const cp =
+        ent[1] === "x" || ent[1] === "X"
+          ? parseInt(ent.slice(2), 16)
+          : parseInt(ent.slice(1), 10);
+      if (!Number.isNaN(cp) && cp >= 0 && cp <= 0x10ffff) {
+        try {
+          return String.fromCodePoint(cp);
+        } catch {
+          return m;
+        }
+      }
+      return m;
+    }
+    return HTML_ENTITIES.has(ent) ? HTML_ENTITIES.get(ent) : m;
+  });
+}
+
+function mapPush(map, key, val) {
+  let arr = map.get(key);
+  if (!arr) {
+    arr = [];
+    map.set(key, arr);
+  }
+  arr.push(val);
+}
+
+// Ensure every generated HTML symbol/param anchor carries the canonical `doc-sym-link` class
+// (preserving existing `doc-sym` and `doc-param` classes and CSS styling).
+const cssPath = path.join(outDir, "style.css");
+if (isFile(cssPath)) {
+  const cssRaw = fs.readFileSync(cssPath, "utf8");
+  let cssUpd = cssRaw;
+  if (!cssUpd.includes(".doc-sym-link")) {
+    cssUpd = cssUpd
+      .replaceAll(".doc-sym{", ".doc-sym,.doc-sym-link{")
+      .replaceAll(".doc-sym:hover{", ".doc-sym:hover,.doc-sym-link:hover{");
+  }
+  if (!cssUpd.includes(".doc-local-sym")) {
+    cssUpd += "\n.doc-local-sym{color:var(--muted);border-bottom:1px dashed var(--border);}\n";
+  }
+  if (cssUpd !== cssRaw) {
+    fs.writeFileSync(cssPath, cssUpd, "utf8");
+  }
+}
+
+const BUILTINS = new Map([
+  ["Utf8String", "Built-in immutable UTF-8 string value."],
+  ["Bytes", "Built-in immutable byte buffer ([int[0..=255]])."],
+  [
+    "int",
+    "Built-in arbitrary-precision signed integer (inline 64-bit fast path with transparent BigInt promotion).",
+  ],
+  ["f64", "Built-in IEEE-754 binary64 floating-point number."],
+  ["f32", "Built-in IEEE-754 binary32 floating-point number."],
+  ["bool", "Built-in boolean (true | false)."],
+  ["char", "Built-in Unicode scalar value."],
+  ["char32", "Built-in 32-bit Unicode scalar value."],
+  ["Map", "Built-in persistent key-value map."],
+  ["Set", "Built-in persistent value set."],
+  ["Vec", "Built-in persistent indexed vector."],
+  ["Never", "Built-in uninhabited bottom type."],
+  ["MainArgs", "Built-in entrypoint port and argument record."],
+]);
+
+const h1ModRe = /<header class="topic-header"[^>]*>.*?<h1><code>([^<]+)<\/code><\/h1>/s;
+const artRe = /(<article class="card api-item" id="([^"]+)"[^>]*>)(.*?)(<\/article>)/gs;
+const sigRe = /<pre class="sig-block"><code>(.*?)<\/code><\/pre>/s;
+const hdrRe = /(<header class="topic-header"[^>]*>)(.*?)(<\/header>)/gs;
+const docRe = /(<div class="doc-body">)(.*?)(<\/div>)/gs;
+const scriptSearchRe = /<script>((?:(?!<\/script>).)*)<\/script>/s;
+const scriptReplaceRe = /<script>((?:(?!<\/script>).)*)<\/script>/gs;
+// Preserves existing <a> tags, fenced code blocks (``` / ~~~), inline code spans (`...`),
+// escaped brackets (\[), and Markdown links ([text](url)); matches intra-doc [symbol] refs
+// including dotted and :: qualified paths (matching LSP F12 / hover semantics).
+const tokRe =
+  /(<a\b[^>]*>.*?<\/a>|```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`]*`|\\\[|(?<![\w)\]\'"}?;])\[([A-Za-z_][A-Za-z0-9_.:]*)\](?!\())/gs;
+const segRe = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const paramTypeRe = /\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z_][A-Za-z0-9_]*)/g;
+const localDeclRe =
+  /^local\s+(?:(struct|type)\s+([A-Za-z_][A-Za-z0-9_]*)\b|([A-Za-z_][A-Za-z0-9_]*)\s*(\(|[:=]))/gm;
+
+const structFields = new Map();
+const structFieldTypes = new Map();
+const modStructFields = new Map();
+const globalSyms = new Map();
+const modSyms = new Map();
+const modulePages = new Map();
+const localSymsByPage = new Map();
+const expectedPages = new Set();
+
+function baseSlugForManifestEntry(rawEntry) {
+  const mod = rawEntry.endsWith(".zed") ? rawEntry.slice(0, -4) : rawEntry;
+  const parts = mod.split(/[./\\]+/).filter(Boolean);
+  const dot = parts.join(".");
+  if (!dot) return "module";
+  const bs = Buffer.from(dot, "utf8");
+  let out = "";
+  for (const b of bs) {
+    if (
+      (b >= 65 && b <= 90) ||
+      (b >= 97 && b <= 122) ||
+      (b >= 48 && b <= 57) ||
+      b === 95 ||
+      b === 45
+    ) {
+      out += String.fromCharCode(b);
+    } else {
+      out += "_";
+    }
+  }
+  return out;
+}
+
+const usedSlugs = new Set(["index"]);
+const slugCounts = new Map([["index", 1]]);
+
+function allocPageFn(rawEntry) {
+  const base = baseSlugForManifestEntry(rawEntry);
+  let chosen;
+  if (!usedSlugs.has(base)) {
+    chosen = base;
+    slugCounts.set(base, 1);
+  } else {
+    let k = (slugCounts.get(base) || 1) + 1;
+    while (usedSlugs.has(`${base}-${k}`)) {
+      k += 1;
+    }
+    chosen = `${base}-${k}`;
+    slugCounts.set(base, k);
+  }
+  usedSlugs.add(chosen);
+  return `${chosen}.html`;
+}
+
+if (manifestPath && isFile(manifestPath)) {
+  const mfLines = fs.readFileSync(manifestPath, "utf8").split(/\r?\n/);
+  for (const line of mfLines) {
+    const rawLn = line.trim();
+    if (!rawLn || rawLn.startsWith("#")) continue;
+    let pageFn;
+    let relDisk;
+    const tabIdx = rawLn.indexOf("\t");
+    if (tabIdx !== -1) {
+      const modCol = rawLn.slice(0, tabIdx);
+      const pathCol = rawLn.slice(tabIdx + 1);
+      pageFn = allocPageFn(modCol.trim());
+      relDisk = pathCol.trim();
+    } else {
+      pageFn = allocPageFn(rawLn);
+      relDisk = rawLn;
+    }
+    expectedPages.add(pageFn);
+    const srcPath = path.isAbsolute(relDisk) ? relDisk : path.join(runRoot, relDisk);
+    if (isFile(srcPath)) {
+      const srcTxt = fs.readFileSync(srcPath, "utf8");
+      let lmap = localSymsByPage.get(pageFn);
+      if (!lmap) {
+        lmap = new Map();
+        localSymsByPage.set(pageFn, lmap);
+      }
+      for (const lm of srcTxt.matchAll(localDeclRe)) {
+        if (lm[1]) {
+          lmap.set(lm[2], `local ${lm[1]} ${lm[2]}`);
+        } else {
+          const kindLbl = lm[4] === "(" ? "fn" : "const";
+          lmap.set(lm[3], `local ${kindLbl} ${lm[3]}`);
+        }
+      }
+    }
+  }
+}
+
+function moduleKeysFor(modDot) {
+  const parts = modDot.split(".").filter(Boolean);
+  const keys = new Set();
+  for (let i = 0; i < parts.length; i++) {
+    keys.add(parts.slice(i).join("."));
+  }
+  return keys;
+}
+
+function parseParamTypes(sigText) {
+  const out = new Map();
+  const isStruct = sigText.trimStart().startsWith("struct ");
+  let openCh = isStruct ? "{" : "(";
+  let closeCh = isStruct ? "}" : ")";
+  let start = sigText.indexOf(openCh);
+  if (start < 0) {
+    const altOpen = isStruct ? "(" : "{";
+    const altClose = isStruct ? ")" : "}";
+    start = sigText.indexOf(altOpen);
+    if (start < 0) return out;
+    openCh = altOpen;
+    closeCh = altClose;
+  }
+  let depth = 0;
+  let end = sigText.length;
+  for (let i = start; i < sigText.length; i++) {
+    const ch = sigText[i];
+    if (ch === openCh) {
+      depth += 1;
+    } else if (ch === closeCh) {
+      depth -= 1;
+      if (depth === 0) {
+        end = i;
+        break;
+      }
+    }
+  }
+  const body = sigText.slice(start + 1, end);
+  for (const pm of body.matchAll(paramTypeRe)) {
+    out.set(pm[1], pm[2]);
+  }
+  return out;
+}
+
+function mainSlice(txt) {
+  const idx = txt.indexOf("<main");
+  return idx >= 0 ? [txt.slice(0, idx), txt.slice(idx)] : ["", txt];
+}
+
+const htmlFiles = fs
+  .readdirSync(outDir)
+  .filter((f) => f.endsWith(".html"))
+  .sort();
+const modHtmlFiles = htmlFiles.filter((f) => f !== "index.html");
+
+// Pass 1: Index declarations, struct fields, and field types from <main> only (skips repeated sidebars).
+for (const fname of modHtmlFiles) {
+  const txt = fs.readFileSync(path.join(outDir, fname), "utf8");
+  const [, bodyPart] = mainSlice(txt);
+  const hm = bodyPart.match(h1ModRe);
+  const modDot = hm
+    ? htmlUnescape(hm[1]).trim()
+    : fname.slice(0, -5).replaceAll("_", ".");
+  const mkeys = moduleKeysFor(modDot);
+  for (const mk of mkeys) {
+    mapPush(modulePages, mk, [fname, `module ${modDot}`]);
+  }
+
+  for (const am of bodyPart.matchAll(artRe)) {
+    const itemId = am[2];
+    const inner = am[3];
+    const sm = inner.match(sigRe);
+    const sigTxt = sm ? htmlUnescape(sm[1]).trim() : itemId;
+    for (const pref of ["fn-", "struct-", "type-", "const-"]) {
+      if (itemId.startsWith(pref)) {
+        const shortName = itemId.slice(pref.length);
+        mapPush(globalSyms, shortName, [fname, itemId, sigTxt]);
+        for (const mk of mkeys) {
+          mapPush(modSyms, `${mk}\0${shortName}`, [fname, itemId, sigTxt]);
+        }
+        if (pref === "struct-") {
+          const fTypes = parseParamTypes(sigTxt);
+          const fldRe = new RegExp(`id="${escapeRegex(itemId)}-param-([^"]+)"`, "g");
+          for (const fm of inner.matchAll(fldRe)) {
+            const fld = fm[1];
+            const ft = fTypes.get(fld);
+            const ftip = ft ? `field ${shortName}.${fld}: ${ft}` : `field ${shortName}.${fld}`;
+            const entry = [fname, `${itemId}-param-${fld}`, ftip];
+            mapPush(structFields, `${shortName}\0${fld}`, entry);
+            if (ft) {
+              mapPush(structFieldTypes, `${shortName}\0${fld}`, [fname, ft]);
+            }
+            for (const mk of mkeys) {
+              mapPush(modStructFields, `${mk}\0${shortName}\0${fld}`, entry);
+            }
+          }
+        }
+        break;
+      }
+    }
+  }
+}
+
+function pickCandidate(cands, curFname) {
+  if (!cands || cands.length === 0) return null;
+  const same = cands.filter((c) => c[0] === curFname);
+  if (same.length === 1) return same[0];
+  if (cands.length === 1) return cands[0];
+  return null;
+}
+
+function makeSymAnchor(sym, href, tooltip = "", extraCls = "") {
+  const cls = "doc-sym doc-sym-link" + (extraCls ? ` ${extraCls}` : "");
+  const tAttr = tooltip ? ` title="${htmlEscape(tooltip)}"` : "";
+  return `<a class="${cls}" href="${htmlEscape(href)}"${tAttr}><code>${htmlEscape(sym)}</code></a>`;
+}
+
+function normalizeSymRef(raw) {
+  let s = raw;
+  if (s.includes("::")) {
+    s = s.replaceAll("::", ".");
+  }
+  if (s.includes(":")) return null;
+  const parts = s.split(".");
+  if (parts.length === 0 || parts.some((p) => !segRe.test(p))) return null;
+  return parts.join(".");
+}
+
+const usedBuiltins = new Set();
+const unresolvedRefs = [];
+
+function resolveParamFieldChain(fname, parts, paramTypes) {
+  let curTy = paramTypes.get(parts[0]);
+  if (!curTy) return null;
+  let curPage = fname;
+  let hit = null;
+  for (let i = 1; i < parts.length; i++) {
+    if (!curTy) return null;
+    const fld = parts[i];
+    hit = pickCandidate(structFields.get(`${curTy}\0${fld}`), curPage);
+    if (!hit) return null;
+    curPage = hit[0];
+    const ftHit = pickCandidate(structFieldTypes.get(`${curTy}\0${fld}`), curPage);
+    curTy = ftHit ? ftHit[1] : null;
+  }
+  return hit;
+}
+
+function linkDocBody(fname, itemId, itemParams, paramTypes, body) {
+  const localSyms = localSymsByPage.get(fname);
+
+  return body.replace(tokRe, (_match, full, rawSym) => {
+    if (rawSym === undefined) return full;
+    const norm = normalizeSymRef(rawSym);
+    if (norm === null) return full;
+
+    if (!norm.includes(".")) {
+      // 1. Owning item parameter or struct field (matches LSP local scope priority).
+      if (itemParams.has(norm)) {
+        const pt = paramTypes.get(norm);
+        const ptip = pt ? `param ${norm}: ${pt}` : `param ${norm}`;
+        return makeSymAnchor(rawSym, `#${itemId}-param-${norm}`, ptip, "doc-param");
+      }
+      // 2. Same-module `local` declaration directly after parameters (before other modules' public symbols).
+      if (localSyms && localSyms.has(norm)) {
+        const tip = htmlEscape(localSyms.get(norm));
+        return `<code class="doc-local-sym" title="${tip}">${htmlEscape(rawSym)}</code>`;
+      }
+      // 3. Same-module public declaration first, then unambiguous global declaration.
+      const hit = pickCandidate(globalSyms.get(norm), fname);
+      if (hit) {
+        const [targetPage, targetId, sigTxt] = hit;
+        const href = targetPage === fname ? `#${targetId}` : `${targetPage}#${targetId}`;
+        return makeSymAnchor(rawSym, href, sigTxt);
+      }
+      // 4. Built-in prelude type.
+      if (BUILTINS.has(norm)) {
+        usedBuiltins.add(norm);
+        return makeSymAnchor(rawSym, `index.html#builtin-${norm}`, BUILTINS.get(norm));
+      }
+      // 5. Unambiguous module short name.
+      const mhit = pickCandidate(modulePages.get(norm), fname);
+      if (mhit) {
+        const [targetPage, mtip] = mhit;
+        return makeSymAnchor(rawSym, targetPage, mtip);
+      }
+      unresolvedRefs.push([fname, itemId, rawSym]);
+      return full;
+    }
+
+    const parts = norm.split(".");
+    // Qualified reference (`Struct.field`, `param.field[.subfield...]`, `mod.sym`, `mod.Struct.field`, `a.b.mod`).
+    if (parts.length === 2) {
+      const [lhs, rhs] = parts;
+      const fhit = pickCandidate(structFields.get(`${lhs}\0${rhs}`), fname);
+      if (fhit) {
+        const [targetPage, targetId, ftip] = fhit;
+        const href = targetPage === fname ? `#${targetId}` : `${targetPage}#${targetId}`;
+        return makeSymAnchor(rawSym, href, ftip);
+      }
+    }
+
+    if (itemParams.has(parts[0])) {
+      const chainHit = resolveParamFieldChain(fname, parts, paramTypes);
+      if (chainHit) {
+        const [targetPage, targetId, ftip] = chainHit;
+        const href = targetPage === fname ? `#${targetId}` : `${targetPage}#${targetId}`;
+        return makeSymAnchor(rawSym, href, ftip);
+      }
+      if (parts.length === 2) {
+        return makeSymAnchor(rawSym, `#${itemId}-param-${parts[0]}`, `param ${parts[0]}`, "doc-param");
+      }
+    }
+
+    if (parts.length >= 3) {
+      const mpfx = parts.slice(0, -2).join(".");
+      const stName = parts[parts.length - 2];
+      const fldName = parts[parts.length - 1];
+      const mfhit = pickCandidate(modStructFields.get(`${mpfx}\0${stName}\0${fldName}`), fname);
+      if (mfhit) {
+        const [targetPage, targetId, ftip] = mfhit;
+        const href = targetPage === fname ? `#${targetId}` : `${targetPage}#${targetId}`;
+        return makeSymAnchor(rawSym, href, ftip);
+      }
+    }
+
+    const lastDot = norm.lastIndexOf(".");
+    const modPfx = norm.slice(0, lastDot);
+    const leaf = norm.slice(lastDot + 1);
+    const mshit = pickCandidate(modSyms.get(`${modPfx}\0${leaf}`), fname);
+    if (mshit) {
+      const [targetPage, targetId, sigTxt] = mshit;
+      const href = targetPage === fname ? `#${targetId}` : `${targetPage}#${targetId}`;
+      return makeSymAnchor(rawSym, href, sigTxt);
+    }
+
+    const mphit = pickCandidate(modulePages.get(norm), fname);
+    if (mphit) {
+      const [targetPage, mtip] = mphit;
+      return makeSymAnchor(rawSym, targetPage, mtip);
+    }
+
+    unresolvedRefs.push([fname, itemId, rawSym]);
+    return full;
+  });
+}
+
+const commentRe = /<!--[\s\S]*?-->/g;
+const tagAttrRe = /<([a-zA-Z][a-zA-Z0-9:-]*)\s+([^>]+)>/g;
+const quotedValRe = /"[^"]*"|'[^']*'/g;
+const idValRe = /\bid\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+const hrefValRe = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+const srcValRe = /\bsrc\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+const clsValRe = /\bclass\s*=\s*(?:"([^"]*)"|'([^']*)')/i;
+const styleAttrRe = /(?:^|\s)style\s*=/i;
+const onAttrRe = /(?:^|\s)on[a-z]+\s*=/i;
+const stalePathRe =
+  /(?:crates\/zed(?:c|-)|target\/(?:release|debug)\/|cargo\s+(?:build|run|test)|\/(?:home|working_dir)\/)/i;
+const inlineScriptRe = /<script\b(?![^>]*\bsrc=)[^>]*>/i;
+const inlineStyleTagRe = /<style\b/i;
+const versionChromeRe = /\bv0\.\d+\.\d+\b/i;
+const indexHdrRe = /<title>.*?<\/title>|<header\b[^>]*>.*?<\/header>/s;
+
+function collectHtmlRefs(txt) {
+  const scan = txt.includes("<!--") ? txt.replace(commentRe, "") : txt;
+  const ids = new Set();
+  const dupIds = [];
+  const hrefs = [];
+  const srcs = [];
+  let symLinks = 0;
+  let paramLinks = 0;
+  let paramChips = 0;
+  let hasStyleAttr = false;
+  let hasOnAttr = false;
+
+  for (const m of scan.matchAll(tagAttrRe)) {
+    const tag = m[1].toLowerCase();
+    const attrs = m[2];
+    if (!hasStyleAttr && (attrs.includes("style") || attrs.includes("STYLE"))) {
+      if (styleAttrRe.test(attrs) && styleAttrRe.test(attrs.replace(quotedValRe, '""'))) {
+        hasStyleAttr = true;
+      }
+    }
+    if (!hasOnAttr && (attrs.includes("on") || attrs.includes("ON"))) {
+      if (onAttrRe.test(attrs) && onAttrRe.test(attrs.replace(quotedValRe, '""'))) {
+        hasOnAttr = true;
+      }
+    }
+    if (attrs.includes("id") || attrs.includes("ID") || attrs.includes("Id")) {
+      const im = attrs.match(idValRe);
+      if (im) {
+        const ident = htmlUnescape(im[1] !== undefined ? im[1] : im[2]);
+        if (ids.has(ident)) dupIds.push(ident);
+        ids.add(ident);
+      }
+    }
+    if (tag === "code" && attrs.includes("param-chip")) {
+      const cm = attrs.match(clsValRe);
+      if (cm) {
+        const cls = cm[1] !== undefined ? cm[1] : cm[2];
+        if (cls.trim().split(/\s+/).includes("param-chip")) {
+          paramChips += 1;
+        }
+      }
+    } else if (
+      (tag === "a" || tag === "link") &&
+      (attrs.includes("href") || attrs.includes("HREF") || attrs.includes("Href"))
+    ) {
+      const hm = attrs.match(hrefValRe);
+      if (hm) {
+        const href = htmlUnescape(hm[1] !== undefined ? hm[1] : hm[2]);
+        hrefs.push([tag, href]);
+        if (tag === "a" && attrs.includes("doc-sym-link")) {
+          const cm = attrs.match(clsValRe);
+          if (cm) {
+            const classes = (cm[1] !== undefined ? cm[1] : cm[2]).trim().split(/\s+/);
+            if (classes.includes("doc-sym-link")) {
+              if (classes.includes("doc-param")) {
+                paramLinks += 1;
+              } else {
+                symLinks += 1;
+              }
+            }
+          }
+        }
+      }
+    } else if (
+      (tag === "script" || tag === "img") &&
+      (attrs.includes("src") || attrs.includes("SRC") || attrs.includes("Src"))
+    ) {
+      const sm = attrs.match(srcValRe);
+      if (sm) {
+        const src = htmlUnescape(sm[1] !== undefined ? sm[1] : sm[2]);
+        srcs.push([tag, src]);
+      }
+    }
+  }
+  return { ids, dupIds, hrefs, srcs, symLinks, paramLinks, paramChips, hasStyleAttr, hasOnAttr };
+}
+
+const errors = [];
+const parsed = new Map();
+let totalHrefs = 0;
+let totalSymLinks = 0;
+let totalParamLinks = 0;
+let totalParamChips = 0;
+let apiJsBody = null;
+let usesApiJs = false;
+
+// Pass 2+3 combined: rewrite [symbol] links, externalize api.js, and collect IDs/links in one read per file.
+// Process index.html last so usedBuiltins is complete before rendering #builtin-types.
+const orderedFiles = modHtmlFiles.concat(htmlFiles.includes("index.html") ? ["index.html"] : []);
+
+for (const fname of orderedFiles) {
+  const fpath = path.join(outDir, fname);
+  const raw = fs.readFileSync(fpath, "utf8");
+  let upd = raw
+    .replaceAll('<a class="doc-sym doc-param"', '<a class="doc-sym doc-sym-link doc-param"')
+    .replaceAll('<a class="doc-sym"', '<a class="doc-sym doc-sym-link"')
+    .replaceAll('<a class="zed-doc-link"', '<a class="doc-sym doc-sym-link"')
+    .replaceAll(
+      '<a class="nav-pill" href="../index.html">Zed Docs</a>',
+      '<a class="nav-pill" href="../index.html">Zed Docs &amp; Playground</a>'
+    );
+  if (upd.includes("<script>")) {
+    const sm = upd.match(scriptSearchRe);
+    if (sm && sm[1].trim()) {
+      if (apiJsBody === null) {
+        apiJsBody = sm[1].trim() + "\n";
+      }
+      upd = upd.replace(scriptReplaceRe, '<script src="api.js" defer></script>');
+    }
+  }
+
+  if (fname !== "index.html") {
+    const [prefix, rawBodyPart] = mainSlice(upd);
+    let bodyPart = rawBodyPart.replace(hdrRe, (_m, g1, g2, g3) => {
+      const inner2 = g2.replace(docRe, (_dm, d1, d2, d3) => {
+        return d1 + linkDocBody(fname, "module", new Set(), new Map(), d2) + d3;
+      });
+      return g1 + inner2 + g3;
+    });
+    bodyPart = bodyPart.replace(artRe, (_m, openT, itemId, inner, closeT) => {
+      const params = new Set();
+      const paramRe = new RegExp(`id="${escapeRegex(itemId)}-param-([^"]+)"`, "g");
+      for (const pm of inner.matchAll(paramRe)) {
+        params.add(pm[1]);
+      }
+      const sgm = inner.match(sigRe);
+      const pTypes = sgm ? parseParamTypes(htmlUnescape(sgm[1])) : new Map();
+      const inner2 = inner.replace(docRe, (_dm, d1, d2, d3) => {
+        return d1 + linkDocBody(fname, itemId, params, pTypes, d2) + d3;
+      });
+      return openT + inner2 + closeT;
+    });
+    upd = prefix + bodyPart;
+  } else if (usedBuiltins.size > 0 && upd.includes("</main>") && !upd.includes('id="builtin-types"')) {
+    const itemsHtml = Array.from(usedBuiltins)
+      .sort()
+      .map(
+        (b) =>
+          `<div class="sym-row" id="builtin-${b}"><code>${b}</code>` +
+          `<span class="sym-sig">${htmlEscape(BUILTINS.get(b))}</span></div>`
+      )
+      .join("");
+    const sec =
+      '<section class="card" id="builtin-types" aria-label="Built-in Prelude Types">' +
+      `<h2>Built-in Prelude Types</h2>${itemsHtml}</section>`;
+    upd = upd.replace("</main>", () => sec + "</main>");
+  }
+
+  if (upd !== raw) {
+    fs.writeFileSync(fpath, upd, "utf8");
+  }
+
+  if (inlineStyleTagRe.test(upd)) {
+    errors.push(`${fname}: expected externalized style.css link, found inline <style>`);
+  }
+  if (inlineScriptRe.test(upd)) {
+    errors.push(`${fname}: expected externalized api.js script, found inline <script>`);
+  }
+  const smStale = upd.match(stalePathRe);
+  if (smStale) {
+    errors.push(`${fname}: stale Rust or host path detected (${JSON.stringify(smStale[0])})`);
+  }
+  if (fname === "index.html") {
+    const hdrM = upd.match(indexHdrRe);
+    if (hdrM && versionChromeRe.test(hdrM[0])) {
+      errors.push(`${fname}: stale version number leaked in API landing chrome`);
+    }
+  }
+  const refs = collectHtmlRefs(upd);
+  if (refs.hasStyleAttr) {
+    errors.push(`${fname}: CSP violation: found inline style= attribute`);
+  }
+  if (refs.hasOnAttr) {
+    errors.push(`${fname}: CSP violation: found inline event handler on*= attribute`);
+  }
+  for (const dup of refs.dupIds) {
+    errors.push(`${fname}: duplicate HTML id=${JSON.stringify(dup)}`);
+  }
+  if (refs.srcs.some(([, src]) => src === "api.js")) {
+    usesApiJs = true;
+  }
+  parsed.set(fname, [refs.ids, refs.hrefs, refs.srcs]);
+  totalSymLinks += refs.symLinks;
+  totalParamLinks += refs.paramLinks;
+  totalParamChips += refs.paramChips;
+}
+
+const apiJsPath = path.join(outDir, "api.js");
+if (apiJsBody !== null) {
+  fs.writeFileSync(apiJsPath, apiJsBody, "utf8");
+}
+
+if (usesApiJs) {
+  if (!isFile(apiJsPath) || fileSize(apiJsPath) === 0) {
+    errors.push(`missing or empty external script: ${apiJsPath}`);
+  } else {
+    const jsTxt = fs.readFileSync(apiJsPath, "utf8");
+    for (const badTok of [
+      "eval(",
+      "new Function",
+      "innerHTML",
+      "outerHTML",
+      "document.write",
+      "http://",
+      "https://",
+    ]) {
+      if (jsTxt.includes(badTok)) {
+        errors.push(`api.js CSP/security violation: forbidden token ${JSON.stringify(badTok)}`);
+      }
+    }
+  }
+}
+
+const idxPath = path.join(outDir, "index.html");
+if (!isFile(cssPath) || fileSize(cssPath) === 0) {
+  errors.push(`missing or empty stylesheet: ${cssPath}`);
+} else {
+  const cssTxt = fs.readFileSync(cssPath, "utf8");
+  for (const tok of [
+    "--bg:#0c111b",
+    "--accent:#38bdf8",
+    'html[data-theme="light"]',
+    "--bg:#f6f8fc",
+  ]) {
+    if (!cssTxt.includes(tok)) {
+      errors.push(`style.css missing expected theme token: ${tok}`);
+    }
+  }
+  if (cssTxt.includes("http://") || cssTxt.includes("https://")) {
+    errors.push("style.css contains external network URL");
+  }
+}
+
+if (!isFile(idxPath) || fileSize(idxPath) === 0) {
+  errors.push(`missing or empty index page: ${idxPath}`);
+}
+
+const htmlSet = new Set(htmlFiles);
+const missingPages = Array.from(expectedPages)
+  .filter((p) => !htmlSet.has(p))
+  .sort();
+for (const mp of missingPages) {
+  errors.push(`missing expected module HTML page: ${mp}`);
+}
+
+if (parsed.has("index.html")) {
+  const idxHrefs = parsed.get("index.html")[1].map(([, h]) => h);
+  if (!idxHrefs.some((h) => h === "../index.html" || h.startsWith("../index.html#"))) {
+    errors.push("index.html: missing link back to Docs & Playground (../index.html)");
+  }
+}
+
+const extIdsCache = new Map();
+const fileExistsCache = new Map();
+for (const [fname, [colIds, colHrefs, colSrcs]] of parsed.entries()) {
+  for (const [tag, ref] of colHrefs.concat(colSrcs)) {
+    totalHrefs += 1;
+    const low = ref.trim().toLowerCase();
+    if (!low) {
+      errors.push(`${fname}: empty ${tag} link attribute`);
+      continue;
+    }
+    if (low.startsWith("javascript:") || low.startsWith("vbscript:") || low.startsWith("data:")) {
+      errors.push(`${fname}: unsafe scheme in ${tag} ref=${JSON.stringify(ref)}`);
+      continue;
+    }
+    if (low.startsWith("http://") || low.startsWith("https://") || low.startsWith("mailto:")) {
+      continue;
+    }
+    const hashIdx = ref.indexOf("#");
+    const pathPart = hashIdx >= 0 ? ref.slice(0, hashIdx) : ref;
+    const fragPart = hashIdx >= 0 ? ref.slice(hashIdx + 1) : "";
+    if (pathPart === "") {
+      if (fragPart && !colIds.has(fragPart)) {
+        errors.push(`${fname}: broken same-page anchor #${fragPart}`);
+      }
+    } else {
+      if (parsed.has(pathPart)) {
+        if (fragPart && !parsed.get(pathPart)[0].has(fragPart)) {
+          errors.push(`${fname}: broken cross-page anchor ${JSON.stringify(ref)}`);
+        }
+        continue;
+      }
+      let target = fileExistsCache.get(pathPart);
+      if (target === undefined) {
+        let cand = normPath(path.join(outDir, pathPart));
+        if (!isFile(cand) && pathPart.startsWith("../")) {
+          const fb = normPath(path.join(siteParentFallback, pathPart.slice(3)));
+          if (isFile(fb)) cand = fb;
+        }
+        target = isFile(cand) ? cand : "";
+        fileExistsCache.set(pathPart, target);
+      }
+      if (!target) {
+        errors.push(
+          `${fname}: broken relative link ${JSON.stringify(ref)} -> missing ${normPath(
+            path.join(outDir, pathPart)
+          )}`
+        );
+      } else if (fragPart) {
+        const tdir = path.dirname(target);
+        const tbase = path.basename(target);
+        if (tdir === outDir && parsed.has(tbase)) {
+          if (!parsed.get(tbase)[0].has(fragPart)) {
+            errors.push(`${fname}: broken cross-page anchor ${JSON.stringify(ref)}`);
+          }
+        } else {
+          let tids = extIdsCache.get(target);
+          if (tids === undefined) {
+            tids = collectHtmlRefs(fs.readFileSync(target, "utf8")).ids;
+            extIdsCache.set(target, tids);
+          }
+          if (!tids.has(fragPart)) {
+            errors.push(`${fname}: broken external-page anchor ${JSON.stringify(ref)}`);
+          }
+        }
+      }
+    }
+  }
+}
+
+if (totalSymLinks === 0) {
+  errors.push("generated HTML site contains 0 clickable [symbol] hyperlinks");
+}
+if (totalParamChips > 0 && totalParamLinks === 0) {
+  errors.push("generated HTML site contains 0 clickable [param] hyperlinks");
+}
+if (strictLinks && unresolvedRefs.length > 0) {
+  for (const [uFn, uItem, uSym] of unresolvedRefs) {
+    errors.push(`${uFn}: unresolved doc link [${uSym}] in #${uItem}`);
+  }
+}
+
+if (errors.length > 0) {
+  for (const e of errors.slice(0, 50)) {
+    console.error(`LINK_CHECK_FAIL: ${e}`);
+  }
+  console.error(`error: ${errors.length} validation failure(s) in ${outDir}`);
+  process.exit(1);
+}
+
+let unresolvedNote;
+if (unresolvedRefs.length > 0) {
+  const sampleNames = [];
+  for (const [, , uSym] of unresolvedRefs) {
+    if (!sampleNames.includes(uSym)) sampleNames.push(uSym);
+    if (sampleNames.length >= 5) break;
+  }
+  unresolvedNote = `, ${unresolvedRefs.length} unresolved ref(s) (${sampleNames.join(", ")})`;
+} else {
+  unresolvedNote = ", 0 unresolved refs";
+}
+
+const modCount = expectedPages.size > 0 ? expectedPages.size : Math.max(0, htmlFiles.length - 1);
+console.log(
+  `==> Link validation PASS: ${htmlFiles.length} HTML pages ` +
+    `(${modCount} modules + index.html), ` +
+    `${totalHrefs} internal/external refs verified, ` +
+    `${totalSymLinks} [symbol] links, ${totalParamLinks} [param] links, 0 broken links` +
+    `${unresolvedNote}.`
+);
+NODE
 
 if [ "$POSTPROCESS_ONLY" -eq 0 ]; then
   OUT_NORM="${OUT_DIR%/}"
@@ -1051,17 +1298,16 @@ if [ "$POSTPROCESS_ONLY" -eq 0 ]; then
   fi
 
   NEW_MANIFEST="$STAGE_DIR/new_generated_files.txt"
-  python3 - "$WORK_OUT_DIR" "$NEW_MANIFEST" <<'PY_MAN'
-import os, sys
-work_dir, out_file = sys.argv[1], sys.argv[2]
-names = sorted(
-    e.name for e in os.scandir(work_dir)
-    if e.is_file(follow_symlinks=False)
-)
-with open(out_file, "w", encoding="utf-8") as fh:
-    for n in names:
-        fh.write(n + "\n")
-PY_MAN
+  node - "$WORK_OUT_DIR" "$NEW_MANIFEST" <<'NODE_MAN'
+const fs = require("fs");
+const [workDir, outFile] = process.argv.slice(2);
+const names = fs
+  .readdirSync(workDir, { withFileTypes: true })
+  .filter((e) => e.isFile())
+  .map((e) => e.name)
+  .sort();
+fs.writeFileSync(outFile, names.map((n) => n + "\n").join(""), "utf8");
+NODE_MAN
   cp -f "$NEW_MANIFEST" "$WORK_OUT_DIR/.zed_api_docs_manifest"
 
   OUT_PARENT="$(dirname "$OUT_NORM")"

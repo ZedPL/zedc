@@ -53,12 +53,12 @@ CLI_TARGETS_ZED="$REPO_ROOT/zed/selfhost/stage1_driver/cli_targets.zed"
 CLI_PARSE_FLAGS_ZED="$REPO_ROOT/zed/selfhost/zedc_full/cli_parse_flags.zed"
 VERSION_INFO_ZED="$REPO_ROOT/zed/selfhost/zedc/version_info.zed"
 BUILD_BACKEND_DYNLIBS_SCRIPT="$REPO_ROOT/scripts/build_backend_dynlibs.sh"
-UNIFIED_PURE_RT_BUILDER="$REPO_ROOT/scripts/build_and_test_unified_libzed_rt_pure.py"
+UNIFIED_PURE_RT_BUILDER="$REPO_ROOT/zed/selfhost/tooling/py_migrated/tests_s2/unified_rt_pure_driver.zed"
 PURE_RT_GAP_DIR="$REPO_ROOT/zed/prelude/rt_exports_s1_gap"
 PURE_RT_ECS_DIR="$REPO_ROOT/zed/prelude/rt_exports_s1_ecs"
 PURE_RT_TAIL_DIR="$REPO_ROOT/zed/prelude/rt_exports_s1_tail"
 PURE_RT_OS_DIR="$REPO_ROOT/zed/prelude/rt_exports_s1_os"
-CROSS_RT_OBJ_EMITTER="$REPO_ROOT/scripts/emit_cross_target_rt_objs.py"
+CROSS_RT_OBJ_EMITTER="$REPO_ROOT/zed/selfhost/tooling/py_migrated/tests_s4/emit_cross_target_rt_objs.zed"
 DEFAULT_BOOTSTRAP_TAG="v0.9.0"
 
 CANONICAL_BACKEND_DYLIB_STEMS=(
@@ -1886,7 +1886,7 @@ link_stage_binary_zero_c_shim() {
         ld_args+=(/usr/lib/libSystem.B.dylib)
       else
         mac_stub_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_macos_tbd.XXXXXX")"
-        python3 "$CROSS_RT_OBJ_EMITTER" --target "$target_id" --out-dir "$mac_stub_dir" --emit-sys-stubs >/dev/null
+        bash "$REPO_ROOT/scripts/lib_zed_repo_gate.sh" run emit-cross-rt -- --target "$target_id" --out-dir "$mac_stub_dir" --emit-sys-stubs >/dev/null
         ld_args+=("${mac_stub_dir}/libSystem.B.tbd")
       fi
       ld_args+=(-o "$out_exe")
@@ -1915,7 +1915,7 @@ link_stage_binary_zero_c_shim() {
       fi
       if [ "$have_sdk_libs" -eq 0 ]; then
         win_stub_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_win_implibs.XXXXXX")"
-        python3 "$CROSS_RT_OBJ_EMITTER" --target "$target_id" --out-dir "$win_stub_dir" --emit-sys-stubs >/dev/null
+        bash "$REPO_ROOT/scripts/lib_zed_repo_gate.sh" run emit-cross-rt -- --target "$target_id" --out-dir "$win_stub_dir" --emit-sys-stubs >/dev/null
         local _stem
         for _stem in kernel32 ws2_32 bcrypt; do
           "$ld_bin" "/def:${win_stub_dir}/${_stem}.def" "/machine:${win_mach}" "/out:${win_stub_dir}/${_stem}.lib" >/dev/null
@@ -2123,7 +2123,7 @@ def nm_defined(obj):
 obj_dir = work_dir / "merged_objs"
 obj_dir.mkdir(parents=True, exist_ok=True)
 tier0_dir = work_dir / "tier0_objs"
-run([sys.executable, str(emitter_py), "--target", target_id, "--out-dir", str(tier0_dir)], cwd=repo_root)
+run(["bash", str(repo_root / "scripts/lib_zed_repo_gate.sh"), "run", "emit-cross-rt", "--", "--target", target_id, "--out-dir", str(tier0_dir)], cwd=repo_root)
 shutil.copy2(tier0_dir / "zed_start.o", start_o)
 prims_o = obj_dir / "z20a_prims.o"
 tramp_o = obj_dir / "z20a_bi_trampolines.o"

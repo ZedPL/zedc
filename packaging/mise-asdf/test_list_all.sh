@@ -2,7 +2,7 @@
 # Standalone shell verification suite for packaging/mise-asdf/bin/list-all (CODEX_AUDIT R6 P2)
 # Uses a local stub curl fixture (zero external network access) to test:
 #   1. Multi-page GitHub Link rel="next" pagination + JSON parsing (nested objects, drafts, dedup, SemVer sort)
-#   2. Strict POSIX fallback JSON parser (PATH without python3, jq, or node)
+#   2. Strict POSIX fallback JSON parser (PATH without jq or node)
 #   3. Empty valid JSON array response ([]) -> exit 0, empty stdout
 #   4. Fail-closed behavior on curl failure, HTTP 500, HTTP 304, non-array JSON, malformed JSON,
 #      empty body, HTTPS->HTTP downgrade, and MAX_PAGES overflow
@@ -205,8 +205,8 @@ run_expect_fail() {
 DEFAULT_PATH="${STUB_BIN}:${PATH}"
 EXPECTED_MULTI=$'0.8.0\n0.9.0\n0.9.1-rc1\n0.9.1\n0.10.0-rc1\n0.10.0'
 
-# 1. Multi-page GitHub Link pagination (python3/default, jq, and strict POSIX fallback)
-run_expect_ok "1a. multi-page Link pagination (default/python3 parser)" "multipage" "$EXPECTED_MULTI" "$DEFAULT_PATH"
+# 1. Multi-page GitHub Link pagination (jq/node default, jq, and strict POSIX fallback)
+run_expect_ok "1a. multi-page Link pagination (default jq/node parser)" "multipage" "$EXPECTED_MULTI" "$DEFAULT_PATH"
 if [ -x "${JQ_BIN}/jq" ]; then
   run_expect_ok "1b. multi-page Link pagination (jq parser)" "multipage" "$EXPECTED_MULTI" "$JQ_BIN"
 fi

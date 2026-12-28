@@ -335,7 +335,7 @@ done
 echo "[4/6] --check-tools missing-tool reporting & install instructions"
 MIN_BIN="${TMP_ROOT}/min_bin"
 mkdir -p "$MIN_BIN"
-for tool in bash sh tr grep cat printf rm mktemp mkdir chmod dirname basename python3; do
+for tool in bash sh tr grep cat printf rm mktemp mkdir chmod dirname basename node; do
   tpath="$(command -v "$tool" 2>/dev/null || true)"
   if [ -n "$tpath" ]; then
     ln -sf "$tpath" "${MIN_BIN}/${tool}"

@@ -246,55 +246,101 @@ EOF
 discover_counts() {
   [ -d "$BENCH_DIR" ] || die "benchmark directory not found: $BENCH_DIR"
   [ -d "$LEAN_DIR" ] || die "Lean verification directory not found: $LEAN_DIR"
-  python3 - "$BENCH_DIR" "$LEAN_DIR" <<'PYCNT'
-import os, sys
+  node - "$BENCH_DIR" "$LEAN_DIR" <<'NODE'
+const fs = require("fs");
+const path = require("path");
 
-bench_dir, lean_dir = sys.argv[1], sys.argv[2]
+const [, , benchDir, leanDir] = process.argv;
+const asciiCmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
 
-def discover_benches(root):
-    pairs = []
-    seen = set()
-    for dp, _dn, fns in os.walk(root):
-        if any(part.startswith(".") for part in os.path.relpath(dp, root).split(os.sep) if part != "."):
-            continue
-        # Special layout: <dir>/c/main.c + <dir>/zed/main.zed
-        c_sub = os.path.join(dp, "c", "main.c")
-        z_sub = os.path.join(dp, "zed", "main.zed")
-        if os.path.isfile(c_sub) and os.path.isfile(z_sub):
-            rel = os.path.relpath(c_sub, root).replace(os.sep, "/")[:-2]
-            if rel not in seen:
-                seen.add(rel)
-                pairs.append(rel)
-        for fn in sorted(fns):
-            if not fn.endswith(".c") or fn.startswith(".") or fn == "zed_entry.c":
-                continue
-            stem = fn[:-2]
-            z_f = os.path.join(dp, f"{stem}.zed")
-            if os.path.isfile(z_f):
-                rel = os.path.relpath(os.path.join(dp, fn), root).replace(os.sep, "/")[:-2]
-                if rel not in seen:
-                    seen.add(rel)
-                    pairs.append(rel)
-    return sorted(pairs)
+function isFile(p) {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
 
-benches = discover_benches(bench_dir)
-leans = []
-for dp, _dn, fns in os.walk(lean_dir):
-    for fn in fns:
-        if fn.endswith(".lean"):
-            leans.append(os.path.relpath(os.path.join(dp, fn), lean_dir).replace(os.sep, "/"))
-leans.sort()
+function walkDirs(root, visit) {
+  const stack = [root];
+  while (stack.length > 0) {
+    const dp = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(dp, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const fns = [];
+    const subdirs = [];
+    for (const ent of entries) {
+      if (ent.isDirectory()) subdirs.push(ent.name);
+      else fns.push(ent.name);
+    }
+    visit(dp, subdirs, fns);
+    for (let i = subdirs.length - 1; i >= 0; i--) {
+      stack.push(path.join(dp, subdirs[i]));
+    }
+  }
+}
 
-if not benches:
-    print(f"ERROR: discovered 0 paired C/Zed benchmarks under {bench_dir}", file=sys.stderr)
-    sys.exit(1)
-if not leans:
-    print(f"ERROR: discovered 0 Lean proof files under {lean_dir}", file=sys.stderr)
-    sys.exit(1)
+function discoverBenches(root) {
+  const pairs = [];
+  const seen = new Set();
+  walkDirs(root, (dp, _dn, fns) => {
+    const relDp = path.relative(root, dp);
+    if (relDp && relDp !== "." && relDp.split(path.sep).some((part) => part !== "." && part.startsWith("."))) {
+      return;
+    }
+    // Special layout: <dir>/c/main.c + <dir>/zed/main.zed
+    const cSub = path.join(dp, "c", "main.c");
+    const zSub = path.join(dp, "zed", "main.zed");
+    if (isFile(cSub) && isFile(zSub)) {
+      const rel = path.relative(root, cSub).split(path.sep).join("/").slice(0, -2);
+      if (!seen.has(rel)) {
+        seen.add(rel);
+        pairs.push(rel);
+      }
+    }
+    for (const fn of [...fns].sort(asciiCmp)) {
+      if (!fn.endsWith(".c") || fn.startsWith(".") || fn === "zed_entry.c") continue;
+      const stem = fn.slice(0, -2);
+      const zF = path.join(dp, `${stem}.zed`);
+      if (isFile(zF)) {
+        const rel = path.relative(root, path.join(dp, fn)).split(path.sep).join("/").slice(0, -2);
+        if (!seen.has(rel)) {
+          seen.add(rel);
+          pairs.push(rel);
+        }
+      }
+    }
+  });
+  return pairs.sort(asciiCmp);
+}
 
-print(f"BENCHMARK_C_VS_ZED_PAIRS={len(benches)}")
-print(f"VERIFY_LEAN_PROOF_FILES={len(leans)}")
-PYCNT
+const benches = discoverBenches(benchDir);
+const leans = [];
+walkDirs(leanDir, (dp, _dn, fns) => {
+  for (const fn of fns) {
+    if (fn.endsWith(".lean")) {
+      leans.push(path.relative(leanDir, path.join(dp, fn)).split(path.sep).join("/"));
+    }
+  }
+});
+leans.sort(asciiCmp);
+
+if (benches.length === 0) {
+  console.error(`ERROR: discovered 0 paired C/Zed benchmarks under ${benchDir}`);
+  process.exit(1);
+}
+if (leans.length === 0) {
+  console.error(`ERROR: discovered 0 Lean proof files under ${leanDir}`);
+  process.exit(1);
+}
+
+console.log(`BENCHMARK_C_VS_ZED_PAIRS=${benches.length}`);
+console.log(`VERIFY_LEAN_PROOF_FILES=${leans.length}`);
+NODE
 }
 
 run_bench_parity() {
@@ -312,7 +358,7 @@ run_bench_parity() {
     printf '%s\n' "$pat" >>"$filters_file"
   done
 
-  python3 - \
+  node - \
     "$BENCH_DIR" \
     "$COMPILER" \
     "$CC_BIN" \
@@ -330,297 +376,497 @@ run_bench_parity() {
     "$USE_PURE_RT" \
     "$LD_BIN" \
     "$PURE_RT_ARCHIVE" \
-    "$PURE_START_OBJ" <<'PYBENCH'
-import concurrent.futures
-import fnmatch
-import hashlib
-import json
-import os
-import platform
-import shlex
-import shutil
-import subprocess
-import sys
+    "$PURE_START_OBJ" <<'NODE'
+const crypto = require("crypto");
+const fs = require("fs");
+const path = require("path");
+const { spawn } = require("child_process");
 
-(
-    bench_dir,
-    compiler,
-    cc_bin,
-    rt_shim_o,
-    main_shim_o,
-    work_dir,
-    filters_file,
-    shard_index_s,
-    shard_total_s,
-    scale_mode,
-    strict_s,
-    jobs_s,
-    timeout_s,
-    json_out,
-    use_pure_rt_s,
-    ld_bin,
-    pure_rt_archive,
-    pure_start_obj,
-) = sys.argv[1:19]
+const [
+  benchDir,
+  compiler,
+  ccBin,
+  rtShimO,
+  mainShimO,
+  workDir,
+  filtersFile,
+  shardIndexS,
+  shardTotalS,
+  scaleMode,
+  strictS,
+  jobsS,
+  timeoutS,
+  jsonOut,
+  usePureRtS,
+  ldBin,
+  pureRtArchive,
+  pureStartObj,
+] = process.argv.slice(2, 20);
 
-use_pure_rt = use_pure_rt_s == "1"
+const asciiCmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const usePureRt = usePureRtS === "1";
+const shardIndex = parseInt(shardIndexS, 10);
+const shardTotal = parseInt(shardTotalS, 10);
+const strictZeroLeak = strictS === "1";
+const jobs = Math.max(1, parseInt(jobsS, 10));
+const timeoutSecs = Math.max(1, parseInt(timeoutS, 10));
+const isLinux = process.platform === "linux";
 
-shard_index = int(shard_index_s)
-shard_total = int(shard_total_s)
-strict_zero_leak = strict_s == "1"
-jobs = max(1, int(jobs_s))
-timeout_secs = max(1, int(timeout_s))
-timeout_bin = shutil.which("timeout") or shutil.which("gtimeout")
-is_linux = platform.system() == "Linux"
-
-filters = [ln.strip() for ln in open(filters_file, encoding="utf-8") if ln.strip()]
-
-def matches_filter(key, short_name):
-    if not filters:
-        return True
-    for pat in filters:
-        if fnmatch.fnmatch(key, pat) or fnmatch.fnmatch(short_name, pat) or pat in key:
-            return True
-    return False
-
-def find_conf(entry_dir, stem):
-    for cand in (
-        os.path.join(entry_dir, f"{stem}.conf"),
-        os.path.join(entry_dir, "scale.conf"),
-        os.path.join(entry_dir, "bench.conf"),
-    ):
-        if os.path.isfile(cand):
-            return cand
-    return ""
-
-def load_conf(conf_path):
-    cfg = {"SCALE_1X": "1", "SCALE_8X": "8", "EXTRA_CFLAGS": "", "EXTRA_ZED_FLAGS": ""}
-    if not conf_path or not os.path.isfile(conf_path):
-        return cfg
-    with open(conf_path, encoding="utf-8", errors="replace") as fh:
-        for raw in fh:
-            line = raw.split("#", 1)[0].strip()
-            if not line or "=" not in line:
-                continue
-            k, v = line.split("=", 1)
-            k = k.strip()
-            v = v.strip().strip('"').strip("'")
-            if k in cfg:
-                cfg[k] = v
-    return cfg
-
-def discover_benches(root):
-    items = []
-    seen = set()
-    for dp, _dn, fns in os.walk(root):
-        if any(part.startswith(".") for part in os.path.relpath(dp, root).split(os.sep) if part != "."):
-            continue
-        c_sub = os.path.join(dp, "c", "main.c")
-        z_sub = os.path.join(dp, "zed", "main.zed")
-        if os.path.isfile(c_sub) and os.path.isfile(z_sub):
-            key = os.path.relpath(c_sub, root).replace(os.sep, "/")[:-2]
-            short = os.path.basename(dp)
-            if key not in seen and matches_filter(key, short):
-                seen.add(key)
-                items.append((key, c_sub, z_sub, find_conf(dp, short)))
-        for fn in sorted(fns):
-            if not fn.endswith(".c") or fn.startswith(".") or fn == "zed_entry.c":
-                continue
-            stem = fn[:-2]
-            z_f = os.path.join(dp, f"{stem}.zed")
-            if os.path.isfile(z_f):
-                c_f = os.path.join(dp, fn)
-                key = os.path.relpath(c_f, root).replace(os.sep, "/")[:-2]
-                if key not in seen and matches_filter(key, stem):
-                    seen.add(key)
-                    items.append((key, c_f, z_f, find_conf(dp, stem)))
-    items.sort(key=lambda t: t[0])
-    return items
-
-all_items = discover_benches(bench_dir)
-if not all_items:
-    print(f"ERROR: fail-closed: 0 paired C/Zed benchmarks matched in {bench_dir}", file=sys.stderr)
-    sys.exit(1)
-
-if shard_total > 0:
-    m = len(all_items)
-    s_start = ((shard_index - 1) * m) // shard_total
-    s_end = (shard_index * m) // shard_total
-    selected = all_items[s_start:s_end]
-    if not selected:
-        print(f"ERROR: fail-closed: benchmark --shard {shard_index}/{shard_total} selected 0 of {m} pairs", file=sys.stderr)
-        sys.exit(1)
-    print(f"[bench-parity] shard={shard_index}/{shard_total} selected={len(selected)} total_discovered={m} scale={scale_mode} jobs={jobs}")
-else:
-    selected = all_items
-    print(f"[bench-parity] selected={len(selected)} total_discovered={len(all_items)} scale={scale_mode} jobs={jobs}")
-
-def run_cmd_bytes(cmd, env=None):
-    if timeout_bin:
-        full_cmd = [timeout_bin, "--kill-after=5", str(timeout_secs)] + cmd
-        p = subprocess.run(full_cmd, capture_output=True, env=env)
-        return p.returncode, p.stdout, p.stderr
-    try:
-        p = subprocess.run(cmd, capture_output=True, env=env, timeout=timeout_secs)
-        return p.returncode, p.stdout, p.stderr
-    except subprocess.TimeoutExpired as exc:
-        return 124, exc.stdout or b"", exc.stderr or b""
-
-def detect_emit_mode():
-    psrc = os.path.join(work_dir, "_bench_emit_probe.zed")
-    pobj = os.path.join(work_dir, "_bench_emit_probe.o")
-    with open(psrc, "w", encoding="utf-8") as fh:
-        fh.write("PortCaps = [];\nmain() -> int = 0;\n")
-    try:
-        rc, _, _ = run_cmd_bytes([compiler, "emit-obj", psrc, pobj])
-        if rc == 0 and os.path.isfile(pobj) and os.path.getsize(pobj) > 0:
-            return "emit-obj"
-        if os.path.exists(pobj):
-            os.unlink(pobj)
-        rc, _, _ = run_cmd_bytes([compiler, "build", "--emit-obj", psrc, "-o", pobj])
-        if rc == 0 and os.path.isfile(pobj) and os.path.getsize(pobj) > 0:
-            return "build-emit-obj"
-        return "emit-obj"
-    finally:
-        for p in (psrc, pobj):
-            if os.path.exists(p):
-                os.unlink(p)
-
-emit_mode = detect_emit_mode()
-
-def check_one_bench(args):
-    idx, key, c_src, z_src, conf_path = args
-    cfg = load_conf(conf_path)
-    c_bin = os.path.join(work_dir, f"b_{idx}_c")
-    z_obj = os.path.join(work_dir, f"b_{idx}_z.o")
-    z_bin = os.path.join(work_dir, f"b_{idx}_z")
-    scales = []
-    if scale_mode in ("1x", "both"):
-        scales.append(("1x", cfg["SCALE_1X"]))
-    if scale_mode in ("8x", "both"):
-        scales.append(("8x", cfg["SCALE_8X"]))
-    try:
-        extra_cflags = shlex.split(cfg["EXTRA_CFLAGS"]) if cfg["EXTRA_CFLAGS"] else []
-        c_cmd = [cc_bin, "-std=c99", "-O3"] + extra_cflags + [c_src, "-o", c_bin, "-lm"]
-        rc, out, err = run_cmd_bytes(c_cmd)
-        if rc != 0:
-            return {"key": key, "status": "C_COMPILE_FAIL", "detail": (out + err).decode("utf-8", "replace")[:240]}
-
-        if emit_mode == "build-emit-obj":
-            z_cmd = [compiler, "build", "--emit-obj", z_src, "-o", z_obj]
-        else:
-            z_cmd = [compiler, "emit-obj", z_src, z_obj]
-        rc, out, err = run_cmd_bytes(z_cmd)
-        if rc != 0 or not os.path.isfile(z_obj) or os.path.getsize(z_obj) == 0:
-            return {"key": key, "status": "ZED_EMIT_FAIL", "detail": (out + err).decode("utf-8", "replace")[:240]}
-
-        if use_pure_rt:
-            link_cmd = [
-                ld_bin,
-                "-static",
-                "-nostdlib",
-                "--build-id=none",
-                "-e",
-                "_start",
-                pure_start_obj,
-                z_obj,
-                "--start-group",
-                pure_rt_archive,
-                "--end-group",
-                "-o",
-                z_bin,
-            ]
-        else:
-            link_cmd = [cc_bin, "-O2", "-fno-strict-aliasing"]
-            if is_linux:
-                link_cmd.append("-no-pie")
-            link_cmd.extend([main_shim_o, rt_shim_o, z_obj, "-o", z_bin])
-            if is_linux:
-                link_cmd.extend(["-lpthread", "-ldl", "-lm"])
-        rc, out, err = run_cmd_bytes(link_cmd)
-        if rc != 0:
-            return {"key": key, "status": "ZED_LINK_FAIL", "detail": (out + err).decode("utf-8", "replace")[:240]}
-        if use_pure_rt:
-            os.chmod(z_bin, 0o755)
-
-        scale_hashes = {}
-        for s_lbl, s_arg in scales:
-            arg_list = shlex.split(s_arg) if s_arg else []
-            rc_c, out_c, err_c = run_cmd_bytes([c_bin] + arg_list)
-            if rc_c != 0:
-                return {"key": key, "status": "C_RUN_FAIL", "detail": f"scale={s_lbl} rc={rc_c} {err_c.decode('utf-8','replace')[:180]}"}
-            rc_z, out_z, err_z = run_cmd_bytes([z_bin] + arg_list)
-            if rc_z != 0:
-                return {"key": key, "status": "ZED_RUN_FAIL", "detail": f"scale={s_lbl} rc={rc_z} {err_z.decode('utf-8','replace')[:180]}"}
-            sha_c = hashlib.sha256(out_c).hexdigest()
-            sha_z = hashlib.sha256(out_z).hexdigest()
-            if out_c != out_z:
-                return {
-                    "key": key,
-                    "status": "PARITY_MISMATCH",
-                    "detail": f"scale={s_lbl} c_sha256={sha_c[:16]} zed_sha256={sha_z[:16]} c={out_c[:80]!r} zed={out_z[:80]!r}",
-                }
-            if strict_zero_leak:
-                s_env = dict(os.environ, ZED_S1_VERIFY_LIVE_ZERO="1", ZED_RT_STRICT="1")
-                rc_s, out_s, err_s = run_cmd_bytes([z_bin] + arg_list, env=s_env)
-                if rc_s != 0:
-                    return {
-                        "key": key,
-                        "status": "STRICT_LEAK_FAIL",
-                        "detail": f"scale={s_lbl} strict_rc={rc_s} {err_s.decode('utf-8','replace')[:180]}",
-                    }
-                if out_s != out_c:
-                    return {
-                        "key": key,
-                        "status": "STRICT_PARITY_MISMATCH",
-                        "detail": f"scale={s_lbl} strict stdout diverged from C reference",
-                    }
-            scale_hashes[s_lbl] = sha_z
-        return {"key": key, "status": "PASS", "sha256": scale_hashes}
-    finally:
-        for p in (c_bin, z_obj, z_bin):
-            try:
-                if os.path.exists(p):
-                    os.unlink(p)
-            except OSError:
-                pass
-
-work_args = [(i, k, c, z, cf) for i, (k, c, z, cf) in enumerate(selected)]
-results = []
-with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
-    for res in ex.map(check_one_bench, work_args):
-        results.append(res)
-
-results.sort(key=lambda r: r["key"])
-passed = [r for r in results if r["status"] == "PASS"]
-failed = [r for r in results if r["status"] != "PASS"]
-
-for r in failed[:50]:
-    print(f"FAIL [{r['status']}] {r['key']}: {r.get('detail', '')}", file=sys.stderr)
-
-summary = {
-    "discovered": len(all_items),
-    "selected": len(selected),
-    "passed": len(passed),
-    "failed": len(failed),
-    "scale": scale_mode,
-    "strict_zero_leak": strict_zero_leak,
-    "shard": f"{shard_index}/{shard_total}" if shard_total > 0 else None,
-    "results": results,
+function which(cmd) {
+  if (!cmd) return null;
+  if (cmd.includes(path.sep)) {
+    try {
+      fs.accessSync(cmd, fs.constants.X_OK);
+      return fs.statSync(cmd).isFile() ? cmd : null;
+    } catch {
+      return null;
+    }
+  }
+  const pathEnv = process.env.PATH || "";
+  for (const dir of pathEnv.split(path.delimiter)) {
+    if (!dir) continue;
+    const cand = path.join(dir, cmd);
+    try {
+      fs.accessSync(cand, fs.constants.X_OK);
+      if (fs.statSync(cand).isFile()) return cand;
+    } catch {}
+  }
+  return null;
 }
-with open(json_out, "w", encoding="utf-8") as jf:
-    json.dump(summary, jf, indent=2)
-    jf.write("\n")
 
-shard_sfx = f" shard={shard_index}/{shard_total}" if shard_total > 0 else ""
-print(
-    f"BENCH_PARITY_SUMMARY: discovered={len(all_items)} selected={len(selected)} "
-    f"passed={len(passed)} failed={len(failed)} scale={scale_mode} "
-    f"strict_zero_leak={1 if strict_zero_leak else 0}{shard_sfx}"
-)
-if failed or not passed:
-    sys.exit(1)
-PYBENCH
+const timeoutBin = which("timeout") || which("gtimeout");
+
+function isFile(p) {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function fileSize(p) {
+  try {
+    const st = fs.statSync(p);
+    return st.isFile() ? st.size : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function shlexSplit(str) {
+  const out = [];
+  let cur = "";
+  let inToken = false;
+  let quote = null;
+  for (let i = 0; i < str.length; i++) {
+    const ch = str[i];
+    if (quote === "'") {
+      if (ch === "'") quote = null;
+      else cur += ch;
+    } else if (quote === '"') {
+      if (ch === '"') quote = null;
+      else if (ch === "\\" && i + 1 < str.length && '"\\$`\n'.includes(str[i + 1])) {
+        cur += str[++i];
+      } else {
+        cur += ch;
+      }
+    } else {
+      if (ch === "'" || ch === '"') {
+        quote = ch;
+        inToken = true;
+      } else if (ch === "\\" && i + 1 < str.length) {
+        cur += str[++i];
+        inToken = true;
+      } else if (/\s/.test(ch)) {
+        if (inToken) {
+          out.push(cur);
+          cur = "";
+          inToken = false;
+        }
+      } else {
+        cur += ch;
+        inToken = true;
+      }
+    }
+  }
+  if (inToken) out.push(cur);
+  return out;
+}
+
+function fnmatchToRegex(pat) {
+  let i = 0;
+  const n = pat.length;
+  let res = "^";
+  while (i < n) {
+    const c = pat[i++];
+    if (c === "*") {
+      res += ".*";
+    } else if (c === "?") {
+      res += ".";
+    } else if (c === "[") {
+      let j = i;
+      if (j < n && pat[j] === "!") j++;
+      if (j < n && pat[j] === "]") j++;
+      while (j < n && pat[j] !== "]") j++;
+      if (j >= n) {
+        res += "\\[";
+      } else {
+        let stuff = pat.slice(i, j).replace(/\\/g, "\\\\");
+        i = j + 1;
+        if (stuff[0] === "!") stuff = "^" + stuff.slice(1);
+        else if (stuff[0] === "^") stuff = "\\" + stuff;
+        res += "[" + stuff + "]";
+      }
+    } else {
+      res += c.replace(/[.+^${}()|\\]/g, "\\$&");
+    }
+  }
+  return new RegExp(res + "$", "s");
+}
+
+function fnmatch(str, pat) {
+  return fnmatchToRegex(pat).test(str);
+}
+
+const filters = fs
+  .readFileSync(filtersFile, "utf8")
+  .split(/\r\n|\n|\r/)
+  .map((ln) => ln.trim())
+  .filter(Boolean);
+
+function matchesFilter(key, shortName) {
+  if (filters.length === 0) return true;
+  for (const pat of filters) {
+    if (fnmatch(key, pat) || fnmatch(shortName, pat) || key.includes(pat)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function findConf(entryDir, stem) {
+  for (const cand of [
+    path.join(entryDir, `${stem}.conf`),
+    path.join(entryDir, "scale.conf"),
+    path.join(entryDir, "bench.conf"),
+  ]) {
+    if (isFile(cand)) return cand;
+  }
+  return "";
+}
+
+function loadConf(confPath) {
+  const cfg = { SCALE_1X: "1", SCALE_8X: "8", EXTRA_CFLAGS: "", EXTRA_ZED_FLAGS: "" };
+  if (!confPath || !isFile(confPath)) return cfg;
+  const txt = fs.readFileSync(confPath, "utf8");
+  for (const raw of txt.split(/\r\n|\n|\r/)) {
+    const line = raw.split("#", 1)[0].trim();
+    const eq = line.indexOf("=");
+    if (!line || eq === -1) continue;
+    const k = line.slice(0, eq).trim();
+    let v = line.slice(eq + 1).trim();
+    v = v.replace(/^"+|"+$/g, "").replace(/^'+|'+$/g, "");
+    if (Object.prototype.hasOwnProperty.call(cfg, k)) {
+      cfg[k] = v;
+    }
+  }
+  return cfg;
+}
+
+function walkDirs(root, visit) {
+  const stack = [root];
+  while (stack.length > 0) {
+    const dp = stack.pop();
+    let entries;
+    try {
+      entries = fs.readdirSync(dp, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const fns = [];
+    const subdirs = [];
+    for (const ent of entries) {
+      if (ent.isDirectory()) subdirs.push(ent.name);
+      else fns.push(ent.name);
+    }
+    visit(dp, subdirs, fns);
+    for (let i = subdirs.length - 1; i >= 0; i--) {
+      stack.push(path.join(dp, subdirs[i]));
+    }
+  }
+}
+
+function discoverBenches(root) {
+  const items = [];
+  const seen = new Set();
+  walkDirs(root, (dp, _dn, fns) => {
+    const relDp = path.relative(root, dp);
+    if (relDp && relDp !== "." && relDp.split(path.sep).some((part) => part !== "." && part.startsWith("."))) {
+      return;
+    }
+    const cSub = path.join(dp, "c", "main.c");
+    const zSub = path.join(dp, "zed", "main.zed");
+    if (isFile(cSub) && isFile(zSub)) {
+      const key = path.relative(root, cSub).split(path.sep).join("/").slice(0, -2);
+      const shortName = path.basename(dp);
+      if (!seen.has(key) && matchesFilter(key, shortName)) {
+        seen.add(key);
+        items.push([key, cSub, zSub, findConf(dp, shortName)]);
+      }
+    }
+    for (const fn of [...fns].sort(asciiCmp)) {
+      if (!fn.endsWith(".c") || fn.startsWith(".") || fn === "zed_entry.c") continue;
+      const stem = fn.slice(0, -2);
+      const zF = path.join(dp, `${stem}.zed`);
+      if (isFile(zF)) {
+        const cF = path.join(dp, fn);
+        const key = path.relative(root, cF).split(path.sep).join("/").slice(0, -2);
+        if (!seen.has(key) && matchesFilter(key, stem)) {
+          seen.add(key);
+          items.push([key, cF, zF, findConf(dp, stem)]);
+        }
+      }
+    }
+  });
+  items.sort((a, b) => asciiCmp(a[0], b[0]));
+  return items;
+}
+
+const allItems = discoverBenches(benchDir);
+if (allItems.length === 0) {
+  console.error(`ERROR: fail-closed: 0 paired C/Zed benchmarks matched in ${benchDir}`);
+  process.exit(1);
+}
+
+let selected;
+if (shardTotal > 0) {
+  const m = allItems.length;
+  const sStart = Math.floor(((shardIndex - 1) * m) / shardTotal);
+  const sEnd = Math.floor((shardIndex * m) / shardTotal);
+  selected = allItems.slice(sStart, sEnd);
+  if (selected.length === 0) {
+    console.error(`ERROR: fail-closed: benchmark --shard ${shardIndex}/${shardTotal} selected 0 of ${m} pairs`);
+    process.exit(1);
+  }
+  console.log(`[bench-parity] shard=${shardIndex}/${shardTotal} selected=${selected.length} total_discovered=${m} scale=${scaleMode} jobs=${jobs}`);
+} else {
+  selected = allItems;
+  console.log(`[bench-parity] selected=${selected.length} total_discovered=${allItems.length} scale=${scaleMode} jobs=${jobs}`);
+}
+
+function runCmdBytes(cmd, env) {
+  return new Promise((resolve) => {
+    const fullCmd = timeoutBin ? [timeoutBin, "--kill-after=5", String(timeoutSecs), ...cmd] : cmd;
+    const child = spawn(fullCmd[0], fullCmd.slice(1), {
+      env: env || process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const outChunks = [];
+    const errChunks = [];
+    let timedOut = false;
+    let timer = null;
+    let killTimer = null;
+
+    if (!timeoutBin) {
+      timer = setTimeout(() => {
+        timedOut = true;
+        try { child.kill("SIGTERM"); } catch {}
+        killTimer = setTimeout(() => {
+          try { child.kill("SIGKILL"); } catch {}
+        }, 5000);
+      }, timeoutSecs * 1000);
+    }
+
+    child.stdout.on("data", (d) => outChunks.push(d));
+    child.stderr.on("data", (d) => errChunks.push(d));
+    child.on("error", (err) => {
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      resolve({ rc: 127, out: Buffer.concat(outChunks), err: Buffer.concat([...errChunks, Buffer.from(String(err))]) });
+    });
+    child.on("close", (code, signal) => {
+      if (timer) clearTimeout(timer);
+      if (killTimer) clearTimeout(killTimer);
+      const rc = timedOut ? 124 : code !== null ? code : signal ? 128 : 1;
+      resolve({ rc, out: Buffer.concat(outChunks), err: Buffer.concat(errChunks) });
+    });
+  });
+}
+
+async function detectEmitMode() {
+  const psrc = path.join(workDir, "_bench_emit_probe.zed");
+  const pobj = path.join(workDir, "_bench_emit_probe.o");
+  fs.writeFileSync(psrc, "PortCaps = [];\nmain() -> int = 0;\n", "utf8");
+  try {
+    let r = await runCmdBytes([compiler, "emit-obj", psrc, pobj]);
+    if (r.rc === 0 && fileSize(pobj) > 0) return "emit-obj";
+    try { fs.unlinkSync(pobj); } catch {}
+    r = await runCmdBytes([compiler, "build", "--emit-obj", psrc, "-o", pobj]);
+    if (r.rc === 0 && fileSize(pobj) > 0) return "build-emit-obj";
+    return "emit-obj";
+  } finally {
+    for (const p of [psrc, pobj]) {
+      try { fs.unlinkSync(p); } catch {}
+    }
+  }
+}
+
+async function mapPool(items, concurrency, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  async function worker() {
+    while (true) {
+      const i = next++;
+      if (i >= items.length) break;
+      results[i] = await fn(items[i]);
+    }
+  }
+  const n = Math.min(concurrency, items.length);
+  await Promise.all(Array.from({ length: n }, () => worker()));
+  return results;
+}
+
+(async () => {
+  const emitMode = await detectEmitMode();
+
+  async function checkOneBench(args) {
+    const [idx, key, cSrc, zSrc, confPath] = args;
+    const cfg = loadConf(confPath);
+    const cBin = path.join(workDir, `b_${idx}_c`);
+    const zObj = path.join(workDir, `b_${idx}_z.o`);
+    const zBin = path.join(workDir, `b_${idx}_z`);
+    const scales = [];
+    if (scaleMode === "1x" || scaleMode === "both") scales.push(["1x", cfg.SCALE_1X]);
+    if (scaleMode === "8x" || scaleMode === "both") scales.push(["8x", cfg.SCALE_8X]);
+    try {
+      const extraCflags = cfg.EXTRA_CFLAGS ? shlexSplit(cfg.EXTRA_CFLAGS) : [];
+      const cCmd = [ccBin, "-std=c99", "-O3", ...extraCflags, cSrc, "-o", cBin, "-lm"];
+      let r = await runCmdBytes(cCmd);
+      if (r.rc !== 0) {
+        return { key, status: "C_COMPILE_FAIL", detail: Buffer.concat([r.out, r.err]).toString("utf8").slice(0, 240) };
+      }
+
+      const zCmd =
+        emitMode === "build-emit-obj"
+          ? [compiler, "build", "--emit-obj", zSrc, "-o", zObj]
+          : [compiler, "emit-obj", zSrc, zObj];
+      r = await runCmdBytes(zCmd);
+      if (r.rc !== 0 || fileSize(zObj) === 0) {
+        return { key, status: "ZED_EMIT_FAIL", detail: Buffer.concat([r.out, r.err]).toString("utf8").slice(0, 240) };
+      }
+
+      let linkCmd;
+      if (usePureRt) {
+        linkCmd = [
+          ldBin,
+          "-static",
+          "-nostdlib",
+          "--build-id=none",
+          "-e",
+          "_start",
+          pureStartObj,
+          zObj,
+          "--start-group",
+          pureRtArchive,
+          "--end-group",
+          "-o",
+          zBin,
+        ];
+      } else {
+        linkCmd = [ccBin, "-O2", "-fno-strict-aliasing"];
+        if (isLinux) linkCmd.push("-no-pie");
+        linkCmd.push(mainShimO, rtShimO, zObj, "-o", zBin);
+        if (isLinux) linkCmd.push("-lpthread", "-ldl", "-lm");
+      }
+      r = await runCmdBytes(linkCmd);
+      if (r.rc !== 0) {
+        return { key, status: "ZED_LINK_FAIL", detail: Buffer.concat([r.out, r.err]).toString("utf8").slice(0, 240) };
+      }
+      if (usePureRt) {
+        fs.chmodSync(zBin, 0o755);
+      }
+
+      const scaleHashes = {};
+      for (const [sLbl, sArg] of scales) {
+        const argList = sArg ? shlexSplit(sArg) : [];
+        const rcC = await runCmdBytes([cBin, ...argList]);
+        if (rcC.rc !== 0) {
+          return { key, status: "C_RUN_FAIL", detail: `scale=${sLbl} rc=${rcC.rc} ${rcC.err.toString("utf8").slice(0, 180)}` };
+        }
+        const rcZ = await runCmdBytes([zBin, ...argList]);
+        if (rcZ.rc !== 0) {
+          return { key, status: "ZED_RUN_FAIL", detail: `scale=${sLbl} rc=${rcZ.rc} ${rcZ.err.toString("utf8").slice(0, 180)}` };
+        }
+        const shaC = crypto.createHash("sha256").update(rcC.out).digest("hex");
+        const shaZ = crypto.createHash("sha256").update(rcZ.out).digest("hex");
+        if (!rcC.out.equals(rcZ.out)) {
+          return {
+            key,
+            status: "PARITY_MISMATCH",
+            detail: `scale=${sLbl} c_sha256=${shaC.slice(0, 16)} zed_sha256=${shaZ.slice(0, 16)} c=${JSON.stringify(rcC.out.subarray(0, 80).toString("latin1"))} zed=${JSON.stringify(rcZ.out.subarray(0, 80).toString("latin1"))}`,
+          };
+        }
+        if (strictZeroLeak) {
+          const sEnv = { ...process.env, ZED_S1_VERIFY_LIVE_ZERO: "1", ZED_RT_STRICT: "1" };
+          const rcS = await runCmdBytes([zBin, ...argList], sEnv);
+          if (rcS.rc !== 0) {
+            return {
+              key,
+              status: "STRICT_LEAK_FAIL",
+              detail: `scale=${sLbl} strict_rc=${rcS.rc} ${rcS.err.toString("utf8").slice(0, 180)}`,
+            };
+          }
+          if (!rcS.out.equals(rcC.out)) {
+            return {
+              key,
+              status: "STRICT_PARITY_MISMATCH",
+              detail: `scale=${sLbl} strict stdout diverged from C reference`,
+            };
+          }
+        }
+        scaleHashes[sLbl] = shaZ;
+      }
+      return { key, status: "PASS", sha256: scaleHashes };
+    } finally {
+      for (const p of [cBin, zObj, zBin]) {
+        try { fs.unlinkSync(p); } catch {}
+      }
+    }
+  }
+
+  const workArgs = selected.map(([k, c, z, cf], i) => [i, k, c, z, cf]);
+  const results = await mapPool(workArgs, jobs, checkOneBench);
+  results.sort((a, b) => asciiCmp(a.key, b.key));
+  const passed = results.filter((r) => r.status === "PASS");
+  const failed = results.filter((r) => r.status !== "PASS");
+
+  for (const r of failed.slice(0, 50)) {
+    console.error(`FAIL [${r.status}] ${r.key}: ${r.detail || ""}`);
+  }
+
+  const summary = {
+    discovered: allItems.length,
+    selected: selected.length,
+    passed: passed.length,
+    failed: failed.length,
+    scale: scaleMode,
+    strict_zero_leak: strictZeroLeak,
+    shard: shardTotal > 0 ? `${shardIndex}/${shardTotal}` : null,
+    results,
+  };
+  fs.writeFileSync(jsonOut, JSON.stringify(summary, null, 2) + "\n", "utf8");
+
+  const shardSfx = shardTotal > 0 ? ` shard=${shardIndex}/${shardTotal}` : "";
+  console.log(
+    `BENCH_PARITY_SUMMARY: discovered=${allItems.length} selected=${selected.length} ` +
+      `passed=${passed.length} failed=${failed.length} scale=${scaleMode} ` +
+      `strict_zero_leak=${strictZeroLeak ? 1 : 0}${shardSfx}`
+  );
+  if (failed.length > 0 || passed.length === 0) {
+    process.exit(1);
+  }
+})();
+NODE
 }
 
 run_lean_proofs() {
@@ -637,62 +883,107 @@ run_lean_proofs() {
     printf '%s\n' "$pat" >>"$filters_file"
   done
 
-  python3 - "$LEAN_DIR" "$filters_file" "$SHARD_INDEX" "$SHARD_TOTAL" "$selected_file" "$lean_json" <<'PYLEAN'
-import fnmatch, json, os, sys
+  node - "$LEAN_DIR" "$filters_file" "$SHARD_INDEX" "$SHARD_TOTAL" "$selected_file" "$lean_json" <<'NODE'
+const fs = require("fs");
+const path = require("path");
 
-lean_dir, filters_file, shard_idx_s, shard_tot_s, out_list, json_out = sys.argv[1:7]
-shard_idx = int(shard_idx_s)
-shard_tot = int(shard_tot_s)
-filters = [ln.strip() for ln in open(filters_file, encoding="utf-8") if ln.strip()]
+const [leanDir, filtersFile, shardIdxS, shardTotS, outList, jsonOut] = process.argv.slice(2, 8);
+const asciiCmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
+const shardIdx = parseInt(shardIdxS, 10);
+const shardTot = parseInt(shardTotS, 10);
+const filters = fs
+  .readFileSync(filtersFile, "utf8")
+  .split(/\r\n|\n|\r/)
+  .map((ln) => ln.trim())
+  .filter(Boolean);
 
-all_lean = []
-for dp, _dn, fns in os.walk(lean_dir):
-    for fn in fns:
-        if fn.endswith(".lean"):
-            full = os.path.join(dp, fn)
-            rel = os.path.relpath(full, lean_dir).replace(os.sep, "/")
-            all_lean.append((rel, full))
-all_lean.sort(key=lambda t: t[0])
-
-if filters:
-    matched = [
-        (rel, full) for rel, full in all_lean
-        if any(fnmatch.fnmatch(rel, p) or fnmatch.fnmatch(os.path.basename(rel), p) or p in rel for p in filters)
-    ]
-else:
-    matched = all_lean
-
-if not matched:
-    print(f"ERROR: fail-closed: 0 Lean proof files matched under {lean_dir}", file=sys.stderr)
-    sys.exit(1)
-
-if shard_tot > 0:
-    m = len(matched)
-    s_start = ((shard_idx - 1) * m) // shard_tot
-    s_end = (shard_idx * m) // shard_tot
-    selected = matched[s_start:s_end]
-    if not selected:
-        print(f"ERROR: fail-closed: Lean --shard {shard_idx}/{shard_tot} selected 0 of {m} proofs", file=sys.stderr)
-        sys.exit(1)
-    print(f"[lean-zero-trust] shard={shard_idx}/{shard_tot} selected={len(selected)} total_discovered={len(all_lean)}")
-else:
-    selected = matched
-    print(f"[lean-zero-trust] selected={len(selected)} total_discovered={len(all_lean)}")
-
-with open(out_list, "w", encoding="utf-8") as fh:
-    for _rel, full in selected:
-        fh.write(full + "\n")
-
-meta = {
-    "discovered": len(all_lean),
-    "selected": len(selected),
-    "shard": f"{shard_idx}/{shard_tot}" if shard_tot > 0 else None,
-    "files": [rel for rel, _ in selected],
+function fnmatch(str, pat) {
+  let i = 0;
+  const n = pat.length;
+  let res = "^";
+  while (i < n) {
+    const c = pat[i++];
+    if (c === "*") res += ".*";
+    else if (c === "?") res += ".";
+    else if (c === "[") {
+      let j = i;
+      if (j < n && pat[j] === "!") j++;
+      if (j < n && pat[j] === "]") j++;
+      while (j < n && pat[j] !== "]") j++;
+      if (j >= n) res += "\\[";
+      else {
+        let stuff = pat.slice(i, j).replace(/\\/g, "\\\\");
+        i = j + 1;
+        if (stuff[0] === "!") stuff = "^" + stuff.slice(1);
+        else if (stuff[0] === "^") stuff = "\\" + stuff;
+        res += "[" + stuff + "]";
+      }
+    } else {
+      res += c.replace(/[.+^${}()|\\]/g, "\\$&");
+    }
+  }
+  return new RegExp(res + "$", "s").test(str);
 }
-with open(json_out, "w", encoding="utf-8") as jf:
-    json.dump(meta, jf, indent=2)
-    jf.write("\n")
-PYLEAN
+
+const allLean = [];
+const stack = [leanDir];
+while (stack.length > 0) {
+  const dp = stack.pop();
+  let entries;
+  try {
+    entries = fs.readdirSync(dp, { withFileTypes: true });
+  } catch {
+    continue;
+  }
+  for (const ent of entries) {
+    const full = path.join(dp, ent.name);
+    if (ent.isDirectory()) stack.push(full);
+    else if (ent.name.endsWith(".lean")) {
+      const rel = path.relative(leanDir, full).split(path.sep).join("/");
+      allLean.push([rel, full]);
+    }
+  }
+}
+allLean.sort((a, b) => asciiCmp(a[0], b[0]));
+
+const matched =
+  filters.length > 0
+    ? allLean.filter(([rel]) =>
+        filters.some((p) => fnmatch(rel, p) || fnmatch(path.posix.basename(rel), p) || rel.includes(p))
+      )
+    : allLean;
+
+if (matched.length === 0) {
+  console.error(`ERROR: fail-closed: 0 Lean proof files matched under ${leanDir}`);
+  process.exit(1);
+}
+
+let selected;
+if (shardTot > 0) {
+  const m = matched.length;
+  const sStart = Math.floor(((shardIdx - 1) * m) / shardTot);
+  const sEnd = Math.floor((shardIdx * m) / shardTot);
+  selected = matched.slice(sStart, sEnd);
+  if (selected.length === 0) {
+    console.error(`ERROR: fail-closed: Lean --shard ${shardIdx}/${shardTot} selected 0 of ${m} proofs`);
+    process.exit(1);
+  }
+  console.log(`[lean-zero-trust] shard=${shardIdx}/${shardTot} selected=${selected.length} total_discovered=${allLean.length}`);
+} else {
+  selected = matched;
+  console.log(`[lean-zero-trust] selected=${selected.length} total_discovered=${allLean.length}`);
+}
+
+fs.writeFileSync(outList, selected.map(([, full]) => full + "\n").join(""), "utf8");
+
+const meta = {
+  discovered: allLean.length,
+  selected: selected.length,
+  shard: shardTot > 0 ? `${shardIdx}/${shardTot}` : null,
+  files: selected.map(([rel]) => rel),
+};
+fs.writeFileSync(jsonOut, JSON.stringify(meta, null, 2) + "\n", "utf8");
+NODE
 
   local -a proof_files=()
   while IFS= read -r pf; do
@@ -729,14 +1020,19 @@ run_self_test() {
   # 3. Live repo discovery counts MUST find >600 benchmark pairs and >100 Lean proofs
   local cnt_out
   cnt_out="$(bash "$0" --list-counts)"
-  python3 - "$cnt_out" <<'PYST'
-import re, sys
-txt = sys.argv[1]
-mb = re.search(r'BENCHMARK_C_VS_ZED_PAIRS=(\d+)', txt)
-ml = re.search(r'VERIFY_LEAN_PROOF_FILES=(\d+)', txt)
-assert mb and int(mb.group(1)) >= 600, f"expected >=600 bench pairs, got: {txt}"
-assert ml and int(ml.group(1)) >= 100, f"expected >=100 lean proofs, got: {txt}"
-PYST
+  node - "$cnt_out" <<'NODE'
+const txt = process.argv[2] || "";
+const mb = txt.match(/BENCHMARK_C_VS_ZED_PAIRS=(\d+)/);
+const ml = txt.match(/VERIFY_LEAN_PROOF_FILES=(\d+)/);
+if (!(mb && parseInt(mb[1], 10) >= 600)) {
+  console.error(`expected >=600 bench pairs, got: ${txt}`);
+  process.exit(1);
+}
+if (!(ml && parseInt(ml[1], 10) >= 100)) {
+  console.error(`expected >=100 lean proofs, got: ${txt}`);
+  process.exit(1);
+}
+NODE
 
   # 4. Synthetic benchmark parity positive + mismatch + strict-leak negative controls
   local mock_bdir="$TMP_DIR/mock_benches"
@@ -815,7 +1111,7 @@ EOF
   bash "$0" --bench-only --bench-dir "$mock_bdir" --only ok_bench --scale both \
     --compiler "$mock_cc" --cc "$CC_BIN" --rt-shim "$TMP_DIR/mock_rt.o" --main-shim "$TMP_DIR/mock_main.o" \
     --json-out "$st_json" >/dev/null
-  python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["schema"]=="zed.audit_bench_parity.v1" and d["benchmarks"]["passed"]==1 and d["benchmarks"]["failed"]==0' "$st_json"
+  node -e 'const fs=require("fs"),d=JSON.parse(fs.readFileSync(process.argv[1],"utf8")); if(!(d.schema==="zed.audit_bench_parity.v1" && d.benchmarks && d.benchmarks.passed===1 && d.benchmarks.failed===0)) process.exit(1);' -- "$st_json"
 
   # 4b. Bit-exact stdout mismatch MUST fail closed
   local mis_out=""
@@ -998,23 +1294,25 @@ if [ "$RUN_LEAN" -eq 1 ]; then
 fi
 
 if [ -n "$JSON_OUT" ]; then
-  python3 - "$JSON_OUT" "$BENCH_JSON" "$LEAN_JSON" "$BENCH_RC" "$LEAN_RC" <<'PYOUT'
-import json, os, sys
-out_p, b_p, l_p, b_rc, l_rc = sys.argv[1:6]
-payload = {
-    "schema": "zed.audit_bench_parity.v1",
-    "benchmarks": json.load(open(b_p)) if os.path.isfile(b_p) else None,
-    "lean": json.load(open(l_p)) if os.path.isfile(l_p) else None,
-    "bench_rc": int(b_rc),
-    "lean_rc": int(l_rc),
-}
-out_dir = os.path.dirname(out_p)
-if out_dir:
-    os.makedirs(out_dir, exist_ok=True)
-with open(out_p, "w", encoding="utf-8") as fh:
-    json.dump(payload, fh, indent=2)
-    fh.write("\n")
-PYOUT
+  node - "$JSON_OUT" "$BENCH_JSON" "$LEAN_JSON" "$BENCH_RC" "$LEAN_RC" <<'NODE'
+const fs = require("fs");
+const path = require("path");
+
+const [outP, bP, lP, bRc, lRc] = process.argv.slice(2, 7);
+const isFile = (p) => {
+  try { return fs.statSync(p).isFile(); } catch { return false; }
+};
+const payload = {
+  schema: "zed.audit_bench_parity.v1",
+  benchmarks: isFile(bP) ? JSON.parse(fs.readFileSync(bP, "utf8")) : null,
+  lean: isFile(lP) ? JSON.parse(fs.readFileSync(lP, "utf8")) : null,
+  bench_rc: parseInt(bRc, 10),
+  lean_rc: parseInt(lRc, 10),
+};
+const outDir = path.dirname(outP);
+if (outDir) fs.mkdirSync(outDir, { recursive: true });
+fs.writeFileSync(outP, JSON.stringify(payload, null, 2) + "\n", "utf8");
+NODE
 fi
 
 if [ "$BENCH_RC" -ne 0 ] || [ "$LEAN_RC" -ne 0 ]; then

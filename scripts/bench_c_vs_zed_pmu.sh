@@ -379,7 +379,7 @@ trap cleanup EXIT
 
 mkdir -p "$WORK_DIR/helpers" "$WORK_DIR/bin" "$WORK_DIR/pgo" "$WORK_DIR/out" "$WORK_DIR/perf"
 
-# 1. Native CLOCK_MONOTONIC subprocess timer (zero perf/python overhead on wall-clock pass)
+# 1. Native CLOCK_MONOTONIC subprocess timer (zero perf/interpreter overhead on wall-clock pass)
 cat > "$WORK_DIR/helpers/monotime_run.c" <<'EOF'
 #define _POSIX_C_SOURCE 200809L
 #include <errno.h>

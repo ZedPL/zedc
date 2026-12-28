@@ -169,7 +169,9 @@ else
     done
   fi
   [ -n "$LD_BIN" ] || die "no pure static ELF linker (ld.lld or ld) found on PATH"
-  command -v python3 >/dev/null 2>&1 || die "python3 is required to decode emitted wasm hex"
+  if [ ! -x "${ZED_REPO_GATE_BIN:-}" ] && ! command -v zed_repo_gate >/dev/null 2>&1 && ! command -v node >/dev/null 2>&1; then
+    die "zed_repo_gate or node is required to decode emitted wasm hex"
+  fi
   [ -f "$RELEASE_SH" ] || die "missing pure-Zed release script: $RELEASE_SH"
 
   USE_PG_OBJ="$STAGE_DIR/playground_main.o"
@@ -291,13 +293,20 @@ EOF
     --start-group "$USE_RT_LIB" --end-group -o "$PG_HARNESS_BIN"
   chmod 0755 "$PG_HARNESS_BIN"
   ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$PG_HARNESS_BIN" > "$STAGE_DIR/pure_abi.hex"
-  python3 - "$STAGE_DIR/pure_abi.hex" "$PURE_ABI_WASM" <<'PY'
-import sys
-hx = open(sys.argv[1], encoding="utf-8").read().strip()
-raw = bytes.fromhex(hx)
-assert len(raw) >= 8, f"emitted playground wasm too short: {len(raw)}"
-open(sys.argv[2], "wb").write(raw)
-PY
+  if [ -x "${ZED_REPO_GATE_BIN:-}" ] || command -v zed_repo_gate >/dev/null 2>&1; then
+    bash "$REPO_ROOT/scripts/lib_zed_repo_gate.sh" hex-decode-wasm "$STAGE_DIR/pure_abi.hex" "$PURE_ABI_WASM" >/dev/null
+  else
+    node - "$STAGE_DIR/pure_abi.hex" "$PURE_ABI_WASM" <<'NODE'
+const fs = require("node:fs");
+const [hexPath, outPath] = process.argv.slice(2);
+const hx = fs.readFileSync(hexPath, "utf8").trim();
+const raw = Buffer.from(hx, "hex");
+if (raw.length < 8) {
+  throw new Error(`emitted playground wasm too short: ${raw.length}`);
+}
+fs.writeFileSync(outPath, raw);
+NODE
+  fi
   [ -s "$PURE_ABI_WASM" ] || die "failed to emit pure-Zed playground linear-memory ABI WASM"
   echo "==> Emitted pure-Zed playground_main.zed linear-mem ABI WASM ($(wc -c < "$PURE_ABI_WASM" | tr -d ' ') bytes)"
 

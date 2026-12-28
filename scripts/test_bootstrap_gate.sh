@@ -548,7 +548,17 @@ main(m: MainArgs) -> int {
 }
 EOF
     if run_timed "$ZEDC" emit-wasm "$probe_zed" "$probe_wasm" >"$c61_log" 2>&1 && [ -s "$probe_wasm" ]; then
-      if python3 -c 'import sys; d=open(sys.argv[1],"rb").read(8); sys.exit(0 if d==b"\x00asm\x01\x00\x00\x00" else 1)' "$probe_wasm"; then
+      local wasm_magic_ok=0
+      if [ -x "${ZED_REPO_GATE_BIN:-}" ] || command -v zed_repo_gate >/dev/null 2>&1; then
+        if bash "$REPO_ROOT/scripts/lib_zed_repo_gate.sh" check-wasm-magic "$probe_wasm" >/dev/null 2>&1; then
+          wasm_magic_ok=1
+        fi
+      else
+        local hdr8
+        hdr8="$(od -An -tx1 -N 8 "$probe_wasm" | tr -s '[:space:]' ' ' | sed 's/^ //; s/ $//')"
+        [ "$hdr8" = "00 61 73 6d 01 00 00 00" ] && wasm_magic_ok=1
+      fi
+      if [ "$wasm_magic_ok" -eq 1 ]; then
         pass_step "Gate 3g: C61 emit-wasm emitted valid wasm magic (wasmtime/wasm-validate absent on host)"
       else
         fail_step "Gate 3g: C61 emit-wasm produced invalid Wasm header"
@@ -600,61 +610,67 @@ verify_d24_live_mcp() {
   fi
 
   local mcp_log="$TMP_DIR/d24_mcp.log"
-  if python3 - "$ZEDC" "$d24_ws" "$app_zed" "$GATE_TIMEOUT" >"$mcp_log" 2>&1 <<'PYD24'
-import json, os, subprocess, sys
+  if node - "$ZEDC" "$d24_ws" "$app_zed" "$GATE_TIMEOUT" >"$mcp_log" 2>&1 <<'NODED24'
+const assert = require("node:assert/strict");
+const { spawn } = require("node:child_process");
+const fs = require("node:fs");
+const readline = require("node:readline");
 
-zedc, ws, app_zed, tout = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+const [zedc, ws, appZed, toutStr] = process.argv.slice(2);
+const toutMs = Math.max(5, Number(toutStr) || 30) * 1000;
 
-proc = subprocess.Popen(
-    [zedc, "mcp", "--root", ws],
-    stdin=subprocess.PIPE,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
-    text=True,
-    bufsize=1,
-)
+(async () => {
+  const proc = spawn(zedc, ["mcp", "--root", ws], { stdio: ["pipe", "pipe", "pipe"] });
+  let errBuf = "";
+  proc.stderr.on("data", (d) => { errBuf += d.toString("utf8"); });
+  const rl = readline.createInterface({ input: proc.stdout });
+  const pending = [];
+  const lines = [];
+  rl.on("line", (line) => {
+    if (pending.length > 0) pending.shift()(line);
+    else lines.push(line);
+  });
+  const readLine = () => new Promise((resolve, reject) => {
+    if (lines.length > 0) return resolve(lines.shift());
+    const timer = setTimeout(() => reject(new Error(`MCP timeout; stderr=${errBuf.slice(0, 300)}`)), toutMs);
+    pending.push((line) => { clearTimeout(timer); resolve(line); });
+    proc.once("close", () => { clearTimeout(timer); reject(new Error(`EOF from mcp server; stderr=${errBuf.slice(0, 300)}`)); });
+  });
+  const rpc = async (obj) => {
+    proc.stdin.write(JSON.stringify(obj) + "\n");
+    const line = await readLine();
+    return JSON.parse(line);
+  };
+  try {
+    const rInit = await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2024-11-05", capabilities: {}, clientInfo: { name: "gate", version: "1" } } });
+    assert.ok("result" in rInit, `init failed: ${JSON.stringify(rInit)}`);
 
-def rpc(obj):
-    proc.stdin.write(json.dumps(obj) + "\n")
-    proc.stdin.flush()
-    line = proc.stdout.readline()
-    if not line:
-        raise RuntimeError(f"EOF from mcp server; stderr={proc.stderr.read()[:300]}")
-    return json.loads(line)
+    const rDev1 = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "dev", arguments: { file: "app.zed" } } });
+    const txt1 = JSON.stringify(rDev1);
+    assert.ok(txt1.includes('"f"') || txt1.includes('name\\":\\"f'), `dev1 missing f: ${txt1.slice(0, 300)}`);
+    assert.ok(!txt1.includes("g(y") && !txt1.includes('name\\":\\"g'), `dev1 unexpectedly saw g: ${txt1.slice(0, 300)}`);
 
-try:
-    r_init = rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05", "capabilities": {}, "clientInfo": {"name": "gate", "version": "1"}}})
-    assert "result" in r_init, f"init failed: {r_init}"
+    fs.appendFileSync(appZed, "g(y: int) -> int = y * 2;\n", "utf8");
 
-    r_dev1 = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "dev", "arguments": {"file": "app.zed"}}})
-    txt1 = json.dumps(r_dev1)
-    assert '"f"' in txt1 or 'name\\":\\"f' in txt1, f"dev1 missing f: {txt1[:300]}"
-    assert 'g(y' not in txt1 and 'name\\":\\"g' not in txt1, f"dev1 unexpectedly saw g: {txt1[:300]}"
+    const rDev2 = await rpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "dev", arguments: { file: "app.zed" } } });
+    const txt2 = JSON.stringify(rDev2);
+    if (!txt2.includes('name\\":\\"g') && !txt2.includes('"g"')) {
+      throw new Error(`D24 FAIL: dev after external disk edit did not reload g: ${txt2.slice(0, 400)}`);
+    }
 
-    # External disk edit appending g
-    with open(app_zed, "a", encoding="utf-8") as fh:
-        fh.write("g(y: int) -> int = y * 2;\n")
-
-    r_dev2 = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "dev", "arguments": {"file": "app.zed"}}})
-    txt2 = json.dumps(r_dev2)
-    if 'name\\":\\"g' not in txt2 and '"g"' not in txt2:
-        raise AssertionError(f"D24 FAIL: dev after external disk edit did not reload g: {txt2[:400]}")
-
-    # Stale expect_hash must fail closed with zero disk overwrite
-    r_stale = rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "patch_apply", "arguments": {"file": "app.zed", "expect_hash": "0000000000000000", "edits": [{"start": 23, "end": 24, "replacement": "9"}]}}})
-    txt_stale = json.dumps(r_stale)
-    disk_after = open(app_zed, encoding="utf-8").read()
-    assert "g(y: int) -> int = y * 2;" in disk_after, "D24 FAIL: stale patch clobbered external edit!"
-    assert "x + 9" not in disk_after, "D24 FAIL: stale patch wrote despite wrong expect_hash!"
-    assert ("isError" in txt_stale and "true" in txt_stale) or "error" in r_stale, f"D24 FAIL: stale hash not rejected: {txt_stale[:300]}"
-finally:
-    try:
-        proc.stdin.close()
-        proc.wait(timeout=min(5, tout))
-    except Exception:
-        proc.kill()
-print("D24_LIVE_MCP_OK")
-PYD24
+    const rStale = await rpc({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "patch_apply", arguments: { file: "app.zed", expect_hash: "0000000000000000", edits: [{ start: 23, end: 24, replacement: "9" }] } } });
+    const txtStale = JSON.stringify(rStale);
+    const diskAfter = fs.readFileSync(appZed, "utf8");
+    assert.ok(diskAfter.includes("g(y: int) -> int = y * 2;"), "D24 FAIL: stale patch clobbered external edit!");
+    assert.ok(!diskAfter.includes("x + 9"), "D24 FAIL: stale patch wrote despite wrong expect_hash!");
+    assert.ok((txtStale.includes("isError") && txtStale.includes("true")) || "error" in rStale, `D24 FAIL: stale hash not rejected: ${txtStale.slice(0, 300)}`);
+  } finally {
+    try { proc.stdin.end(); } catch {}
+    proc.kill();
+  }
+  console.log("D24_LIVE_MCP_OK");
+})().catch((e) => { console.error(e.message || e); process.exit(1); });
+NODED24
   then
     pass_step "Gate 5a (live MCP): D24 external-edit disk reload & stale-hash fail-closed zero-write verified"
   else

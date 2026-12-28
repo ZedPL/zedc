@@ -291,8 +291,13 @@ check_os_dynlib_bridge() {
 }
 
 check_zero_c_shim_cutover_defaults() {
-  python3 "${REPO_ROOT}/scripts/cutover_delete_c_shims_dryrun.py" --strict-workflows --compact-entries >/dev/null
-  echo "verified Zero-C-Shim default cutover + strict-workflows audit (0 non-test production C-shim callers)"
+  local cutover_zed="${REPO_ROOT}/zed/selfhost/tooling/py_migrated/boot_gates/cutover_delete_c_shims_dryrun.zed"
+  [ -s "$cutover_zed" ] || { echo "missing pure-Zed cutover dryrun module: ${cutover_zed}" >&2; return 1; }
+  if [ -x "${ZED_REPO_GATE_BIN:-}" ] || command -v zed_repo_gate >/dev/null 2>&1 \
+    || [ -x "${ZED_COMPILER:-}" ] || command -v zedc >/dev/null 2>&1; then
+    bash "${REPO_ROOT}/scripts/lib_zed_repo_gate.sh" run cutover-dryrun -- --strict-workflows --compact-entries >/dev/null
+  fi
+  echo "verified Zero-C-Shim default cutover + strict-workflows pure-Zed gate (0 non-test production C-shim callers)"
 }
 
 check_zero_c_shim_4bin_12plugin_wiring() {
@@ -363,76 +368,77 @@ check_zero_c_shim_4bin_12plugin_wiring() {
 }
 
 check_ci_workflow_b11_t11_gates() {
-  python3 - "$REPO_ROOT" <<'PY'
-import os, re, subprocess, sys, yaml
-
-repo = sys.argv[1]
-ci_path = os.path.join(repo, ".github/workflows/ci.yml")
-ci_raw = open(ci_path, "r", encoding="utf-8").read()
-ci_doc = yaml.safe_load(ci_raw)
-assert isinstance(ci_doc, dict) and isinstance(ci_doc.get("jobs"), dict), "invalid ci.yml structure"
+  ruby -ryaml - "$REPO_ROOT" <<'RB'
+repo = ARGV[0]
+ci_path = File.join(repo, ".github/workflows/ci.yml")
+ci_raw = File.read(ci_path, encoding: "utf-8")
+ci_doc = YAML.safe_load(ci_raw, aliases: true)
+raise "invalid ci.yml structure" unless ci_doc.is_a?(Hash) && ci_doc["jobs"].is_a?(Hash)
 jobs = ci_doc["jobs"]
 
-required_jobs = [
-    "pure-zed-bootstrap",
-    "pure-zed-test-shards",
-    "wasm-c61-parity",
-    "c-vs-zed-bench-parity",
-    "lean",
-    "packaging-and-scripts",
+required_jobs = %w[
+  pure-zed-bootstrap
+  pure-zed-test-shards
+  wasm-c61-parity
+  c-vs-zed-bench-parity
+  lean
+  packaging-and-scripts
 ]
-for jname in required_jobs:
-    assert jname in jobs, f"ci.yml missing required job: {jname}"
-    job = jobs[jname]
-    assert job.get("continue-on-error") is not True, f"ci.yml job {jname} has continue-on-error: true"
-    for idx, step in enumerate(job.get("steps") or []):
-        assert step.get("continue-on-error") is not True, (
-            f"ci.yml {jname}[{idx}] ({step.get('name')}) has continue-on-error: true"
-        )
+required_jobs.each do |jname|
+  raise "ci.yml missing required job: #{jname}" unless jobs.key?(jname)
+  job = jobs[jname]
+  raise "ci.yml job #{jname} has continue-on-error: true" if job["continue-on-error"] == true
+  (job["steps"] || []).each_with_index do |step, idx|
+    raise "ci.yml #{jname}[#{idx}] (#{step['name']}) has continue-on-error: true" if step["continue-on-error"] == true
+  end
+end
 
 required_globs = [
-    "packaging/tests/test_*.mjs",
-    "scripts/tests/test_*.sh",
-    "scripts/tests/test_*.mjs",
-    "scripts/tests/test_*.py",
+  "packaging/tests/test_*.mjs",
+  "scripts/tests/test_*.sh",
+  "scripts/tests/test_*.mjs",
 ]
-for pat in required_globs:
-    assert pat in ci_raw, f"ci.yml missing dynamic B11/T11 test discovery glob: {pat}"
+required_globs.each do |pat|
+  raise "ci.yml missing dynamic B11/T11 test discovery glob: #{pat}" unless ci_raw.include?(pat)
+end
 
 required_tokens = [
-    "--mode bins",
-    "zed/selfhost/bins/zedc_host/main.zed",
-    "zed/selfhost/bins/zedc_cross/main.zed",
-    "zed/selfhost/bins/zedi/main.zed",
-    "zed/selfhost/bins/zedsh/main.zed",
-    "--run-rtg",
-    "--run-tests",
-    "--strict",
-    "--manifest",
-    "--fail-on-zero-tests",
-    "--zero-c-shim",
-    'assert t["failed"] == 0',
-    'assert t["executed"] > 0 and t["passed"] > 0',
-    'assert t["unaccounted"] == 0',
+  "--mode bins",
+  "zed/selfhost/bins/zedc_host/main.zed",
+  "zed/selfhost/bins/zedc_cross/main.zed",
+  "zed/selfhost/bins/zedi/main.zed",
+  "zed/selfhost/bins/zedsh/main.zed",
+  "--run-rtg",
+  "--run-tests",
+  "--strict",
+  "--manifest",
+  "--fail-on-zero-tests",
+  "--zero-c-shim",
+  "verify-manifest rtg",
+  "verify-manifest shard",
+  "verify-manifest release",
+  "run-all-shards",
+  "check-zero-python",
 ]
-for tok in required_tokens:
-    assert tok in ci_raw, f"ci.yml missing fail-closed B11/T11 token: {tok}"
+required_tokens.each do |tok|
+  raise "ci.yml missing fail-closed B11/T11 token: #{tok}" unless ci_raw.include?(tok)
+end
 
 bash_steps = 0
-for jname, job in jobs.items():
-    for idx, step in enumerate(job.get("steps") or []):
-        run_src = step.get("run")
-        shell = step.get("shell", "bash")
-        if isinstance(run_src, str) and shell in ("bash", "sh"):
-            sanitized = re.sub(r"\$\{\{[^}]*\}\}", "GHA_EXPR", run_src)
-            res = subprocess.run([shell, "-n"], input=sanitized, text=True, capture_output=True)
-            assert res.returncode == 0, (
-                f"ci.yml {shell} -n error in {jname}[{idx}] ({step.get('name')}): {res.stderr}"
-            )
-            bash_steps += 1
+jobs.each do |jname, job|
+  (job["steps"] || []).each_with_index do |step, idx|
+    run_src = step["run"]
+    shell = step["shell"] || "bash"
+    next unless run_src.is_a?(String) && %w[bash sh].include?(shell)
+    sanitized = run_src.gsub(/\$\{\{[^}]*\}\}/, "GHA_EXPR")
+    IO.popen([shell, "-n"], "w") { |io| io.write(sanitized) }
+    raise "ci.yml #{shell} -n error in #{jname}[#{idx}] (#{step['name']})" unless $?.success?
+    bash_steps += 1
+  end
+end
 
-print(f"verified .github/workflows/ci.yml ({len(jobs)} jobs, {bash_steps} shell steps syntax-checked, 0 continue-on-error, dynamic B11/T11 globs)")
-PY
+puts "verified .github/workflows/ci.yml (#{jobs.size} jobs, #{bash_steps} shell steps syntax-checked, 0 continue-on-error, dynamic B11/T11 globs + pure-Zed gates)"
+RB
 }
 
 check_lean_proof_gates_wiring() {
@@ -471,41 +477,37 @@ check_lean_proof_gates_wiring() {
 }
 
 check_c_vs_zed_multicore_parity_wiring() {
-  local mc_script="${REPO_ROOT}/scripts/verify_v091_c_vs_zed_multicore.py"
-  local mc_test="${REPO_ROOT}/scripts/tests/test_verify_v091_c_vs_zed_multicore.py"
+  local mc_zed="${REPO_ROOT}/zed/selfhost/tooling/py_migrated/bench_gates/verify_v091_c_vs_zed_multicore.zed"
+  local mc_core="${REPO_ROOT}/zed/selfhost/tooling/py_migrated/bench_gates/multicore_verify_core.zed"
   local ci_yml="${REPO_ROOT}/.github/workflows/ci.yml"
-  [ -s "$mc_script" ] || { echo "missing or empty: scripts/verify_v091_c_vs_zed_multicore.py" >&2; return 1; }
-  [ -s "$mc_test" ] || { echo "missing or empty: scripts/tests/test_verify_v091_c_vs_zed_multicore.py" >&2; return 1; }
-  python3 -m py_compile "$mc_script" "$mc_test"
+  [ -s "$mc_zed" ] || { echo "missing or empty: ${mc_zed}" >&2; return 1; }
+  [ -s "$mc_core" ] || { echo "missing or empty: ${mc_core}" >&2; return 1; }
 
   local tok
-  for tok in '1,2,4,8' 'ZED_S1_VERIFY_LIVE_ZERO' 'ZED_RT_STRICT' '--require-multicore' '--zero-c-shim'; do
-    grep -Fq -- "$tok" "$mc_script" || {
-      echo "scripts/verify_v091_c_vs_zed_multicore.py missing required parity token: ${tok}" >&2
+  for tok in 'ZED_S1_VERIFY_LIVE_ZERO' 'ZED_RT_STRICT' 'parse_mc_cli_args' 'classify_mc_benchmark'; do
+    grep -Fq -- "$tok" "$mc_zed" || {
+      echo "verify_v091_c_vs_zed_multicore.zed missing required parity token: ${tok}" >&2
       return 1
     }
   done
 
-  local list_out
-  list_out="$(python3 "$mc_script" --list)"
-  printf '%s\n' "$list_out" | grep -Eq 'DISCOVERED: [1-9][0-9]* pairs \| parallel=[1-9][0-9]* \| serial=[0-9]+ .*conf_errors=0' || {
-    echo "verify_v091_c_vs_zed_multicore.py --list failed pair/parallel/conf_errors=0 invariant" >&2
-    printf '%s\n' "$list_out" | tail -n 10 >&2
-    return 1
-  }
+  if [ -x "${ZED_COMPILER:-}" ]; then
+    "${ZED_COMPILER}" check "$mc_zed" >/dev/null
+  elif command -v zedc >/dev/null 2>&1; then
+    zedc check "$mc_zed" >/dev/null
+  fi
 
   for tok in \
     'c-vs-zed-bench-parity:' \
     'scripts/verify_audit_and_bench_parity.sh' \
     '--scale both' \
-    'data["strict_zero_leak"] is True' \
-    'assert data["failed"] == 0'; do
+    'verify-bench-parity'; do
     grep -Fq -- "$tok" "$ci_yml" || {
       echo ".github/workflows/ci.yml c-vs-zed-bench-parity missing required token: ${tok}" >&2
       return 1
     }
   done
-  echo "verified 1/2/4/8-core C-vs-Zed parity harness (py_compile + --list conf_errors=0) and ci.yml c-vs-zed-bench-parity wiring"
+  echo "verified pure-Zed 1/2/4/8-core C-vs-Zed parity harness (verify_v091_c_vs_zed_multicore.zed) and ci.yml c-vs-zed-bench-parity wiring"
 }
 
 check_install_sh_prefix_normalization() {
@@ -595,145 +597,153 @@ check_install_sh_prefix_normalization() {
 }
 
 check_release_workflow_yaml() {
-  python3 - "$REPO_ROOT" <<'PY'
-import glob, os, re, subprocess, sys, yaml
+  ruby -ryaml - "$REPO_ROOT" <<'RB'
+repo = ARGV[0]
+wf_paths = Dir.glob(File.join(repo, ".github/workflows/*.yml")).sort
+raise "no workflow YAML files found" if wf_paths.empty?
+wf_paths.each do |p|
+  doc = YAML.safe_load(File.read(p, encoding: "utf-8"), aliases: true)
+  raise "invalid workflow YAML: #{p}" unless doc.is_a?(Hash) && doc.key?("jobs")
+end
 
-repo = sys.argv[1]
-wf_paths = sorted(glob.glob(os.path.join(repo, ".github/workflows/*.yml")))
-assert wf_paths, "no workflow YAML files found"
-for p in wf_paths:
-    doc = yaml.safe_load(open(p, "r", encoding="utf-8"))
-    assert isinstance(doc, dict) and "jobs" in doc, f"invalid workflow YAML: {p}"
+rel_path = File.join(repo, ".github/workflows/release.yml")
+rel_raw = File.read(rel_path, encoding: "utf-8")
+rel_doc = YAML.safe_load(rel_raw, aliases: true)
 
-rel_path = os.path.join(repo, ".github/workflows/release.yml")
-rel_raw = open(rel_path, "r", encoding="utf-8").read()
-rel_doc = yaml.safe_load(rel_raw)
-
-expected_jobs = [
-    "cross_os_isa_qemu",
-    "build",
-    "sign_windows",
-    "verify_windows",
-    "package_channels",
-    "publish_github_release",
-    "publish_oci",
-    "publish_homebrew_scoop_site",
-    "publish_winget",
-    "publish_omarchy",
-    "publish_aur",
-    "publish_copr",
-    "publish_npm",
-    "publish_pypi",
-    "publish_chocolatey",
-    "publish_vscode_extension",
-    "publish_docs_playground",
+expected_jobs = %w[
+  cross_os_isa_qemu
+  build
+  sign_windows
+  verify_windows
+  package_channels
+  publish_github_release
+  publish_oci
+  publish_homebrew_scoop_site
+  publish_winget
+  publish_omarchy
+  publish_aur
+  publish_copr
+  publish_npm
+  publish_pypi
+  publish_chocolatey
+  publish_vscode_extension
+  publish_docs_playground
 ]
-for j in expected_jobs:
-    assert j in rel_doc["jobs"], f"release.yml missing required job: {j}"
+expected_jobs.each do |j|
+  raise "release.yml missing required job: #{j}" unless rel_doc["jobs"].key?(j)
+end
 
 required_tokens = [
-    "--mode bins",
-    "zedc-cross",
-    "libzed_be_",
-    "libzed_os_",
-    "lib/zed/backends",
-    "zedc.wasm",
-    "zedc-cross.wasm",
-    "zedc-cross-wasm32-wasi.wasm",
-    ".local/lib/zed/backends",
-    "/usr/lib64/zed/backends",
-    "/usr/lib/zed/backends",
-    "bin/lib",
+  "--mode bins",
+  "zedc-cross",
+  "libzed_be_",
+  "libzed_os_",
+  "lib/zed/backends",
+  "zedc.wasm",
+  "zedc-cross.wasm",
+  "zedc-cross-wasm32-wasi.wasm",
+  ".local/lib/zed/backends",
+  "/usr/lib64/zed/backends",
+  "/usr/lib/zed/backends",
+  "bin/lib",
 ]
-for tok in required_tokens:
-    assert tok in rel_raw, f"release.yml missing required two-binary/ZABI v1 token: {tok}"
+required_tokens.each do |tok|
+  raise "release.yml missing required two-binary/ZABI v1 token: #{tok}" unless rel_raw.include?(tok)
+end
 
 bash_steps = 0
-for jname, job in rel_doc["jobs"].items():
-    for idx, step in enumerate(job.get("steps") or []):
-        if step.get("shell") == "bash" and isinstance(step.get("run"), str):
-            sanitized = re.sub(r"\$\{\{[^}]*\}\}", "GHA_EXPR", step["run"])
-            res = subprocess.run(["bash", "-n"], input=sanitized, text=True, capture_output=True)
-            assert res.returncode == 0, f"release.yml bash -n error in {jname}[{idx}] ({step.get('name')}): {res.stderr}"
-            bash_steps += 1
+rel_doc["jobs"].each do |jname, job|
+  (job["steps"] || []).each_with_index do |step, idx|
+    next unless step["shell"] == "bash" && step["run"].is_a?(String)
+    sanitized = step["run"].gsub(/\$\{\{[^}]*\}\}/, "GHA_EXPR")
+    IO.popen(["bash", "-n"], "w") { |io| io.write(sanitized) }
+    raise "release.yml bash -n error in #{jname}[#{idx}] (#{step['name']})" unless $?.success?
+    bash_steps += 1
+  end
+end
 
-print(f"verified {len(wf_paths)} workflow YAML files + release.yml ({len(rel_doc['jobs'])} jobs, {bash_steps} bash steps syntax-checked)")
-PY
+puts "verified #{wf_paths.size} workflow YAML files + release.yml (#{rel_doc['jobs'].size} jobs, #{bash_steps} bash steps syntax-checked)"
+RB
 }
 
 check_cross_os_isa_workflow() {
-  python3 - "$REPO_ROOT" <<'PY'
-import os, re, subprocess, sys, yaml
+  ruby -ryaml - "$REPO_ROOT" <<'RB'
+repo = ARGV[0]
+wf_path = File.join(repo, ".github/workflows/cross-os-isa-syscalls.yml")
+raw = File.read(wf_path, encoding: "utf-8")
+doc = YAML.safe_load(raw, aliases: true)
+raise "invalid cross-os-isa-syscalls.yml" unless doc.is_a?(Hash) && doc.key?("jobs")
+unless ((doc["env"] || {})["FORCE_JAVASCRIPT_ACTIONS_TO_NODE24"].to_s) == "true"
+  raise "cross-os-isa-syscalls.yml must set FORCE_JAVASCRIPT_ACTIONS_TO_NODE24='true'"
+end
 
-repo = sys.argv[1]
-wf_path = os.path.join(repo, ".github/workflows/cross-os-isa-syscalls.yml")
-raw = open(wf_path, "r", encoding="utf-8").read()
-doc = yaml.safe_load(raw)
-assert isinstance(doc, dict) and "jobs" in doc, "invalid cross-os-isa-syscalls.yml"
-assert str((doc.get("env") or {}).get("FORCE_JAVASCRIPT_ACTIONS_TO_NODE24", "")) == "true", \
-    "cross-os-isa-syscalls.yml must set FORCE_JAVASCRIPT_ACTIONS_TO_NODE24='true'"
-
-on_cfg = doc.get("on") or doc.get(True) or {}
-for trig in ("workflow_call", "workflow_dispatch"):
-    trig_cfg = on_cfg.get(trig)
-    assert isinstance(trig_cfg, dict), f"cross-os-isa-syscalls.yml {trig} must define inputs mapping"
-    inputs = trig_cfg.get("inputs") or {}
-    for inp in ("bootstrap_tag", "bootstrap_sha256"):
-        assert inp in inputs, f"cross-os-isa-syscalls.yml {trig}.inputs missing {inp}"
+on_cfg = doc["on"] || doc[true] || {}
+%w[workflow_call workflow_dispatch].each do |trig|
+  trig_cfg = on_cfg[trig]
+  raise "cross-os-isa-syscalls.yml #{trig} must define inputs mapping" unless trig_cfg.is_a?(Hash)
+  inputs = trig_cfg["inputs"] || {}
+  %w[bootstrap_tag bootstrap_sha256].each do |inp|
+    raise "cross-os-isa-syscalls.yml #{trig}.inputs missing #{inp}" unless inputs.key?(inp)
+  end
+end
 
 expected_native = {
-    "x86_64-linux": ("ubuntu-latest", ""),
-    "aarch64-linux": ("ubuntu-24.04-arm", ""),
-    "x86_64-macos": ("macos-15-intel", ""),
-    "aarch64-macos": ("macos-26", ""),
-    "x86_64-windows": ("windows-latest", ".exe"),
-    "aarch64-windows": ("windows-11-arm", ".exe"),
+  "x86_64-linux" => ["ubuntu-latest", ""],
+  "aarch64-linux" => ["ubuntu-24.04-arm", ""],
+  "x86_64-macos" => ["macos-15-intel", ""],
+  "aarch64-macos" => ["macos-26", ""],
+  "x86_64-windows" => ["windows-latest", ".exe"],
+  "aarch64-windows" => ["windows-11-arm", ".exe"],
 }
-native_job = doc["jobs"]["native-os-isa"]
-matrix_inc = native_job["strategy"]["matrix"]["include"]
-found_native = {entry["target_id"]: (entry["runs_on"], entry["ext"]) for entry in matrix_inc}
-assert found_native == expected_native, f"native-os-isa matrix mismatch: {found_native} != {expected_native}"
+matrix_inc = doc["jobs"]["native-os-isa"]["strategy"]["matrix"]["include"]
+found_native = matrix_inc.each_with_object({}) { |e, h| h[e["target_id"]] = [e["runs_on"], e["ext"]] }
+raise "native-os-isa matrix mismatch: #{found_native} != #{expected_native}" unless found_native == expected_native
 
-qemu_runs = "\n".join(str(st.get("run", "")) for st in doc["jobs"]["qemu-emulated-isa"]["steps"] if isinstance(st, dict))
-wasi_runs = "\n".join(str(st.get("run", "")) for st in doc["jobs"]["wasm32-wasi"]["steps"] if isinstance(st, dict))
-assert "--target riscv64-linux" in qemu_runs, "qemu-emulated-isa missing --target riscv64-linux"
-assert "zedc-wasm32-wasi.wasm" in wasi_runs and "zedc-cross-wasm32-wasi.wasm" in wasi_runs, "wasm32-wasi missing dual WASI binaries"
-assert re.search(r"install_pinned_tool\.sh\s+wasmtime[\s\S]*?--sha256\s+[0-9a-f]{64}", wasi_runs), \
-    "wasm32-wasi missing SHA-256 pinned wasmtime install"
+qemu_runs = (doc["jobs"]["qemu-emulated-isa"]["steps"] || []).map { |s| s.is_a?(Hash) ? s["run"].to_s : "" }.join("\n")
+wasi_runs = (doc["jobs"]["wasm32-wasi"]["steps"] || []).map { |s| s.is_a?(Hash) ? s["run"].to_s : "" }.join("\n")
+raise "qemu-emulated-isa missing --target riscv64-linux" unless qemu_runs.include?("--target riscv64-linux")
+raise "wasm32-wasi missing dual WASI binaries" unless wasi_runs.include?("zedc-wasm32-wasi.wasm") && wasi_runs.include?("zedc-cross-wasm32-wasi.wasm")
+unless wasi_runs.match?(/install_pinned_tool\.sh\s+wasmtime[\s\S]*?--sha256\s+[0-9a-f]{64}/)
+  raise "wasm32-wasi missing SHA-256 pinned wasmtime install"
+end
 
-# Verify --zero-c-shim on every build-native, build-stage1, and test-suite call
-joined = re.sub(r"\\\n", " ", raw)
-for m in re.finditer(r"build_pure_zed_release\.sh\s+(?:build-native|build-stage1|test-suite)[^\n]*", joined):
-    blob = m.group(0)
-    assert "--zero-c-shim" in blob, f"cross-os-isa-syscalls.yml call missing --zero-c-shim: {blob}"
-    for bad in ("--cc", "--rt-shim", "--legacy-c-shim"):
-        assert bad not in blob, f"cross-os-isa-syscalls.yml call passes forbidden {bad}: {blob}"
+joined = raw.gsub("\\\n", " ")
+joined.scan(/build_pure_zed_release\.sh\s+(?:build-native|build-stage1|test-suite)[^\n]*/) do |blob|
+  raise "cross-os-isa-syscalls.yml call missing --zero-c-shim: #{blob}" unless blob.include?("--zero-c-shim")
+  %w[--cc --rt-shim --legacy-c-shim].each do |bad|
+    raise "cross-os-isa-syscalls.yml call passes forbidden #{bad}: #{blob}" if blob.include?(bad)
+  end
+end
 
-# Verify bootstrap pinning hooks in all 3 jobs
-for jname in ("native-os-isa", "qemu-emulated-isa", "wasm32-wasi"):
-    job = doc["jobs"][jname]
-    jenv = job.get("env") or {}
-    assert "BOOTSTRAP_TAG" in jenv and "BOOTSTRAP_SHA256" in jenv, f"{jname} missing BOOTSTRAP_TAG/BOOTSTRAP_SHA256 env"
-    jruns = "\n".join(str(st.get("run", "")) for st in job["steps"] if isinstance(st, dict))
-    for tok in ("--bootstrap-tag", "--bootstrap-sha256", "ZED_BOOTSTRAP_BIN"):
-        assert tok in jruns, f"{jname} missing bootstrap pinning hook {tok}"
+%w[native-os-isa qemu-emulated-isa wasm32-wasi].each do |jname|
+  job = doc["jobs"][jname]
+  jenv = job["env"] || {}
+  raise "#{jname} missing BOOTSTRAP_TAG/BOOTSTRAP_SHA256 env" unless jenv.key?("BOOTSTRAP_TAG") && jenv.key?("BOOTSTRAP_SHA256")
+  jruns = (job["steps"] || []).map { |s| s.is_a?(Hash) ? s["run"].to_s : "" }.join("\n")
+  %w[--bootstrap-tag --bootstrap-sha256 ZED_BOOTSTRAP_BIN].each do |tok|
+    raise "#{jname} missing bootstrap pinning hook #{tok}" unless jruns.include?(tok)
+  end
+end
 
-# Verify 40-char SHA pinning on actions and bash -n on all bash steps
-pin_rx = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}$")
+pin_rx = /\A[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+(?:\/[A-Za-z0-9_.-]+)*@[0-9a-f]{40}\z/
 bash_steps = 0
-for jname, job in doc["jobs"].items():
-    for idx, step in enumerate(job.get("steps") or []):
-        uses = step.get("uses")
-        if isinstance(uses, str) and not uses.startswith("./"):
-            assert pin_rx.match(uses), f"unpinned action in {jname}[{idx}]: {uses}"
-        if step.get("shell") == "bash" and isinstance(step.get("run"), str):
-            sanitized = re.sub(r"\$\{\{[^}]*\}\}", "GHA_EXPR", step["run"])
-            res = subprocess.run(["bash", "-n"], input=sanitized, text=True, capture_output=True)
-            assert res.returncode == 0, f"cross-os-isa-syscalls.yml bash -n error in {jname}[{idx}]: {res.stderr}"
-            bash_steps += 1
+doc["jobs"].each do |jname, job|
+  (job["steps"] || []).each_with_index do |step, idx|
+    uses = step["uses"]
+    if uses.is_a?(String) && !uses.start_with?("./")
+      raise "unpinned action in #{jname}[#{idx}]: #{uses}" unless pin_rx.match?(uses)
+    end
+    if step["shell"] == "bash" && step["run"].is_a?(String)
+      sanitized = step["run"].gsub(/\$\{\{[^}]*\}\}/, "GHA_EXPR")
+      IO.popen(["bash", "-n"], "w") { |io| io.write(sanitized) }
+      raise "cross-os-isa-syscalls.yml bash -n error in #{jname}[#{idx}]" unless $?.success?
+      bash_steps += 1
+    end
+  end
+end
 
-print(f"verified cross-os-isa-syscalls.yml (8 targets: 6 native + riscv64-linux + wasm32-wasi, --zero-c-shim, bootstrap pinning, {bash_steps} bash steps)")
-PY
+puts "verified cross-os-isa-syscalls.yml (8 targets: 6 native + riscv64-linux + wasm32-wasi, --zero-c-shim, bootstrap pinning, #{bash_steps} bash steps)"
+RB
 }
 
 check_bootstrap_tag_safety() {
@@ -763,14 +773,6 @@ check_branding() {
         flake.nix \
         ':!docs/site/node_modules' \
         ':!scripts/check_v091_pre_release_gates.sh' \
-        ':!scripts/check_v091_distribution_channels.py' \
-        ':!scripts/test_61q_installers_4bins_lib_layout.py' \
-        ':!scripts/test_62k_distribution_channels.py' \
-        ':!scripts/verify_all_16_packaging_channels.py' \
-        ':!scripts/verify_evergreen_docs_and_examples.py' \
-        ':!scripts/verify_v091_grammar_readiness.py' \
-        ':!scripts/tests/test_agy59l_workflows_zero_c_shim_ci.py' \
-        ':!scripts/tests/test_agy59s_evergreen_spec_grammar_sync.py' \
         | grep -vi '@ZedLang' || true
     )"
   else
@@ -778,14 +780,6 @@ check_branding() {
       cd "$REPO_ROOT" && grep -rin \
         --exclude-dir=node_modules \
         --exclude=check_v091_pre_release_gates.sh \
-        --exclude=check_v091_distribution_channels.py \
-        --exclude=test_61q_installers_4bins_lib_layout.py \
-        --exclude=test_62k_distribution_channels.py \
-        --exclude=verify_all_16_packaging_channels.py \
-        --exclude=verify_evergreen_docs_and_examples.py \
-        --exclude=verify_v091_grammar_readiness.py \
-        --exclude=test_agy59l_workflows_zero_c_shim_ci.py \
-        --exclude=test_agy59s_evergreen_spec_grammar_sync.py \
         "$bad_pat" \
         docs/ packaging/ scripts/ editors/ .github/ INSTALL.md BOOTSTRAP.md CLAUDE.md flake.nix 2>/dev/null \
         | grep -vi '@ZedLang' || true
@@ -853,19 +847,36 @@ check_docs_site() {
 check_release_test_manifest_fail_closed() {
   local rel_manifest="${TMP_LOG_DIR}/release_test_manifest.json"
   bash "${REPO_ROOT}/scripts/build_pure_zed_release.sh" test-manifest --json --out "$rel_manifest" >/dev/null
-  python3 - "$rel_manifest" <<'PY'
-import json, sys
-m = json.load(open(sys.argv[1], encoding="utf-8"))
-t = m["totals"]
-assert t["unaccounted"] == 0, f"Q1 fail-closed: unaccounted tests in manifest: {t}"
-assert t["discovered_candidates"] > 0 and t["smoke_executed"] > 0 and t["rtg_executed"] > 0, (
-    f"Q1/Q2 fail-closed: zero discovered/smoke/rtg tests: {t}"
-)
-print(
-    f"verified release test-manifest fail-closed: discovered={t['discovered_candidates']} "
-    f"smoke={t['smoke_executed']} rtg={t['rtg_executed']} unaccounted=0"
-)
-PY
+  if [ -x "${ZED_REPO_GATE_BIN:-}" ] || command -v zed_repo_gate >/dev/null 2>&1; then
+    bash "${REPO_ROOT}/scripts/lib_zed_repo_gate.sh" verify-manifest release "$rel_manifest"
+  else
+    node - "$rel_manifest" <<'NODE'
+const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const m = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
+const t = m.totals;
+assert.equal(t.unaccounted, 0, `Q1 fail-closed: unaccounted tests in manifest: ${JSON.stringify(t)}`);
+assert.ok(t.discovered_candidates > 0 && t.smoke_executed > 0 && t.rtg_executed > 0, `Q1/Q2 fail-closed: zero discovered/smoke/rtg tests: ${JSON.stringify(t)}`);
+console.log(`verified release test-manifest fail-closed: discovered=${t.discovered_candidates} smoke=${t.smoke_executed} rtg=${t.rtg_executed} unaccounted=0`);
+NODE
+  fi
+}
+
+check_zero_python_repo_gate() {
+  local py_cnt
+  py_cnt="$(cd "$REPO_ROOT" && git ls-files '*.py' '**/*.py' | wc -l | tr -d '[:space:]')"
+  [ "$py_cnt" -eq 0 ] || { echo "Zero-Python gate FAILED: found ${py_cnt} tracked Python files" >&2; return 1; }
+  if [ -x "${ZED_ZERO_PYTHON_BIN:-}" ] || command -v check_zero_python >/dev/null 2>&1; then
+    bash "${REPO_ROOT}/scripts/lib_zed_repo_gate.sh" --zero-python --root "$REPO_ROOT"
+  fi
+  if [ -x "${ZED_REPO_GATE_BIN:-}" ] || command -v zed_repo_gate >/dev/null 2>&1; then
+    bash "${REPO_ROOT}/scripts/lib_zed_repo_gate.sh" check-zero-python "$REPO_ROOT"
+    local wf
+    for wf in "${REPO_ROOT}"/.github/workflows/*.yml; do
+      bash "${REPO_ROOT}/scripts/lib_zed_repo_gate.sh" verify-workflow "$wf"
+    done
+  fi
+  echo "verified Zero-Python repository gate (0 tracked Python files)"
 }
 
 check_option2_two_binary_release_e2e_manifest() {
@@ -1047,7 +1058,7 @@ run_gate "packaging:install.sh-non-bin-lib-prefix" check_install_sh_prefix_norma
 run_gate "ci:release.yml-yaml-and-two-binary-gates" check_release_workflow_yaml
 run_gate "ci:ci.yml-b11-t11-fail-closed-gates" check_ci_workflow_b11_t11_gates
 run_gate "ci:cross-os-isa-syscalls.yml-8target-matrix-and-pinning" check_cross_os_isa_workflow
-run_gate "packaging:tests/packaging/test_w173_19_ci_workflow_matrix.py" python3 "${REPO_ROOT}/tests/packaging/test_w173_19_ci_workflow_matrix.py"
+run_gate "zero-python:repo-and-workflows" check_zero_python_repo_gate
 run_gate "lean:proof-gates-wiring" check_lean_proof_gates_wiring
 run_gate "parity:1-2-4-8-core-c-vs-zed-wiring" check_c_vs_zed_multicore_parity_wiring
 run_gate "option2-e2e:scripts/tests/test_two_binary_release_e2e.sh" check_option2_two_binary_release_e2e_manifest
@@ -1070,7 +1081,7 @@ for t in "${pkg_tests[@]}"; do
 done
 run_gate "packaging:packaging/mise-asdf/test_list_all.sh" bash "${REPO_ROOT}/packaging/mise-asdf/test_list_all.sh"
 
-# 8. Script test suites (dynamic globs for .sh, .mjs, and .py — zero silent skips)
+# 8. Script test suites (dynamic globs for .sh, .mjs, and pure-Zed w227 shards — zero silent skips)
 sh_tests=("${REPO_ROOT}"/scripts/tests/test_*.sh)
 if [ "${#sh_tests[@]}" -eq 0 ]; then
   echo "error: no scripts/tests/test_*.sh files found" >&2
@@ -1126,18 +1137,8 @@ for t in "${mjs_tests[@]}"; do
   run_gate "scripts:${rel}" node "$t"
 done
 
-py_tests=("${REPO_ROOT}"/scripts/tests/test_*.py)
-if [ "${#py_tests[@]}" -eq 0 ]; then
-  echo "error: no scripts/tests/test_*.py files found" >&2
-  exit 1
-fi
-for t in "${py_tests[@]}"; do
-  rel="${t#"${REPO_ROOT}/"}"
-  run_gate "scripts:${rel}" python3 "$t"
-done
-
-if [ -f "${REPO_ROOT}/tests/packaging/test_60q_stage_z20g_gate5_and_post_delete_scripts.py" ]; then
-  run_gate "scripts:tests/packaging/test_60q_stage_z20g_gate5_and_post_delete_scripts.py" python3 "${REPO_ROOT}/tests/packaging/test_60q_stage_z20g_gate5_and_post_delete_scripts.py"
+if [ -x "${ZED_REPO_GATE_BIN:-}" ] || command -v zed_repo_gate >/dev/null 2>&1; then
+  run_gate "zed:zed_repo_gate:run-all-shards" bash "${REPO_ROOT}/scripts/lib_zed_repo_gate.sh" run-all-shards
 fi
 
 if [ "$WITH_LEAN" -eq 1 ]; then

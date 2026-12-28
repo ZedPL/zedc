@@ -205,13 +205,9 @@ async function stageZeroCShimExtracted(rootDir, { elfStubs = false, includePureR
     const wheels = (await fsp.readdir(outWhl)).filter((f) => f.endsWith(".whl")).sort();
     assert.equal(wheels.length, 6);
     for (const whl of wheels) {
-      const names = JSON.parse(
-        execFileSync(
-          "python3",
-          ["-c", "import json, sys, zipfile; print(json.dumps(zipfile.ZipFile(sys.argv[1]).namelist()))", path.join(outWhl, whl)],
-          { encoding: "utf8" },
-        ),
-      );
+      const names = execFileSync("unzip", ["-Z1", path.join(outWhl, whl)], { encoding: "utf8" })
+        .split(/\r?\n/)
+        .filter(Boolean);
       assert.ok(names.includes("zedpl-0.9.1.data/data/lib/zed/rt/libzed_rt_pure.a"), `${whl} missing libzed_rt_pure.a`);
       assert.ok(names.includes("zedpl-0.9.1.data/data/lib/zed/rt/zed_start.o"), `${whl} missing zed_start.o`);
       assert.ok(!names.some((n) => /(?:^|\/)(?:bin|scripts)\/lib(?:64)?(\/|$)/i.test(n)), `${whl} has forbidden bin/lib or scripts/lib`);
@@ -419,19 +415,17 @@ async function stageZeroCShimExtracted(rootDir, { elfStubs = false, includePureR
 // ============================================================================
 {
   const plistPath = path.join(REPO_ROOT, "packaging/macos/entitlements.plist");
-  const plistJson = JSON.parse(
-    execFileSync(
-      "python3",
-      ["-c", "import json, plistlib, sys; print(json.dumps(plistlib.load(open(sys.argv[1], 'rb'))))", plistPath],
-      { encoding: "utf8" },
-    ),
-  );
+  const plistRaw = await fsp.readFile(plistPath, "utf8");
   for (const key of [
     "com.apple.security.cs.allow-jit",
     "com.apple.security.cs.allow-unsigned-executable-memory",
     "com.apple.security.cs.disable-library-validation",
   ]) {
-    assert.equal(plistJson[key], true, `entitlements.plist must enable ${key}`);
+    assert.match(
+      plistRaw,
+      new RegExp(`<key>${key.replace(/\./g, "\\.")}</key>\\s*<true/>`),
+      `entitlements.plist must enable ${key}`,
+    );
   }
 
   // Live zero-xcode-tools ad-hoc Mach-O JIT signing dry-run (no codesign/xcrun/xcodebuild on PATH)
@@ -441,33 +435,44 @@ async function stageZeroCShimExtracted(rootDir, { elfStubs = false, includePureR
     const noXcodeBin = path.join(tmpDir, "no_xcode_bin");
     await fsp.mkdir(noXcodeBin, { recursive: true });
     for (const tool of [
-      "bash", "sh", "python3", "env", "dirname", "basename", "grep",
+      "bash", "sh", "node", "env", "dirname", "basename", "grep",
       "mktemp", "rm", "cp", "mv", "chmod", "mkdir", "cat", "tr", "awk", "sed",
     ]) {
-      for (const dir of ["/usr/bin", "/bin"]) {
+      for (const dir of ["/usr/bin", "/bin", path.dirname(process.execPath)]) {
         const cand = path.join(dir, tool);
         if (fs.existsSync(cand) && !fs.existsSync(path.join(noXcodeBin, tool))) {
           await fsp.symlink(cand, path.join(noXcodeBin, tool));
         }
       }
     }
-    // Build minimal Mach-O 64 binary and sign via pure-Zed/Python signer without xcode-tools
-    execFileSync(
-      "python3",
-      [
-        "-c",
-        `
-import importlib.util, pathlib, sys
-spec = importlib.util.spec_from_file_location("v16", sys.argv[1])
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-mod.build_minimal_macho64(pathlib.Path(sys.argv[2]))
-        `,
-        path.join(REPO_ROOT, "scripts/verify_all_16_packaging_channels.py"),
-        machoPath,
-      ],
-      { stdio: "pipe" },
-    );
+    // Build minimal Mach-O 64 binary (header + __TEXT + __LINKEDIT) and sign without xcode-tools
+    const machoBuf = Buffer.alloc(0x4000, 0);
+    machoBuf.writeUInt32LE(0xfeedfacf, 0);   // MH_MAGIC_64
+    machoBuf.writeUInt32LE(0x0100000c, 4);   // CPU_TYPE_ARM64
+    machoBuf.writeUInt32LE(0, 8);
+    machoBuf.writeUInt32LE(2, 12);           // MH_EXECUTE
+    machoBuf.writeUInt32LE(2, 16);           // ncmds = 2
+    machoBuf.writeUInt32LE(144, 20);         // sizeofcmds = 2 * 72
+    // LC_SEGMENT_64 __TEXT
+    let off = 32;
+    machoBuf.writeUInt32LE(0x19, off);
+    machoBuf.writeUInt32LE(72, off + 4);
+    machoBuf.write("__TEXT", off + 8, "ascii");
+    machoBuf.writeBigUInt64LE(0x100000000n, off + 24);
+    machoBuf.writeBigUInt64LE(0x4000n, off + 32);
+    machoBuf.writeBigUInt64LE(0n, off + 40);
+    machoBuf.writeBigUInt64LE(0x4000n, off + 48);
+    // LC_SEGMENT_64 __LINKEDIT
+    off += 72;
+    machoBuf.writeUInt32LE(0x19, off);
+    machoBuf.writeUInt32LE(72, off + 4);
+    machoBuf.write("__LINKEDIT", off + 8, "ascii");
+    machoBuf.writeBigUInt64LE(0x100004000n, off + 24);
+    machoBuf.writeBigUInt64LE(0x4000n, off + 32);
+    machoBuf.writeBigUInt64LE(0x4000n, off + 40);
+    machoBuf.writeBigUInt64LE(0n, off + 48);
+    await fsp.writeFile(machoPath, machoBuf, { mode: 0o755 });
+
     const rSign = await runCmd(
       "bash",
       [path.join(REPO_ROOT, "scripts/build_v091_4bins_and_zabi_plugins.sh"), "--sign-macho", machoPath],
@@ -475,22 +480,16 @@ mod.build_minimal_macho64(pathlib.Path(sys.argv[2]))
     );
     assert.equal(rSign.status, 0, `zero-xcode-tools --sign-macho failed: ${rSign.stderr}`);
 
-    execFileSync(
-      "python3",
-      [
-        "-c",
-        `
-import importlib.util, pathlib, sys
-spec = importlib.util.spec_from_file_location("v16", sys.argv[1])
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
-ok, errs = mod.verify_macho64_hardened_jit_signature(pathlib.Path(sys.argv[2]))
-assert ok, f"Mach-O Hardened Runtime JIT signature verification failed: {errs}"
-        `,
-        path.join(REPO_ROOT, "scripts/verify_all_16_packaging_channels.py"),
-        machoPath,
-      ],
-      { stdio: "pipe" },
+    const signed = await fsp.readFile(machoPath);
+    assert.equal(signed.readUInt32LE(0), 0xfeedfacf);
+    assert.equal(signed.readUInt32LE(16), 3, "expected LC_CODE_SIGNATURE appended");
+    const csOff = signed.readUInt32LE(32 + 144 + 8);
+    const csSz = signed.readUInt32LE(32 + 144 + 12);
+    assert.ok(csOff > 0 && csOff + csSz <= signed.length, "LC_CODE_SIGNATURE bounds valid");
+    assert.equal(signed.readUInt32BE(csOff), 0xfade0cc0, "expected CS_SuperBlob magic");
+    assert.ok(
+      signed.subarray(csOff, csOff + csSz).toString("utf8").includes("com.apple.security.cs.allow-jit"),
+      "signed binary missing embedded allow-jit entitlement",
     );
   } finally {
     await fsp.rm(tmpDir, { recursive: true, force: true });

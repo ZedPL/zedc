@@ -48,10 +48,12 @@ async function withServer(handler, fn) {
 
 function parseYamlViaPython(filePath) {
   const out = execFileSync(
-    "python3",
+    "ruby",
     [
-      "-c",
-      "import json, sys, yaml; print(json.dumps(yaml.safe_load(open(sys.argv[1], encoding='utf-8'))))",
+      "-ryaml",
+      "-rjson",
+      "-e",
+      "puts JSON.generate(YAML.safe_load(File.read(ARGV[0], encoding: 'utf-8'), aliases: true))",
       filePath,
     ],
     { encoding: "utf8" },
@@ -683,12 +685,20 @@ const CANONICAL_BACKEND_STEMS = [
 
     // 4f. Chocolatey nuspec (valid XML) + chocolateyinstall.ps1
     const nuspecPath = path.join(outChannels, "chocolatey/zedpl.nuspec");
-    execFileSync(
-      "python3",
-      ["-c", "import sys, xml.etree.ElementTree as ET; ET.parse(sys.argv[1])", nuspecPath],
-      { stdio: "pipe" },
-    );
     const nuspecTxt = await fsp.readFile(nuspecPath, "utf8");
+    {
+      const stripped = nuspecTxt.replace(/<\?xml[\s\S]*?\?>/g, "").replace(/<!--[\s\S]*?-->/g, "");
+      const stack = [];
+      for (const m of stripped.matchAll(/<(\/?)([A-Za-z_][\w:.-]*)([^>]*)>/g)) {
+        const [, closing, tag, attrs] = m;
+        if (closing) {
+          assert.equal(stack.pop(), tag, `XML mismatched closing tag </${tag}> in ${nuspecPath}`);
+        } else if (!attrs.trim().endsWith("/")) {
+          stack.push(tag);
+        }
+      }
+      assert.equal(stack.length, 0, `XML unclosed tags [${stack.join(", ")}] in ${nuspecPath}`);
+    }
     assert.ok(nuspecTxt.includes("zedc-cross") && nuspecTxt.includes("lib/zed/backends"), "Chocolatey nuspec missing zedc-cross/backends");
     const chocoPs1 = await fsp.readFile(path.join(outChannels, "chocolatey/tools/chocolateyinstall.ps1"), "utf8");
     assert.ok(chocoPs1.includes("zedc-cross.exe") && chocoPs1.includes("lib\\zed\\backends"), "Chocolatey install script missing zedc-cross.exe/backends");
@@ -852,16 +862,13 @@ const CANONICAL_BACKEND_STEMS = [
     assert.equal(rWhl.status, 0, `build_wheels.mjs v0.9.1 failed: ${rWhl.stderr}`);
 
     // Verify wheel zip contents include scripts/zedc-cross, lib/zed/rt/{libzed_rt_pure.a,zed_start.o}, and data/lib/zed/backends/libzed_*
-    const whlEntries = execFileSync(
-      "python3",
-      [
-        "-c",
-        "import json, sys, zipfile; print(json.dumps(zipfile.ZipFile(sys.argv[1]).namelist()))",
-        path.join(outPypi, "zedpl-0.9.1-py3-none-manylinux_2_34_x86_64.whl"),
-      ],
+    const names = execFileSync(
+      "unzip",
+      ["-Z1", path.join(outPypi, "zedpl-0.9.1-py3-none-manylinux_2_34_x86_64.whl")],
       { encoding: "utf8" },
-    );
-    const names = JSON.parse(whlEntries);
+    )
+      .split(/\r?\n/)
+      .filter(Boolean);
     for (const req of [
       "zedpl-0.9.1.data/scripts/zedc",
       "zedpl-0.9.1.data/scripts/zedc-cross",

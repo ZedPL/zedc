@@ -29,286 +29,263 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 printf '=== P38: flake.nix Nix interpolation & phase execution checks ===\n'
 
 # 1. Static Nix lexical interpolation audit of flake.nix
-if python3 - "$FLAKE_NIX" << 'PYEOF'
-import re
-import sys
+if node - "$FLAKE_NIX" << 'NODEEOF'
+const fs = require("node:fs");
+const flakePath = process.argv[2];
+const src = fs.readFileSync(flakePath, "utf8");
 
-flake_path = sys.argv[1]
-src = open(flake_path, "r", encoding="utf-8").read()
+const defined = new Set(["self", "nixpkgs", "flake-utils", "system"]);
+const letMatch = src.match(/\blet\b([\s\S]*?)\bin\b/);
+if (!letMatch) {
+  console.error("Could not locate let ... in block in flake.nix");
+  process.exit(2);
+}
+let depth = 0;
+for (const line of letMatch[1].split(/\r?\n/)) {
+  if (depth === 0) {
+    const m = line.match(/^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*=/);
+    if (m) defined.add(m[1]);
+  }
+  for (const ch of line) {
+    if (ch === "{") depth += 1;
+    else if (ch === "}") depth -= 1;
+  }
+}
 
-# Collect Nix lexical bindings declared in flake.nix:
-#   - outputs = { self, nixpkgs, flake-utils }:
-#   - eachDefaultSystem (system:
-#   - let <name> = ...; in
-defined = {"self", "nixpkgs", "flake-utils", "system"}
-let_match = re.search(r"\blet\b(.*?)\bin\b", src, re.S)
-if not let_match:
-    print("Could not locate let ... in block in flake.nix", file=sys.stderr)
-    sys.exit(2)
-# Only collect top-level let bindings (brace depth 0 within let ... in)
-depth = 0
-for line in let_match.group(1).splitlines():
-    if depth == 0:
-        m = re.match(r"^\s*([A-Za-z_][A-Za-z0-9_-]*)\s*=", line)
-        if m:
-            defined.add(m.group(1))
-    depth += line.count("{") - line.count("}")
+const nixKeywords = new Set(["if", "then", "else", "let", "in", "with", "true", "false", "null", "inherit", "rec"]);
+function lineOf(idx) {
+  let ln = 1;
+  for (let k = 0; k < idx; k += 1) if (src[k] === "\n") ln += 1;
+  return ln;
+}
 
-nix_keywords = {"if", "then", "else", "let", "in", "with", "true", "false", "null", "inherit", "rec"}
+const interpolations = [];
+let i = 0;
+const n = src.length;
 
-def line_of(idx):
-    return src.count("\n", 0, idx) + 1
+function readInterp(pos) {
+  let d = 1;
+  let j = pos + 1;
+  let inDq = false;
+  let inSq2 = false;
+  while (j < n && d > 0) {
+    if (inDq) {
+      if (src[j] === "\\") { j += 2; continue; }
+      if (src[j] === '"') inDq = false;
+      j += 1;
+      continue;
+    }
+    if (inSq2) {
+      if (src.slice(j, j + 3) === "'''" || src.slice(j, j + 3) === "''$") { j += 3; continue; }
+      if (src.slice(j, j + 2) === "''") { inSq2 = false; j += 2; continue; }
+      j += 1;
+      continue;
+    }
+    if (src[j] === '"') { inDq = true; j += 1; }
+    else if (src.slice(j, j + 2) === "''") { inSq2 = true; j += 2; }
+    else if (src[j] === "{") { d += 1; j += 1; }
+    else if (src[j] === "}") { d -= 1; j += 1; }
+    else { j += 1; }
+  }
+  return [src.slice(pos + 1, j - 1), j];
+}
 
-# Scan Nix string literals ("..." and ''...'') for unescaped ${...} interpolations.
-interpolations = []
-i = 0
-n = len(src)
+while (i < n) {
+  if (src[i] === "#") {
+    const nl = src.indexOf("\n", i);
+    i = nl === -1 ? n : nl + 1;
+    continue;
+  }
+  if (src.slice(i, i + 2) === "''") {
+    i += 2;
+    while (i < n) {
+      if (src.slice(i, i + 3) === "'''" || src.slice(i, i + 3) === "''$") { i += 3; continue; }
+      if (src.slice(i, i + 2) === "''\\") { i += 3; continue; }
+      if (src.slice(i, i + 2) === "''") { i += 2; break; }
+      if (src.slice(i, i + 2) === "${") {
+        const ln = lineOf(i);
+        const [expr, nextI] = readInterp(i + 1);
+        interpolations.push([ln, expr]);
+        i = nextI;
+        continue;
+      }
+      i += 1;
+    }
+    continue;
+  }
+  if (src[i] === '"') {
+    i += 1;
+    while (i < n) {
+      if (src[i] === "\\") { i += 2; continue; }
+      if (src[i] === '"') { i += 1; break; }
+      if (src.slice(i, i + 2) === "${") {
+        const ln = lineOf(i);
+        const [expr, nextI] = readInterp(i + 1);
+        interpolations.push([ln, expr]);
+        i = nextI;
+        continue;
+      }
+      i += 1;
+    }
+    continue;
+  }
+  i += 1;
+}
 
-def read_interp(pos):
-    """Given pos at '{' of '${', return (expr_text, end_pos_after_brace)."""
-    depth = 1
-    j = pos + 1
-    in_dq = False
-    in_sq2 = False
-    while j < n and depth > 0:
-        if in_dq:
-            if src[j] == "\\":
-                j += 2
-                continue
-            if src[j] == '"':
-                in_dq = False
-            j += 1
-            continue
-        if in_sq2:
-            if src[j:j+3] == "'''" or src[j:j+3] == "''$":
-                j += 3
-                continue
-            if src[j:j+2] == "''":
-                in_sq2 = False
-                j += 2
-                continue
-            j += 1
-            continue
-        if src[j] == '"':
-            in_dq = True
-            j += 1
-        elif src[j:j+2] == "''":
-            in_sq2 = True
-            j += 2
-        elif src[j] == "{":
-            depth += 1
-            j += 1
-        elif src[j] == "}":
-            depth -= 1
-            j += 1
-        else:
-            j += 1
-    return src[pos + 1 : j - 1], j
+for (const m of src.matchAll(/\.\$\{([A-Za-z_][A-Za-z0-9_-]*)\}/g)) {
+  interpolations.push([lineOf(m.index), m[1]]);
+}
 
-while i < n:
-    # Line comment
-    if src[i] == "#":
-        nl = src.find("\n", i)
-        i = n if nl == -1 else nl + 1
-        continue
-    # Indented string '' ... ''
-    if src[i:i+2] == "''":
-        i += 2
-        while i < n:
-            if src[i:i+3] == "'''" or src[i:i+3] == "''$":
-                i += 3
-                continue
-            if src[i:i+2] == "''\\":
-                i += 3
-                continue
-            if src[i:i+2] == "''":
-                i += 2
-                break
-            if src[i:i+2] == "${":
-                ln = line_of(i)
-                expr, i = read_interp(i + 1)
-                interpolations.append((ln, expr))
-                continue
-            i += 1
-        continue
-    # Double-quoted string "..."
-    if src[i] == '"':
-        i += 1
-        while i < n:
-            if src[i] == "\\":
-                i += 2
-                continue
-            if src[i] == '"':
-                i += 1
-                break
-            if src[i:i+2] == "${":
-                ln = line_of(i)
-                expr, i = read_interp(i + 1)
-                interpolations.append((ln, expr))
-                continue
-            i += 1
-        continue
-    i += 1
+const errors = [];
+for (const [ln, expr] of interpolations) {
+  const cleaned = expr
+    .replace(/''(?:'''|''\$|''\\|[^']|'(?!'))*''/g, " ")
+    .replace(/"(?:\\.|[^"\\])*"/g, " ");
+  for (const m of cleaned.matchAll(/(?<![.\w-])([A-Za-z_][A-Za-z0-9_-]*)/g)) {
+    const ident = m[1];
+    if (nixKeywords.has(ident) || defined.has(ident)) continue;
+    errors.push(`flake.nix:${ln}: undefined Nix interpolation variable '${ident}' in '\${${expr.trim()}}'`);
+  }
+}
 
-# Also catch attribute-path interpolations like bootstrapHashes.${targetId}
-for m in re.finditer(r"\.\$\{([A-Za-z_][A-Za-z0-9_-]*)\}", src):
-    interpolations.append((line_of(m.start()), m.group(1)))
-
-errors = []
-for ln, expr in interpolations:
-    # Strip string literals inside expr before checking root identifiers
-    cleaned = re.sub(r"''(?:'''|''\$|''\\|[^']|'(?!'))*''", " ", expr)
-    cleaned = re.sub(r'"(?:\\.|[^"\\])*"', " ", cleaned)
-    # Extract root identifiers (not preceded by '.' which are attrpath selectors)
-    for m in re.finditer(r"(?<![.\w-])([A-Za-z_][A-Za-z0-9_-]*)", cleaned):
-        ident = m.group(1)
-        if ident in nix_keywords or ident in defined:
-            continue
-        errors.append(f"flake.nix:{ln}: undefined Nix interpolation variable '{ident}' in '${{{expr.strip()}}}'")
-
-if errors:
-    for e in errors:
-        print(e, file=sys.stderr)
-    sys.exit(1)
-print(f"Verified {len(interpolations)} Nix interpolation(s) in flake.nix against bindings {sorted(defined)}")
-PYEOF
+if (errors.length > 0) {
+  for (const e of errors) console.error(e);
+  process.exit(1);
+}
+console.log(`Verified ${interpolations.length} Nix interpolation(s) in flake.nix against bindings ${JSON.stringify([...defined].sort())}`);
+NODEEOF
 then
   pass "P38.1: flake.nix has zero undefined Nix \${...} interpolations"
 else
   fail "P38.1: flake.nix contains undefined Nix \${...} interpolation(s)"
 fi
 
-# 1b. PK1: flake.nix must include pkgs.python3 unconditionally in zedpl nativeBuildInputs (Linux + Darwin)
-if python3 - "$FLAKE_NIX" << 'PYEOF'
-import re
-import sys
-
-src = open(sys.argv[1], "r", encoding="utf-8").read()
-zedpl_idx = src.find("zedpl = pkgs.stdenv.mkDerivation")
-assert zedpl_idx != -1, "Could not locate zedpl derivation"
-zedpl_src = src[zedpl_idx:]
-m = re.search(r"nativeBuildInputs\s*=\s*\[([^\]]*)\]", zedpl_src, re.S)
-assert m, "Could not locate unconditional nativeBuildInputs list in zedpl"
-base_inputs = m.group(1)
-if "pkgs.python3" not in base_inputs:
-    print(f"PK1 FAIL: pkgs.python3 missing from unconditional nativeBuildInputs: [{base_inputs.strip()}]", file=sys.stderr)
-    sys.exit(1)
-print("PK1 OK: pkgs.python3 declared unconditionally in zedpl nativeBuildInputs")
-PYEOF
+# 1b. PK1: flake.nix must include pkgs.nodejs_24 unconditionally in zedpl nativeBuildInputs (Zero-Python)
+if node - "$FLAKE_NIX" << 'NODEEOF'
+const fs = require("node:fs");
+const src = fs.readFileSync(process.argv[2], "utf8");
+const zedplIdx = src.indexOf("zedpl = pkgs.stdenv.mkDerivation");
+if (zedplIdx === -1) throw new Error("Could not locate zedpl derivation");
+const zedplSrc = src.slice(zedplIdx);
+const m = zedplSrc.match(/nativeBuildInputs\s*=\s*\[([^\]]*)\]/s);
+if (!m) throw new Error("Could not locate unconditional nativeBuildInputs list in zedpl");
+const baseInputs = m[1];
+if (!baseInputs.includes("pkgs.nodejs_24") || baseInputs.includes("pkgs.python3")) {
+  console.error(`PK1 FAIL: expected pkgs.nodejs_24 without pkgs.python3 in nativeBuildInputs: [${baseInputs.trim()}]`);
+  process.exit(1);
+}
+console.log("PK1 OK: pkgs.nodejs_24 declared unconditionally (zero pkgs.python3) in zedpl nativeBuildInputs");
+NODEEOF
 then
-  pass "PK1: flake.nix declares pkgs.python3 unconditionally in zedpl nativeBuildInputs"
+  pass "PK1: flake.nix declares pkgs.nodejs_24 unconditionally (zero pkgs.python3) in zedpl nativeBuildInputs"
 else
-  fail "PK1: flake.nix omits pkgs.python3 from Linux nativeBuildInputs"
+  fail "PK1: flake.nix nativeBuildInputs mismatch"
 fi
 
 # 2. Simulate Nix evaluation of installPhase and installCheckPhase and run them live
-if python3 - "$FLAKE_NIX" "$TMP_DIR" << 'PYEOF'
-import os
-import re
-import stat
-import subprocess
-import sys
+if node - "$FLAKE_NIX" "$TMP_DIR" << 'NODEEOF'
+const fs = require("node:fs");
+const path = require("node:path");
+const { execFileSync, spawnSync } = require("node:child_process");
 
-flake_path, tmp_dir = sys.argv[1], sys.argv[2]
-src = open(flake_path, "r", encoding="utf-8").read()
+const [flakePath, tmpDir] = process.argv.slice(2);
+const src = fs.readFileSync(flakePath, "utf8");
 
-zedpl_idx = src.find("zedpl = pkgs.stdenv.mkDerivation")
-assert zedpl_idx != -1, "Could not locate zedpl derivation in flake.nix"
-zedpl_src = src[zedpl_idx:]
+const zedplIdx = src.indexOf("zedpl = pkgs.stdenv.mkDerivation");
+if (zedplIdx === -1) throw new Error("Could not locate zedpl derivation in flake.nix");
+const zedplSrc = src.slice(zedplIdx);
 
-def extract_phase(name):
-    m = re.search(rf"{name}\s*=\s*''\n(.*?)\n\s*'';", zedpl_src, re.S)
-    if not m:
-        raise RuntimeError(f"Could not extract {name} from flake.nix")
-    body = m.group(1)
-    # Substitute ONLY valid Nix bindings from flake.nix; fail if any other ${...} remains!
-    subs = {
-        "releaseTag": "v0.9.0",
-        "targetId": "x86_64-linux",
-        "version": "0.9.0",
-        'if pkgs.stdenv.isDarwin then ".dylib" else ".so"': ".so",
-    }
-    # Protect Nix-escaped ''${...} before checking unescaped ${...}
-    sentinel = "__NIX_ESCAPED_DOLLAR_BRACE__"
-    body = body.replace("''${", sentinel)
-    def repl(match):
-        key = match.group(1).strip()
-        if key not in subs:
-            raise ValueError(f"{name}: undefined Nix interpolation '${{{key}}}'")
-        return subs[key]
-    body = re.sub(r"\$\{([^}]+)\}", repl, body)
-    body = body.replace(sentinel, "${")
-    return body
+function extractPhase(name) {
+  const re = new RegExp(`${name}\\s*=\\s*''\\n([\\s\\S]*?)\\n\\s*'';`);
+  const m = zedplSrc.match(re);
+  if (!m) throw new Error(`Could not extract ${name} from flake.nix`);
+  let body = m[1];
+  const subs = {
+    releaseTag: "v0.9.0",
+    targetId: "x86_64-linux",
+    version: "0.9.0",
+    'if pkgs.stdenv.isDarwin then ".dylib" else ".so"': ".so",
+  };
+  const sentinel = "__NIX_ESCAPED_DOLLAR_BRACE__";
+  body = body.replaceAll("''${", sentinel);
+  body = body.replace(/\$\{([^}]+)\}/g, (_all, rawKey) => {
+    const key = rawKey.trim();
+    if (!(key in subs)) throw new Error(`${name}: undefined Nix interpolation '\${${key}}'`);
+    return subs[key];
+  });
+  return body.replaceAll(sentinel, "${");
+}
 
-try:
-    install_sh = extract_phase("installPhase")
-    check_sh = extract_phase("installCheckPhase")
-except ValueError as exc:
-    print(f"Nix eval error: {exc}", file=sys.stderr)
-    sys.exit(1)
+let installSh;
+let checkSh;
+try {
+  installSh = extractPhase("installPhase");
+  checkSh = extractPhase("installCheckPhase");
+} catch (exc) {
+  console.error(`Nix eval error: ${exc.message}`);
+  process.exit(1);
+}
 
-prelude = "set -euo pipefail\nrunHook() { :; }\n"
-install_path = os.path.join(tmp_dir, "installPhase.sh")
-check_path = os.path.join(tmp_dir, "installCheckPhase.sh")
-open(install_path, "w", encoding="utf-8").write(prelude + install_sh + "\n")
-open(check_path, "w", encoding="utf-8").write(prelude + check_sh + "\n")
+const prelude = "set -euo pipefail\nrunHook() { :; }\n";
+const installPath = path.join(tmpDir, "installPhase.sh");
+const checkPath = path.join(tmpDir, "installCheckPhase.sh");
+fs.writeFileSync(installPath, `${prelude}${installSh}\n`, "utf8");
+fs.writeFileSync(checkPath, `${prelude}${checkSh}\n`, "utf8");
 
-# bash -n syntax check on both phases
-subprocess.run(["bash", "-n", install_path], check=True)
-subprocess.run(["bash", "-n", check_path], check=True)
+execFileSync("bash", ["-n", installPath], { stdio: "inherit" });
+execFileSync("bash", ["-n", checkPath], { stdio: "inherit" });
 
-# Build mock staged directory and execute installPhase + installCheckPhase
-work_root = os.path.join(tmp_dir, "nix_work")
-stage_root = os.path.join(work_root, "dist/stage/zedpl-v0.9.0-x86_64-linux")
-stage_bin = os.path.join(stage_root, "bin")
-stage_rt = os.path.join(stage_root, "lib/zed/rt")
-stage_be = os.path.join(stage_root, "lib/zed/backends")
-out_dir = os.path.join(tmp_dir, "nix_out")
-for d in (stage_bin, stage_rt, stage_be, out_dir):
-    os.makedirs(d, exist_ok=True)
+const workRoot = path.join(tmpDir, "nix_work");
+const stageRoot = path.join(workRoot, "dist/stage/zedpl-v0.9.0-x86_64-linux");
+const stageBin = path.join(stageRoot, "bin");
+const stageRt = path.join(stageRoot, "lib/zed/rt");
+const stageBe = path.join(stageRoot, "lib/zed/backends");
+const outDir = path.join(tmpDir, "nix_out");
+for (const d of [stageBin, stageRt, stageBe, outDir]) {
+  fs.mkdirSync(d, { recursive: true });
+}
 
-for tool in ("zedc", "zedc-cross", "zedi", "zedsh"):
-    p = os.path.join(stage_bin, tool)
-    open(p, "w", encoding="utf-8").write(f"#!/usr/bin/env sh\necho '{tool} 0.9.0'\n")
-    os.chmod(p, 0o755)
+for (const tool of ["zedc", "zedc-cross", "zedi", "zedsh"]) {
+  const p = path.join(stageBin, tool);
+  fs.writeFileSync(p, `#!/usr/bin/env sh\necho '${tool} 0.9.0'\n`, { mode: 0o755 });
+}
+fs.writeFileSync(path.join(stageRt, "libzed_rt_pure.a"), Buffer.from("!<arch>\nMOCK_PURE_RT"));
+fs.writeFileSync(path.join(stageRt, "zed_start.o"), Buffer.from("\x7fELF_MOCK_START"));
 
-open(os.path.join(stage_rt, "libzed_rt_pure.a"), "wb").write(b"!<arch>\nMOCK_PURE_RT")
-open(os.path.join(stage_rt, "zed_start.o"), "wb").write(b"\x7fELF_MOCK_START")
+const stems = [
+  "libzed_be_x64", "libzed_be_arm64", "libzed_be_riscv64", "libzed_be_wasm",
+  "libzed_be_kintex7", "libzed_be_ptx", "libzed_be_spirv", "libzed_be_mcu",
+  "libzed_os_linux", "libzed_os_macos", "libzed_os_windows", "libzed_os_wasi",
+];
+for (const s of stems) {
+  fs.writeFileSync(path.join(stageBe, `${s}.so`), Buffer.from(`ZABI1_${s}`), { mode: 0o755 });
+}
 
-stems = [
-    "libzed_be_x64", "libzed_be_arm64", "libzed_be_riscv64", "libzed_be_wasm",
-    "libzed_be_kintex7", "libzed_be_ptx", "libzed_be_spirv", "libzed_be_mcu",
-    "libzed_os_linux", "libzed_os_macos", "libzed_os_windows", "libzed_os_wasi",
-]
-for s in stems:
-    p = os.path.join(stage_be, f"{s}.so")
-    open(p, "wb").write(f"ZABI1_{s}".encode("utf-8"))
-    os.chmod(p, 0o755)
+const env = { ...process.env, out: outDir, PWD: workRoot };
+delete env.BASH_ENV;
+execFileSync("bash", [installPath], { cwd: workRoot, env, stdio: "inherit" });
+execFileSync("bash", [checkPath], { cwd: workRoot, env, stdio: "inherit" });
 
-env = os.environ.copy()
-env["out"] = out_dir
-env["PWD"] = work_root
-env.pop("BASH_ENV", None)
-subprocess.run(["bash", install_path], cwd=work_root, env=env, check=True)
-subprocess.run(["bash", check_path], cwd=work_root, env=env, check=True)
+if (fs.existsSync(path.join(outDir, "bin/lib"))) throw new Error("forbidden bin/lib created");
+for (const rtRel of ["lib/zed/rt/libzed_rt_pure.a", "lib/zed/rt/zed_start.o"]) {
+  const rtPath = path.join(outDir, rtRel);
+  const st = fs.statSync(rtPath);
+  if (!st.isFile() || st.size === 0) throw new Error(`missing pure RT ${rtPath}`);
+}
+for (const s of stems) {
+  const installedBe = path.join(outDir, "lib/zed/backends", `${s}.so`);
+  const st = fs.statSync(installedBe);
+  if (st.size === 0 || (st.mode & 0o100) === 0) throw new Error(`bad backend ${installedBe}`);
+}
 
-assert not os.path.exists(os.path.join(out_dir, "bin/lib")), "forbidden bin/lib created"
-for rt_rel in ("lib/zed/rt/libzed_rt_pure.a", "lib/zed/rt/zed_start.o"):
-    rt_path = os.path.join(out_dir, rt_rel)
-    assert os.path.isfile(rt_path) and os.path.getsize(rt_path) > 0, f"missing pure RT {rt_path}"
-for s in stems:
-    installed_be = os.path.join(out_dir, "lib/zed/backends", f"{s}.so")
-    st = os.stat(installed_be)
-    assert st.st_size > 0 and (st.st_mode & stat.S_IXUSR), f"bad backend {installed_be}"
-
-# Negative check: removing 1 backend must make installCheckPhase fail
-os.remove(os.path.join(out_dir, "lib/zed/backends/libzed_os_wasi.so"))
-neg = subprocess.run(["bash", check_path], cwd=work_root, env=env, capture_output=True)
-if neg.returncode == 0:
-    print("installCheckPhase unexpectedly passed with missing backend", file=sys.stderr)
-    sys.exit(1)
-print("Simulated Nix installPhase + installCheckPhase (12/12 backends + negative missing check) passed")
-PYEOF
+fs.unlinkSync(path.join(outDir, "lib/zed/backends/libzed_os_wasi.so"));
+const neg = spawnSync("bash", [checkPath], { cwd: workRoot, env, encoding: "utf8" });
+if (neg.status === 0) {
+  console.error("installCheckPhase unexpectedly passed with missing backend");
+  process.exit(1);
+}
+console.log("Simulated Nix installPhase + installCheckPhase (12/12 backends + negative missing check) passed");
+NODEEOF
 then
   pass "P38.2: flake.nix installPhase & installCheckPhase evaluate and execute cleanly"
 else
