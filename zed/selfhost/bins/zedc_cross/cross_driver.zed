@@ -1,0 +1,312 @@
+//! Standalone dynamic-library `zedc-cross` live CLI driver (`zed/selfhost/bins/zedc_cross/cross_driver.zed`).
+//!
+//! Opens real `libzed_be_*` x `libzed_os_*` ZABI v1 dynlibs on disk via `zedc_full.cross_live_loader`, routes
+//! cross-compilation CLI flags through `zedc_full.cross_dynlib_dispatch` + `cross_cli_help`, compiles
+//! multi-ISA targets via `stage1_driver.compiler`, and delegates host subcommands via
+//! `bins.zedc_host.host_driver`.
+//!
+//! Strictly tree-shaken: ZERO imports of `multicall`, `repl_tty`, `repl_editor`, `zedi`, `zedsh`, or
+//! `full_pipeline`.
+
+import bins.zedc_host.host_driver.{run_host_only_cli};
+import bins.zedc_host.host_os_io.{host_os_write_bin_atomic};
+import bins.zedc_host.host_x64_backend.{validate_host_emit_output_path};
+import span.types.{span_int_to_dec};
+import stage1_driver.compiler.{compile_workspace_exe_target};
+import stage1_driver.fs_io.{load_workspace_from_disk};
+import stage1_driver.types.{compile_err_message};
+import zedc_full.cli_parse_flags.{expand_eq_tokens_core};
+import zedc_full.cross_cli_help.{cross_build_help_banner, cross_help_banner, extract_cross_part_emit_flags};
+import zedc_full.cross_dynlib_dispatch.{CrossBackendPlan, extract_backend_dir_flag, route_cross_cli};
+import zedc_full.cross_live_loader.{
+    close_live_target_session,
+    extract_check_target_flag,
+    open_live_target_session,
+    probe_all_live_backends,
+    render_live_backends_inventory,
+    resolve_live_exe_path,
+    resolve_live_search_dirs,
+};
+import zedc_full.host_only_dispatch.{HostProfile};
+import zedc_full.os_dynlib.{os_backend_dir_env};
+import zedc_full.target_types.{FullTarget, target_slug};
+
+local CM_ERR_CODE: int[0..=255] = 1;
+
+local CM_USAGE_CODE: int[0..=255] = 2;
+
+local has_help_flag(args: [Utf8String]) -> bool = loop i {
+    initial .hit = false;
+    initial .in_tail = false;
+    while i < args.len && !hit;
+    tok = args[i];
+    if i >= 2 && !in_tail {
+        if tok == "--" {
+            in_tail' = true;
+        } else if tok == "-h" || tok == "--help" {
+            hit' = true;
+        };
+    };
+}.hit;
+
+local strip_target_opt(args: [Utf8String]) -> [Utf8String] {
+    ex = expand_eq_tokens_core(args);
+    loop {
+        initial .i = 0;
+        initial .in_tail = false;
+        initial .out: [Utf8String] = [];
+        while i < ex.len;
+        tok = ex[i];
+        if in_tail {
+            out' = out.push(tok);
+            i' = i + 1;
+        } else if tok == "--" {
+            in_tail' = true;
+            out' = out.push(tok);
+            i' = i + 1;
+        } else if i >= 2 && tok == "--target" {
+            i' = if i + 1 < ex.len then i + 2 else i + 1;
+        } else if i >= 2 && (tok == "--standalone" || tok == "--wasi" || tok == "--emit-wat") {
+            i' = i + 1;
+        } else {
+            out' = out.push(tok);
+            i' = i + 1;
+        };
+    }.out
+}
+
+local parse_cross_io_paths(is_emit_obj: bool, args: [Utf8String]) -> (Utf8String, Utf8String) {
+    ex = expand_eq_tokens_core(args);
+    st = loop {
+        initial .i = 2;
+        initial .in_tail = false;
+        initial .out_p = "";
+        initial .pos: [Utf8String] = [];
+        while i < ex.len;
+        tok = ex[i];
+        if in_tail {
+            pos' = pos.push(tok);
+            i' = i + 1;
+        } else if tok == "--" {
+            in_tail' = true;
+            i' = i + 1;
+        } else if (tok == "-o"
+            || tok == "--output"
+            || tok == "--target"
+            || tok == "--opt"
+            || tok == "--opt-level"
+            || tok == "--jobs"
+            || tok == "--size-budget"
+            || tok == "--max-size-bytes"
+            || tok == "--rt-mode")
+            && i + 1 < ex.len {
+            if tok == "-o" || tok == "--output" {
+                out_p' = ex[i + 1];
+            };
+            i' = i + 2;
+        } else if tok.byte_len > 0 && (tok.byte_at(0) else #outOfBounds -> @sentinel 0) == 45 {
+            i' = i + 1;
+        } else {
+            pos' = pos.push(tok);
+            i' = i + 1;
+        };
+    };
+    in_p = if st.pos.len > 0 then st.pos[0] else "";
+    out_p = if st.out_p != "" { st.out_p } else if is_emit_obj && st.pos.len > 1 { st.pos[1] } else { "" };
+    (in_p, out_p)
+}
+
+local stage1_arch_code(target: FullTarget) -> int = match target {
+    #x64LinuxElf -> 0,
+    #arm64LinuxElf -> 1,
+    (#wasm32Wasi | #wasm32Standalone) -> 2,
+    #riscv64LinuxElf -> 3,
+    _ -> -1,
+};
+
+local run_cross_target_emit(target: FullTarget, eff_argv: [Utf8String], m: MainArgs) -> int {
+    cmd = if eff_argv.len > 1 then eff_argv[1] else "";
+    is_emit = cmd == "emit-obj";
+    (in_p, out_p0) = parse_cross_io_paths(is_emit, eff_argv);
+    arch = stage1_arch_code(target);
+    def_out = if arch == 2 then "a.wasm" else "a.o";
+    out_p = if out_p0 != "" then out_p0 else if is_emit then "" else def_out;
+    if in_p == "" || out_p == "" {
+        m.stderr <- if is_emit { "usage: zedc-cross emit-obj --target <slug> <in.zed> <out.o>\n" } else {
+            "usage: zedc-cross build --target <slug> <in.zed> [-o <out>]\n"
+        };
+        CM_USAGE_CODE
+    } else if arch < 0 {
+        m.stderr <- "error: target `"
+            ++ target_slug(target)
+            ++ "` requires external ZABI v1 plugin dispatch backend\n";
+        CM_ERR_CODE
+    } else {
+        match validate_host_emit_output_path(in_p, out_p) {
+            #err(em) -> {
+                m.stderr <- "error: " ++ em ++ "\n";
+                CM_ERR_CODE
+            },
+            #ok -> match load_workspace_from_disk(in_p) {
+                #ioErr(im) -> {
+                    m.stderr <- "error: " ++ im ++ "\n";
+                    CM_ERR_CODE
+                },
+                #err(d) -> {
+                    m.stderr <- compile_err_message(#err(d)) ++ "\n";
+                    CM_ERR_CODE
+                },
+                dw -> match compile_workspace_exe_target(dw.sources, dw.entry_name, arch) {
+                    #err(d) -> {
+                        m.stderr <- compile_err_message(#err(d)) ++ "\n";
+                        CM_ERR_CODE
+                    },
+                    bs -> match host_os_write_bin_atomic(out_p, bs) {
+                        #err(wm) -> {
+                            m.stderr <- "error: " ++ wm ++ "\n";
+                            CM_ERR_CODE
+                        },
+                        #ok -> {
+                            m.stdout <- "ok: emitted "
+                                ++ span_int_to_dec(bs.len)
+                                ++ " bytes to "
+                                ++ out_p
+                                ++ "\n";
+                            0
+                        },
+                    },
+                },
+            },
+        }
+    }
+}
+
+local run_with_live_target_session(
+    target: FullTarget,
+    host: HostProfile,
+    exe_path: Utf8String,
+    cli_be_dir: Utf8String,
+    env_be: Utf8String,
+    eff_argv: [Utf8String],
+    m: MainArgs,
+) -> int = match open_live_target_session(target, host, exe_path, cli_be_dir, env_be) {
+    #err(msg) -> {
+        m.stderr <- "error: " ++ msg ++ "\n";
+        CM_ERR_CODE
+    },
+    #ok(sess) -> {
+        cmd = if eff_argv.len > 1 then eff_argv[1] else "";
+        rc = if (cmd == "build" || cmd == "emit-obj") && !(target is #x64LinuxElf) {
+            run_cross_target_emit(target, eff_argv, m)
+        } else { run_host_only_cli(host, strip_target_opt(eff_argv), m) };
+        match close_live_target_session(sess) {
+            #ok -> rc,
+            #err(ce) -> if rc == 0 {
+                m.stderr <- "error: " ++ ce ++ "\n";
+                CM_ERR_CODE
+            } else { rc },
+        }
+    },
+};
+
+local dispatch_cross_route(
+    host: HostProfile,
+    exe_path: Utf8String,
+    cli_be_dir: Utf8String,
+    env_be: Utf8String,
+    argv0: Utf8String,
+    cleaned: [Utf8String],
+    m: MainArgs,
+) -> int {
+    route_argv = if cli_be_dir != "" {
+        [argv0, "--backend-dir", cli_be_dir]
+            ++ loop k {
+                initial .tail: [Utf8String] = [];
+                while k + 1 < cleaned.len;
+                tail' = tail.push(cleaned[k + 1]);
+            }.tail
+    } else { cleaned };
+    match route_cross_cli(host, exe_path, env_be, route_argv) {
+        #crossPrintOk(out) -> {
+            if out != "" {
+                m.stdout <- out;
+            };
+            0
+        },
+        #crossReject(code, err) -> {
+            if err != "" {
+                m.stderr <- err;
+            };
+            code
+        },
+        #crossDelegateBoot(eff_argv, mb_plan) -> match mb_plan {
+            #none -> match extract_check_target_flag(eff_argv) {
+                #none -> run_host_only_cli(host, eff_argv, m),
+                #err(msg) -> {
+                    m.stderr <- msg ++ "\n";
+                    CM_USAGE_CODE
+                },
+                #ok(ext) -> run_with_live_target_session(
+                    ext.target,
+                    host,
+                    exe_path,
+                    cli_be_dir,
+                    env_be,
+                    ext.stripped_argv,
+                    m,
+                ),
+            },
+            (plan is CrossBackendPlan) -> run_with_live_target_session(
+                plan.target,
+                host,
+                exe_path,
+                cli_be_dir,
+                env_be,
+                eff_argv,
+                m,
+            ),
+        },
+    }
+}
+
+/// Runs the standalone dynamic-library `zedc-cross` live entrypoint for host profile [host].
+run_zedc_cross_live_for_profile(host: HostProfile, m: MainArgs) -> int {
+    argv0 = if m.args.len > 0 then m.args[0] else "";
+    exe_path = resolve_live_exe_path(argv0);
+    env_be = os_backend_dir_env();
+    (cli_be_dir, be_cleaned, be_err) = extract_backend_dir_flag(m.args);
+    if be_err != "" {
+        m.stderr <- be_err ++ "\n";
+        CM_USAGE_CODE
+    } else {
+        extra = extract_cross_part_emit_flags(be_cleaned);
+        if extra.err != "" {
+            m.stderr <- extra.err ++ "\n";
+            CM_USAGE_CODE
+        } else {
+            cleaned = extra.cleaned_argv;
+            cmd = if cleaned.len > 1 then cleaned[1] else "";
+            flag = if cleaned.len > 2 then cleaned[2] else "";
+            if cmd == "" {
+                m.stderr <- cross_help_banner(host);
+                CM_USAGE_CODE
+            } else if cmd == "-h" || cmd == "--help" || cmd == "help" {
+                m.stdout <- cross_help_banner(host);
+                0
+            } else if (cmd == "build" || cmd == "emit-obj") && has_help_flag(cleaned) {
+                m.stdout <- cross_build_help_banner(host);
+                0
+            } else if cmd == "--list-backends" || cmd == "list-backends" {
+                if cleaned.len <= 3 && (flag == "" || flag == "--json") {
+                    dirs = resolve_live_search_dirs(cli_be_dir, env_be, exe_path);
+                    inv = probe_all_live_backends(host, dirs);
+                    m.stdout <- render_live_backends_inventory(inv, flag == "--json");
+                    0
+                } else {
+                    m.stderr <- "usage: zedc-cross --list-backends [--json]\n";
+                    CM_USAGE_CODE
+                }
+            } else { dispatch_cross_route(host, exe_path, cli_be_dir, env_be, argv0, cleaned, m) }
+        }
+    }
+}

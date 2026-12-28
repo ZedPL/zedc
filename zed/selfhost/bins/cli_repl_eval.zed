@@ -1,0 +1,405 @@
+//! Pure-Zed (`PortCaps = []`) unified REPL session frontend, lossless literal serializer, and AST evaluator
+//! facade for standalone `zedi` and `zedsh` (`zed/selfhost/bins/cli_repl_eval.zed`).
+//!
+//! Backed strictly by `syntax.parser` (`#dotAssign`) and `bins.cli_ast_eval` (ZERO `stage1_driver`, ZERO
+//! `os_dynlib`, ZERO FFI; passes both `stage2_latest` and strict `s1_v25`).
+
+PortCaps = [];
+
+import bins.cli_ast_eval.{cli_module_has_main, cli_strip_trailing_semi, eval_cli_module_main_val};
+import bins.cli_ast_val.{CliVal, cli_val_ty, render_cli_val};
+import bins.cli_eval_common.{render_bins_eval_out};
+import diag.text_util.{str_trim};
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+import span.source_file.{utf8_byte_slice};
+import span.types.{file_id_new};
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr_span};
+import syntax.ast.ids.{DeclId};
+import syntax.format.text_util.{str_starts_with, str_strip_prefix};
+import syntax.parser.{parse_expr_with_mode, parse_module_with_mode};
+import zedc.core.text.{str_contains, str_join};
+import zedc_full.repl_key_decode.{desugar_reduce_for_eval};
+
+local REPL_LIT_MAX_DEPTH = 24;
+
+local RL_NUL = 0;
+
+local RL_TAB = 9;
+
+local RL_LF = 10;
+
+local RL_CR = 13;
+
+local RL_CTRL_MAX = 31;
+
+local RL_QUOTE = 34;
+
+local RL_DOLLAR = 36;
+
+local RL_SEMI = 59;
+
+local RL_BSLASH = 92;
+
+local RL_HEX_RADIX = 16;
+
+/// Classification of one balanced REPL input chunk (`#chunkBind`, `#chunkDecls`, or `#chunkExpr`).
+type ReplChunkKind = #chunkBind(Utf8String, Utf8String, Utf8String)
+    | #chunkDecls([(Utf8String, Utf8String)])
+    | #chunkExpr;
+
+/// Pure REPL session bindings and execution mode carried across submissions.
+struct ReplLiveState { defs_map: Map(Utf8String, Utf8String), def_order: [Utf8String], interp: bool }
+
+/// Unified pure REPL evaluation report holding typed [value] and execution [engine].
+struct CliEvalReport { value: CliVal, engine: Utf8String }
+
+/// Creates a fresh empty [ReplLiveState].
+repl_live_state_new(init_interp: bool) -> ReplLiveState = ReplLiveState(
+    defs_map: Map(),
+    def_order: [],
+    interp: init_interp,
+);
+
+local rl_slice(s: Utf8String, lo: int, hi: int) -> Utf8String = if hi <= lo { "" } else {
+    utf8_byte_slice(s, lo, hi) else #none -> @sentinel ""
+};
+
+local rl_hex_digit(d: int) -> Utf8String = if d >= 0 && d < 10 { from_codepoint(48 + d) } else if d >= 10
+    && d < 16 { from_codepoint(87 + d) } else { "0" };
+
+/// Escapes [txt] as a lossless Zed string literal (`\"`, `\\`, `\$`, `\n`, `\r`, `\t`, `\0`, `\u{XX}`).
+local zed_quote_str(txt: Utf8String) -> Utf8String {
+    n = txt.byte_len;
+    st = loop i {
+        initial .parts: [Utf8String] = ["\""];
+        initial .seg = 0;
+        while i < n;
+        b = txt.byte_at(i) else #outOfBounds -> @sentinel 0;
+        if b == RL_QUOTE || b == RL_BSLASH || b == RL_DOLLAR || b <= RL_CTRL_MAX {
+            if i > seg {
+                parts*.push(rl_slice(txt, seg, i));
+            };
+            esc = if b == RL_QUOTE { "\\\"" } else if b == RL_BSLASH { "\\\\" } else if b == RL_DOLLAR {
+                "\\$"
+            } else if b == RL_LF { "\\n" } else if b == RL_CR { "\\r" } else if b == RL_TAB {
+                "\\t"
+            } else if b == RL_NUL { "\\0" } else {
+                "\\u{" ++ rl_hex_digit(b div RL_HEX_RADIX) ++ rl_hex_digit(b mod RL_HEX_RADIX) ++ "}"
+            };
+            parts*.push(esc);
+            seg' = i + 1;
+        };
+    };
+    p1 = if n > st.seg then st.parts.push(rl_slice(txt, st.seg, n)) else st.parts;
+    str_join(p1.push("\""), "")
+}
+
+local cli_vals_to_lit_list(xs: [CliVal], d: int) -> #ok([Utf8String]) | #none {
+    st = loop i {
+        initial .parts: [Utf8String] = [];
+        initial .ok = true;
+        while i < xs.len && ok;
+        sub = cli_val_to_lit_d(xs[i], d);
+        if sub == "" {
+            ok' = false;
+        } else {
+            parts*.push(sub);
+        };
+    };
+    if st.ok then #ok(st.parts) else #none
+}
+
+local cli_rec_to_lit(fs: [(Utf8String, CliVal)], d: int) -> Utf8String = if fs.len == 0 { "" } else {
+    st = loop i {
+        initial .ps: [Utf8String] = [];
+        initial .ok = true;
+        while i < fs.len && ok;
+        (k, v) = fs[i];
+        sub = cli_val_to_lit_d(v, d);
+        if sub == "" {
+            ok' = false;
+        } else {
+            ps*.push(k ++ ": " ++ sub);
+        };
+    };
+    if st.ok then "{ " ++ str_join(st.ps, ", ") ++ " }" else ""
+};
+
+local cli_val_to_lit_d(val: CliVal, d: int) -> Utf8String = if d <= 0 { "" } else {
+    match val {
+        #vInt(_) -> render_cli_val(val),
+        #vBool(b) -> if b then "true" else "false",
+        #vStr(txt) -> zed_quote_str(txt),
+        #vAtom(a) -> "#" ++ a,
+        #vUnit -> "()",
+        #vF64(x) -> if x != x || x * 0.0 != 0.0 { "" } else {
+            s = "${x}";
+            if str_contains(s, ".") || str_contains(s, "e") || str_contains(s, "E") then s else s ++ ".0"
+        },
+        #vRat(r) -> {
+            s = "${r}";
+            ps = s.split("/");
+            if ps.len == 2 then "(" ++ ps[0] ++ "r / " ++ ps[1] ++ "r)" else s ++ "r"
+        },
+        #vArr(xs) -> match cli_vals_to_lit_list(xs, d - 1) {
+            #none -> "",
+            #ok(ps) -> "[" ++ str_join(ps, ", ") ++ "]",
+        },
+        #vTuple(xs) -> if xs.len == 0 { "()" } else if xs.len == 1 { "" } else {
+            match cli_vals_to_lit_list(xs, d - 1) { #none -> "", #ok(ps) -> "(" ++ str_join(ps, ", ") ++ ")" }
+        },
+        #vRec(fs) -> cli_rec_to_lit(fs, d - 1),
+        _ -> "",
+    }
+};
+
+/// Formats [val] as a verified lossless Zed literal expression when safely rebindable, or `""` otherwise.
+repl_safe_rebind_literal(val: CliVal) -> Utf8String {
+    rt = cli_val_to_lit_d(val, REPL_LIT_MAX_DEPTH);
+    if rt == "" { "" } else {
+        (_, _, _, rerrs) = parse_expr_with_mode(file_id_new(0), rt, interner_new(), #dotAssign);
+        if rerrs.len == 0 then rt else ""
+    }
+}
+
+/// Promotes a trailing-semicolon top-level REPL expression into a tail expression via `syntax.parser`.
+unwrap_repl_expr_source(raw: Utf8String) -> Utf8String = cli_strip_trailing_semi(raw);
+
+local unwrap_decl_id(a: AstArena, raw_id: DeclId) -> DeclId = loop {
+    initial .cur = raw_id;
+    initial .done = false;
+    while !done;
+    match arena_decl(a, cur) {
+        #annotated(da) -> {
+            cur' = da.decl;
+        },
+        _ -> {
+            done' = true;
+        },
+    };
+}.cur;
+
+/// Renders all committed declarations of [lst] in deterministic insertion order.
+render_live_defs(lst: ReplLiveState) -> Utf8String {
+    parts = loop i {
+        initial .acc: [Utf8String] = [];
+        while i < lst.def_order.len;
+        v = lst.defs_map.get(lst.def_order[i]) else #notFound -> @sentinel "";
+        if v != "" {
+            acc*.push(v);
+        };
+    }.acc;
+    str_join(parts, "\n")
+}
+
+/// Upserts declaration [decl_src] under [name] in [lst], preserving insertion order on updates.
+upsert_live_def(lst: ReplLiveState, name: Utf8String, decl_src: Utf8String) -> ReplLiveState {
+    ord = if lst.defs_map.contains(name) then lst.def_order else lst.def_order.push(name);
+    lst with { defs_map = lst.defs_map.set(name, decl_src), def_order = ord }
+}
+
+local extract_decl_key(a: AstArena, it: StringInterner, src: Utf8String, inn: DeclId) -> (
+    Utf8String,
+    Utf8String,
+) = match arena_decl(a, inn) {
+    #function(f) -> (interner_resolve_or_empty(it, f.name), ""),
+    #method(dm) -> (
+        "@method:"
+            ++ interner_resolve_or_empty(it, dm.receiver)
+            ++ "."
+            ++ interner_resolve_or_empty(it, dm.name),
+        "",
+    ),
+    #struct(s) -> (interner_resolve_or_empty(it, s.name), ""),
+    #typeAlias(t) -> (interner_resolve_or_empty(it, t.name), ""),
+    #bind(b) -> if b.targets.len == 1 {
+        match b.targets[0] {
+            #name(sym) -> (
+                interner_resolve_or_empty(it, sym),
+                match arena_expr_span(a, b.value) {
+                    #none -> "",
+                    esp -> rl_slice(src, esp.start.raw, esp.end.raw),
+                },
+            ),
+            _ -> ("", ""),
+        }
+    } else { ("", "") },
+    _ -> ("", ""),
+};
+
+local classify_repl_chunk(ln: Utf8String) -> ReplChunkKind {
+    src0 = ln ++ "\n";
+    (it0, p0) = parse_module_with_mode(file_id_new(0), src0, interner_new(), #dotAssign);
+    last_b = if ln.byte_len > 0 then (ln.byte_at(ln.byte_len - 1) else #outOfBounds -> @sentinel 0) else 0;
+    (src, it, parsed) = if p0.errors.len == 0 && p0.top_decls.len > 0 { (src0, it0, p0) } else if last_b
+        != RL_SEMI {
+        (_, _, _, e_errs) = parse_expr_with_mode(file_id_new(0), ln, interner_new(), #dotAssign);
+        if e_errs.len == 0 { (src0, it0, p0) } else {
+            s1 = ln ++ ";\n";
+            (it1, p1) = parse_module_with_mode(file_id_new(0), s1, interner_new(), #dotAssign);
+            (s1, it1, p1)
+        }
+    } else { (src0, it0, p0) };
+    if parsed.errors.len > 0 || parsed.top_decls.len == 0 { #chunkExpr } else {
+        st = loop i {
+            initial .items: [(Utf8String, Utf8String)] = [];
+            initial .bind_init = "";
+            initial .ok = true;
+            while i < parsed.top_decls.len && ok;
+            rid = parsed.top_decls[i];
+            inn = unwrap_decl_id(parsed.arena, rid);
+            (nm, bi) = extract_decl_key(parsed.arena, it, src, inn);
+            match arena_decl_span(parsed.arena, rid) {
+                #none -> {
+                    ok' = false;
+                },
+                sp -> if nm == "" {
+                    ok' = false;
+                } else {
+                    items*.push((nm, str_trim(rl_slice(src, sp.start.raw, sp.end.raw))));
+                    if parsed.top_decls.len == 1 {
+                        bind_init' = bi;
+                    };
+                },
+            };
+        };
+        if !st.ok || st.items.len == 0 { #chunkExpr } else if st.items.len == 1 && st.bind_init != "" {
+            (bn, bd) = st.items[0];
+            #chunkBind(bn, bd, st.bind_init)
+        } else { #chunkDecls(st.items) }
+    }
+}
+
+/// Evaluates a single-file Zed module source [src] containing `main()` and returns its typed [CliVal].
+eval_single_source_main(src: Utf8String) -> #ok(CliVal) | #err(Utf8String) = eval_cli_module_main_val(
+    src,
+    [],
+);
+
+/// Evaluates one REPL snippet through `syntax.parser` + `bins.cli_ast_eval`, promoting trailing `;`.
+eval_repl_unified(raw_code: Utf8String, defs_src: Utf8String, _allow_pipes: bool) -> #ok(CliEvalReport)
+    | #err(Utf8String) {
+    trimmed = str_trim(desugar_reduce_for_eval(raw_code));
+    if trimmed == "" { #ok(CliEvalReport(value: #vUnit, engine: "interp")) } else {
+        src = if defs_src == "" && cli_module_has_main(trimmed) { trimmed } else {
+            defs_src ++ "\nmain() {\n" ++ unwrap_repl_expr_source(trimmed) ++ "\n}\n"
+        };
+        match eval_cli_module_main_val(src, []) {
+            #err(m) -> #err(m),
+            #ok(v) -> #ok(CliEvalReport(value: v, engine: "interp")),
+        }
+    }
+}
+
+local step_repl_bind(
+    tool: Utf8String,
+    is_zedsh: bool,
+    json: bool,
+    lst: ReplLiveState,
+    nm: Utf8String,
+    decl_src: Utf8String,
+    init_expr: Utf8String,
+) -> (ReplLiveState, Utf8String, Utf8String, bool) {
+    defs_src = render_live_defs(lst);
+    if !lst.defs_map.contains(nm) {
+        cand = upsert_live_def(lst, nm, decl_src);
+        match eval_repl_unified(nm, render_live_defs(cand), false) {
+            #err(m) -> (lst, "", "Error: " ++ m ++ "\n", false),
+            #ok(rep) -> (cand, render_bins_eval_out(tool, render_cli_val(rep.value), json), "", false),
+        }
+    } else {
+        match eval_repl_unified(init_expr, defs_src, is_zedsh) {
+            #err(m) -> (lst, "", "Error: " ++ m ++ "\n", false),
+            #ok(rep) -> {
+                lit = repl_safe_rebind_literal(rep.value);
+                store_decl = if lit != "" then nm ++ " = " ++ lit ++ ";" else decl_src;
+                cand = upsert_live_def(lst, nm, store_decl);
+                match eval_repl_unified(nm, render_live_defs(cand), false) {
+                    #err(m) -> (lst, "", "Error: " ++ m ++ "\n", false),
+                    #ok(rep2) -> (
+                        cand,
+                        render_bins_eval_out(tool, render_cli_val(rep2.value), json),
+                        "",
+                        false,
+                    ),
+                }
+            },
+        }
+    }
+}
+
+local step_repl_decls(lst: ReplLiveState, items: [(Utf8String, Utf8String)]) -> (
+    ReplLiveState,
+    Utf8String,
+    Utf8String,
+    bool,
+) {
+    cand = loop i {
+        initial .cur = lst;
+        while i < items.len;
+        (nm, dsrc) = items[i];
+        cur' = upsert_live_def(cur, nm, dsrc);
+    }.cur;
+    match eval_repl_unified("0", render_live_defs(cand), false) {
+        #err(m) -> (lst, "", "Error: " ++ m ++ "\n", false),
+        #ok(_) -> (cand, "", "", false),
+    }
+}
+
+/// Evaluates one balanced REPL chunk against [lst] supporting bindings, declarations, rebinding, rollback,
+/// and `:help` / `:type` / `:defs` / `:vars` / `:mode` / `:interp` / `:jit` / `:reset` / `:quit`.
+step_repl_live_chunk(
+    tool: Utf8String,
+    is_zedsh: bool,
+    json: bool,
+    lst: ReplLiveState,
+    raw_chunk: Utf8String,
+) -> (ReplLiveState, Utf8String, Utf8String, bool) {
+    ln = str_trim(raw_chunk);
+    if ln == "" { (lst, "", "", false) } else if ln == ":quit" || ln == ":q" {
+        (lst, "", "", true)
+    } else if ln == ":help" {
+        (lst, "commands: :help :type <expr> :defs :vars :mode <auto|interp|jit> :reset :quit\n", "", false)
+    } else if ln == ":reset" { (repl_live_state_new(lst.interp), "reset ok\n", "", false) } else if ln
+        == ":mode" { (lst, if lst.interp then "mode=interp\n" else "mode=auto\n", "", false) } else if ln
+        == ":mode interp"
+        || ln == ":interp" { (lst with { interp = true }, "mode=interp\n", "", false) } else if ln
+        == ":mode jit"
+        || ln == ":jit"
+        || ln == ":mode auto" {
+        (
+            lst with { interp = false },
+            if ln == ":mode jit" || ln == ":jit" then "mode=jit\n" else "mode=auto\n",
+            "",
+            false,
+        )
+    } else if ln == ":defs" || ln == ":vars" {
+        joined = render_live_defs(lst);
+        (lst, if joined == "" then "" else joined ++ "\n", "", false)
+    } else if str_starts_with(ln, ":type ") {
+        rest = str_strip_prefix(ln, ":type ") else #none -> @sentinel "";
+        match eval_repl_unified(rest, render_live_defs(lst), is_zedsh) {
+            #err(m) -> (lst, "", "Error: " ++ m ++ "\n", false),
+            #ok(rep) -> (lst, render_bins_eval_out(tool, cli_val_ty(rep.value), json), "", false),
+        }
+    } else if str_starts_with(ln, ":") {
+        (lst, "", "Error: unknown REPL command " ++ ln ++ "\n", false)
+    } else {
+        match classify_repl_chunk(ln) {
+            #chunkBind(nm, decl_src, init_expr) -> step_repl_bind(
+                tool,
+                is_zedsh,
+                json,
+                lst,
+                nm,
+                decl_src,
+                init_expr,
+            ),
+            #chunkDecls(items) -> step_repl_decls(lst, items),
+            #chunkExpr -> match eval_repl_unified(ln, render_live_defs(lst), is_zedsh) {
+                #err(m) -> (lst, "", "Error: " ++ m ++ "\n", false),
+                #ok(rep) -> (lst, render_bins_eval_out(tool, render_cli_val(rep.value), json), "", false),
+            },
+        }
+    }
+}
