@@ -1,0 +1,462 @@
+//! Red-Then-Green native audit test suite for Windows x86-64 COFF64 SEH `.pdata` / `.xdata` `UNWIND_INFO`
+//! encoding across zero, small, medium, and large stack frames, `__chkstk` / `___chkstk_ms` stack probes,
+//! `xmm6..xmm15` `movaps` saves (near & far), and fail-closed negative controls (`PortCaps = []`).
+
+PortCaps = [];
+
+import abi.seh_cfi.{UWOP, emit_win64_seh, verify_seh_unwind};
+import abi.spec.{TARGET_ID, abi_spec_for_target};
+import abi.util.{read_u32_le};
+import bytes_util.{EXT_OP, append_ints, fill_ints, gi};
+import coff64.{COFF, coff64_emit_object_checked};
+import coff64_pdata.{
+    COFF_SEH,
+    CoffFnUnwind,
+    coff64_analyze_fn_prologue,
+    coff64_build_seh_from_code,
+    coff64_build_seh_tables,
+};
+import elf64.{Elf64Input};
+import encode.{encode_inst};
+import inst.{OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan, TY};
+import isa_tiers.{TIER_BASELINE_MASK};
+import win64_abi_lower.{
+    WIN64_CALLEE_SAVED_GPRS,
+    WIN64_CALLEE_SAVED_XMMS,
+    win64_compile_fn,
+    win64_emit_epilogue,
+    win64_emit_prologue,
+    win64_plan_frame,
+};
+
+local u8_at(bs: [int[0..=255]], off: int) -> int = bs[off] else #outOfBounds -> @sentinel 0;
+
+local u16_le(bs: [int[0..=255]], off: int) -> int = u8_at(bs, off) + u8_at(bs, off + 1) * 256;
+
+local u32_le(bs: [int[0..=255]], off: int) -> int = u16_le(bs, off) + u16_le(bs, off + 2) * 65536;
+
+local i16_le(xs: [int], off: int) -> int = gi(xs, off, 0) + gi(xs, off + 1, 0) * 256;
+
+local i32_le(xs: [int], off: int) -> int = i16_le(xs, off) + i16_le(xs, off + 2) * 65536;
+
+local ints_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = gi(a, i, -1) == gi(b, i, -2);
+    }.ok;
+
+local enc_seq(ins: [X64Inst]) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < ins.len;
+    b = encode_inst(ins[i]) else #invalidInst -> @sentinel [];
+    out' = append_ints(out, b);
+}.out;
+
+local ascii_eq(bs: [int[0..=255]], off: int, lit: Utf8String) -> bool = off >= 0
+    && off + lit.byte_len <= bs.len
+    && loop k {
+        initial .ok = true;
+        while k < lit.byte_len && ok;
+        ok' = u8_at(bs, off + k) == lit.byte_at(k);
+    }.ok;
+
+local has_ascii(bs: [int[0..=255]], needle: Utf8String) -> bool = needle.byte_len > 0
+    && loop i {
+        initial .hit = false;
+        while i + needle.byte_len <= bs.len && !hit;
+        if ascii_eq(bs, i, needle) {
+            hit' = true;
+        };
+    }.hit;
+
+local mk_ir1(rows: [(int, int, int, int, int, int)], call_args: [int]) -> IrFunc {
+    n = rows.len;
+    IrFunc(
+        cryptosafe: false,
+        host_features: TIER_BASELINE_MASK,
+        num_blocks: 1,
+        block_start: [0],
+        block_len: [n],
+        ops: for k in 0..<n { match rows[k] { (o, _, _, _, _, _) -> o } },
+        types: for k in 0..<n { match rows[k] { (_, t, _, _, _, _) -> t } },
+        a0: for k in 0..<n { match rows[k] { (_, _, x, _, _, _) -> x } },
+        a1: for k in 0..<n { match rows[k] { (_, _, _, x, _, _) -> x } },
+        a2: for k in 0..<n { match rows[k] { (_, _, _, _, x, _) -> x } },
+        imm: for k in 0..<n { match rows[k] { (_, _, _, _, _, m) -> m } },
+        secret: fill_ints(n, 0),
+        call_args:,
+        phi_dsts: [],
+        phi_srcs: [],
+    )
+}
+
+local mk_dummy_fn() -> IrFunc = mk_ir1(
+    [(IR[#const_i64], TY[#i64], 0, 0, 0, 0), (IR[#ret], TY[#i64], 0, 0, 0, 0)],
+    [],
+);
+
+local mk_single_fn_inp(
+    name: Utf8String,
+    code: [int],
+    r_offs: [int],
+    r_kinds: [int],
+    r_syms: [int],
+    r_adds: [int],
+) -> Elf64Input = Elf64Input(
+    code:,
+    rodata: [],
+    fn_offs: [0],
+    fn_lens: [code.len],
+    fn_names: [name],
+    ext_names: [],
+    ro_sym_names: [],
+    ro_sym_offs: [],
+    ro_sym_lens: [],
+    reloc_offs: r_offs,
+    reloc_kinds: r_kinds,
+    reloc_syms: r_syms,
+    reloc_addends: r_adds,
+);
+
+local synth_win64_code(cg: [int], cx: [int], extra: int, mingw: bool) -> ([int], int, CoffFnUnwind) {
+    fp = win64_plan_frame(cg, cx, 0, false, 0, false, extra, mingw);
+    ra = RegAllocPlan(
+        vreg_reg: [-1, -1],
+        vreg_spill: [-1, -1],
+        callee_regs: fp.callee_gprs,
+        callee_count: fp.callee_gprs.len,
+        spill_slots: 0,
+        max_out_stack: 0,
+        sub_rsp: fp.sub_rsp,
+    );
+    (pbuf, chk, unw) = win64_emit_prologue(mk_dummy_fn(), ra, fp);
+    full = win64_emit_epilogue(pbuf, fp);
+    (full, chk, unw with { fn_len = full.len })
+}
+
+/// Checks full parity between `coff64_analyze_fn_prologue`, `emit_win64_seh`, `verify_seh_unwind`, and
+/// `coff64_build_seh_from_code` for one function.
+local check_fn_xdata_parity(code: [int], want_alloc: int, want_pushes: int, want_xmms: int) -> (bool, [int]) {
+    u = coff64_analyze_fn_prologue(code, 0, code.len);
+    s0 = emit_win64_seh(
+        0,
+        code.len,
+        0,
+        u.prolog_bytes,
+        u.alloc_bytes,
+        u.push_regs,
+        u.push_offs,
+        u.alloc_off,
+        u.xmm_regs,
+        u.xmm_stack_offs,
+        u.xmm_prolog_offs,
+    );
+    ok = match abi_spec_for_target(TARGET_ID[#x86_64Windows]) {
+        #invalidTarget -> false,
+        wspec -> match coff64_build_seh_from_code(code, [0], [code.len]) {
+            #sehError -> false,
+            tb -> u.alloc_bytes == want_alloc
+                && u.push_regs.len == want_pushes
+                && u.xmm_regs.len == want_xmms
+                && verify_seh_unwind(wspec, s0, code.len)
+                && ints_eq(s0.xdata, tb.xdata)
+                && bitAnd(tb.xdata.len, 3) == 0,
+        },
+    };
+    (ok, s0.xdata)
+}
+
+/// Test 1: Zero-frame leaf, push-only leaf, and `UWOP_ALLOC_SMALL` (`8`, `40`, `128` byte boundaries).
+local test_zero_and_small_frames() -> int {
+    bare = enc_seq([inst_zero(OP[#ret])]);
+    (ok_bare, xd_bare) = check_fn_xdata_parity(bare, 0, 0, 0);
+    (push_only, chk_po, _) = synth_win64_code([], [], 0, false);
+    (ok_po, xd_po) = check_fn_xdata_parity(push_only, 0, 1, 0);
+    po_bytes = ints_eq(xd_po, [1, 4, 1, 0, 1, 0x50, 0, 0]);
+    (sm8, chk8, _) = synth_win64_code([REG[#rbx]], [], 0, false);
+    (ok8, xd8) = check_fn_xdata_parity(sm8, 8, 2, 0);
+    sm40 = enc_seq(
+        [
+            mk_inst(OP[#push_r], 0, REG[#rbp], 0, 0, 0, 0, 0),
+            inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]),
+            mk_inst(OP[#push_r], 0, REG[#rbx], 0, 0, 0, 0, 0),
+            mk_inst(OP[#push_r], 0, REG[#r12], 0, 0, 0, 0, 0),
+            inst_ri(OP[#sub_ri], REG[#rsp], 40),
+            inst_ri(OP[#add_ri], REG[#rsp], 40),
+            mk_inst(OP[#pop_r], REG[#r12], 0, 0, 0, 0, 0, 0),
+            mk_inst(OP[#pop_r], REG[#rbx], 0, 0, 0, 0, 0, 0),
+            mk_inst(OP[#pop_r], REG[#rbp], 0, 0, 0, 0, 0, 0),
+            inst_zero(OP[#ret]),
+        ],
+    );
+    (ok40, xd40) = check_fn_xdata_parity(sm40, 40, 3, 0);
+    (sm128, chk128, _) = synth_win64_code([], [], 128, false);
+    (ok128, xd128) = check_fn_xdata_parity(sm128, 128, 1, 0);
+    if !ok_bare || !ints_eq(xd_bare, [1, 0, 0, 0]) { 101 } else if !ok_po || chk_po >= 0 || !po_bytes {
+        102
+    } else if !ok8 || chk8 >= 0 || gi(xd8, 5, 0) != 0x02 { 103 } else if !ok40
+        || gi(xd40, 5, 0) != 0x42
+        || gi(xd40, 7, 0) != 0xC0
+        || gi(xd40, 9, 0) != 0x30
+        || gi(xd40, 11, 0) != 0x50 { 104 } else if !ok128 || chk128 >= 0 || gi(xd128, 5, 0) != 0xF2 {
+        105
+    } else { 0 }
+}
+
+/// Test 2: Medium frames (`136`, `256` with XMM saves, and `4088` just below `__chkstk` threshold).
+local test_medium_frames_alloc_large_16bit() -> int {
+    (med136, chk136, _) = synth_win64_code([REG[#rbx]], [], 128, false);
+    (ok136, xd136) = check_fn_xdata_parity(med136, 136, 2, 0);
+    (med256, chk256, _) = synth_win64_code([REG[#rbx], REG[#rdi]], [6, 7, 15], 208, false);
+    (ok256, xd256) = check_fn_xdata_parity(med256, 256, 3, 3);
+    (med4088, chk4088, _) = synth_win64_code([REG[#rbx]], [], 4080, false);
+    (ok4088, xd4088) = check_fn_xdata_parity(med4088, 4088, 2, 0);
+    if !ok136 || chk136 >= 0 || gi(xd136, 5, 0) != UWOP[#allocLarge] || i16_le(xd136, 6) != 17 {
+        201
+    } else if !ok256
+        || chk256 >= 0
+        || gi(xd256, 5, 0) != bitOr(shl(15, 4), UWOP[#saveXmm128])
+        || i16_le(xd256, 6) != 2
+        || gi(xd256, 9, 0) != bitOr(shl(7, 4), UWOP[#saveXmm128])
+        || i16_le(xd256, 10) != 1
+        || gi(xd256, 13, 0) != bitOr(shl(6, 4), UWOP[#saveXmm128])
+        || i16_le(xd256, 14) != 0
+        || gi(xd256, 17, 0) != UWOP[#allocLarge]
+        || i16_le(xd256, 18) != 32 { 202 } else if !ok4088
+        || chk4088 >= 0
+        || gi(xd4088, 5, 0) != UWOP[#allocLarge]
+        || i16_le(xd4088, 6) != 511 { 203 } else { 0 }
+}
+
+/// Test 3a: `__chkstk` probes at `4096`, `524280` (16-bit max), `524288` & `1048576` (32-bit `ALLOC_LARGE`).
+local test_chkstk_and_large_frames() -> int {
+    (lg4096, chk4096, unw4096) = synth_win64_code([], [], 4096, false);
+    (ok4096, xd4096) = check_fn_xdata_parity(lg4096, 4096, 1, 0);
+    (lg512m8, chk512m8, _) = synth_win64_code([REG[#rbx]], [], 524272, true);
+    (ok512m8, xd512m8) = check_fn_xdata_parity(lg512m8, 524280, 2, 0);
+    (lg512k, chk512k, _) = synth_win64_code([], [], 524288, false);
+    (ok512k, xd512k) = check_fn_xdata_parity(lg512k, 524288, 1, 0);
+    lg1m = enc_seq(
+        [
+            mk_inst(OP[#push_r], 0, REG[#rbp], 0, 0, 0, 0, 0),
+            inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]),
+            inst_ri(OP[#mov_ri32], REG[#rax], 1048576),
+            mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0),
+            inst_rr(OP[#sub_rr], REG[#rsp], REG[#rax]),
+            inst_ri(OP[#add_ri], REG[#rsp], 1048576),
+            mk_inst(OP[#pop_r], REG[#rbp], 0, 0, 0, 0, 0, 0),
+            inst_zero(OP[#ret]),
+        ],
+    );
+    (ok1m, xd1m) = check_fn_xdata_parity(lg1m, 1048576, 1, 0);
+    if !ok4096
+        || chk4096 <= 0
+        || unw4096.alloc_off != 17
+        || gi(xd4096, 5, 0) != UWOP[#allocLarge]
+        || i16_le(xd4096, 6) != 512 { 301 } else if !ok512m8
+        || chk512m8 <= 0
+        || gi(xd512m8, 5, 0) != UWOP[#allocLarge]
+        || i16_le(xd512m8, 6) != 65535 { 302 } else if !ok512k
+        || chk512k <= 0
+        || gi(xd512k, 2, 0) != 4
+        || gi(xd512k, 5, 0) != 17
+        || i32_le(xd512k, 6) != 524288 { 303 } else if !ok1m
+        || gi(xd1m, 5, 0) != 17
+        || i32_le(xd1m, 6) != 1048576 { 304 } else { 0 }
+}
+
+/// Test 3b: Full COFF64 `.obj` emission with MSVC `__chkstk` vs MinGW `___chkstk_ms` probe symbols.
+local test_chkstk_coff64_symbols() -> int {
+    fn_big = mk_dummy_fn();
+    obj_ok = match (
+        win64_compile_fn(fn_big, 1, [], 4096, false),
+        win64_compile_fn(fn_big, 1, [], 4096, true),
+    ) {
+        ((u_m, _), (u_g, _)) -> {
+            inp_m = mk_single_fn_inp(
+                "big_msvc",
+                u_m.code,
+                u_m.reloc_offs,
+                u_m.reloc_kinds,
+                u_m.reloc_syms,
+                u_m.reloc_addends,
+            );
+            inp_g = mk_single_fn_inp(
+                "big_mingw",
+                u_g.code,
+                u_g.reloc_offs,
+                u_g.reloc_kinds,
+                u_g.reloc_syms,
+                u_g.reloc_addends,
+            );
+            m_ok = match coff64_emit_object_checked(inp_m) {
+                #coffError -> false,
+                bs -> u16_le(bs, 0) == COFF[#machine_amd64]
+                    && has_ascii(bs, "__chkstk")
+                    && !has_ascii(bs, "___chkstk_ms")
+                    && u32_le(bs, 116) == COFF_SEH[#pdata_entry_bytes]
+                    && u16_le(bs, 132) == 3,
+            };
+            g_ok = match coff64_emit_object_checked(inp_g) {
+                #coffError -> false,
+                bs -> u16_le(bs, 0) == COFF[#machine_amd64]
+                    && has_ascii(bs, "___chkstk_ms")
+                    && u32_le(bs, 116) == COFF_SEH[#pdata_entry_bytes]
+                    && u16_le(bs, 132) == 3,
+            };
+            m_ok && g_ok
+        },
+        _ -> false,
+    };
+    if obj_ok { 0 } else { 305 }
+}
+
+/// Test 4: All 7 Win64 non-volatile GPRs + all 10 `xmm6..xmm15` + `UWOP_SAVE_XMM128_FAR` (`disp >= 1048576`).
+local test_all_callees_and_xmm128_far() -> int {
+    (full_all, chk_all, _) = synth_win64_code(WIN64_CALLEE_SAVED_GPRS, WIN64_CALLEE_SAVED_XMMS, 8192, false);
+    (ok_all, xd_all) = check_fn_xdata_parity(full_all, 8360, 8, 10);
+    all_hdr = gi(xd_all, 0, 0) == 1 && gi(xd_all, 2, 0) == 30 && xd_all.len == 64;
+    far_code = enc_seq(
+        [
+            mk_inst(OP[#push_r], 0, REG[#rbp], 0, 0, 0, 0, 0),
+            inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]),
+            inst_ri(OP[#mov_eax_imm32], REG[#rax], 2097152),
+            mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0),
+            inst_rr(OP[#sub_rr], REG[#rsp], REG[#rax]),
+            inst_mem(EXT_OP[#movaps_store], REG[#rsp], 6, 1048560),
+            inst_mem(EXT_OP[#movaps_store], REG[#rsp], 15, 1048576),
+            inst_ri(OP[#add_ri], REG[#rsp], 2097152),
+            mk_inst(OP[#pop_r], REG[#rbp], 0, 0, 0, 0, 0, 0),
+            inst_zero(OP[#ret]),
+        ],
+    );
+    (ok_far, xd_far) = check_fn_xdata_parity(far_code, 2097152, 1, 2);
+    far_ok = gi(xd_far, 2, 0) == 9
+        && xd_far.len == 24
+        && gi(xd_far, 5, 0) == bitOr(shl(15, 4), UWOP[#saveXmm128Far])
+        && i32_le(xd_far, 6) == 1048576
+        && gi(xd_far, 11, 0) == bitOr(shl(6, 4), UWOP[#saveXmm128])
+        && i16_le(xd_far, 12) == 65535
+        && gi(xd_far, 15, 0) == 17
+        && i32_le(xd_far, 16) == 2097152
+        && gi(xd_far, 21, 0) == 0x50;
+    if !ok_all || chk_all <= 0 || !all_hdr { 401 } else if !ok_far || !far_ok { 402 } else { 0 }
+}
+
+/// Test 5a: Multi-function `.pdata` RVA sorting, `.xdata` chaining, and COFF64 `.obj` SEH sections.
+local test_pdata_sorting_and_coff64() -> int {
+    (c0, _, _) = synth_win64_code([], [], 32, false);
+    (c1, _, _) = synth_win64_code([REG[#rbx]], [6], 256, false);
+    (c2, _, _) = synth_win64_code([REG[#rbx], REG[#r12]], [6, 7], 4096, true);
+    code_all = append_ints(append_ints(c0, c1), c2);
+    (o0, o1, o2) = (0, c0.len, c0.len + c1.len);
+    (_, x0) = check_fn_xdata_parity(c0, 32, 1, 0);
+    (_, x1) = check_fn_xdata_parity(c1, 256, 2, 1);
+    (_, x2) = check_fn_xdata_parity(c2, 4128, 3, 2);
+    sort_ok = match coff64_build_seh_from_code(code_all, [o2, o0, o1], [c2.len, c0.len, c1.len]) {
+        #sehError -> false,
+        tb -> tb.entry_count == 3
+            && tb.pdata.len == 36
+            && read_u32_le(tb.pdata, 0) == o0
+            && read_u32_le(tb.pdata, 4) == o0 + c0.len
+            && read_u32_le(tb.pdata, 8) == 0
+            && read_u32_le(tb.pdata, 12) == o1
+            && read_u32_le(tb.pdata, 16) == o1 + c1.len
+            && read_u32_le(tb.pdata, 20) == x0.len
+            && read_u32_le(tb.pdata, 24) == o2
+            && read_u32_le(tb.pdata, 28) == o2 + c2.len
+            && read_u32_le(tb.pdata, 32) == x0.len + x1.len
+            && tb.xdata.len == x0.len + x1.len + x2.len
+            && tb.pdata_reloc_offs.len == 9
+            && gi(tb.pdata_reloc_syms, 0, -1) == 0
+            && gi(tb.pdata_reloc_syms, 2, -1) == 6
+            && gi(tb.pdata_reloc_syms, 8, -1) == 6,
+    };
+    inp_multi = Elf64Input(
+        code: code_all,
+        rodata: [],
+        fn_offs: [o0, o1, o2],
+        fn_lens: [c0.len, c1.len, c2.len],
+        fn_names: ["fn_small", "fn_med", "fn_large"],
+        ext_names: [],
+        ro_sym_names: [],
+        ro_sym_offs: [],
+        ro_sym_lens: [],
+        reloc_offs: [],
+        reloc_kinds: [],
+        reloc_syms: [],
+        reloc_addends: [],
+    );
+    multi_ok = match coff64_emit_object_checked(inp_multi) {
+        #coffError -> false,
+        bm -> u16_le(bm, 0) == COFF[#machine_amd64]
+            && u16_le(bm, 2) == 4
+            && u32_le(bm, 116) == 36
+            && u16_le(bm, 132) == 9
+            && u32_le(bm, 156) == x0.len + x1.len + x2.len
+            && u8_at(bm, u32_le(bm, 160)) == 1,
+    };
+    if !sort_ok { 501 } else if !multi_ok { 502 } else { 0 }
+}
+
+/// Test 5b: Fail-closed negative controls on malformed unwind metadata and corrupted `.xdata`.
+local test_seh_negative_controls() -> int {
+    (c0, _, _) = synth_win64_code([], [], 32, false);
+    bad_align = CoffFnUnwind(
+        fn_off: 0,
+        fn_len: 16,
+        prolog_bytes: 8,
+        alloc_bytes: 4,
+        alloc_off: 8,
+        push_regs: [],
+        push_offs: [],
+        xmm_regs: [],
+        xmm_stack_offs: [],
+        xmm_prolog_offs: [],
+    );
+    bad_pro = bad_align with { alloc_bytes = 16, prolog_bytes = 256, fn_len = 300 };
+    bad_len = bad_align with { alloc_bytes = 16, prolog_bytes = 20, fn_len = 16 };
+    bad_arr = bad_align with { alloc_bytes = 16, push_regs = [REG[#rbp]], push_offs = [] };
+    neg_ok = coff64_build_seh_tables([bad_align]) is #sehError
+        && coff64_build_seh_tables([bad_pro]) is #sehError
+        && coff64_build_seh_tables([bad_len]) is #sehError
+        && coff64_build_seh_tables([bad_arr]) is #sehError
+        && coff64_build_seh_from_code(c0, [0, 1], [c0.len]) is #sehError
+        && match abi_spec_for_target(TARGET_ID[#x86_64Windows]) {
+            #invalidTarget -> false,
+            wspec -> {
+                s_good = emit_win64_seh(0, 16, 0, 8, 32, [REG[#rbp]], [1], 8, [], [], []);
+                s_bad_ver = s_good with { xdata = [2, 8, 2, 0, 8, 0x32, 1, 0x50] };
+                s_bad_ord = s_good with { xdata = [1, 8, 2, 0, 1, 0x50, 8, 0x32] };
+                s_bad_pad = s_good with { xdata = [1, 8, 2, 0, 8, 0x32] };
+                verify_seh_unwind(wspec, s_good, 16)
+                    && !verify_seh_unwind(wspec, s_bad_ver, 16)
+                    && !verify_seh_unwind(wspec, s_bad_ord, 16)
+                    && !verify_seh_unwind(wspec, s_bad_pad, 16)
+            },
+        };
+    if neg_ok { 0 } else { 503 }
+}
+
+/// Runs all Windows x86-64 COFF64 SEH `.pdata`/`.xdata` `UNWIND_INFO` audit tests (`0` = all pass).
+main() -> int {
+    r1 = test_zero_and_small_frames();
+    if r1 != 0 { r1 } else {
+        r2 = test_medium_frames_alloc_large_16bit();
+        if r2 != 0 { r2 } else {
+            r3 = test_chkstk_and_large_frames();
+            if r3 != 0 { r3 } else {
+                r3b = test_chkstk_coff64_symbols();
+                if r3b != 0 { r3b } else {
+                    r4 = test_all_callees_and_xmm128_far();
+                    if r4 != 0 { r4 } else {
+                        r5 = test_pdata_sorting_and_coff64();
+                        if r5 != 0 { r5 } else { test_seh_negative_controls() }
+                    }
+                }
+            }
+        }
+    }
+}
