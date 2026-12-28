@@ -1,0 +1,401 @@
+//! Strict standalone Red-Then-Green regression suite for `#1 P0 agy63h` (`hurwitz_ad_shootout`
+//! `invalid Low-ZIR for quantize_f64`, `PortCaps = []`, lean direct imports, zero RC leaks under
+//! `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`):
+//! 1. `lower_clever_helpers.bi_val_avail_at`: cross-segment `is_bi_rc_guard` and non-overflowing checked-int
+//!    ops in an earlier BigInt segment MUST reject availability at a later `pos` outside that segment
+//!    (`pos_sid == -1` or `pos_sid != sof[k]`), while preserving same-segment availability and rejecting
+//!    same-segment overflowing ops; all test IR functions pass `ir_validate`.
+//! 2. `lower_rat_f64.i64_bits_to_f64` / `q_to_f64` and `lower_ad_sym_alg` (`sym_lift_num_lit`,
+//!    `sym_const_f64_ast_impl`): exact IEEE-754 binary64 reconstruction across +/-0, subnormals, normals,
+//!    +/-Inf, NaN, and unsigned 64-bit inputs with zero BigInt allocation on signed `i64` bit patterns, plus
+//!    in-process Hurwitz symbolic differentiation (`sym_diff_node_fast` + `emit_sym_f64` -> `ir_validate`).
+//! 3. Runtime `quantize_f64` (`trunc(...) else #notFinite -> @sentinel 0`) across finite, tie, `+/-Inf`,
+//!    `NaN`, and BigInt `+/-1e30` inputs, plus BigInt-active cross-segment `lea_sib` / ModRM arithmetic.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{REG};
+import intern.interner.{interner_intern, interner_new};
+import ir.{IR, IrFunc, RegAllocPlan, TY};
+import ir_validate.{ir_build_block_map, ir_validate};
+import isa_tiers.{TIER_V3_PLUS_MASK};
+import lower_abi.{find_bi_segs, is_bi_ovf_op, is_bi_rc_guard};
+import lower_bigint.{BI_RELOC};
+import lower_clever_helpers.{BiAnaCtx, bi_val_avail_at, x64_build_bi_ng_uses};
+import opt_shrinkwrap_cmov.{x64_sw_cmov_analyze_ra};
+import stage1_driver.ir_build.{irb_emit, irb_emit_ret_checked, irb_finish, irb_new};
+import stage1_driver.lower_ad_sym_alg.{sym_const_f64_ast_impl, sym_lift_num_lit};
+import stage1_driver.lower_ad_sym_core.{SymAst, sa_add, sa_mul, sa_push, sa_sub};
+import stage1_driver.lower_ad_sym_emit.{emit_sym_f64};
+import stage1_driver.lower_ad_sym_memo.{sym_diff_node_fast};
+import stage1_driver.lower_frames.{Emit, ext_pool_new};
+import stage1_driver.lower_rat_f64.{f64_to_i64_bits, i64_bits_to_f64, q_to_f64};
+import superopt_peephole_core.{analyze_x64_superopt_core};
+import syntax.ast.{arena_new};
+import syntax.ast.expr.{Expr, ExprUnary};
+
+local type Str = Utf8String;
+
+local I64_MAX = 9223372036854775807;
+
+local QUANT_SCALE = 1000000.0;
+
+local HALF = 0.5;
+
+local ZERO = 0.0;
+
+local id_f(x: f64) -> f64 = x;
+
+local id_i(x: int) -> int = x;
+
+local mk_ir(ops: [int], a0: [int], a1: [int], a2: [int], imm: [int], ca: [int]) -> IrFunc = IrFunc(
+    cryptosafe: false,
+    host_features: TIER_V3_PLUS_MASK,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [ops.len],
+    ops:,
+    types: fill_ints(ops.len, TY[#i64]),
+    a0:,
+    a1:,
+    a2:,
+    imm:,
+    secret: fill_ints(ops.len, 0),
+    call_args: ca,
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+local mk_ra(vreg_reg: [int]) -> RegAllocPlan = RegAllocPlan(
+    vreg_reg:,
+    vreg_spill: fill_ints(vreg_reg.len, -1),
+    callee_regs: [],
+    callee_count: 0,
+    spill_slots: 0,
+    max_out_stack: 4,
+    sub_rsp: 32,
+);
+
+/// Builds a [BiAnaCtx] for [fn] and [ra], optionally overriding `sof[override_pos] = override_sid`.
+local build_bi_ctx(fn: IrFunc, ra: RegAllocPlan, override_pos: int, override_sid: int) -> BiAnaCtx
+    | #bad = match ir_build_block_map(fn) {
+    #invalidIr -> #bad,
+    vb -> {
+        ana = analyze_x64_superopt_core(fn, vb);
+        cp = x64_sw_cmov_analyze_ra(fn, vb, ra, true);
+        (sof0, segs) = find_bi_segs(fn, cp);
+        sof = if override_pos >= 0 then si(sof0, override_pos, override_sid) else sof0;
+        ng = x64_build_bi_ng_uses(fn, cp, sof);
+        ovf = for i in 0..<fn.ops.len {
+            if gi(sof, i, -1) >= 0 && is_bi_ovf_op(fn, ana, cp, i) then 1 else 0
+        };
+        BiAnaCtx(fn:, ra:, ana:, cp:, ng:, ovf:, sof:, segs:)
+    },
+};
+
+/// 1a. Cross-segment `bi_val_avail_at` negative controls (RC guard & non-ovf checked op, outside or seg1).
+local test_bi_val_avail_cross_seg_neg() -> int {
+    (r8, r9, r10, r11) = (REG[#r8], REG[#r9], REG[#r10], REG[#r11]);
+    (rc_g, chk) = (BI_RELOC[#ir_int_rc_guard], BI_RELOC[#ir_int_checked]);
+    p = IR[#param];
+    c = IR[#const_i64];
+    (op_and, op_add, op_call, op_ret) = (IR[#and], IR[#add], IR[#call], IR[#ret]);
+    fn_rc = mk_ir(
+        [p, p, c, c, op_and, op_add, op_call, op_call, op_add, op_ret],
+        [0, 0, 0, 0, 0, 4, 0, 0, 5, 8],
+        [0, 0, 0, 0, 2, 3, 0, 0, 3, 0],
+        [0, 0, 0, 0, 0, 0, 1, 1, 0, 0],
+        [0, 1, 7, 192, 0, 0, rc_g, rc_g, 0, 0],
+        [1],
+    );
+    fn_chk = mk_ir(
+        [p, p, c, c, op_and, op_add, op_and, op_and, op_add, op_ret],
+        [0, 0, 0, 0, 0, 4, 1, 6, 5, 8],
+        [0, 0, 0, 0, 2, 3, 2, 2, 7, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 1, 7, 192, 0, 0, chk, chk, 0, 0],
+        [],
+    );
+    ra_a = mk_ra([r9, r10, -1, -1, r8, r11, -1, -1, r11, -1]);
+    ra_b = mk_ra([r9, r10, -1, -1, r8, r11, r9, r9, r11, -1]);
+    hsk = fill_ints(10, 0);
+    if !(ir_validate(fn_rc) is [int]) || !(ir_validate(fn_chk) is [int]) {
+        return 10;
+    };
+    ok_a = match build_bi_ctx(fn_rc, ra_a, -1, -1) {
+        #bad -> false,
+        cx -> cx.segs.len == 1
+            && gi(cx.sof, 6, -1) == 0
+            && gi(cx.sof, 8, -1) == -1
+            && gi(cx.ana.live_end, 4, -1) == 5
+            && is_bi_rc_guard(cx.fn, cx.cp, 6)
+            && !bi_val_avail_at(cx, hsk, 4, 8, -1, -1, -1),
+    };
+    ok_b = match build_bi_ctx(fn_chk, ra_b, -1, -1) {
+        #bad -> false,
+        cx -> cx.segs.len == 1
+            && gi(cx.sof, 6, -1) == 0
+            && gi(cx.sof, 8, -1) == -1
+            && !is_bi_ovf_op(cx.fn, cx.ana, cx.cp, 6)
+            && !is_bi_ovf_op(cx.fn, cx.ana, cx.cp, 7)
+            && !bi_val_avail_at(cx, hsk, 4, 8, -1, -1, -1),
+    };
+    ok_c1 = match build_bi_ctx(fn_rc, ra_a, 8, 1) {
+        #bad -> false,
+        cx -> gi(cx.sof, 6, -1) == 0 && gi(cx.sof, 8, -1) == 1 && !bi_val_avail_at(cx, hsk, 4, 8, -1, -1, -1),
+    };
+    ok_c2 = match build_bi_ctx(fn_chk, ra_b, 8, 1) {
+        #bad -> false,
+        cx -> gi(cx.sof, 6, -1) == 0 && gi(cx.sof, 8, -1) == 1 && !bi_val_avail_at(cx, hsk, 4, 8, -1, -1, -1),
+    };
+    if !ok_a { 11 } else if !ok_b { 12 } else if !ok_c1 || !ok_c2 { 13 } else { 0 }
+}
+
+/// 1b. Same-segment `bi_val_avail_at` positive control (non-ovf) & overflowing op negative control.
+local test_bi_val_avail_same_seg() -> int {
+    (r8, r9, r10, r11) = (REG[#r8], REG[#r9], REG[#r10], REG[#r11]);
+    (rc_g, chk) = (BI_RELOC[#ir_int_rc_guard], BI_RELOC[#ir_int_checked]);
+    p = IR[#param];
+    c = IR[#const_i64];
+    (op_and, op_add, op_call, op_ret) = (IR[#and], IR[#add], IR[#call], IR[#ret]);
+    fn_same = mk_ir(
+        [p, p, c, c, op_and, op_add, op_call, op_and, op_add, op_call, op_ret],
+        [0, 0, 0, 0, 0, 4, 0, 1, 5, 0, 8],
+        [0, 0, 0, 0, 2, 3, 0, 2, 7, 0, 0],
+        [0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0],
+        [0, 1, 7, 192, 0, 0, rc_g, chk, 0, rc_g, 0],
+        [1],
+    );
+    fn_ovf = mk_ir(
+        [p, p, c, c, op_and, op_add, op_call, op_add, op_add, op_call, op_ret],
+        [0, 0, 0, 0, 0, 4, 0, 1, 5, 0, 8],
+        [0, 0, 0, 0, 2, 3, 0, 3, 7, 0, 0],
+        [0, 0, 0, 0, 0, 0, 1, 0, 0, 1, 0],
+        [0, 1, 7, 192, 0, 0, rc_g, chk, 0, rc_g, 0],
+        [1],
+    );
+    ra11 = mk_ra([r9, r10, -1, -1, r8, r11, -1, r9, r11, -1, -1]);
+    hsk11 = fill_ints(11, 0);
+    if !(ir_validate(fn_same) is [int]) || !(ir_validate(fn_ovf) is [int]) {
+        return 14;
+    };
+    ok_d = match build_bi_ctx(fn_same, ra11, -1, -1) {
+        #bad -> false,
+        cx -> cx.segs.len == 1
+            && gi(cx.sof, 6, -1) == 0
+            && gi(cx.sof, 7, -1) == 0
+            && gi(cx.sof, 8, -1) == 0
+            && gi(cx.sof, 9, -1) == 0
+            && !is_bi_ovf_op(cx.fn, cx.ana, cx.cp, 7)
+            && bi_val_avail_at(cx, hsk11, 4, 8, -1, -1, -1),
+    };
+    ok_e = match build_bi_ctx(fn_ovf, ra11, -1, -1) {
+        #bad -> false,
+        cx -> cx.segs.len == 1
+            && gi(cx.sof, 7, -1) == 0
+            && gi(cx.sof, 8, -1) == 0
+            && is_bi_ovf_op(cx.fn, cx.ana, cx.cp, 7)
+            && !bi_val_avail_at(cx, hsk11, 4, 8, -1, -1, -1),
+    };
+    if !ok_d { 15 } else if !ok_e { 16 } else { 0 }
+}
+
+/// 2a. Exact `i64_bits_to_f64` and `q_to_f64` roundtrip across every IEEE-754 binary64 class.
+local test_zero_bigint_f64_bits() -> int {
+    i64_min = 0 - I64_MAX - 1;
+    cases = [
+        0,
+        i64_min,
+        1,
+        i64_min + 1,
+        3,
+        4503599627370495,
+        i64_min + 4503599627370495,
+        4503599627370496,
+        i64_min + 4503599627370496,
+        f64_to_i64_bits(0.5),
+        f64_to_i64_bits(-0.5),
+        f64_to_i64_bits(1.0),
+        f64_to_i64_bits(-1.0),
+        f64_to_i64_bits(1000000.0),
+        f64_to_i64_bits(-1.25),
+        f64_to_i64_bits(3.141592653589793),
+        9218868437227405311,
+        i64_min + 9218868437227405311,
+        9218868437227405312,
+        -4503599627370496,
+    ];
+    rt_ok = loop k {
+        initial .good = true;
+        while k < cases.len && good;
+        b = cases[k];
+        if f64_to_i64_bits(i64_bits_to_f64(b)) != b {
+            good' = false;
+        };
+    }.good;
+    nz = i64_bits_to_f64(i64_min);
+    nan_v = i64_bits_to_f64(9221120237041090560);
+    u64_neg1 = shl(id_i(1), 63) + 4607182418800017408;
+    p100 = shl(id_i(1), 100);
+    if !rt_ok || !(nz == 0.0 && 1.0 / nz < 0.0) || !(nan_v != nan_v) || i64_bits_to_f64(u64_neg1) != -1.0 {
+        20
+    } else if q_to_f64(-1, 2) != -0.5
+        || q_to_f64(1, 3) != 1.0 / 3.0
+        || q_to_f64(0 - p100 * 3, p100 * 4) != -0.75 { 21 } else { 0 }
+}
+
+/// 2b. Direct `lower_ad_sym_alg` checks (`sym_lift_num_lit` and `sym_const_f64_ast_impl`).
+local test_ad_sym_alg_float_lift() -> int {
+    lits: [(Str, f64)] = [
+        ("0.5", 0.5),
+        ("10.0", 10.0),
+        ("0.25", 0.25),
+        ("1000000.0", 1000000.0),
+        ("1e-308", 1e-308),
+        ("1e308", 1e308),
+    ];
+    lift_ok = loop k {
+        initial .good = true;
+        while k < lits.len && good;
+        (raw, want) = lits[k];
+        (it1, sym) = interner_intern(interner_new(), raw);
+        sa0 = SymAst(nodes: []);
+        e_pos: Expr = #float(sym);
+        e_neg: Expr = #unary(ExprUnary(op: #neg, operand: 0));
+        ar = arena_new() with { exprs = [e_pos, e_neg] };
+        l_ok = match sym_lift_num_lit(it1, sa0, e_pos) {
+            (sa1, nid) -> match sa1.nodes[nid] else #outOfBounds -> @sentinel #sRat(0, 1) {
+                #sF64(fv) -> f64_to_i64_bits(fv) == f64_to_i64_bits(want),
+                _ -> false,
+            },
+            _ -> false,
+        };
+        (p_ok, pv) = sym_const_f64_ast_impl(ar, it1, 0);
+        (n_ok, nv) = sym_const_f64_ast_impl(ar, it1, 1);
+        if !l_ok
+            || !p_ok
+            || !n_ok
+            || f64_to_i64_bits(pv) != f64_to_i64_bits(want)
+            || f64_to_i64_bits(nv) != f64_to_i64_bits(0.0 - want) {
+            good' = false;
+        };
+    }.good;
+    if !lift_ok { 22 } else { 0 }
+}
+
+/// 2c. In-process symbolic AD differentiation (`sym_diff_node_fast` + `emit_sym_f64`) on Hurwitz potential.
+local test_ad_sym_hurwitz_ir() -> int {
+    (s0, c_half) = sa_push(SymAst(nodes: []), #sF64(0.5));
+    (s1, c10) = sa_push(s0, #sF64(10.0));
+    (s2, c_neg1) = sa_push(s1, #sF64(-1.0));
+    (s3, vw) = sa_push(s2, #sVar("w"));
+    (s4, vx) = sa_push(s3, #sVar("x"));
+    (s5, ww) = sa_mul(s4, vw, vw);
+    (s6, xx) = sa_mul(s5, vx, vx);
+    (s7, d0) = sa_add(s6, ww, xx);
+    (s8, d) = sa_add(s7, d0, c_neg1);
+    (s9, d2) = sa_mul(s8, d, d);
+    (s10, r1) = sa_sub(s9, vx, ww);
+    (s11, r12) = sa_mul(s10, r1, r1);
+    (s12, t1) = sa_mul(s11, c_half, d2);
+    (s13, t2) = sa_mul(s12, c10, r12);
+    (s14, pot) = sa_add(s13, t1, t2);
+    ok = match sym_diff_node_fast(s14, pot, "w") {
+        #err(_) -> false,
+        (sd, dw) -> {
+            (b1, pw) = irb_emit(irb_new(false), IR[#param], TY[#f64], 0, 0, 0, 0, 0);
+            (b2, px) = irb_emit(b1, IR[#param], TY[#f64], 0, 0, 0, 1, 0);
+            vm: Map(Str, int) = Map().set("w", pw).set("x", px);
+            match emit_sym_f64(0, Emit(b: b2, exts: ext_pool_new()), sd, dw, vm) {
+                #err(_) -> false,
+                (em, rv) -> {
+                    irf = irb_finish(irb_emit_ret_checked(em.b, rv, []));
+                    i64_min = 0 - I64_MAX - 1;
+                    ir_validate(irf) is [int]
+                        && loop i {
+                            initial .good = true;
+                            while i < irf.ops.len && good;
+                            if gi(irf.ops, i, -1) == IR[#const_f64] {
+                                im = gi(irf.imm, i, 0);
+                                if im < i64_min || im > I64_MAX {
+                                    good' = false;
+                                };
+                            };
+                        }.good
+                },
+            }
+        },
+    };
+    if !ok { 23 } else { 0 }
+}
+
+/// Exact `hurwitz_ad_shootout/zed/util.zed` `quantize_f64` (`trunc(...) else #notFinite -> @sentinel 0`).
+local quantize_f64(v: f64) -> int {
+    scaled = v * QUANT_SCALE;
+    if scaled >= ZERO { trunc(scaled + HALF) else #notFinite -> @sentinel 0 } else {
+        trunc(scaled - HALF) else #notFinite -> @sentinel 0
+    }
+}
+
+/// Runtime BigInt-active cross-segment ModRM / `lea_sib` helper (`boom` / `test_lea_sib_bi4` repro).
+local calc_modrm_lea(reg: int, rm: int) -> int {
+    a = bitAnd(reg, 7);
+    b = a * 8;
+    c = bitAnd(rm, 7);
+    s = b + c;
+    bitXor(s + 192, s)
+}
+
+/// 3. Runtime `quantize_f64` (finite, ties, `+/-Inf`, `NaN`, BigInt `+/-1e30`) & BigInt-active `lea_sib`.
+local test_runtime_quantize_and_bigint_lea() -> int {
+    z = id_f(0.0);
+    p_inf = id_f(1.0) / z;
+    n_inf = id_f(-1.0) / z;
+    nan_v = z / z;
+    q_ok = quantize_f64(id_f(1.25)) == 1250000
+        && quantize_f64(id_f(-1.25)) == -1250000
+        && quantize_f64(id_f(0.0)) == 0
+        && quantize_f64(id_f(-0.0)) == 0
+        && quantize_f64(id_f(0.0000005)) == 1
+        && quantize_f64(id_f(-0.0000005)) == -1
+        && quantize_f64(id_f(0.000000499)) == 0
+        && quantize_f64(id_f(-0.000000499)) == 0
+        && quantize_f64(p_inf) == 0
+        && quantize_f64(n_inf) == 0
+        && quantize_f64(nan_v) == 0
+        && quantize_f64(id_f(1e30)) > 0
+        && quantize_f64(id_f(-1e30)) < 0;
+    if !q_ok {
+        return 30;
+    };
+    bi = shl(id_i(1), 64);
+    r1 = calc_modrm_lea(id_i(4), id_i(5));
+    r2 = calc_modrm_lea(bi + 4, bi + 5);
+    want = bitXor(229, 37);
+    if r1 != want || r2 != want { 32 } else { 0 }
+}
+
+main() -> int {
+    r1 = test_bi_val_avail_cross_seg_neg();
+    if r1 != 0 {
+        return r1;
+    };
+    r2 = test_bi_val_avail_same_seg();
+    if r2 != 0 {
+        return r2;
+    };
+    r3 = test_zero_bigint_f64_bits();
+    if r3 != 0 {
+        return r3;
+    };
+    r4 = test_ad_sym_alg_float_lift();
+    if r4 != 0 {
+        return r4;
+    };
+    r5 = test_ad_sym_hurwitz_ir();
+    if r5 != 0 {
+        return r5;
+    };
+    test_runtime_quantize_and_bigint_lea()
+}
