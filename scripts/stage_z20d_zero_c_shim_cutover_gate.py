@@ -839,7 +839,7 @@ def parse_export_c_fn_map(zed_src: str) -> dict[str, str]:
 
 
 Z20D_TOP_DECL_RE = re.compile(
-    r"^\s*(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|=|:)",
+    r"^(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:\(|=|:)",
     re.MULTILINE,
 )
 
