@@ -313,8 +313,16 @@ assert.strictEqual(mcpLines.remainder, '{"partial":');
   });
   assert.strictEqual(diagMap.get("file:///a.zed").length, 1);
 
-  // 10. Verify Marketplace metadata (v0.9.0, zedpl, clean branding & package terminology) & TextMate grammar rules.
-  assert.strictEqual(pkg.version, "0.9.0");
+  // 10. Verify Marketplace metadata (synchronized with version_info.zed, zedpl, clean branding) & TextMate grammar rules.
+  const repoRoot = path.resolve(extRoot, "../../..");
+  const verInfoSrc = fs.readFileSync(path.join(repoRoot, "zed/selfhost/zedc/version_info.zed"), "utf8");
+  const verMatch = verInfoSrc.match(/ZED_TOOL_VERSION\s*:\s*Utf8String\s*=\s*"([^"]+)"/);
+  assert.ok(verMatch, "Could not find ZED_TOOL_VERSION in zed/selfhost/zedc/version_info.zed");
+  const expectedVer = verMatch[1];
+  const tmPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "editors/textmate/package.json"), "utf8"));
+  assert.strictEqual(pkg.version, expectedVer, "VS Code extension version must match ZED_TOOL_VERSION");
+  assert.strictEqual(tmPkg.version, expectedVer, "editors/textmate version must match ZED_TOOL_VERSION");
+  assert.notStrictEqual(pkg.version, "0.1.0", "extension version must never regress to 0.1.0");
   assert.strictEqual(pkg.publisher, "zedpl");
   assert.strictEqual(pkg.name, "zed-language-server");
   assert.strictEqual(pkg.repository.url, "https://github.com/ZedPL/zedc.git");
@@ -339,6 +347,7 @@ assert.strictEqual(mcpLines.remainder, '{"partial":');
   const firstLineRe = new RegExp(pkg.contributes.languages[0].firstLine);
   for (const shebang of [
     "#!/usr/bin/env zedc",
+    "#!/usr/bin/env zedc-cross",
     "#!/usr/bin/env zedi",
     "#!/usr/bin/env zedsh",
     "#!/usr/bin/env zed",

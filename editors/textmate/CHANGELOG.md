@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.9.0
+
+- Synchronized `editors/textmate/package.json` version with `zed/selfhost/zedc/version_info.zed` (`ZED_TOOL_VERSION`), added `zedc-cross` to metadata, keywords, and `#!` `firstLine` shebang detection alongside `zedc`, `zedi`, and `zedsh`.
+- Expanded `zed.tmLanguage.json` syntax highlighting for `@dense`, `@unboxed`, explicit dotted loop state (`.acc` / `.acc'`), `><` reductions, and Hurwitz algebra types (`Complex` / `Quat` / `Oct` and `complex` / `quat` / `oct`), synced byte-identically with `zed/tooling/vscode_ext/`.
+
 ## 0.0.1
 
 - Aligned `editors/textmate/package.json` to `0.0.1` under publisher `zedpl` with `https://zedpl.org/` homepage, `https://github.com/ZedPL/zedc` repository/issues URLs, `npm test` script, and `firstLine` shebang detection for `zedc`, `zedi`, and `zedsh`.

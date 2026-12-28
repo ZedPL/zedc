@@ -716,7 +716,7 @@ def build_unified_archives(
                 f"z20b_{u}.o",
                 repo_root / f"zed/prelude/rt_exports_s1_gap/{u}.zed",
                 False,
-                (),
+                (("s1_box_pair_taglist", "s1_z20b_box_pair_taglist"),) if u == "s1_gap_misc" else (),
                 (),
             )
             for u in GAP_RUNTIME_UNITS

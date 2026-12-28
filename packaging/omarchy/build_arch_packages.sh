@@ -77,6 +77,7 @@ esac
 [ -f "$LICENSE_PATH" ] || die "LICENSE file not found: ${LICENSE_PATH}"
 
 mkdir -p "${OUT_DIR}/x86_64" "${OUT_DIR}/aarch64"
+OUT_ABS="$(cd "$OUT_DIR" && pwd)"
 
 if [ "$MODE" = "docker" ]; then
   case "$ARCH_IMAGE_REF" in
@@ -92,7 +93,6 @@ if [ "$MODE" = "docker" ]; then
   fi
 
   BUNDLE_ABS="$(cd "$BUNDLE_DIR" && pwd)"
-  OUT_ABS="$(cd "$OUT_DIR" && pwd)"
   LICENSE_ABS="$(cd "$(dirname "$LICENSE_PATH")" && pwd)/$(basename "$LICENSE_PATH")"
 
   docker run --rm \
@@ -105,7 +105,7 @@ if [ "$MODE" = "docker" ]; then
     -v "${OUT_ABS}:/work/out" \
     "$ARCH_IMAGE_REF" bash -euo pipefail -c '
       printf '\''Server = https://archive.archlinux.org/repos/%s/$repo/os/$arch\n'\'' "$2" > /etc/pacman.d/mirrorlist
-      pacman -Syu --noconfirm --needed zstd pacman-contrib
+      pacman -Syu --noconfirm --needed zstd libarchive pacman-contrib
       exec bash /work/build_arch_packages.sh \
         --mode local \
         --require-repo-add \
@@ -119,6 +119,16 @@ if [ "$MODE" = "docker" ]; then
 fi
 
 [ "$MODE" = "local" ] || die "invalid --mode: ${MODE} (expected docker or local)"
+
+command -v zstd >/dev/null 2>&1 || die "zstd not found on PATH"
+if [ "$REQUIRE_REPO_ADD" -eq 1 ]; then
+  command -v bsdtar >/dev/null 2>&1 || die "bsdtar (libarchive) not found on PATH (--require-repo-add set)"
+  command -v repo-add >/dev/null 2>&1 || die "repo-add not found on PATH (--require-repo-add set)"
+fi
+
+# Arch Linux forbids '-' inside pkgver (before '-pkgrel'). Standard X.Y.Z tags stay identical;
+# pre-release tags (e.g. 0.9.1-rc.1) normalize '-' -> '_' so repo-add/pacman never reject them.
+PKGVER="${VER//-/_}"
 
 INSTALL_HOOK="${BUNDLE_DIR}/dist-channels/omarchy/zedpl-bin.install"
 [ -f "$INSTALL_HOOK" ] || die "missing Omarchy install hook: ${INSTALL_HOOK}"
@@ -205,12 +215,12 @@ build_pkg() {
   install -m644 "$LICENSE_PATH" "${pkgroot}/usr/share/licenses/zedpl-bin/LICENSE"
 
   local sz
-  sz="$(du -sb "$pkgroot" | cut -f1)"
+  sz="$(du -sb "${pkgroot}/usr" | cut -f1)"
   {
     printf '%s\n' \
       "pkgname = zedpl-bin" \
       "pkgbase = zedpl-bin" \
-      "pkgver = ${VER}-1" \
+      "pkgver = ${PKGVER}-1" \
       "pkgdesc = Zed programming language toolchain (zedc, zedc-cross, zedi interpreter/JIT, zedsh shell)" \
       "url = https://zedpl.org/" \
       "builddate = $(date +%s)" \
@@ -228,13 +238,112 @@ build_pkg() {
       "provides = zedsh" \
       "conflict = zedpl"
   } > "${pkgroot}/.PKGINFO"
+  chmod 0644 "${pkgroot}/.PKGINFO"
 
-  cp "$INSTALL_HOOK" "${pkgroot}/.INSTALL"
-  local pkgfile="${OUT_DIR}/${arch}/zedpl-bin-${VER}-1-${arch}.pkg.tar.zst"
-  tar --zstd -cf "$pkgfile" -C "$pkgroot" .PKGINFO .INSTALL usr
+  install -m644 "$INSTALL_HOOK" "${pkgroot}/.INSTALL"
+
+  # Generate canonical gzip-compressed `#mtree` v2.0 `.MTREE` manifest (matching makepkg).
+  if command -v bsdtar >/dev/null 2>&1; then
+    (
+      cd "$pkgroot"
+      LANG=C bsdtar --uid 0 --gid 0 --uname root --gname root \
+        -czf .MTREE --format=mtree \
+        --options='!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link' \
+        .PKGINFO .INSTALL usr
+    )
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 - "$pkgroot" <<'PY'
+import gzip, hashlib, os, stat, sys
+from pathlib import Path
+
+root = Path(sys.argv[1])
+lines = ["#mtree", "/set type=file uid=0 gid=0 mode=644"]
+
+def esc(s: str) -> str:
+    out = []
+    for b in s.encode("utf-8"):
+        if b <= 0x20 or b >= 0x7f or b in (ord("\\"), ord("#")):
+            out.append(f"\\{b:03o}")
+        else:
+            out.append(chr(b))
+    return "".join(out)
+
+def emit(rel: Path) -> None:
+    full = root / rel
+    st = full.lstat()
+    mtime = f"{int(st.st_mtime)}.{st.st_mtime_ns % 1000000000}"
+    mode_oct = format(stat.S_IMODE(st.st_mode), "o")
+    key = "./" + esc(rel.as_posix())
+    if stat.S_ISDIR(st.st_mode):
+        lines.append(f"{key} time={mtime} mode={mode_oct} type=dir")
+        for child in sorted(full.iterdir(), key=lambda x: x.name):
+            emit(rel / child.name)
+    elif stat.S_ISLNK(st.st_mode):
+        lines.append(f"{key} time={mtime} mode=777 type=link link={esc(os.readlink(full))}")
+    else:
+        raw = full.read_bytes()
+        md5 = hashlib.md5(raw).hexdigest()
+        sha = hashlib.sha256(raw).hexdigest()
+        m_tok = f" mode={mode_oct}" if mode_oct != "644" else ""
+        lines.append(f"{key} time={mtime}{m_tok} size={len(raw)} md5digest={md5} sha256digest={sha}")
+
+for top in (".PKGINFO", ".INSTALL", "usr"):
+    emit(Path(top))
+
+(root / ".MTREE").write_bytes(gzip.compress(("\n".join(lines) + "\n").encode("utf-8"), mtime=0))
+PY
+  else
+    die "either bsdtar (libarchive) or python3 is required to generate .MTREE"
+  fi
+  chmod 0644 "${pkgroot}/.MTREE"
+
+  local pkgfile="${OUT_ABS}/${arch}/zedpl-bin-${PKGVER}-1-${arch}.pkg.tar.zst"
+  local tmp_pkg="${ZED_ARCH_TMPDIR}/zedpl-bin-${PKGVER}-1-${arch}.pkg.tar.zst"
+  rm -f "$tmp_pkg"
+
+  # Pack in POSIX pax format (`ustar\000`), root:root (0:0), no xattrs, no leading `./`,
+  # with metadata files `.PKGINFO`, `.MTREE`, `.INSTALL` first (exact pacman/repo-add contract).
+  if command -v bsdtar >/dev/null 2>&1; then
+    LANG=C bsdtar --format=pax --uid 0 --gid 0 --uname root --gname root \
+      --no-xattrs -cf - -C "$pkgroot" .PKGINFO .MTREE .INSTALL usr \
+      | zstd -c -q - > "$tmp_pkg"
+  else
+    LANG=C tar --format=posix \
+      --pax-option=exthdr.name=%d/PaxHeaders/%f,delete=atime,delete=ctime \
+      --owner=root:0 --group=root:0 \
+      --no-xattrs --no-acls --no-selinux \
+      -cf - -C "$pkgroot" .PKGINFO .MTREE .INSTALL usr \
+      | zstd -c -q - > "$tmp_pkg"
+  fi
+
+  # Fail-closed archive self-verification BEFORE repo-add or exposing the artifact.
+  zstd -t -q "$tmp_pkg" || die "generated archive failed zstd integrity check: ${tmp_pkg}"
+  local pkg_list
+  if command -v bsdtar >/dev/null 2>&1; then
+    bsdtar -tqf "$tmp_pkg" .PKGINFO >/dev/null || die "bsdtar failed to locate .PKGINFO in ${tmp_pkg}"
+    bsdtar -tqf "$tmp_pkg" .MTREE >/dev/null || die "bsdtar failed to locate .MTREE in ${tmp_pkg}"
+    bsdtar -tqf "$tmp_pkg" .INSTALL >/dev/null || die "bsdtar failed to locate .INSTALL in ${tmp_pkg}"
+    pkg_list="$(bsdtar -tf "$tmp_pkg")"
+  else
+    pkg_list="$(zstd -dc "$tmp_pkg" | tar -tf -)"
+  fi
+  local top3
+  top3="$(printf '%s\n' "$pkg_list" | head -n 3 | tr '\n' ',')"
+  [ "$top3" = ".PKGINFO,.MTREE,.INSTALL," ] \
+    || die "unexpected metadata header order in ${tmp_pkg}: ${top3}"
+  if printf '%s\n' "$pkg_list" | grep -Eq '^(\./|/)'; then
+    die "archive contains forbidden leading './' or '/' entry in ${tmp_pkg}"
+  fi
+
+  mv -f "$tmp_pkg" "$pkgfile"
 
   if command -v repo-add >/dev/null 2>&1; then
-    repo-add "${OUT_DIR}/${arch}/zedpl.db.tar.gz" "$pkgfile"
+    (
+      cd "${OUT_ABS}/${arch}"
+      repo-add "zedpl.db.tar.gz" "$(basename "$pkgfile")"
+    )
+    [ -s "${OUT_ABS}/${arch}/zedpl.db.tar.gz" ] \
+      || die "repo-add did not create ${OUT_ABS}/${arch}/zedpl.db.tar.gz"
   elif [ "$REQUIRE_REPO_ADD" -eq 1 ]; then
     die "repo-add not found on PATH (--require-repo-add set)"
   else

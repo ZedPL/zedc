@@ -527,10 +527,25 @@ function verifyVscodeExtAssetParity() {
   }
 }
 
+function readZedToolVersion() {
+  const verSrc = fs.readFileSync(path.join(repoRoot, "zed/selfhost/zedc/version_info.zed"), "utf8");
+  const m = verSrc.match(/ZED_TOOL_VERSION\s*:\s*Utf8String\s*=\s*"([^"]+)"/);
+  if (!m) throw new Error("Could not find ZED_TOOL_VERSION in zed/selfhost/zedc/version_info.zed");
+  return m[1];
+}
+
 function verifyManifestAndBranding() {
+  const expectedVer = readZedToolVersion();
   const pkg = JSON.parse(fs.readFileSync(path.join(here, "package.json"), "utf8"));
-  if (pkg.version !== "0.9.0") {
-    throw new Error(`expected version "0.9.0", got ${JSON.stringify(pkg.version)}`);
+  const vsPkg = JSON.parse(fs.readFileSync(path.join(repoRoot, "zed/tooling/vscode_ext/package.json"), "utf8"));
+  if (pkg.version !== expectedVer) {
+    throw new Error(`expected editors/textmate version ${JSON.stringify(expectedVer)} (from version_info.zed), got ${JSON.stringify(pkg.version)}`);
+  }
+  if (vsPkg.version !== expectedVer) {
+    throw new Error(`expected zed/tooling/vscode_ext version ${JSON.stringify(expectedVer)} (from version_info.zed), got ${JSON.stringify(vsPkg.version)}`);
+  }
+  if (pkg.version === "0.1.0") {
+    throw new Error("extension version must never regress to already-published 0.1.0");
   }
   if (pkg.publisher !== "zedpl") {
     throw new Error(`expected publisher "zedpl", got ${JSON.stringify(pkg.publisher)}`);
@@ -550,7 +565,7 @@ function verifyManifestAndBranding() {
     if (!exts.includes(ext)) throw new Error(`package.json missing extension ${ext}`);
   }
   const firstLineRe = new RegExp(lang?.firstLine ?? "");
-  for (const shebang of ["#!/usr/bin/env zedc", "#!/usr/bin/env zedi", "#!/usr/bin/env zedsh"]) {
+  for (const shebang of ["#!/usr/bin/env zedc", "#!/usr/bin/env zedc-cross", "#!/usr/bin/env zedi", "#!/usr/bin/env zedsh"]) {
     if (!firstLineRe.test(shebang)) {
       throw new Error(`package.json firstLine must match ${shebang}`);
     }
@@ -812,7 +827,7 @@ function verifyPostStage0SyncConstructs() {
   }
   const layoutAnnotToks = tokenize(
     "@dense\nstruct S { x: int }\n@unboxed\nstruct Vec3 { x: f32, y: f32, z: f32 }\n" +
-    "type Alg = (Complex(f64), Quat(f32), Oct(f64), complex(f64), quat(f32), oct(f64));\n" +
+    "type Alg = (Complex(f64), Quat(f32), Oct(f64), complex(f64), quat(f32), oct(f64), Complex, Quat, Oct);\n" +
     "upd(cs: [[f64]], c: int, v: f64) { if c >= 0 { cs[c]*.push(v); } }"
   ).tokens;
   assertAllNonWsScoped(layoutAnnotToks, "layout-annots");

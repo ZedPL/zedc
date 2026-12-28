@@ -79,6 +79,36 @@ TAIL_RUNTIME_UNITS: tuple[str, ...] = (
     "s1_tail_zset_query_abi",
 )
 
+# Optional Stage Z20b-2/Z20g native override ABI units under rt_exports_s1_tail/.
+OPTIONAL_TAIL_RUNTIME_UNITS: tuple[str, ...] = ("s1_tail_bytes_abi",)
+
+# Stage Z20g native s1_rat_* & s1_bytes_*/s1_any_len exports in rt_exports_s1_tail/ supersede
+# the legacy RtkMem simulator stubs in z15_num_bytes_any.o (matching stage_z20d Z15_BYTES_REDEFS).
+Z15_RAT_REDEFS: tuple[tuple[str, str], ...] = (
+    ("s1_rat_gcd", "s1_rtk_rat_gcd"),
+    ("s1_rat_new", "s1_rtk_rat_new"),
+    ("s1_rat_neg", "s1_rtk_rat_neg"),
+    ("s1_rat_add", "s1_rtk_rat_add"),
+    ("s1_rat_sub", "s1_rtk_rat_sub"),
+    ("s1_rat_mul", "s1_rtk_rat_mul"),
+    ("s1_rat_div", "s1_rtk_rat_div"),
+    ("s1_rat_cmp", "s1_rtk_rat_cmp"),
+    ("s1_rat_to_f64", "s1_rtk_rat_to_f64"),
+)
+Z15_BYTES_REDEFS: tuple[tuple[str, str], ...] = (
+    ("s1_bytes_empty", "s1_rtk_bytes_empty"),
+    ("s1_bytes_single", "s1_rtk_bytes_single"),
+    ("s1_bytes_from_words", "s1_rtk_bytes_from_words"),
+    ("s1_any_len", "s1_rtk_any_len"),
+)
+
+REQUIRED_TAIL_NON_RUNTIME_FILES: tuple[str, ...] = (
+    "rt_s1_tail_rtg_tests.zed",
+    "s1_tail_showcase_app.zed",
+)
+
+AUDIT_RTG_TEST_RE = re.compile(r"^audit_[A-Za-z0-9_]+_rtg_tests\.zed$")
+
 REQUIRED_TAIL_EXPORTS: tuple[str, ...] = (
     # AutoDiff & partial application
     "s1_ad_eval",
@@ -246,19 +276,38 @@ int main(int argc, char **argv) {
 def audit_tail_sources(repo_root: Path, compiler: Path, v21_compiler: Path | None) -> None:
     tail_dir = repo_root / "zed/prelude/rt_exports_s1_tail"
     files = sorted(tail_dir.glob("*.zed"))
-    expected_count = len(TAIL_RUNTIME_UNITS) + 2  # 19 ABI units + showcase app + RTG tests
-    if len(files) != expected_count:
+    present_names = {f.name for f in files}
+    required_runtime_files = {f"{u}.zed" for u in TAIL_RUNTIME_UNITS}
+    optional_runtime_files = {f"{u}.zed" for u in OPTIONAL_TAIL_RUNTIME_UNITS}
+    required_non_runtime_files = set(REQUIRED_TAIL_NON_RUNTIME_FILES)
+
+    missing_required = sorted((required_runtime_files | required_non_runtime_files) - present_names)
+    if missing_required:
         raise RuntimeError(
-            f"expected {expected_count} .zed files under {tail_dir}, got {len(files)}: "
-            f"{[f.name for f in files]}"
+            f"missing required .zed file(s) under {tail_dir}: {missing_required}"
         )
 
+    known_fixed = required_runtime_files | optional_runtime_files | required_non_runtime_files
+    unexpected = sorted(
+        name
+        for name in present_names
+        if name not in known_fixed and not AUDIT_RTG_TEST_RE.match(name)
+    )
+    if unexpected:
+        raise RuntimeError(
+            f"unexpected non-test .zed file(s) under {tail_dir}: {unexpected} "
+            f"(allowed: 19 TAIL_RUNTIME_UNITS + {sorted(optional_runtime_files)} + "
+            f"{sorted(required_non_runtime_files)} + audit_*_rtg_tests.zed)"
+        )
+
+    all_runtime_unit_stems = set(TAIL_RUNTIME_UNITS) | set(OPTIONAL_TAIL_RUNTIME_UNITS)
     v21_ok = v21_compiler is not None and v21_compiler.is_file() and os.access(v21_compiler, os.X_OK)
     fn_re = re.compile(r"^(?:local\s+)?[a-zA-Z_][a-zA-Z0-9_]*\s*\(")
     for path in files:
         text = path.read_text(encoding="utf-8")
         lines = text.splitlines()
-        lim = 480 if path.name == "rt_s1_tail_rtg_tests.zed" else 500
+        is_rtg_test = path.name == "rt_s1_tail_rtg_tests.zed" or bool(AUDIT_RTG_TEST_RE.match(path.name))
+        lim = 480 if is_rtg_test else 500
         if len(lines) > lim:
             raise RuntimeError(f"{path.name}: {len(lines)}L exceeds {lim}L")
         max_col = max((len(l) for l in lines), default=0)
@@ -285,7 +334,7 @@ def audit_tail_sources(repo_root: Path, compiler: Path, v21_compiler: Path | Non
         if re.search(r"\b(?:selfhost|zed/selfhost|zed/lib)\b", cleaned):
             raise RuntimeError(f"{path.name}: forbidden circular import of selfhost/lib")
 
-        if path.stem in TAIL_RUNTIME_UNITS:
+        if path.stem in all_runtime_unit_stems:
             if re.search(r"^\s*import\b", cleaned, re.MULTILINE):
                 raise RuntimeError(f"{path.name}: runtime ABI unit must have zero imports")
             for lineno, line in enumerate(cleaned.splitlines(), start=1):
@@ -302,9 +351,12 @@ def audit_tail_sources(repo_root: Path, compiler: Path, v21_compiler: Path | Non
         if v21_ok and v21_compiler is not None:
             z20b.run_cmd([str(v21_compiler), "check", str(path)], cwd=repo_root)
 
+    audit_test_count = sum(1 for f in files if AUDIT_RTG_TEST_RE.match(f.name))
     print(
         f"[1/7] Style, non-circularity, purity & compiler checks PASS "
-        f"({len(files)} files: <=500L/<=480L, <=110C, <=80L/fn, PortCaps=[], "
+        f"({len(files)} files: {len(TAIL_RUNTIME_UNITS)} core ABI + "
+        f"{len(present_names & optional_runtime_files)} opt ABI + 2 core + {audit_test_count} audit RTGs, "
+        f"<=500L/<=480L, <=110C, <=80L/fn, PortCaps=[], "
         f"fmt --check, stage2_latest{' + stage2_v21_s0' if v21_ok else ''})"
     )
 
@@ -320,6 +372,28 @@ def build_tail_and_audit_combined(
     tail_dir = repo_root / "zed/prelude/rt_exports_s1_tail"
     obj_dir = work_dir / "tail_objs"
     obj_dir.mkdir(parents=True, exist_ok=True)
+
+    opt_present = tuple(u for u in OPTIONAL_TAIL_RUNTIME_UNITS if (tail_dir / f"{u}.zed").is_file())
+    tail_units = TAIL_RUNTIME_UNITS + opt_present
+
+    # Redefine superseded RtkMem simulator stubs in z15_num_bytes_any.o before linking tail.
+    num_redefs = Z15_RAT_REDEFS + (Z15_BYTES_REDEFS if "s1_tail_bytes_abi" in opt_present else ())
+    base_obj_dir = work_dir / "objs"
+    z15_bytes_o = base_obj_dir / "z15_num_bytes_any.o"
+    if z15_bytes_o.is_file() and num_redefs:
+        oc_args = ["objcopy"]
+        for old, new in num_redefs:
+            oc_args.extend(["--redefine-sym", f"{old}={new}"])
+        oc_args.append(str(z15_bytes_o))
+        z20b.run_cmd(oc_args)
+        num_members = ("z15_num_bi_alg.o", "z15_num_ad_zset.o", "z15_num_bytes_any.o")
+        num_ar = pre_archives["num"]
+        num_ar.unlink(missing_ok=True)
+        z20b.run_cmd(["ar", "rcs", str(num_ar), *num_members], cwd=base_obj_dir)
+        new_num_defs: set[str] = set()
+        for m in num_members:
+            new_num_defs |= z20b.nm_defined_globals(base_obj_dir / m)
+        pre_pkg_defs["num"] = new_num_defs
 
     global_owners: dict[str, list[str]] = {}
     for pkg, syms in pre_pkg_defs.items():
@@ -342,7 +416,7 @@ def build_tail_and_audit_combined(
     tail_defs: set[str] = set()
     tail_undefs: set[str] = set()
     with ThreadPoolExecutor(max_workers=min(8, os.cpu_count() or 4)) as ex:
-        for oname, defs, u in ex.map(_compile, TAIL_RUNTIME_UNITS):
+        for oname, defs, u in ex.map(_compile, tail_units):
             members.append(oname)
             tail_defs |= defs
             tail_undefs |= u
@@ -378,7 +452,7 @@ def build_tail_and_audit_combined(
 
     tail_s1 = len([s for s in tail_defs if s.startswith("s1_") and not s.startswith("s1_tail_")])
     print(
-        f"[2/7] Compiled & audited {len(TAIL_RUNTIME_UNITS)} pure-Zed rt_exports_s1_tail/*.o + "
+        f"[2/7] Compiled & audited {len(tail_units)} pure-Zed rt_exports_s1_tail/*.o + "
         f"libzed_s1_tail.a ({tail_s1} unique s1_* exports, 0 libc/rt_shim undefs, 0 unresolved undefs, "
         f"0 duplicate globals across ALL {len(pre_archives) + 1} pure-Zed archives!)"
     )
