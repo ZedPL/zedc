@@ -1,0 +1,498 @@
+//! Wave 218 (`w218_04`) strict pure-RT RTG fuzz suite (`PortCaps = []`) for linear `mustConsume` handle
+//! consumption, `onAbort` rollback on `#err`, and nested savepoints under
+//! `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1` and Valgrind Memcheck.
+
+PortCaps = [];
+
+local LCG_MOD = 2147483647;
+
+/// Heap-backed linear resource handle tracked by `mustConsume` and `onAbort`.
+struct TxHandle { id: int, depth: int, tag: Utf8String, buf: [int], kv: Map(int, Utf8String), keys: Set(int) }
+
+/// CoW transactional store holding aliased `Map`, `[Utf8String]`, and `Set` payloads.
+struct Store { kv: Map(int, Utf8String), log: [Utf8String], live_ids: Set(int), rev: int }
+
+/// Savepoint frame capturing a CoW baseline snapshot and handles acquired at [depth].
+struct Savepoint { depth: int, label: Utf8String, snap: Store, handles: [int] }
+
+/// Live transactional world with nested savepoint stack and LIFO abort audit trail.
+struct TxWorld { store: Store, sps: [Savepoint], active: [int], aborts: [int], next_id: int }
+
+type HandleState = #unacquired | #live | #consumed | #aborted | #leaked | #doubleConsumed | #useAfterFree;
+
+type FinalizerRes = #ok | #busy | #lost;
+
+type TxOutcome = #ok(Store, int) | #err(Utf8String, Store, [int]);
+
+local dyn_i(x: int) -> int = loop i {
+    initial .acc = x;
+    while i < 1;
+    acc' = acc + 0;
+}.acc;
+
+local lcg_step(st: int, lo: int, hi: int) -> (int, int) {
+    ns = ((st * 1664525 + 1013904223) mod LCG_MOD + LCG_MOD) mod LCG_MOD;
+    span = hi - lo + 1;
+    (ns, if span > 0 { lo + (ns mod span else #divByZero -> @sentinel 0) } else { lo })
+}
+
+local mk_str(pfx: Utf8String, n: int) -> Utf8String = pfx ++ "_" ++ Utf8String(dyn_i(n));
+
+local gi(xs: [int], idx: int, fb: int) -> int = xs[idx] else #outOfBounds -> @sentinel fb;
+
+local gs(xs: [Utf8String], idx: int, fb: Utf8String) -> Utf8String = xs[idx]
+    else #outOfBounds -> @sentinel fb;
+
+local mget_is(m: Map(int, Utf8String), k: int, fb: Utf8String) -> Utf8String = m[k]
+    else #notFound -> @sentinel fb;
+
+local mget_hs(m: Map(int, HandleState), k: int) -> HandleState = m[k] else #notFound -> @sentinel #unacquired;
+
+local arr_i_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = gi(a, i, -999991) == gi(b, i, -888881);
+    }.ok;
+
+local arr_s_eq(a: [Utf8String], b: [Utf8String]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = gs(a, i, "__a") == gs(b, i, "__b");
+    }.ok;
+
+local set_i_eq(a: Set(int), b: Set(int)) -> bool = a.len == b.len && a.diff(b).len == 0 && b.diff(a).len == 0;
+
+local map_is_eq(a: Map(int, Utf8String), b: Map(int, Utf8String)) -> bool = a.len == b.len
+    && loop i {
+        initial .ks = a.keys();
+        initial .ok = true;
+        while i < ks.len && ok;
+        k = gi(ks, i, -1);
+        ok' = b.contains(k) && mget_is(a, k, "__a") == mget_is(b, k, "__b");
+    }.ok;
+
+local store_eq(a: Store, b: Store) -> bool = a.rev == b.rev
+    && map_is_eq(a.kv, b.kv)
+    && arr_s_eq(a.log, b.log)
+    && set_i_eq(a.live_ids, b.live_ids);
+
+local empty_store() -> Store = Store(kv: Map(), log: [], live_ids: Set(), rev: 0);
+
+local seed_store(n: int) -> Store {
+    st = loop i {
+        initial .kv = Map();
+        initial .lg = [];
+        initial .ids = Set();
+        while i < n;
+        k = i + 1;
+        kv' = kv.set(k, mk_str("base", k));
+        lg' = lg.push(mk_str("init", k));
+        ids' = ids.insert(k);
+    };
+    Store(kv: st.kv, log: st.lg, live_ids: st.ids, rev: n)
+}
+
+local mk_handle(id: int, depth: int, salt: int) -> TxHandle {
+    kv0 = Map().set(id, mk_str("hval", id + salt)).set(id + 100, mk_str("meta", depth));
+    ks0 = Set().insert(id).insert(id + 100);
+    TxHandle(id:, depth:, tag: mk_str("txh", id), buf: [id, depth, salt, id + depth], kv: kv0, keys: ks0)
+}
+
+/// Normal linear consumer committing [h] and returning a deterministic checksum.
+local commit_handle(h: TxHandle) -> int = h.id * 17
+    + h.depth * 3
+    + h.buf.len
+    + h.keys.len
+    + mget_is(h.kv, h.id, "").len;
+
+/// Explicit rollback consumer releasing [h] cleanly along `#err` paths.
+local rollback_handle(h: TxHandle) -> int = 0 - (h.id * 13 + h.depth + h.buf.len + h.tag.len);
+
+/// Abnormal stop-release `onAbort` handler paired with `mustConsume`.
+local on_abort_handle(h: TxHandle) -> int = 0 - (h.id * 31 + h.keys.len);
+
+/// Linear handle oracle step for differential verification.
+local step_oracle(
+    st: HandleState,
+    op: #acquire | #use | #consume | #abort,
+    fin: FinalizerRes,
+) -> HandleState = match op {
+    #acquire -> match st { #unacquired -> #live, _ -> #leaked },
+    #use -> match st { #live -> #live, #consumed -> #useAfterFree, #aborted -> #useAfterFree, _ -> st },
+    #consume -> match st {
+        #live -> match fin { #ok -> #consumed, #lost -> #consumed, #busy -> #live },
+        #consumed -> #doubleConsumed,
+        #aborted -> #doubleConsumed,
+        _ -> st,
+    },
+    #abort -> match st {
+        #live -> #aborted,
+        #consumed -> #doubleConsumed,
+        #aborted -> #doubleConsumed,
+        _ -> st,
+    },
+};
+
+local exit_oracle(st: HandleState) -> HandleState = match st { #live -> #leaked, _ -> st };
+
+/// Exercises real `mustConsume` + `onAbort` facets across `#ok`, `#busy` retry, `#lost`, and `#err`.
+local run_linear_branch(mode: int, id: int, depth: int) -> #ok(int) | #err(Utf8String) {
+    h = mk_handle(id, depth, mode) with mustConsume(
+        by: [commit_handle, rollback_handle],
+        else: "consume",
+    ) with onAbort(on_abort_handle);
+    if mode == 0 { #ok(commit_handle(h)) } else if mode == 1 {
+        st1 = step_oracle(step_oracle(#unacquired, #acquire, #ok), #consume, #busy);
+        if st1 is #live { #ok(commit_handle(h) + 1) } else {
+            _ = rollback_handle(h);
+            #err(mk_str("nonlive", id))
+        }
+    } else if mode == 2 {
+        rc = rollback_handle(h);
+        #err(mk_str("err_unwind", 0 - rc))
+    } else {
+        _ = rollback_handle(h);
+        #err(mk_str("lost_close", id))
+    }
+}
+
+/// Suite 1: Language-level `mustConsume` + `onAbort` linear handle consumption across 40 trials.
+local suite1_linear_must_consume_branches() -> int {
+    st = loop i {
+        initial .ok = true;
+        initial .commits = 0;
+        initial .errs = 0;
+        while i < 40 && ok;
+        mode = i mod 4 else #divByZero -> @sentinel 0;
+        res = run_linear_branch(mode, i + 1, (i mod 5 else #divByZero -> @sentinel 0) + 1);
+        (rok, dc, de) = match res {
+            #ok(v) -> (mode <= 1 && v > 0, 1, 0),
+            #err(msg) -> (mode >= 2 && msg.len > 4, 0, 1),
+        };
+        ok' = rok;
+        commits' = commits + dc;
+        errs' = errs + de;
+    };
+    if !st.ok { 10 } else if st.commits != 20 || st.errs != 20 { 11 } else { 0 }
+}
+
+local mutate_store(s: Store, k: int, step: int, do_del: bool) -> Store {
+    tag = mk_str(if do_del { "del" } else { "set" }, k * 100 + step);
+    kv2 = if do_del { s.kv.remove(k) } else { s.kv.set(k, mk_str("mut", k * 100 + step)) };
+    ids2 = if do_del { s.live_ids.remove(k) } else { s.live_ids.insert(k) };
+    Store(kv: kv2, log: s.log.push(tag), live_ids: ids2, rev: s.rev + 1)
+}
+
+/// Runs a multi-step transaction with CoW baseline snapshot and `onAbort` rollback on injected `#err`.
+local exec_tx_with_rollback(base: Store, tx_id: int, steps: int, fail_at: int) -> TxOutcome {
+    h = mk_handle(tx_id, 1, steps) with mustConsume(
+        by: [commit_handle, rollback_handle],
+        else: "close",
+    ) with onAbort(on_abort_handle);
+    snap = base;
+    st = loop i {
+        initial .cur = base;
+        initial .failed = false;
+        initial .reason = "";
+        while i < steps && !failed;
+        if i == fail_at {
+            failed' = true;
+            reason' = mk_str("abort_at", i);
+        } else {
+            k = (tx_id + i) mod 7 else #divByZero -> @sentinel 0;
+            cur' = mutate_store(cur, k + 1, i, (i mod 3 else #divByZero -> @sentinel 0) == 2);
+        };
+    };
+    if st.failed {
+        _ = rollback_handle(h);
+        #err(st.reason, snap, [tx_id])
+    } else { #ok(st.cur, commit_handle(h)) }
+}
+
+local check_err_outcome(r: TxOutcome, exp_msg: Utf8String, exp_s: Store, exp_id: int) -> bool = match r {
+    #err(msg, rolled, ab) -> msg == exp_msg && store_eq(rolled, exp_s) && arr_i_eq(ab, [exp_id]),
+    #ok(_, _) -> false,
+};
+
+/// Suite 2: `onAbort` rollback on `#err` preserving aliased CoW snapshots (`RC >= 2`) with zero leaks.
+local suite2_on_abort_err_rollback() -> int {
+    base0 = seed_store(5);
+    alias_ref = base0;
+    ok1 = check_err_outcome(exec_tx_with_rollback(base0, 10, 8, 0), "abort_at_0", alias_ref, 10);
+    ok2 = check_err_outcome(exec_tx_with_rollback(base0, 11, 8, 3), "abort_at_3", alias_ref, 11);
+    ok3 = check_err_outcome(exec_tx_with_rollback(base0, 12, 8, 7), "abort_at_7", alias_ref, 12);
+    ok4 = match exec_tx_with_rollback(base0, 13, 6, -1) {
+        #ok(committed, chk) -> chk > 0 && committed.rev == base0.rev + 6 && !store_eq(committed, alias_ref),
+        #err(_, _, _) -> false,
+    };
+    if !ok1 { 20 } else if !ok2 { 21 } else if !ok3 { 22 } else if !ok4 { 23 } else { 0 }
+}
+
+local pop_sp(sps: [Savepoint]) -> ([Savepoint], Savepoint, bool) = match sps.pop() {
+    #empty -> ([], Savepoint(depth: 0, label: "", snap: empty_store(), handles: []), false),
+    pair -> (pair[0], pair[1], true),
+};
+
+local pop_int(xs: [int]) -> ([int], int, bool) = match xs.pop() {
+    #empty -> ([], 0, false),
+    pair -> (pair[0], pair[1], true),
+};
+
+local pop_store(xs: [Store]) -> ([Store], Store, bool) = match xs.pop() {
+    #empty -> ([], empty_store(), false),
+    pair -> (pair[0], pair[1], true),
+};
+
+/// Pops `count` handles in LIFO order from [active], executing `onAbort` cleanup for each.
+local unwind_handles_lifo(active: [int], aborts: [int], count: int) -> ([int], [int]) {
+    st = loop i {
+        initial .act = active;
+        initial .ab = aborts;
+        while i < count;
+        (act2, hid, had) = pop_int(act);
+        if had {
+            h = mk_handle(hid, count - i, i) with mustConsume(
+                by: [commit_handle, rollback_handle],
+                else: "unwind",
+            ) with onAbort(on_abort_handle);
+            _ = rollback_handle(h);
+            act' = act2;
+            ab' = ab.push(hid);
+        };
+    };
+    (st.act, st.ab)
+}
+
+local world_push_sp(w: TxWorld, lbl: Utf8String) -> TxWorld {
+    hid = w.next_id;
+    sp = Savepoint(depth: w.sps.len + 1, label: lbl, snap: w.store, handles: [hid]);
+    TxWorld(
+        store: w.store,
+        sps: w.sps.push(sp),
+        active: w.active.push(hid),
+        aborts: w.aborts,
+        next_id: hid + 1,
+    )
+}
+
+/// Releases the innermost savepoint, merging its mutations and handles into parent (or committing).
+local world_release_sp(w: TxWorld) -> TxWorld {
+    (sps1, top, ok) = pop_sp(w.sps);
+    if !ok { w } else if sps1.len == 0 {
+        st = loop i {
+            initial .act = w.active;
+            while i < top.handles.len;
+            (act2, hid, had) = pop_int(act);
+            if had {
+                h = mk_handle(hid, 1, i) with mustConsume(
+                    by: [commit_handle, rollback_handle],
+                    else: "release",
+                ) with onAbort(on_abort_handle);
+                _ = commit_handle(h);
+                act' = act2;
+            };
+        };
+        TxWorld(store: w.store, sps: sps1, active: st.act, aborts: w.aborts, next_id: w.next_id)
+    } else {
+        (sps2, parent, pok) = pop_sp(sps1);
+        if !pok { w } else {
+            merged_h = loop i {
+                initial .hs = parent.handles;
+                while i < top.handles.len;
+                hs' = hs.push(gi(top.handles, i, 0));
+            }.hs;
+            p2 = Savepoint(depth: parent.depth, label: parent.label, snap: parent.snap, handles: merged_h);
+            TxWorld(
+                store: w.store,
+                sps: sps2.push(p2),
+                active: w.active,
+                aborts: w.aborts,
+                next_id: w.next_id,
+            )
+        }
+    }
+}
+
+/// Rolls back the innermost savepoint on `#err`, restoring its CoW snapshot and LIFO-aborting handles.
+local world_rollback_sp(w: TxWorld) -> TxWorld {
+    (sps1, top, ok) = pop_sp(w.sps);
+    if !ok { w } else {
+        (act2, ab2) = unwind_handles_lifo(w.active, w.aborts, top.handles.len);
+        TxWorld(store: top.snap, sps: sps1, active: act2, aborts: ab2, next_id: w.next_id)
+    }
+}
+
+/// Cascades `#err` unwinding across all active savepoints down to depth 0 in strict LIFO order.
+local world_cascade_abort(w: TxWorld) -> TxWorld = loop i {
+    initial .cur = w;
+    while cur.sps.len > 0 && i < 32;
+    cur' = world_rollback_sp(cur);
+}.cur;
+
+local world_with_store(w: TxWorld, s: Store) -> TxWorld = TxWorld(
+    store: s,
+    sps: w.sps,
+    active: w.active,
+    aborts: w.aborts,
+    next_id: w.next_id,
+);
+
+/// Suite 3: Nested savepoints (depth 1..5), partial rollback, release merge, and cascading `#err` unwind.
+local suite3_nested_savepoints_unwind() -> int {
+    base = seed_store(4);
+    w0 = TxWorld(store: base, sps: [], active: [], aborts: [], next_id: 1);
+    w1 = world_push_sp(w0, "sp1");
+    w1m = world_with_store(w1, mutate_store(w1.store, 10, 1, false));
+    snap_d1 = w1m.store;
+    w2 = world_push_sp(w1m, "sp2");
+    w2m = world_with_store(w2, mutate_store(w2.store, 20, 2, false));
+    snap_d2 = w2m.store;
+    w3 = world_push_sp(w2m, "sp3");
+    w3m = world_with_store(w3, mutate_store(w3.store, 30, 3, false));
+    w4 = world_push_sp(w3m, "sp4");
+    w4m = world_with_store(w4, mutate_store(w4.store, 40, 4, false));
+
+    w4r = world_rollback_sp(w4m);
+    ok_rb4 = w4r.sps.len == 3 && store_eq(w4r.store, w3m.store) && arr_i_eq(w4r.aborts, [4]);
+    w3rel = world_release_sp(w4r);
+    ok_rel3 = w3rel.sps.len == 2 && store_eq(w3rel.store, w3m.store);
+
+    w5 = world_push_sp(world_push_sp(w3rel, "sp4b"), "sp5b");
+    w5m = world_with_store(w5, mutate_store(w5.store, 50, 5, false));
+    w_end = world_cascade_abort(w5m);
+
+    // LIFO abort sequence: 4 (from sp4), then 6, 5, 3, 2, 1 (from cascade).
+    ok_end = w_end.sps.len == 0
+        && w_end.active.len == 0
+        && store_eq(w_end.store, base)
+        && !store_eq(snap_d1, snap_d2)
+        && arr_i_eq(w_end.aborts, [4, 6, 5, 3, 2, 1]);
+    if !ok_rb4 { 30 } else if !ok_rel3 { 31 } else if !ok_end { 32 } else { 0 }
+}
+
+/// Multi-handle linear scope (3 concurrent `mustConsume` handles) verifying partial commit + LIFO unwind.
+local run_three_handle_scope(mode: int) -> (bool, [int]) {
+    h1 = mk_handle(101, 1, mode) with mustConsume(
+        by: [commit_handle, rollback_handle],
+        else: "h1",
+    ) with onAbort(on_abort_handle);
+    h2 = mk_handle(102, 2, mode) with mustConsume(
+        by: [commit_handle, rollback_handle],
+        else: "h2",
+    ) with onAbort(on_abort_handle);
+    h3 = mk_handle(103, 3, mode) with mustConsume(
+        by: [commit_handle, rollback_handle],
+        else: "h3",
+    ) with onAbort(on_abort_handle);
+    if mode == 0 {
+        (commit_handle(h1) > 0 && commit_handle(h2) > 0 && commit_handle(h3) > 0, [])
+    } else if mode == 1 {
+        (commit_handle(h1) > 0 && rollback_handle(h3) < 0 && rollback_handle(h2) < 0, [103, 102])
+    } else {
+        (rollback_handle(h3) < 0 && rollback_handle(h2) < 0 && rollback_handle(h1) < 0, [103, 102, 101])
+    }
+}
+
+/// Suite 4: Multi-handle LIFO unwind matrix + negative linear oracle transitions.
+local suite4_multi_handle_lifecycle_matrix() -> int {
+    (ok0, ab0) = run_three_handle_scope(0);
+    (ok1, ab1) = run_three_handle_scope(1);
+    (ok2, ab2) = run_three_handle_scope(2);
+    ok_scopes = ok0
+        && arr_i_eq(ab0, [])
+        && ok1
+        && arr_i_eq(ab1, [103, 102])
+        && ok2
+        && arr_i_eq(ab2, [103, 102, 101]);
+
+    live = step_oracle(#unacquired, #acquire, #ok);
+    busy = step_oracle(live, #consume, #busy);
+    done = step_oracle(busy, #consume, #ok);
+    lost = step_oracle(live, #consume, #lost);
+    abrt = step_oracle(live, #abort, #ok);
+    ok_neg = exit_oracle(live) is #leaked
+        && busy is #live
+        && exit_oracle(done) is #consumed
+        && exit_oracle(lost) is #consumed
+        && exit_oracle(abrt) is #aborted
+        && step_oracle(done, #consume, #ok) is #doubleConsumed
+        && step_oracle(done, #abort, #ok) is #doubleConsumed
+        && step_oracle(abrt, #abort, #ok) is #doubleConsumed
+        && step_oracle(done, #use, #ok) is #useAfterFree
+        && step_oracle(abrt, #use, #ok) is #useAfterFree;
+    if !ok_scopes { 40 } else if !ok_neg { 41 } else { 0 }
+}
+
+local mark_aborted_range(hmap: Map(int, HandleState), aborts: [int], start: int, count: int) -> Map(
+    int,
+    HandleState,
+) = loop j {
+    initial .m = hmap;
+    while j < count;
+    hid = gi(aborts, start + j, -1);
+    m' = m.set(hid, step_oracle(mget_hs(m, hid), #abort, #ok));
+}.m;
+
+/// Suite 5: 160-step seeded LCG differential fuzzer over nested savepoints, CoW aliasing, and `#err` aborts.
+local suite5_lcg_tx_savepoint_fuzzer() -> int {
+    base = seed_store(3);
+    w0 = TxWorld(store: base, sps: [], active: [], aborts: [], next_id: 1);
+    st = loop step {
+        initial .rng = 2180407;
+        initial .w = w0;
+        initial .snaps = [];
+        initial .hmap = Map();
+        initial .ok = true;
+        while step < 160 && ok;
+        (r1, op) = lcg_step(rng, 0, 5);
+        (r2, key) = lcg_step(r1, 1, 10);
+        (r3, del_f) = lcg_step(r2, 0, 2);
+        rng' = r3;
+        if op == 0 && w.sps.len < 5 {
+            hid = w.next_id;
+            w2 = world_push_sp(w, mk_str("fsp", step));
+            hs2 = step_oracle(mget_hs(hmap, hid), #acquire, #ok);
+            w' = w2;
+            snaps' = snaps.push(w.store);
+            hmap' = hmap.set(hid, hs2);
+            ok' = hs2 is #live && w2.sps.len == snaps.len + 1;
+        } else if op == 1 || op == 2 {
+            s2 = mutate_store(w.store, key, step, del_f == 0);
+            w' = world_with_store(w, s2);
+            ok' = s2.rev == w.store.rev + 1;
+        } else if op == 3 && w.sps.len > 0 {
+            w2 = world_rollback_sp(w);
+            (sn2, exp_s, sok) = pop_store(snaps);
+            w' = w2;
+            snaps' = sn2;
+            hmap' = mark_aborted_range(hmap, w2.aborts, w.aborts.len, w2.aborts.len - w.aborts.len);
+            ok' = sok && store_eq(w2.store, exp_s) && w2.sps.len == sn2.len;
+        } else if op == 4 && w.sps.len > 0 {
+            w2 = world_release_sp(w);
+            (sn2, _, sok) = pop_store(snaps);
+            w' = w2;
+            snaps' = sn2;
+            ok' = sok && w2.sps.len == sn2.len;
+        } else if op == 5 && w.sps.len > 0 {
+            w2 = world_cascade_abort(w);
+            root_s = snaps[0] else #outOfBounds -> @sentinel base;
+            w' = w2;
+            snaps' = [];
+            hmap' = mark_aborted_range(hmap, w2.aborts, w.aborts.len, w2.aborts.len - w.aborts.len);
+            ok' = w2.sps.len == 0 && w2.active.len == 0 && store_eq(w2.store, root_s);
+        };
+    };
+    w_fin = world_cascade_abort(st.w);
+    if !st.ok { 50 } else if w_fin.sps.len != 0 || w_fin.active.len != 0 { 51 } else { 0 }
+}
+
+local nz(a: int, b: int) -> int = if a != 0 { a } else { b };
+
+/// Native entrypoint returning `0` on full pass or the first failing suite diagnostic code.
+main() -> int {
+    a = nz(suite1_linear_must_consume_branches(), suite2_on_abort_err_rollback());
+    b = nz(suite3_nested_savepoints_unwind(), suite4_multi_handle_lifecycle_matrix());
+    nz(nz(a, b), suite5_lcg_tx_savepoint_fuzzer())
+}

@@ -1,0 +1,455 @@
+//! Structured concurrency `with scope { ... }` nursery lowering & Perceus RC cleanup (`PortCaps = []`) for
+//! `zed/selfhost/stage1_driver/`.
+//!
+//! Models deterministic child spawn/join/cancellation with strictly-once `on_interrupt` hooks and emits
+//! Low-ZIR SSA CFG exit diamonds guaranteeing child join/cancellation and Perceus `s1_rc_drop` cleanup on
+//! both normal and `#err` / `#cancelled` exits without dropping escaping return payloads.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC_E};
+import ir.{IR_CMP, IR_OR, TY_I64};
+import stage1_driver.ir_build.{
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_load_i64,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_store_i64,
+};
+import stage1_driver.ir_build_ext.{irb_emit_call_indirect, irb_mark_rc};
+import stage1_driver.lower_box.{box_val_to_word_env, emit_rt_call, unbox_word_to_val, val_type_of};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
+import stage1_driver.rc_lower.{emit_mark_tagged_ty, emit_mark_word_ty};
+import stage1_driver.rc_meta.{RC_KIND, RC_LAYOUT, s1_type_word_is_rc};
+import stage1_driver.s1_types.{S1Type, atom_tag_id};
+import stage1_driver.types.{CompileErr, ModuleEnv, err_check};
+
+/// Nursery state word tags stored at slot `0` of the 2-word Perceus nursery box.
+CONC_NURSERY_STATUS = { #active -> 0, #cancelled -> 1, #joined -> 2 };
+
+/// Nursery box layout constants (slot `0` = status, slot `1` = child_count).
+CONC_NURSERY_LAYOUT = { #words -> 2, #statusOff -> 0, #childCntOff -> 8, #noHandle -> -1 };
+
+/// Task scheduling priority tier for a child spawned inside a `with scope { ... }` nursery.
+type ConcPriority = #mandatory | #speculative;
+
+/// Lifecycle state of a single child task registered in a [ConcNursery].
+type ConcChildState = #pending | #running | #joined(int) | #failed(int) | #cancelled;
+
+/// Structured exit outcome for a child task or enclosing `with scope { ... }` body.
+type ConcScopeExit = #ok(int) | #err(int) | #cancelled;
+
+/// Registered child task descriptor with Perceus-tracked capture handles and `on_interrupt` hook tag.
+struct ConcChild { id: int, priority: ConcPriority, state: ConcChildState, rc_handles: [int], hook_tag: int }
+
+/// Deterministic structured concurrency nursery tracking child lanes, cancellation, hooks, and RC drops.
+struct ConcNursery {
+    scope_id: int,
+    parent_cancelled: bool,
+    cancelled: bool,
+    children: [ConcChild],
+    scope_rc_handles: [int],
+    dropped_rc_handles: [int],
+    fired_hooks: [int],
+    joined_ids: [int],
+    cancelled_ids: [int],
+}
+
+/// Final structured outcome of exiting a `with scope { ... }` nursery.
+struct ConcScopeResult { exit: ConcScopeExit, nursery: ConcNursery, escaping_rc_handle: int }
+
+/// Appends all valid handles in [hs] to [dropped], skipping [skip_h] when `>= 0`.
+local append_rc_drops(dropped: [int], hs: [int], skip_h: int) -> [int] = loop k {
+    initial .out = dropped;
+    while k < hs.len;
+    h = gi(hs, k, CONC_NURSERY_LAYOUT[#noHandle]);
+    out' = if h >= 0 && h != skip_h then out.push(h) else out;
+}.out;
+
+/// Appends [tag] to [hooks] when non-negative (strictly-once `on_interrupt` hook fire).
+local push_hook_if_armed(hooks: [int], tag: int) -> [int] = if tag >= 0 then hooks.push(tag) else hooks;
+
+/// Returns `true` iff child state [st] is still active (`#pending` or `#running`).
+local child_is_live(st: ConcChildState) -> bool = st is #pending | #running;
+
+/// Enters a new structured concurrency nursery [scope_id], inheriting [parent_cancelled].
+conc_nursery_enter(scope_id: int, parent_cancelled: bool) -> ConcNursery = ConcNursery(
+    scope_id:,
+    parent_cancelled:,
+    cancelled: parent_cancelled,
+    children: [],
+    scope_rc_handles: [],
+    dropped_rc_handles: [],
+    fired_hooks: [],
+    joined_ids: [],
+    cancelled_ids: [],
+);
+
+/// Registers a scope-local Perceus RC handle [handle] for guaranteed cleanup on normal and `#err` exits.
+conc_nursery_track_rc(n: ConcNursery, handle: int) -> ConcNursery = if handle < 0 { n } else {
+    n with { scope_rc_handles = n.scope_rc_handles.push(handle) }
+};
+
+/// Spawns a child lane into [n]; if [n] is already cancelled, immediately cancels and drops [rc_handles].
+conc_nursery_spawn(n: ConcNursery, priority: ConcPriority, rc_handles: [int], hook_tag: int) -> (
+    ConcNursery,
+    int,
+) {
+    cid = n.children.len;
+    if n.cancelled {
+        ch = ConcChild(id: cid, priority:, state: #cancelled, rc_handles: [], hook_tag: -1);
+        n2 = n with {
+            children = n.children.push(ch),
+            dropped_rc_handles = append_rc_drops(n.dropped_rc_handles, rc_handles, -1),
+            fired_hooks = push_hook_if_armed(n.fired_hooks, hook_tag),
+            cancelled_ids = n.cancelled_ids.push(cid),
+        };
+        (n2, cid)
+    } else {
+        ch = ConcChild(id: cid, priority:, state: #running, rc_handles:, hook_tag:);
+        (n with { children = n.children.push(ch) }, cid)
+    }
+}
+
+/// Idempotently cancels all live children in [n], firing armed hooks strictly once and dropping captures.
+conc_nursery_cancel_all(n: ConcNursery) -> ConcNursery {
+    fin = loop k {
+        initial .chs: [ConcChild] = [];
+        initial .drops = n.dropped_rc_handles;
+        initial .hooks = n.fired_hooks;
+        initial .cids = n.cancelled_ids;
+        while k < n.children.len;
+        ch = n.children[k];
+        if child_is_live(ch.state) {
+            chs' = chs.push(ch with { state = #cancelled, rc_handles = [], hook_tag = -1 });
+            drops' = append_rc_drops(drops, ch.rc_handles, -1);
+            hooks' = push_hook_if_armed(hooks, ch.hook_tag);
+            cids' = cids.push(ch.id);
+        } else {
+            chs' = chs.push(ch);
+        };
+    };
+    n with {
+        cancelled = true,
+        children = fin.chs,
+        dropped_rc_handles = fin.drops,
+        fired_hooks = fin.hooks,
+        cancelled_ids = fin.cids,
+    }
+}
+
+/// Applies completion [exit] to live child [cid], cascading cancellation if a `#mandatory` child fails.
+conc_nursery_complete_child(n: ConcNursery, cid: int, exit: ConcScopeExit) -> ConcNursery {
+    if cid < 0 || cid >= n.children.len || !child_is_live(n.children[cid].state) { n } else {
+        ch = n.children[cid];
+        drops1 = append_rc_drops(n.dropped_rc_handles, ch.rc_handles, -1);
+        (nst, j1, c1, h1, trig_cancel) = match exit {
+            #ok(v) -> (#joined(v), n.joined_ids.push(cid), n.cancelled_ids, n.fired_hooks, false),
+            #err(code) -> (
+                #failed(code),
+                n.joined_ids.push(cid),
+                n.cancelled_ids,
+                n.fired_hooks,
+                ch.priority is #mandatory,
+            ),
+            #cancelled -> (
+                #cancelled,
+                n.joined_ids,
+                n.cancelled_ids.push(cid),
+                push_hook_if_armed(n.fired_hooks, ch.hook_tag),
+                false,
+            ),
+        };
+        upd_ch = ch with { state = nst, rc_handles = [], hook_tag = -1 };
+        chs2 = loop k {
+            initial .out: [ConcChild] = [];
+            while k < n.children.len;
+            out' = out.push(if k == cid then upd_ch else n.children[k]);
+        }.out;
+        n1 = n with {
+            children = chs2,
+            dropped_rc_handles = drops1,
+            fired_hooks = h1,
+            joined_ids = j1,
+            cancelled_ids = c1,
+        };
+        if trig_cancel then conc_nursery_cancel_all(n1) else n1
+    }
+}
+
+/// Returns the first `#mandatory` child failure code in [n], or `-1` if none failed.
+local first_mandatory_err(n: ConcNursery) -> int = loop k {
+    initial .code = -1;
+    while k < n.children.len && code < 0;
+    ch = n.children[k];
+    code' = if ch.priority is #mandatory { match ch.state { #failed(c) -> c, _ -> code } } else { code };
+}.code;
+
+/// Joins remaining `#mandatory` children and cancels remaining `#speculative` children on normal exit.
+local drain_children_normal(n: ConcNursery) -> ConcNursery {
+    fin = loop k {
+        initial .chs: [ConcChild] = [];
+        initial .drops = n.dropped_rc_handles;
+        initial .hooks = n.fired_hooks;
+        initial .jids = n.joined_ids;
+        initial .cids = n.cancelled_ids;
+        while k < n.children.len;
+        ch = n.children[k];
+        if child_is_live(ch.state) {
+            drops' = append_rc_drops(drops, ch.rc_handles, -1);
+            if ch.priority is #mandatory {
+                chs' = chs.push(ch with { state = #joined(0), rc_handles = [], hook_tag = -1 });
+                jids' = jids.push(ch.id);
+            } else {
+                chs' = chs.push(ch with { state = #cancelled, rc_handles = [], hook_tag = -1 });
+                hooks' = push_hook_if_armed(hooks, ch.hook_tag);
+                cids' = cids.push(ch.id);
+            };
+        } else {
+            chs' = chs.push(ch);
+        };
+    };
+    n with {
+        children = fin.chs,
+        dropped_rc_handles = fin.drops,
+        fired_hooks = fin.hooks,
+        joined_ids = fin.jids,
+        cancelled_ids = fin.cids,
+    }
+}
+
+/// Exits nursery [n] with [body_exit], ensuring child join/cancellation and Perceus cleanup while preserving
+/// [escaping_rc] ownership (`-1` when no RC handle escapes).
+conc_nursery_exit(n: ConcNursery, body_exit: ConcScopeExit, escaping_rc: int) -> ConcScopeResult {
+    child_err = first_mandatory_err(n);
+    eff_exit: ConcScopeExit = match body_exit {
+        #err(code) -> #err(code),
+        #cancelled -> #cancelled,
+        #ok(v) -> if child_err >= 0 { #err(child_err) } else if n.cancelled { #cancelled } else { #ok(v) },
+    };
+    n1 = match eff_exit {
+        #ok(_) -> drain_children_normal(n),
+        (#err(_) | #cancelled) -> conc_nursery_cancel_all(n),
+    };
+    drops_fin = append_rc_drops(n1.dropped_rc_handles, n1.scope_rc_handles, escaping_rc);
+    n2 = n1 with { dropped_rc_handles = drops_fin };
+    ConcScopeResult(exit: eff_exit, nursery: n2, escaping_rc_handle: escaping_rc)
+}
+
+/// Counts children still in `#pending` or `#running` state inside [n].
+conc_nursery_live_children(n: ConcNursery) -> int = loop k {
+    initial .cnt = 0;
+    while k < n.children.len;
+    cnt' = if child_is_live(n.children[k].state) then cnt + 1 else cnt;
+}.cnt;
+
+/// Counts occurrences of [target] in [xs].
+local count_handle(xs: [int], target: int) -> int = loop k {
+    initial .c = 0;
+    while k < xs.len;
+    c' = if gi(xs, k, -1) == target then c + 1 else c;
+}.c;
+
+/// Verifies post-exit structured concurrency & Perceus RC invariants on [res]: 0 live orphan children, every
+/// non-escaping scope handle dropped once, escaping handle not dropped, and `cancelled == true` whenever exit
+/// is `#err` or `#cancelled`.
+conc_nursery_verify_clean(res: ConcScopeResult) -> bool {
+    n = res.nursery;
+    esc = res.escaping_rc_handle;
+    no_orphans = conc_nursery_live_children(n) == 0;
+    cancel_ok = match res.exit { #ok(_) -> true, (#err(_) | #cancelled) -> n.cancelled };
+    esc_ok = esc < 0 || count_handle(n.dropped_rc_handles, esc) == 0;
+    scope_ok = loop k {
+        initial .ok = true;
+        while k < n.scope_rc_handles.len && ok;
+        h = gi(n.scope_rc_handles, k, -1);
+        ok' = if h < 0 || h == esc then true else count_handle(n.dropped_rc_handles, h) == 1;
+    }.ok;
+    no_orphans && cancel_ok && esc_ok && scope_ok
+}
+
+/// Emits `s1_rc_drop` calls for every valid vreg in [drop_vregs] not matching [skip_vreg].
+local emit_rc_drop_list(fc: int, em: Emit, drop_vregs: [int], skip_vreg: int) -> Emit = loop k {
+    initial .cur = em;
+    while k < drop_vregs.len;
+    v = gi(drop_vregs, k, -1);
+    cur' = if v >= 0 && v != skip_vreg {
+        (em1, _r) = emit_rt_call(fc, cur, "s1_rc_drop", [v]);
+        em1
+    } else { cur };
+}.cur;
+
+/// Allocates a 2-word Perceus-tracked nursery box (`slot 0 = status`, `slot 1 = child_cnt`).
+emit_conc_scope_nursery_alloc(fc: int, em: Emit, child_cnt: int) -> (Emit, int) {
+    (b0, nw) = irb_const_i64(em.b, CONC_NURSERY_LAYOUT[#words]);
+    (b1, mask0) = irb_const_i64(b0, 0);
+    (em1, box_v) = emit_rt_call(fc, Emit(b: b1, exts: em.exts), "s1_box_alloc", [nw, mask0]);
+    b2 = irb_mark_rc(em1.b, box_v, RC_KIND[#ptr]);
+    (b3, st_act) = irb_const_i64(b2, CONC_NURSERY_STATUS[#active]);
+    b4 = irb_store_i64(b3, box_v, st_act, CONC_NURSERY_LAYOUT[#statusOff]);
+    (b5, cc_v) = irb_const_i64(b4, child_cnt);
+    b6 = irb_store_i64(b5, box_v, cc_v, CONC_NURSERY_LAYOUT[#childCntOff]);
+    (Emit(b: b6, exts: em1.exts), box_v)
+}
+
+/// Emits the Low-ZIR SSA CFG exit diamond for a tagged `with scope { ... }` outcome, storing `#cancelled` vs
+/// `#joined` status into [nursery_box] and emitting Perceus `s1_rc_drop` for every non-escaping vreg in
+/// [rc_cleanup] plus [nursery_box] on both normal and `#err`/`#cancelled` paths.
+emit_conc_scope_exit_cfg(
+    mod_env: ModuleEnv,
+    em: Emit,
+    nursery_box: int,
+    body_tv: int,
+    body_pv: int,
+    body_ty: S1Type,
+    rc_cleanup: [int],
+) -> (Emit, LowerVal) {
+    fc = mod_env.fns.len;
+    (b0, err_tag) = irb_const_i64(em.b, atom_tag_id("err"));
+    (b1, can_tag) = irb_const_i64(b0, atom_tag_id("cancelled"));
+    (b2, eq_err) = irb_emit(b1, IR_CMP, TY_I64, body_tv, err_tag, CC_E, 0, 0);
+    (b3, eq_can) = irb_emit(b2, IR_CMP, TY_I64, body_tv, can_tag, CC_E, 0, 0);
+    (b4, is_err) = irb_emit(b3, IR_OR, TY_I64, eq_err, eq_can, 0, 0, 0);
+    err_blk_id = b4.block_start.len;
+    (b5, br_idx) = irb_emit_br_placeholder(b4, is_err, err_blk_id);
+    (b_e0, _eb) = irb_open_block(b5);
+    (b_e1, st_can) = irb_const_i64(b_e0, CONC_NURSERY_STATUS[#cancelled]);
+    b_e2 = if nursery_box >= 0 {
+        irb_store_i64(b_e1, nursery_box, st_can, CONC_NURSERY_LAYOUT[#statusOff])
+    } else { b_e1 };
+    em_e1 = emit_rc_drop_list(fc, Emit(b: b_e2, exts: em.exts), rc_cleanup, body_pv);
+    em_e2 = if nursery_box >= 0 {
+        (em_d, _r) = emit_rt_call(fc, em_e1, "s1_rc_drop", [nursery_box]);
+        em_d
+    } else { em_e1 };
+    (b_e3, j_err) = irb_emit_jmp_placeholder(em_e2.b);
+    (b_o0, ok_blk_id) = irb_open_block(b_e3);
+    b_o1 = irb_patch_br_else(b_o0, br_idx, ok_blk_id);
+    (b_o2, st_jn) = irb_const_i64(b_o1, CONC_NURSERY_STATUS[#joined]);
+    b_o3 = if nursery_box >= 0 {
+        irb_store_i64(b_o2, nursery_box, st_jn, CONC_NURSERY_LAYOUT[#statusOff])
+    } else { b_o2 };
+    em_o1 = emit_rc_drop_list(fc, Emit(b: b_o3, exts: em_e2.exts), rc_cleanup, body_pv);
+    em_o2 = if nursery_box >= 0 {
+        (em_d, _r) = emit_rt_call(fc, em_o1, "s1_rc_drop", [nursery_box]);
+        em_d
+    } else { em_o1 };
+    (b_o4, j_ok) = irb_emit_jmp_placeholder(em_o2.b);
+    (b_m0, merge_blk) = irb_open_block(b_o4);
+    (b_m1, out_tv) = irb_block_param(b_m0);
+    (b_m2, out_pv) = irb_block_param(b_m1);
+    b_m3 = irb_patch_jmp_phi(b_m2, j_err, merge_blk, [out_tv, out_pv], [body_tv, body_pv]);
+    b_m4 = irb_patch_jmp_phi(b_m3, j_ok, merge_blk, [out_tv, out_pv], [body_tv, body_pv]);
+    b_m5 = emit_mark_tagged_ty(mod_env, b_m4, out_tv, out_pv, body_ty);
+    (Emit(b: b_m5, exts: em_o2.exts), #tagged(out_tv, out_pv, body_ty))
+}
+
+/// Validates that [lv] is a 0-arg callable closure (`#fn([], _)` or `#any`) for [cn].
+local check_scope_thunk_ty(cn: Utf8String, idx: int, lv: LowerVal) -> S1Type | CompileErr = match val_type_of(
+    lv,
+) {
+    #fn(pts, rt) -> if pts.len != 0 {
+        err_check("E_CONC_SCOPE_ARITY: `" ++ cn ++ "` thunk arg must take 0 parameters")
+    } else { rt },
+    #any -> #any,
+    _ -> err_check(
+        "E_TYPE_MISMATCH: `"
+            ++ cn
+            ++ "` expects a 0-arg closure at position "
+            ++ (if idx == 0 then "1" else "2+"),
+    ),
+};
+
+/// Emits an indirect 0-arg closure call on boxed closure word [clo_w], returning `(em1, raw_ret_word)`.
+local emit_invoke_zero_arg_closure(me: ModuleEnv, em: Emit, clo_w: int, ret_ty: S1Type) -> (Emit, int) {
+    (b_cp, cp) = irb_load_i64(em.b, clo_w, 0);
+    (b_ev0, ev) = irb_load_i64(b_cp, clo_w, RC_LAYOUT[#wordBytes]);
+    b_ev = irb_mark_rc(b_ev0, ev, RC_KIND[#ptr]);
+    (b_rv0, rv) = irb_emit_call_indirect(b_ev, cp, [ev], TY_I64);
+    b_rv = emit_mark_word_ty(me, b_rv0, rv, ret_ty);
+    (Emit(b: b_rv, exts: em.exts), rv)
+}
+
+/// Invokes child thunks `avs[1..]` in deterministic order, dropping any non-escaping RC child result.
+local emit_run_scope_children(ro: LowerRo, em0: Emit, cn: Utf8String, avs: [LowerVal]) -> Emit | CompileErr {
+    me = ro.mod_env;
+    fc = me.fns.len;
+    run = loop k {
+        initial .cur = em0;
+        initial .err: CompileErr | #none = #none;
+        while k + 1 < avs.len && err is #none;
+        ch_lv = avs[k + 1];
+        match check_scope_thunk_ty(cn, k + 1, ch_lv) {
+            #err(e) -> {
+                err' = #err(e);
+            },
+            ch_rt -> match box_val_to_word_env(me, cur, ch_lv) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                (em1, ch_w) -> {
+                    (em2, ch_res) = emit_invoke_zero_arg_closure(me, em1, ch_w, ch_rt);
+                    cur' = if s1_type_word_is_rc(me, ch_rt) {
+                        (em3, _d) = emit_rt_call(fc, em2, "s1_rc_drop", [ch_res]);
+                        em3
+                    } else { em2 };
+                },
+            },
+        };
+    };
+    match run.err { #err(e) -> #err(e), #none -> run.cur }
+}
+
+/// Lowers `with_scope(body_fn, children...)` / `conc_scope(body_fn, children...)` into a structured
+/// concurrency nursery with child join/cancellation and Perceus cleanup on normal and `#err` exits.
+lower_conc_scope_builtin(ro: LowerRo, em: Emit, cn: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
+    | CompileErr = if avs.len < 1 {
+    err_check("E_CONC_SCOPE_ARITY: `" ++ cn ++ "` requires at least a body closure")
+} else {
+    me = ro.mod_env;
+    fc = me.fns.len;
+    match check_scope_thunk_ty(cn, 0, avs[0]) {
+        #err(e) -> #err(e),
+        body_rt -> match box_val_to_word_env(me, em, avs[0]) {
+            #err(e) -> #err(e),
+            (em0, body_clo_w) -> {
+                (em1, nbox) = emit_conc_scope_nursery_alloc(fc, em0, avs.len - 1);
+                match emit_run_scope_children(ro, em1, cn, avs) {
+                    #err(e) -> #err(e),
+                    em2 -> {
+                        (em3, raw_body) = emit_invoke_zero_arg_closure(me, em2, body_clo_w, body_rt);
+                        (em4, body_lv) = unbox_word_to_val(me, em3, raw_body, body_rt);
+                        match body_lv {
+                            #tagged(btv, bpv, bty) -> emit_conc_scope_exit_cfg(
+                                me,
+                                em4,
+                                nbox,
+                                btv,
+                                bpv,
+                                bty,
+                                [],
+                            ),
+                            other -> {
+                                (b_j, st_jn) = irb_const_i64(em4.b, CONC_NURSERY_STATUS[#joined]);
+                                b_st = irb_store_i64(b_j, nbox, st_jn, CONC_NURSERY_LAYOUT[#statusOff]);
+                                (em5, _d) = emit_rt_call(
+                                    fc,
+                                    Emit(b: b_st, exts: em4.exts),
+                                    "s1_rc_drop",
+                                    [nbox],
+                                );
+                                (em5, other)
+                            },
+                        }
+                    },
+                }
+            },
+        },
+    }
+};

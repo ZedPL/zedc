@@ -1,0 +1,332 @@
+//! User-facing STM `atomic { ... }` and `with lock(m) { ... }` parsing, lowering, and builtin dispatch
+//! (`zed/selfhost/stage1_driver/lower_stm_lock.zed`).
+//!
+//! Pure module (`PortCaps = []`). Parses `atomic { ... }` and `with lock(m) { ... }` into canonical internal
+//! `#call` nodes (`__stm_atomic`, `__with_lock`), lowers `atomic { ... }` to an optimistic versioned retry
+//! loop over `s1_stm_begin` / `s1_stm_commit`, lowers `with lock(m) { ... }` to hardware-atomic ticket-lock
+//! `s1_lock_acquire` / `s1_lock_release`, and wires user-facing `lock_*`, `tvar_*`, and `stm_*` builtins.
+
+PortCaps = [];
+
+import inst.{CC_E, CC_NE};
+import intern.interner.{SymId, interner_intern, interner_resolve_or_empty};
+import ir.{IR_CMP, TY_I64};
+import span.types.{Span, span_synthetic};
+import syntax.ast.{arena_alloc_expr};
+import syntax.ast.expr.{ExprCall};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.ids.{ExprId};
+import syntax.token.{tok_describe};
+import stage1_driver.ir_build.{
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.lower_box.{emit_rt_call};
+import stage1_driver.lower_frames.{Emit, LowerFrame, LowerRo, LowerVal, Machine, dummy_lval};
+import stage1_driver.lower_util.{expect_int_vreg};
+import stage1_driver.parse_core.{
+    FastP,
+    fp_bump,
+    fp_cur,
+    fp_kind_at,
+    fp_merge,
+    fp_next_pos,
+    fp_span,
+    fp_span_at,
+};
+import stage1_driver.parse_for_lam.{step_start_ident_lambda};
+import stage1_driver.parse_frames.{PFrame, PMach, emit_atom_parts, pop_expr_vec};
+import stage1_driver.types.{CompileErr, err_check, err_lower, err_parse};
+
+/// Internal canonical callee name for `atomic { ... }` desugaring.
+STM_ATOMIC_CALLEE = "__stm_atomic";
+
+/// Internal canonical callee name for `with lock(m) { ... }` desugaring.
+WITH_LOCK_CALLEE = "__with_lock";
+
+/// Handles `#ident(sym)` primary in `parse_expr`, recognizing `atomic { ... }` before plain identifiers.
+step_primary_ident_or_atomic(
+    p: FastP,
+    frs: [PFrame],
+    es: [ExprId],
+    sym: SymId,
+    sp: Span,
+    np: int,
+    min_prec: int,
+    stop_brace: bool,
+) -> PMach | CompileErr = if fp_kind_at(p, np) is #arrow {
+    step_start_ident_lambda(PMach(p:, frames: frs, exprs: es), sym, sp, min_prec, stop_brace)
+} else if !stop_brace && fp_kind_at(p, np) is #lBrace && interner_resolve_or_empty(p.it, sym) == "atomic" {
+    bsp = fp_span_at(p, np);
+    p_lbrace = p with { pos = np };
+    PMach(
+        p: fp_bump(p_lbrace),
+        frames: frs.push(#afterAtom(min_prec, stop_brace)).push(#mkAtomic(sp)).push(#blockNext(bsp, [])),
+        exprs: es,
+    )
+} else { emit_atom_parts(p, np, frs, es, #name(sym), sp, min_prec, stop_brace) };
+
+/// Starts parsing prefix `with lock(m) { ... }` when `#kw(#with)` appears in primary expression position.
+step_start_with_lock(
+    p: FastP,
+    frs: [PFrame],
+    es: [ExprId],
+    sp: Span,
+    min_prec: int,
+    stop_brace: bool,
+) -> PMach | CompileErr {
+    p1 = fp_bump(p);
+    match fp_cur(p1) {
+        #ident(lsym) -> if interner_resolve_or_empty(p1.it, lsym) != "lock" {
+            err_parse("expected `lock(...)` after prefix `with`")
+        } else {
+            p2 = fp_bump(p1);
+            match fp_cur(p2) {
+                #lParen -> PMach(
+                    p: fp_bump(p2),
+                    frames: frs
+                        .push(#afterAtom(min_prec, stop_brace))
+                        .push(#withLockExpr(sp))
+                        .push(#expr(0, false)),
+                    exprs: es,
+                ),
+                k -> err_parse("expected `(` after `with lock`, found `" ++ tok_describe(k) ++ "`"),
+            }
+        },
+        k -> err_parse("expected `lock(...)` after prefix `with`, found `" ++ tok_describe(k) ++ "`"),
+    }
+}
+
+local emit_synthetic_call(
+    p: FastP,
+    frs: [PFrame],
+    es: [ExprId],
+    callee: Utf8String,
+    args: [ExprId],
+    sp: Span,
+) -> PMach {
+    (src, toks, jmp, pos, it0, a0) = (p.source, p.tokens, p.jump, p.pos, p.it, p.arena);
+    (it1, csym) = interner_intern(it0, callee);
+    (a1, cal_eid) = arena_alloc_expr(a0, #name(csym), sp);
+    cargs = loop i {
+        initial .out: [CallArg] = [];
+        while i < args.len;
+        out' = out.push(CallArg(label: #none, value: args[i], span: span_synthetic()));
+    }.out;
+    (a2, call_eid) = arena_alloc_expr(a1, #call(ExprCall(callee: cal_eid, args: cargs)), sp);
+    PMach(
+        p: FastP(source: src, tokens: toks, jump: jmp, pos:, arena: a2, it: it1),
+        frames: frs,
+        exprs: es.push(call_eid),
+    )
+}
+
+/// Completes `#mkAtomic`, `#withLockExpr`, and `#mkWithLock` parser worklist frames.
+step_stm_lock_pframe(m: PMach, frame: PFrame) -> PMach | CompileErr {
+    p = m.p;
+    frs = m.frames;
+    es0 = m.exprs;
+    match frame {
+        #mkAtomic(sp) -> match pop_expr_vec(es0) {
+            #err(e) -> #err(e),
+            (es, blk_eid) -> emit_synthetic_call(
+                p,
+                frs,
+                es,
+                STM_ATOMIC_CALLEE,
+                [blk_eid],
+                fp_merge(sp, fp_span(p)),
+            ),
+        },
+        #withLockExpr(sp) -> match pop_expr_vec(es0) {
+            #err(e) -> #err(e),
+            (es, m_eid) -> match fp_cur(p) {
+                #rParen -> {
+                    p1 = fp_bump(p);
+                    match fp_cur(p1) {
+                        #lBrace -> {
+                            bsp = fp_span(p1);
+                            PMach(
+                                p: fp_bump(p1),
+                                frames: frs.push(#mkWithLock(sp, m_eid)).push(#blockNext(bsp, [])),
+                                exprs: es,
+                            )
+                        },
+                        k -> err_parse(
+                            "expected `{` after `with lock(...)`, found `" ++ tok_describe(k) ++ "`",
+                        ),
+                    }
+                },
+                k -> err_parse("expected `)` after `with lock(m`, found `" ++ tok_describe(k) ++ "`"),
+            },
+        },
+        #mkWithLock(sp, m_eid) -> match pop_expr_vec(es0) {
+            #err(e) -> #err(e),
+            (es, blk_eid) -> emit_synthetic_call(
+                p,
+                frs,
+                es,
+                WITH_LOCK_CALLEE,
+                [m_eid, blk_eid],
+                fp_merge(sp, fp_span(p)),
+            ),
+        },
+        _ -> err_parse("internal parser STM/lock frame dispatch error"),
+    }
+}
+
+/// Expands a desugared `__stm_atomic` or `__with_lock` call into iterative lowering worklist frames.
+step_eval_stm_or_lock(ro: LowerRo, m: Machine, cnm: Utf8String, args: [CallArg], in_tail: bool) -> Machine
+    | CompileErr = if cnm == STM_ATOMIC_CALLEE {
+    if args.len != 1 { err_lower("`atomic { ... }` expects 1 block argument") } else {
+        match args[0].value {
+            #none -> err_lower("`atomic { ... }` missing block expression"),
+            blk_eid -> {
+                (b1, j0) = irb_emit_jmp_placeholder(m.st.b);
+                (b2, retry_hdr_blk) = irb_open_block(b1);
+                b3 = irb_patch_jmp_phi(b2, j0, retry_hdr_blk, [], []);
+                (em1, tx_v) = emit_rt_call(
+                    ro.mod_env.fns.len,
+                    Emit(b: b3, exts: m.st.exts),
+                    "s1_stm_begin",
+                    [],
+                );
+                m with {
+                    st = m.st with { b = em1.b, exts = em1.exts },
+                    frames = m.frames.push(#stmAtomicDone(retry_hdr_blk, tx_v)).push(#eval(blk_eid, false)),
+                }
+            },
+        }
+    }
+} else if args.len != 2 { err_lower("`with lock(m) { ... }` expects lock and block arguments") } else {
+    match (args[0].value, args[1].value) {
+        (#none, _) -> err_lower("`with lock(m) { ... }` missing lock expression"),
+        (_, #none) -> err_lower("`with lock(m) { ... }` missing block expression"),
+        (m_eid, blk_eid) -> m with {
+            frames = m.frames.push(#withLockAcquire(blk_eid, in_tail)).push(#eval(m_eid, false)),
+        },
+    }
+};
+
+/// Steps `#withLockAcquire`, `#withLockBodyDone`, and `#stmAtomicDone` lowering worklist frames.
+step_stm_lock_frames(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr {
+    fc = ro.mod_env.fns.len;
+    match frame {
+        #withLockAcquire(body_eid, _in_tail) -> {
+            (vs1, m_lv) = match m.vals.pop() { #empty -> ([], dummy_lval()), pair -> pair };
+            match expect_int_vreg(m_lv, "with lock") {
+                #err(e) -> #err(e),
+                m_v -> {
+                    (em1, _tk) = emit_rt_call(fc, Emit(b: m.st.b, exts: m.st.exts), "s1_lock_acquire", [m_v]);
+                    m with {
+                        st = m.st with { b = em1.b, exts = em1.exts },
+                        frames = m.frames.push(#withLockBodyDone(m_v)).push(#eval(body_eid, false)),
+                        vals = vs1,
+                    }
+                },
+            }
+        },
+        #withLockBodyDone(m_v) -> {
+            (vs1, body_lv) = match m.vals.pop() { #empty -> ([], dummy_lval()), pair -> pair };
+            if m.st.terminated || body_lv is #term { m with { vals = vs1.push(body_lv) } } else {
+                (em1, _r) = emit_rt_call(fc, Emit(b: m.st.b, exts: m.st.exts), "s1_lock_release", [m_v]);
+                m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs1.push(body_lv) }
+            }
+        },
+        #stmAtomicDone(retry_hdr_blk, tx_v) -> {
+            (vs1, body_lv) = match m.vals.pop() { #empty -> ([], dummy_lval()), pair -> pair };
+            if m.st.terminated || body_lv is #term { m with { vals = vs1.push(body_lv) } } else {
+                (em1, crc) = emit_rt_call(fc, Emit(b: m.st.b, exts: m.st.exts), "s1_stm_commit", [tx_v]);
+                (b2, z0) = irb_const_i64(em1.b, 0);
+                (b3, is_retry) = irb_emit(b2, IR_CMP, TY_I64, crc, z0, 0, CC_E, 0);
+                (b4, br_idx) = irb_emit_br_placeholder(b3, is_retry, retry_hdr_blk);
+                (b5, done_blk) = irb_open_block(b4);
+                b6 = irb_patch_br_else(b5, br_idx, done_blk);
+                m with { st = m.st with { b = b6, exts = em1.exts }, vals = vs1.push(body_lv) }
+            }
+        },
+        _ -> err_lower("internal STM/lock lowering frame dispatch error"),
+    }
+}
+
+local lower_stm_0(fn_cnt: int, em: Emit, cname: Utf8String, sym: Utf8String, avs: [LowerVal]) -> (
+    Emit,
+    LowerVal,
+)
+    | CompileErr = if avs.len != 0 { err_check("`" ++ cname ++ "` expects 0 arguments") } else {
+    (em1, rv) = emit_rt_call(fn_cnt, em, sym, []);
+    (em1, #val(rv, #int))
+};
+
+local lower_stm_1(
+    fn_cnt: int,
+    em: Emit,
+    cname: Utf8String,
+    sym: Utf8String,
+    avs: [LowerVal],
+    ret_bool: bool,
+) -> (Emit, LowerVal) | CompileErr = if avs.len != 1 {
+    err_check("`" ++ cname ++ "` expects 1 argument")
+} else {
+    match expect_int_vreg(avs[0], cname) {
+        #err(e) -> #err(e),
+        a0 -> {
+            (em1, rv) = emit_rt_call(fn_cnt, em, sym, [a0]);
+            if !ret_bool { (em1, #val(rv, #int)) } else {
+                (b2, z0) = irb_const_i64(em1.b, 0);
+                (b3, bv) = irb_emit(b2, IR_CMP, TY_I64, rv, z0, 0, CC_NE, 0);
+                (Emit(b: b3, exts: em1.exts), #val(bv, #bool))
+            }
+        },
+    }
+};
+
+local lower_stm_2(fn_cnt: int, em: Emit, cname: Utf8String, sym: Utf8String, avs: [LowerVal]) -> (
+    Emit,
+    LowerVal,
+)
+    | CompileErr = if avs.len != 2 { err_check("`" ++ cname ++ "` expects 2 arguments") } else {
+    match expect_int_vreg(avs[0], cname) {
+        #err(e) -> #err(e),
+        a0 -> match expect_int_vreg(avs[1], cname) {
+            #err(e) -> #err(e),
+            a1 -> {
+                (em1, rv) = emit_rt_call(fn_cnt, em, sym, [a0, a1]);
+                (em1, #val(rv, #int))
+            },
+        },
+    }
+};
+
+/// Lowers user-facing STM and ticket-lock builtin calls (`lock_*`, `tvar_*`, `stm_*`).
+try_lower_stm_lock_builtin(fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
+    | #notBuiltin
+    | CompileErr = match cname {
+    "lock_new" -> lower_stm_0(fn_cnt, em, cname, "s1_lock_new", avs),
+    "lock_free" -> lower_stm_1(fn_cnt, em, cname, "s1_lock_free", avs, false),
+    "lock_is_held" -> lower_stm_1(fn_cnt, em, cname, "s1_lock_is_held", avs, true),
+    "lock_acq_count" -> lower_stm_1(fn_cnt, em, cname, "s1_lock_acq_count", avs, false),
+    "tvar_new" -> lower_stm_1(fn_cnt, em, cname, "s1_tvar_new", avs, false),
+    "tvar_free" -> lower_stm_1(fn_cnt, em, cname, "s1_tvar_free", avs, false),
+    "tvar_peek" -> lower_stm_1(fn_cnt, em, cname, "s1_tvar_peek", avs, false),
+    "tvar_version" -> lower_stm_1(fn_cnt, em, cname, "s1_tvar_version", avs, false),
+    "stm_read" -> lower_stm_1(fn_cnt, em, cname, "s1_stm_read_cur", avs, false),
+    "stm_write" -> lower_stm_2(fn_cnt, em, cname, "s1_stm_write_cur", avs),
+    "stm_retry" -> if avs.len != 0 { err_check("`stm_retry` expects 0 arguments") } else {
+        (b1, z0) = irb_const_i64(em.b, 0);
+        (em1, rv) = emit_rt_call(fn_cnt, Emit(b: b1, exts: em.exts), "s1_stm_retry", [z0]);
+        (em1, #val(rv, #int))
+    },
+    "stm_abort" -> if avs.len != 0 { err_check("`stm_abort` expects 0 arguments") } else {
+        (b1, z0) = irb_const_i64(em.b, 0);
+        (em1, rv) = emit_rt_call(fn_cnt, Emit(b: b1, exts: em.exts), "s1_stm_abort", [z0]);
+        (em1, #val(rv, #int))
+    },
+    "stm_bump_version" -> lower_stm_1(fn_cnt, em, cname, "s1_stm_bump_tvar_version", avs, false),
+    _ -> #notBuiltin,
+};
