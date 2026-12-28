@@ -105,7 +105,7 @@ main() -&gt; <b>int</b> = { x = 1 };                        <i>// ✗ E_DEAD_EFF
 f(m) { r = { m.stdout &lt;- "a"; }; _ = r; }         <i>// ✗ E_EMPTY_BLOCK_VALUE</i>
 main() -&gt; <b>int</b> { 1; 2 }                            <i>// ✗ E_MULTIPLE_BARE_EXPRESSIONS</i>
 main() -&gt; <b>int</b> { ; 0 }                             <i>// ✗ E_SYN_EMPTY_STMT (stray empty `;`)</i>
-f(c: <b>bool</b>) { <b>if</b> c { g(); }; }                     <i>// ✗ E_SYN_EMPTY_STMT (forbidden `;` on non-bound `if`/`for`)</i>
+f(c: <b>bool</b>) { <b>if</b> c { g(); }; }                    <i>// ✗ E_SYN_EMPTY_STMT (forbidden `;` on non-bound `if`/`for`)</i>
 f() { st = <b>loop</b> i { <b>initial</b> .acc = 0; <b>while</b> i &lt; 3; acc' = acc + i; }; st.acc } <i>// ✗ E_SYN_UNDOTTED_FIELD_REF</i>
 f(n: <b>int</b>) { k = n + 1; { a: k, b: k + 1 } }      <i>// ✗ W_REDUNDANT_BLOCK_RETURN (use `.a = k; .b = k + 1;`)</i>
 main() -&gt; <b>int</b> { dead = 1 + 2; 0 }                 <i>// ✗ W_UNUSED_VALUE</i></code></pre>
@@ -500,7 +500,8 @@ main() -&gt; <b>int</b> {
   - Use selective package imports (`import syntax.token.{Token, TokenKind};` — acyclic, zero wildcards) and domain-qualified `import libzed.<domain>.<mod>;`.
   - Include concise `//!` module doc headers documenting pure-Zed invariants and ownership under `zed/selfhost/`, `zed/backend/`, or `zed/lib/` with zero shims or incomplete code; return updated state by value `(next_state, out)` or `#ok(val) | #err(Err)`; keep **100%** of modules transitively reachable from tests; verify **4-way differential parity** (`zed-kernel == Pre-PE JIT == Post-PE JIT == stripped AOT ELF < 1 MB`, `0` debug bytes, `0` RPATH, `0` compiler symbols, `live_objects() == 0`) and `1x -> 8x` PMU scaling (`<= 9.0x`).
 
-<pre><code><i>// Form 0 effect-only helper taking explicit capability handle `m`; port pushes work inside nested `if`/`match`/`for`/`loop` (`ZED-006`/`ZED-024`).</i>
+<pre><code><i>// Form 0 effect-only helper taking explicit capability handle `m`;</i>
+<i>// port pushes work inside nested `if`/`match`/`for`/`loop` (`ZED-006`/`ZED-024`).</i>
 log_msg(m, flag: <b>bool</b>, msg: <b>Utf8String</b>) {
     <b>if</b> flag {
         m.stdout &lt;- msg;

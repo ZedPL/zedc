@@ -160,7 +160,7 @@ transformVec3: (
     <b><i>@borrowed</i></b> mat: [<b>f32</b>],
 ) -&gt; [Vec3] <b>with</b> <b>commutes</b>(<b>#all</b>);</code></pre>
 
-> **Normative Contract vs. Incremental Backend Lowering:** The C ABI slice pairs, unique out-buffer protocol, and `E_DENSE_ELEM_PTR_BORROW` rejection rule define the normative `@borrowed` FFI contract. The selfhost lexer, parser, and `zedc_full` checker accept `@dense [T]`, `@unboxed [T]`, `@borrowed`, Hurwitz (`[complex(T)]`/`[quat(T)]`/`[oct(T)]`), and `[f4]`/`1.0f4` surface forms and statically emit `E_DENSE_ELEM_PTR_BORROW`, while runtime slice-borrow primitives and word-granularity `@dense` ABI layouts (`zed/prelude/rt_core/abi_layout.zed`, `zed/prelude/rt_core/rt_packed_dense.zed`) implement the underlying buffer contracts; full native packed-storage codegen lowering remains incremental.
+> **Normative Contract & Pure-Zed Enforcement:** The C ABI slice pairs, unique out-buffer protocol, and `E_DENSE_ELEM_PTR_BORROW` rejection rule define the normative `@borrowed` FFI contract. The selfhost lexer, parser, `zed/selfhost/check/pillars/` (`borrowed_dense_ffi.zed`, `packed_layout.zed`, `unboxed_check.zed`), and `zed/selfhost/zedc_full/boot_dense_borrow.zed` accept `@dense [T]`, `@unboxed [T]`, `@borrowed`, Hurwitz (`[complex(T)]`/`[quat(T)]`/`[oct(T)]`), and `[f4]`/`1.0f4e2m1` surface forms and statically emit `E_DENSE_ELEM_PTR_BORROW`, while `zed/selfhost/codegen/pillar_ffi_abi.zed`, `zed/prelude/rt_core/{abi_layout,rt_packed_dense}.zed`, and `zed/prelude/rt_kernel_ext/rtke_packed_dense_raw.zed` implement the underlying slice-borrow and word-granularity `@dense` ABI contracts.
 
 ---
 

@@ -366,9 +366,55 @@ main() -&gt; <b>int</b> {
    mismatches fail at compile time with zero runtime overhead.
 3. **Shaped 2D arrays, unified `quat`/`oct`, `parse_pos_int`, & chunked-50 matrix-chain DP:**
    Use shaped multi-dimensional array syntax (`[int; n, m]` / `[f64; 2, 3]`), unified prelude
-   constructors `quat(...)` / `oct(...)` (`zed/prelude/algebras.zed`), stdlib `parse_pos_int`
-   (`zed/lib/text/parse_num.zed`) instead of ad-hoc ASCII loops, and `zed/lib/linalg/matrix_chain_dp.zed`
-   for exact $O(n^3)$ (up to 50 matrices) + $O(n)$ chunked-50 hierarchical matrix-chain DP.
+   constructors `complex(...)` / `quat(...)` / `oct(...)` (`zed/prelude/algebras.zed`), stdlib
+   `parse_pos_int` (`zed/lib/text/parse_num.zed`) instead of ad-hoc ASCII loops, and
+   `zed/lib/linalg/matrix_chain_dp.zed` for exact $O(n^3)$ (up to 50 matrices) + $O(n)$
+   chunked-50 hierarchical matrix-chain DP.
+4. **Zero-copy `@borrowed` slice FFI, Option A packed primitives & Hurwitz `[Complex]`/`[Quat]`/`[Oct]`, word-granularity `@dense [T]`, nested auto swap-out `RC == 1`, monomorphized generics, & `@unboxed` flat structs:**
+   - **Zero-copy `@borrowed` `(ptr, len)` slice FFI + unique out-buffers:** Mark read-only
+     `@foreign("c", ...)` buffer params `@borrowed` to pass flat `Bytes`, `Utf8String`, Option A
+     1 B sub-byte & exact `1/2/4/8/16 B` primitives (`[bool]`, `[f4]`, `[f32]`, `[f64]`,
+     `[int]`), all 3 Hurwitz algebras (`[Complex(T)]`/`[complex(T)]`, `[Quat(T)]`/`[quat(T)]`,
+     `[Oct(T)]`/`[oct(T)]` — `[oct(f64)]` = 64 B cache line), and `@unboxed [T]` as zero-copy
+     `(const T *, len)` slices with invariant RC (`rc_after == rc_before`; wide-tries
+     auto-flatten transparently); opt-in `@dense [T]` borrows strictly as raw bytes
+     `(const uint8_t *, byte_len)` (`byte_len == (len * W + 7) >> 3`, tail bits `0`, guard word
+     excluded; typed element-pointer borrows fail closed with `E_DENSE_ELEM_PTR_BORROW`). Pair
+     read-only `@borrowed` inputs with freshly owned `RC == 1` unique out-buffers for C writes.
+   - **Packed `[f32]` 4-ISA SIMD & opt-in word-granularity `@dense [T]`:** Contiguous 4-byte
+     `[f32]` (`S1_ARR_AUX_PACKED_F32`, `elem_rc = 0`) auto-vectorizes across ARM64 NEON `f32x4`,
+     x86-64 AVX2 `f32x8`, RISC-V 64 RVV `e32`, and WASM SIMD128 `f32x4` (`@approx`-gated FMA).
+     Opt into `@dense [bool]` / `@dense [f4]` / `@dense [int[0..=7]]` (`1 <= W <= 63`) for
+     LSB-first bit packing over owned native words (`+1` zero guard word for straddling widths,
+     canonical tail-zero for mask-free word-wide `==`/`hash`/`popcount`).
+   - **Nested auto swap-out (`cs[c]*.method(...)`), monomorphized generics, & `@unboxed` structs:**
+     Write `cs[c]*.push(v)` / `bodies[i]*.step(dt)` on uniquely owned `[[f64]]` / `[Struct]` so
+     compiler auto swap-out (`s1_arr_take_slot`/`put_slot`/`restore_slot`) preserves inner
+     `RC == 1` in-place reuse. Use parenthesized generics (`struct Handle(T)`, `struct Assets(T)`,
+     never `<>`) and `@unboxed struct Vec3 { x: f32, y: f32, z: f32 }` for zero-box AoS `[Vec3]`.
+
+<pre><code><i>// `@unboxed` flat structs, monomorphized generics, `@borrowed` slice FFI, `@dense [f4]`,</i>
+<i>// packed `[f32]` SIMD, and nested `RC == 1` auto swap-out (`cs[c]*.push(v)`):</i>
+<b><i>@unboxed</i></b>
+<b>struct</b> Vec3 { x: <b>f32</b>, y: <b>f32</b>, z: <b>f32</b> }
+
+<b>struct</b> Handle(T) { id: <b>int</b>, payload: T }
+
+<b>struct</b> Assets(T) { items: [T], root: Handle(T) }
+
+<b><i>@foreign</i></b>("c", "vec3_dot_sum")
+vec3_dot_sum: (<b><i>@borrowed</i></b> a: [Vec3], <b><i>@borrowed</i></b> b: [Vec3]) -&gt; <b>f32</b> <b>with</b> <b>commutes</b>(<b>#all</b>);
+
+<b><i>@foreign</i></b>("c", "fp4_dot")
+fp4_dot: (<b><i>@borrowed</i></b> w: <b><i>@dense</i></b> [<b>f4</b>], n: <b>u64</b>, <b><i>@borrowed</i></b> x: [<b>f32</b>]) -&gt; <b>f32</b> <b>with</b> <b>commutes</b>(<b>#all</b>);
+
+append_slot(cs: [[<b>f64</b>]], c: <b>int</b>, v: <b>f64</b>) -&gt; [[<b>f64</b>]] = <b>loop</b> i {
+    <b>initial</b> .grid = cs;
+    <b>while</b> i &lt; 1;
+    <b>if</b> c &gt;= 0 &amp;&amp; c &lt; .grid.len {
+        .grid[c]*.push(v);
+    }
+}.grid;</code></pre>
 
 <pre><code>ESCAPE_CP = <b>IntervalSet</b>([0..&lt;32, 34, 92, 127]);
 
