@@ -1,0 +1,500 @@
+//! Pure-Zed Pillar 2b user-facing explicit SIMD vector lowering (`f32x4`, `f64x2`, `i32x4`, `u8x16`) across
+//! `stage1_driver` Low-ZIR calls and x64 AVX2, ARM64 NEON, and RV64 RVV 1.0 (`PortCaps = []`).
+
+PortCaps = [];
+
+import arm64_full.arm64_neon_f32x4.{NeonF32Err, enc_dup_4s, enc_dup_s_lane, enc_eor_16b, enc_fadd_4s};
+import arm64_full.arm64_neon_f32x4.{enc_faddp_4s, enc_fdiv_4s, enc_fmla_4s, enc_fmul_4s, enc_fsub_4s};
+import arm64_full.arm64_neon_f32x4.{enc_ldr_q, enc_str_q, f32x4_words_to_le32};
+import bytes_util.{fits_i32};
+import encode_simd.{calc_modrm_rr, emit_modrm_mem, reg_ok};
+import isa_tiers.{FEAT, isa_has_features};
+import riscv64_full.encode_fp_rvv.{RvFpEncErr, RvFpEncRes, enc_vadd_vv, enc_vfadd_vv, enc_vfmacc_vv};
+import riscv64_full.encode_fp_rvv.{enc_vfmul_vv, enc_vfredosum_vs, enc_vle64_v, enc_vmul_vv, enc_vse64_v};
+import riscv64_full.encode_fp_rvv.{enc_vsetvli, make_vtypei};
+import simd_avx2.{AVX2_OP, Avx2EncErr, avx2_encode_checked, mk_avx2_mem, mk_avx2_rrr, mk_vzeroupper};
+import stage1_driver.lower_box.{emit_rt_call, emit_rt_call_f64};
+import stage1_driver.lower_builtins_rt.{arg_word_or_zero};
+import stage1_driver.lower_frames.{Emit, LowerVal};
+import stage1_driver.s1_types.{S1Type};
+import stage1_driver.types.{CompileErr, err_check};
+import x64_avx2_f32x8.{F32EncErr, F32Inst, f32_emit_vex, f32_encode_checked, f32_mem, f32_rr, f32_rrr};
+import x64_enc_consts.{VEX};
+
+type SimdVecTy = #f32x4 | #f64x2 | #i32x4 | #u8x16;
+
+type SimdUserOp = #splat
+    | #add
+    | #sub
+    | #mul
+    | #div
+    | #xor
+    | #fma
+    | #dot
+    | #load
+    | #store
+    | #extract
+    | #insert;
+
+type SimdTargetIsa = #x64Avx2 | #arm64Neon | #rv64Rvv;
+
+type SimdUserErr = #invalidVecTy
+    | #invalidOp
+    | #invalidLane
+    | #invalidReg
+    | #unsupportedFeature
+    | #strictFpContractForbidden
+    | #cryptosafeViolation
+    | #unalignedOffset;
+
+struct SimdUserSpec { vec_ty: SimdVecTy, op: SimdUserOp, arity: int }
+
+struct SimdUserReq {
+    isa: SimdTargetIsa,
+    vec_ty: SimdVecTy,
+    op: SimdUserOp,
+    dst: int,
+    src1: int,
+    src2: int,
+    lane: int,
+    disp: int,
+    host_features: int,
+    allow_approx: bool,
+    cryptosafe: bool,
+}
+
+struct SimdLoweredCode {
+    isa: SimdTargetIsa,
+    vec_ty: SimdVecTy,
+    op: SimdUserOp,
+    bytes: [int],
+    words: [int],
+    inst_count: int,
+    uses_fma: bool,
+    has_vzeroupper: bool,
+}
+
+simd_vec_lanes(ty: SimdVecTy) -> int = match ty { #f32x4 -> 4, #f64x2 -> 2, #i32x4 -> 4, #u8x16 -> 16 };
+
+simd_vec_elem_bytes(ty: SimdVecTy) -> int = match ty { #f32x4 -> 4, #f64x2 -> 8, #i32x4 -> 4, #u8x16 -> 1 };
+
+simd_vec_is_fp(ty: SimdVecTy) -> bool = ty is #f32x4 || ty is #f64x2;
+
+simd_vec_name(ty: SimdVecTy) -> Utf8String = match ty {
+    #f32x4 -> "f32x4",
+    #f64x2 -> "f64x2",
+    #i32x4 -> "i32x4",
+    #u8x16 -> "u8x16",
+};
+
+simd_op_name(op: SimdUserOp) -> Utf8String = match op {
+    #splat -> "splat",
+    #add -> "add",
+    #sub -> "sub",
+    #mul -> "mul",
+    #div -> "div",
+    #xor -> "xor",
+    #fma -> "fma",
+    #dot -> "dot",
+    #load -> "load",
+    #store -> "store",
+    #extract -> "extract",
+    #insert -> "insert",
+};
+
+simd_op_arity(op: SimdUserOp) -> int = match op {
+    #splat -> 1,
+    (#add | #sub | #mul | #div | #xor | #dot | #load | #extract) -> 2,
+    (#fma | #store | #insert) -> 3,
+};
+
+simd_op_supported_for(ty: SimdVecTy, op: SimdUserOp) -> bool = match op {
+    (#div | #fma) -> simd_vec_is_fp(ty),
+    #xor -> !simd_vec_is_fp(ty),
+    (#mul | #dot) -> !(ty is #u8x16),
+    _ -> true,
+};
+
+local parse_vec_prefix(c: Utf8String) -> (SimdVecTy, Utf8String) | #notSimd = if c.starts_with("f32x4_") {
+    (#f32x4, c.slice(6, c.byte_len))
+} else if c.starts_with("f64x2_") { (#f64x2, c.slice(6, c.byte_len)) } else if c.starts_with("i32x4_") {
+    (#i32x4, c.slice(6, c.byte_len))
+} else if c.starts_with("u8x16_") { (#u8x16, c.slice(6, c.byte_len)) } else { #notSimd };
+
+local parse_op_suffix(s: Utf8String) -> SimdUserOp | #notSimd = match s {
+    "splat" -> #splat,
+    "add" -> #add,
+    "sub" -> #sub,
+    "mul" -> #mul,
+    "div" -> #div,
+    "xor" -> #xor,
+    "fma" -> #fma,
+    "dot" -> #dot,
+    "load" -> #load,
+    "store" -> #store,
+    "extract" -> #extract,
+    "insert" -> #insert,
+    _ -> #notSimd,
+};
+
+parse_simd_user_builtin(c: Utf8String) -> SimdUserSpec | #notSimd = match parse_vec_prefix(c) {
+    #notSimd -> #notSimd,
+    (vty, suf) -> match parse_op_suffix(suf) {
+        #notSimd -> #notSimd,
+        op -> if simd_op_supported_for(vty, op) {
+            SimdUserSpec(vec_ty: vty, op:, arity: simd_op_arity(op))
+        } else { #notSimd },
+    },
+};
+
+is_simd_user_builtin_name(c: Utf8String) -> bool = parse_simd_user_builtin(c) is SimdUserSpec;
+
+/// Lowers a surface SIMD builtin call into validated `stage1_driver` Low-ZIR (`s1_simd_<vec>_<op>`).
+try_lower_simd_user_call(fc: int, em: Emit, c: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
+    | #notSimd
+    | CompileErr = match parse_simd_user_builtin(c) {
+    #notSimd -> #notSimd,
+    spec -> if avs.len != spec.arity {
+        err_check("E_SIMD_ARITY: `" ++ c ++ "` expects exact SIMD operand count")
+    } else if em.b.cryptosafe && simd_vec_is_fp(spec.vec_ty) {
+        err_check("E_CRYPTOSAFE_SIMD_FP: floating-point SIMD `" ++ c ++ "` forbidden in `@cryptosafe`")
+    } else {
+        st = loop k {
+            initial .cur = em;
+            initial .ws: [int] = [];
+            initial .err: CompileErr | #none = #none;
+            while k < avs.len && err is #none;
+            (cur', ws', err') = match arg_word_or_zero(fc, cur, avs, k) {
+                #err(e) -> (cur, ws, #err(e)),
+                (e1, w) -> (e1, ws.push(w), err),
+            };
+        };
+        match st.err {
+            #err(e) -> #err(e),
+            #none -> {
+                rn = "s1_simd_" ++ simd_vec_name(spec.vec_ty) ++ "_" ++ simd_op_name(spec.op);
+                if simd_vec_is_fp(spec.vec_ty) && (spec.op is #extract || spec.op is #dot) {
+                    (e2, fv) = emit_rt_call_f64(fc, st.cur, rn, st.ws);
+                    (e2, #val(fv, #f64))
+                } else {
+                    rty: S1Type = if spec.op is #store then #unit else #int;
+                    (e2, rv) = emit_rt_call(fc, st.cur, rn, st.ws);
+                    (e2, #val(rv, rty))
+                }
+            },
+        }
+    },
+};
+
+local validate_req(r: SimdUserReq) -> #ok | SimdUserErr = if !simd_op_supported_for(r.vec_ty, r.op) {
+    #invalidOp
+} else if r.op is #fma && !r.allow_approx { #strictFpContractForbidden } else if r.cryptosafe
+    && simd_vec_is_fp(r.vec_ty)
+    && !(r.op is #load || r.op is #store) { #cryptosafeViolation } else if (r.op is #extract
+    || r.op is #insert)
+    && (r.lane < 0 || r.lane >= simd_vec_lanes(r.vec_ty)) { #invalidLane } else { #ok };
+
+local mk_code(
+    isa: SimdTargetIsa,
+    r: SimdUserReq,
+    bs: [int],
+    ws: [int],
+    ic: int,
+    vzu: bool,
+) -> SimdLoweredCode = SimdLoweredCode(
+    isa:,
+    vec_ty: r.vec_ty,
+    op: r.op,
+    bytes: bs,
+    words: ws,
+    inst_count: ic,
+    uses_fma: r.op is #fma,
+    has_vzeroupper: vzu,
+);
+
+local bf(v: int, lo: int, w: int) -> int = shl(bitAnd(v, shl(1, w) - 1), lo);
+
+local ok3(r: SimdUserReq) -> bool = r.dst >= 0
+    && r.dst <= 31
+    && r.src1 >= 0
+    && r.src1 <= 31
+    && r.src2 >= 0
+    && r.src2 <= 31;
+
+local map_neon_err(e: NeonF32Err) -> SimdUserErr = match e {
+    #invalidReg -> #invalidReg,
+    #invalidLane -> #invalidLane,
+    #strictFpContractForbidden -> #strictFpContractForbidden,
+    #cryptosafeSkipped -> #cryptosafeViolation,
+    #unsupportedFeature -> #unsupportedFeature,
+    (#unalignedOffset | #offsetOutOfRange) -> #unalignedOffset,
+    _ -> #invalidOp,
+};
+
+local vex128(b: [int], d: int, s1: int, s2: int, mp: int, pp: int, opc: int) -> [int] = f32_emit_vex(
+    b,
+    d,
+    s1,
+    s2,
+    mp,
+    0,
+    0,
+    pp,
+)
+    .push(opc)
+    .push(calc_modrm_rr(d, s2));
+
+local enc_f32_one(r: SimdUserReq, inst: F32Inst) -> ([int], int, bool)
+    | SimdUserErr = match f32_encode_checked([], inst, r.host_features, r.cryptosafe, r.allow_approx) {
+    #unsupportedFeature -> #unsupportedFeature,
+    #cryptosafeViolation -> #cryptosafeViolation,
+    #fmaApproxForbidden -> #strictFpContractForbidden,
+    #invalidInst -> #invalidReg,
+    bs -> (bs, 1, false),
+};
+
+local lower_x64_f32x4(req: SimdUserReq) -> ([int], int, bool) | SimdUserErr {
+    (d, s1, s2) = (req.dst, req.src1, req.src2);
+    match req.op {
+        #load -> enc_f32_one(req, f32_mem(#vmovupsLd, #vex128, d, s1, req.disp)),
+        #store -> enc_f32_one(req, f32_mem(#vmovupsSt, #vex128, d, s1, req.disp)),
+        #splat -> enc_f32_one(req, f32_rr(#vbroadcastssRr, #vex128, d, s1)),
+        #add -> enc_f32_one(req, f32_rrr(#vaddps, #vex128, d, s1, s2)),
+        #sub -> enc_f32_one(req, f32_rrr(#vsubps, #vex128, d, s1, s2)),
+        #mul -> enc_f32_one(req, f32_rrr(#vmulps, #vex128, d, s1, s2)),
+        #div -> enc_f32_one(req, f32_rrr(#vdivps, #vex128, d, s1, s2)),
+        #fma -> enc_f32_one(req, f32_rrr(#vfmadd231ps, #vex128, d, s1, s2)),
+        #dot -> match enc_f32_one(req, f32_rrr(#vmulps, #vex128, d, s1, s2)) {
+            (e is SimdUserErr) -> e,
+            (b0, _, _) -> (vex128(vex128(b0, d, d, d, 1, 3, 0x7C), d, d, d, 1, 3, 0x7C), 3, false),
+        },
+        #extract -> (vex128([], s1, 0, d, 3, 1, 0x17).push(req.lane), 1, false),
+        #insert -> (vex128([], d, s1, s2, 3, 1, 0x21).push(shl(req.lane, 4)), 1, false),
+        _ -> #invalidOp,
+    }
+}
+
+local lower_x64_f64x2(req: SimdUserReq) -> ([int], int, bool) | SimdUserErr {
+    (d, s1, s2, hf, cs) = (req.dst, req.src1, req.src2, req.host_features, req.cryptosafe);
+    (m0f, p66) = (VEX[#map_0f], VEX[#pp_66]);
+    if req.op is #splat { (vex128([], d, s1, s1, m0f, p66, 0x14), 1, false) } else if req.op is #dot {
+        (vex128(vex128([], d, s1, s2, m0f, p66, 0x59), d, d, d, m0f, p66, 0x7C), 2, false)
+    } else if req.op is #extract || req.op is #insert {
+        (vex128([], d, s1, if req.op is #extract then s1 else s2, m0f, p66, 0xC6).push(req.lane), 1, false)
+    } else {
+        inst = match req.op {
+            #load -> mk_avx2_mem(AVX2_OP[#vmovupd_load], d, s1, req.disp),
+            #store -> mk_avx2_mem(AVX2_OP[#vmovupd_store], d, s1, req.disp),
+            #add -> mk_avx2_rrr(AVX2_OP[#vaddpd], d, s1, s2),
+            #sub -> mk_avx2_rrr(AVX2_OP[#vsubpd], d, s1, s2),
+            #mul -> mk_avx2_rrr(AVX2_OP[#vmulpd], d, s1, s2),
+            #div -> mk_avx2_rrr(AVX2_OP[#vdivpd], d, s1, s2),
+            _ -> mk_avx2_rrr(AVX2_OP[#vfmadd231pd], d, s1, s2),
+        };
+        match avx2_encode_checked([], inst, hf, cs) {
+            #unsupportedFeature -> #unsupportedFeature,
+            #cryptosafeViolation -> #cryptosafeViolation,
+            #invalidInst -> #invalidReg,
+            b0 -> match avx2_encode_checked(b0, mk_vzeroupper(), hf, cs) {
+                (e is Avx2EncErr) -> #invalidReg,
+                b1 -> (b1, 2, true),
+            },
+        }
+    }
+}
+
+local lower_x64_int_vec(req: SimdUserReq) -> ([int], int, bool) | SimdUserErr {
+    (d, s1, s2, is_u8) = (req.dst, req.src1, req.src2, req.vec_ty is #u8x16);
+    (m0f, m38, m3a, p66) = (VEX[#map_0f], VEX[#map_0f38], VEX[#map_0f3a], VEX[#pp_66]);
+    match req.op {
+        (#load | #store) -> if !fits_i32(req.disp) { #unalignedOffset } else {
+            opc = if req.op is #load then 0x6F else 0x7F;
+            (emit_modrm_mem(f32_emit_vex([], d, 0, s1, m0f, 0, 0, 2).push(opc), d, s1, req.disp), 1, false)
+        },
+        #splat -> (vex128([], d, 0, s1, m38, p66, if is_u8 then 0x78 else 0x58), 1, false),
+        #add -> (vex128([], d, s1, s2, m0f, p66, if is_u8 then 0xFC else 0xFE), 1, false),
+        #sub -> (vex128([], d, s1, s2, m0f, p66, if is_u8 then 0xF8 else 0xFA), 1, false),
+        #xor -> (vex128([], d, s1, s2, m0f, p66, 0xEF), 1, false),
+        #mul -> (vex128([], d, s1, s2, m38, p66, 0x40), 1, false),
+        #dot -> {
+            b0 = vex128([], d, s1, s2, m38, p66, 0x40);
+            (vex128(vex128(b0, d, d, d, m38, p66, 0x02), d, d, d, m38, p66, 0x02), 3, false)
+        },
+        #extract -> (vex128([], s1, 0, d, m3a, p66, if is_u8 then 0x14 else 0x16).push(req.lane), 1, false),
+        #insert -> (vex128([], d, s1, s2, m3a, p66, if is_u8 then 0x20 else 0x22).push(req.lane), 1, false),
+        _ -> #invalidOp,
+    }
+}
+
+/// Lowers one explicit user-facing SIMD op to x64 AVX2/VEX machine bytes.
+lower_simd_user_x64(req: SimdUserReq) -> SimdLoweredCode | SimdUserErr = match validate_req(req) {
+    (e is SimdUserErr) -> e,
+    #ok -> {
+        need = if req.op is #fma then bitOr(FEAT[#avx2], FEAT[#fma]) else FEAT[#avx2];
+        ok_regs = reg_ok(req.dst) && reg_ok(req.src1) && reg_ok(req.src2);
+        if !ok_regs { #invalidReg } else if !isa_has_features(req.host_features, need) {
+            #unsupportedFeature
+        } else {
+            r2 = req with { host_features = bitOr(req.host_features, FEAT[#avx]) };
+            res = match req.vec_ty {
+                #f32x4 -> lower_x64_f32x4(r2),
+                #f64x2 -> lower_x64_f64x2(r2),
+                (#i32x4 | #u8x16) -> lower_x64_int_vec(r2),
+            };
+            match res { (e is SimdUserErr) -> e, (bs, ic, vzu) -> mk_code(#x64Avx2, req, bs, [], ic, vzu) }
+        }
+    },
+};
+
+local neon_v3(base: int, vd: int, vn: int, vm: int) -> int = bitOr(
+    base,
+    bitOr(bf(vm, 16, 5), bitOr(bf(vn, 5, 5), bf(vd, 0, 5))),
+);
+
+local neon_w1(r: int | NeonF32Err) -> [int] | SimdUserErr = match r {
+    (e is NeonF32Err) -> map_neon_err(e),
+    w -> [w],
+};
+
+local lower_arm64_f32x4(req: SimdUserReq) -> [int] | SimdUserErr {
+    (d, s1, s2) = (req.dst, req.src1, req.src2);
+    match req.op {
+        #load -> neon_w1(enc_ldr_q(d, s1, req.disp)),
+        #store -> neon_w1(enc_str_q(d, s1, req.disp)),
+        #splat -> neon_w1(enc_dup_4s(d, s1)),
+        #add -> neon_w1(enc_fadd_4s(d, s1, s2)),
+        #sub -> neon_w1(enc_fsub_4s(d, s1, s2)),
+        #mul -> neon_w1(enc_fmul_4s(d, s1, s2)),
+        #div -> neon_w1(enc_fdiv_4s(d, s1, s2)),
+        #fma -> neon_w1(enc_fmla_4s(d, s1, s2, req.allow_approx)),
+        #dot -> match (enc_fmul_4s(d, s1, s2), enc_faddp_4s(d, d, d)) {
+            ((e is NeonF32Err), _) -> map_neon_err(e),
+            (_, (e is NeonF32Err)) -> map_neon_err(e),
+            (w0, w1) -> [w0, w1, w1],
+        },
+        #extract -> neon_w1(enc_dup_s_lane(d, s1, req.lane)),
+        #insert -> [bitOr(0x6E040400, bitOr(bf(req.lane, 19, 2), bitOr(bf(s2, 5, 5), bf(d, 0, 5))))],
+        _ -> #invalidOp,
+    }
+}
+
+local neon_lane_w(base: int, ty: SimdVecTy, lane: int, rn: int, rd: int) -> int {
+    im = match ty {
+        #f64x2 -> bitOr(8, shl(lane, 4)),
+        #i32x4 -> bitOr(4, shl(lane, 3)),
+        _ -> bitOr(1, shl(lane, 1)),
+    };
+    bitOr(base, bitOr(bf(im, 16, 5), bitOr(bf(rn, 5, 5), bf(rd, 0, 5))))
+}
+
+local lower_arm64_other(req: SimdUserReq) -> [int] | SimdUserErr {
+    (d, s1, s2, ty) = (req.dst, req.src1, req.src2, req.vec_ty);
+    match req.op {
+        #load -> neon_w1(enc_ldr_q(d, s1, req.disp)),
+        #store -> neon_w1(enc_str_q(d, s1, req.disp)),
+        #xor -> neon_w1(enc_eor_16b(d, s1, s2)),
+        #splat -> [
+            bitOr(
+                match ty { #f64x2 -> 0x4E080400, #i32x4 -> 0x4E040C00, _ -> 0x4E010C00 },
+                bitOr(bf(s1, 5, 5), bf(d, 0, 5)),
+            ),
+        ],
+        #add -> [
+            neon_v3(match ty { #f64x2 -> 0x4E60D400, #i32x4 -> 0x4EA08400, _ -> 0x4E208400 }, d, s1, s2),
+        ],
+        #sub -> [
+            neon_v3(match ty { #f64x2 -> 0x4EE0D400, #i32x4 -> 0x6EA08400, _ -> 0x6E208400 }, d, s1, s2),
+        ],
+        #mul -> [neon_v3(if ty is #f64x2 then 0x6E60DC00 else 0x4EA09C00, d, s1, s2)],
+        #div -> [neon_v3(0x6E60FC00, d, s1, s2)],
+        #fma -> [neon_v3(0x4E60CC00, d, s1, s2)],
+        #dot -> if ty is #f64x2 {
+            [neon_v3(0x6E60DC00, d, s1, s2), bitOr(0x7E70D800, bitOr(bf(d, 5, 5), bf(d, 0, 5)))]
+        } else {
+            wp = neon_v3(0x4EA0BC00, d, d, d);
+            [neon_v3(0x4EA09C00, d, s1, s2), wp, wp]
+        },
+        #extract -> [neon_lane_w(if ty is #f64x2 then 0x4E003C00 else 0x0E003C00, ty, req.lane, s1, d)],
+        #insert -> [neon_lane_w(0x4E001C00, ty, req.lane, s2, d)],
+    }
+}
+
+/// Lowers one explicit user-facing SIMD op to ARM64 NEON 32-bit words and LE32 bytes.
+lower_simd_user_arm64(req: SimdUserReq) -> SimdLoweredCode | SimdUserErr = match validate_req(req) {
+    (e is SimdUserErr) -> e,
+    #ok -> if !ok3(req) { #invalidReg } else {
+        match if req.vec_ty is #f32x4 then lower_arm64_f32x4(req) else lower_arm64_other(req) {
+            (e is SimdUserErr) -> e,
+            ws -> mk_code(#arm64Neon, req, f32x4_words_to_le32(ws), ws, ws.len, false),
+        }
+    },
+};
+
+local rvv_w(f6: int, vm: int, s2: int, s1: int, f3: int, d: int) -> int = bitOr(
+    bitOr(bitOr(0x57, shl(d, 7)), shl(f3, 12)),
+    bitOr(bitOr(shl(s1, 15), shl(s2, 20)), bitOr(shl(vm, 25), shl(f6, 26))),
+);
+
+local rvv_mw(opc: int, wf3: int, reg: int, rs1: int) -> int = bitOr(
+    bitOr(bitOr(opc, shl(reg, 7)), shl(wf3, 12)),
+    bitOr(shl(rs1, 15), shl(1, 25)),
+);
+
+local rv_w1(r: RvFpEncRes) -> [int] | SimdUserErr = match r { #enc32(w) -> [w], #encErr(_) -> #invalidReg };
+
+local lower_rv64_body(req: SimdUserReq) -> [int] | SimdUserErr {
+    (d, s1, s2, is_fp) = (req.dst, req.src1, req.src2, simd_vec_is_fp(req.vec_ty));
+    wf3 = match req.vec_ty { #u8x16 -> 0, (#f32x4 | #i32x4) -> 6, #f64x2 -> 7 };
+    match req.op {
+        #load -> if req.vec_ty is #f64x2 then rv_w1(enc_vle64_v(d, s1, 1)) else [rvv_mw(0x07, wf3, d, s1)],
+        #store -> if req.vec_ty is #f64x2 then rv_w1(enc_vse64_v(d, s1, 1)) else [rvv_mw(0x27, wf3, d, s1)],
+        #splat -> [rvv_w(0x17, 1, 0, s1, if is_fp then 5 else 4, d)],
+        #add -> rv_w1(if is_fp then enc_vfadd_vv(d, s1, s2, 1) else enc_vadd_vv(d, s1, s2, 1)),
+        #sub -> [rvv_w(0x02, 1, s1, s2, if is_fp then 1 else 0, d)],
+        #mul -> rv_w1(if is_fp then enc_vfmul_vv(d, s1, s2, 1) else enc_vmul_vv(d, s1, s2, 1)),
+        #div -> [rvv_w(0x20, 1, s1, s2, 1, d)],
+        #xor -> [rvv_w(0x0B, 1, s1, s2, 0, d)],
+        #fma -> rv_w1(enc_vfmacc_vv(d, s1, s2, 1)),
+        #dot -> if is_fp {
+            match (enc_vfmul_vv(d, s1, s2, 1), enc_vfredosum_vs(d, d, d, 1)) {
+                (#enc32(w0), #enc32(w1)) -> [w0, w1],
+                _ -> #invalidReg,
+            }
+        } else {
+            match enc_vmul_vv(d, s1, s2, 1) {
+                #enc32(w0) -> [w0, rvv_w(0x00, 1, d, d, 2, d)],
+                _ -> #invalidReg,
+            }
+        },
+        #extract -> [rvv_w(0x0F, 1, s1, req.lane, 3, d), rvv_w(0x10, 1, d, 0, if is_fp then 1 else 2, d)],
+        #insert -> [rvv_w(0x0E, 1, s1, req.lane, 3, d), rvv_w(0x10, 1, d, s2, if is_fp then 5 else 6, d)],
+    }
+}
+
+/// Lowers one explicit user-facing SIMD op to RV64 RVV 1.0 (`vsetvli` + op words + LE32 bytes).
+lower_simd_user_rv64(req: SimdUserReq) -> SimdLoweredCode | SimdUserErr = match validate_req(req) {
+    (e is SimdUserErr) -> e,
+    #ok -> if !ok3(req) { #invalidReg } else {
+        sew = match req.vec_ty { #u8x16 -> 0, (#f32x4 | #i32x4) -> 2, #f64x2 -> 3 };
+        match make_vtypei(sew, 0, 1, 1) {
+            (e is RvFpEncErr) -> #invalidOp,
+            vt -> match enc_vsetvli(0, 0, vt) {
+                #encErr(_) -> #invalidOp,
+                #enc32(w_cfg) -> match lower_rv64_body(req) {
+                    (e is SimdUserErr) -> e,
+                    body -> {
+                        ws = [w_cfg] ++ body;
+                        mk_code(#rv64Rvv, req, f32x4_words_to_le32(ws), ws, ws.len, false)
+                    },
+                },
+            },
+        }
+    },
+};
+
+/// Unified cross-ISA dispatcher for Pillar 2b user-facing SIMD lowering (x64 AVX2, ARM64 NEON, RV64 RVV).
+lower_simd_user_isa(req: SimdUserReq) -> SimdLoweredCode | SimdUserErr = match req.isa {
+    #x64Avx2 -> lower_simd_user_x64(req),
+    #arm64Neon -> lower_simd_user_arm64(req),
+    #rv64Rvv -> lower_simd_user_rv64(req),
+};
