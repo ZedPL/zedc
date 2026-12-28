@@ -1,0 +1,429 @@
+//! Red-then-green soundness tests (`PortCaps = []`) verifying that IR optimization passes (GVN/CSE/PRE, LICM,
+//! DCE, SCCP, and constant folding) preserve division/modulo traps, bounds guards, memory-clobbering runtime
+//! stores, checked BigInt ops, RC ordering, and `@cryptosafe`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_CHECKED, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_close_block,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_finish,
+    irb_load_i64,
+    irb_new,
+    irb_open_block,
+    irb_param,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+};
+import stage1_driver.ir_opt_gvn_cse.{optimize_gvn_cse_fn};
+import stage1_driver.ir_opt_licm_scalar.{optimize_licm_scalar_fn};
+import stage1_driver.ir_opt_scalar.{cancel_rc_pairs, fold_constants_and_dce};
+import stage1_driver.ir_opt_sccp.{optimize_sccp_fn};
+import stage1_driver.ir_opt_v11_gvn_pre_hoist.{optimize_v11_gvn_pre_hoist_fn};
+import stage1_driver.ir_opt_v12_const_fold_strength_red.{run_ir_opt_v12_const_fold_strength_red_with_stats};
+import stage1_driver.ir_opt_v13_loop_licm_pure.{run_ir_opt_v13_loop_licm_pure_with_stats};
+import stage1_driver.lower_frames.{ext_pool_intern, ext_pool_new};
+
+/// Symbolic test fixture constants (zero bare magic literals).
+local K = {
+    #disp8 -> 8,
+    #fn_cnt -> 2,
+    #i64_max -> 9223372036854775807,
+    #ten -> 10,
+    #lim -> 16,
+    #fill_byte -> 65,
+    #len8 -> 8,
+};
+
+/// Returns `true` iff [f] passes `ir_validate`.
+local ok_ir(f: IrFunc) -> bool = ir_validate(f) is [int];
+
+/// Counts instructions in [f] matching opcode [op].
+local cnt_op(f: IrFunc, op: int) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    c' = c + (if gi(f.ops, i, -1) == op then 1 else 0);
+}.c;
+
+/// Counts instructions in block [blk] of [f] matching opcode [op].
+local cnt_op_blk(f: IrFunc, blk: int, op: int) -> int {
+    (bs, bl) = (gi(f.block_start, blk, 0), gi(f.block_len, blk, 0));
+    loop k {
+        initial .c = 0;
+        while k < bl;
+        c' = c + (if gi(f.ops, bs + k, -1) == op then 1 else 0);
+    }.c
+}
+
+/// Emits a direct call to symbol [sym] with [args] and immediate [im].
+local emit_call(b0: IrBuilder, sym: int, args: [int], im: int) -> (IrBuilder, int) {
+    (b1, cs, cl) = irb_push_call_args(b0, args);
+    irb_emit(b1, IR[#call], TY[#i64], sym, cs, cl, im, 0)
+}
+
+/// Builds a diamond CFG where both arms execute `div(a, b)` BEFORE `load_i64(ptr, 8)`.
+local build_diamond_div_then_load() -> IrFunc {
+    (b0, cond) = irb_param(irb_new(false), 0, 0);
+    (b1, ptr) = irb_param(b0, 1, 0);
+    (b2, a) = irb_param(b1, 2, 0);
+    (b3, d) = irb_param(b2, 3, 0);
+    (b4, br) = irb_emit_br_placeholder(b3, cond, 1);
+    (b5, _) = irb_open_block(b4);
+    (b6, q1) = irb_emit(b5, IR[#div], TY[#i64], a, d, 0, 0, 0);
+    (b7, l1) = irb_load_i64(b6, ptr, K[#disp8]);
+    (b8, r1) = irb_emit(b7, IR[#add], TY[#i64], q1, l1, 0, 0, 0);
+    (b9, j1) = irb_emit_jmp_placeholder(b8);
+    (b10, b_else) = irb_open_block(b9);
+    b11 = irb_patch_br_else(b10, br, b_else);
+    (b12, q2) = irb_emit(b11, IR[#div], TY[#i64], a, d, 0, 0, 0);
+    (b13, l2) = irb_load_i64(b12, ptr, K[#disp8]);
+    (b14, r2) = irb_emit(b13, IR[#sub], TY[#i64], l2, q2, 0, 0, 0);
+    (b15, j2) = irb_emit_jmp_placeholder(b14);
+    (b16, b_m) = irb_open_block(b15);
+    (b17, phi) = irb_block_param(b16);
+    b18 = irb_patch_jmp_phi(irb_patch_jmp_phi(b17, j1, b_m, [phi], [r1]), j2, b_m, [phi], [r2]);
+    (b19, _) = irb_emit(b18, IR[#ret], TY[#i64], phi, 0, 0, 0, 0);
+    irb_finish(irb_close_block(b19))
+}
+
+/// Builds a loop whose header executes `div(a, d)` BEFORE `load_i64(ptr, 8)` and `rodata_lut_load(idx)`.
+local build_loop_hdr_div_then_load(with_lut: bool, cs: bool) -> IrFunc {
+    (b0, ptr) = irb_param(irb_new(cs), 0, 0);
+    (b1, a) = irb_param(b0, 1, 0);
+    (b2, d) = irb_param(b1, 2, 0);
+    (b3, lim) = irb_const_i64(b2, K[#lim]);
+    (b4, z) = irb_const_i64(b3, 0);
+    (b5, one) = irb_const_i64(b4, 1);
+    (b6, j0) = irb_emit_jmp_placeholder(b5);
+    (b7, hdr) = irb_open_block(b6);
+    (b8, iv) = irb_block_param(b7);
+    (b9, acc) = irb_block_param(b8);
+    b10 = irb_patch_jmp_phi(b9, j0, hdr, [iv, acc], [z, z]);
+    (b11, q) = irb_emit(b10, IR[#div], TY[#i64], a, d, 0, 0, 0);
+    (b12, lv) = irb_load_i64(b11, ptr, K[#disp8]);
+    (b13, tv) = if with_lut { irb_emit(b12, IR[#rodata_lut_load], TY[#i64], d, 0, 0, 0, 0) } else {
+        (b12, lv)
+    };
+    (b14, s0) = irb_emit(b13, IR[#add], TY[#i64], acc, q, 0, 0, 0);
+    (b15, s1) = irb_emit(b14, IR[#add], TY[#i64], s0, lv, 0, 0, 0);
+    (b16, s2) = irb_emit(b15, IR[#add], TY[#i64], s1, tv, 0, 0, 0);
+    (b17, niv) = irb_emit(b16, IR[#add], TY[#i64], iv, one, 0, 0, 0);
+    (b18, cond) = irb_emit(b17, IR[#cmp], TY[#i64], niv, lim, CC[#l], 0, 0);
+    (b19, br) = irb_emit_br_placeholder(b18, cond, hdr + 1);
+    (b20, _) = irb_open_block(b19);
+    (b21, jb) = irb_emit_jmp_placeholder(b20);
+    b22 = irb_patch_jmp_phi(b21, jb, hdr, [iv, acc], [niv, s2]);
+    (b23, b_ex) = irb_open_block(b22);
+    b24 = irb_patch_br_else(b23, br, b_ex);
+    (b25, _) = irb_emit(b24, IR[#ret], TY[#i64], s2, 0, 0, 0, 0);
+    irb_finish(irb_close_block(b25))
+}
+
+/// Builds a loop whose body conditionally executes `rodata_lut_load(idx)` or `load_i64(ptr, 8)` after a
+/// bounds check `iv < lim` (so the body may execute 0 times when `lim == 0`).
+local build_loop_body_guarded_lut_and_load(use_lut: bool) -> IrFunc {
+    (b0, ptr) = irb_param(irb_new(false), 0, 0);
+    (b1, idx) = irb_param(b0, 1, 0);
+    (b2, lim) = irb_param(b1, 2, 0);
+    (b3, z) = irb_const_i64(b2, 0);
+    (b4, one) = irb_const_i64(b3, 1);
+    (b5, j0) = irb_emit_jmp_placeholder(b4);
+    (b6, hdr) = irb_open_block(b5);
+    (b7, iv) = irb_block_param(b6);
+    (b8, acc) = irb_block_param(b7);
+    b9 = irb_patch_jmp_phi(b8, j0, hdr, [iv, acc], [z, z]);
+    (b10, cond) = irb_emit(b9, IR[#cmp], TY[#i64], iv, lim, CC[#l], 0, 0);
+    (b11, br) = irb_emit_br_placeholder(b10, cond, hdr + 1);
+    (b12, _) = irb_open_block(b11);
+    (b13, v) = if use_lut { irb_emit(b12, IR[#rodata_lut_load], TY[#i64], idx, 0, 0, 0, 0) } else {
+        irb_load_i64(b12, ptr, K[#disp8])
+    };
+    (b14, nacc) = irb_emit(b13, IR[#add], TY[#i64], acc, v, 0, 0, 0);
+    (b15, niv) = irb_emit(b14, IR[#add], TY[#i64], iv, one, 0, 0, 0);
+    (b16, jb) = irb_emit_jmp_placeholder(b15);
+    b17 = irb_patch_jmp_phi(b16, jb, hdr, [iv, acc], [niv, nacc]);
+    (b18, b_ex) = irb_open_block(b17);
+    b19 = irb_patch_br_else(b18, br, b_ex);
+    (b20, _) = irb_emit(b19, IR[#ret], TY[#i64], acc, 0, 0, 0, 0);
+    irb_finish(irb_close_block(b20))
+}
+
+/// Builds a loop containing `load_i64(ptr, 8)` in the header and `rt_store_u64(ptr, acc)` in the body.
+local build_loop_with_rt_store() -> IrFunc {
+    (b0, ptr) = irb_param(irb_new(false), 0, 0);
+    (b1, lim) = irb_const_i64(b0, K[#lim]);
+    (b2, z) = irb_const_i64(b1, 0);
+    (b3, one) = irb_const_i64(b2, 1);
+    (b4, j0) = irb_emit_jmp_placeholder(b3);
+    (b5, hdr) = irb_open_block(b4);
+    (b6, iv) = irb_block_param(b5);
+    (b7, acc) = irb_block_param(b6);
+    b8 = irb_patch_jmp_phi(b7, j0, hdr, [iv, acc], [z, z]);
+    (b9, lv) = irb_load_i64(b8, ptr, K[#disp8]);
+    (b10, nacc) = irb_emit(b9, IR[#add], TY[#i64], acc, lv, 0, 0, 0);
+    (b11, cond) = irb_emit(b10, IR[#cmp], TY[#i64], iv, lim, CC[#l], 0, 0);
+    (b12, br) = irb_emit_br_placeholder(b11, cond, hdr + 1);
+    (b13, _) = irb_open_block(b12);
+    (b14, _) = irb_emit(b13, IR[#rt_store_u64], TY[#i64], ptr, nacc, 0, 0, 0);
+    (b15, niv) = irb_emit(b14, IR[#add], TY[#i64], iv, one, 0, 0, 0);
+    (b16, jb) = irb_emit_jmp_placeholder(b15);
+    b17 = irb_patch_jmp_phi(b16, jb, hdr, [iv, acc], [niv, nacc]);
+    (b18, b_ex) = irb_open_block(b17);
+    b19 = irb_patch_br_else(b18, br, b_ex);
+    (b20, _) = irb_emit(b19, IR[#ret], TY[#i64], nacc, 0, 0, 0, 0);
+    irb_finish(irb_close_block(b20))
+}
+
+/// Builds a single-block function: `load_i64(ptr, 8)` -> `rt_store_u64(ptr, val)` -> `load_i64(ptr, 8)`.
+local build_gvn_rt_store_clobber() -> IrFunc {
+    (b0, ptr) = irb_param(irb_new(false), 0, 0);
+    (b1, val) = irb_param(b0, 1, 0);
+    (b2, l1) = irb_load_i64(b1, ptr, K[#disp8]);
+    (b3, _) = irb_emit(b2, IR[#rt_store_u64], TY[#i64], ptr, val, 0, 0, 0);
+    (b4, l2) = irb_load_i64(b3, ptr, K[#disp8]);
+    (b5, sum) = irb_emit(b4, IR[#add], TY[#i64], l1, l2, 0, 0, 0);
+    (b6, _) = irb_emit(b5, IR[#ret], TY[#i64], sum, 0, 0, 0, 0);
+    irb_finish(irb_close_block(b6))
+}
+
+/// Builds a 3-block chain: `b0: load_i64` -> `b1: rt_memset` -> `b2: load_i64`.
+local build_gvn_cross_blk_rt_memset() -> IrFunc {
+    (b0, ptr) = irb_param(irb_new(false), 0, 0);
+    (b1, fill) = irb_const_i64(b0, K[#fill_byte]);
+    (b2, nlen) = irb_const_i64(b1, K[#len8]);
+    (b3, l1) = irb_load_i64(b2, ptr, K[#disp8]);
+    (b4, j0) = irb_emit_jmp_placeholder(b3);
+    (b5, b_mid) = irb_open_block(b4);
+    b6 = irb_patch_jmp_phi(b5, j0, b_mid, [], []);
+    (b7, _) = irb_emit(b6, IR[#rt_memset], TY[#i64], ptr, fill, nlen, 0, 0);
+    (b8, j1) = irb_emit_jmp_placeholder(b7);
+    (b9, b_end) = irb_open_block(b8);
+    b10 = irb_patch_jmp_phi(b9, j1, b_end, [], []);
+    (b11, l2) = irb_load_i64(b10, ptr, K[#disp8]);
+    (b12, sum) = irb_emit(b11, IR[#add], TY[#i64], l1, l2, 0, 0, 0);
+    (b13, _) = irb_emit(b12, IR[#ret], TY[#i64], sum, 0, 0, 0, 0);
+    irb_finish(irb_close_block(b13))
+}
+
+/// Tests V11 GVN/PRE trap ordering and speculative `rodata_lut_load` hoisting soundness.
+local test_v11_pre_trap_and_lut_soundness() -> int {
+    f_dia = build_diamond_div_then_load();
+    if !ok_ir(f_dia) {
+        return 10;
+    };
+    (o_dia, st_dia) = optimize_v11_gvn_pre_hoist_fn(f_dia);
+    if !ok_ir(o_dia) || st_dia.diamond_pre_hoisted != 0 || cnt_op_blk(o_dia, 0, IR[#load_i64]) != 0 {
+        return 11;
+    };
+    f_lp = build_loop_hdr_div_then_load(false, false);
+    if !ok_ir(f_lp) {
+        return 12;
+    };
+    (o_lp, st_lp) = optimize_v11_gvn_pre_hoist_fn(f_lp);
+    if !ok_ir(o_lp) || st_lp.loop_pre_hoisted != 0 || cnt_op_blk(o_lp, 0, IR[#load_i64]) != 0 {
+        return 13;
+    };
+    f_lut = build_loop_body_guarded_lut_and_load(true);
+    if !ok_ir(f_lut) {
+        return 14;
+    };
+    (o_lut, st_lut) = optimize_v11_gvn_pre_hoist_fn(f_lut);
+    if !ok_ir(o_lut) || st_lut.loop_pre_hoisted != 0 || cnt_op_blk(o_lut, 0, IR[#rodata_lut_load]) != 0 {
+        return 15;
+    };
+    0
+}
+
+/// Tests V13 LICM trap ordering in loop headers and `rt_store_u64` memory-clobber soundness.
+local test_v13_licm_trap_and_rt_store_soundness() -> int {
+    f_hdr = build_loop_hdr_div_then_load(true, false);
+    if !ok_ir(f_hdr) {
+        return 20;
+    };
+    (o_hdr, st_hdr) = run_ir_opt_v13_loop_licm_pure_with_stats(f_hdr);
+    ok_hdr = ok_ir(o_hdr)
+        && st_hdr.field_loads_hoisted == 0
+        && st_hdr.table_bases_hoisted == 0
+        && cnt_op_blk(o_hdr, 0, IR[#load_i64]) == 0
+        && cnt_op_blk(o_hdr, 0, IR[#rodata_lut_load]) == 0;
+    if !ok_hdr {
+        return 21;
+    };
+    f_rts = build_loop_with_rt_store();
+    if !ok_ir(f_rts) {
+        return 22;
+    };
+    (o_rts, st_rts) = run_ir_opt_v13_loop_licm_pure_with_stats(f_rts);
+    if !ok_ir(o_rts) || st_rts.field_loads_hoisted != 0 || cnt_op_blk(o_rts, 0, IR[#load_i64]) != 0 {
+        return 23;
+    };
+    0
+}
+
+/// Tests GVN/CSE load RLE does not elide reloads across `rt_store_u64` or cross-block `rt_memset`.
+local test_gvn_cse_rt_store_clobber_soundness() -> int {
+    exts = ext_pool_new();
+    f1 = build_gvn_rt_store_clobber();
+    if !ok_ir(f1) {
+        return 30;
+    };
+    (o1, st1) = optimize_gvn_cse_fn(f1, exts, K[#fn_cnt]);
+    if !ok_ir(o1) || st1.loads_elided != 0 || cnt_op(o1, IR[#load_i64]) != 2 {
+        return 31;
+    };
+    f2 = build_gvn_cross_blk_rt_memset();
+    if !ok_ir(f2) {
+        return 32;
+    };
+    (o2, st2) = optimize_gvn_cse_fn(f2, exts, K[#fn_cnt]);
+    if !ok_ir(o2) || st2.loads_elided != 0 || cnt_op(o2, IR[#load_i64]) != 2 {
+        return 33;
+    };
+    0
+}
+
+/// Tests scalar DCE preserves unused trapping `div`/`mod` and checked ops, and RC cancellation never crosses
+/// `store_f64` or `rt_store_u64`.
+local test_scalar_dce_and_rc_soundness() -> int {
+    i64_min = 0 - K[#i64_max] - 1;
+    (b0, px) = irb_param(irb_new(false), 0, 0);
+    (b1, z) = irb_const_i64(b0, 0);
+    (b2, m1) = irb_const_i64(b1, -1);
+    (b3, mn) = irb_const_i64(b2, i64_min);
+    (b4, _) = irb_emit(b3, IR[#div], TY[#i64], px, z, 0, 0, 0);
+    (b5, _) = irb_emit(b4, IR[#div], TY[#i64], mn, m1, 0, 0, 0);
+    (b6, _) = irb_emit(b5, IR[#mod], TY[#i64], px, z, 0, 0, 0);
+    (b7, _) = irb_emit(b6, IR[#mod], TY[#i64], mn, m1, 0, 0, 0);
+    (b8, _) = irb_emit(b7, IR[#shl], TY[#i64], px, z, 0, IR_INT_CHECKED, 0);
+    (b9, _) = irb_emit(b8, IR[#and], TY[#i64], px, z, 0, IR_INT_CHECKED, 0);
+    (b10, _) = irb_emit(b9, IR[#add], TY[#i64], px, z, 0, 0, 0);
+    (b11, _) = irb_emit(b10, IR[#ret], TY[#i64], px, 0, 0, 0, 0);
+    f_dce = irb_finish(irb_close_block(b11));
+    if !ok_ir(f_dce) {
+        return 40;
+    };
+    o_dce = fold_constants_and_dce(f_dce);
+    ok_dce = ok_ir(o_dce)
+        && cnt_op(o_dce, IR[#div]) == 2
+        && cnt_op(o_dce, IR[#mod]) == 2
+        && cnt_op(o_dce, IR[#shl]) == 1
+        && cnt_op(o_dce, IR[#and]) == 1
+        && cnt_op(o_dce, IR[#add]) == 0;
+    if !ok_dce {
+        return 41;
+    };
+    (e0, dup_id) = ext_pool_intern(ext_pool_new(), K[#fn_cnt], "s1_rc_dup");
+    (e1, drop_id) = ext_pool_intern(e0, K[#fn_cnt], "s1_rc_drop");
+    (r0, ptr) = irb_param(irb_new(false), 0, 0);
+    (r1, obj) = irb_param(r0, 1, 0);
+    (r2, _) = emit_call(r1, dup_id, [obj], IR_RC_DUP_INLINE);
+    (r3, _) = irb_emit(r2, IR[#rt_store_u64], TY[#i64], ptr, obj, 0, 0, 0);
+    (r4, _) = emit_call(r3, drop_id, [obj], IR_RC_DROP_INLINE);
+    (r5, _) = irb_emit(r4, IR[#ret], TY[#i64], ptr, 0, 0, 0, 0);
+    f_rc = irb_finish(irb_close_block(r5));
+    if !ok_ir(f_rc) {
+        return 42;
+    };
+    o_rc = cancel_rc_pairs(f_rc, e1, K[#fn_cnt]);
+    if !ok_ir(o_rc) || cnt_op(o_rc, IR[#call]) != 2 {
+        return 43;
+    };
+    0
+}
+
+/// Tests SCCP and V12 constant folding preserve `div`/`mod` by zero and `INT64_MIN / -1` traps.
+local test_sccp_v12_div_trap_preservation() -> int {
+    i64_min = 0 - K[#i64_max] - 1;
+    (b0, ten) = irb_const_i64(irb_new(false), K[#ten]);
+    (b1, z) = irb_const_i64(b0, 0);
+    (b2, m1) = irb_const_i64(b1, -1);
+    (b3, mn) = irb_const_i64(b2, i64_min);
+    (b4, d0) = irb_emit(b3, IR[#div], TY[#i64], ten, z, 0, 0, 0);
+    (b5, d1) = irb_emit(b4, IR[#div], TY[#i64], mn, m1, 0, 0, 0);
+    (b6, m0) = irb_emit(b5, IR[#mod], TY[#i64], ten, z, 0, 0, 0);
+    (b7, m2) = irb_emit(b6, IR[#mod], TY[#i64], mn, m1, 0, 0, 0);
+    (b8, s0) = irb_emit(b7, IR[#add], TY[#i64], d0, d1, 0, 0, 0);
+    (b9, s1) = irb_emit(b8, IR[#add], TY[#i64], m0, m2, 0, 0, 0);
+    (b10, s2) = irb_emit(b9, IR[#add], TY[#i64], s0, s1, 0, 0, 0);
+    (b11, _) = irb_emit(b10, IR[#ret], TY[#i64], s2, 0, 0, 0, 0);
+    f_sc = irb_finish(irb_close_block(b11));
+    if !ok_ir(f_sc) {
+        return 50;
+    };
+    (o_sc, _) = optimize_sccp_fn(f_sc);
+    if !ok_ir(o_sc) || cnt_op(o_sc, IR[#div]) != 2 || cnt_op(o_sc, IR[#mod]) != 2 {
+        return 51;
+    };
+    (v0, vt) = irb_const_i64(irb_new(false), K[#ten]);
+    (v1, vz) = irb_const_i64(v0, 0);
+    (v2, vd) = irb_emit(v1, IR[#div], TY[#i64], vt, vz, 0, IR_INT_CHECKED, 0);
+    (v3, vm) = irb_emit(v2, IR[#mod], TY[#i64], vt, vz, 0, IR_INT_CHECKED, 0);
+    (v4, vs) = irb_emit(v3, IR[#add], TY[#i64], vd, vm, 0, 0, 0);
+    (v5, _) = irb_emit(v4, IR[#ret], TY[#i64], vs, 0, 0, 0, 0);
+    f_v12 = irb_finish(irb_close_block(v5));
+    if !ok_ir(f_v12) {
+        return 52;
+    };
+    (o_v12, st_v12) = run_ir_opt_v12_const_fold_strength_red_with_stats(f_v12, []);
+    ok_v12 = ok_ir(o_v12)
+        && st_v12.const_checked_folded == 0
+        && cnt_op(o_v12, IR[#div]) == 1
+        && cnt_op(o_v12, IR[#mod]) == 1;
+    if ok_v12 then 0 else 53
+}
+
+/// Tests scalar LICM bounds-guarded load & unknown-divisor preservation, plus `@cryptosafe` invariance.
+local test_licm_scalar_and_cryptosafe_soundness() -> int {
+    f_grd = build_loop_body_guarded_lut_and_load(false);
+    if !ok_ir(f_grd) {
+        return 60;
+    };
+    (o_grd, _) = optimize_licm_scalar_fn(f_grd);
+    if !ok_ir(o_grd) || cnt_op_blk(o_grd, 0, IR[#load_i64]) != 0 {
+        return 61;
+    };
+    f_div = build_loop_hdr_div_then_load(false, false);
+    (o_div, _) = optimize_licm_scalar_fn(f_div);
+    if !ok_ir(o_div) || cnt_op_blk(o_div, 0, IR[#div]) != 0 {
+        return 62;
+    };
+    f_cs = build_loop_hdr_div_then_load(false, true);
+    exts = ext_pool_new();
+    o_cs1 = fold_constants_and_dce(f_cs);
+    (o_cs2, _) = optimize_sccp_fn(f_cs);
+    (o_cs3, _) = optimize_gvn_cse_fn(f_cs, exts, K[#fn_cnt]);
+    (o_cs4, _) = optimize_licm_scalar_fn(f_cs);
+    (o_cs5, st_cs5) = optimize_v11_gvn_pre_hoist_fn(f_cs);
+    (o_cs6, st_cs6) = run_ir_opt_v13_loop_licm_pure_with_stats(f_cs);
+    n0 = f_cs.ops.len;
+    ok_cs = o_cs1.ops.len == n0
+        && o_cs2.ops.len == n0
+        && o_cs3.ops.len == n0
+        && o_cs4.ops.len == n0
+        && o_cs5.ops.len == n0
+        && st_cs5.fns_skipped_cryptosafe == 1
+        && o_cs6.ops.len == n0
+        && st_cs6.fns_skipped_cryptosafe == 1;
+    if ok_cs then 0 else 63
+}
+
+/// Native test runner returning `0` iff all IR optimization soundness RTG tests pass.
+main() -> int {
+    r1 = test_v11_pre_trap_and_lut_soundness();
+    r2 = if r1 != 0 then r1 else test_v13_licm_trap_and_rt_store_soundness();
+    r3 = if r2 != 0 then r2 else test_gvn_cse_rt_store_clobber_soundness();
+    r4 = if r3 != 0 then r3 else test_scalar_dce_and_rc_soundness();
+    r5 = if r4 != 0 then r4 else test_sccp_v12_div_trap_preservation();
+    if r5 != 0 then r5 else test_licm_scalar_and_cryptosafe_soundness()
+}
