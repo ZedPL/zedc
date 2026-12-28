@@ -1,0 +1,312 @@
+//! Direct AOT Low-ZIR binary `struct ... grammar` `serializeBytes` and `parseBytes` lowering
+//! (`PortCaps = []`) for `zed/selfhost/stage1_driver/`.
+
+PortCaps = [];
+
+import bytes_util.{gi, si};
+import inst.{CC_E, CC_GE, CC_LE};
+import ir.{IR_AND, IR_CMP, IR_OR, IR_SAR, IR_SHL, IR_SHR, TY_I64};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_load_i64,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_store_i64,
+};
+import stage1_driver.lower_box.{box_val_to_word_env, emit_rt_call};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
+import stage1_driver.lower_grammar_codec_lex.{BinScalar, bin_scalar_width};
+import stage1_driver.lower_grammar_codec_plan.{BinPlan, BinStep};
+import stage1_driver.lower_rt_str.{expect_str_vreg};
+import stage1_driver.rc_lower.{emit_alloc_words_rc, emit_mark_tagged_ty};
+import stage1_driver.rc_meta.{RC_LAYOUT, s1_types_rc_flags};
+import stage1_driver.s1_types.{S1Type, atom_tag_id};
+import stage1_driver.types.{CompileErr, err_check};
+
+/// Byte-extraction bitmask (`0xFF`) and bits-per-byte shift multiplier (`8`).
+local BIN_K = { #byteMask -> 255, #byteBits -> 8, #wordBits -> 64 };
+
+/// Emits `(word >> shift) & 0xFF` extracting one unsigned byte from 64-bit value [wv].
+local emit_extract_byte(b: IrBuilder, wv: int, shift: int, mask_v: int) -> (IrBuilder, int) {
+    (b1, sv) = if shift == 0 { (b, wv) } else {
+        (ba, sh_c) = irb_const_i64(b, shift);
+        irb_emit(ba, IR_SHR, TY_I64, wv, sh_c, 0, 0, 0)
+    };
+    irb_emit(b1, IR_AND, TY_I64, sv, mask_v, 0, 0, 0)
+}
+
+/// Appends the [w] wire-order byte vregs for scalar word [wv] (`is_little` selects LE vs BE).
+local emit_scalar_bytes(b0: IrBuilder, wv: int, w: int, is_little: bool, mask_v: int, out0: [int]) -> (
+    IrBuilder,
+    [int],
+) {
+    st = loop k {
+        initial .b = b0;
+        initial .out = out0;
+        while k < w;
+        sh = if is_little then k * BIN_K[#byteBits] else (w - 1 - k) * BIN_K[#byteBits];
+        (b1, bv) = emit_extract_byte(b, wv, sh, mask_v);
+        (b', out') = (b1, out.push(bv));
+    };
+    (st.b, st.out)
+}
+
+/// Lowers `StructVal.serializeBytes` for binary grammar [plan] directly to Low-ZIR (`Bytes`).
+emit_bin_grammar_serialize(ro: LowerRo, em0: Emit, lv: LowerVal, plan: BinPlan) -> (Emit, LowerVal)
+    | CompileErr = match box_val_to_word_env(ro.mod_env, em0, lv) {
+    #err(e) -> #err(e),
+    (em1, ptr) -> {
+        fc = ro.mod_env.fns.len;
+        (b0, mask_v) = irb_const_i64(em1.b, BIN_K[#byteMask]);
+        col = loop s {
+            initial .b = b0;
+            initial .bvs: [int] = [];
+            while s < plan.steps.len;
+            (b', bvs') = match plan.steps[s] {
+                #bytesLit(_, bs, _) -> {
+                    lp = loop j {
+                        initial .cb = b;
+                        initial .co = bvs;
+                        while j < bs.len;
+                        (bn, cv) = irb_const_i64(cb, gi(bs, j, 0));
+                        (cb', co') = (bn, co.push(cv));
+                    };
+                    (lp.cb, lp.co)
+                },
+                #scalar(_, sc, is_le, slot) -> {
+                    (bl, wv) = if slot >= 0 { irb_load_i64(b, ptr, slot * RC_LAYOUT[#wordBytes]) } else {
+                        irb_const_i64(b, 0)
+                    };
+                    emit_scalar_bytes(bl, wv, bin_scalar_width(sc), is_le, mask_v, bvs)
+                },
+            };
+        };
+        n = col.bvs.len;
+        em2 = Emit(b: col.b, exts: em1.exts);
+        if n == 0 {
+            (em3, out) = emit_rt_call(fc, em2, "s1_bytes_empty", []);
+            (em3, #val(out, #bytes))
+        } else if n == 1 {
+            (em3, out) = emit_rt_call(fc, em2, "s1_bytes_single", [gi(col.bvs, 0, 0)]);
+            (em3, #val(out, #bytes))
+        } else {
+            (b1, sz) = irb_const_i64(em2.b, n * RC_LAYOUT[#wordBytes]);
+            (em3, buf) = emit_rt_call(fc, Emit(b: b1, exts: em2.exts), "s1_heap_alloc", [sz]);
+            b_st = loop k {
+                initial .cb = em3.b;
+                while k < n;
+                cb' = irb_store_i64(cb, buf, gi(col.bvs, k, 0), k * RC_LAYOUT[#wordBytes]);
+            }.cb;
+            (b2, nv) = irb_const_i64(b_st, n);
+            (em4, out) = emit_rt_call(fc, Emit(b: b2, exts: em3.exts), "s1_bytes_from_words", [buf, nv]);
+            (em4, #val(out, #bytes))
+        }
+    },
+};
+
+/// Appends a failure branch guard: continues in a fresh block when [cond] holds, else records `(br, fpos)`.
+local emit_bin_guard(b: IrBuilder, cond: int, fpos: int, fbrs: [int], fposs: [int]) -> (
+    IrBuilder,
+    [int],
+    [int],
+) {
+    (b1, br) = irb_emit_br_placeholder(b, cond, b.block_start.len);
+    (b2, _nb) = irb_open_block(b1);
+    (b2, fbrs.push(br), fposs.push(fpos))
+}
+
+/// Emits `s1_str_byte_at_unchecked(wire_ptr, off)` reading one byte at constant offset [off].
+local emit_load_wire_byte(fc: int, em: Emit, wire_ptr: int, off: int) -> (Emit, int) {
+    (b1, ov) = irb_const_i64(em.b, off);
+    emit_rt_call(fc, Emit(b: b1, exts: em.exts), "s1_str_byte_at_unchecked", [wire_ptr, ov])
+}
+
+/// Reads and assembles [w] wire bytes starting at [off] in big/little-endian order into one 64-bit word.
+local emit_decode_raw_word(fc: int, em0: Emit, wire_ptr: int, off: int, w: int, is_le: bool) -> (Emit, int) {
+    st = loop k {
+        initial .em = em0;
+        initial .acc = -1;
+        while k < w;
+        (em1, bv) = emit_load_wire_byte(fc, em, wire_ptr, off + k);
+        sh = if is_le then k * BIN_K[#byteBits] else (w - 1 - k) * BIN_K[#byteBits];
+        (b1, term) = if sh == 0 { (em1.b, bv) } else {
+            (ba, sh_c) = irb_const_i64(em1.b, sh);
+            irb_emit(ba, IR_SHL, TY_I64, bv, sh_c, 0, 0, 0)
+        };
+        (b2, next_acc) = if acc < 0 { (b1, term) } else { irb_emit(b1, IR_OR, TY_I64, acc, term, 0, 0, 0) };
+        (em', acc') = (Emit(b: b2, exts: em1.exts), next_acc);
+    };
+    (st.em, st.acc)
+}
+
+/// Applies sign extension (`i8`/`i16`/`i32`) or range checks (`bool`/`u64`) to decoded scalar word [raw].
+local finish_decode_scalar(
+    b0: IrBuilder,
+    sc: BinScalar,
+    raw: int,
+    off: int,
+    z0: int,
+    fbrs: [int],
+    fposs: [int],
+) -> (IrBuilder, int, [int], [int]) = match sc {
+    (#i8 | #i16 | #i32) -> {
+        sh_amt = BIN_K[#wordBits] - bin_scalar_width(sc) * BIN_K[#byteBits];
+        (b1, sh_c) = irb_const_i64(b0, sh_amt);
+        (b2, hi) = irb_emit(b1, IR_SHL, TY_I64, raw, sh_c, 0, 0, 0);
+        (b3, sx) = irb_emit(b2, IR_SAR, TY_I64, hi, sh_c, 0, 0, 0);
+        (b3, sx, fbrs, fposs)
+    },
+    #bool -> {
+        (b1, c1) = irb_const_i64(b0, 1);
+        (b2, ok) = irb_emit(b1, IR_CMP, TY_I64, raw, c1, CC_LE, 0, 0);
+        (b3, fp) = irb_const_i64(b2, off);
+        (b4, fb2, fp2) = emit_bin_guard(b3, ok, fp, fbrs, fposs);
+        (b4, raw, fb2, fp2)
+    },
+    #u64 -> {
+        (b1, ok) = irb_emit(b0, IR_CMP, TY_I64, raw, z0, CC_GE, 0, 0);
+        (b2, fp) = irb_const_i64(b1, off);
+        (b3, fb2, fp2) = emit_bin_guard(b2, ok, fp, fbrs, fposs);
+        (b3, raw, fb2, fp2)
+    },
+    _ -> (b0, raw, fbrs, fposs),
+};
+
+/// Verifies a constant `#bytesLit` slice at [off], returning updated failure edges and optional slice word.
+local emit_decode_bytes_lit(
+    fc: int,
+    em0: Emit,
+    wire_ptr: int,
+    off: int,
+    bs: [int],
+    slot: int,
+    fbrs0: [int],
+    fposs0: [int],
+) -> (Emit, int, [int], [int]) {
+    chk = loop j {
+        initial .em = em0;
+        initial .fbrs = fbrs0;
+        initial .fposs = fposs0;
+        while j < bs.len;
+        (em1, bv) = emit_load_wire_byte(fc, em, wire_ptr, off + j);
+        (b1, want) = irb_const_i64(em1.b, gi(bs, j, 0));
+        (b2, eq) = irb_emit(b1, IR_CMP, TY_I64, bv, want, CC_E, 0, 0);
+        (b3, fp) = irb_const_i64(b2, off + j);
+        (b4, fb2, fp2) = emit_bin_guard(b3, eq, fp, fbrs, fposs);
+        (em', fbrs', fposs') = (Emit(b: b4, exts: em1.exts), fb2, fp2);
+    };
+    if slot < 0 { (chk.em, 0, chk.fbrs, chk.fposs) } else {
+        (b1, lo_v) = irb_const_i64(chk.em.b, off);
+        (b2, hi_v) = irb_const_i64(b1, off + bs.len);
+        (em2, sv) = emit_rt_call(
+            fc,
+            Emit(b: b2, exts: chk.em.exts),
+            "s1_bytes_slice",
+            [wire_ptr, lo_v, hi_v],
+        );
+        (em2, sv, chk.fbrs, chk.fposs)
+    }
+}
+
+/// Closes collected failure branches into trampoline jumps targeting [join_blk] with `(err_tag, err_pos)`.
+emit_grammar_fail_join(
+    ro: LowerRo,
+    em: Emit,
+    ok_jmp: int,
+    z0: int,
+    ok_pay: int,
+    err_tag: int,
+    fbrs: [int],
+    fposs: [int],
+    out_ty: S1Type,
+) -> (Emit, LowerVal) {
+    tr = loop k {
+        initial .b = em.b;
+        initial .ejmps: [int] = [];
+        while k < fbrs.len;
+        (b1, fblk) = irb_open_block(b);
+        b2 = irb_patch_br_else(b1, gi(fbrs, k, -1), fblk);
+        (b3, ej) = irb_emit_jmp_placeholder(b2);
+        (b', ejmps') = (b3, ejmps.push(ej));
+    };
+    (b_j0, jblk) = irb_open_block(tr.b);
+    (b_j1, p_tv) = irb_block_param(b_j0);
+    (b_j2, p_pv) = irb_block_param(b_j1);
+    b_mk = emit_mark_tagged_ty(ro.mod_env, b_j2, p_tv, p_pv, out_ty);
+    b_ok = irb_patch_jmp_phi(b_mk, ok_jmp, jblk, [p_tv, p_pv], [z0, ok_pay]);
+    b_fin = loop k {
+        initial .cb = b_ok;
+        while k < tr.ejmps.len;
+        cb' = irb_patch_jmp_phi(cb, gi(tr.ejmps, k, -1), jblk, [p_tv, p_pv], [err_tag, gi(fposs, k, 0)]);
+    }.cb;
+    (Emit(b: b_fin, exts: em.exts), #tagged(p_tv, p_pv, out_ty))
+}
+
+/// Lowers `StructName.parseBytes(wire)` for binary grammar [plan] directly to Low-ZIR (`S | #syntaxError`).
+emit_bin_grammar_parse(ro: LowerRo, em0: Emit, sname: Utf8String, plan: BinPlan, avs: [LowerVal]) -> (
+    Emit,
+    LowerVal,
+)
+    | CompileErr = if avs.len != 1 { err_check("`parseBytes` expects 1 argument") } else {
+    match expect_str_vreg(avs[0], "parseBytes") {
+        #err(e) -> #err(e),
+        wire_ptr -> {
+            fc = ro.mod_env.fns.len;
+            (b0, z0) = irb_const_i64(em0.b, 0);
+            (b1, err_tag) = irb_const_i64(b0, atom_tag_id("syntaxError"));
+            (b2, wlen) = irb_load_i64(b1, wire_ptr, 0);
+            (b3, want_len) = irb_const_i64(b2, plan.total_bytes);
+            (b4, len_ok) = irb_emit(b3, IR_CMP, TY_I64, wlen, want_len, CC_E, 0, 0);
+            (b5, fbrs0, fposs0) = emit_bin_guard(b4, len_ok, wlen, [], []);
+            init_ws = for _ in 0..<plan.fields.len { z0 };
+            dec = loop s {
+                initial .em = Emit(b: b5, exts: em0.exts);
+                initial .ws = init_ws;
+                initial .fbrs = fbrs0;
+                initial .fposs = fposs0;
+                while s < plan.steps.len;
+                (em', ws', fbrs', fposs') = match plan.steps[s] {
+                    #bytesLit(off, bs, slot) -> {
+                        (e1, sv, fb2, fp2) = emit_decode_bytes_lit(
+                            fc,
+                            em,
+                            wire_ptr,
+                            off,
+                            bs,
+                            slot,
+                            fbrs,
+                            fposs,
+                        );
+                        (e1, if slot >= 0 then si(ws, slot, sv) else ws, fb2, fp2)
+                    },
+                    #scalar(off, sc, is_le, slot) -> {
+                        (e1, raw) = emit_decode_raw_word(fc, em, wire_ptr, off, bin_scalar_width(sc), is_le);
+                        (b_s, dv, fb2, fp2) = finish_decode_scalar(e1.b, sc, raw, off, z0, fbrs, fposs);
+                        (Emit(b: b_s, exts: e1.exts), if slot >= 0 then si(ws, slot, dv) else ws, fb2, fp2)
+                    },
+                };
+            };
+            rc_fl = s1_types_rc_flags(ro.mod_env, plan.field_types);
+            (em_bx, box_ptr) = emit_alloc_words_rc(fc, dec.em, dec.ws, rc_fl);
+            (b_j, ok_jmp) = irb_emit_jmp_placeholder(em_bx.b);
+            out_ty: S1Type = #union([#struct(sname), #atomVal("syntaxError", #int)]);
+            emit_grammar_fail_join(
+                ro,
+                Emit(b: b_j, exts: em_bx.exts),
+                ok_jmp,
+                z0,
+                box_ptr,
+                err_tag,
+                dec.fbrs,
+                dec.fposs,
+                out_ty,
+            )
+        },
+    }
+};
