@@ -1,15 +1,17 @@
 #!/usr/bin/env python3
-"""Test Suite for Pre-v0.9.1 Valgrind Complex Benchmarks Gate (`agy62x`).
+"""Test Suite for Pre-v0.9.1 Valgrind Complex Benchmarks Gate (`agy62x` / `agy64k`).
 
 Covers:
   1. Unit tests for CLI argument parsing, benchmark battery coverage, Valgrind Memcheck log
      parsing (clean, definite/indirect/possible leaks, invalid reads, fail-closed truncated logs),
-     and Markdown/JSON report rendering.
-  2. Live fail-closed negative control under real `/usr/bin/valgrind` (deliberate OOB read + leak
-     MUST exit `rc=99` with `errors >= 2` and `definitely_lost >= 64`).
-  3. Live end-to-end `--subset smoke --mode both` run on `/tmp/s1_v25` under real
-     `/usr/bin/valgrind` (6 diverse benchmarks including the 5-level nested collection workload
-     across both legacy glibc-malloc and pure-Zed static binaries -> `0` errors, `0` leaks, `rc=0`).
+     Markdown/JSON report rendering, ZERO residual `rt_shim.c`/`cc`/`gcc` dependence, and
+     `cwd=td` + `RLIMIT_CORE=0` enforcement on Valgrind invocations.
+  2. Live fail-closed pure-Zed negative control under real `/usr/bin/valgrind` with ZERO `cc`
+     and ZERO `rt_shim.c` (unaddressable `__rt_sys_write` MUST exit `rc=99`, `errors >= 1`,
+     and leave `0` `vgcore.*` files).
+  3. Live end-to-end `--subset smoke --mode pure` run on `/tmp/s1_v25` under real
+     `/usr/bin/valgrind` (`6` diverse benchmarks including the 5-level nested collection workload
+     linked purely via `ld.lld -static -nostdlib` -> `0` errors, `0` leaks, `0` `vgcore.*`, `rc=0`).
 """
 
 from __future__ import annotations
@@ -183,40 +185,103 @@ class TestValgrindGateUnit(unittest.TestCase):
         self.assertIn("bad_case", md)
         self.assertIn("Invalid read of size 8", md)
 
+    def test_zero_rt_shim_and_zero_cc_dependence(self) -> None:
+        src = (SCRIPTS_DIR / "run_v091_valgrind_benchmarks_gate.py").read_text(encoding="utf-8")
+        for forbidden in (
+            "rt_shim.c",
+            "mcp_tty_bridge.c",
+            "main_shim.c",
+            "compile_legacy_shims",
+            "NEG_CTRL_C",
+            'shutil.which("gcc")',
+            'shutil.which("cc")',
+            "/tmp/agy61f_pure_rt",
+            "/tmp/agy60f_rt_pure_full.a",
+        ):
+            self.assertNotIn(forbidden, src, f"residual legacy/stale ref found: {forbidden}")
+        self.assertFalse(vg_gate.has_legacy_shims())
 
-class TestValgrindGateLive(unittest.TestCase):
-    """Live tests against real `/usr/bin/valgrind` and `/tmp/s1_v25`."""
-
-    def test_live_negative_control_catches_invalid_read_and_leak(self) -> None:
-        vg_bin = shutil.which("valgrind") or "/usr/bin/valgrind"
-        cc_bin = shutil.which("gcc") or shutil.which("cc")
-        self.assertTrue(Path(vg_bin).is_file(), f"valgrind missing at {vg_bin}")
-        self.assertIsNotNone(cc_bin, "gcc/cc missing")
-        work_dir = Path(tempfile.mkdtemp(prefix="zed_t62x_neg_"))
+    def test_valgrind_runs_inside_td_with_rlimit_core_zero(self) -> None:
+        work_dir = Path(tempfile.mkdtemp(prefix="zed_t62x_cwd_"))
         try:
-            nc = vg_gate.run_negative_control(vg_bin, str(cc_bin), work_dir, timeout=60.0)
-            self.assertTrue(nc["passed"], f"negative control did not trigger rc=99: {nc}")
-            self.assertEqual(nc["rc"], 99)
-            self.assertGreaterEqual(nc["error_count"], 2)
-            self.assertGreaterEqual(nc["definitely_lost_bytes"], 64)
+            sub = work_dir / "nested_td"
+            sub.mkdir()
+            probe = work_dir / "fake_vg.py"
+            probe.write_text(
+                "#!/usr/bin/env python3\n"
+                "import os, resource, sys\n"
+                "log_p = next(a.split('=', 1)[1] for a in sys.argv[1:] if a.startswith('--log-file='))\n"
+                "lim = resource.getrlimit(resource.RLIMIT_CORE)\n"
+                "with open(log_p, 'w', encoding='utf-8') as f:\n"
+                "    f.write('==1== All heap blocks were freed -- no leaks are possible\\n')\n"
+                "    f.write('==1== ERROR SUMMARY: 0 errors from 0 contexts (suppressed: 0 from 0)\\n')\n"
+                "print(f'CWD={os.getcwd()}|RLIMIT_CORE={lim[0]},{lim[1]}')\n",
+                encoding="utf-8",
+            )
+            probe.chmod(0o755)
+            res = vg_gate.run_under_valgrind(
+                str(probe), ["/bin/true"], sub / "probe.vg", {}, timeout=15.0
+            )
+            self.assertEqual(res["rc"], 0, res)
+            self.assertIn(f"CWD={sub.resolve()}", res["stdout_preview"])
+            self.assertIn("RLIMIT_CORE=0,0", res["stdout_preview"])
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
 
-    def test_live_smoke_subset_both_modes_zero_errors_zero_leaks(self) -> None:
+
+class TestValgrindGateLive(unittest.TestCase):
+    """Live tests against real `/usr/bin/valgrind` and `/tmp/s1_v25` (zero `cc`, zero `rt_shim.c`)."""
+
+    @staticmethod
+    def _resolve_pure_rt_pair(compiler: Path, work_dir: Path) -> tuple[Path, Path]:
+        return vg_gate.resolve_pure_rt(
+            os.environ.get("ZED_RT_PURE_ARCHIVE") or os.environ.get("ZED_PURE_RT_ARCHIVE"),
+            os.environ.get("ZED_START_OBJ"),
+            compiler,
+            work_dir,
+        )
+
+    def test_live_negative_control_catches_invalid_read_and_leak(self) -> None:
+        vg_bin = shutil.which("valgrind") or "/usr/bin/valgrind"
+        ld_bin = shutil.which("ld.lld") or shutil.which("ld")
+        compiler = Path(os.environ.get("ZEDC", "/tmp/s1_v25"))
+        self.assertTrue(Path(vg_bin).is_file(), f"valgrind missing at {vg_bin}")
+        self.assertIsNotNone(ld_bin, "ld.lld/ld missing")
+        self.assertTrue(compiler.is_file(), f"compiler missing: {compiler}")
+        work_dir = Path(tempfile.mkdtemp(prefix="zed_t62x_neg_"))
+        try:
+            pure_rt = self._resolve_pure_rt_pair(compiler, work_dir)
+            nc = vg_gate.run_negative_control(
+                vg_bin, work_dir, timeout=60.0, compiler=compiler, ld_bin=str(ld_bin), pure_rt=pure_rt
+            )
+            self.assertTrue(nc["passed"], f"pure-Zed negative control did not trigger rc=99: {nc}")
+            self.assertEqual(nc["rc"], 99)
+            self.assertGreaterEqual(nc["error_count"], 1)
+            self.assertEqual(list(REPO_ROOT.glob("vgcore.*")), [])
+            self.assertEqual(list(work_dir.rglob("vgcore.*")), [])
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
+    def test_live_smoke_subset_pure_mode_zero_errors_zero_leaks(self) -> None:
         compiler = os.environ.get("ZEDC", "/tmp/s1_v25")
         self.assertTrue(Path(compiler).is_file(), f"compiler missing: {compiler}")
         work_dir = Path(tempfile.mkdtemp(prefix="zed_t62x_smoke_"))
         try:
             rep_json = work_dir / "smoke_report.json"
             rep_md = work_dir / "smoke_report.md"
-            rc = vg_gate.main([
+            argv = [
                 "--compiler", compiler,
-                "--mode", "both",
+                "--mode", "pure",
                 "--subset", "smoke",
                 "--report-json", str(rep_json),
                 "--report-md", str(rep_md),
                 "--timeout", "120",
-            ])
+            ]
+            arc = os.environ.get("ZED_RT_PURE_ARCHIVE") or os.environ.get("ZED_PURE_RT_ARCHIVE")
+            st = os.environ.get("ZED_START_OBJ")
+            if arc and st:
+                argv.extend(["--pure-archive", arc, "--start-obj", st])
+            rc = vg_gate.main(argv)
             self.assertTrue(rep_json.is_file(), "JSON report was not written")
             self.assertTrue(rep_md.is_file(), "Markdown report was not written")
             report = json.loads(rep_json.read_text(encoding="utf-8"))
@@ -240,14 +305,14 @@ class TestValgrindGateLive(unittest.TestCase):
             nested_runs = [
                 r for r in report["results"] if r["bench_id"] == "inline_nested_5level_cow"
             ]
-            expected_modes = {"legacy", "pure"} if vg_gate.has_legacy_shims() else {"pure"}
-            self.assertEqual({r["mode"] for r in nested_runs}, expected_modes)
+            self.assertEqual({r["mode"] for r in nested_runs}, {"pure"})
             for r in report["results"]:
                 self.assertTrue(r["passed"], f"benchmark failed: {r}")
                 self.assertEqual(r["rc"], 0)
                 self.assertGreater(r["stdout_bytes"], 0)
                 self.assertTrue(r["valgrind"]["clean"])
                 self.assertEqual(r["valgrind"]["error_count"], 0)
+            self.assertEqual(list(REPO_ROOT.glob("vgcore.*")), [])
         finally:
             shutil.rmtree(work_dir, ignore_errors=True)
 

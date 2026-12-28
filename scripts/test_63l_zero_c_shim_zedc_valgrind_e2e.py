@@ -226,7 +226,11 @@ def run_valgrind_check(
     expect_stdout_eq: str | None = None, expect_stdout_contains: str | None = None,
 ) -> tuple[CheckResult, subprocess.CompletedProcess[str] | None]:
     t0 = time.monotonic()
-    vg_cmd = [vg_bin, "--tool=memcheck", "--track-origins=yes", "--error-exitcode=99", *cmd]
+    vg_cmd = [
+        vg_bin, "--tool=memcheck", "--leak-check=full", "--show-leak-kinds=all",
+        "--track-origins=yes", "--error-exitcode=99",
+        "--errors-for-leak-kinds=definite,indirect,possible", *cmd,
+    ]
     try:
         proc = run_proc(vg_cmd, cwd=cwd, env=env, timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -287,9 +291,14 @@ def test_sandbox_run_and_build(
     compiler: Path, rt_ar: Path, start_o: Path, vg_bin: str, td: Path, timeout: int
 ) -> tuple[list[CheckResult], dict[str, Any]]:
     sb = td / "no_shim_sandbox"
-    sb_bin, sb_rt, sb_tmp, sb_src = sb / "bin", sb / "lib" / "zed" / "rt", sb / "tmp", sb / "proj"
-    for d in (sb_bin, sb_rt, sb_tmp, sb_src):
+    sb_bin, sb_rt, sb_tmp, sb_src, sb_tools = (
+        sb / "bin", sb / "lib" / "zed" / "rt", sb / "tmp", sb / "proj", sb / "tools",
+    )
+    for d in (sb_bin, sb_rt, sb_tmp, sb_src, sb_tools):
         d.mkdir(parents=True, exist_ok=True)
+    for tool in ("ld.lld", "ld"):
+        if (tp := shutil.which(tool)) is not None:
+            (sb_tools / tool).symlink_to(tp)
     sb_comp = sb_bin / compiler.name
     shutil.copy2(compiler, sb_comp)
     sb_comp.chmod(sb_comp.stat().st_mode | stat.S_IXUSR)
@@ -300,7 +309,7 @@ def test_sandbox_run_and_build(
     run_zed = sb_src / "run_main.zed"
     run_zed.write_text(RUN_BUILD_MAIN_ZED, encoding="utf-8")
     sb_env = {
-        **STRICT_ENV, "PATH": "/usr/bin:/bin", "TMPDIR": str(sb_tmp),
+        **STRICT_ENV, "PATH": str(sb_tools), "TMPDIR": str(sb_tmp),
         "ZED_RT_PURE_ARCHIVE": str(st_ar), "ZED_PURE_RT_ARCHIVE": str(st_ar),
         "ZED_START_OBJ": str(st_o), "ZED_LD": "ld.lld",
     }
