@@ -210,6 +210,7 @@ Multi-character tokens are scanned longest-first matching `Operator` in `lexical
 - `<-` is a single token; comparing against a negative number **MUST** include a space (`x < -1`, never `x <- 1`).
 - `?.` and `->?` are single tokens; a lambda whose body is a hole `?` **MUST** include a space (`x -> ?`).
 - `*.` is a single token; float literals require a leading digit (`0.5`), so `x*.m()` and `a * 0.5` never collide.
+- `::` is a single meta/facet-read token (`x::units`, `s::len`, `sym::ref`); `ref` is **not** a reserved keyword and lexes as an ordinary `Ident` everywhere outside postfix `::ref` symbol quoting (`sym::ref`, `mod.f::ref`, `Type.method::ref`, `Struct.field::ref`).
 - `...` is a single token; currying after a range argument (`f(r: 0.., ...)`) separates cleanly on the comma.
 
 ---

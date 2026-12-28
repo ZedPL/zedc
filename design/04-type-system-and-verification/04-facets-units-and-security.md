@@ -230,7 +230,7 @@ All `25` prelude facets are registered in `zed/selfhost/types/facet/prelude.zed`
 
 *Note on additional enforced annotations:* Beyond the `25` prelude facets and `36` language-defined facts in the table above, `zed-check` also parses and enforces specialized surface/FFI/layout/specification annotations documented in their respective chapters: `@pure`, `@total`, `@erased`, `@grants`, `@onAbort`, `@foreign(idempotentWrite: true)`, `@packed`, `@align`, `@wireLayout`, `@monotone`, `@orderIndependent`, `@sentinel` (explicit in-domain failure-arm defaults), `@unboxed` (transitive non-RC flat value structs), and `@dense` (word-granularity bit-packed arrays) (`zed/selfhost/check/{descent,effects,erased,ffi,fix_check,order_facet,pillars,ports_consume,taint}/`).
 
-*Note on `mustConsume`:* `mustConsume` is a `#semantic`, non-removable (`removable: false`) linear resource facet (`with mustConsume(by: [f1, ..., fk], else: "...")`) enforcing that every value carrying it is consumed exactly once by one of the listed explicit consumer transitions (allowing fallible or multi-path finalizers such as `commit` / `rollback` returning `T | #atom` without introducing surface move sigils or mutable borrow syntax). Dropping an unconsumed `mustConsume` value or aliasing it across two consumers is rejected at compile time (`E_UNCONSUMED_RESOURCE`) surfacing the author's `else:` guidance and closed `RepairOption`s calling each listed consumer; an optional `with onAbort(fn)` pairing specifies teardown solely for Step-2 abnormal stop-release unwinding ([FFI and Interoperability §4.1](../05-compilation-and-runtime/06-ffi-and-interoperability.md#41-pure-zed-tokens-with-custom-releases-and-linear-mustconsume-protocols)).
+*Note on `mustConsume`:* `mustConsume` is a `#semantic`, non-removable (`removable: false`) linear resource facet (`with mustConsume(by: [commit::ref, rollback::ref], else: rollback::ref)` with optional `hint: "..."`) enforcing that every value carrying it is consumed exactly once by one of the listed explicit consumer symbol references (allowing fallible or multi-path finalizers such as `commit` / `rollback` returning `T | #atom` without introducing surface move sigils or mutable borrow syntax). Every entry in `by:` and the default consumer in `else:` **MUST** be a `sym::ref` symbol quote (§3.1) resolving to an in-scope consumer accepting the resource type (and `else:` **MUST** name an entry in `by:`); optional `hint: "..."` supplies extra human-readable remediation prose. Dropping an unconsumed `mustConsume` value or aliasing it across two consumers is rejected at compile time (`E_UNCONSUMED_RESOURCE`), surfacing any `hint:` text together with closed `RepairOption`s synthesized from the typed `by:`/`else:` symbol references; an optional `with onAbort(onAbort::ref)` pairing specifies teardown solely for Step-2 abnormal stop-release unwinding ([FFI and Interoperability §4.1](../05-compilation-and-runtime/06-ffi-and-interoperability.md#41-pure-zed-tokens-with-custom-releases-and-linear-mustconsume-protocols)).
 
 *Note on `@durable`:* Applied to a file store (`fs = main::files with durable();`), `@durable` ensures each write flushes both the file and its parent directory (`fsync`) before returning `#ok`; writing durably to a FIFO yields `#ioError(why: #unsupported)`, and inability to open the directory yields `#ioError(why: #denied)`.
 
@@ -274,10 +274,41 @@ Zed separates fact reads (`::`) from field access and function calls (`.`):
 | `::` Query Family | Exact Names | Live Compiler Enforcement & Lowering Status |
 |---|---|---|
 | **Static structure (`15` built-in names)** | `::shape`, `::fields`, `::members`, `::values`, `::name`, `::names`, `::zir`, `::residual`, `::constraints`, `::min`, `::max`, `::range`, `::residue`, `::minLen`, `::maxLen` | **Compile-time introspection only** (`zed/selfhost/check/introspect/{queries,shape,constraints,zir_view}.zed`, `zed/selfhost/stage/bta/shape.zed::ShapeTrigger`); never lowered to runtime ZIR (per [Open Design Questions §3](../01-philosophy-and-overview/03-open-design-questions.md)). |
+| **Symbol quoting (`1` built-in form)** | `sym::ref`, `mod.f::ref`, `Type.method::ref`, `Struct.field::ref` | **Compile-time typed symbol reference (§3.1):** quotes `sym` without eager evaluation, carrying the exact static type of `sym`; powers `with mustConsume(by: [...], else: ...)` / `with onAbort(...)` and typed symbol-passing with full LSP hover, go-to-definition, find-references, and capture-avoiding rename. |
 | **Attached & derived facts (`59` unique registry names)** | All `25` prelude facets (`::units`, `::precision`, `::taint`, `::associative`, `::cost`, `::idempotentWrite`, ...) + `35` `LANG_FACTS` (`::timeout`, `::export`, `::idempotentWrite`, ...) | **Static classification & stage checking** (`classify_double_colon_read`, `unit_check/user_facet.rs::UserFacetChecker::check_read_stage` rejecting runtime reads of `#evidence` facets, `zed-stage/src/bta/shape.rs::HintFacetRead`, and domain passes in `zed-check/src/{unit_check,taint,inexact,cost_check,obligations,ports_consume}/`); not lowered as general runtime `Expr::ReadFacet` values in `elab`. |
 | **Collection level metadata (`10` built-in names)** | `::domain`, `::card`, `::len`, `::u8`, `::chars`, `::codepoints`, `::nfc`, `::nfd`, `::nfkc`, `::nfkd` | **Enforced & lowered end-to-end as live runtime ops**: `infer_facet.rs` lowers `::domain`, `::card`, `::len`, `::u8`, `::chars`, `::codepoints`, `::nfc`, `::nfd`, `::nfkc`, and `::nfkd` (with `::nfc`–`::nfkd` implementing exact Unicode UAX #15 normalization and an `O(1)` zero-copy ASCII fast path across `zed-zir`, `zed-kernel`, `zed-stage`, `zed-codegen`, and `zed-rt`), alongside loop/generation `::len` in `elab/lower_gen.rs`, `cost_check/`, and `taint/transfer.rs`. |
 | **Loop / generation frame reads (`2`)** | `loop::len`, `loop::frames` (and `with bound(k)`) | **Enforced & lowered end-to-end** across `zed-check/src/gen/facet_check.rs`, `elab/lower_gen.rs`, `elab/lower_gen/resume.rs`, and `elab/kernel_bridge_flow/gen_loop.rs`. |
 | **Target intrinsic queries (`2`)** | `target::has_intrinsic("<id>")`, `target::intrinsics` | **Enforced & staged/lowered end-to-end** (`zed/selfhost/check/intrinsics.zed` requiring `@equivalent`, `zed/selfhost/check/elab/lower_intrinsic.zed`, `zed/selfhost/stage/intrinsics_stage.zed`, `zed/selfhost/codegen/intrinsics*.zed`). |
+
+### 3.1 Symbol Quoting (`sym::ref`) (Normative)
+
+Postfix `::ref` quotes a resolved symbol path **without eager evaluation**, binding the symbol's static identity directly into the AST, type checker, and Scope Graph rather than relying on bare calls or stringly-typed symbol names:
+
+1. **Syntactic Forms:** `::ref` uses the existing `Postfix` `::` read operator (`sym::ref`, `mod.f::ref`, `Type.method::ref`, `Struct.field::ref`; `ref` is **not** a reserved keyword and remains an ordinary identifier everywhere else). The receiver of `::ref` **MUST** be a syntactic symbol path (`Ident` or dotted `Path`); arbitrary expressions such as `(a + b)::ref` or literals are rejected at compile time.
+2. **Zero Eager Evaluation:** Evaluating or passing `sym::ref` **NEVER** invokes `sym`, forces zero-argument UFCS/field evaluation, or triggers any runtime side effects of `sym`.
+3. **Exact Static Type (`typeof(sym::ref) == typeof(sym)`):** The static type of `sym::ref` is the exact static type of the resolved target `sym`:
+   - **Function (`f::ref`, `mod.f::ref`):** Exact static function type `(P1, ..., Pk) -> R` of `f` (preserving parameter refinements, failure-atom unions, and effect/facet annotations).
+   - **Method (`Type.method::ref`):** Exact static method function type `(Type, P1, ..., Pk) -> R` with explicit receiver type `Type` (and `Type -> R` for zero-extra-argument methods `Type.method -> R`).
+   - **Struct or interface field (`Struct.field::ref`):** Exact static field type `F` of `field` on `Struct` (yielding the typed field descriptor/projection for `Struct.field`).
+   - **Constant or local binding (`NAME::ref`):** Exact static type `T` of the resolved binding.
+4. **Scope Graph Resolution & Visibility:** `sym` resolves via the standard Scope Graph reachability law `P* (I | W)? D` ([II.2 §2.5](../02-lexical-and-syntax/02-grammar-and-surface.md#25-scope-graph-reachability--visibility-table-normative)), respecting `local` visibility across module boundaries. Unresolved targets or inaccessible cross-module `local` symbols fail closed at compile time.
+5. **Linear Resource Facet Integration (`mustConsume` & `onAbort`):** Linear resource contracts **MUST** quote every consumer and abort handler via `::ref`:
+   - `with mustConsume(by: [commit::ref, rollback::ref], else: rollback::ref)` (plus optional `hint: "..."` diagnostic guidance);
+   - `with onAbort(onAbort::ref)` for abnormal Step-2 stop-release unwinding.
+   Bare unquoted names (`by: [commit, rollback]`, `onAbort(onAbort)`) and stringly-typed consumer names (`else: "rollback"`) are rejected in favor of `sym::ref`, guaranteeing full type checking, LSP hover (displaying the exact resolved function/method/field type), go-to-definition, find-references, and capture-avoiding rename through `sym::ref`.
+
+<pre><code><b>type</b> Txn = TxnState
+    <b>with</b> mustConsume(
+        by: [commit::ref, rollback::ref],
+        <b>else</b>: rollback::ref,
+        hint: "commit or rollback transaction",
+    )
+    <b>with</b> onAbort(onAbort::ref);
+
+<i>// Qualified symbol quotes carry the exact static type without eager evaluation:</i>
+f_ref = math.norm::ref;      <i>// exact function type of `math.norm`</i>
+m_ref = Point.scale::ref;    <i>// exact method type `(Point, f64) -&gt; Point`</i>
+x_ref = Point.x::ref;        <i>// exact field type `f64` of `Point.x`</i></code></pre>
 
 ---
 

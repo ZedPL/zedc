@@ -170,10 +170,20 @@ transformVec3: (
 
 Any Zed value—not only foreign pointers—may attach `with release(fn)` to model paired state transitions (e.g., `enterRaw` returning a terminal token whose Zed release calls `tcsetattr` to restore cooked terminal mode, or `openLog` flushing and closing a structured log).
 
-- **Linear must-consume resource facet (`with mustConsume(by: [...], else: "...")`):** When a pure-Zed or `@foreign` resource token (`StoreTxn`, `BufferedWriter`, `GpuFence`, `Lease`, or a C handle with a fallible close such as `fclose -> #ok | #ioError`) MUST NOT be silently dropped and instead requires an explicit consuming transition from a finite set of finalizers (`commit`/`rollback`, `flush`/`abort`, `wait`), the type attaches the `#semantic` facet `with mustConsume(by: [commit, rollback], else: "call commit(tx) or rollback(tx)")`:
+- **Linear must-consume resource facet (`with mustConsume(by: [commit::ref, rollback::ref], else: rollback::ref)`):** When a pure-Zed or `@foreign` resource token (`StoreTxn`, `BufferedWriter`, `GpuFence`, `Lease`, or a C handle with a fallible close such as `fclose -> #ok | #ioError`) MUST NOT be silently dropped and instead requires an explicit consuming transition from a finite set of finalizers (`commit`/`rollback`, `flush`/`abort`, `wait`), the type attaches the `#semantic` facet quoting each consumer via **`sym::ref`** ([IV.4 §3.1](../04-type-system-and-verification/04-facets-units-and-security.md#31-symbol-quoting-symref-normative)), optionally adding `hint: "..."` for extra human-readable diagnostic guidance:
+  - `by:` takes a non-empty list of symbol references (`[commit::ref, rollback::ref]`, supporting `mod.f::ref` and `Type.method::ref`), each carrying the exact static function/method type without eager evaluation.
+  - `else:` takes the default remediation consumer symbol reference (`rollback::ref`), statically verified to belong to `by:` and accept the resource type; optional `hint: "..."` attaches additional diagnostic text (never substituting a string literal for `else:`).
   - Checked statically in `O(V + E)` via `zed-zir::validate_ports` and `zed-zir::rc_verify`: every value carrying `mustConsume` MUST be consumed along every normal and `ElseHandle` exit path exactly once (never silently dropped or aliased to two consumers), requiring zero surface move sigils or mutable borrow annotations.
-  - Unconsumed paths reject at compile time (`E_UNCONSUMED_RESOURCE`), printing the author's `else:` remediation text together with closed `RepairOption`s calling each listed consumer.
-  - **Abnormal stop-release pairing (`with onAbort(fn)`):** Because Step-2 process-stop unwinding (§5.2) runs outside normal control flow, a `mustConsume` type MAY additionally pair `with onAbort(rollback)` strictly for abnormal signal/fault teardown (never invoked on normal drop).
+  - Unconsumed paths reject at compile time (`E_UNCONSUMED_RESOURCE`), surfacing any `hint:` text together with closed `RepairOption`s calling each listed consumer (prioritizing the `else:` consumer reference).
+  - **Abnormal stop-release pairing (`with onAbort(onAbort::ref)`):** Because Step-2 process-stop unwinding (§5.2) runs outside normal control flow, a `mustConsume` type MAY additionally pair `with onAbort(onAbort::ref)` (quoting the abort handler without eager evaluation) strictly for abnormal signal/fault teardown (never invoked on normal drop).
+
+<pre><code><b>type</b> StoreTxn = StoreTxnState
+    <b>with</b> mustConsume(
+        by: [commit::ref, rollback::ref],
+        <b>else</b>: rollback::ref,
+        hint: "call commit(tx) or rollback(tx)",
+    )
+    <b>with</b> onAbort(onAbort::ref);</code></pre>
 - **`with notPassed(duringStop: #release)`:** Annotates a token parameter that is only used for logical ordering (not physically dereferenced by an in-progress C call), allowing the stop-release protocol to release that token immediately even while another thread remains blocked inside the foreign call.
 - **Reset ordering:** A reset operation on a resource or token is strictly modeled as a release ordered before re-initialization along the linear state edge—never leaving stale references alive across a reset.
 

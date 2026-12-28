@@ -12,6 +12,7 @@ Quick-start wiki reference for Zed's canonical syntax, `::` / `sym::ref` queries
 3. **Keep `;` on bound/expression forms:** `x = if c { 1 } else { 2 };` and `s = loop { ... };` always terminate with `;`.
 4. **Use named arguments for struct constructors:** `Point(x: 1.0, y: 2.0)` or punned `Point(x:, y:)`.
 5. **Use `::` for facets, provenance, reflection, and `sym::ref` symbol quoting:** `main::files`, `f::blocking`, `x::keypath`, `x::origin`, `f::zir`, `sym::ref`.
+6. **Quote linear resource consumers with `sym::ref`:** Use `with mustConsume(by: [commit::ref, rollback::ref], else: rollback::ref)` (+ optional `hint: "..."`) and `with onAbort(onAbort::ref)` — `sym::ref` (`mod.f::ref`, `Type.method::ref`, `Struct.field::ref`) carries the exact static type without eager evaluation.
 
 <pre><code>PortCaps = [];
 

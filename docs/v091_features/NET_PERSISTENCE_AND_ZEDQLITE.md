@@ -151,8 +151,8 @@ resolve_demo() -&gt; <b>bool</b> {
 
 Zed enforces resource and transaction finalization at compile time via linear facets (`zed/selfhost/check/persist_store_wire.zed`, `libzed/src/zedqlite/zedqlite_txn.zed`):
 
-- **`with mustConsume(by: [commit, rollback], else: "rollback")`:** Every normal control-flow path holding the linear handle must explicitly pass it to one of the listed terminal consumers (`commit` or `rollback`). Dropping or ignoring the handle is a static compile error.
-- **`with onAbort(onAbort)`:** On abnormal Step-2 stop-release unwinding, the runtime automatically invokes `onAbort` (which delegates to `rollback(tx)`), guaranteeing ACID cleanup with zero leaked handles.
+- **`with mustConsume(by: [commit::ref, rollback::ref], else: rollback::ref)`** (with optional `hint: "..."`): Every normal control-flow path holding the linear handle must explicitly pass it to one of the listed typed consumer symbol references (`commit::ref` or `rollback::ref`, carrying their exact static function types without eager evaluation). Dropping or ignoring the handle is a static compile error.
+- **`with onAbort(onAbort::ref)`:** On abnormal Step-2 stop-release unwinding, the runtime automatically invokes the quoted abort handler `onAbort::ref` (which delegates to `rollback(tx)`), guaranteeing ACID cleanup with zero leaked handles.
 
 ### 3.2 DB-Backed Collections (`with store(...)`)
 
@@ -167,7 +167,7 @@ Attaching `with store(...)` elaborates a collection into a capability port (`des
 [`ZedPL/libzed`](https://github.com/ZedPL/libzed) ships **`libzed::zedqlite`** (`src/zedqlite/{zedqlite,zedqlite_txn,zedqlite_store}.zed`, `PortCaps = []`), a pure value-threaded SQLite 3 engine with an authentic B-tree pager, SQL parser, VDBE bytecode compiler/executor, and binary `.sqlite` format interoperability with `libsqlite3`:
 
 - **Core SQL facade (`src/zedqlite/zedqlite.zed`):** `zedqlite_open_memory()`, `zedqlite_open_bytes(raw)`, `zedqlite_export_bytes(db)`, `zedqlite_prepare`, `zedqlite_bind_value`, `zedqlite_step` (`#stepRow | #stepDone | #stepErr`), `zedqlite_exec`, `zedqlite_finalize`, `zedqlite_close`.
-- **Linear ACID transactions (`src/zedqlite/zedqlite_txn.zed`):** `ZedqliteTxn` (`ZedqliteTxnState with mustConsume(by: [commit, rollback], else: "rollback") with onAbort(onAbort)`), `zedqlite_begin_txn`, `zedqlite_txn_exec`, `zedqlite_txn_query`, nested savepoints (`zedqlite_txn_savepoint`, `zedqlite_txn_release`, `zedqlite_txn_rollback_to`), `commit`, `rollback`, `onAbort`.
+- **Linear ACID transactions (`src/zedqlite/zedqlite_txn.zed`):** `ZedqliteTxn` (`ZedqliteTxnState with mustConsume(by: [commit::ref, rollback::ref], else: rollback::ref) with onAbort(onAbort::ref)`), `zedqlite_begin_txn`, `zedqlite_txn_exec`, `zedqlite_txn_query`, nested savepoints (`zedqlite_txn_savepoint`, `zedqlite_txn_release`, `zedqlite_txn_rollback_to`), `commit`, `rollback`, `onAbort`.
 - **DB-backed `Map` store (`src/zedqlite/zedqlite_store.zed`):** `zedqlite(table)` constructs a `ZedqliteStoreSpec` for `ZedqliteMapStore`, backing `get`, `set`, `remove`, `contains`, `len`, and `keys` directly with a `zedqlite` table and unique B-tree index, plus linear `ZedqliteStoreTxn` (`zedqlite_store_begin_txn`, `zedqlite_store_txn_set`, `zedqlite_store_txn_get`, `zedqlite_store_commit`, `zedqlite_store_rollback`, `zedqlite_store_on_abort`).
 
 <pre><code>PortCaps = [];

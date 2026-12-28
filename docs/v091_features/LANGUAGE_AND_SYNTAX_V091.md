@@ -32,6 +32,7 @@ Zed has no empty-statement AST node. Any stray `;` fails closed at parse time wi
 | Braced declarations (`struct`, `interface`, braced `f(x) { ... }`) | End at `}` (**no trailing `;`**) | `struct Point { x: f64, y: f64 }` |
 | Stray `;` or double `;;` | Hard error **`E_SYN_EMPTY_STMT`** | `{ ; x = 1; }`, `x = 1;;` |
 | Redundant trailing record / `return` in block | Advisory **`W_REDUNDANT_BLOCK_RETURN`** with `BehaviorPreserving` quick-fix | `{ x = 1; { a: x } }` -> `{ x = 1; .a = x; }` |
+| Quoted symbol reference (`sym::ref`) | Quotes `sym` (`mod.f::ref`, `Type.method::ref`, `Struct.field::ref`) with exact static type & zero eager eval | `with mustConsume(by: [commit::ref, rollback::ref], else: rollback::ref) with onAbort(onAbort::ref)` |
 
 ### 1.3 `::` Facet / Introspection Reads & `sym::ref` Symbol Quoting
 

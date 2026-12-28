@@ -29,7 +29,7 @@ Any built-in or user-defined resource type `R` participates in Perceus resource 
 4. **Constant-Stack Teardown & Zero-Leak Conservation:** Chains of deeply nested managed resources (e.g., `SpillFileSlice -> NestedMount -> SharedFd`) release in reverse dependency order through Zed's iterative `DropQueue` with $O(1)$ stack space, preserving `live_objects() == 0 && open_resources() == 0`.
 5. **Unification with `mustConsume` & `RetainedPort`:**
    - Standard resources (`TrackedFd`, `TrackedSpillFd`, `VfsSlice`, `RetainedHandle`, `FfiHandle`, user resources) need zero `mustConsume` boilerplate—Perceus closes them automatically at `rc == 0`.
-   - Linear protocol resources that require an explicit semantic choice before release (such as `StoreTxn` with `mustConsume(by: [commit, rollback])`) combine compile-time choice checking with Perceus `rc == 0` + `onError` rollback as the deterministic cleanup backstop.
+   - Linear protocol resources that require an explicit semantic choice before release (such as `StoreTxn` with `with mustConsume(by: [commit::ref, rollback::ref], else: rollback::ref)` — plus optional `hint: "..."` — and `with onAbort(onAbort::ref)`) quote every consumer and abort handler via **`sym::ref`** (preserving the exact static type without eager evaluation and enabling full LSP hover, go-to-definition, find-references, and rename), combining compile-time choice checking with Perceus `rc == 0` + `onError` / `onAbort` rollback as the deterministic cleanup backstop.
 
 ---
 

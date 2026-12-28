@@ -2367,6 +2367,9 @@ class CodemodWalker:
         # Guard against named label `ident:` (non-primed)
         if not tok.primed and idx + 1 < hi and self._is_kind(idx + 1, "COLON"):
             return
+        # Guard against quoted symbol reference `sym::ref` / `mod.f::ref` / `Type.m::ref`
+        if not tok.primed and self._is_sym_ref_head(idx, hi):
+            return
         base = tok.base
         if tok.primed:
             if base in dot_writes:
@@ -2377,6 +2380,24 @@ class CodemodWalker:
                     self._add_edit(tok.start, tok.start, self._dot_prefix_for(idx), "dot_mut")
                 else:
                     self._add_edit(tok.start, tok.start, self._dot_prefix_for(idx), "dot_read")
+
+    def _is_sym_ref_head(self, idx: int, hi: int) -> bool:
+        """Returns True iff `tokens[idx]` starts a quoted symbol path `sym::ref` / `a.b::ref`."""
+        j = idx + 1
+        while (
+            j + 1 < hi
+            and self._is_kind(j, "DOT")
+            and self._is_kind(j + 1, "IDENT")
+            and not self.tokens[j + 1].primed
+        ):
+            j += 2
+        return (
+            j + 1 < hi
+            and self._is_op(j, "::")
+            and self._is_kind(j + 1, "IDENT")
+            and not self.tokens[j + 1].primed
+            and self.tokens[j + 1].text == "ref"
+        )
 
     def _dot_prefix_for(self, idx: int) -> str:
         """Returns '.' or ' .' when inserting '.' at `tokens[idx].start` would fuse with an

@@ -101,6 +101,13 @@ main() -&gt; <b>int</b> {
    `for x in xs { ... }` with NO trailing `;`, keeping `;` ONLY on bound expressions (`v = if
    ...;`, `xs = for ...;`, `if c then a else b;`, `r = loop { ... };`). Never write stray empty
    `;` statements (`;;`, `;`, or `;` after braced declarations).
+6. **Typed symbol quoting (`sym::ref`) for linear resource facets:** Quote symbol paths without
+   eager evaluation via `sym::ref` (`f::ref`, `mod.f::ref`, `Type.method::ref`,
+   `Struct.field::ref`; exact static type of `sym`, `ref` is not a reserved keyword). Always
+   write `with mustConsume(by: [commit::ref, rollback::ref], else: rollback::ref)` (with
+   optional `hint: "..."`) and `with onAbort(onAbort::ref)` — never bare unquoted names or
+   stringly-typed consumer names — so type checking, LSP hover, go-to-definition,
+   find-references, and rename resolve cleanly through the symbol graph.
 
 Before (avoid — redundant `x' = x;`, forbidden trailing `;` on non-bound `if`, manual field rebuild):
 

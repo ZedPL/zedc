@@ -857,6 +857,37 @@ function verifyPostStage0SyncConstructs() {
   assertScope(combinedToks, "|>", "keyword.operator.pipe.zed", "combined-pipe");
   assertScope(combinedToks, "acc", "variable.other.exposed.zed", "combined-dot-acc");
   assertScope(combinedToks, "'", "punctuation.accessor.prime.zed", "combined-dot-acc-prime");
+
+  // Verify `sym::ref` highlighting (`commit::ref`, `math.norm::ref`, `Point.scale::ref`, `Point.x::ref`)
+  // while ensuring plain `ref` identifiers, `x.ref` fields, and `x::ref_count` meta reads stay untouched.
+  const symRefToks = tokenize(
+    'type Txn = TxnState with mustConsume(by: [commit::ref, rollback::ref], else: rollback::ref, hint: "close") with onAbort(onAbort::ref);\n' +
+    "refs = (math.norm::ref, Point.scale::ref, Point.x::ref, Point::ref);\n" +
+    "plain = (ref, obj.ref, xs::ref_count, xs::len);\n"
+  ).tokens;
+  assertAllNonWsScoped(symRefToks, "sym-ref-highlighting");
+  for (const sym of ["commit", "rollback", "onAbort", "norm", "scale", "x"]) {
+    assertScope(symRefToks, sym, "entity.name.function.symbol-ref.zed", `symref-${sym}`);
+  }
+  assertScope(symRefToks, "Point", "entity.name.type.zed", "symref-Point-type");
+  const refOpHits = symRefToks.filter(
+    (t) => t.text === "ref" && hasScope(t.scopeNode, "keyword.operator.symbol-ref.zed")
+  );
+  if (refOpHits.length !== 8) {
+    throw new Error(`expected 8 ::ref operator tokens, got ${refOpHits.length}`);
+  }
+  const refColonHits = symRefToks.filter(
+    (t) => t.text === "::" && hasScope(t.scopeNode, "punctuation.accessor.meta.ref.zed")
+  );
+  if (refColonHits.length !== 8) {
+    throw new Error(`expected 8 :: punctuation tokens for ::ref, got ${refColonHits.length}`);
+  }
+  const plainRefLine = symRefToks.filter((t) => t.line === 3);
+  assertScope(plainRefLine, "ref", "variable.other.zed", "plain-ref-var");
+  assertScope(plainRefLine, "ref", "variable.other.member.zed", "plain-obj-ref-member");
+  assertNotScope(plainRefLine, "ref", "keyword.operator.symbol-ref.zed", "plain-ref-not-symref");
+  assertScope(plainRefLine, "ref_count", "support.variable.property.meta.zed", "meta-ref-count");
+  assertScope(plainRefLine, "len", "support.variable.property.meta.zed", "meta-len-preserved");
 }
 
 verifyManifestAndBranding();

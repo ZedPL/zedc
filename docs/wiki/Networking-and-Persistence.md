@@ -45,7 +45,7 @@ stateDiagram-v2
     Aborted --> [*]
 ```
 
-- **Enforced outcomes:** `ZedqliteTxn` and `ZedqliteStoreTxn` carry `with mustConsume(by: [commit, rollback], else: "rollback") with onAbort(onAbort)` — forgetting to `commit` or `rollback` is a compile-time error, and abnormal unwinding triggers automatic `onAbort` rollback.
+- **Enforced outcomes:** `ZedqliteTxn` and `ZedqliteStoreTxn` carry `with mustConsume(by: [commit::ref, rollback::ref], else: rollback::ref) with onAbort(onAbort::ref)` (plus optional `hint: "..."`) — forgetting to `commit` or `rollback` is a compile-time error, and abnormal unwinding triggers automatic `onAbort` rollback.
 - **SQL facade & DB-backed `Map` store:** `zedqlite_open_memory`, `zedqlite_open_bytes`, `zedqlite_export_bytes`, `zedqlite_prepare`, `zedqlite_bind_value`, `zedqlite_step`, `zedqlite_exec`, and `ZedqliteMapStore` (`zedqlite("table_name")`) provide an authentic SQLite 3 B-tree pager and VDBE engine with binary `.sqlite` compatibility with `libsqlite3`.
 - **Taint & `@sanitizer`:** Tag untrusted socket/user inputs `with taint(#user)`; code sinks (SQL query strings, HTML markup, process paths) require `with taint(#clean)` and may only be lowered through auditable `@sanitizer` functions (bound SQL parameters via `zedqlite_bind_value` accept arbitrary taint directly).
 

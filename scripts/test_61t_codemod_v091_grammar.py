@@ -845,6 +845,56 @@ class Test61tCodemodV091Grammar(unittest.TestCase):
         self.assertEqual(st.dot_reads, 2)
         self.assertEqual(st.dot_writes, 1)
 
+    def test_20_sym_ref_preserved_in_loops_and_facets(self) -> None:
+        """`sym::ref` / `mod.f::ref` / `Type.m::ref` quotes are never dotted inside loops, while
+        non-`::ref` facet reads (`commit::units`, `commit::ref_count`) and plain `ref` vars still dot."""
+        src = (
+            "type Txn = int with mustConsume(by: [commit::ref, rollback::ref], else: rollback::ref)"
+            " with onAbort(onAbort::ref);\n"
+            "f(xs: [int]) -> int {\n"
+            "    r = loop i {\n"
+            "        initial .commit = 0;\n"
+            "        initial .rollback = 0;\n"
+            "        initial .onAbort = 0;\n"
+            "        initial .mod = 0;\n"
+            "        initial .ref = 0;\n"
+            "        while i < xs.len;\n"
+            "        tx = 0 with mustConsume(by: [commit::ref, rollback::ref], else: rollback::ref)"
+            " with onAbort(onAbort::ref);\n"
+            "        q = (commit::ref, mod.norm::ref, Point.scale::ref, Point.x::ref);\n"
+            "        u = commit::units + commit::ref_count + ref;\n"
+            "        if tx > 0 { commit' = commit + u; };\n"
+            "        ref' = ref + 1;\n"
+            "    };\n"
+            "    r.commit + r.ref\n"
+            "}\n"
+        )
+        exp = (
+            "type Txn = int with mustConsume(by: [commit::ref, rollback::ref], else: rollback::ref)"
+            " with onAbort(onAbort::ref);\n"
+            "f(xs: [int]) -> int {\n"
+            "    r = loop i {\n"
+            "        initial .commit = 0;\n"
+            "        initial .rollback = 0;\n"
+            "        initial .onAbort = 0;\n"
+            "        initial .mod = 0;\n"
+            "        initial .ref = 0;\n"
+            "        while i < xs.len;\n"
+            "        tx = 0 with mustConsume(by: [commit::ref, rollback::ref], else: rollback::ref)"
+            " with onAbort(onAbort::ref);\n"
+            "        q = (commit::ref, mod.norm::ref, Point.scale::ref, Point.x::ref);\n"
+            "        u = .commit::units + .commit::ref_count + .ref;\n"
+            "        if tx > 0 { .commit' = .commit + u; }\n"
+            "        .ref' = .ref + 1;\n"
+            "    };\n"
+            "    r.commit + r.ref\n"
+            "}\n"
+        )
+        st = self.assertCodemod(src, exp)
+        self.assertEqual(st.semi_stripped, 1)
+        self.assertEqual(st.dot_reads, 5)
+        self.assertEqual(st.dot_writes, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

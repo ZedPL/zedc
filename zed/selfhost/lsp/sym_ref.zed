@@ -1,0 +1,398 @@
+//! Pure-Zed LSP find-references and capture-avoiding rename through `sym::ref` symbol quotes (`commit::ref`,
+//! `mod.f::ref`, `Type.method::ref`, `Struct.field::ref`) (`zed/selfhost/lsp/sym_ref.zed`, `PortCaps = []`).
+
+PortCaps = [];
+
+import intern.interner.{interner_new, interner_resolve_or_empty};
+import lsp.doc_links_resolve.{DocLinkLocation, resolve_lsp_symbol_at_pos};
+import lsp.doc_links_scope.{build_doc_module_scope};
+import lsp.doc_links_source.{doc_lc_to_byte_offset, extract_source_target_info_at_lc};
+import lsp.doc_links_types.{DocModuleScope, doc_make_source_file, doc_span_start_lc};
+import lsp.quickfix.{QuickFixEdit};
+import lsp.sym_ref_tokens.{is_ident_followed_by_ref};
+import span.types.{file_id_new};
+import syntax.ast.dot_assign.{SyntaxMode};
+import syntax.lexer.{lex_recovering};
+
+local type S = Utf8String;
+
+/// One resolved reference occurrence across open workspace documents (including `sym::ref` sites).
+struct SymRefOccurrence {
+    uri: S,
+    line: int,
+    start_col: int,
+    end_col: int,
+    start_byte: int,
+    end_byte: int,
+    is_declaration: bool,
+    is_sym_ref: bool,
+}
+
+/// Verified `textDocument/prepareRename` payload spanning strictly the replaceable symbol identifier.
+struct SymRefPrepareRename {
+    line: int,
+    start_col: int,
+    end_col: int,
+    start_byte: int,
+    end_byte: int,
+    placeholder: S,
+    is_sym_ref: bool,
+}
+
+/// Per-document workspace rename edit bundle produced by `rename_sym_ref_symbol`.
+struct SymRefFileEdit { uri: S, edits: [QuickFixEdit] }
+
+/// Result of capture-avoiding `textDocument/rename` through `sym::ref`.
+type SymRefRenameResult = #ok([SymRefFileEdit]) | #err(S);
+
+/// Returns `true` iff [a] is lexicographically smaller than [b] by UTF-8 bytes.
+local str_lt(a: S, b: S) -> bool {
+    ab = a.bytes();
+    bb = b.bytes();
+    lim = min(ab.len, bb.len);
+    diff = loop i {
+        initial .cmp = 0;
+        while i < lim && cmp == 0;
+        av = ab[i] else #outOfBounds -> @sentinel 0;
+        bv = bb[i] else #outOfBounds -> @sentinel 0;
+        if av < bv {
+            cmp' = -1;
+        } else if av > bv {
+            cmp' = 1;
+        };
+    }.cmp;
+    if diff != 0 then diff < 0 else ab.len < bb.len
+}
+
+/// Insertion-sorts [xs] in ascending byte-lexicographic order for deterministic workspace scans.
+local sort_uris(xs: [S]) -> [S] = loop i {
+    initial .out: [S] = [];
+    while i < xs.len;
+    u = xs[i];
+    pos = loop {
+        initial .k = 0;
+        while k < out.len && str_lt(out[k], u);
+        k' = k + 1;
+    }.k;
+    next_out = loop j {
+        initial .acc: [S] = [];
+        while j < out.len;
+        acc' = if j == pos then acc.push(u).push(out[j]) else acc.push(out[j]);
+    }.acc;
+    out' = if pos == out.len then next_out.push(u) else next_out;
+}.out;
+
+/// Locates the exact byte span `(start, end)` of identifier [name] inside declaration span starting at
+/// [decl_start_byte] in [src] (skipping `@annot`, `local`, `struct`, `type`, `Owner.`, etc.).
+find_decl_ident_span(src: S, decl_start_byte: int, name: S, kind: S) -> (int, int) {
+    (it, lexed) = lex_recovering(file_id_new(0), src, interner_new());
+    toks = lexed.tokens;
+    need_after_dot = kind == "method";
+    st = loop i {
+        initial .hit_s = -1;
+        initial .hit_e = -1;
+        initial saw_dot = false;
+        while i < toks.len && hit_s < 0;
+        tok = toks[i];
+        if tok.span.start.raw >= decl_start_byte {
+            match tok.kind {
+                #dot -> {
+                    saw_dot' = true;
+                },
+                #ident(sym) -> {
+                    nm = interner_resolve_or_empty(it, sym);
+                    if nm == name && (!need_after_dot || saw_dot) {
+                        hit_s' = tok.span.start.raw;
+                        hit_e' = tok.span.end.raw;
+                    };
+                },
+                _ -> {},
+            };
+        };
+    };
+    if st.hit_s >= 0 then (st.hit_s, st.hit_e) else (decl_start_byte, decl_start_byte + name.byte_len)
+}
+
+/// Scans one document [d_uri]/[d_src] for all occurrences resolving to `(def_uri, def_start_byte)`.
+local collect_refs_in_doc(
+    d_uri: S,
+    d_src: S,
+    all_docs: Map(S, S),
+    def_uri: S,
+    def_start_byte: int,
+    decl_ident_start: int,
+    def_name: S,
+    include_declaration: bool,
+    mode: SyntaxMode,
+) -> [SymRefOccurrence] {
+    sf = doc_make_source_file(d_uri, d_src);
+    (it, lexed) = lex_recovering(file_id_new(0), d_src, interner_new());
+    toks = lexed.tokens;
+    loop i {
+        initial .out: [SymRefOccurrence] = [];
+        while i < toks.len;
+        tok = toks[i];
+        match tok.kind {
+            #ident(sym) -> if interner_resolve_or_empty(it, sym) == def_name {
+                (tl, tc) = doc_span_start_lc(sf, tok.span);
+                ec = tc + def_name.len;
+                is_decl = d_uri == def_uri && tok.span.start.raw == decl_ident_start;
+                if is_decl {
+                    if include_declaration {
+                        out*.push(
+                            SymRefOccurrence(
+                                uri: d_uri,
+                                line: tl,
+                                start_col: tc,
+                                end_col: ec,
+                                start_byte: tok.span.start.raw,
+                                end_byte: tok.span.end.raw,
+                                is_declaration: true,
+                                is_sym_ref: false,
+                            ),
+                        );
+                    };
+                } else {
+                    is_sr = is_ident_followed_by_ref(toks, it, i);
+                    matched = match resolve_lsp_symbol_at_pos(d_uri, d_src, all_docs, tl, tc, mode, Map()) {
+                        #none -> false,
+                        (_, loc) -> loc.uri == def_uri && loc.start_byte == def_start_byte,
+                    };
+                    if matched {
+                        out*.push(
+                            SymRefOccurrence(
+                                uri: d_uri,
+                                line: tl,
+                                start_col: tc,
+                                end_col: ec,
+                                start_byte: tok.span.start.raw,
+                                end_byte: tok.span.end.raw,
+                                is_declaration: false,
+                                is_sym_ref: is_sr,
+                            ),
+                        );
+                    };
+                };
+            },
+            _ -> {},
+        };
+    }.out
+}
+
+/// Finds all workspace references to the symbol at `(line, col)` in [uri]/[src], traversing declarations,
+/// direct uses, cross-file imports, and `sym::ref` (`mod.f::ref`, `Type.method::ref`, `Struct.field::ref`).
+find_sym_ref_references(
+    uri: S,
+    src: S,
+    docs: Map(S, S),
+    line: int,
+    col: int,
+    include_declaration: bool,
+    mode: SyntaxMode,
+) -> [SymRefOccurrence] {
+    all_docs = docs.set(uri, src);
+    match resolve_lsp_symbol_at_pos(uri, src, all_docs, line, col, mode, Map()) {
+        #none -> [],
+        (hov, def_loc) -> {
+            def_src = all_docs.get(def_loc.uri) else #notFound -> @sentinel "";
+            if def_src == "" || hov.name == "" { [] } else {
+                (decl_is, _) = find_decl_ident_span(def_src, def_loc.start_byte, hov.name, hov.kind);
+                uris = sort_uris(all_docs.keys);
+                loop i {
+                    initial .acc: [SymRefOccurrence] = [];
+                    while i < uris.len;
+                    du = uris[i];
+                    ds = all_docs.get(du) else #notFound -> @sentinel "";
+                    if ds != "" {
+                        found = collect_refs_in_doc(
+                            du,
+                            ds,
+                            all_docs,
+                            def_loc.uri,
+                            def_loc.start_byte,
+                            decl_is,
+                            hov.name,
+                            include_declaration,
+                            mode,
+                        );
+                        acc' = loop j {
+                            initial .a = acc;
+                            while j < found.len;
+                            a*.push(found[j]);
+                        }.a;
+                    };
+                }.acc
+            }
+        },
+    }
+}
+
+/// Reserved 36 Zed keywords disallowed as rename targets.
+local RESERVED_KWS = {
+    "as" -> true,
+    "asc" -> true,
+    "break" -> true,
+    "desc" -> true,
+    "div" -> true,
+    "else" -> true,
+    "emit" -> true,
+    "false" -> true,
+    "for" -> true,
+    "grammar" -> true,
+    "if" -> true,
+    "import" -> true,
+    "in" -> true,
+    "initial" -> true,
+    "interface" -> true,
+    "into" -> true,
+    "is" -> true,
+    "law" -> true,
+    "local" -> true,
+    "loop" -> true,
+    "match" -> true,
+    "matching" -> true,
+    "mod" -> true,
+    "not" -> true,
+    "proof" -> true,
+    "return" -> true,
+    "struct" -> true,
+    "test" -> true,
+    "this" -> true,
+    "true" -> true,
+    "type" -> true,
+    "unordered" -> true,
+    "until" -> true,
+    "while" -> true,
+    "with" -> true,
+    "without" -> true,
+};
+
+/// Validates that [name] is a legal unprimed ASCII Zed identifier (not `_` and not a reserved keyword).
+is_valid_rename_ident(name: S) -> bool {
+    bs = name.bytes();
+    if bs.len == 0 || name == "_" || RESERVED_KWS.contains(name) { false } else {
+        b0 = bs[0] else #outOfBounds -> @sentinel 0;
+        ok0 = b0 >= 65 && b0 <= 90 || b0 >= 97 && b0 <= 122 || b0 == 95;
+        ok0
+            && loop i {
+                initial .ok = true;
+                while i < bs.len && ok;
+                b = bs[i];
+                if !(b >= 65 && b <= 90 || b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 95) {
+                    ok' = false;
+                };
+            }.ok
+    }
+}
+
+/// Checks whether renaming symbol `(def_loc, kind)` to [new_name] collides with an existing declaration in
+/// [def_scope].
+local has_rename_collision(
+    def_scope: DocModuleScope,
+    def_loc: DocLinkLocation,
+    kind: S,
+    new_name: S,
+) -> bool {
+    if kind == "field" || kind == "parameter" || kind == "local" {
+        loop i {
+            initial .hit = false;
+            while i < def_scope.decls.len && !hit;
+            d = def_scope.decls[i];
+            if def_loc.line >= d.decl_start_line && def_loc.line <= d.decl_end_line {
+                list = if kind == "field" { d.fields } else if kind == "parameter" { d.params } else {
+                    d.locals
+                };
+                hit' = list.any(e -> e.name == new_name && e.start_byte != def_loc.start_byte);
+            };
+        }.hit
+    } else { def_scope.top_symbols.any(e -> e.name == new_name && e.start_byte != def_loc.start_byte) }
+}
+
+/// Implements `textDocument/prepareRename`, returning the exact replaceable identifier span (excluding
+/// `::ref` and any module/type qualifier prefix) even when the cursor sits on `::` or `ref`.
+prepare_sym_ref_rename(
+    uri: S,
+    src: S,
+    docs: Map(S, S),
+    line: int,
+    col: int,
+    mode: SyntaxMode,
+) -> SymRefPrepareRename | #none {
+    all_docs = docs.set(uri, src);
+    match resolve_lsp_symbol_at_pos(uri, src, all_docs, line, col, mode, Map()) {
+        #none -> #none,
+        (hov, _) -> if hov.kind == "atom" || hov.kind == "module" || hov.kind == "import" { #none } else {
+            tgt = extract_source_target_info_at_lc(src, line, col);
+            ln_b = doc_lc_to_byte_offset(src, line, 0);
+            if tgt.leaf == "" || ln_b < 0 { #none } else {
+                leaf_end_b = if tgt.is_sym_ref { tgt.ref_end_byte_in_line - 5 } else {
+                    tgt.ref_end_byte_in_line
+                };
+                leaf_start_b = max(leaf_end_b - tgt.leaf.byte_len, 0);
+                leaf_sc = max(tgt.sym_end_col - tgt.leaf.len, 0);
+                SymRefPrepareRename(
+                    line:,
+                    start_col: leaf_sc,
+                    end_col: tgt.sym_end_col,
+                    start_byte: ln_b + leaf_start_b,
+                    end_byte: ln_b + leaf_end_b,
+                    placeholder: hov.name,
+                    is_sym_ref: tgt.is_sym_ref,
+                )
+            }
+        },
+    }
+}
+
+/// Implements capture-avoiding `textDocument/rename` through `sym::ref`, rewriting the declaration, normal
+/// uses, and `sym::ref` / `mod.f::ref` / `Type.method::ref` / `Struct.field::ref` sites while keeping `::ref`
+/// intact.
+rename_sym_ref_symbol(
+    uri: S,
+    src: S,
+    docs: Map(S, S),
+    line: int,
+    col: int,
+    new_name: S,
+    mode: SyntaxMode,
+) -> SymRefRenameResult = if !is_valid_rename_ident(new_name) {
+    #err("invalid Zed identifier for rename: `" ++ new_name ++ "`")
+} else {
+    all_docs = docs.set(uri, src);
+    match resolve_lsp_symbol_at_pos(uri, src, all_docs, line, col, mode, Map()) {
+        #none -> #err("no renameable symbol at cursor"),
+        (hov, def_loc) -> if hov.kind == "atom" || hov.kind == "module" || hov.kind == "import" {
+            #err("cannot rename symbol kind `" ++ hov.kind ++ "`")
+        } else {
+            def_src = all_docs.get(def_loc.uri) else #notFound -> @sentinel "";
+            def_scope = build_doc_module_scope(def_loc.uri, def_src, mode);
+            if has_rename_collision(def_scope, def_loc, hov.kind, new_name) {
+                #err("rename collision: `" ++ new_name ++ "` is already declared in scope")
+            } else {
+                refs = find_sym_ref_references(uri, src, all_docs, line, col, true, mode);
+                if refs.len == 0 { #err("no references found to rename") } else {
+                    #ok(group_rename_edits(refs, new_name))
+                }
+            }
+        },
+    }
+};
+
+/// Groups reference occurrences into per-URI [SymRefFileEdit] lists preserving deterministic URI order.
+local group_rename_edits(refs: [SymRefOccurrence], new_name: S) -> [SymRefFileEdit] = loop i {
+    initial .out: [SymRefFileEdit] = [];
+    while i < refs.len;
+    r = refs[i];
+    ed = QuickFixEdit(start_byte: r.start_byte, end_byte: r.end_byte, new_text: new_name);
+    idx = loop k {
+        initial .hit = -1;
+        while k < out.len && hit < 0;
+        if out[k].uri == r.uri {
+            hit' = k;
+        };
+    }.hit;
+    out' = if idx >= 0 && idx < out.len {
+        prev = out[idx];
+        out.set(idx, prev with { edits = prev.edits.push(ed) })
+    } else { out.push(SymRefFileEdit(uri: r.uri, edits: [ed])) };
+}.out;
