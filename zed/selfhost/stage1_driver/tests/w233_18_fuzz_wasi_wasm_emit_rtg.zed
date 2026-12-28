@@ -1,0 +1,475 @@
+//! Adversarial WASI (`wasm32-wasi`) compiler-emits-wasm module round-trip fuzz suite (`w233_18`,
+//! `PortCaps = []`).
+//!
+//! Verifies: (1) multi-seed WASI Preview 1 & `wasm_full` compiler-emits-wasm round-trip fuzz across
+//! command/clock/random WASI modules + tail-call, struct/array, `br_table`, `@cryptosafe`, `f64`, and
+//! `.rodata` string modules (header, monotonic Wasm 2.0 section framing, `validate_core_module` +
+//! `validate_wasip1_module`, `parse_wasm_module_meta`, zero `"env"` imports, determinism); (2) `zed_meta`
+//! custom section attachment, decoy custom-section skipping, dual Wasm/WASI validation, and lossless
+//! round-trip; (3) linear memory page/data-segment bounds + 256-step Perceus slab fuzz (`rc==1` reuse, COW,
+//! 16B alignment, 0 leaks); (4) fail-closed negative controls (WASI policy, corrupt Wasm/sections, corrupt
+//! `zed_meta`, corrupt slab).
+
+PortCaps = [];
+
+import stage1_driver.zabi_zed_meta_codec.{zabi_decode_zed_meta, zabi_encode_zed_meta};
+import stage1_driver.zabi_zed_meta_elf.{zabi_emit_wasm_custom_zed_meta, zabi_read_wasm_custom_zed_meta};
+import stage1_driver.zabi_zed_meta_types as mt;
+import wasm_full.consts.{WASM_HDR, WASM_SEC, WASM_WASI_MASK};
+import wasm_full.leb128.{decode_uleb32, get_byte, set_byte};
+import wasm_full.lower_demos.{
+    emit_lower_br_table_module,
+    emit_lower_cryptosafe_select_module,
+    emit_lower_dual_struct_array_module,
+    emit_lower_f64_module,
+    emit_lower_str_text_module,
+    emit_lower_tail_call_module,
+};
+import wasm_full.sections.{ModuleValidation, validate_core_module};
+import wasm_full.validate_mod.{parse_wasm_module_meta};
+import wasm_full.wasip1.{
+    WASI_CLOCK_ID,
+    emit_wasip1_clock_module,
+    emit_wasip1_command_module,
+    emit_wasip1_random_module,
+    validate_wasip1_module,
+};
+import wasm_full.wasm_perceus_slab.{
+    emit_perceus_slab_runtime_module,
+    sim_alloc,
+    sim_init,
+    sim_perceus_update,
+    sim_rc_dec,
+    sim_rc_inc,
+    validate_perceus_slab_module,
+};
+import wasm_full.wasm_perceus_slab_helpers.{SlabConfig, default_slab_config, slab_align16};
+
+local WASM_CFG = {
+    #pageBytes -> 65536,
+    #maxPages -> 4096,
+    #lcgMul -> 1103515245,
+    #lcgInc -> 12345,
+    #lcgMod -> 2147483647,
+};
+
+/// Deterministic LCG PRNG step for reproducible fuzzing.
+local lcg_next(s: int) -> int {
+    raw = (s * WASM_CFG[#lcgMul] + WASM_CFG[#lcgInc]) mod WASM_CFG[#lcgMod];
+    if raw < 0 then raw + WASM_CFG[#lcgMod] else raw
+}
+
+/// Converts `[int]` Wasm bytes into checked `mt.MetaBytes` (`[int[0..=255]]`).
+local ints_to_u8s(raw: [int]) -> mt.MetaBytes = for i in 0..<raw.len { mt.zabi_to_u8(get_byte(raw, i, 0)) };
+
+/// Converts checked `mt.MetaBytes` into `[int]` for `wasm_full` decoders.
+local u8s_to_ints(bs: mt.MetaBytes) -> [int] = for i in 0..<bs.len { mt.zabi_b_at(bs, i) };
+
+/// Returns `true` iff [bs] passes core Wasm 2.0 validation.
+local core_valid(bs: mt.MetaBytes) -> bool = validate_core_module(u8s_to_ints(bs)) is ModuleValidation;
+
+/// Returns `true` iff [bs] passes WASI Preview 1 validation when memory is present, or rejects missing
+/// memory.
+local wasip1_check_ok(bs: mt.MetaBytes, has_mem: bool) -> bool {
+    r = validate_wasip1_module(u8s_to_ints(bs));
+    if has_mem then r is ModuleValidation else r is #wasiMissingMemory
+}
+
+/// Byte-for-byte equality on `mt.MetaBytes`.
+local bytes_eq(a: mt.MetaBytes, b: mt.MetaBytes) -> bool = if a.len != b.len { false } else {
+    loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = mt.zabi_b_at(a, i) == mt.zabi_b_at(b, i);
+    }.ok
+};
+
+/// Checks canonical 8-byte core Wasm binary header (`\0asm\x01\x00\x00\x00`).
+local has_wasm_header(bs: mt.MetaBytes) -> bool = bs.len >= 8
+    && mt.zabi_b_at(bs, 0) == WASM_HDR[#magic0]
+    && mt.zabi_b_at(bs, 1) == WASM_HDR[#magic1]
+    && mt.zabi_b_at(bs, 2) == WASM_HDR[#magic2]
+    && mt.zabi_b_at(bs, 3) == WASM_HDR[#magic3]
+    && mt.zabi_b_at(bs, 4) == WASM_HDR[#ver0]
+    && mt.zabi_b_at(bs, 5) + mt.zabi_b_at(bs, 6) + mt.zabi_b_at(bs, 7) == 0;
+
+/// Returns `true` iff ASCII substring [needle] appears inside `bs[lo..hi)`.
+local slice_has_ascii(bs: mt.MetaBytes, lo: int, hi: int, needle: Utf8String) -> bool {
+    n = needle.byte_len;
+    if n <= 0 || lo < 0 || hi > bs.len || hi - lo < n { false } else {
+        loop i {
+            initial .found = false;
+            while lo + i + n <= hi && !found;
+            hit = loop k {
+                initial .ok = true;
+                while k < n && ok;
+                ok' = mt.zabi_b_at(bs, lo + i + k) == needle.byte_at(k);
+            }.ok;
+            if hit {
+                found' = true;
+            };
+        }.found
+    }
+}
+
+/// Decodes ULEB32 at [pos] returning `(value, next_pos)` or `(-1, -1)` on error.
+local uleb_pair(raw: [int], pos: int) -> (int, int) = match decode_uleb32(raw, pos) {
+    #lebDecodeError -> (-1, -1),
+    d -> (d.value, d.next_pos),
+};
+
+/// Canonical Wasm 2.0 section ordering rank (`DataCount=12` sits between `Element=9` and `Code=10`).
+local sec_order_rank(sid: int) -> int = if sid == 12 { 10 } else if sid >= 10 { sid + 1 } else { sid };
+
+/// Verifies strict Wasm binary section framing, monotonic non-custom section order, and exact EOF.
+local verify_wasm_section_framing(bs: mt.MetaBytes) -> (bool, int, int) = if !has_wasm_header(bs) {
+    (false, 0, 0)
+} else {
+    raw = u8s_to_ints(bs);
+    st = loop k {
+        initial .pos = 8;
+        initial .last_rank = 0;
+        initial .secs = 0;
+        initial .custs = 0;
+        initial .ok = true;
+        while pos < raw.len && ok && k < 256;
+        sid = get_byte(raw, pos, -1);
+        (slen, p1) = uleb_pair(raw, pos + 1);
+        pay_hi = p1 + slen;
+        if sid < WASM_SEC[#custom] || sid > WASM_SEC[#dataCount] || slen < 0 || pay_hi > raw.len {
+            ok' = false;
+        } else if sid == WASM_SEC[#custom] {
+            (custs', secs', pos') = (custs + 1, secs + 1, pay_hi);
+        } else {
+            rk = sec_order_rank(sid);
+            if rk <= last_rank {
+                ok' = false;
+            } else {
+                (last_rank', secs', pos') = (rk, secs + 1, pay_hi);
+            };
+        };
+    };
+    (st.ok && st.pos == raw.len && st.secs > 0, st.secs, st.custs)
+};
+
+/// Locates payload byte range `(lo, hi)` for section [target_sid], or `(-1, -1)` if absent.
+local find_sec_range(bs: mt.MetaBytes, target_sid: int) -> (int, int) {
+    raw = u8s_to_ints(bs);
+    st = loop k {
+        initial .pos = 8;
+        initial .slo = -1;
+        initial .shi = -1;
+        initial .done = false;
+        while pos < raw.len && !done && k < 256;
+        sid = get_byte(raw, pos, -1);
+        (slen, p1) = uleb_pair(raw, pos + 1);
+        hi = p1 + slen;
+        if slen < 0 || hi > raw.len {
+            done' = true;
+        } else if sid == target_sid {
+            (slo', shi', done') = (p1, hi, true);
+        } else {
+            pos' = hi;
+        };
+    };
+    (st.slo, st.shi)
+}
+
+/// Decodes Memory section (`5`) limits `(min_pages, max_pages)` or `(-1, -1)` on malformed/missing section.
+local decode_memory_limits(bs: mt.MetaBytes) -> (int, int) {
+    (mlo, mhi) = find_sec_range(bs, WASM_SEC[#memory]);
+    if mlo < 0 || mhi <= mlo { (-1, -1) } else {
+        raw = u8s_to_ints(bs);
+        (cnt, p1) = uleb_pair(raw, mlo);
+        flags = get_byte(raw, p1, -1);
+        (mn, p2) = uleb_pair(raw, p1 + 1);
+        if cnt < 1 || p1 >= mhi || mn < 0 { (-1, -1) } else if flags == 0 {
+            (mn, WASM_CFG[#maxPages])
+        } else if flags == 1 {
+            (mx, _p3) = uleb_pair(raw, p2);
+            if mx < 0 then (-1, -1) else (mn, mx)
+        } else { (-1, -1) }
+    }
+}
+
+/// Verifies every active Data section (`11`) segment has `offset >= 0` and `offset + len <= mem_bytes`.
+local verify_data_section_bounds(bs: mt.MetaBytes, mem_bytes: int) -> bool {
+    (dlo, dhi) = find_sec_range(bs, WASM_SEC[#data]);
+    if dlo < 0 { true } else {
+        raw = u8s_to_ints(bs);
+        (cnt, p0) = uleb_pair(raw, dlo);
+        if cnt < 0 { false } else {
+            st = loop i {
+                initial .pos = p0;
+                initial .ok = true;
+                while i < cnt && ok && pos < dhi;
+                (off, p_end) = uleb_pair(raw, pos + 2);
+                (dlen, p_dat) = uleb_pair(raw, p_end + 1);
+                seg_end = p_dat + dlen;
+                if get_byte(raw, pos, -1) != 0
+                    || get_byte(raw, pos + 1, -1) != 0x41
+                    || off < 0
+                    || get_byte(raw, p_end, -1) != 0x0b
+                    || dlen < 0
+                    || off + dlen > mem_bytes
+                    || seg_end > dhi {
+                    ok' = false;
+                } else {
+                    pos' = seg_end;
+                };
+            };
+            st.ok && st.pos == dhi
+        }
+    }
+}
+
+/// Emits 10 diverse WASI Preview 1 & `wasm_full` compiler modules `(bytes, is_wasi_import_mod)`.
+local emit_fuzz_wasm_case(idx: int) -> (mt.MetaBytes, bool) {
+    req_all = WASM_WASI_MASK[#stdout] + WASM_WASI_MASK[#clock] + WASM_WASI_MASK[#random];
+    if idx == 0 {
+        raw = match emit_wasip1_command_module(req_all, false) { (bs is [int]) -> bs, _ -> [] };
+        (ints_to_u8s(raw), true)
+    } else if idx == 1 {
+        raw = match emit_wasip1_clock_module(WASI_CLOCK_ID[#monotonic], 1, false) {
+            (bs is [int]) -> bs,
+            _ -> [],
+        };
+        (ints_to_u8s(raw), true)
+    } else if idx == 2 {
+        raw = match emit_wasip1_clock_module(WASI_CLOCK_ID[#realtime], 1000, false) {
+            (bs is [int]) -> bs,
+            _ -> [],
+        };
+        (ints_to_u8s(raw), true)
+    } else if idx == 3 {
+        raw = match emit_wasip1_random_module(32, false) { (bs is [int]) -> bs, _ -> [] };
+        (ints_to_u8s(raw), true)
+    } else if idx == 4 { (ints_to_u8s(emit_lower_tail_call_module()), false) } else if idx == 5 {
+        (ints_to_u8s(emit_lower_dual_struct_array_module(false)), false)
+    } else if idx == 6 { (ints_to_u8s(emit_lower_br_table_module()), false) } else if idx == 7 {
+        (ints_to_u8s(emit_lower_cryptosafe_select_module()), false)
+    } else if idx == 8 { (ints_to_u8s(emit_lower_f64_module()), false) } else {
+        (ints_to_u8s(emit_lower_str_text_module()), false)
+    }
+}
+
+/// Suite 1: Adversarial WASI compiler-emits-wasm round-trip fuzz across 10 diverse emitted modules.
+local test_wasi_self_emit_fuzz_matrix() -> int = loop i {
+    initial .fail = 0;
+    while i < 10 && fail == 0;
+    (bs, is_wasi) = emit_fuzz_wasm_case(i);
+    (fr_ok, secs, _cust) = verify_wasm_section_framing(bs);
+    meta = parse_wasm_module_meta(u8s_to_ints(bs));
+    meta_ok = meta.ok
+        && meta.def_fn_cnt == meta.code_cnt
+        && meta.exp_cnt >= 1
+        && meta.sec_type_cnt >= meta.def_fn_cnt
+        && (!is_wasi || meta.mem_cnt >= 1);
+    (ilo, ihi) = find_sec_range(bs, WASM_SEC[#import]);
+    imp_ok = if is_wasi {
+        ilo >= 0
+            && slice_has_ascii(bs, ilo, ihi, "wasi_snapshot_preview1")
+            && !slice_has_ascii(bs, ilo, ihi, "env")
+    } else { ilo < 0 };
+    (bs2, _w2) = emit_fuzz_wasm_case(i);
+    wasi_ok = wasip1_check_ok(bs, meta.mem_cnt >= 1);
+    if !(fr_ok && secs >= 4 && core_valid(bs) && wasi_ok && meta_ok && imp_ok && bytes_eq(bs, bs2)) {
+        fail' = 10 + i;
+    };
+}.fail;
+
+/// Builds a parameterized `ZedMetaModule` fixture for seed [k] to fuzz `zed_meta` Wasm custom sections.
+local build_fuzz_meta(k: int) -> mt.ZedMetaModule {
+    f0 = mt.MetaFnExport(
+        name: "wasi.mod.entry",
+        zabi_sym: "__zed_wasi_entry",
+        visibility: if k mod 2 == 0 then #zedNativeHidden else #cExport,
+        perceus_borrow_mask: k mod 16,
+        generics: if k mod 3 == 0 then ["T"] else [],
+        params: [
+            mt.MetaParam(
+                name: "buf",
+                ty_expr: "Bytes",
+                doc: "Linear slice.",
+                ty_doc: "Byte buffer.",
+                taint_labels: if k mod 2 == 0 then ["untrusted.wasi"] else [],
+                unit: mt.meta_unit_none(),
+            ),
+        ],
+        ret_ty: "int[0..=125]",
+        ret_unit: mt.meta_unit_none(),
+        failure_atoms: if k mod 2 == 0 then ["#outOfBounds"] else ["#invalidArg"],
+        taint_labels: [],
+        blocking: if k mod 3 == 0 then #nonBlocking else #mayBlock,
+        port_caps: [],
+        grants: [],
+        resource: if k mod 2 == 1 {
+            mt.MetaResourceSpec(
+                must_consume: true,
+                consume_sym_ref: "wasi.mod.drop::ref",
+                on_abort_sym_ref: "",
+            )
+        } else { mt.meta_resource_none() },
+        attrs: mt.meta_attrs_none() with { is_pure = k mod 2 == 0, is_cryptosafe = k mod 3 == 0 },
+        doc: "WASI fuzz entry.",
+        span: mt.meta_span_none(),
+    );
+    mt.ZedMetaModule(
+        module_name: "w233.wasi.fuzz",
+        abi_version: 1,
+        perceus_layout_hash: 0x5a454400 + k,
+        has_source_spans: false,
+        module_doc: "WASI custom section fuzz.",
+        port_caps: [],
+        grants: [],
+        fns: [f0],
+        types: [],
+        structs: [],
+        unions: [],
+        consts: [],
+    )
+}
+
+/// Appends the framed `zed_meta` custom section bytes (stripping the 8-byte header) onto a WASI module.
+local attach_zed_meta_section(wasm_bs: mt.MetaBytes, m: mt.ZedMetaModule) -> mt.MetaBytes {
+    cust_mod = zabi_emit_wasm_custom_zed_meta(m);
+    mt.zabi_append_bytes(wasm_bs, mt.zabi_slice_bytes(cust_mod, 8, cust_mod.len))
+}
+
+/// Tiny valid decoy custom section (`sec_id=0`, name `"producers"`, 1 payload byte `0x00`).
+local decoy_custom_section() -> mt.MetaBytes = [0, 11, 9, 112, 114, 111, 100, 117, 99, 101, 114, 115, 0];
+
+/// Suite 2: `zed_meta` custom section attachment, decoy skipping, dual Wasm/WASI validation, and round-trip.
+local test_zed_meta_custom_section_roundtrip_fuzz() -> int = if mt.meta_section_name(#wasm) != "zed_meta" {
+    30
+} else {
+    loop k {
+        initial .fail = 0;
+        while k < 10 && fail == 0;
+        (wasi_bs, _iw) = emit_fuzz_wasm_case(k);
+        (mlo, _mhi) = find_sec_range(wasi_bs, WASM_SEC[#memory]);
+        m = build_fuzz_meta(k);
+        with_decoy = if k mod 2 == 1 { mt.zabi_append_bytes(wasi_bs, decoy_custom_section()) } else {
+            wasi_bs
+        };
+        combined = attach_zed_meta_section(with_decoy, m);
+        (fr_ok, _secs, custs) = verify_wasm_section_framing(combined);
+        want_custs = if k mod 2 == 1 then 2 else 1;
+        rt_ok = match zabi_read_wasm_custom_zed_meta(combined) {
+            (dec is mt.ZedMetaModule) -> mt.meta_module_eq(m, dec)
+                && bytes_eq(zabi_encode_zed_meta(m), zabi_encode_zed_meta(dec)),
+            _ -> false,
+        };
+        if !(fr_ok
+            && custs == want_custs
+            && core_valid(combined)
+            && wasip1_check_ok(combined, mlo >= 0)
+            && rt_ok) {
+            fail' = 40 + k;
+        };
+    }.fail
+};
+
+/// Suite 3: Linear memory bounds on emitted WASI/memory modules + 256-step Perceus slab safety fuzz.
+local test_linear_memory_safety_and_slab_fuzz() -> int {
+    mem_fail = loop i {
+        initial .fail = 0;
+        while i < 10 && fail == 0;
+        (bs, _iw) = emit_fuzz_wasm_case(i);
+        (mlo, _mhi) = find_sec_range(bs, WASM_SEC[#memory]);
+        if mlo >= 0 {
+            (min_p, max_p) = decode_memory_limits(bs);
+            lim_ok = min_p >= 1 && max_p >= min_p && max_p <= WASM_CFG[#maxPages];
+            if !(lim_ok && verify_data_section_bounds(bs, min_p * WASM_CFG[#pageBytes])) {
+                fail' = 50 + i;
+            };
+        };
+    }.fail;
+    if mem_fail != 0 { mem_fail } else {
+        v_def = validate_perceus_slab_module(default_slab_config());
+        v_cust = validate_perceus_slab_module(
+            SlabConfig(meta_base: 512, heap_base: 2048, init_pages: 4, max_pages: 1024, fn_base: 0),
+        );
+        if !(v_def is ModuleValidation && v_cust is ModuleValidation) { 70 } else {
+            st_a = loop k {
+                initial .st = sim_init(2048);
+                initial .seed = 987654321;
+                initial .ok = true;
+                while k < 256 && ok;
+                s1 = lcg_next(seed);
+                req = if k mod 17 == 0 { 65552 + s1 mod 16384 } else { 1 + s1 mod 4096 };
+                (st1, id1) = sim_alloc(st, req);
+                addr1 = get_byte(st1.blk_addr, id1, -1);
+                aligned_ok = addr1 >= 2048 && addr1 mod 16 == 0 && slab_align16(req) >= req;
+                (st_fin, upd_ok) = if k mod 2 == 0 {
+                    (st2, id2) = sim_perceus_update(st1, id1, k);
+                    (sim_rc_dec(st2, id2), id2 == id1)
+                } else {
+                    st2 = sim_rc_inc(st1, id1);
+                    (st3, id2) = sim_perceus_update(st2, id1, k);
+                    (sim_rc_dec(sim_rc_dec(st3, id1), id2), id2 != id1)
+                };
+                (st', seed', ok') = (st_fin, s1, aligned_ok && upd_ok);
+            };
+            slab_ok = st_a.ok
+                && st_a.st.live_objects == 0
+                && st_a.st.live_bytes == 0
+                && st_a.st.inplace_reuses >= 100
+                && st_a.st.cow_clones >= 100
+                && st_a.st.slab_hits > 0;
+            if slab_ok then 0 else 71
+        }
+    }
+}
+
+/// Suite 4: Fail-closed negative controls for WASI policy, corrupt Wasm, corrupt `zed_meta`, and slab.
+local test_negative_controls_fail_closed() -> int {
+    req_all = WASM_WASI_MASK[#stdout] + WASM_WASI_MASK[#clock] + WASM_WASI_MASK[#random];
+    wasi_pol_ok = emit_wasip1_command_module(req_all, true) is #cryptosafeViolation
+        && emit_wasip1_command_module(1, false) is #permissionDenied
+        && emit_wasip1_clock_module(9, 1, false) is #wasiBadClockId
+        && emit_wasip1_random_module(0, false) is #wasiBadBufLen;
+    (good_bs, _iw) = emit_fuzz_wasm_case(0);
+    bad_mag = good_bs.set(0, 99) else #outOfBounds -> @sentinel good_bs;
+    bad_ver = good_bs.set(4, 9) else #outOfBounds -> @sentinel good_bs;
+    trunc = mt.zabi_slice_bytes(good_bs, 0, good_bs.len - 3);
+    (fr_bad_mag, _s1, _c1) = verify_wasm_section_framing(bad_mag);
+    (fr_trunc, _s2, _c2) = verify_wasm_section_framing(trunc);
+    wasm_neg_ok = !core_valid(bad_mag)
+        && !wasip1_check_ok(bad_mag, true)
+        && !core_valid(bad_ver)
+        && !core_valid(trunc)
+        && !fr_bad_mag
+        && !fr_trunc;
+    m = build_fuzz_meta(0);
+    combined = attach_zed_meta_section(good_bs, m);
+    enc = zabi_encode_zed_meta(m);
+    flip_mag = combined.set(combined.len - enc.len, 0) else #outOfBounds -> @sentinel combined;
+    last_idx = combined.len - 1;
+    flip_chk = combined.set(last_idx, mt.zabi_to_u8(bitXor(mt.zabi_b_at(combined, last_idx), 1)))
+        else #outOfBounds -> @sentinel combined;
+    trunc_meta = mt.zabi_slice_bytes(combined, 0, combined.len - 2);
+    meta_neg_ok = zabi_read_wasm_custom_zed_meta(good_bs) is #notFound
+        && zabi_read_wasm_custom_zed_meta(bad_mag) is #badContainer
+        && zabi_read_wasm_custom_zed_meta(flip_mag) is #badMagic
+        && zabi_read_wasm_custom_zed_meta(flip_chk) is #badChecksum
+        && zabi_read_wasm_custom_zed_meta(trunc_meta) is #truncated
+        && zabi_decode_zed_meta(mt.zabi_slice_bytes(enc, 0, 4)) is #truncated;
+    slab_bad = set_byte(emit_perceus_slab_runtime_module(default_slab_config()), 0, 255);
+    slab_neg_ok = !(validate_core_module(slab_bad) is ModuleValidation);
+    if !wasi_pol_ok { 81 } else if !wasm_neg_ok { 82 } else if !meta_neg_ok { 83 } else if !slab_neg_ok {
+        84
+    } else { 0 }
+}
+
+/// Entrypoint running all 4 adversarial WASI self-emit round-trip suites (`0` = all pass).
+main() -> int {
+    r1 = test_wasi_self_emit_fuzz_matrix();
+    if r1 != 0 { r1 } else {
+        r2 = test_zed_meta_custom_section_roundtrip_fuzz();
+        if r2 != 0 { r2 } else {
+            r3 = test_linear_memory_safety_and_slab_fuzz();
+            if r3 != 0 { r3 } else { test_negative_controls_fail_closed() }
+        }
+    }
+}
