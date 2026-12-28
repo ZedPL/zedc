@@ -637,43 +637,30 @@ def build_pure_rt_via_stage_z20d(
                 raise PipelineAuditError(f"{obj}: readelf -h missing {tok!r}")
 
         defs = z20d.nm_defined_globals(obj)
-        entry_syms = [s for s in defs if s.startswith("zed$entry$")]
-        if entry_syms:
-            src_txt = (rr / zrel).read_text(encoding="utf-8", errors="ignore")
-            ec_map = {fn: cn for cn, fn in EXPORT_C_RE.findall(src_txt)}
+        src_txt = (rr / zrel).read_text(encoding="utf-8", errors="ignore")
+        entry_redefs, to_loc, bare_redefs = z20d.plan_archive_unit_symbol_transforms(
+            defs,
+            zed_src=src_txt,
+            loc_mangled=loc_mangled,
+            redefs=redefs,
+            loc_exact=loc_exact,
+        )
+        if entry_redefs:
             oc_ent = ["objcopy"]
-            for s in sorted(entry_syms):
-                fn = s[len("zed$entry$") :]
-                if "$ov$" in fn:
-                    continue
-                target_sym = ec_map.get(fn, fn)
-                if target_sym not in defs:
-                    oc_ent.extend(["--redefine-sym", f"{s}={target_sym}"])
-            if len(oc_ent) > 1:
-                oc_ent.append(str(obj))
-                run_cmd(oc_ent, cwd=rr, timeout=timeout)
-                defs = z20d.nm_defined_globals(obj)
-
-        to_loc = set(loc_exact) & defs
-        to_loc |= {s for s in defs if "$" in s}
-        if loc_mangled:
-            to_loc |= {s for s in defs if "__" in s and not s.startswith("__rt_")}
+            for old, new in entry_redefs:
+                oc_ent.extend(["--redefine-sym", f"{old}={new}"])
+            oc_ent.append(str(obj))
+            run_cmd(oc_ent, cwd=rr, timeout=timeout)
         if to_loc:
             loc_file = obj_dir / f"{oname}.localize"
             loc_file.write_text("\n".join(sorted(to_loc)) + "\n", encoding="utf-8")
             run_cmd(["objcopy", f"--localize-symbols={loc_file}", str(obj)], cwd=rr, timeout=timeout)
-            defs = z20d.nm_defined_globals(obj)
-
-        if redefs:
+        if bare_redefs:
             oc_re = ["objcopy"]
-            seen_old: set[str] = set()
-            for old, new in redefs:
-                if old in defs and old not in seen_old:
-                    oc_re.extend(["--redefine-sym", f"{old}={new}"])
-                    seen_old.add(old)
-            if len(oc_re) > 1:
-                oc_re.append(str(obj))
-                run_cmd(oc_re, cwd=rr, timeout=timeout)
+            for old, new in bare_redefs:
+                oc_re.extend(["--redefine-sym", f"{old}={new}"])
+            oc_re.append(str(obj))
+            run_cmd(oc_re, cwd=rr, timeout=timeout)
 
         return oname, z20d.nm_undefs(obj)
 
