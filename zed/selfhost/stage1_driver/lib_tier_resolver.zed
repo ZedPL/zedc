@@ -1,0 +1,470 @@
+//! 3-tier Zed library & module artifact resolver (`dylib` -> `.zir` -> `.zed` source).
+//!
+//! Supports parallel `src/` and `zir/` trees, precompiled Zed-native dynamic libraries
+//! (`lib<name>.{so,dylib,dll,wasm}`), strict timestamp freshness checking
+//! (`mtime(dylib) >= max(mtime(zir), mtime(src))`, `mtime(.zir) >= mtime(.zed)`), zero-source fallback
+//! (`.zir`-only and dylib-only resolution), and canonical multi-OS `libzed` search paths.
+//!
+//! Pure module (`PortCaps = []`). Contains zero host I/O and zero environment syscalls so artifact resolution
+//! is deterministic and hermetic across Linux, macOS, Windows, and WebAssembly targets.
+
+PortCaps = [];
+
+import span.source_file.{utf8_byte_slice};
+
+local type Str = Utf8String;
+
+/// Supported host operating systems / execution environments for library resolution.
+type HostOs = #osLinux | #osMacos | #osWindows | #osWasm;
+
+/// Selected artifact tier in strict precedence order: dylib (1) > .zir (2) > .zed source (3).
+type ArtifactTier = #tierDylib | #tierZir | #tierSrc;
+
+/// Structured resolution failure returned when a module cannot be resolved or has an invalid name.
+type ResolveErr = #notFound(Str) | #invalidPath(Str) | #emptyModuleName;
+
+/// Existence and modification timestamp (epoch seconds or nanoseconds) of a single artifact candidate.
+struct ArtifactProbe { exists: bool, mtime: int = 0 }
+
+/// Successful 3-tier resolution outcome with freshness and zero-source diagnostics.
+struct TierResolution {
+    tier: ArtifactTier,
+    path: Str,
+    root_dir: Str,
+    mod_name: Str,
+    mtime: int,
+    dylib_stale: bool,
+    zir_stale: bool,
+    zero_source: bool,
+    avoided_recompile: bool,
+}
+
+/// Union result of 3-tier artifact resolution.
+type ResolveResult = TierResolution | ResolveErr;
+
+/// Pure snapshot of host environment inputs used to compute canonical `libzed` search paths.
+struct LibSearchEnv {
+    os: HostOs,
+    env_libzed_dir: Str = "",
+    exe_path: Str = "",
+    home_dir: Str = "",
+    local_app_data: Str = "",
+    extra_dirs: [Str] = [],
+}
+
+/// Candidate artifact paths constructed for a module under one library root.
+struct ModuleArtifactPaths { dylib_paths: [Str], zir_paths: [Str], src_paths: [Str] }
+
+local TR_C = { #slash -> 47, #colon -> 58, #semi -> 59, #bslash -> 92, #nul -> 0 };
+
+/// Returns true iff [os] uses Windows backslash path conventions.
+host_os_is_windows(os: HostOs) -> bool = os == #osWindows;
+
+/// Returns the platform dynamic library extension for [os] (`.so`, `.dylib`, `.dll`, or `.wasm`).
+host_os_dylib_ext(os: HostOs) -> Str = match os {
+    #osLinux -> ".so",
+    #osMacos -> ".dylib",
+    #osWindows -> ".dll",
+    #osWasm -> ".wasm",
+};
+
+/// Returns the precompiled Zed-native dylib filename `lib<name>.{so,dylib,dll,wasm}` for [name] and [os].
+lib_dylib_filename(name: Str, os: HostOs) -> Str = "lib" ++ name ++ host_os_dylib_ext(os);
+
+/// Returns true iff [s] starts with prefix [pfx].
+local str_starts_with(s: Str, pfx: Str) -> bool {
+    pn = pfx.byte_len;
+    if s.byte_len < pn { false } else { (utf8_byte_slice(s, 0, pn) else #none -> @sentinel "") == pfx }
+}
+
+/// Returns true iff [s] contains a NUL byte.
+local has_nul_byte(s: Str) -> bool {
+    n = s.byte_len;
+    loop i {
+        initial .bad = false;
+        while i < n && !bad;
+        if (s.byte_at(i) else #outOfBounds -> @sentinel 0) == TR_C[#nul] {
+            bad' = true;
+        };
+    }.bad
+}
+
+/// Returns true iff [b] is a path separator (`/` on all platforms, or `\` when [is_win]).
+local is_sep_byte(b: int, is_win: bool) -> bool = b == TR_C[#slash] || is_win && b == TR_C[#bslash];
+
+/// Splits [path] into segments on `/` (and `\` when [is_win]).
+local split_path_segs(path: Str, is_win: bool) -> [Str] {
+    n = path.byte_len;
+    st = loop i {
+        initial .start = 0;
+        initial .out: [Str] = [];
+        while i < n;
+        b = path.byte_at(i) else #outOfBounds -> @sentinel 0;
+        if is_sep_byte(b, is_win) {
+            seg = utf8_byte_slice(path, start, i) else #none -> @sentinel "";
+            out' = out.push(seg);
+            start' = i + 1;
+        };
+    };
+    tail = utf8_byte_slice(path, st.start, n) else #none -> @sentinel "";
+    st.out.push(tail)
+}
+
+/// Returns true iff [path] starts with a Windows drive prefix (`X:` where `X` is ASCII letter).
+local has_win_drive(path: Str) -> bool {
+    if path.byte_len < 2 { false } else {
+        b0 = path.byte_at(0) else #outOfBounds -> @sentinel 0;
+        b1 = path.byte_at(1) else #outOfBounds -> @sentinel 0;
+        is_alpha = b0 >= 65 && b0 <= 90 || b0 >= 97 && b0 <= 122;
+        is_alpha && b1 == TR_C[#colon]
+    }
+}
+
+/// Normalizes [path] by collapsing redundant separators, `.`, and `..` segments for POSIX or Windows.
+norm_os_path(path: Str, is_win: bool) -> Str {
+    if path == "" { "" } else {
+        sep = if is_win then "\\" else "/";
+        has_drv = is_win && has_win_drive(path);
+        drv = if has_drv { utf8_byte_slice(path, 0, 2) else #none -> @sentinel "" } else { "" };
+        body = if has_drv { utf8_byte_slice(path, 2, path.byte_len) else #none -> @sentinel "" } else {
+            path
+        };
+        is_abs = body.byte_len > 0 && is_sep_byte(body.byte_at(0) else #outOfBounds -> @sentinel 0, is_win);
+        parts = split_path_segs(body, is_win);
+        st = loop k {
+            initial .stk: [Str] = [];
+            while k < parts.len;
+            seg = parts[k];
+            if seg == ".." {
+                if stk.len > 0 && stk[stk.len - 1] != ".." {
+                    stk' = match stk.pop() { #empty -> stk, (rest, _) -> rest };
+                } else if !is_abs {
+                    stk' = stk.push("..");
+                };
+            } else if seg != "" && seg != "." {
+                stk' = stk.push(seg);
+            };
+        };
+        joined = st.stk.concat(sep);
+        if has_drv {
+            if is_abs then drv ++ sep ++ joined else if joined == "" then drv else drv ++ joined
+        } else if is_abs { sep ++ joined } else if joined == "" { "." } else { joined }
+    }
+}
+
+/// Joins [base] and relative segment [rel], then normalizes for POSIX or Windows.
+join_os_path(base: Str, rel: Str, is_win: bool) -> Str {
+    if rel == "" { norm_os_path(base, is_win) } else if base == "" || base == "." {
+        norm_os_path(rel, is_win)
+    } else if is_win && has_win_drive(rel)
+        || rel.byte_len > 0 && is_sep_byte(rel.byte_at(0) else #outOfBounds -> @sentinel 0, is_win) {
+        norm_os_path(rel, is_win)
+    } else {
+        sep = if is_win then "\\" else "/";
+        norm_os_path(base ++ sep ++ rel, is_win)
+    }
+}
+
+/// Returns the parent directory of [path] (e.g. `"/usr/local/bin/zedc"` -> `"/usr/local/bin"`).
+path_dirname(path: Str, is_win: bool) -> Str {
+    norm = norm_os_path(path, is_win);
+    n = norm.byte_len;
+    last_sep = loop i {
+        initial .pos = -1;
+        while i < n;
+        if is_sep_byte(norm.byte_at(i) else #outOfBounds -> @sentinel 0, is_win) {
+            pos' = i;
+        };
+    }.pos;
+    if last_sep < 0 { "" } else if last_sep == 0 { if is_win then "\\" else "/" } else if is_win
+        && last_sep == 2
+        && has_win_drive(norm) { utf8_byte_slice(norm, 0, 3) else #none -> @sentinel norm } else {
+        utf8_byte_slice(norm, 0, last_sep) else #none -> @sentinel ""
+    }
+}
+
+/// Appends normalized [dir] to [acc] if non-empty and not already present.
+local push_unique_dir(acc: [Str], dir: Str, is_win: bool) -> [Str] {
+    if dir == "" || has_nul_byte(dir) { acc } else {
+        nd = norm_os_path(dir, is_win);
+        seen = loop i {
+            initial .found = false;
+            while i < acc.len && !found;
+            if acc[i] == nd {
+                found' = true;
+            };
+        }.found;
+        if seen then acc else acc.push(nd)
+    }
+}
+
+/// Appends every directory in [dirs] to [acc] without duplicates.
+local push_unique_dirs(acc: [Str], dirs: [Str], is_win: bool) -> [Str] = loop i {
+    initial .out = acc;
+    while i < dirs.len;
+    out' = push_unique_dir(out, dirs[i], is_win);
+}.out;
+
+/// Splits an environment search-path list (`:` on POSIX/WASM, `;` on Windows) into individual paths.
+local split_env_path_list(raw: Str, is_win: bool) -> [Str] {
+    if raw == "" { [] } else {
+        delim = if is_win then ";" else ":";
+        raw.split(delim)
+    }
+}
+
+/// Computes the canonical, deduplicated multi-OS `libzed` search directory list from [env].
+///
+/// Order: `ZED_LIBZED_DIR`, `<exe_dir>/../lib/libzed`, `<exe_dir>/../lib64/libzed`, `~/.local/lib/libzed`, OS
+/// system/Homebrew/Windows `%LOCALAPPDATA%\zed\lib\libzed`, then `extra_dirs`.
+canonical_libzed_search_paths(env: LibSearchEnv) -> [Str] {
+    win = host_os_is_windows(env.os);
+    d1 = push_unique_dirs([], split_env_path_list(env.env_libzed_dir, win), win);
+    exe_dir = if env.exe_path == "" { "" } else { path_dirname(env.exe_path, win) };
+    d2 = if exe_dir == "" { d1 } else {
+        push_unique_dirs(
+            d1,
+            [join_os_path(exe_dir, "../lib/libzed", win), join_os_path(exe_dir, "../lib64/libzed", win)],
+            win,
+        )
+    };
+    d3 = if env.home_dir == "" { d2 } else {
+        push_unique_dir(d2, join_os_path(env.home_dir, ".local/lib/libzed", win), win)
+    };
+    d4 = match env.os {
+        #osLinux -> push_unique_dirs(
+            d3,
+            ["/usr/lib64/libzed", "/usr/lib/libzed", "/usr/local/lib64/libzed", "/usr/local/lib/libzed"],
+            false,
+        ),
+        #osMacos -> push_unique_dirs(
+            d3,
+            ["/opt/homebrew/lib/libzed", "/usr/local/lib/libzed", "/usr/lib64/libzed", "/usr/lib/libzed"],
+            false,
+        ),
+        #osWindows -> {
+            win_local = if env.local_app_data != "" {
+                join_os_path(env.local_app_data, "zed\\lib\\libzed", true)
+            } else if env.home_dir != "" {
+                join_os_path(env.home_dir, "AppData\\Local\\zed\\lib\\libzed", true)
+            } else { "" };
+            push_unique_dir(d3, win_local, true)
+        },
+        #osWasm -> push_unique_dirs(d3, ["/usr/lib64/libzed", "/usr/lib/libzed"], false),
+    };
+    push_unique_dirs(d4, env.extra_dirs, win)
+}
+
+/// Validates dotted module name [mod_name] and returns its normalized relative segments. Strips optional
+/// `libzed.src.`, `libzed.`, or `src.` leading prefixes so parallel trees align.
+validate_and_split_mod(mod_name: Str) -> [Str] | ResolveErr {
+    if mod_name == "" { #emptyModuleName } else if has_nul_byte(mod_name) { #invalidPath(mod_name) } else {
+        stripped = if str_starts_with(mod_name, "libzed.src.") {
+            utf8_byte_slice(mod_name, 11, mod_name.byte_len) else #none -> @sentinel ""
+        } else if str_starts_with(mod_name, "libzed.") {
+            utf8_byte_slice(mod_name, 7, mod_name.byte_len) else #none -> @sentinel ""
+        } else if str_starts_with(mod_name, "src.") {
+            utf8_byte_slice(mod_name, 4, mod_name.byte_len) else #none -> @sentinel ""
+        } else { mod_name };
+        if stripped == "" { #invalidPath(mod_name) } else {
+            segs = stripped.split(".");
+            bad = loop i {
+                initial .err = false;
+                while i < segs.len && !err;
+                s = segs[i];
+                if s == "" || s == "." || s == ".." {
+                    err' = true;
+                } else {
+                    has_slash = loop j {
+                        initial .hs = false;
+                        while j < s.byte_len && !hs;
+                        b = s.byte_at(j) else #outOfBounds -> @sentinel 0;
+                        if b == TR_C[#slash] || b == TR_C[#bslash] || b == TR_C[#colon] {
+                            hs' = true;
+                        };
+                    }.hs;
+                    if has_slash {
+                        err' = true;
+                    };
+                };
+            }.err;
+            if bad then #invalidPath(mod_name) else segs
+        }
+    }
+}
+
+/// Builds parallel `dylib`, `zir/`, and `src/` candidate paths for [mod_name] under [root_dir].
+plan_module_artifact_paths(root_dir: Str, mod_name: Str, os: HostOs) -> ModuleArtifactPaths | ResolveErr {
+    if root_dir == "" || has_nul_byte(root_dir) { #invalidPath(root_dir) } else {
+        match validate_and_split_mod(mod_name) {
+            (err is ResolveErr) -> err,
+            segs -> {
+                win = host_os_is_windows(os);
+                sep = if win then "\\" else "/";
+                rel_base = segs.concat(sep);
+                flat_name = segs.concat("_");
+                dylib_fn = lib_dylib_filename(flat_name, os);
+                prefixed_fn = lib_dylib_filename("zed_" ++ flat_name, os);
+                dylib_paths = push_unique_dirs(
+                    [],
+                    [
+                        join_os_path(root_dir, "lib" ++ sep ++ dylib_fn, win),
+                        join_os_path(root_dir, dylib_fn, win),
+                        join_os_path(root_dir, "lib" ++ sep ++ prefixed_fn, win),
+                        join_os_path(root_dir, prefixed_fn, win),
+                    ],
+                    win,
+                );
+                zir_paths = push_unique_dirs(
+                    [],
+                    [
+                        join_os_path(root_dir, "zir" ++ sep ++ rel_base ++ ".zir", win),
+                        join_os_path(root_dir, rel_base ++ ".zir", win),
+                    ],
+                    win,
+                );
+                src_paths = push_unique_dirs(
+                    [],
+                    [
+                        join_os_path(root_dir, "src" ++ sep ++ rel_base ++ ".zed", win),
+                        join_os_path(root_dir, rel_base ++ ".zed", win),
+                    ],
+                    win,
+                );
+                ModuleArtifactPaths(dylib_paths:, zir_paths:, src_paths:)
+            },
+        }
+    }
+}
+
+/// Returns true iff a precompiled dylib with [dylib_mtime] is fresh relative to present `.zir` and `.zed`
+/// artifacts: `mtime(dylib) >= max(mtime(zir), mtime(src))` (ignoring absent lower tiers).
+is_dylib_fresh(dylib_mtime: int, zir: ArtifactProbe, src: ArtifactProbe) -> bool {
+    if zir.exists && src.exists {
+        max_lower = if zir.mtime >= src.mtime then zir.mtime else src.mtime;
+        dylib_mtime >= max_lower
+    } else if zir.exists { dylib_mtime >= zir.mtime } else if src.exists { dylib_mtime >= src.mtime } else {
+        true
+    }
+}
+
+/// Returns true iff a `.zir` artifact with [zir_mtime] is fresh relative to [src]:
+/// `mtime(.zir) >= mtime(.zed)` when `.zed` exists, or `true` in zero-source mode.
+is_zir_fresh(zir_mtime: int, src: ArtifactProbe) -> bool = if src.exists { zir_mtime >= src.mtime } else {
+    true
+};
+
+/// Resolves the winning artifact tier directly from explicit probes `(dylib, zir, src)`.
+///
+/// Precedence:
+/// 1. Precompiled dylib if present and `mtime(dylib) >= max(mtime(zir), mtime(src))` (avoids recompile).
+/// 2. `.zir` if present and `mtime(.zir) >= mtime(.zed)` (or zero-source `.zir`-only).
+/// 3. `.zed` source fallback.
+resolve_tier_from_probes(
+    root_dir: Str,
+    mod_name: Str,
+    dylib_path: Str,
+    dylib: ArtifactProbe,
+    zir_path: Str,
+    zir: ArtifactProbe,
+    src_path: Str,
+    src: ArtifactProbe,
+) -> ResolveResult {
+    dylib_ok = dylib.exists && is_dylib_fresh(dylib.mtime, zir, src);
+    zir_ok = zir.exists && is_zir_fresh(zir.mtime, src);
+    dylib_stale = dylib.exists && !dylib_ok;
+    zir_stale = zir.exists && !zir_ok;
+    zero_source = !src.exists;
+    if dylib_ok {
+        TierResolution(
+            tier: #tierDylib,
+            path: dylib_path,
+            root_dir:,
+            mod_name:,
+            mtime: dylib.mtime,
+            dylib_stale: false,
+            zir_stale:,
+            zero_source:,
+            avoided_recompile: true,
+        )
+    } else if zir_ok {
+        TierResolution(
+            tier: #tierZir,
+            path: zir_path,
+            root_dir:,
+            mod_name:,
+            mtime: zir.mtime,
+            dylib_stale:,
+            zir_stale: false,
+            zero_source:,
+            avoided_recompile: false,
+        )
+    } else if src.exists {
+        TierResolution(
+            tier: #tierSrc,
+            path: src_path,
+            root_dir:,
+            mod_name:,
+            mtime: src.mtime,
+            dylib_stale:,
+            zir_stale:,
+            zero_source: false,
+            avoided_recompile: false,
+        )
+    } else { #notFound(mod_name) }
+}
+
+/// Looks up the first existing candidate path in [cands] inside [fs_mtimes] (path -> mtime).
+local probe_first_existing(cands: [Str], fs_mtimes: Map(Str, int)) -> (Str, ArtifactProbe) {
+    st = loop i {
+        initial .found_path = "";
+        initial .found_mtime = 0;
+        initial .hit = false;
+        while i < cands.len && !hit;
+        p = cands[i];
+        if fs_mtimes.contains(p) {
+            found_path' = p;
+            found_mtime' = fs_mtimes.get(p) else #notFound -> @sentinel 0;
+            hit' = true;
+        };
+    };
+    (st.found_path, ArtifactProbe(exists: st.hit, mtime: st.found_mtime))
+}
+
+/// Resolves [mod_name] within a single library root [root_dir] against virtual filesystem [fs_mtimes].
+resolve_module_in_root(
+    root_dir: Str,
+    mod_name: Str,
+    os: HostOs,
+    fs_mtimes: Map(Str, int),
+) -> ResolveResult = match plan_module_artifact_paths(root_dir, mod_name, os) {
+    (err is ResolveErr) -> err,
+    plan -> {
+        (dp, dprobe) = probe_first_existing(plan.dylib_paths, fs_mtimes);
+        (zp, zprobe) = probe_first_existing(plan.zir_paths, fs_mtimes);
+        (sp, sprobe) = probe_first_existing(plan.src_paths, fs_mtimes);
+        resolve_tier_from_probes(root_dir, mod_name, dp, dprobe, zp, zprobe, sp, sprobe)
+    },
+};
+
+/// Resolves [mod_name] across all canonical multi-OS `libzed` search paths computed from [env]. Returns the
+/// first root containing a resolvable artifact using strict 3-tier precedence.
+resolve_libzed_module(env: LibSearchEnv, mod_name: Str, fs_mtimes: Map(Str, int)) -> ResolveResult {
+    match validate_and_split_mod(mod_name) {
+        (err is ResolveErr) -> err,
+        _ -> {
+            dirs = canonical_libzed_search_paths(env);
+            st = loop i {
+                initial .found: ResolveResult = #notFound(mod_name);
+                initial .done = false;
+                while i < dirs.len && !done;
+                res = resolve_module_in_root(dirs[i], mod_name, env.os, fs_mtimes);
+                if res is TierResolution {
+                    found' = res;
+                    done' = true;
+                };
+            };
+            st.found
+        },
+    }
+}
