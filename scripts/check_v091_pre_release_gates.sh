@@ -1,16 +1,18 @@
 #!/usr/bin/env bash
 # Fast non-network pre-v0.9.1 release gate verifier mirroring `.github/workflows/ci.yml`
-# (`packaging-and-scripts`) plus release-notes, bootstrap-seed safety, TextMate/VS Code
-# grammar parity, and zedpl branding checks.
+# (`packaging-and-scripts`) plus release-notes, bootstrap-seed safety, Zero-C-Shim
+# 4-bin/12-plugin checks, Lean 4 proof gate wiring, 1/2/4/8-core C-vs-Zed parity wiring,
+# TextMate/VS Code grammar parity, and zedpl branding checks.
 #
 # Usage:
-#   scripts/check_v091_pre_release_gates.sh [--with-lean] [--with-live-e2e] [--fail-fast] [--help]
+#   scripts/check_v091_pre_release_gates.sh [--with-lean] [--with-live-e2e] [--fail-fast] [--self-test] [--help]
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WITH_LEAN=0
 WITH_LIVE_E2E=0
 FAIL_FAST=0
+SELF_TEST=0
 
 usage() {
   cat <<'EOF'
@@ -21,19 +23,22 @@ Runs all non-network pre-v0.9.1 release invariants and CI packaging-and-scripts 
   2. Pre-publish bootstrap seed safety (DEFAULT_BOOTSTRAP_TAG="v0.9.0") & version sync
   3. Zero leftover legacy branding outside @ZedLang handle
   4. ZABI v1 dynlib modules (zed/lib/dynlib/), OS dynlib bridge (os_dynlib.zed),
-     packaging/install.sh non-bin/lib prefix normalization, & release.yml YAML validity
+     Zero-C-Shim 4-bin/12-plugin harness & cutover audit, install.sh prefix normalization,
+     CI/release workflow YAML + B11/T11 fail-closed audit, Lean 4 gate wiring, &
+     1/2/4/8-core C-vs-Zed parity gate wiring
   5. v0.9.1 Option-2 E2E harness & Genie W1/W2/W3/L2/ZED-014 RTG static/manifest gates
   6. Shell script syntax checks (bash -n / sh -n across packaging/ and scripts/)
   7. Packaging test suites (packaging/tests/test_*.mjs + mise-asdf/test_list_all.sh)
-  8. Script test suites (scripts/tests/test_*.{sh,mjs} + test_codemod_v091_grammar.py)
+  8. Script test suites (scripts/tests/test_*.{sh,mjs,py} dynamic glob discovery)
   9. TextMate grammar verification & byte-identical VS Code extension sync
  10. Offline docs/site test suite (ZED_OFFLINE=1 npm test)
  11. Fail-closed test discovery manifest, exit-code audit, and script self-tests
 
 Options:
-  --with-lean      Also execute scripts/tests/test_lean_audit_l2_l3.mjs (requires Lean 4)
+  --with-lean      Also execute check_lean_proofs.sh, negative Lean test, and test_lean_audit_l2_l3.mjs (requires Lean 4)
   --with-live-e2e  Also execute live-compiler Option-2 E2E harnesses (requires /tmp/stage2_latest)
   --fail-fast      Stop immediately on the first failing gate
+  --self-test      Run deterministic harness self-test (D44 errexit + B11/T11/Zero-C-Shim/Lean/multicore wiring)
   -h, --help       Show this help message and exit
 EOF
 }
@@ -50,6 +55,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --fail-fast)
       FAIL_FAST=1
+      shift
+      ;;
+    --self-test)
+      SELF_TEST=1
       shift
       ;;
     -h|--help)
@@ -78,18 +87,26 @@ export ZED_OFFLINE=1
 
 PASS_COUNT=0
 FAIL_COUNT=0
+SKIP_COUNT=0
 FAILED_GATES=()
+SKIPPED_GATES=()
 
 run_gate() {
   local name="$1"
   shift
   local log_file="${TMP_LOG_DIR}/$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_').log"
   echo "==> [GATE] ${name}"
-  if "$@" >"$log_file" 2>&1; then
+  local rc=0
+  # Run inside a subshell with set -euo pipefail OUTSIDE any `if`/`&&`/`||` condition
+  # so bash preserves `errexit` inside shell gate functions (fixes CLAUDE_AUDIT D44).
+  set +e
+  ( set -euo pipefail; "$@" ) >"$log_file" 2>&1
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ]; then
     PASS_COUNT=$((PASS_COUNT + 1))
     echo "    PASS: ${name}"
   else
-    local rc=$?
     FAIL_COUNT=$((FAIL_COUNT + 1))
     FAILED_GATES+=("${name} (rc=${rc})")
     echo "    FAIL: ${name} (rc=${rc})" >&2
@@ -98,6 +115,14 @@ run_gate() {
       exit "$rc"
     fi
   fi
+}
+
+skip_gate() {
+  local name="$1"
+  local reason="$2"
+  SKIP_COUNT=$((SKIP_COUNT + 1))
+  SKIPPED_GATES+=("${name}: ${reason}")
+  echo "==> [SKIP] ${name} (${reason})"
 }
 
 check_release_notes() {
@@ -206,8 +231,196 @@ check_os_dynlib_bridge() {
 }
 
 check_zero_c_shim_cutover_defaults() {
-  python3 "${REPO_ROOT}/scripts/cutover_delete_c_shims_dryrun.py" --audit-only --compact-entries >/dev/null
-  echo "verified Zero-C-Shim default cutover audit (0 non-test production C-shim callers across zed/selfhost/** and scripts/**)"
+  python3 "${REPO_ROOT}/scripts/cutover_delete_c_shims_dryrun.py" --strict-workflows --compact-entries >/dev/null
+  echo "verified Zero-C-Shim default cutover + strict-workflows audit (0 non-test production C-shim callers)"
+}
+
+check_zero_c_shim_4bin_12plugin_wiring() {
+  local harness="${REPO_ROOT}/scripts/build_v091_4bins_and_zabi_plugins.sh"
+  local ci_yml="${REPO_ROOT}/.github/workflows/ci.yml"
+  [ -s "$harness" ] || { echo "missing or empty: scripts/build_v091_4bins_and_zabi_plugins.sh" >&2; return 1; }
+  [ -x "$harness" ] || { echo "scripts/build_v091_4bins_and_zabi_plugins.sh missing +x permission" >&2; return 1; }
+  bash -n "$harness"
+
+  grep -Fxq 'ZERO_C_SHIM=1' "$harness" || { echo "build_v091_4bins_and_zabi_plugins.sh must default to ZERO_C_SHIM=1" >&2; return 1; }
+
+  local stem
+  for stem in \
+    libzed_be_x64 libzed_be_arm64 libzed_be_riscv64 libzed_be_wasm \
+    libzed_be_kintex7 libzed_be_ptx libzed_be_spirv libzed_be_mcu \
+    libzed_os_linux libzed_os_macos libzed_os_windows libzed_os_wasi; do
+    grep -Fq "$stem" "$harness" || { echo "build_v091_4bins_and_zabi_plugins.sh missing ZABI plugin stem: ${stem}" >&2; return 1; }
+    grep -Fq "$stem" "$ci_yml" || { echo ".github/workflows/ci.yml missing ZABI plugin stem: ${stem}" >&2; return 1; }
+  done
+
+  local dry_dir="${TMP_LOG_DIR}/dryrun_4bin"
+  rm -rf "$dry_dir"
+  mkdir -p "$dry_dir"
+  local dry_out
+  dry_out="$(bash "$harness" --dry-run --allow-c-plugins --out-dir "${dry_dir}/prefix" --compiler /bin/true)"
+  printf '%s\n' "$dry_out" | grep -Fq 'zero_c_shim=1 (DEFAULT)' || { echo "4-bin dry-run missing zero_c_shim=1 (DEFAULT)" >&2; return 1; }
+  printf '%s\n' "$dry_out" | grep -Fq 'binaries=4 (zedc, zedc-cross, zedi, zedsh)' || { echo "4-bin dry-run missing 4 binaries line" >&2; return 1; }
+  printf '%s\n' "$dry_out" | grep -Fq 'plugins=12 (8 libzed_be_* + 4 libzed_os_*' || { echo "4-bin dry-run missing 12 plugins line" >&2; return 1; }
+
+  # Negative control: bin/ as --out-dir must fail closed (never bin/lib)
+  if bash "$harness" --dry-run --out-dir "${dry_dir}/bin" --compiler /bin/true >/dev/null 2>&1; then
+    echo "build_v091_4bins_and_zabi_plugins.sh failed negative control: accepted bin/ as --out-dir" >&2
+    return 1
+  fi
+
+  local tok
+  for tok in \
+    '--zero-c-shim' \
+    'for tool in zedc zedc-cross zedi zedsh; do' \
+    'libzed_rt_pure.a' \
+    'zed_start.o' \
+    'test ! -e "${STAGE_DIR}/bin/lib"' \
+    '[ "${#BE_LIBS[@]}" -eq 8 ]' \
+    '[ "${#OS_LIBS[@]}" -eq 4 ]'; do
+    grep -Fq -- "$tok" "$ci_yml" || { echo ".github/workflows/ci.yml missing 4-bin/12-plugin Zero-C-Shim token: ${tok}" >&2; return 1; }
+  done
+  echo "verified Zero-C-Shim 4-bin (zedc, zedc-cross, zedi, zedsh) + 12-plugin (8 BE + 4 OS) harness dry-run, negative bin/ guard, and ci.yml wiring"
+}
+
+check_ci_workflow_b11_t11_gates() {
+  python3 - "$REPO_ROOT" <<'PY'
+import os, re, subprocess, sys, yaml
+
+repo = sys.argv[1]
+ci_path = os.path.join(repo, ".github/workflows/ci.yml")
+ci_raw = open(ci_path, "r", encoding="utf-8").read()
+ci_doc = yaml.safe_load(ci_raw)
+assert isinstance(ci_doc, dict) and isinstance(ci_doc.get("jobs"), dict), "invalid ci.yml structure"
+jobs = ci_doc["jobs"]
+
+required_jobs = [
+    "pure-zed-bootstrap",
+    "pure-zed-test-shards",
+    "wasm-c61-parity",
+    "c-vs-zed-bench-parity",
+    "lean",
+    "packaging-and-scripts",
+]
+for jname in required_jobs:
+    assert jname in jobs, f"ci.yml missing required job: {jname}"
+    job = jobs[jname]
+    assert job.get("continue-on-error") is not True, f"ci.yml job {jname} has continue-on-error: true"
+    for idx, step in enumerate(job.get("steps") or []):
+        assert step.get("continue-on-error") is not True, (
+            f"ci.yml {jname}[{idx}] ({step.get('name')}) has continue-on-error: true"
+        )
+
+required_globs = [
+    "packaging/tests/test_*.mjs",
+    "scripts/tests/test_*.sh",
+    "scripts/tests/test_*.mjs",
+    "scripts/tests/test_*.py",
+]
+for pat in required_globs:
+    assert pat in ci_raw, f"ci.yml missing dynamic B11/T11 test discovery glob: {pat}"
+
+required_tokens = [
+    "--run-rtg",
+    "--run-tests",
+    "--strict",
+    "--manifest",
+    "--fail-on-zero-tests",
+    "--zero-c-shim",
+    'assert t["failed"] == 0',
+    'assert t["executed"] > 0 and t["passed"] > 0',
+    'assert t["unaccounted"] == 0',
+]
+for tok in required_tokens:
+    assert tok in ci_raw, f"ci.yml missing fail-closed B11/T11 token: {tok}"
+
+bash_steps = 0
+for jname, job in jobs.items():
+    for idx, step in enumerate(job.get("steps") or []):
+        run_src = step.get("run")
+        shell = step.get("shell", "bash")
+        if isinstance(run_src, str) and shell in ("bash", "sh"):
+            sanitized = re.sub(r"\$\{\{[^}]*\}\}", "GHA_EXPR", run_src)
+            res = subprocess.run([shell, "-n"], input=sanitized, text=True, capture_output=True)
+            assert res.returncode == 0, (
+                f"ci.yml {shell} -n error in {jname}[{idx}] ({step.get('name')}): {res.stderr}"
+            )
+            bash_steps += 1
+
+print(f"verified .github/workflows/ci.yml ({len(jobs)} jobs, {bash_steps} shell steps syntax-checked, 0 continue-on-error, dynamic B11/T11 globs)")
+PY
+}
+
+check_lean_proof_gates_wiring() {
+  local ci_yml="${REPO_ROOT}/.github/workflows/ci.yml"
+  local f
+  for f in \
+    scripts/check_lean_proofs.sh \
+    scripts/test_check_lean_proofs_negative.sh \
+    scripts/lean_audit_common.mjs \
+    scripts/lean_axiom_audit.lean \
+    scripts/lean_forbidden_patterns.json \
+    scripts/tests/test_lean_audit_l2_l3.mjs \
+    verify/lean/baseline.lock; do
+    [ -s "${REPO_ROOT}/${f}" ] || { echo "missing or empty Lean proof gate file: ${f}" >&2; return 1; }
+  done
+  bash -n "${REPO_ROOT}/scripts/check_lean_proofs.sh"
+  bash -n "${REPO_ROOT}/scripts/test_check_lean_proofs_negative.sh"
+
+  local tok
+  for tok in '--trust=0' '-DwarningAsError=true' 'leanchecker' 'lean_axiom_audit.lean'; do
+    grep -Fq -- "$tok" "${REPO_ROOT}/scripts/check_lean_proofs.sh" || {
+      echo "scripts/check_lean_proofs.sh missing zero-trust token: ${tok}" >&2
+      return 1
+    }
+  done
+  for tok in \
+    'bash scripts/check_lean_proofs.sh' \
+    'bash scripts/test_check_lean_proofs_negative.sh' \
+    'node scripts/tests/test_lean_audit_l2_l3.mjs'; do
+    grep -Fq -- "$tok" "$ci_yml" || {
+      echo ".github/workflows/ci.yml lean job missing required invocation: ${tok}" >&2
+      return 1
+    }
+  done
+  echo "verified Lean 4 zero-trust proof gate scripts, baseline.lock, and ci.yml lean job wiring"
+}
+
+check_c_vs_zed_multicore_parity_wiring() {
+  local mc_script="${REPO_ROOT}/scripts/verify_v091_c_vs_zed_multicore.py"
+  local mc_test="${REPO_ROOT}/scripts/tests/test_verify_v091_c_vs_zed_multicore.py"
+  local ci_yml="${REPO_ROOT}/.github/workflows/ci.yml"
+  [ -s "$mc_script" ] || { echo "missing or empty: scripts/verify_v091_c_vs_zed_multicore.py" >&2; return 1; }
+  [ -s "$mc_test" ] || { echo "missing or empty: scripts/tests/test_verify_v091_c_vs_zed_multicore.py" >&2; return 1; }
+  python3 -m py_compile "$mc_script" "$mc_test"
+
+  local tok
+  for tok in '1,2,4,8' 'ZED_S1_VERIFY_LIVE_ZERO' 'ZED_RT_STRICT' '--require-multicore' '--zero-c-shim'; do
+    grep -Fq -- "$tok" "$mc_script" || {
+      echo "scripts/verify_v091_c_vs_zed_multicore.py missing required parity token: ${tok}" >&2
+      return 1
+    }
+  done
+
+  local list_out
+  list_out="$(python3 "$mc_script" --list)"
+  printf '%s\n' "$list_out" | grep -Eq 'DISCOVERED: [1-9][0-9]* pairs \| parallel=[1-9][0-9]* \| serial=[0-9]+ .*conf_errors=0' || {
+    echo "verify_v091_c_vs_zed_multicore.py --list failed pair/parallel/conf_errors=0 invariant" >&2
+    printf '%s\n' "$list_out" | tail -n 10 >&2
+    return 1
+  }
+
+  for tok in \
+    'c-vs-zed-bench-parity:' \
+    'scripts/verify_audit_and_bench_parity.sh' \
+    '--scale both' \
+    'data["strict_zero_leak"] is True' \
+    'assert data["failed"] == 0'; do
+    grep -Fq -- "$tok" "$ci_yml" || {
+      echo ".github/workflows/ci.yml c-vs-zed-bench-parity missing required token: ${tok}" >&2
+      return 1
+    }
+  done
+  echo "verified 1/2/4/8-core C-vs-Zed parity harness (py_compile + --list conf_errors=0) and ci.yml c-vs-zed-bench-parity wiring"
 }
 
 check_install_sh_prefix_normalization() {
@@ -219,10 +432,11 @@ check_install_sh_prefix_normalization() {
   cmp -s "$inst_sh" "$site_sh" || { echo "packaging/install.sh differs from docs/site/install.sh" >&2; return 1; }
   cmp -s "$inst_ps1" "$site_ps1" || { echo "packaging/install.ps1 differs from docs/site/install.ps1" >&2; return 1; }
 
-  # Static check: trailing slash stripping + trailing /bin leaf -> dirname prefix (never bin/lib)
-  if ! grep -Fq 'NORM_INSTALL_DIR="${NORM_INSTALL_DIR%/}"' "$inst_sh" \
+  # Static check: lexical/trailing-slash normalization + trailing /bin leaf -> dirname prefix (never bin/lib)
+  if ! grep -Fq 'NORM_INSTALL_DIR="$(normalize_path_lexical "$INSTALL_DIR")"' "$inst_sh" \
+    && ! grep -Fq 'NORM_INSTALL_DIR="${NORM_INSTALL_DIR%/}"' "$inst_sh" \
     && ! grep -Fq 'NORM_INSTALL_DIR="${INSTALL_DIR%/}"' "$inst_sh"; then
-    echo "install.sh missing trailing-slash normalization" >&2
+    echo "install.sh missing trailing-slash/lexical path normalization" >&2
     return 1
   fi
   grep -Fq 'case "$(basename "$NORM_INSTALL_DIR")" in' "$inst_sh" || { echo "install.sh missing basename bin normalization" >&2; return 1; }
@@ -383,6 +597,11 @@ check_branding() {
       flake.nix \
       ':!docs/site/node_modules' \
       ':!scripts/check_v091_pre_release_gates.sh' \
+      ':!scripts/verify_all_16_packaging_channels.py' \
+      ':!scripts/verify_evergreen_docs_and_examples.py' \
+      ':!scripts/verify_v091_grammar_readiness.py' \
+      ':!scripts/tests/test_agy59l_workflows_zero_c_shim_ci.py' \
+      ':!scripts/tests/test_agy59s_evergreen_spec_grammar_sync.py' \
       | grep -vi '@ZedLang' || true
   )"
   if [ -f "${REPO_ROOT}/docs/RELEASE_NOTES_v0.9.1.md" ]; then
@@ -442,6 +661,24 @@ check_textmate_and_vscode_parity() {
 
 check_docs_site() {
   (cd "${REPO_ROOT}/docs/site" && ZED_OFFLINE=1 npm test)
+}
+
+check_release_test_manifest_fail_closed() {
+  local rel_manifest="${TMP_LOG_DIR}/release_test_manifest.json"
+  bash "${REPO_ROOT}/scripts/build_pure_zed_release.sh" test-manifest --json --out "$rel_manifest" >/dev/null
+  python3 - "$rel_manifest" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1], encoding="utf-8"))
+t = m["totals"]
+assert t["unaccounted"] == 0, f"Q1 fail-closed: unaccounted tests in manifest: {t}"
+assert t["discovered_candidates"] > 0 and t["smoke_executed"] > 0 and t["rtg_executed"] > 0, (
+    f"Q1/Q2 fail-closed: zero discovered/smoke/rtg tests: {t}"
+)
+print(
+    f"verified release test-manifest fail-closed: discovered={t['discovered_candidates']} "
+    f"smoke={t['smoke_executed']} rtg={t['rtg_executed']} unaccounted=0"
+)
+PY
 }
 
 check_option2_two_binary_release_e2e_manifest() {
@@ -566,7 +803,51 @@ check_genie_w3_l2_zed014_rtg_manifest() {
   echo "verified zed/selfhost/stage1_driver/tests/genie_w3_l2_zed014_rtg_tests.zed (Genie W3+L2+ZED-014, ${lines}L, PortCaps=[])"
 }
 
-# 1-6. Core pre-v0.9.1 invariants, ZABI v1 dynlib/prefix/YAML, Option-2 E2E/Genie manifests & syntax checks
+run_self_test() {
+  # D44 negative control: verify run_gate catches inner command failure inside a bash function
+  _st_fail_fn() {
+    false
+    echo "SHOULD_NEVER_EXECUTE"
+  }
+  local prev_fail="$FAIL_COUNT"
+  local prev_pass="$PASS_COUNT"
+  local saved_ff="$FAIL_FAST"
+  FAIL_FAST=0
+  run_gate "self-test:d44-inner-failure-caught" _st_fail_fn >/dev/null 2>&1
+  if [ "$FAIL_COUNT" -ne $((prev_fail + 1)) ] || [ "$PASS_COUNT" -ne "$prev_pass" ]; then
+    echo "FAIL: D44 self-test failed: run_gate did not catch inner failure inside bash function" >&2
+    exit 1
+  fi
+  # Reset counters after expected negative control
+  FAIL_COUNT="$prev_fail"
+  FAILED_GATES=()
+  FAIL_FAST="$saved_ff"
+  echo "    PASS: self-test:d44-inner-failure-caught (negative control)"
+
+  run_gate "self-test:branding:zedpl-only" check_branding
+  run_gate "self-test:packaging:install.sh-non-bin-lib-prefix" check_install_sh_prefix_normalization
+  run_gate "self-test:zero-c-shim:4bin-12plugin-wiring" check_zero_c_shim_4bin_12plugin_wiring
+  run_gate "self-test:ci:b11-t11-workflow-gates" check_ci_workflow_b11_t11_gates
+  run_gate "self-test:lean:proof-gates-wiring" check_lean_proof_gates_wiring
+  run_gate "self-test:parity:1-2-4-8-core-c-vs-zed-wiring" check_c_vs_zed_multicore_parity_wiring
+
+  if [ "$FAIL_COUNT" -ne 0 ]; then
+    echo "SELF-TEST FAILED GATES:" >&2
+    for g in "${FAILED_GATES[@]}"; do
+      echo "  - ${g}" >&2
+    done
+    exit 1
+  fi
+  echo "V091_PRE_RELEASE_GATES_SELFTEST_OK: pass=${PASS_COUNT} fail=${FAIL_COUNT} skip=${SKIP_COUNT}"
+  exit 0
+}
+
+if [ "$SELF_TEST" -eq 1 ]; then
+  run_self_test
+fi
+
+# 1-6. Core pre-v0.9.1 invariants, ZABI v1 dynlib/prefix/YAML, Zero-C-Shim 4-bin/12-plugin,
+#      CI B11/T11, Lean 4, 1/2/4/8-core C-vs-Zed parity, Option-2 E2E/Genie manifests & syntax checks
 run_gate "release-notes:docs/RELEASE_NOTES_v0.9.1.md" check_release_notes
 run_gate "bootstrap-safety:DEFAULT_BOOTSTRAP_TAG=v0.9.0" check_bootstrap_tag_safety
 run_gate "version-sync:build_pure_zed_release.sh" bash "${REPO_ROOT}/scripts/build_pure_zed_release.sh" check-version-sync
@@ -574,8 +855,12 @@ run_gate "branding:zedpl-only" check_branding
 run_gate "zabi:zed/lib/dynlib-v1-modules" check_zabi_dynlib_modules
 run_gate "zabi:zed/selfhost/zedc_full/os_dynlib.zed" check_os_dynlib_bridge
 run_gate "zero-c-shim:cutover-defaults-audit" check_zero_c_shim_cutover_defaults
+run_gate "zero-c-shim:4bin-12plugin-wiring" check_zero_c_shim_4bin_12plugin_wiring
 run_gate "packaging:install.sh-non-bin-lib-prefix" check_install_sh_prefix_normalization
 run_gate "ci:release.yml-yaml-and-two-binary-gates" check_release_workflow_yaml
+run_gate "ci:ci.yml-b11-t11-fail-closed-gates" check_ci_workflow_b11_t11_gates
+run_gate "lean:proof-gates-wiring" check_lean_proof_gates_wiring
+run_gate "parity:1-2-4-8-core-c-vs-zed-wiring" check_c_vs_zed_multicore_parity_wiring
 run_gate "option2-e2e:scripts/tests/test_two_binary_release_e2e.sh" check_option2_two_binary_release_e2e_manifest
 run_gate "option2-e2e:scripts/tests/test_kintex7_circuits_e2e.sh" check_option2_kintex7_circuits_e2e_manifest
 run_gate "option2-e2e:scripts/tests/test_v091_option2_full_matrix.sh" check_option2_full_matrix_manifest
@@ -583,7 +868,7 @@ run_gate "genie-rtg:wasm_embed_map_set_split_f64minmax_rtg_tests.zed" check_geni
 run_gate "genie-rtg:genie_w3_l2_zed014_rtg_tests.zed" check_genie_w3_l2_zed014_rtg_manifest
 run_gate "shell-syntax:packaging+scripts" check_shell_syntax
 
-# 5. Packaging test suites (dynamic glob)
+# 7. Packaging test suites (dynamic glob)
 shopt -s nullglob
 pkg_tests=("${REPO_ROOT}"/packaging/tests/test_*.mjs)
 if [ "${#pkg_tests[@]}" -eq 0 ]; then
@@ -596,7 +881,7 @@ for t in "${pkg_tests[@]}"; do
 done
 run_gate "packaging:packaging/mise-asdf/test_list_all.sh" bash "${REPO_ROOT}/packaging/mise-asdf/test_list_all.sh"
 
-# 8. Script test suites (dynamic glob + codemod Python suite)
+# 8. Script test suites (dynamic globs for .sh, .mjs, and .py — zero silent skips)
 sh_tests=("${REPO_ROOT}"/scripts/tests/test_*.sh)
 if [ "${#sh_tests[@]}" -eq 0 ]; then
   echo "error: no scripts/tests/test_*.sh files found" >&2
@@ -605,13 +890,17 @@ fi
 for t in "${sh_tests[@]}"; do
   base="$(basename "$t")"
   rel="${t#"${REPO_ROOT}/"}"
+  if [ "$base" = "test_claude_audit_top9_live.sh" ] && [ "$WITH_LIVE_E2E" -eq 0 ]; then
+    run_gate "scripts:${rel} --self-test" bash "$t" --self-test
+    continue
+  fi
   case "$base" in
     test_two_binary_live_dlopen.sh|\
     test_two_binary_release_e2e.sh|\
     test_kintex7_circuits_e2e.sh|\
     test_v091_option2_full_matrix.sh)
       if [ "$WITH_LIVE_E2E" -eq 0 ]; then
-        echo "==> [SKIP] ${rel} (live-compiler Option-2 E2E harness; verified statically above, pass --with-live-e2e to execute)"
+        skip_gate "$rel" "live-compiler Option-2 E2E harness; verified statically above, pass --with-live-e2e to execute"
         continue
       fi
       ;;
@@ -628,28 +917,45 @@ for t in "${mjs_tests[@]}"; do
   base="$(basename "$t")"
   rel="${t#"${REPO_ROOT}/"}"
   if [ "$base" = "test_lean_audit_l2_l3.mjs" ] && [ "$WITH_LEAN" -eq 0 ]; then
-    echo "==> [SKIP] ${rel} (pass --with-lean to run Lean 4 toolchain audit)"
+    skip_gate "$rel" "pass --with-lean to run Lean 4 toolchain audit"
     continue
   fi
-  if [ "$base" = "test_mcp_lsp_live_stdio_m1.mjs" ]; then
+  if [ "$base" = "test_mcp_lsp_live_stdio_m1.mjs" ] && [ "$WITH_LIVE_E2E" -eq 0 ]; then
+    run_gate "scripts:${rel} --self-test" node "$t" --self-test
+    continue
+  fi
+  if [ "$base" = "test_fuzz_taint_cryptosafe_oracle.mjs" ] && [ "$WITH_LIVE_E2E" -eq 0 ]; then
     run_gate "scripts:${rel} --self-test" node "$t" --self-test
     continue
   fi
   run_gate "scripts:${rel}" node "$t"
 done
 
-run_gate "scripts:scripts/tests/test_codemod_v091_grammar.py" python3 "${REPO_ROOT}/scripts/tests/test_codemod_v091_grammar.py"
+py_tests=("${REPO_ROOT}"/scripts/tests/test_*.py)
+if [ "${#py_tests[@]}" -eq 0 ]; then
+  echo "error: no scripts/tests/test_*.py files found" >&2
+  exit 1
+fi
+for t in "${py_tests[@]}"; do
+  rel="${t#"${REPO_ROOT}/"}"
+  run_gate "scripts:${rel}" python3 "$t"
+done
 
-# 7. TextMate & VS Code grammar parity
+if [ "$WITH_LEAN" -eq 1 ]; then
+  run_gate "lean:scripts/check_lean_proofs.sh" bash "${REPO_ROOT}/scripts/check_lean_proofs.sh"
+  run_gate "lean:scripts/test_check_lean_proofs_negative.sh" bash "${REPO_ROOT}/scripts/test_check_lean_proofs_negative.sh"
+fi
+
+# 9. TextMate & VS Code grammar parity
 run_gate "editors:textmate+vscode-parity" check_textmate_and_vscode_parity
 
-# 8. Docs site test suite (non-network mode via ZED_OFFLINE=1)
+# 10. Docs site test suite (non-network mode via ZED_OFFLINE=1)
 run_gate "docs-site:npm-test" check_docs_site
 
-# 9. CI fail-closed manifests, exit-code audit & script self-tests
-run_gate "ci:build_pure_zed_release.sh test-manifest" bash "${REPO_ROOT}/scripts/build_pure_zed_release.sh" test-manifest
+# 11. CI fail-closed manifests, exit-code audit & script self-tests
+run_gate "ci:build_pure_zed_release.sh test-manifest" check_release_test_manifest_fail_closed
 run_gate "ci:check_all_test_suites.sh --list-counts" bash "${REPO_ROOT}/scripts/check_all_test_suites.sh" --list-counts
-run_gate "ci:check_all_test_suites.sh --manifest" bash "${REPO_ROOT}/scripts/check_all_test_suites.sh" --manifest
+run_gate "ci:check_all_test_suites.sh --manifest --fail-on-zero-tests" bash "${REPO_ROOT}/scripts/check_all_test_suites.sh" --manifest --fail-on-zero-tests
 run_gate "ci:check_all_test_suites.sh --self-test" bash "${REPO_ROOT}/scripts/check_all_test_suites.sh" --self-test
 run_gate "ci:check_all_test_suites.sh --check-exit-codes" bash "${REPO_ROOT}/scripts/check_all_test_suites.sh" --check-exit-codes
 run_gate "ci:test_clean_tarball_smoke.sh --self-test" bash "${REPO_ROOT}/scripts/test_clean_tarball_smoke.sh" --self-test
@@ -658,7 +964,7 @@ run_gate "ci:test_bootstrap_gate.sh --list-gates" bash "${REPO_ROOT}/scripts/tes
 run_gate "ci:verify_audit_and_bench_parity.sh --self-test" bash "${REPO_ROOT}/scripts/verify_audit_and_bench_parity.sh" --self-test
 
 echo "================================================================"
-echo "V091_PRE_RELEASE_GATES_SUMMARY: pass=${PASS_COUNT} fail=${FAIL_COUNT}"
+echo "V091_PRE_RELEASE_GATES_SUMMARY: pass=${PASS_COUNT} fail=${FAIL_COUNT} skip=${SKIP_COUNT}"
 if [ "$FAIL_COUNT" -ne 0 ]; then
   echo "FAILED GATES:" >&2
   for g in "${FAILED_GATES[@]}"; do
