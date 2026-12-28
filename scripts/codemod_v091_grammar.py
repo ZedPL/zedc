@@ -1288,7 +1288,8 @@ class CodemodWalker:
             if nl >= tok.end:
                 indent = self.src[nl + 1 : nxt.start]
                 if all(ch in " \t" for ch in indent):
-                    guard_text = f"_ = ();\n{indent}"
+                    eol = "\r\n" if (nl > 0 and self.src[nl - 1] == "\r") else "\n"
+                    guard_text = f"_ = ();{eol}{indent}"
         self._add_edit(nxt.start, nxt.start, guard_text, "cont_guard")
 
     def _scan_braced_if(
@@ -1993,13 +1994,23 @@ class CodemodWalker:
         base = tok.base
         if tok.primed:
             if base in dot_writes:
-                self._add_edit(tok.start, tok.start, ".", "dot_write")
+                self._add_edit(tok.start, tok.start, self._dot_prefix_for(idx), "dot_write")
         else:
             if base in dot_reads:
                 if idx + 1 < hi and self._is_op(idx + 1, "*."):
-                    self._add_edit(tok.start, tok.start, ".", "dot_mut")
+                    self._add_edit(tok.start, tok.start, self._dot_prefix_for(idx), "dot_mut")
                 else:
-                    self._add_edit(tok.start, tok.start, ".", "dot_read")
+                    self._add_edit(tok.start, tok.start, self._dot_prefix_for(idx), "dot_read")
+
+    def _dot_prefix_for(self, idx: int) -> str:
+        """Returns '.' or ' .' when inserting '.' at `tokens[idx].start` would fuse with an
+        immediately adjacent preceding '..', '*', or '?' operator into '...', '*.', or '?.'"""
+        if idx > 0:
+            prev = self.tokens[idx - 1]
+            tok = self.tokens[idx]
+            if prev.end == tok.start and prev.kind == "OP" and prev.text in ("..", "*", "?"):
+                return " ."
+        return "."
 
     def _try_scan_fn_or_method_decl(
         self, head: int, hi: int, dot_reads: frozenset[str], dot_writes: frozenset[str], is_unit: bool
@@ -2242,7 +2253,7 @@ class CodemodWalker:
             if k == "IDENT":
                 if tok.primed:
                     if not group_dotted and tok.base in cur_writes:
-                        self._add_edit(tok.start, tok.start, ".", "dot_write")
+                        self._add_edit(tok.start, tok.start, self._dot_prefix_for(i), "dot_write")
                 else:
                     cur_reads.discard(tok.base)
                 i += 1
