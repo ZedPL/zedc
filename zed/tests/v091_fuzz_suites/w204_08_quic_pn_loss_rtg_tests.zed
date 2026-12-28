@@ -1,0 +1,488 @@
+//! Pure-Zed QUIC RFC 9000 / RFC 9002 / RFC 9438 RTG fuzz suite (`w204_08`, `PortCaps = []`). Covers RFC 9000
+//! §16 & App. A.1 VarInt encoding/decoding (minimal, non-minimal, boundary, truncation), App. A.2/A.3
+//! packet-number encoding & reconstruction across 8/16/24/32-bit wrap boundaries, §19.3 ACK range
+//! coalescing + wire round-trip + RFC 9002 §6.1 packet/time loss detection, and RFC 9002 §7 NewReno + RFC
+//! 9438 CUBIC congestion window math with exact `icbrt` (0 leaks).
+
+PortCaps = [];
+
+type VarRes = #vOk(int, int) | #vErr(int);
+
+type BytesRes = #bOk([int]) | #bErr(int);
+
+struct AckRange { lo: int, hi: int }
+
+type AckFrameRes = #aOk([AckRange], int) | #aErr(int);
+
+struct SentPkt { pn: int, sent_us: int, bytes: int }
+
+struct LossSummary { lost_cnt: int, lost_bytes: int, acked_bytes: int, in_flight: int }
+
+struct CcState { cwnd: int, ssthresh: int, w_max: int, k_ms: int, epoch_us: int, rec_start_us: int }
+
+local MAX_VARINT = 4611686018427387903;
+
+local MSS = 1200;
+
+local MIN_CWND = 2400;
+
+local lcg(s: int) -> int = (s * 1103515245 + 12345) mod 2147483647;
+
+local q_min(a: int, b: int) -> int = if a < b then a else b;
+
+local q_max(a: int, b: int) -> int = if a > b then a else b;
+
+local at_i(xs: [int], i: int) -> int = if i >= 0 && i < xs.len then (xs[i] else #outOfBounds -> -1) else -1;
+
+local at_r(xs: [AckRange], i: int) -> AckRange = if i >= 0 && i < xs.len then (xs[i]
+    else #outOfBounds -> AckRange(lo: -1, hi: -1)) else AckRange(lo: -1, hi: -1);
+
+local at_p(xs: [SentPkt], i: int) -> SentPkt = if i >= 0 && i < xs.len then (xs[i]
+    else #outOfBounds -> SentPkt(pn: -1, sent_us: 0, bytes: 0)) else SentPkt(pn: -1, sent_us: 0, bytes: 0);
+
+local varint_min_len(v: int) -> int = if v < 0 || v > MAX_VARINT then 0 else if v <= 63 then 1 else if v
+    <= 16383 then 2 else if v <= 1073741823 then 4 else 8;
+
+local varint_encode_n(v: int, n: int) -> BytesRes {
+    ml = varint_min_len(v);
+    if ml == 0 || n < ml || n != 1 && n != 2 && n != 4 && n != 8 { #bErr(1) } else if n == 1 {
+        #bOk([v])
+    } else if n == 2 { #bOk([64 + v div 256, v mod 256]) } else if n == 4 {
+        #bOk([128 + v div 16777216 mod 64, v div 65536 mod 256, v div 256 mod 256, v mod 256])
+    } else {
+        hi = v div 4294967296;
+        lo = v mod 4294967296;
+        b04 = [192 + hi div 16777216 mod 64, hi div 65536 mod 256, hi div 256 mod 256, hi mod 256];
+        b48 = [lo div 16777216 mod 256, lo div 65536 mod 256, lo div 256 mod 256, lo mod 256];
+        #bOk(push_all(b04, b48))
+    }
+}
+
+local varint_encode(v: int) -> BytesRes = varint_encode_n(v, varint_min_len(v));
+
+local varint_decode(buf: [int], off: int) -> VarRes {
+    b0 = at_i(buf, off);
+    if off < 0 || off >= buf.len { #vErr(1) } else if b0 < 0 || b0 > 255 { #vErr(2) } else {
+        tag = b0 div 64;
+        n = if tag == 0 then 1 else if tag == 1 then 2 else if tag == 2 then 4 else 8;
+        if off + n > buf.len { #vErr(3) } else {
+            st = loop {
+                initial .i = 1;
+                initial .acc = b0 mod 64;
+                initial .bad = 0;
+                while i < n && bad == 0;
+                bi = at_i(buf, off + i);
+                bad' = if bi < 0 || bi > 255 then 1 else 0;
+                acc' = acc * 256 + bi;
+                i' = i + 1;
+            };
+            if st.bad != 0 then #vErr(4) else #vOk(st.acc, off + n)
+        }
+    }
+}
+
+local push_all(dst: [int], src: [int]) -> [int] = loop i {
+    initial .out = dst;
+    while i < src.len;
+    out' = out.push(at_i(src, i));
+}.out;
+
+local pn_nbits_for(full_pn: int, largest_acked: int) -> int {
+    u = if largest_acked < 0 then full_pn + 1 else full_pn - largest_acked;
+    if u < 128 then 8 else if u < 32768 then 16 else if u < 8388608 then 24 else 32
+}
+
+local pn_win_of(nbits: int) -> int = if nbits == 8 then 256 else if nbits == 16 then 65536 else if nbits
+    == 24 then 16777216 else 4294967296;
+
+local pn_encode(full_pn: int, nbits: int) -> int = full_pn mod pn_win_of(nbits) else #divByZero -> 0;
+
+local pn_decode(largest_pn: int, truncated_pn: int, nbits: int) -> int {
+    expected = largest_pn + 1;
+    win = pn_win_of(nbits);
+    hwin = win div 2;
+    cand = expected - (expected mod win else #divByZero -> 0) + truncated_pn;
+    if cand <= expected - hwin && cand < MAX_VARINT + 1 - win then cand + win else if cand > expected + hwin
+        && cand >= win then cand - win else cand
+}
+
+local ack_insert(ranges: [AckRange], lo0: int, hi0: int) -> [AckRange] {
+    if lo0 > hi0 || lo0 < 0 { ranges } else {
+        st = loop {
+            initial .i = 0;
+            initial .lo = lo0;
+            initial .hi = hi0;
+            initial .placed = false;
+            initial .out: [AckRange] = [];
+            while i < ranges.len;
+            r = at_r(ranges, i);
+            if r.hi + 1 < lo {
+                out' = out.push(r);
+            } else if hi + 1 < r.lo {
+                out' = if placed then out.push(r) else out.push(AckRange(lo:, hi:)).push(r);
+                placed' = true;
+            } else {
+                lo' = q_min(lo, r.lo);
+                hi' = q_max(hi, r.hi);
+            };
+            i' = i + 1;
+        };
+        if st.placed then st.out else st.out.push(AckRange(lo: st.lo, hi: st.hi))
+    }
+}
+
+local ack_contains(ranges: [AckRange], pn: int) -> bool = loop {
+    initial .lo = 0;
+    initial .hi = ranges.len - 1;
+    initial .found = false;
+    while lo <= hi && !found;
+    mid = (lo + hi) div 2;
+    r = at_r(ranges, mid);
+    found' = pn >= r.lo && pn <= r.hi;
+    lo' = if pn > r.hi then mid + 1 else lo;
+    hi' = if pn < r.lo then mid - 1 else hi;
+}.found;
+
+local ack_valid_invariant(ranges: [AckRange]) -> bool = loop i {
+    initial .ok = true;
+    while i < ranges.len && ok;
+    r = at_r(ranges, i);
+    ok' = ok && r.lo >= 0 && r.lo <= r.hi && (if i == 0 then true else at_r(ranges, i - 1).hi + 1 < r.lo);
+}.ok;
+
+local ack_encode_frame(ranges: [AckRange]) -> BytesRes {
+    n = ranges.len;
+    if n == 0 || !ack_valid_invariant(ranges) { #bErr(10) } else {
+        top = at_r(ranges, n - 1);
+        match (varint_encode(top.hi), varint_encode(n - 1), varint_encode(top.hi - top.lo)) {
+            (#bOk(b0), #bOk(b1), #bOk(b2)) -> {
+                st = loop {
+                    initial .idx = n - 2;
+                    initial .prev_lo = top.lo;
+                    initial .buf = push_all(push_all(b0, b1), b2);
+                    initial .err = 0;
+                    while idx >= 0 && err == 0;
+                    cur = at_r(ranges, idx);
+                    match (varint_encode(prev_lo - cur.hi - 2), varint_encode(cur.hi - cur.lo)) {
+                        (#bOk(bg), #bOk(ba)) -> {
+                            buf' = push_all(push_all(buf, bg), ba);
+                            prev_lo' = cur.lo;
+                            idx' = idx - 1;
+                        },
+                        _ -> {
+                            err' = 12;
+                        },
+                    };
+                };
+                if st.err != 0 then #bErr(st.err) else #bOk(st.buf)
+            },
+            _ -> #bErr(11),
+        }
+    }
+}
+
+local ack_decode_rest(buf: [int], o3: int, largest: int, cnt: int, first_len: int) -> AckFrameRes {
+    if first_len > largest { #aErr(45) } else {
+        st = loop {
+            initial .k = 0;
+            initial .off = o3;
+            initial .prev_lo = largest - first_len;
+            initial .rev: [AckRange] = [AckRange(lo: largest - first_len, hi: largest)];
+            initial .err = 0;
+            while k < cnt && err == 0;
+            match varint_decode(buf, off) {
+                #vErr(e) -> {
+                    err' = 50 + e;
+                },
+                #vOk(gap, o4) -> match varint_decode(buf, o4) {
+                    #vErr(e) -> {
+                        err' = 60 + e;
+                    },
+                    #vOk(alen, o5) -> {
+                        hi = prev_lo - gap - 2;
+                        lo = hi - alen;
+                        if hi < 0 || lo < 0 || lo > hi {
+                            err' = 68;
+                        } else {
+                            rev' = rev.push(AckRange(lo:, hi:));
+                            prev_lo' = lo;
+                            off' = o5;
+                            k' = k + 1;
+                        }
+                    },
+                },
+            };
+        };
+        if st.err != 0 then #aErr(st.err) else #aOk(
+            loop i {
+                initial .out: [AckRange] = [];
+                while i < st.rev.len;
+                out' = out.push(at_r(st.rev, st.rev.len - 1 - i));
+            }.out,
+            st.off,
+        )
+    }
+}
+
+local ack_decode_frame(buf: [int]) -> AckFrameRes = match varint_decode(buf, 0) {
+    #vErr(e) -> #aErr(20 + e),
+    #vOk(largest, o1) -> match varint_decode(buf, o1) {
+        #vErr(e) -> #aErr(30 + e),
+        #vOk(cnt, o2) -> match varint_decode(buf, o2) {
+            #vErr(e) -> #aErr(40 + e),
+            #vOk(first_len, o3) -> ack_decode_rest(buf, o3, largest, cnt, first_len),
+        },
+    },
+};
+
+local detect_losses(sent: [SentPkt], acked: [AckRange], la: int, now_us: int, rtt_us: int) -> LossSummary {
+    loss_delay = q_max(rtt_us * 9 div 8, 1000);
+    st = loop i {
+        initial .lc = 0;
+        initial .lb = 0;
+        initial .ab = 0;
+        initial .fl = 0;
+        while i < sent.len;
+        p = at_p(sent, i);
+        if ack_contains(acked, p.pn) {
+            ab' = ab + p.bytes;
+        } else {
+            lost = p.pn <= la && (la >= p.pn + 3 || p.sent_us + loss_delay <= now_us);
+            lc' = if lost then lc + 1 else lc;
+            lb' = if lost then lb + p.bytes else lb;
+            fl' = if lost then fl else fl + p.bytes;
+        }
+    };
+    LossSummary(lost_cnt: st.lc, lost_bytes: st.lb, acked_bytes: st.ab, in_flight: st.fl)
+}
+
+local q_icbrt(n: int) -> int = if n <= 0 then 0 else loop {
+    initial .x = 1;
+    initial .done = false;
+    while !done;
+    nx = (2 * x + (n div (x * x) else #divByZero -> 0)) div 3;
+    c1 = (x + 1) * (x + 1) * (x + 1);
+    done' = nx >= x && x * x * x <= n && c1 > n;
+    x' = if nx < x then nx else if c1 <= n then x + 1 else x;
+}.x;
+
+local cc_init() -> CcState = CcState(
+    cwnd: 12000,
+    ssthresh: 1000000000,
+    w_max: 0,
+    k_ms: 0,
+    epoch_us: 0,
+    rec_start_us: -1,
+);
+
+local reno_on_ack(st: CcState, acked_bytes: int, sent_us: int) -> CcState = if sent_us
+    <= st.rec_start_us then st else if st.cwnd < st.ssthresh then st with {
+    cwnd = st.cwnd + acked_bytes,
+} else st with { cwnd = st.cwnd + q_max(MSS * acked_bytes div st.cwnd else #divByZero -> 0, 1) };
+
+local reno_on_loss(st: CcState, sent_us: int, now_us: int) -> CcState {
+    if sent_us <= st.rec_start_us { st } else {
+        nc = q_max(st.cwnd div 2, MIN_CWND);
+        st with { cwnd = nc, ssthresh = nc, rec_start_us = now_us }
+    }
+}
+
+local cubic_k_ms(w_max_bytes: int) -> int = q_icbrt(q_max(w_max_bytes div MSS, 1) * 750000000);
+
+local cubic_w_target(w_max_bytes: int, k_ms: int, t_ms: int, rtt_ms: int) -> int {
+    dt = t_ms + rtt_ms - k_ms;
+    da = if dt < 0 then -dt else dt;
+    cube_seg = da * da * da div 2500000000;
+    w_cub = if dt < 0 then w_max_bytes - cube_seg * MSS else w_max_bytes + cube_seg * MSS;
+    w_est = w_max_bytes * 7 div 10 + (9 * MSS * t_ms div (17 * q_max(rtt_ms, 1)) else #divByZero -> 0);
+    q_max(q_max(w_cub, w_est), MIN_CWND)
+}
+
+local cubic_on_loss(st: CcState, sent_us: int, now_us: int) -> CcState {
+    if sent_us <= st.rec_start_us { st } else {
+        wm = st.cwnd;
+        nc = q_max(wm * 7 div 10, MIN_CWND);
+        st with {
+            cwnd = nc,
+            ssthresh = nc,
+            w_max = wm,
+            k_ms = cubic_k_ms(wm),
+            epoch_us = now_us,
+            rec_start_us = now_us,
+        }
+    }
+}
+
+local cubic_on_ack(st: CcState, acked_bytes: int, sent_us: int, now_us: int, rtt_ms: int) -> CcState {
+    if sent_us <= st.rec_start_us { st } else if st.cwnd < st.ssthresh {
+        st with { cwnd = st.cwnd + acked_bytes }
+    } else {
+        t_ms = q_max((now_us - st.epoch_us) div 1000, 0);
+        target = cubic_w_target(st.w_max, st.k_ms, t_ms, rtt_ms);
+        inc = if target > st.cwnd then ((target - st.cwnd) * acked_bytes div st.cwnd
+            else #divByZero -> 0) else 1;
+        st with { cwnd = st.cwnd + q_max(inc, 1) }
+    }
+}
+
+local check_varint_vec(buf: [int], want_v: int, want_n: int) -> bool = match varint_decode(buf, 0) {
+    #vOk(v, off) -> v == want_v && off == want_n,
+    #vErr(_) -> false,
+};
+
+local test_varint_rfc9000() -> int {
+    ok_rfc = check_varint_vec([37], 37, 1)
+        && check_varint_vec([64, 37], 37, 2)
+        && check_varint_vec([123, 189], 15293, 2)
+        && check_varint_vec([157, 127, 62, 125], 494878333, 4)
+        && check_varint_vec([194, 25, 124, 94, 255, 20, 232, 140], 151288809941952652, 8);
+    edges = [0, 1, 63, 64, 16383, 16384, 1073741823, 1073741824, MAX_VARINT];
+    rc_e = loop i {
+        initial .rc = if ok_rfc then 0 else 11;
+        while i < edges.len && rc == 0;
+        v = at_i(edges, i);
+        ml = varint_min_len(v);
+        rc' = match varint_encode(v) {
+            #bErr(_) -> 12,
+            #bOk(bs) -> if bs.len != ml || !check_varint_vec(bs, v, ml) then 13 else match varint_encode_n(
+                v,
+                8,
+            ) {
+                #bErr(_) -> 14,
+                #bOk(b8) -> if b8.len != 8 || !check_varint_vec(b8, v, 8) then 15 else 0,
+            },
+        };
+    }.rc;
+    bad_neg = match varint_encode(-1) { #bErr(_) -> true, _ -> false };
+    bad_ov = match varint_encode(MAX_VARINT + 1) { #bErr(_) -> true, _ -> false };
+    bad_tr = match varint_decode([194, 25, 124], 0) { #vErr(_) -> true, _ -> false };
+    if rc_e != 0 then rc_e else if !bad_neg || !bad_ov || !bad_tr then 16 else 0
+}
+
+local test_pn_reconstruction() -> int {
+    ok_v = pn_decode(2821665002, 39730, 16) == 2821692210
+        && pn_decode(2821713920, 16, 16) == 2821718032
+        && pn_decode(2821718032, 65280, 16) == 2821717760;
+    ok_b = pn_decode(2, 250, 8) >= 0
+        && pn_decode(MAX_VARINT - 5, 255, 8) <= MAX_VARINT
+        && pn_nbits_for(200, 50) == 16;
+    if !ok_v then 21 else if !ok_b then 22 else loop i {
+        initial .sd = 987654321;
+        initial .rc = 0;
+        while i < 240 && rc == 0;
+        s1 = lcg(sd + i * 13);
+        s2 = lcg(s1 + 29);
+        nb = if i mod 4 == 0 then 8 else if i mod 4 == 1 then 16 else if i mod 4 == 2 then 24 else 32;
+        hwin = pn_win_of(nb) div 2;
+        base = s1 mod 1000000 * 4096 + s2 mod 4096;
+        span = q_min(hwin - 2, 1000000);
+        delta = (s2 mod (2 * span + 1) else #divByZero -> 0) - span;
+        full_pn = q_max(base + 1 + delta, 0);
+        if full_pn > base + 1 - hwin && full_pn <= base + 1 + hwin {
+            rc' = if pn_decode(base, pn_encode(full_pn, nb), nb) != full_pn then 25 else 0;
+        };
+        sd' = s2;
+    }.rc
+}
+
+local test_ack_coalesce_and_loss() -> int {
+    st = loop i {
+        initial .sd = 24681357;
+        initial .ranges: [AckRange] = [];
+        initial .oracle: Map(int, int) = Map();
+        initial .rc = 0;
+        while i < 160 && rc == 0;
+        s1 = lcg(sd + i * 7);
+        s2 = lcg(s1 + 11);
+        lo = s1 mod 240;
+        hi = lo + s2 mod 7;
+        r2 = ack_insert(ranges, lo, hi);
+        o2 = loop j {
+            initial .m = oracle;
+            while j <= hi - lo;
+            m' = m.set(lo + j, 1);
+        }.m;
+        ok_par = loop p {
+            initial .ok = ack_valid_invariant(r2);
+            while p < 250 && ok;
+            ok' = ok && ack_contains(r2, p) == ((o2[p] else #notFound -> 0) == 1);
+        }.ok;
+        rc' = if !ok_par then 31 else match ack_encode_frame(r2) {
+            #bErr(_) -> 32,
+            #bOk(wire) -> match ack_decode_frame(wire) {
+                #aErr(_) -> 33,
+                #aOk(dec, consumed) -> if consumed != wire.len || dec.len != r2.len then 34 else 0,
+            },
+        };
+        ranges' = r2;
+        oracle' = o2;
+        sd' = s2;
+    };
+    sent = loop i {
+        initial .ps: [SentPkt] = [];
+        while i < 12;
+        ps' = ps.push(SentPkt(pn: i, sent_us: i * 10000, bytes: MSS));
+    }.ps;
+    ls = detect_losses(sent, ack_insert(ack_insert([], 2, 3), 7, 9), 9, 100000, q_max(20000, 18000));
+    if st.rc != 0 then st.rc else if ls.acked_bytes + ls.lost_bytes + ls.in_flight
+        != 12 * MSS then 35 else if ls.lost_cnt != 5
+        || ls.acked_bytes != 5 * MSS
+        || ls.in_flight != 2 * MSS then 36 else 0
+}
+
+local test_cc_sim(c0: CcState) -> int {
+    mono = loop i {
+        initial .prev = 0;
+        initial .ok = true;
+        while i < 40 && ok;
+        w = cubic_w_target(c0.w_max, c0.k_ms, i * 150, 40);
+        ok' = ok && w >= prev && w >= MIN_CWND;
+        prev' = w;
+    }.ok;
+    if !mono then 45 else if loop i {
+        initial .sd = 55667788;
+        initial .cs = cc_init();
+        initial .rs = cc_init();
+        initial .ok = true;
+        while i < 120 && ok;
+        s1 = lcg(sd + i * 31);
+        now = (i + 1) * 20000;
+        sent_t = now - 15000;
+        loss_ev = s1 mod 17 == 0;
+        cs2 = if loss_ev then cubic_on_loss(cs, sent_t, now) else cubic_on_ack(cs, MSS, sent_t, now, 30);
+        rs2 = if loss_ev then reno_on_loss(rs, sent_t, now) else reno_on_ack(rs, MSS, sent_t);
+        ok' = ok && cs2.cwnd >= MIN_CWND && rs2.cwnd >= MIN_CWND && cs2.ssthresh >= MIN_CWND;
+        cs' = cs2;
+        rs' = rs2;
+        sd' = s1;
+    }.ok then 0 else 46
+}
+
+local test_cc_reno_and_cubic() -> int {
+    ic_ok = loop i {
+        initial .sd = 11223344;
+        initial .ok = true;
+        while i < 80 && ok;
+        s1 = lcg(sd + i * 19);
+        n = if i < 5 then i * i * i else s1 mod 1000000 * 1000 + i * 97;
+        r = q_icbrt(n);
+        ok' = ok && r * r * r <= n && (r + 1) * (r + 1) * (r + 1) > n;
+        sd' = s1;
+    }.ok;
+    r1 = reno_on_ack(cc_init(), MSS, 1000);
+    r2 = reno_on_loss(r1, 2000, 5000);
+    r4 = reno_on_ack(reno_on_loss(r2, 3000, 6000), MSS, 4000);
+    r5 = reno_on_ack(r4, MSS, 7000);
+    c0 = cubic_on_loss(cc_init() with { cwnd = 120000 }, 1000, 10000);
+    if !ic_ok then 41 else if r1.cwnd != 12000 + MSS
+        || r2.cwnd != r1.cwnd div 2
+        || r4.cwnd != r2.cwnd
+        || r5.cwnd <= r4.cwnd then 42 else if c0.cwnd != 84000
+        || c0.w_max != 120000
+        || c0.k_ms <= 0 then 43 else if cubic_w_target(c0.w_max, c0.k_ms, c0.k_ms, 0)
+        < c0.w_max then 44 else test_cc_sim(c0)
+}
+
+main() -> int = if test_varint_rfc9000() != 0 then test_varint_rfc9000() else if test_pn_reconstruction()
+    != 0 then test_pn_reconstruction() else if test_ack_coalesce_and_loss()
+    != 0 then test_ack_coalesce_and_loss() else test_cc_reno_and_cubic();

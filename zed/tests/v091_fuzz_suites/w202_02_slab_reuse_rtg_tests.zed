@@ -1,0 +1,499 @@
+//! Pre-`v0.9.1` pure-RT slab & page-pool reuse stress suite (`w202_02_rt_slab_reuse_stress`): 50,000+
+//! allocate/reclaim/reuse cycles across small-slab (`16..1024 B`) and page-pool (`4K..256K`) buckets plus
+//! native Zed Perceus-RC objects under `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1` (`0` leaks).
+//!
+//! Campaigns:
+//! 1. Small-slab all-7-classes (`16..1024 B`) boundary rounding, RC `1->2->1->0`, LIFO reuse & zero-fill.
+//! 2. Small-slab 30,000-object LCG-driven 64-slot ring churn across all 7 classes with canary verification.
+//! 3. Page-pool all-7-buckets (`4K..256K`) raw buffer + RC object reuse, zero-fill, hit tracking & drain.
+//! 4. Page-pool bounded cap eviction (`256K` cap=4, `64K` cap=16) & `>256K` oversize direct-unmap path.
+//! 5. Page-pool 12,000-object 16-slot ring churn across `4K..256K` proving `>90%` pool hit rate & `0` leaks.
+//! 6. Mixed small-slab + page-pool 10,000-object wave-burst churn (200 waves x 50 objects, LIFO/FIFO/stride).
+//! 7. Native Zed 5,000+ object stress: `16..128 B` structs, `[int]` CoW/slice, `Bytes`, `Utf8String`, `Map`.
+
+PortCaps = [];
+
+@foreign("c", "slab_alloc_raw")
+local rt_alloc_raw: (nb: int, meta: int) -> int;
+
+local rt_alloc(nb: int) -> int = rt_alloc_raw(nb, 0);
+
+@foreign("c", "s1_rc_dup")
+local rt_dup: (p: int) -> int;
+
+@foreign("c", "s1_rc_drop")
+local rt_drop: (p: int) -> int;
+
+@foreign("c", "s1_heap_live_objects")
+local rt_live: () -> int;
+
+@foreign("c", "slab_total_allocs")
+local rt_tot_allocs: () -> int;
+
+@foreign("c", "slab_total_frees")
+local rt_tot_frees: () -> int;
+
+@foreign("c", "s1_slab_buf_alloc")
+local rt_buf_alloc: (nb: int) -> int;
+
+@foreign("c", "s1_slab_buf_alloc_zero")
+local rt_buf_alloc_z: (nb: int) -> int;
+
+@foreign("c", "s1_slab_buf_free")
+local rt_buf_free: (p: int, nb: int) -> int;
+
+@foreign("c", "s1_slab_buf_drain")
+local rt_buf_drain: () -> int;
+
+@foreign("c", "s1_slab_pool_hits")
+local rt_pool_hits: () -> int;
+
+@foreign("c", "s1_slab_pool_misses")
+local rt_pool_misses: () -> int;
+
+@foreign("c", "__rt_load_u64")
+local rt_ld64: (addr: int) -> int;
+
+@foreign("c", "__rt_store_u64")
+local rt_st64: (addr: int, val: int) -> int;
+
+local SMALL_CLASSES = 7;
+
+local POOL_BUCKETS = 7;
+
+local SMALL_CHURN_N = 30000;
+
+local POOL_CHURN_N = 12000;
+
+local MIXED_WAVES = 200;
+
+local MIXED_WAVE_SZ = 50;
+
+local NATIVE_ITERS = 1250;
+
+local CANARY_SALT = 0x5AED12349876543;
+
+/// 2-word (16 B) small-slab native struct.
+struct Box16 { a: int, b: int }
+
+/// 4-word (32 B) small-slab native struct.
+struct Box32 { a: int, b: int, c: int, d: int }
+
+/// 8-word (64 B) small-slab native struct.
+struct Box64 { a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int }
+
+/// 16-word (128 B) small-slab native struct.
+struct Box128 {
+    a0: int,
+    a1: int,
+    a2: int,
+    a3: int,
+    a4: int,
+    a5: int,
+    a6: int,
+    a7: int,
+    b0: int,
+    b1: int,
+    b2: int,
+    b3: int,
+    b4: int,
+    b5: int,
+    b6: int,
+    b7: int,
+}
+
+local lcg(s: int) -> int {
+    r = (s * 1103515245 + 12345) mod 2147483647;
+    if r < 0 then r + 2147483647 else r
+}
+
+local gi(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> -1;
+
+local iset(xs: [int], i: int, v: int) -> [int] = xs.set(i, v) else #outOfBounds -> xs;
+
+local islice(xs: [int], lo: int, hi: int) -> [int] = xs.slice(lo, hi) else #outOfBounds -> [];
+
+local stamp_obj(p: int, nb: int, tag: int) -> int {
+    lo = bitXor(tag, CANARY_SALT);
+    hi = bitXor(tag * 31 + nb, CANARY_SALT);
+    rt_st64(p, lo) + rt_st64(p + nb - 8, hi)
+}
+
+local check_obj(p: int, nb: int, tag: int) -> bool {
+    lo = bitXor(tag, CANARY_SALT);
+    hi = bitXor(tag * 31 + nb, CANARY_SALT);
+    p != 0 && rt_ld64(p) == lo && rt_ld64(p + nb - 8) == hi
+}
+
+local check_zero_ends(p: int, nb: int) -> bool = p != 0 && rt_ld64(p) == 0 && rt_ld64(p + nb - 8) == 0;
+
+local ring_slot_addr(ring: int, idx: int) -> int = ring + shl(idx, 5);
+
+local ring_clear_and_drop(ring: int, slots: int, is_rc: bool) -> int = loop i {
+    initial .err = 0;
+    while i < slots && err == 0;
+    sa = ring_slot_addr(ring, i);
+    (p, nb, tag, mode) = (rt_ld64(sa), rt_ld64(sa + 8), rt_ld64(sa + 16), rt_ld64(sa + 24));
+    if p != 0 {
+        ok = check_obj(p, nb, tag);
+        _f = if is_rc || mode == 0 { rt_drop(p) } else { rt_buf_free(p, nb) };
+        _c = rt_st64(sa, 0) + rt_st64(sa + 8, 0) + rt_st64(sa + 16, 0) + rt_st64(sa + 24, 0);
+        err' = if ok { 0 } else { 1 };
+    };
+}.err;
+
+local fill_pool_ring(ring: int, sz: int, n: int, tag_base: int, err_code: int) -> int = loop i {
+    initial .err = 0;
+    while i < n && err == 0;
+    b = rt_buf_alloc_z(sz);
+    ok = check_zero_ends(b, sz);
+    _s = if b != 0 { stamp_obj(b, sz, tag_base + i) } else { 0 };
+    sa = ring_slot_addr(ring, i);
+    _w = rt_st64(sa, b) + rt_st64(sa + 8, sz) + rt_st64(sa + 16, tag_base + i) + rt_st64(sa + 24, 1);
+    err' = if ok { 0 } else { err_code };
+}.err;
+
+/// Campaign 1: All 7 small-slab classes (`16..1024 B`) boundary rounding, RC `1->2->1->0`, LIFO reuse.
+test_small_slab_all_classes() -> int {
+    live0 = rt_live();
+    c_err = loop cls {
+        initial .err = 0;
+        while cls < SMALL_CLASSES && err == 0;
+        nb = shl(16, cls);
+        req = if cls == 0 { 9 } else { shl(8, cls) + 1 };
+        p1 = rt_alloc(req);
+        ok1 = check_zero_ends(p1, nb);
+        _s1 = if p1 != 0 { stamp_obj(p1, nb, 100 + cls) } else { 0 };
+        _dp = if p1 != 0 { rt_dup(p1) } else { 0 };
+        _d1 = if p1 != 0 { rt_drop(p1) } else { 0 };
+        ok_alive = check_obj(p1, nb, 100 + cls) && rt_live() == live0 + 1;
+        _d2 = if p1 != 0 { rt_drop(p1) } else { 0 };
+        p2 = rt_alloc(nb);
+        ok_reuse = p2 == p1 && check_zero_ends(p2, nb);
+        _s2 = if p2 != 0 { stamp_obj(p2, nb, 200 + cls) } else { 0 };
+        ok_w2 = check_obj(p2, nb, 200 + cls);
+        _d3 = if p2 != 0 { rt_drop(p2) } else { 0 };
+        err' = if !ok1 { 11 } else if !ok_alive { 12 } else if !ok_reuse { 13 } else if !ok_w2 { 14 } else {
+            0
+        };
+    }.err;
+    if c_err != 0 { c_err } else if rt_live() != live0 { 15 } else { 0 }
+}
+
+/// Campaign 2: 30,000 small-slab (`16..1024 B`) LCG-driven 64-slot ring allocate/reclaim/reuse cycles.
+test_small_slab_30k_churn() -> int {
+    (live0, a0, f0) = (rt_live(), rt_tot_allocs(), rt_tot_frees());
+    ring = rt_buf_alloc_z(4096);
+    if ring == 0 { 20 } else {
+        st_err = loop i {
+            initial .seed = 133791;
+            initial .err = 0;
+            while i < SMALL_CHURN_N && err == 0;
+            s1 = lcg(seed);
+            s2 = lcg(s1);
+            cls = s2 mod SMALL_CLASSES;
+            nb = shl(16, cls);
+            sa = ring_slot_addr(ring, bitAnd(s1, 63));
+            (old_p, old_nb, old_tag) = (rt_ld64(sa), rt_ld64(sa + 8), rt_ld64(sa + 16));
+            ev_ok = if old_p != 0 {
+                ok = check_obj(old_p, old_nb, old_tag);
+                _dr = rt_drop(old_p);
+                ok
+            } else { true };
+            p = rt_alloc(nb);
+            z_ok = check_zero_ends(p, nb);
+            tag = i * 7 + cls + 1;
+            _st = if p != 0 { stamp_obj(p, nb, tag) } else { 0 };
+            _rc = if p != 0 && bitAnd(i, 15) == 0 { rt_drop(rt_dup(p)) } else { 0 };
+            _wr = rt_st64(sa, p) + rt_st64(sa + 8, nb) + rt_st64(sa + 16, tag);
+            seed' = s2;
+            err' = if !ev_ok { 21 } else if !z_ok { 22 } else { 0 };
+        }.err;
+        dr_err = ring_clear_and_drop(ring, 64, true);
+        _fr = rt_buf_free(ring, 4096);
+        if st_err != 0 { st_err } else if dr_err != 0 { 23 } else if rt_live() != live0 {
+            24
+        } else if rt_tot_allocs() - a0 < SMALL_CHURN_N || rt_tot_frees() - f0 < SMALL_CHURN_N { 25 } else {
+            0
+        }
+    }
+}
+
+/// Campaign 3: All 7 page-pool buckets (`4K..256K`) raw + RC reuse, zero-fill, hit tracking & drain.
+test_page_pool_all_buckets() -> int {
+    live0 = rt_live();
+    _d0 = rt_buf_drain();
+    h0 = rt_pool_hits();
+    b_err = loop cls {
+        initial .err = 0;
+        while cls < POOL_BUCKETS && err == 0;
+        sz = shl(4096, cls);
+        b1 = rt_buf_alloc_z(sz);
+        _w1 = if b1 != 0 { stamp_obj(b1, sz, 300 + cls) + rt_st64(b1 + 64, 0x55AA55AA) } else { 0 };
+        _f1 = if b1 != 0 { rt_buf_free(b1, sz) } else { 0 };
+        b2 = rt_buf_alloc_z(sz);
+        ok_z = b2 == b1 && check_zero_ends(b2, sz) && rt_ld64(b2 + 64) == 0;
+        _f2 = if b2 != 0 { rt_buf_free(b2, sz) } else { 0 };
+        b3 = rt_buf_alloc(sz);
+        ok_raw = b3 == b1 && rt_ld64(b3) == 0 && rt_ld64(b3 + 8) == 0;
+        _f3 = if b3 != 0 { rt_buf_free(b3, sz) } else { 0 };
+        p1 = rt_alloc(sz - 32);
+        ok_p1 = check_zero_ends(p1, sz - 32);
+        _wp1 = if p1 != 0 { stamp_obj(p1, sz - 32, 400 + cls) } else { 0 };
+        _dp1 = if p1 != 0 { rt_drop(p1) } else { 0 };
+        p2 = rt_alloc(sz - 32);
+        ok_p2 = p2 == p1 && check_zero_ends(p2, sz - 32);
+        _dp2 = if p2 != 0 { rt_drop(p2) } else { 0 };
+        err' = if !ok_z { 31 } else if !ok_raw { 32 } else if !ok_p1 { 33 } else if !ok_p2 { 34 } else { 0 };
+    }.err;
+    hits_delta = rt_pool_hits() - h0;
+    drained = rt_buf_drain();
+    m0 = rt_pool_misses();
+    probe = rt_buf_alloc_z(4096);
+    m_delta = rt_pool_misses() - m0;
+    _fp = if probe != 0 { rt_buf_free(probe, 4096) } else { 0 };
+    _d1 = rt_buf_drain();
+    if b_err != 0 { b_err } else if hits_delta < 21 { 35 } else if drained < POOL_BUCKETS {
+        36
+    } else if m_delta < 1 { 37 } else if rt_live() != live0 { 38 } else { 0 }
+}
+
+local verify_bucket_cap(sz: int, cap: int, burst: int, err_base: int) -> int {
+    _d0 = rt_buf_drain();
+    ring = rt_buf_alloc_z(4096);
+    if ring == 0 { err_base } else {
+        a_err = fill_pool_ring(ring, sz, burst, 500, err_base + 1);
+        dr_err = ring_clear_and_drop(ring, burst, false);
+        (h0, m0, re_n) = (rt_pool_hits(), rt_pool_misses(), cap + 2);
+        r_err = fill_pool_ring(ring, sz, re_n, 600, err_base + 2);
+        (h_delta, m_delta) = (rt_pool_hits() - h0, rt_pool_misses() - m0);
+        dr2 = ring_clear_and_drop(ring, re_n, false);
+        _fr = rt_buf_free(ring, 4096);
+        _d1 = rt_buf_drain();
+        if a_err != 0 { a_err } else if dr_err != 0 || dr2 != 0 { err_base + 3 } else if r_err != 0 {
+            r_err
+        } else if h_delta != cap || m_delta < 2 { err_base + 4 } else { 0 }
+    }
+}
+
+/// Campaign 4: Bounded bucket cap eviction (`256K` cap=4, `64K` cap=16) & `>256K` oversize unmap path.
+test_page_pool_cap_and_oversize() -> int {
+    live0 = rt_live();
+    e1 = verify_bucket_cap(262144, 4, 8, 40);
+    if e1 != 0 { e1 } else {
+        e2 = verify_bucket_cap(65536, 16, 20, 45);
+        if e2 != 0 { e2 } else {
+            p1 = rt_alloc(300000);
+            ok1 = check_zero_ends(p1, 300000);
+            _s1 = if p1 != 0 { stamp_obj(p1, 300000, 701) } else { 0 };
+            ok_v1 = check_obj(p1, 300000, 701);
+            _d1 = if p1 != 0 { rt_drop(p1) } else { 0 };
+            p2 = rt_alloc(524256);
+            ok2 = check_zero_ends(p2, 524256);
+            _s2 = if p2 != 0 { stamp_obj(p2, 524256, 702) } else { 0 };
+            ok_v2 = check_obj(p2, 524256, 702);
+            _d2 = if p2 != 0 { rt_drop(p2) } else { 0 };
+            if !ok1 || !ok_v1 || !ok2 || !ok_v2 { 49 } else if rt_live() != live0 { 50 } else { 0 }
+        }
+    }
+}
+
+/// Campaign 5: 12,000 page-pool (`4K..256K`) ring-buffer reuse cycles proving `>90%` hit rate & `0` leaks.
+test_page_pool_12k_churn() -> int {
+    live0 = rt_live();
+    _d0 = rt_buf_drain();
+    h0 = rt_pool_hits();
+    ring = rt_buf_alloc_z(4096);
+    if ring == 0 { 51 } else {
+        st_err = loop i {
+            initial .seed = 9876543;
+            initial .err = 0;
+            while i < POOL_CHURN_N && err == 0;
+            s1 = lcg(seed);
+            s2 = lcg(s1);
+            r = s2 mod 100;
+            cls = if r < 35 { 0 } else if r < 60 { 1 } else if r < 78 { 2 } else if r < 89 { 3 } else if r
+                < 95 { 4 } else if r < 98 { 5 } else { 6 };
+            sz = shl(4096, cls);
+            sa = ring_slot_addr(ring, bitAnd(s1, 15));
+            (old_p, old_nb, old_tag, old_mode) = (
+                rt_ld64(sa),
+                rt_ld64(sa + 8),
+                rt_ld64(sa + 16),
+                rt_ld64(sa + 24),
+            );
+            ev_ok = if old_p != 0 {
+                ok = check_obj(old_p, old_nb, old_tag);
+                _f = if old_mode == 0 { rt_drop(old_p) } else { rt_buf_free(old_p, old_nb) };
+                ok
+            } else { true };
+            use_rc = bitAnd(i, 1) == 0;
+            nb = if use_rc { sz - 32 } else { sz };
+            p = if use_rc { rt_alloc(nb) } else { rt_buf_alloc_z(sz) };
+            z_ok = check_zero_ends(p, nb);
+            tag = i * 13 + cls + 1;
+            _st = if p != 0 { stamp_obj(p, nb, tag) } else { 0 };
+            _wr = rt_st64(sa, p)
+                + rt_st64(sa + 8, nb)
+                + rt_st64(sa + 16, tag)
+                + rt_st64(sa + 24, if use_rc { 0 } else { 1 });
+            seed' = s2;
+            err' = if !ev_ok { 52 } else if !z_ok { 53 } else { 0 };
+        }.err;
+        dr_err = ring_clear_and_drop(ring, 16, false);
+        _fr = rt_buf_free(ring, 4096);
+        _d1 = rt_buf_drain();
+        if st_err != 0 { st_err } else if dr_err != 0 { 54 } else if rt_pool_hits() - h0 < 10800 {
+            55
+        } else if rt_live() != live0 { 56 } else { 0 }
+    }
+}
+
+/// Campaign 6: 10,000 mixed small-slab (`16..1024 B`) + page-pool (`4K..256K`) wave-burst cycles.
+test_mixed_wave_burst_10k() -> int {
+    (live0, a0, f0) = (rt_live(), rt_tot_allocs(), rt_tot_frees());
+    ring = rt_buf_alloc_z(4096);
+    if ring == 0 { 60 } else {
+        w_err = loop w {
+            initial .seed = 24681357;
+            initial .err = 0;
+            while w < MIXED_WAVES && err == 0;
+            b_res = loop j {
+                initial .sd = seed;
+                initial .be = 0;
+                while j < MIXED_WAVE_SZ && be == 0;
+                s1 = lcg(sd);
+                nb = if bitAnd(j, 7) == 0 { shl(4096, s1 mod 5) - 32 } else { shl(16, s1 mod SMALL_CLASSES) };
+                p = rt_alloc(nb);
+                ok = check_zero_ends(p, nb);
+                tag = w * 100 + j + 1;
+                _st = if p != 0 { stamp_obj(p, nb, tag) } else { 0 };
+                sa = ring_slot_addr(ring, j);
+                _wr = rt_st64(sa, p) + rt_st64(sa + 8, nb) + rt_st64(sa + 16, tag);
+                sd' = s1;
+                be' = if ok { 0 } else { 61 };
+            };
+            order = w mod 3;
+            d_err = loop k {
+                initial .de = 0;
+                while k < MIXED_WAVE_SZ && de == 0;
+                idx = if order == 0 { MIXED_WAVE_SZ - 1 - k } else if order == 1 { k } else {
+                    k * 17 mod MIXED_WAVE_SZ
+                };
+                sa = ring_slot_addr(ring, idx);
+                (p, nb, tag) = (rt_ld64(sa), rt_ld64(sa + 8), rt_ld64(sa + 16));
+                ok = if p != 0 { check_obj(p, nb, tag) } else { false };
+                _dr = if p != 0 { rt_drop(p) } else { 0 };
+                _cl = rt_st64(sa, 0) + rt_st64(sa + 8, 0) + rt_st64(sa + 16, 0);
+                de' = if ok { 0 } else { 62 };
+            }.de;
+            seed' = b_res.sd;
+            err' = if b_res.be != 0 { b_res.be } else { d_err };
+        }.err;
+        _fr = rt_buf_free(ring, 4096);
+        _d1 = rt_buf_drain();
+        tot_n = MIXED_WAVES * MIXED_WAVE_SZ;
+        if w_err != 0 { w_err } else if rt_live() != live0 { 63 } else if rt_tot_allocs() - a0 < tot_n
+            || rt_tot_frees() - f0 < tot_n { 64 } else { 0 }
+    }
+}
+
+local check_native_struct_wave(i: int) -> bool {
+    b16 = Box16(a: i, b: i + 1);
+    b32 = Box32(a: i, b: i + 1, c: i + 2, d: i + 3);
+    b64 = Box64(a: i, b: i + 1, c: i + 2, d: i + 3, e: i + 4, f: i + 5, g: i + 6, h: i + 7);
+    b128 = Box128(
+        a0: i,
+        a1: i + 1,
+        a2: i + 2,
+        a3: i + 3,
+        a4: i + 4,
+        a5: i + 5,
+        a6: i + 6,
+        a7: i + 7,
+        b0: i + 8,
+        b1: i + 9,
+        b2: i + 10,
+        b3: i + 11,
+        b4: i + 12,
+        b5: i + 13,
+        b6: i + 14,
+        b7: i + 15,
+    );
+    b16.b + b32.d + b64.h + b128.b7 == 4 * i + 26
+}
+
+local test_native_containers() -> int {
+    xs0: [int] = [];
+    arr = loop i {
+        initial .xs = xs0;
+        while i < 1024;
+        xs' = xs.push(i * 3 + 1);
+    }.xs;
+    cow = iset(arr, 512, 999999);
+    sh = islice(cow, 256, 768);
+    arr_ok = arr.len == 1024 && gi(arr, 512) == 1537 && gi(cow, 512) == 999999 && sh.len == 512;
+    bs = loop k {
+        initial .b = Bytes(65, 66, 67, 68, 69, 70, 71, 72);
+        while k < 11;
+        b' = b ++ b;
+    }.b;
+    bs_ok = bs.len == 16384
+        && (bs[0] else #outOfBounds -> -1) == 65
+        && (bs[16383] else #outOfBounds -> -1) == 72;
+    st = loop k {
+        initial .s = "zed_slab";
+        while k < 10;
+        s' = s ++ s;
+    }.s;
+    st_ok = st.byte_len == 8192 && (st.byte_at(0) else #outOfBounds -> -1) == 122;
+    m0: Map(int, int) = Map();
+    mp = loop i {
+        initial .m = m0;
+        while i < 400;
+        m' = m.set(i, i * 11 + 5);
+    }.m;
+    mp2 = loop i {
+        initial .m = mp;
+        while i < 200;
+        m' = m.remove(i * 2);
+    }.m;
+    mp_ok = mp2.len == 200
+        && (mp2.get(399) else #notFound -> -1) == 4394
+        && (mp2.get(0) else #notFound -> -1) == -1;
+    if !arr_ok { 72 } else if !bs_ok { 73 } else if !st_ok { 74 } else if !mp_ok { 75 } else { 0 }
+}
+
+/// Campaign 7: 5,000+ native Zed small-slab structs + `[int]`/CoW/`Bytes`/`Utf8String`/`Map` pool stress.
+test_native_zed_5k_stress() -> int {
+    live0 = rt_live();
+    s_err = loop i {
+        initial .err = 0;
+        while i < NATIVE_ITERS && err == 0;
+        err' = if check_native_struct_wave(i) { 0 } else { 71 };
+    }.err;
+    c_err = if s_err != 0 { s_err } else { test_native_containers() };
+    _d = rt_buf_drain();
+    if c_err != 0 { c_err } else if rt_live() != live0 { 76 } else { 0 }
+}
+
+/// Runs all 7 pure-RT slab & page-pool reuse stress campaigns (`>57,000` objects, `0` leaks).
+main() -> int {
+    e1 = test_small_slab_all_classes();
+    if e1 != 0 { e1 } else {
+        e2 = test_small_slab_30k_churn();
+        if e2 != 0 { e2 } else {
+            e3 = test_page_pool_all_buckets();
+            if e3 != 0 { e3 } else {
+                e4 = test_page_pool_cap_and_oversize();
+                if e4 != 0 { e4 } else {
+                    e5 = test_page_pool_12k_churn();
+                    if e5 != 0 { e5 } else {
+                        e6 = test_mixed_wave_burst_10k();
+                        if e6 != 0 { e6 } else { test_native_zed_5k_stress() }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,495 @@
+//! Pure-RT (`PortCaps = []`) RFC 6455 WebSocket framing, 4-byte XOR masking, 7/16/64-bit canonical payload
+//! lengths, close status/reason UTF-8 validation, and fragmentation reassembly stress & fuzz RTG suite.
+
+PortCaps = [];
+
+WS_OP = { #cont -> 0, #text -> 1, #binary -> 2, #close -> 8, #ping -> 9, #pong -> 10 };
+
+WS_K = {
+    #hi -> 0x80,
+    #cMax -> 125,
+    #l16 -> 126,
+    #l64 -> 127,
+    #u16 -> 65535,
+    #mkL -> 4,
+    #h16 -> 4,
+    #h64 -> 10,
+};
+
+WS_E1 = { #byte -> 1, #trunc -> 2, #op -> 3, #rsv -> 4, #fctrl -> 5, #cbig -> 6, #mask -> 7, #key -> 8 };
+
+WS_E2 = { #canon -> 9, #msb -> 10, #big -> 11, #code -> 12, #clen -> 13, #utf8 -> 14, #frag -> 15 };
+
+/// Parsed or outbound RFC 6455 WebSocket frame.
+struct WsFrame {
+    fin: bool = true,
+    opcode: int = 1,
+    masked: bool = false,
+    mask_key: [int] = [],
+    payload: [int] = [],
+}
+
+/// Decoding policy enforcing RFC 6455 §5.1 masking and payload limits.
+struct WsPolicy { req_mask: bool = false, no_mask: bool = false, max_pay: int = 262144 }
+
+/// Stateful RFC 6455 §5.4 fragmentation reassembler supporting interleaved control frames.
+struct WsReasm { active: bool = false, opcode: int = 0, buf: [int] = [], max_msg: int = 262144 }
+
+/// Tagged result types for wire encoding, header/frame decoding, close payloads, and reassembly.
+type BytesRes = #bOk([int]) | #bErr(int);
+
+type LenRes = #lOk(int, int) | #lErr(int);
+
+type HdrRes = #hOk(WsFrame, int, int, int) | #hErr(int);
+
+type DecRes = #dOk(WsFrame, int) | #dErr(int);
+
+type CloseRes = #cOk(bool, int, [int]) | #cErr(int);
+
+type WsStep = #pend(WsReasm) | #msg(WsReasm, int, [int]) | #ctrl(WsReasm, WsFrame) | #err(int);
+
+local at_b(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> @sentinel 0;
+
+local valid_octs(xs: [int], lo: int, hi: int) -> bool = loop {
+    initial i = lo;
+    initial .ok = true;
+    while i < hi && ok;
+    b = at_b(xs, i);
+    (ok', i') = (b >= 0 && b <= 255, i + 1);
+}.ok;
+
+local is_ctrl(op: int) -> bool = op >= WS_OP[#close] && op <= WS_OP[#pong];
+
+local is_data(op: int) -> bool = op == WS_OP[#text] || op == WS_OP[#binary];
+
+local is_op(op: int) -> bool = op == WS_OP[#cont] || is_data(op) || is_ctrl(op);
+
+local is_herr(r: HdrRes, code: int) -> bool = match r { #hErr(e) -> e == code, _ -> false };
+
+local is_derr(r: DecRes, code: int) -> bool = match r { #dErr(e) -> e == code, _ -> false };
+
+local is_cerr(r: CloseRes, code: int) -> bool = match r { #cErr(e) -> e == code, _ -> false };
+
+local is_serr(r: WsStep, code: int) -> bool = match r { #err(e) -> e == code, _ -> false };
+
+/// Validates RFC 6455 §7.4.1 / §7.4.2 wire Close status code.
+local ws_valid_close_code(c: int) -> bool = c >= 1000 && c <= 1003
+    || c >= 1007 && c <= 1011
+    || c >= 3000 && c <= 4999;
+
+/// Validates RFC 3629 UTF-8 (rejects overlongs, UTF-16 surrogates, > U+10FFFF, truncated sequences).
+local ws_valid_utf8(bytes: [int]) -> bool {
+    n = bytes.len;
+    loop {
+        initial i = 0;
+        initial .ok = true;
+        while i < n && ok;
+        (b0, b1, b2, b3) = (at_b(bytes, i), at_b(bytes, i + 1), at_b(bytes, i + 2), at_b(bytes, i + 3));
+        (c1, c2, c3) = (b1 >= 0x80 && b1 <= 0xBF, b2 >= 0x80 && b2 <= 0xBF, b3 >= 0x80 && b3 <= 0xBF);
+        (step, good) = if b0 < 0 || b0 > 255 then (1, false) else if b0 <= 0x7F then (1, true) else if b0
+            >= 0xC2
+            && b0 <= 0xDF then (2, i + 1 < n && c1) else if b0 == 0xE0 then (
+            3,
+            i + 2 < n && b1 >= 0xA0 && b1 <= 0xBF && c2,
+        ) else if b0 >= 0xE1 && b0 <= 0xEC || b0 >= 0xEE && b0 <= 0xEF then (
+            3,
+            i + 2 < n && c1 && c2,
+        ) else if b0 == 0xED then (3, i + 2 < n && b1 >= 0x80 && b1 <= 0x9F && c2) else if b0 == 0xF0 then (
+            4,
+            i + 3 < n && b1 >= 0x90 && b1 <= 0xBF && c2 && c3,
+        ) else if b0 >= 0xF1 && b0 <= 0xF3 then (4, i + 3 < n && c1 && c2 && c3) else if b0 == 0xF4 then (
+            4,
+            i + 3 < n && b1 >= 0x80 && b1 <= 0x8F && c2 && c3,
+        ) else (1, false);
+        (ok', i') = (good, i + step);
+    }.ok
+}
+
+/// Applies RFC 6455 §5.3 4-byte XOR masking/unmasking to [data] using [mk].
+local ws_xor_mask(data: [int], mk: [int]) -> BytesRes = if mk.len != WS_K[#mkL] then #bErr(
+    WS_E1[#key],
+) else if !valid_octs(mk, 0, mk.len) || !valid_octs(data, 0, data.len) then #bErr(WS_E1[#byte]) else #bOk(
+    for i in 0..<data.len { bitXor(at_b(data, i), at_b(mk, bitAnd(i, 3))) },
+);
+
+/// Decodes RFC 6455 §5.5.1 Close frame [pl] into `(has_code, code, reason)`.
+local ws_decode_close(pl: [int]) -> CloseRes {
+    n = pl.len;
+    if !valid_octs(pl, 0, n) { #cErr(WS_E1[#byte]) } else if n == 0 { #cOk(false, 1005, []) } else if n
+        > WS_K[#cMax] { #cErr(WS_E1[#cbig]) } else if n == 1 { #cErr(WS_E2[#clen]) } else {
+        (code, reason) = (bitOr(shl(at_b(pl, 0), 8), at_b(pl, 1)), pl.slice(2, n));
+        if !ws_valid_close_code(code) then #cErr(WS_E2[#code]) else if !ws_valid_utf8(reason) then #cErr(
+            WS_E2[#utf8],
+        ) else #cOk(true, code, reason)
+    }
+}
+
+/// Encodes a validated RFC 6455 §5.5.1 Close frame payload.
+local ws_encode_close(code: int, reason: [int]) -> BytesRes = if !ws_valid_close_code(code) then #bErr(
+    WS_E2[#code],
+) else if !valid_octs(reason, 0, reason.len) then #bErr(WS_E1[#byte]) else if reason.len
+    > WS_K[#cMax] - 2 then #bErr(WS_E1[#cbig]) else if !ws_valid_utf8(reason) then #bErr(
+    WS_E2[#utf8],
+) else #bOk([bitAnd(shr(code, 8), 0xFF), bitAnd(code, 0xFF)].concat(reason));
+
+/// Encodes a validated RFC 6455 WebSocket frame to canonical 7/16/64-bit wire octets.
+local ws_encode_frame(f: WsFrame) -> BytesRes {
+    n = f.payload.len;
+    if !is_op(f.opcode) { #bErr(WS_E1[#op]) } else if is_ctrl(f.opcode) && !f.fin {
+        #bErr(WS_E1[#fctrl])
+    } else if is_ctrl(f.opcode) && n > WS_K[#cMax] { #bErr(WS_E1[#cbig]) } else if f.masked
+        && (f.mask_key.len != WS_K[#mkL] || !valid_octs(f.mask_key, 0, f.mask_key.len)) {
+        #bErr(WS_E1[#key])
+    } else if !valid_octs(f.payload, 0, n) { #bErr(WS_E1[#byte]) } else {
+        b0 = bitOr(if f.fin then WS_K[#hi] else 0, f.opcode);
+        mb = if f.masked then WS_K[#hi] else 0;
+        ext = if n <= WS_K[#cMax] then [b0, bitOr(mb, n)] else if n <= WS_K[#u16] then [
+            b0,
+            bitOr(mb, WS_K[#l16]),
+            bitAnd(shr(n, 8), 0xFF),
+            bitAnd(n, 0xFF),
+        ] else loop {
+            initial i = 7;
+            initial .h = [b0, bitOr(mb, WS_K[#l64])];
+            while i >= 0;
+            (h', i') = (h.push(bitAnd(shr(n, i * 8), 0xFF)), i - 1);
+        }.h;
+        hdr = if f.masked then ext.concat(f.mask_key) else ext;
+        if !f.masked then #bOk(hdr.concat(f.payload)) else match ws_xor_mask(f.payload, f.mask_key) {
+            #bErr(e) -> #bErr(e),
+            #bOk(mp) -> #bOk(hdr.concat(mp)),
+        }
+    }
+}
+
+/// Decodes extended 16-bit or 64-bit payload length with canonicality & MSB=0 enforcement.
+local ws_decode_ext_len(w: [int], off: int, l7: int) -> LenRes {
+    n = w.len;
+    if l7 <= WS_K[#cMax] { #lOk(l7, off + 2) } else if l7 == WS_K[#l16] {
+        if off + WS_K[#h16] > n { #lErr(WS_E1[#trunc]) } else {
+            v = bitOr(shl(at_b(w, off + 2), 8), at_b(w, off + 3));
+            if v <= WS_K[#cMax] then #lErr(WS_E2[#canon]) else #lOk(v, off + WS_K[#h16])
+        }
+    } else if off + WS_K[#h64] > n { #lErr(WS_E1[#trunc]) } else if bitAnd(at_b(w, off + 2), WS_K[#hi]) != 0 {
+        #lErr(WS_E2[#msb])
+    } else {
+        v = loop i {
+            initial .acc = 0;
+            while i < 8;
+            acc' = bitOr(shl(acc, 8), at_b(w, off + 2 + i));
+        }.acc;
+        if v <= WS_K[#u16] then #lErr(WS_E2[#canon]) else #lOk(v, off + WS_K[#h64])
+    }
+}
+
+/// Decodes and validates an RFC 6455 frame header starting at [off].
+local ws_decode_header(w: [int], off: int, pol: WsPolicy) -> HdrRes {
+    n = w.len;
+    if off < 0 || off + 2 > n { #hErr(WS_E1[#trunc]) } else {
+        (b0, b1) = (at_b(w, off), at_b(w, off + 1));
+        (fin, rsv, op) = (bitAnd(b0, WS_K[#hi]) != 0, shr(bitAnd(b0, 0x70), 4), bitAnd(b0, 0x0F));
+        (masked, l7) = (bitAnd(b1, WS_K[#hi]) != 0, bitAnd(b1, 0x7F));
+        if !is_op(op) then #hErr(WS_E1[#op]) else if rsv != 0 then #hErr(WS_E1[#rsv]) else if is_ctrl(op)
+            && !fin then #hErr(WS_E1[#fctrl]) else if pol.req_mask && !masked
+            || pol.no_mask && masked then #hErr(WS_E1[#mask]) else match ws_decode_ext_len(w, off, l7) {
+            #lErr(e) -> #hErr(e),
+            #lOk(pl, p0) -> if is_ctrl(op) && pl > WS_K[#cMax] { #hErr(WS_E1[#cbig]) } else if pl
+                > pol.max_pay { #hErr(WS_E2[#big]) } else {
+                me = if masked then p0 + WS_K[#mkL] else p0;
+                if me > n then #hErr(WS_E1[#trunc]) else #hOk(
+                    WsFrame(fin:, opcode: op, masked:, mask_key: if masked then w.slice(p0, me) else []),
+                    me,
+                    pl,
+                    me + pl,
+                )
+            },
+        }
+    }
+}
+
+/// Decodes one complete RFC 6455 frame at [off], unmasking if masked and checking Close payload.
+local ws_decode_frame(w: [int], off: int, pol: WsPolicy) -> DecRes = if !valid_octs(w, off, w.len) then #dErr(
+    WS_E1[#byte],
+) else match ws_decode_header(w, off, pol) {
+    #hErr(e) -> #dErr(e),
+    #hOk(hf, po, _, nxt) -> if nxt > w.len { #dErr(WS_E1[#trunc]) } else {
+        raw = w.slice(po, nxt);
+        match if hf.masked then ws_xor_mask(raw, hf.mask_key) else #bOk(raw) {
+            #bErr(e) -> #dErr(e),
+            #bOk(pl) -> {
+                ck = if hf.opcode == WS_OP[#close] then match ws_decode_close(pl) {
+                    #cErr(e) -> e,
+                    #cOk(_, _, _) -> 0,
+                } else 0;
+                if ck != 0 then #dErr(ck) else #dOk(
+                    WsFrame(
+                        fin: hf.fin,
+                        opcode: hf.opcode,
+                        masked: hf.masked,
+                        mask_key: hf.mask_key,
+                        payload: pl,
+                    ),
+                    nxt,
+                )
+            },
+        }
+    },
+};
+
+/// Feeds one decoded [WsFrame] into [st], handling fragmented data & interleaved control frames.
+local ws_reasm_step(st: WsReasm, f: WsFrame) -> WsStep {
+    if is_ctrl(f.opcode) {
+        if !f.fin then #err(WS_E1[#fctrl]) else if f.payload.len > WS_K[#cMax] then #err(
+            WS_E1[#cbig],
+        ) else #ctrl(st, f)
+    } else if f.opcode == WS_OP[#cont] {
+        if !st.active { #err(WS_E2[#frag]) } else if st.buf.len + f.payload.len > st.max_msg {
+            #err(WS_E2[#big])
+        } else {
+            m = st.buf.concat(f.payload);
+            if !f.fin then #pend(
+                WsReasm(active: true, opcode: st.opcode, buf: m, max_msg: st.max_msg),
+            ) else if st.opcode == WS_OP[#text] && !ws_valid_utf8(m) then #err(WS_E2[#utf8]) else #msg(
+                WsReasm(max_msg: st.max_msg),
+                st.opcode,
+                m,
+            )
+        }
+    } else if is_data(f.opcode) {
+        if st.active then #err(WS_E2[#frag]) else if f.payload.len > st.max_msg then #err(
+            WS_E2[#big],
+        ) else if !f.fin then #pend(
+            WsReasm(active: true, opcode: f.opcode, buf: f.payload, max_msg: st.max_msg),
+        ) else if f.opcode == WS_OP[#text] && !ws_valid_utf8(f.payload) then #err(WS_E2[#utf8]) else #msg(
+            st,
+            f.opcode,
+            f.payload,
+        )
+    } else { #err(WS_E1[#op]) }
+}
+
+local gen_bytes(n: int, s0: int) -> [int] = loop i {
+    initial s = s0;
+    initial .out: [int] = [];
+    while i < n;
+    ns = ((s * 1103515245 + 12345) mod 2147483647 + 2147483647) mod 2147483647;
+    (out', s') = (out.push(bitAnd(shr(ns, 16), 0xFF)), ns);
+}.out;
+
+/// T01: RFC 6455 §5.7 wire vectors, 4-byte XOR masking involution, and server/client mask policies.
+local t01_vectors_and_mask() -> int {
+    (hello, key) = ([0x48, 0x65, 0x6C, 0x6C, 0x6F], [0x37, 0xFA, 0x21, 0x3D]);
+    exp_m = [0x81, 0x85, 0x37, 0xFA, 0x21, 0x3D, 0x7F, 0x9F, 0x4D, 0x51, 0x58];
+    f_m = WsFrame(opcode: WS_OP[#text], masked: true, mask_key: key, payload: hello);
+    enc_ok = match ws_encode_frame(f_m) { #bOk(w) -> w == exp_m, _ -> false };
+    (spol, cpol) = (WsPolicy(req_mask: true), WsPolicy(no_mask: true));
+    dec_ok = match ws_decode_frame(exp_m, 0, spol) {
+        #dOk(fr, nxt) -> fr.fin
+            && fr.opcode == WS_OP[#text]
+            && fr.masked
+            && fr.payload == hello
+            && nxt == exp_m.len,
+        _ -> false,
+    };
+    pc = is_derr(ws_decode_frame(exp_m, 0, cpol), WS_E1[#mask]);
+    ps = is_derr(ws_decode_frame([0x81, 0x05, 0x48, 0x65, 0x6C, 0x6C, 0x6F], 0, spol), WS_E1[#mask]);
+    inv = loop k {
+        initial .ok = true;
+        while k < 16 && ok;
+        (p, mk) = (gen_bytes(k * 19 + 3, 101 + k * 31), gen_bytes(4, 909 + k * 17));
+        ok' = match ws_xor_mask(p, mk) {
+            #bOk(m) -> match ws_xor_mask(m, mk) { #bOk(u) -> u == p, _ -> false },
+            _ -> false,
+        };
+    }.ok;
+    if enc_ok && dec_ok && pc && ps && inv then 0 else 11
+}
+
+/// T02: 7-bit, 16-bit (`126..=65535`), and 64-bit (`>= 65536`) canonical lengths + non-canonical/MSB
+/// rejections.
+local t02_lengths_16_and_64() -> int {
+    (pol, lens) = (WsPolicy(), [0, 1, 125, 126, 127, 256, 4096, 65535, 65536, 65537]);
+    rt = loop i {
+        initial .ok = true;
+        while i < lens.len && ok;
+        n = at_b(lens, i);
+        (pl, masked) = (gen_bytes(n, 500 + i * 73), bitAnd(i, 1) == 1);
+        f = WsFrame(
+            opcode: WS_OP[#binary],
+            masked:,
+            mask_key: if masked then [0x12, 0x34, 0x56, 0x78] else [],
+            payload: pl,
+        );
+        eh = (if n <= 125 then 2 else if n <= 65535 then 4 else 10) + (if masked then 4 else 0);
+        ok' = match ws_encode_frame(f) {
+            #bOk(w) -> w.len == eh + n
+                && match ws_decode_frame(w, 0, pol) {
+                    #dOk(fr, nxt) -> nxt == w.len && fr.payload == pl && fr.masked == masked,
+                    _ -> false,
+                },
+            _ -> false,
+        };
+    }.ok;
+    n16 = is_herr(ws_decode_header([0x82, 126, 0, 125], 0, pol), WS_E2[#canon]);
+    n64 = is_herr(ws_decode_header([0x82, 127, 0, 0, 0, 0, 0, 0, 0xFF, 0xFF], 0, pol), WS_E2[#canon]);
+    msb = is_herr(ws_decode_header([0x82, 127, 0x80, 0, 0, 0, 0, 1, 0, 0], 0, pol), WS_E2[#msb]);
+    h64 = match ws_decode_header([0x82, 127, 0, 0, 0, 1, 0, 0, 0, 0], 0, WsPolicy(max_pay: 5000000000)) {
+        #hOk(_, po, pl, nxt) -> pl == 4294967296 && po == 10 && nxt == 4294967306,
+        _ -> false,
+    };
+    if rt && n16 && n64 && msb && h64 then 0 else 21
+}
+
+/// T03: Fragmented Text/Binary messages, split multi-byte UTF-8, interleaved control frames, & protocol
+/// errors.
+local t03_frag_and_ctrl() -> int {
+    frags = [
+        WsFrame(fin: false, opcode: WS_OP[#text], payload: [0x48, 0x69, 0xE2]),
+        WsFrame(opcode: WS_OP[#ping], payload: [0x70, 0x31]),
+        WsFrame(fin: false, opcode: WS_OP[#cont], payload: [0x82]),
+        WsFrame(fin: false, opcode: WS_OP[#cont], payload: []),
+        WsFrame(opcode: WS_OP[#pong], payload: [0x70, 0x32]),
+        WsFrame(fin: false, opcode: WS_OP[#cont], payload: [0xAC, 0xF0, 0x9F]),
+        WsFrame(opcode: WS_OP[#cont], payload: [0x98, 0x80]),
+    ];
+    exp_m = [0x48, 0x69, 0xE2, 0x82, 0xAC, 0xF0, 0x9F, 0x98, 0x80];
+    run = loop i {
+        initial st = WsReasm();
+        initial .ctrls = 0;
+        initial .msgs = 0;
+        initial .ok = true;
+        while i < frags.len && ok;
+        f = frags[i] else #outOfBounds -> @sentinel WsFrame();
+        (st', ctrls', msgs', ok') = match ws_reasm_step(st, f) {
+            #pend(ns) -> (ns, ctrls, msgs, ok),
+            #ctrl(ns, cf) -> (ns, ctrls + 1, msgs, cf.payload.len == 2),
+            #msg(ns, op, pl) -> (ns, ctrls, msgs + 1, op == WS_OP[#text] && pl == exp_m),
+            #err(_) -> (st, ctrls, msgs, false),
+        };
+    };
+    e1 = is_serr(ws_reasm_step(WsReasm(), WsFrame(opcode: WS_OP[#cont])), WS_E2[#frag]);
+    st1 = match ws_reasm_step(WsReasm(), WsFrame(fin: false, opcode: WS_OP[#binary], payload: [1])) {
+        #pend(s) -> s,
+        _ -> WsReasm(),
+    };
+    e2 = is_serr(ws_reasm_step(st1, WsFrame(opcode: WS_OP[#text], payload: [2])), WS_E2[#frag]);
+    e3 = is_serr(ws_reasm_step(st1, WsFrame(fin: false, opcode: WS_OP[#ping], payload: [3])), WS_E1[#fctrl]);
+    e4 = is_serr(
+        ws_reasm_step(WsReasm(), WsFrame(opcode: WS_OP[#text], payload: [0xED, 0xA0, 0x80])),
+        WS_E2[#utf8],
+    );
+    if run.ok && run.ctrls == 2 && run.msgs == 1 && e1 && e2 && e3 && e4 then 0 else 31
+}
+
+/// T04: RFC 6455 §5.5.1 & §7.4 Close status codes, empty/1-byte/123-byte/124-byte reasons, & UTF-8 checks.
+local t04_close_reasons() -> int {
+    emp = match ws_decode_close([]) { #cOk(hc, cd, r) -> !hc && cd == 1005 && r.len == 0, _ -> false };
+    one = is_cerr(ws_decode_close([0x03]), WS_E2[#clen]);
+    good_c = [1000, 1001, 1002, 1003, 1007, 1008, 1009, 1010, 1011, 3000, 3999, 4000, 4999];
+    bad_c = [0, 999, 1004, 1005, 1006, 1012, 1015, 1016, 2000, 2999, 5000, 65535];
+    rsn = [0x62, 0x79, 0x65, 0x20, 0xE2, 0x82, 0xAC, 0xF0, 0x9F, 0x91, 0x8B];
+    g_ok = loop i {
+        initial .ok = true;
+        while i < good_c.len && ok;
+        cd = at_b(good_c, i);
+        ok' = match ws_encode_close(cd, rsn) {
+            #bOk(pl) -> match ws_decode_close(pl) {
+                #cOk(hc, c2, r2) -> hc && c2 == cd && r2 == rsn,
+                _ -> false,
+            },
+            _ -> false,
+        };
+    }.ok;
+    b_ok = loop i {
+        initial .ok = true;
+        while i < bad_c.len && ok;
+        cd = at_b(bad_c, i);
+        ok' = is_cerr(
+            ws_decode_close([bitAnd(shr(cd, 8), 0xFF), bitAnd(cd, 0xFF), 0x6F, 0x6B]),
+            WS_E2[#code],
+        );
+    }.ok;
+    m123 = for i in 0..<123 { 0x61 + i mod 26 };
+    m_ok = match ws_encode_close(1000, m123) {
+        #bOk(pl) -> pl.len == 125 && match ws_decode_close(pl) { #cOk(_, _, r2) -> r2 == m123, _ -> false },
+        _ -> false,
+    };
+    ov = match ws_encode_close(1000, m123.push(0x7A)) { #bErr(e) -> e == WS_E1[#cbig], _ -> false };
+    bu8 = is_cerr(ws_decode_close([0x03, 0xE8, 0xC0, 0xAF]), WS_E2[#utf8]);
+    if emp && one && g_ok && b_ok && m_ok && ov && bu8 then 0 else 41
+}
+
+/// Runs one fuzzed multi-fragment masked wire-stream round with interleaved ping & close frames.
+local fuzz_round(rd: int, pol: WsPolicy) -> bool {
+    (p1, p2) = (gen_bytes(37 + rd * 13, 1000 + rd * 41), gen_bytes(180 + rd * 29, 2000 + rd * 53));
+    p3 = gen_bytes(64 + rd * 7, 3000 + rd * 67);
+    (mk1, mk2, mk3) = (
+        gen_bytes(4, 4000 + rd * 11),
+        gen_bytes(4, 5000 + rd * 19),
+        gen_bytes(4, 6000 + rd * 23),
+    );
+    cpl = match ws_encode_close(1000 + rd mod 4, [0x64, 0x6F, 0x6E, 0x65]) { #bOk(xs) -> xs, _ -> [] };
+    seq = [
+        WsFrame(fin: false, opcode: WS_OP[#binary], masked: true, mask_key: mk1, payload: p1),
+        WsFrame(opcode: WS_OP[#ping], masked: true, mask_key: mk2, payload: [rd]),
+        WsFrame(fin: false, opcode: WS_OP[#cont], masked: true, mask_key: mk2, payload: p2),
+        WsFrame(opcode: WS_OP[#cont], masked: true, mask_key: mk3, payload: p3),
+        WsFrame(opcode: WS_OP[#close], masked: true, mask_key: mk1, payload: cpl),
+    ];
+    wire = loop i {
+        initial .buf: [int] = [];
+        while i < seq.len;
+        f = seq[i] else #outOfBounds -> @sentinel WsFrame();
+        buf' = buf.concat(match ws_encode_frame(f) { #bOk(w) -> w, _ -> [] });
+    }.buf;
+    dec = loop {
+        initial off = 0;
+        initial st = WsReasm();
+        initial .msgs = 0;
+        initial .ctrls = 0;
+        initial .matched = false;
+        initial .good = true;
+        while off < wire.len && good;
+        (off', st', msgs', ctrls', matched', good') = match ws_decode_frame(wire, off, pol) {
+            #dErr(_) -> (off, st, msgs, ctrls, matched, false),
+            #dOk(fr, nxt) -> match ws_reasm_step(st, fr) {
+                #pend(ns) -> (nxt, ns, msgs, ctrls, matched, good),
+                #ctrl(ns, _) -> (nxt, ns, msgs, ctrls + 1, matched, good),
+                #msg(ns, _, pl) -> (nxt, ns, msgs + 1, ctrls, pl == p1.concat(p2).concat(p3), good),
+                #err(_) -> (nxt, st, msgs, ctrls, matched, false),
+            },
+        };
+    };
+    dec.good && dec.msgs == 1 && dec.ctrls == 2 && dec.matched
+}
+
+/// T05: Multi-round fuzzed wire stream + Perceus CoW isolation on shared [WsReasm] (0 leaks).
+local t05_fuzz_and_cow() -> int {
+    pol = WsPolicy(req_mask: true);
+    st0 = match ws_reasm_step(WsReasm(), WsFrame(fin: false, opcode: WS_OP[#binary], payload: [1, 2])) {
+        #pend(s) -> s,
+        _ -> WsReasm(),
+    };
+    st_sh = st0;
+    ca = match ws_reasm_step(st0, WsFrame(opcode: WS_OP[#cont], payload: [3, 4])) {
+        #msg(_, _, p) -> p == [1, 2, 3, 4],
+        _ -> false,
+    };
+    cb = match ws_reasm_step(st_sh, WsFrame(opcode: WS_OP[#cont], payload: [9, 8, 7])) {
+        #msg(_, _, p) -> p == [1, 2, 9, 8, 7],
+        _ -> false,
+    };
+    fz = loop rd {
+        initial .ok = true;
+        while rd < 12 && ok;
+        ok' = fuzz_round(rd, pol);
+    }.ok;
+    if ca && cb && fz then 0 else 51
+}
+
+/// Entrypoint running all 5 RFC 6455 WebSocket framing, masking, close-reason & fragmentation RTG tests.
+main() -> int {
+    (r1, r2) = (t01_vectors_and_mask(), t02_lengths_16_and_64());
+    (r3, r4, r5) = (t03_frag_and_ctrl(), t04_close_reasons(), t05_fuzz_and_cow());
+    if r1 != 0 then r1 else if r2 != 0 then r2 else if r3 != 0 then r3 else if r4 != 0 then r4 else r5
+}
