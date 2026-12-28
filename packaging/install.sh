@@ -44,7 +44,11 @@ assert_no_forbidden_bin_lib() {
   _label="$1"
   _raw_path="$2"
   _norm_path="$(normalize_path_lexical "$_raw_path")"
-  case "$_norm_path" in
+  _lower_path="$(printf '%s' "$_norm_path" | tr '[:upper:]' '[:lower:]')"
+  case "$_lower_path" in
+    ..|../*|*/..|*/../*)
+      die "refusing path traversal in ${_label}: ${_raw_path}"
+      ;;
     bin/lib|bin/lib/*|*/bin/lib|*/bin/lib/*|bin/lib64|bin/lib64/*|*/bin/lib64|*/bin/lib64/*)
       die "refusing forbidden bin/lib ${_label}: ${_raw_path}"
       ;;
@@ -204,10 +208,11 @@ main() {
   SRC_PURE_START_OBJ="${SRC_ROOT}/lib/zed/rt/zed_start.o"
   SRC_BACKENDS_DIR="${SRC_ROOT}/lib/zed/backends"
 
-  if [ -e "${SRC_BIN_DIR}/lib" ] || [ -L "${SRC_BIN_DIR}/lib" ] \
-    || [ -e "${SRC_BIN_DIR}/lib64" ] || [ -L "${SRC_BIN_DIR}/lib64" ]; then
-    die "forbidden bin/lib directory present in archive: ${SRC_BIN_DIR}/lib"
-  fi
+  for _bad_sub in lib lib64 Lib Lib64 LIB LIB64; do
+    if [ -e "${SRC_BIN_DIR}/${_bad_sub}" ] || [ -L "${SRC_BIN_DIR}/${_bad_sub}" ]; then
+      die "forbidden bin/lib directory present in archive: ${SRC_BIN_DIR}/${_bad_sub}"
+    fi
+  done
 
   for bin in zedc zedi zedsh; do
     SRC="${SRC_BIN_DIR}/${bin}"
@@ -250,9 +255,15 @@ main() {
   # Normalize INSTALL_DIR (repeated slashes, /./ segments, trailing slashes) so ~/.local/bin/
   # and ~/.local/bin/. resolve cleanly to ~/.local/bin and PREFIX_DIR to ~/.local (NEVER bin/lib).
   NORM_INSTALL_DIR="$(normalize_path_lexical "$INSTALL_DIR")"
+  case "$NORM_INSTALL_DIR" in
+    ..|../*|*/..|*/../*)
+      die "refusing path traversal in install directory: ${INSTALL_DIR}"
+      ;;
+  esac
 
   case "$(basename "$NORM_INSTALL_DIR")" in
     bin) PREFIX_DIR="$(dirname "$NORM_INSTALL_DIR")" ;;
+    [Bb][Ii][Nn]) PREFIX_DIR="$(dirname "$NORM_INSTALL_DIR")" ;;
     *)   PREFIX_DIR="$NORM_INSTALL_DIR" ;;
   esac
   case "$PREFIX_DIR" in

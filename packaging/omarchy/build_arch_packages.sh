@@ -164,8 +164,8 @@ build_pkg() {
     [ -f "${src}/bin/${bin}" ] && [ ! -L "${src}/bin/${bin}" ] && [ -s "${src}/bin/${bin}" ] \
       || die "missing standalone ${bin} binary for ${arch}: ${src}/bin/${bin}"
   done
-  [ ! -e "${src}/bin/lib" ] || die "forbidden bin/lib directory present in ${src}/bin/lib"
-  [ ! -e "${src}/bin/lib64" ] || die "forbidden bin/lib64 directory present in ${src}/bin/lib64"
+  [ ! -e "${src}/bin/lib" ] && [ ! -L "${src}/bin/lib" ] || die "forbidden bin/lib directory present in ${src}/bin/lib"
+  [ ! -e "${src}/bin/lib64" ] && [ ! -L "${src}/bin/lib64" ] || die "forbidden bin/lib64 directory present in ${src}/bin/lib64"
 
   rm -rf "$pkgroot"
   mkdir -p "${pkgroot}/usr/bin" "${pkgroot}/usr/share/licenses/zedpl-bin"
@@ -220,8 +220,8 @@ build_pkg() {
         || die "missing canonical backend dynlib for ${arch}: ${src}/lib/zed/backends/${stem}.so"
     done
   fi
-  [ ! -e "${pkgroot}/usr/bin/lib" ] || die "forbidden usr/bin/lib created in pkgroot for ${arch}"
-  [ ! -e "${pkgroot}/usr/bin/lib64" ] || die "forbidden usr/bin/lib64 created in pkgroot for ${arch}"
+  [ ! -e "${pkgroot}/usr/bin/lib" ] && [ ! -L "${pkgroot}/usr/bin/lib" ] || die "forbidden usr/bin/lib created in pkgroot for ${arch}"
+  [ ! -e "${pkgroot}/usr/bin/lib64" ] && [ ! -L "${pkgroot}/usr/bin/lib64" ] || die "forbidden usr/bin/lib64 created in pkgroot for ${arch}"
   install -m644 "$LICENSE_PATH" "${pkgroot}/usr/share/licenses/zedpl-bin/LICENSE"
 
   local sz

@@ -71,10 +71,19 @@ function assertStandaloneRegularFile(filePath, label) {
   }
 }
 
+function pathEntryExists(filePath) {
+  try {
+    fs.lstatSync(filePath);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
 for (const p of PLATFORMS) {
   for (const badSub of ["lib", "lib64"]) {
     const srcBinLib = path.join(binariesRoot, p.dir, "bin", badSub);
-    if (fs.existsSync(srcBinLib)) {
+    if (pathEntryExists(srcBinLib)) {
       console.error(`build_npm_packages: ERROR: forbidden bin/${badSub} directory present for ${p.pkg}: ${srcBinLib}`);
       process.exit(1);
     }
@@ -192,7 +201,7 @@ for (const p of PLATFORMS) {
     }
   }
   for (const badSub of ["lib", "lib64"]) {
-    if (fs.existsSync(path.join(pkgDir, "bin", badSub))) {
+    if (pathEntryExists(path.join(pkgDir, "bin", badSub))) {
       console.error(`build_npm_packages: ERROR: forbidden bin/${badSub} created in ${pkgDir}`);
       process.exit(1);
     }

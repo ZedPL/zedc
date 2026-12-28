@@ -150,6 +150,9 @@ try {
   # Normalize slashes/dot segments (e.g. \bin\., \bin///) and strip leaf '\bin' so backend
   # dynlibs land in <prefix>\lib\zed\backends\ and NEVER in <prefix>\bin\lib\...
   $TrimmedInstallDir = Normalize-PathEntry $InstallDir
+  if ($TrimmedInstallDir -match '(^|\\)\.\.(\\|$)') {
+    throw "Refusing path traversal in install directory: $InstallDir"
+  }
   $InstallDir = $TrimmedInstallDir
   $InstallLeaf = Split-Path -Path $TrimmedInstallDir -Leaf
   if ([string]::Equals($InstallLeaf, "bin", [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -170,10 +173,16 @@ try {
   }
 
   $CheckRtPureDir = Normalize-PathEntry $RtPureDir
+  if ($CheckRtPureDir -match '(^|\\)\.\.(\\|$)') {
+    throw "Refusing path traversal in pure-Zed runtime directory: $RtPureDir"
+  }
   if ($CheckRtPureDir -match '(?i)(^|\\)bin\\lib(64)?(\\|$)') {
     throw "Refusing forbidden bin\lib pure-Zed runtime directory: $RtPureDir"
   }
   $CheckBackendsDir = Normalize-PathEntry $BackendsDir
+  if ($CheckBackendsDir -match '(^|\\)\.\.(\\|$)') {
+    throw "Refusing path traversal in backend directory: $BackendsDir"
+  }
   if ($CheckBackendsDir -match '(?i)(^|\\)bin\\lib(64)?(\\|$)') {
     throw "Refusing forbidden bin\lib backend directory: $BackendsDir"
   }
