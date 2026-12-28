@@ -1,0 +1,496 @@
+//! Pure-Zed Low-ZIR Wave L3 dense tag/enum switch-to-jump-table & binary-search lowering pass
+//! (`PortCaps = []`).
+//!
+//! Recognizes linear parser/checker `cmp(#e/#ne) + br_if` match ladders over `i64` tag/enum scrutinees,
+//! extracts target-agnostic P6 `switch_tag` jump-table plans ([SwitchJumpTablePlan]), and lowers chains into
+//! `#range_guard`, `#bitset`, `#packed_lut`, `#jump_table` (density `>= 50%`, `span <= 256`), or
+//! `#binary_search`. Skips `@cryptosafe` verbatim, preserves `#secret`, `IR_INT_CHECKED`, side effects,
+//! multi-predecessor targets, and duplicate-key safety, and fails closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, fits_i32, gi, si};
+import if_convert.{x64_count_val_uses};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import lower_bigint.{BI_RELOC};
+import x64_switch_jumptbl_helpers.{
+    JTBL_K,
+    JTBL_ND,
+    JtblChain,
+    JtblNode,
+    jtbl_all_same_tgt,
+    jtbl_build_bitmask,
+    jtbl_build_dense_inner,
+    jtbl_build_sparse_tree,
+    jtbl_mk_cmp,
+    jtbl_mk_nd,
+    jtbl_rebuild_ir,
+    jtbl_try_packed_lut,
+};
+
+/// Dispatch strategy tags for [SwitchJumpTablePlan].
+SWITCH_MODE = {
+    #none -> 0,
+    #range_guard -> 1,
+    #bitset -> 2,
+    #packed_lut -> 3,
+    #jump_table -> 4,
+    #binary_search -> 5,
+};
+
+local SW_K = {
+    #min_bitset -> 3,
+    #min_switch -> 4,
+    #max_jtbl_span -> 256,
+    #min_density_pct -> 50,
+    #pct -> 100,
+};
+
+/// Target-agnostic P6 `switch_tag` dispatch plan extracted for a single match ladder.
+struct SwitchJumpTablePlan {
+    head_bb: int,
+    scrutinee: int,
+    min_tag: int,
+    max_tag: int,
+    span: int,
+    case_count: int,
+    density_pct: int,
+    default_bb: int,
+    strategy: int,
+    keys: [int],
+    targets: [int],
+}
+
+/// Telemetry counters returned by [lower_lowzir_switch_jump_table_with_stats].
+struct SwitchJumpTableStats {
+    chains_rewritten: int = 0,
+    jump_tables_planned: int = 0,
+    binary_searches_emitted: int = 0,
+    packed_luts_emitted: int = 0,
+    bitsets_emitted: int = 0,
+    range_guards_emitted: int = 0,
+    cases_lowered: int = 0,
+    blocks_eliminated: int = 0,
+    max_depth_before: int = 0,
+    max_depth_after: int = 0,
+    fns_skipped_cryptosafe: int = 0,
+}
+
+/// Returns a zeroed [SwitchJumpTableStats] record.
+switch_jump_table_stats_zero() -> SwitchJumpTableStats = SwitchJumpTableStats();
+
+local max2(a: int, b: int) -> int = if a >= b then a else b;
+
+/// Combines two [SwitchJumpTableStats] records.
+switch_jump_table_stats_add(
+    a: SwitchJumpTableStats,
+    b: SwitchJumpTableStats,
+) -> SwitchJumpTableStats = SwitchJumpTableStats(
+    chains_rewritten: a.chains_rewritten + b.chains_rewritten,
+    jump_tables_planned: a.jump_tables_planned + b.jump_tables_planned,
+    binary_searches_emitted: a.binary_searches_emitted + b.binary_searches_emitted,
+    packed_luts_emitted: a.packed_luts_emitted + b.packed_luts_emitted,
+    bitsets_emitted: a.bitsets_emitted + b.bitsets_emitted,
+    range_guards_emitted: a.range_guards_emitted + b.range_guards_emitted,
+    cases_lowered: a.cases_lowered + b.cases_lowered,
+    blocks_eliminated: a.blocks_eliminated + b.blocks_eliminated,
+    max_depth_before: max2(a.max_depth_before, b.max_depth_before),
+    max_depth_after: max2(a.max_depth_after, b.max_depth_after),
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+);
+
+local struct EqArm { ok: bool, scrut: int, key: int, ki: int, tb: int, fb: int, drop: int, im: int }
+
+local struct WalkRes { ok: bool, cblks: [int], keys: [int], tgts: [int], hoist: [int], def_b: int, cim: int }
+
+local struct PlanRes { nodes: [JtblNode], dsub: bool, dlo: int, mode: int, tgts: [int], span: int, dens: int }
+
+local mk_pr(ns: [JtblNode], ds: bool, dl: int, md: int, ts: [int], sp: int, dn: int) -> PlanRes = PlanRes(
+    nodes: ns,
+    dsub: ds,
+    dlo: dl,
+    mode: md,
+    tgts: ts,
+    span: sp,
+    dens: dn,
+);
+
+local inc_v(a: [int], i: int, lim: int) -> [int] = if i >= 0 && i < lim then si(a, i, gi(a, i, 0) + 1) else a;
+
+local node_depth(ns: [JtblNode], idx: int, fuel: int) -> int = if fuel <= 0 || idx < 0 || idx >= ns.len {
+    0
+} else {
+    nd = ns[idx] else #outOfBounds -> @sentinel jtbl_mk_cmp(0, CC[#e], false, false, 0, false, 0);
+    1
+        + max2(
+            if nd.tn then node_depth(ns, nd.tt, fuel - 1) else 0,
+            if nd.fn_ then node_depth(ns, nd.ft, fuel - 1) else 0,
+        )
+};
+
+local compute_preds(irf: IrFunc) -> [int] {
+    (nb, n) = (irf.num_blocks, irf.ops.len);
+    loop b {
+        initial .p = if nb > 0 then si(fill_ints(nb, 0), 0, 1) else [];
+        while b < nb;
+        (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+        if bl > 0 && bs >= 0 && bs + bl <= n {
+            (ti, op) = (bs + bl - 1, gi(irf.ops, bs + bl - 1, -1));
+            p' = if op == IR[#jmp] then inc_v(p, gi(irf.a0, ti, -1), nb) else if op == IR[#br_if] then inc_v(
+                inc_v(p, gi(irf.a1, ti, -1), nb),
+                gi(irf.a2, ti, -1),
+                nb,
+            ) else p;
+        };
+    }.p
+}
+
+local match_eq_arm(irf: IrFunc, uses: [int], b: int, pure: bool) -> EqArm {
+    no = EqArm(ok: false, scrut: -1, key: 0, ki: -1, tb: -1, fb: -1, drop: 0, im: 0);
+    (nb, n, bs, bl) = (irf.num_blocks, irf.ops.len, gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+    if bl < 2 || bs < 0 || bs + bl > n { no } else {
+        (ti, ci) = (bs + bl - 1, bs + bl - 2);
+        (tb, fb, cim, cc) = (gi(irf.a1, ti, -1), gi(irf.a2, ti, -1), gi(irf.imm, ci, 1), gi(irf.a2, ci, -1));
+        ok0 = gi(irf.ops, ti, -1) == IR[#br_if]
+            && gi(irf.a0, ti, -1) == ci
+            && tb >= 0
+            && tb < nb
+            && fb >= 0
+            && fb < nb
+            && tb != fb
+            && gi(irf.ops, ci, -1) == IR[#cmp]
+            && (cim == 0 || cim == BI_RELOC[#ir_int_checked])
+            && (cc == CC[#e] || cc == CC[#ne])
+            && gi(irf.secret, ci, 0) == 0
+            && gi(irf.secret, ti, 0) == 0
+            && gi(uses, ci, 0) == 1;
+        if !ok0 { no } else {
+            (u0, u1) = (gi(irf.a0, ci, -1), gi(irf.a1, ci, -1));
+            (c0, c1) = (
+                u0 >= 0 && gi(irf.ops, u0, -1) == IR[#const_i64],
+                u1 >= 0 && gi(irf.ops, u1, -1) == IR[#const_i64],
+            );
+            i_ok = u0 >= 0
+                && u1 >= 0
+                && gi(irf.types, u0, -1) == TY[#i64]
+                && gi(irf.types, u1, -1) == TY[#i64]
+                && gi(irf.secret, u0, 0) == 0
+                && gi(irf.secret, u1, 0) == 0;
+            if !i_ok || c0 == c1 { no } else {
+                (scrut, ki) = if c1 then (u0, u1) else (u1, u0);
+                drop = if ki == ci - 1 && ki >= bs && gi(uses, ki, 0) == 1 then 3 else 2;
+                (etb, efb) = if cc == CC[#e] then (tb, fb) else (fb, tb);
+                pok = !pure
+                    || loop k {
+                        initial .g = true;
+                        while k < bl - 2 && g;
+                        g' = gi(irf.ops, bs + k, -1) == IR[#const_i64] && gi(irf.secret, bs + k, 0) == 0;
+                    }.g;
+                if !pok then no else EqArm(
+                    ok: true,
+                    scrut:,
+                    key: gi(irf.imm, ki, 0),
+                    ki:,
+                    tb: etb,
+                    fb: efb,
+                    drop:,
+                    im: cim,
+                )
+            }
+        }
+    }
+}
+
+local tramp_tgt(irf: IrFunc, preds: [int], b: int) -> int {
+    (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+    ok = b > 0
+        && bl == 1
+        && gi(preds, b, 0) == 1
+        && bs >= 0
+        && bs < irf.ops.len
+        && gi(irf.ops, bs, -1) == IR[#jmp]
+        && gi(irf.a2, bs, 1) == 0
+        && gi(irf.secret, bs, 0) == 0;
+    if ok then gi(irf.a0, bs, -1) else -1
+}
+
+local sort_cases(keys: [int], tgts: [int]) -> ([int], [int]) {
+    st = loop i {
+        initial .ak = keys;
+        initial .at = tgts;
+        while i < keys.len;
+        (kv, tv) = (gi(ak, i, 0), gi(at, i, 0));
+        sh = loop {
+            initial .j = i;
+            initial .k2 = ak;
+            initial .t2 = at;
+            while j > 0 && gi(k2, j - 1, 0) > kv;
+            (k2', t2', j') = (si(k2, j, gi(k2, j - 1, 0)), si(t2, j, gi(t2, j - 1, 0)), j - 1);
+        };
+        (ak', at') = (si(sh.k2, sh.j, kv), si(sh.t2, sh.j, tv));
+    };
+    (st.ak, st.at)
+}
+
+local build_dense_table(sks: [int], sts: [int], k0: int, span: int, def_b: int) -> [int] = loop i {
+    initial .t = fill_ints(span, def_b);
+    while i < sks.len;
+    t' = si(t, gi(sks, i, k0) - k0, gi(sts, i, def_b));
+}.t;
+
+local plan_switch_chain(irf: IrFunc, sks: [int], sts: [int], def_b: int, cim: int) -> PlanRes {
+    (n, k0, kn, lim) = (sks.len, gi(sks, 0, 0), gi(sks, sks.len - 1, 0), JTBL_K[#dense_lim]);
+    in_lim = k0 >= 0 - lim && kn <= lim && fits_i32(k0);
+    span = if in_lim then kn - k0 + 1 else 0;
+    dens = if span > 0 then (n * SW_K[#pct] div span else #divByZero -> @sentinel 0) else 0;
+    same = cim == 0 && in_lim && jtbl_all_same_tgt(sts, 0, n);
+    if same && span == n {
+        tgt = gi(sts, 0, def_b);
+        nd = jtbl_mk_cmp(n, CC[#b], k0 != 0, false, tgt, false, def_b);
+        mk_pr([nd], k0 != 0, k0, SWITCH_MODE[#range_guard], [tgt], span, dens)
+    } else if same && span <= JTBL_K[#max_bit] {
+        (tgt, zsub) = (gi(sts, 0, def_b), k0 >= 0 && kn <= JTBL_K[#max_bit]);
+        (base, hi_b, us) = if zsub then (0, kn, false) else (k0, kn - k0, true);
+        n0 = jtbl_mk_cmp(hi_b, CC[#be], us, true, 1, false, def_b);
+        n1 = jtbl_mk_nd(JTBL_ND[#bitset], jtbl_build_bitmask(sks, base), 0, us, false, tgt, false, def_b);
+        mk_pr([n0, n1], us, base, SWITCH_MODE[#bitset], [tgt], span, dens)
+    } else if n < SW_K[#min_switch] { mk_pr([], false, 0, SWITCH_MODE[#none], [], span, dens) } else {
+        (lok, lns, lsub, llo) = if cim == 0 && in_lim then jtbl_try_packed_lut(irf, sks, sts, def_b) else (
+            false,
+            [],
+            false,
+            0,
+        );
+        if lok {
+            dt = build_dense_table(sks, sts, k0, span, def_b);
+            mk_pr(lns, lsub, llo, SWITCH_MODE[#packed_lut], dt, span, dens)
+        } else if cim == 0
+            && in_lim
+            && span >= SW_K[#min_switch]
+            && span <= SW_K[#max_jtbl_span]
+            && dens >= SW_K[#min_density_pct] {
+            (dt, us) = (build_dense_table(sks, sts, k0, span, def_b), k0 != 0);
+            (tns, _) = jtbl_build_dense_inner(
+                [jtbl_mk_cmp(span, CC[#b], us, true, 1, false, def_b)],
+                dt,
+                0,
+                span,
+                us,
+            );
+            mk_pr(tns, us, k0, SWITCH_MODE[#jump_table], dt, span, dens)
+        } else {
+            (sns, _) = jtbl_build_sparse_tree([], sks, sts, def_b, 0, n, false);
+            mk_pr(sns, false, 0, SWITCH_MODE[#binary_search], sts, span, dens)
+        }
+    }
+}
+
+local walk_chain(irf: IrFunc, uses: [int], preds: [int], clm: [int], b: int, m0: EqArm) -> WalkRes {
+    nb = irf.num_blocks;
+    wk = loop {
+        initial .cblks = [b];
+        initial .keys = [m0.key];
+        initial .tgts = [m0.tb];
+        initial .hoist: [int] = [];
+        initial .cur = m0.fb;
+        initial .cim = m0.im;
+        initial .sb = Map().set(b, 1);
+        initial .sk = Map().set(m0.key, 1);
+        initial .dup = false;
+        initial .go = true;
+        while go
+            && cur >= 0
+            && cur < nb
+            && gi(clm, cur, 0) == 0
+            && !sb.contains(cur)
+            && gi(preds, cur, 0) == 1;
+        tt = tramp_tgt(irf, preds, cur);
+        if tt >= 0 && tt < nb && !sb.contains(tt) && gi(clm, tt, 0) == 0 && gi(preds, tt, 0) == 1 {
+            cblks*.push(cur);
+            sb*.set(cur, 1);
+            cur' = tt;
+        } else {
+            mi = match_eq_arm(irf, uses, cur, true);
+            if !mi.ok || mi.scrut != m0.scrut {
+                go' = false;
+            } else if sk.contains(mi.key) {
+                (dup', go') = (true, false);
+            } else {
+                cblks*.push(cur);
+                keys*.push(mi.key);
+                tgts*.push(mi.tb);
+                (cbs, cbl) = (gi(irf.block_start, cur, 0), gi(irf.block_len, cur, 0));
+                hoist' = loop k {
+                    initial .h = hoist;
+                    while k < cbl - 2;
+                    ix = cbs + k;
+                    if gi(uses, ix, 0) > (if ix == mi.ki then 1 else 0) {
+                        h*.push(ix);
+                    };
+                }.h;
+                sb*.set(cur, 1);
+                sk*.set(mi.key, 1);
+                cim' = if cim != 0 || mi.im != 0 then BI_RELOC[#ir_int_checked] else 0;
+                cur' = mi.fb;
+            };
+        };
+    };
+    WalkRes(
+        ok: !wk.dup && wk.keys.len >= SW_K[#min_bitset],
+        cblks: wk.cblks,
+        keys: wk.keys,
+        tgts: wk.tgts,
+        hoist: wk.hoist,
+        def_b: wk.cur,
+        cim: wk.cim,
+    )
+}
+
+local prune_lut_arms(preds: [int], clm: [int], rem: [int], head: int, def_b: int, sts: [int]) -> (
+    [int],
+    [int],
+) {
+    nb = preds.len;
+    refs = loop i {
+        initial .r = fill_ints(nb, 0);
+        while i < sts.len;
+        r' = inc_v(r, gi(sts, i, -1), nb);
+    }.r;
+    st = loop i {
+        initial .c = clm;
+        initial .rm = rem;
+        while i < sts.len;
+        t = gi(sts, i, -1);
+        if t > 0 && t != head && t != def_b && gi(preds, t, 0) == gi(refs, t, -1) && gi(rm, t, 0) == 0 {
+            (c', rm') = (si(c, t, 1), si(rm, t, 1));
+        };
+    };
+    (st.c, st.rm)
+}
+
+local scan_chains(irf: IrFunc) -> ([JtblChain], [SwitchJumpTablePlan], [int], [int]) {
+    (nb, uses, preds) = (irf.num_blocks, x64_count_val_uses(irf), compute_preds(irf));
+    st = loop b {
+        initial .clm = fill_ints(nb, 0);
+        initial .rem = fill_ints(nb, 0);
+        initial .hmap = fill_ints(nb, -1);
+        initial .chs: [JtblChain] = [];
+        initial .pls: [SwitchJumpTablePlan] = [];
+        while b < nb;
+        if gi(clm, b, 0) == 0 {
+            m0 = match_eq_arm(irf, uses, b, false);
+            if m0.ok {
+                wk = walk_chain(irf, uses, preds, clm, b, m0);
+                if wk.ok {
+                    (sks, sts) = sort_cases(wk.keys, wk.tgts);
+                    pr = plan_switch_chain(irf, sks, sts, wk.def_b, wk.cim);
+                    if pr.mode != SWITCH_MODE[#none] && pr.nodes.len > 0 {
+                        (clm1, rem1) = loop k {
+                            initial .c = clm;
+                            initial .r = rem;
+                            while k < wk.cblks.len;
+                            cb = gi(wk.cblks, k, -1);
+                            (c', r') = (si(c, cb, 1), if k > 0 then si(r, cb, 1) else r);
+                        };
+                        (clm2, rem2) = if pr.mode == SWITCH_MODE[#packed_lut] {
+                            prune_lut_arms(preds, clm1, rem1, b, wk.def_b, sts)
+                        } else { (clm1, rem1) };
+                        ch = JtblChain(
+                            head: b,
+                            scrut: m0.scrut,
+                            drop: m0.drop,
+                            ncases: sks.len,
+                            cmp_imm: wk.cim,
+                            dsub: pr.dsub,
+                            dlo: pr.dlo,
+                            mode: pr.mode,
+                            hoist: wk.hoist,
+                            nodes: pr.nodes,
+                        );
+                        pl = SwitchJumpTablePlan(
+                            head_bb: b,
+                            scrutinee: m0.scrut,
+                            min_tag: gi(sks, 0, 0),
+                            max_tag: gi(sks, sks.len - 1, 0),
+                            span: pr.span,
+                            case_count: sks.len,
+                            density_pct: pr.dens,
+                            default_bb: wk.def_b,
+                            strategy: pr.mode,
+                            keys: sks,
+                            targets: pr.tgts,
+                        );
+                        (clm', rem', hmap') = (clm2, rem2, si(hmap, b, chs.len));
+                        chs*.push(ch);
+                        pls*.push(pl);
+                    };
+                };
+            };
+        };
+    };
+    (st.chs, st.pls, st.hmap, st.rem)
+}
+
+/// Extracts P6 `switch_tag` jump-table and binary-search plans from [irf] without mutating IR.
+plan_lowzir_switch_jump_tables(irf: IrFunc) -> [SwitchJumpTablePlan] = if irf.cryptosafe
+    || irf.ops.len == 0
+    || !(ir_validate(irf) is [int]) then [] else scan_chains(irf)[1];
+
+/// Lowers dense tag/enum switch ladders in [irf], returning `(lowered_ir, stats, plans)`.
+lower_lowzir_switch_jump_table_with_stats(irf: IrFunc) -> (
+    IrFunc,
+    SwitchJumpTableStats,
+    [SwitchJumpTablePlan],
+) {
+    if irf.cryptosafe { (irf, SwitchJumpTableStats(fns_skipped_cryptosafe: 1), []) } else if irf.ops.len == 0
+        || !(ir_validate(irf) is [int]) { (irf, SwitchJumpTableStats(), []) } else {
+        (chs, pls, hmap, rem) = scan_chains(irf);
+        cand = if chs.len > 0 then jtbl_rebuild_ir(irf, chs, hmap, rem) else irf;
+        if chs.len == 0 || !(ir_validate(cand) is [int]) { (irf, SwitchJumpTableStats(), []) } else {
+            st_acc = loop i {
+                initial .st = SwitchJumpTableStats();
+                while i < chs.len;
+                st' = match chs[i] {
+                    #outOfBounds -> st,
+                    ch -> switch_jump_table_stats_add(
+                        st,
+                        SwitchJumpTableStats(
+                            chains_rewritten: 1,
+                            jump_tables_planned: if ch.mode == SWITCH_MODE[#jump_table] then 1 else 0,
+                            binary_searches_emitted: if ch.mode == SWITCH_MODE[#binary_search] then 1 else 0,
+                            packed_luts_emitted: if ch.mode == SWITCH_MODE[#packed_lut] then 1 else 0,
+                            bitsets_emitted: if ch.mode == SWITCH_MODE[#bitset] then 1 else 0,
+                            range_guards_emitted: if ch.mode == SWITCH_MODE[#range_guard] then 1 else 0,
+                            cases_lowered: ch.ncases,
+                            max_depth_before: ch.ncases,
+                            max_depth_after: node_depth(ch.nodes, 0, ch.nodes.len + 1),
+                        ),
+                    ),
+                };
+            }.st;
+            (cand, st_acc with { blocks_eliminated = max2(0, irf.num_blocks - cand.num_blocks) }, pls)
+        }
+    }
+}
+
+/// Lowers dense tag/enum switch ladders in [irf], returning the validated lowered `IrFunc`.
+lower_lowzir_switch_jump_table_fn(irf: IrFunc) -> IrFunc = lower_lowzir_switch_jump_table_with_stats(irf)[0];
+
+/// Runs [lower_lowzir_switch_jump_table_with_stats] across every function in workspace [irs].
+lower_lowzir_switch_jump_table_workspace(irs: [IrFunc]) -> ([IrFunc], SwitchJumpTableStats) {
+    r = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = SwitchJumpTableStats();
+        while i < irs.len;
+        (out', tot') = match irs[i] {
+            #outOfBounds -> (out, tot),
+            fi -> {
+                (f1, st, _) = lower_lowzir_switch_jump_table_with_stats(fi);
+                (out.push(f1), switch_jump_table_stats_add(tot, st))
+            },
+        };
+    };
+    (r.out, r.tot)
+}
