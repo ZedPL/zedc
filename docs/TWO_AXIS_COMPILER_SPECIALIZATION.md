@@ -160,7 +160,8 @@ Target module: `zed/selfhost/zedc/zedc_profiles.zed` (pure `SyntaxMode::DotAssig
     aarch64_windows: <b>bool</b>,
     riscv64_linux: <b>bool</b>,
     wasm32_wasi: <b>bool</b>,
-    <i>// Accelerators, FPGA silicon bitstream, HDL, and IR bridges (`zed/backend/{gpu_full,fpga_kintex7,hdl,mlir_llvm}`)</i>
+    <i>// Accelerators, FPGA silicon bitstream, HDL, and IR bridges</i>
+    <i>// (`zed/backend/{gpu_full,fpga_kintex7,hdl,mlir_llvm}`)</i>
     gpu_cuda: <b>bool</b>,
     gpu_spirv: <b>bool</b>,
     gpu_metal: <b>bool</b>,
