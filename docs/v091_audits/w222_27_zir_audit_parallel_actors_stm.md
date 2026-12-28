@@ -179,9 +179,9 @@ local work_unit(seed: int, n: int) -> int {
         initial .x = seed + 1;
         initial .acc = 0;
         while i < n;
-        x1 = bitAnd(x * 1103515245 + 12345, 2147483647);
-        acc' = bitXor(acc, bitAnd(x1, 65535));
-        x' = x1;
+        x1 = bitAnd(.x * 1103515245 + 12345, 2147483647);
+        .acc' = bitXor(.acc, bitAnd(x1, 65535));
+        .x' = x1;
     }.acc
 }
 

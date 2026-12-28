@@ -158,14 +158,14 @@ repro_map_churn(n: int) -> int {
         initial .m: Map(int, int) = Map();
         while i < n;
         k = bitAnd(i * 13 + 7, 63);
-        old = m.get(k) else #notFound -> 0;
-        m' = m.set(k, old + 1);
+        old = .m.get(k) else #notFound -> 0;
+        .m' = .m.set(k, old + 1);
     }.m;
     loop i {
         initial .acc = 0;
         while i < 64;
         v = m1.get(i) else #notFound -> 0;
-        acc' = acc + v;
+        .acc' = .acc + v;
     }.acc
 }
 
@@ -174,12 +174,12 @@ repro_set_ops(n: int) -> int {
     sa = loop i {
         initial .s: Set(int) = Set();
         while i < n;
-        s' = s.insert(bitAnd(i * 7 + 3, 127));
+        .s' = .s.insert(bitAnd(i * 7 + 3, 127));
     }.s;
     sb = loop i {
         initial .s: Set(int) = Set();
         while i < n;
-        s' = s.insert(bitAnd(i * 11 + 5, 127));
+        .s' = .s.insert(bitAnd(i * 11 + 5, 127));
     }.s;
     su = sa.union(sb);
     sd = su.diff(sb);
@@ -192,12 +192,12 @@ repro_zset_ops(n: int) -> int {
     za = loop i {
         initial .z = zset([(0, 1)]);
         while i < n;
-        z' = z.zset_insert(bitAnd(i, 31), 1);
+        .z' = .z.zset_insert(bitAnd(i, 31), 1);
     }.z;
     zb = loop i {
         initial .z = zset([(1, 2)]);
         while i < n;
-        z' = z.zset_insert(bitAnd(i + 4, 31), 2);
+        .z' = .z.zset_insert(bitAnd(i + 4, 31), 2);
     }.z;
     z_sum = za.zset_add(zb);
     z_dif = z_sum.zset_sub(zb);
@@ -260,12 +260,12 @@ main() -> int {
         children: loop i {
             initial .a: [int] = [];
             while i < 64;
-            a' = a.push(0);
+            .a' = .a.push(0);
         }.a,
         vals: loop i {
             initial .a: [int] = [];
             while i < 64;
-            a' = a.push(0);
+            .a' = .a.push(0);
         }.a,
     );
     tr1 = repro_trie_insert(tr0, 19, 42);

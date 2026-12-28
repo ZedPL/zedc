@@ -65,7 +65,7 @@ All 20 benchmarks pass `s1_v25 check` (`rc=0`) and `s1_v25 emit-obj` (`rc=0`). H
          (uk', rds') = (si(uk, i, USE_K[#len]), rds + 1);
      } else {
          esc' = true;
-     };
+     }
      ```
      When `b_at(sl, 1)` (`bs[idx] else #outOfBounds -> @sentinel 0`, `json_simd.zed:105`) is inlined before pass `9` (`optimize_borrow_slice_checked_fn`, `ir_opt_pipeline_beyond_perceus.zed:61-62`), its lowered Low-ZIR performs `load_i64(sl, 0)` (length) followed by `load_i64(sl, 16)` (data pointer) and `load_u8(data_ptr + idx)`. The `load_i64(sl, 16)` immediately triggers `esc' = true` (`REJ[#escape]`).
   2. In `zed/selfhost/stage1_driver/ir_opt_borrow_slice.zed:137-156` (`classify_call_use`), `s1_arr_where` is not recognized as a read-only consumer, nor does `ir_opt_stream_fuse` / `ir_opt_v7_deforest` fuse `slice -> where -> for` into a single bounded loop over `raw[trim..n-trim]`.
@@ -183,7 +183,7 @@ local unescape_loop_repro(raw: Utf8String) -> Utf8String = loop i {
     while i < raw.byte_len;
     b = bitAnd(raw.byte_at(i), 255);
     ch = if b == 92 { "/" } else { from_codepoint(b) };
-    acc' = acc ++ ch;
+    .acc' = .acc ++ ch;
 }.acc;
 
 /// 4. Mirrors ump_codecs/rle_csv_structured:87-97 — Bytes(b,b,b,b) heap temp + loop Bytes.concat.
@@ -192,7 +192,7 @@ local repeat_bytes_repro(cnt: int, b: int[0..=255]) -> Bytes {
         loop r {
             initial .acc = Bytes();
             while r < cnt;
-            acc' = acc.concat(Bytes(b));
+            .acc' = .acc.concat(Bytes(b));
         }.acc
     }
 }
@@ -203,12 +203,12 @@ local escape_push_repro(src: [int], n: int) -> [int] = loop i {
     while i < n;
     b = src[i] else #outOfBounds -> @sentinel 0;
     if b == 34 {
-        out' = out.push(92).push(34);
+        .out' = .out.push(92).push(34);
     } else if b < 32 {
-        out' = out.push(92).push(117).push(48).push(48);
+        .out' = .out.push(92).push(117).push(48).push(48);
     } else {
-        out' = out.push(b);
-    };
+        .out' = .out.push(b);
+    }
 }.out;
 
 /// 6. Mirrors ump_utf8_bytes_pipeline:70-76 — non-escaping arr.slice().where() not borrowed/fused.

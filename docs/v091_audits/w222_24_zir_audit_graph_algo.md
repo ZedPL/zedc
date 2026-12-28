@@ -217,12 +217,12 @@ local csr_bfs_repro(n: int, row_ptr: [int], col_idx: [int]) -> int {
     d0 = loop i {
         initial .a: [int] = [];
         while i < n;
-        a' = a.push(if i == 0 then 0 else 999999);
+        .a' = .a.push(if i == 0 then 0 else 999999);
     }.a;
     q0 = loop i {
         initial .a: [int] = [];
         while i < n;
-        a' = a.push(0);
+        .a' = .a.push(0);
     }.a;
     res = loop {
         initial .dist = d0;
@@ -230,32 +230,32 @@ local csr_bfs_repro(n: int, row_ptr: [int], col_idx: [int]) -> int {
         initial .head = 0;
         initial .tail = 1;
         initial .chk = 0;
-        while head < tail;
-        u = get_i(queue, head, 0);
-        du = get_i(dist, u, 0);
+        while .head < .tail;
+        u = get_i(.queue, .head, 0);
+        du = get_i(.dist, u, 0);
         s = get_i(row_ptr, u, 0);
         e_end = get_i(row_ptr, u + 1, 0);
         inner = loop {
             initial .e = s;
-            initial .d = dist;
-            initial .q = queue;
-            initial .t = tail;
-            initial .c = chk;
-            while e < e_end;
-            raw = get_i(col_idx, e, 0);
+            initial .d = .dist;
+            initial .q = .queue;
+            initial .t = .tail;
+            initial .c = .chk;
+            while .e < e_end;
+            raw = get_i(col_idx, .e, 0);
             v = bitAnd(raw, 7);
-            (d1, q1, t1) = relax_step(d, q, t, v, du + 1);
-            d' = d1;
-            q' = q1;
-            t' = t1;
-            c' = c + v;
-            e' = e + 1;
+            (d1, q1, t1) = relax_step(.d, .q, .t, v, du + 1);
+            .d' = d1;
+            .q' = q1;
+            .t' = t1;
+            .c' = .c + v;
+            .e' = .e + 1;
         };
-        dist' = inner.d;
-        queue' = inner.q;
-        tail' = inner.t;
-        chk' = inner.c;
-        head' = head + 1;
+        .dist' = inner.d;
+        .queue' = inner.q;
+        .tail' = inner.t;
+        .chk' = inner.c;
+        .head' = .head + 1;
     };
     res.chk + get_i(res.dist, n - 1, 0)
 }
@@ -268,10 +268,10 @@ local arena_loop_repro(n: int) -> int {
         initial .ar = ArenaState(keys: k0, vals: v0, count: 0);
         while i < n;
         slot = bitAnd(i, 7);
-        ar' = if bitAnd(i, 1) == 0 {
-            ArenaState(keys: set_i(ar.keys, slot, i), vals: ar.vals, count: ar.count + 1)
+        .ar' = if bitAnd(i, 1) == 0 {
+            ArenaState(keys: set_i(.ar.keys, slot, i), vals: .ar.vals, count: .ar.count + 1)
         } else {
-            ArenaState(keys: ar.keys, vals: set_i(ar.vals, slot, i * 3), count: ar.count + 1)
+            ArenaState(keys: .ar.keys, vals: set_i(.ar.vals, slot, i * 3), count: .ar.count + 1)
         };
     }.ar;
     st.count + get_i(st.vals, 7, 0)

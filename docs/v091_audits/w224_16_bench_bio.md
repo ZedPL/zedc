@@ -71,7 +71,7 @@ Despite 100% functional and leak-free parity, live timing and ELF64 relocation p
         initial .fc = w.fc;
         initial .tb = w.tb;
         ...
-        tb' = si(tb, roff + d, dir);
+        .tb' = si(.tb, roff + d, dir);
     };
     (SwWork(hp: r.hc, hc: w.hp, fp: r.fc, fc: w.fp, tb: r.tb), (r.bsc, r.bi, r.bd))
     ```
