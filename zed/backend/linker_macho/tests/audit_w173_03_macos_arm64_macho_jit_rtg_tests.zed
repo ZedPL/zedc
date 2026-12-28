@@ -1,0 +1,464 @@
+//! Pure-Zed unit & Mach-O 64 binary verification RTG suite
+//! (`w173_03_zero_shim_macos_arm64_macho_libsystem_jit`):
+//! 1. Verifies `aarch64-macos` `LC_CODE_SIGNATURE` ad-hoc signature (`CS_ADHOC | CS_RUNTIME`, `0xFADE0CC0` /
+//!    `0xFADE0C02`, `CS_EXECSEG_MAIN_BINARY | CS_EXECSEG_JIT`, special slot `-5` SHA-256, and embedded Apple
+//!    plist 1.0 XML `com.apple.security.cs.allow-jit` without `xcode-tools`), plus tamper & re-sign checks.
+//! 2. Verifies `/usr/lib/libSystem.B.dylib` `LC_LOAD_DYLIB` + `LC_DYLD_CHAINED_FIXUPS` import binding
+//!    (`lib_ordinal == 1`, leading-`_` Darwin symbols for `mmap`/`pthread_jit_write_protect_np`/
+//!    `sys_icache_invalidate`/`_exit`, `__DATA_CONST.__got` bind chain, AArch64 `__TEXT.__stubs`, and patched
+//!    `BL` call-site targets), plus non-`libSystem` rejection.
+//! 3. Verifies `MAP_JIT` (`0x800`) + `pthread_jit_write_protect_np(0/1)` + `sys_icache_invalidate` AArch64
+//!    lowering, Darwin ARM64 ABI contract (`link.abi_spec`), and Hardened Runtime W^X policy gating
+//!    (`os_plugins.os_macos_plugin`).
+
+PortCaps = [];
+
+import link.abi_spec.{abi_mangle, abi_spec_for};
+import link.link_bytes.{gb, push_str, read_u32, read_u32_end, read_u64_end, sb};
+import link.macho64_codesign.{CS_CFG};
+import link.macho64_fixups.{MACHO_LAYOUT};
+import link.macho64_lc.{MACHO_HDR_END};
+import link.macho64_link.{macho64_link_entitled};
+import link.macho_codesign_entitlements.{
+    MACHO_ENT_CFG,
+    audit_macho_entitled_image,
+    minimal_jit_entitlements,
+    resign_macho_with_entitlements,
+    zedc_jit_entitlements,
+};
+import link.macho_consts.{MACHO_CS, MACHO_DYLD, MACHO_HDR, MACHO_LC};
+import link.sha256.{sha256_range};
+import link.unit_image.{
+    UI_LIB,
+    UI_RELOC,
+    UI_SEC,
+    UI_TGT,
+    UnitImage,
+    ui_add_atom,
+    ui_add_import,
+    ui_add_reloc,
+    ui_add_root,
+    ui_set_entry,
+    unit_image_new,
+};
+import os_plugins.os_macos_plugin.{
+    MacosPluginErr,
+    OS_CAP_FORBIDDEN_RWX,
+    OS_CAP_PROC_EXIT,
+    OS_CAP_VM_MMAP_WX,
+    OS_ID_MACOS,
+    macos_gate_syscall_caps,
+    macos_validate_codesign_wx,
+};
+
+local MAP_JIT_FLAGS = 0x1802;
+
+local MOVZ_W3_MAP_JIT = 0x52830043;
+
+local MOVZ_W0_0 = 0x52800000;
+
+local MOVZ_W0_1 = 0x52800020;
+
+local struct MachoAuditScan {
+    ok: bool,
+    ncmds_seen: int,
+    has_dylinker: bool,
+    has_libsystem: bool,
+    has_fixups: bool,
+    has_cs: bool,
+    fixups_off: int,
+    fixups_size: int,
+    cs_off: int,
+    cs_size: int,
+    text_stubs_off: int,
+    text_stubs_size: int,
+    got_off: int,
+    got_size: int,
+    le_fileoff: int,
+    le_filesize: int,
+    le_vmsize: int,
+}
+
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .eq = true;
+        while i < a.len && eq;
+        eq' = gb(a, i) == gb(b, i);
+    }.eq;
+
+local cstr_eq(buf: [int], off: int, expected: Utf8String) -> bool {
+    pat = push_str([], expected);
+    if off < 0 || off + pat.len >= buf.len { false } else {
+        m = loop i {
+            initial .ok = true;
+            while i < pat.len && ok;
+            ok' = gb(buf, off + i) == gb(pat, i);
+        }.ok;
+        m && gb(buf, off + pat.len) == 0
+    }
+}
+
+local seg_name_eq(img: [int], off: int, name: Utf8String) -> bool {
+    pat = push_str([], name);
+    if pat.len > 16 || off + 16 > img.len { false } else {
+        loop i {
+            initial .ok = true;
+            while i < 16 && ok;
+            want = if i < pat.len then gb(pat, i) else 0;
+            ok' = gb(img, off + i) == want;
+        }.ok
+    }
+}
+
+/// Builds an `aarch64-macos` `UnitImage` lowering a `MAP_JIT` (`0x1802`) +
+/// `pthread_jit_write_protect_np(0/1)`
+/// + `sys_icache_invalidate` + `_exit` sequence calling `/usr/lib/libSystem.B.dylib`.
+local mk_arm64_jit_unit() -> UnitImage {
+    // 0: movz w3, #0x1802 (MAP_PRIVATE|MAP_ANON|MAP_JIT) -> 0x52830043 4: bl _mmap 8: movz w0, #0 (enter
+    // write mode) -> 0x52800000 12: bl _pthread_jit_write_protect_np 16: movz w0, #1 (enter exec mode) ->
+    // 0x52800020 20: bl _pthread_jit_write_protect_np 24: bl _sys_icache_invalidate 28: bl _exit 32: ret ->
+    // 0xD65F03C0
+    code = [
+        0x43,
+        0x00,
+        0x83,
+        0x52,
+        0x00,
+        0x00,
+        0x00,
+        0x94,
+        0x00,
+        0x00,
+        0x80,
+        0x52,
+        0x00,
+        0x00,
+        0x00,
+        0x94,
+        0x20,
+        0x00,
+        0x80,
+        0x52,
+        0x00,
+        0x00,
+        0x00,
+        0x94,
+        0x00,
+        0x00,
+        0x00,
+        0x94,
+        0x00,
+        0x00,
+        0x00,
+        0x94,
+        0xC0,
+        0x03,
+        0x5F,
+        0xD6,
+    ];
+    unit_image_new(#aarch64)
+        .ui_add_atom("main", UI_SEC[#text], code, 4, 0)
+        .ui_add_import(UI_LIB[#libsystem], "mmap", 0)
+        .ui_add_import(UI_LIB[#libsystem], "pthread_jit_write_protect_np", 0)
+        .ui_add_import(UI_LIB[#libsystem], "sys_icache_invalidate", 0)
+        .ui_add_import(UI_LIB[#libsystem], "_exit", 0)
+        .ui_add_reloc(0, 4, UI_RELOC[#a64Call26], 0, UI_TGT[#import], 0)
+        .ui_add_reloc(0, 12, UI_RELOC[#a64Call26], 1, UI_TGT[#import], 0)
+        .ui_add_reloc(0, 20, UI_RELOC[#a64Call26], 1, UI_TGT[#import], 0)
+        .ui_add_reloc(0, 24, UI_RELOC[#a64Call26], 2, UI_TGT[#import], 0)
+        .ui_add_reloc(0, 28, UI_RELOC[#a64Call26], 3, UI_TGT[#import], 0)
+        .ui_add_root(0)
+        .ui_set_entry(0)
+}
+
+/// Walks all 15 load commands of a linked `aarch64-macos` Mach-O 64 image.
+local scan_arm64_macho(img: [int]) -> MachoAuditScan {
+    hdr_ok = img.len >= 32
+        && read_u32(img, 0) == MACHO_HDR[#magic64]
+        && read_u32(img, 4) == MACHO_HDR[#cpuTypeArm64]
+        && read_u32(img, 8) == MACHO_HDR[#cpuSubtypeArm64All]
+        && read_u32(img, 12) == MACHO_HDR[#mhExecute]
+        && read_u32(img, 16) == MACHO_LC[#ncmds]
+        && read_u32(img, 20) == MACHO_LC[#sizeofcmds]
+        && read_u32(img, 24) == MACHO_HDR[#mhFlagsPieTwolevel];
+    end_cmds = 32 + MACHO_LC[#sizeofcmds];
+    init = MachoAuditScan(
+        ok: hdr_ok && end_cmds <= img.len,
+        ncmds_seen: 0,
+        has_dylinker: false,
+        has_libsystem: false,
+        has_fixups: false,
+        has_cs: false,
+        fixups_off: 0,
+        fixups_size: 0,
+        cs_off: 0,
+        cs_size: 0,
+        text_stubs_off: 0,
+        text_stubs_size: 0,
+        got_off: 0,
+        got_size: 0,
+        le_fileoff: 0,
+        le_filesize: 0,
+        le_vmsize: 0,
+    );
+    loop i {
+        initial .st = init;
+        initial off = 32;
+        while st.ok && i < MACHO_LC[#ncmds] && off + 8 <= end_cmds;
+        cmd = read_u32(img, off);
+        csz = read_u32(img, off + 4);
+        valid = csz >= 8 && off + csz <= end_cmds;
+        st1 = if !valid { st with { ok = false } } else if cmd == MACHO_LC[#loadDylinker] {
+            nm_off = read_u32(img, off + 8);
+            st with { has_dylinker = cstr_eq(img, off + nm_off, "/usr/lib/dyld") }
+        } else if cmd == MACHO_LC[#loadDylib] {
+            nm_off = read_u32(img, off + 8);
+            cur_v = read_u32(img, off + 16);
+            cmp_v = read_u32(img, off + 20);
+            ok_dl = csz == MACHO_LC[#loadDylibSize]
+                && nm_off == MACHO_LC[#dylibNameOff]
+                && cur_v == MACHO_LC[#libsystemCurVer]
+                && cmp_v == MACHO_LC[#libsystemCompatVer]
+                && cstr_eq(img, off + nm_off, "/usr/lib/libSystem.B.dylib");
+            st with { has_libsystem = ok_dl }
+        } else if cmd == MACHO_LC[#dyldChainedFixups] {
+            st with {
+                has_fixups = true,
+                fixups_off = read_u32(img, off + 8),
+                fixups_size = read_u32(img, off + 12),
+            }
+        } else if cmd == MACHO_LC[#codeSignature] {
+            st with { has_cs = true, cs_off = read_u32(img, off + 8), cs_size = read_u32(img, off + 12) }
+        } else if cmd == MACHO_LC[#segment64] {
+            if seg_name_eq(img, off + 8, "__TEXT") {
+                s1 = off + 72 + 80;
+                st with {
+                    text_stubs_size = read_u64_end(img, s1 + 40, true),
+                    text_stubs_off = read_u32(img, s1 + 48),
+                }
+            } else if seg_name_eq(img, off + 8, "__DATA_CONST") {
+                s0 = off + 72;
+                st with { got_size = read_u64_end(img, s0 + 40, true), got_off = read_u32(img, s0 + 48) }
+            } else if seg_name_eq(img, off + 8, "__LINKEDIT") {
+                st with {
+                    le_vmsize = read_u64_end(img, off + 32, true),
+                    le_fileoff = read_u64_end(img, off + 40, true),
+                    le_filesize = read_u64_end(img, off + 48, true),
+                }
+            } else { st }
+        } else { st };
+        st' = st1 with { ncmds_seen = st1.ncmds_seen + 1 };
+        off' = if valid then off + csz else end_cmds;
+    }.st
+}
+
+/// Test 1: ARM64 `LC_CODE_SIGNATURE` (`CS_ADHOC | CS_RUNTIME` + `allow-jit` XML + special slot `-5` + zero
+/// `xcode-tools`), determinism, idempotent re-signing, and tamper rejection.
+local test_arm64_codesign_and_entitlements() -> bool {
+    unit = mk_arm64_jit_unit();
+    full = zedc_jit_entitlements();
+    min_s = minimal_jit_entitlements();
+    match (
+        macho64_link_entitled(unit, "org.zedpl.arm64.jit", full),
+        macho64_link_entitled(unit, "org.zedpl.arm64.jit", full),
+        macho64_link_entitled(unit, "org.zedpl.arm64.min", min_s),
+    ) {
+        (#linkError, _, _) -> false,
+        (_, #linkError, _) -> false,
+        (_, _, #linkError) -> false,
+        (img1, img2, img_min) -> {
+            sc = scan_arm64_macho(img1);
+            a1 = audit_macho_entitled_image(img1);
+            a_min = audit_macho_entitled_image(img_min);
+            t_code = audit_macho_entitled_image(sb(img1, MACHO_HDR_END, bitXor(gb(img1, MACHO_HDR_END), 1)));
+            s1_off = read_u32_end(img1, sc.cs_off + 24, false);
+            t_ent = audit_macho_entitled_image(
+                sb(img1, sc.cs_off + s1_off + 12, bitXor(gb(img1, sc.cs_off + s1_off + 12), 1)),
+            );
+            resign_ok = match resign_macho_with_entitlements(img1, "org.zedpl.arm64.jit", full) {
+                #invalidMacho -> false,
+                r_img -> bytes_eq(img1, r_img),
+            };
+            sc.ok
+                && sc.ncmds_seen == MACHO_LC[#ncmds]
+                && sc.has_cs
+                && sc.cs_off mod MACHO_CS[#align] == 0
+                && sc.cs_off + sc.cs_size == img1.len
+                && sc.le_filesize == sc.cs_off + sc.cs_size - sc.le_fileoff
+                && sc.le_vmsize mod MACHO_LAYOUT[#page] == 0
+                && bytes_eq(img1, img2)
+                && a1.ok
+                && a1.cs_flags == bitOr(MACHO_ENT_CFG[#flagAdhoc], MACHO_ENT_CFG[#flagRuntime])
+                && a1.execseg_flags == 0x0051
+                && a1.n_special_slots == 5
+                && a1.has_allow_jit
+                && a1.has_allow_unsigned_exec_mem
+                && a1.has_disable_library_validation
+                && a1.ent_hash_ok
+                && a1.code_hashes_ok
+                && a1.cdhash.len == 32
+                && a_min.ok
+                && a_min.cs_flags == 0x00010002
+                && a_min.execseg_flags == 0x0041
+                && a_min.has_allow_jit
+                && !a_min.has_allow_unsigned_exec_mem
+                && a_min.has_disable_library_validation
+                && !t_code.ok
+                && !t_code.code_hashes_ok
+                && !t_ent.ok
+                && !t_ent.ent_hash_ok
+                && resign_ok
+        },
+    }
+}
+
+/// Verifies `LC_DYLD_CHAINED_FIXUPS` imports all target `libSystem.B.dylib` (ordinal 1) with exact `_` names.
+local verify_chained_imports(img: [int], fx_off: int, expected: [Utf8String]) -> bool {
+    ver = read_u32(img, fx_off);
+    imp_off = read_u32(img, fx_off + 8);
+    sym_off = read_u32(img, fx_off + 12);
+    imp_cnt = read_u32(img, fx_off + 16);
+    imp_fmt = read_u32(img, fx_off + 20);
+    if ver != 0 || imp_fmt != MACHO_DYLD[#import] || imp_cnt != expected.len { false } else {
+        loop i {
+            initial .ok = true;
+            while i < imp_cnt && ok;
+            ent = read_u32(img, fx_off + imp_off + 4 * i);
+            lib_ord = bitAnd(ent, 0xFF);
+            weak_bit = bitAnd(shr(ent, 8), 1);
+            nm_off = shr(ent, MACHO_DYLD[#impNameShift]);
+            ok' = lib_ord == MACHO_DYLD[#libsystemOrdinal]
+                && weak_bit == 0
+                && cstr_eq(img, fx_off + sym_off + nm_off, expected[i]);
+        }.ok
+    }
+}
+
+/// Decodes an AArch64 `BL` at file offset [site_off] and checks it branches to [want_off].
+local bl_targets(img: [int], site_off: int, want_off: int) -> bool {
+    bl = read_u32(img, site_off);
+    shr(bl, 26) == 0x25 && site_off + 4 * bitAnd(bl, 0x03FFFFFF) == want_off
+}
+
+/// Test 2: `libSystem.B.dylib` `LC_LOAD_DYLIB` + chained fixups + `__DATA_CONST.__got` bind chain + AArch64
+/// 12-byte `__TEXT.__stubs` + patched `BL` call targets + non-`libSystem` rejection.
+local test_arm64_libsystem_import_binding() -> bool {
+    unit = mk_arm64_jit_unit();
+    expected_syms = ["_mmap", "_pthread_jit_write_protect_np", "_sys_icache_invalidate", "_exit"];
+    bad_unit = unit_image_new(#aarch64)
+        .ui_add_atom("main", UI_SEC[#text], [0x00, 0x00, 0x00, 0x94, 0xC0, 0x03, 0x5F, 0xD6], 4, 0)
+        .ui_add_import(UI_LIB[#kernel32], "ExitProcess", 0)
+        .ui_add_reloc(0, 0, UI_RELOC[#a64Call26], 0, UI_TGT[#import], 0)
+        .ui_add_root(0)
+        .ui_set_entry(0);
+    bad_rejected = match macho64_link_entitled(bad_unit, "org.zedpl.badlib", zedc_jit_entitlements()) {
+        #linkError -> true,
+        _ -> false,
+    };
+    match macho64_link_entitled(unit, "org.zedpl.libsystem", zedc_jit_entitlements()) {
+        #linkError -> false,
+        img -> {
+            sc = scan_arm64_macho(img);
+            imps_ok = verify_chained_imports(img, sc.fixups_off, expected_syms);
+            got_ok = sc.got_size == 32
+                && loop k {
+                    initial .ok = true;
+                    while k < 4 && ok;
+                    lo = read_u32(img, sc.got_off + 8 * k);
+                    hi = read_u32(img, sc.got_off + 8 * k + 4);
+                    ord = bitAnd(lo, MACHO_DYLD[#ordinalMask]);
+                    bind = shr(hi, 31);
+                    nxt = bitAnd(shr(hi, MACHO_DYLD[#nextShiftHi]), 0xFFF);
+                    want_nxt = if k < 3 then 2 else 0;
+                    ok' = ord == k && bind == 1 && nxt == want_nxt;
+                }.ok;
+            stubs_ok = sc.text_stubs_size == 48
+                && loop k {
+                    initial .ok = true;
+                    while k < 4 && ok;
+                    s_off = sc.text_stubs_off + 12 * k;
+                    i0 = read_u32(img, s_off);
+                    i1 = read_u32(img, s_off + 4);
+                    i2 = read_u32(img, s_off + 8);
+                    ok' = bitAnd(i0, 0x9F00001F) == 0x90000010
+                        && bitAnd(i1, 0xFFC003FF) == 0xF9400210
+                        && i2 == 0xD61F0200;
+                }.ok;
+            // Verify all 5 `BL` sites target the exact 12-byte stubs for mmap, wp(0), wp(1), icache, exit.
+            calls_ok = bl_targets(img, MACHO_HDR_END + 4, sc.text_stubs_off)
+                && bl_targets(img, MACHO_HDR_END + 12, sc.text_stubs_off + 12)
+                && bl_targets(img, MACHO_HDR_END + 20, sc.text_stubs_off + 12)
+                && bl_targets(img, MACHO_HDR_END + 24, sc.text_stubs_off + 24)
+                && bl_targets(img, MACHO_HDR_END + 28, sc.text_stubs_off + 36);
+            cs_mag_ok = read_u32_end(img, sc.cs_off, false) == CS_CFG[#magicEmbeddedSignature]
+                && read_u32_end(img, sc.cs_off + 28, false) == CS_CFG[#magicCodedirectory]
+                && sha256_range(img, sc.cs_off + 28, read_u32_end(img, sc.cs_off + 32, false)).len == 32;
+            sc.ok
+                && sc.has_dylinker
+                && sc.has_libsystem
+                && sc.has_fixups
+                && imps_ok
+                && got_ok
+                && stubs_ok
+                && calls_ok
+                && cs_mag_ok
+                && bad_rejected
+        },
+    }
+}
+
+/// Test 3: `MAP_JIT` (`0x800`) + `pthread_jit_write_protect_np(0/1)` AArch64 lowering, Darwin ARM64 ABI
+/// contract (`link.abi_spec`), and Hardened Runtime W^X policy gating (`os_plugins.os_macos_plugin`).
+local test_map_jit_and_write_protect_lowering() -> bool {
+    sp = abi_spec_for(#aarch64Macos);
+    has_x18 = sp.reserved_regs.any(r -> r == 18);
+    abi_ok = sp.profile == #appleArm64
+        && sp.isa == #aarch64
+        && sp.os == #macos
+        && sp.format == #macho64
+        && sp.page_size == 16384
+        && sp.symbol_prefix == "_"
+        && sp.syscall_regs.len == 0
+        && abi_mangle(sp, "mmap") == "_mmap"
+        && abi_mangle(sp, "pthread_jit_write_protect_np") == "_pthread_jit_write_protect_np"
+        && has_x18;
+    // Verify linked `__text` preserves `MAP_JIT` flag setup (`0x1802`) and `write_protect_np(0)`/`(1)` args.
+    jit_insns_ok = match macho64_link_entitled(
+        mk_arm64_jit_unit(),
+        "org.zedpl.jit.lower",
+        minimal_jit_entitlements(),
+    ) {
+        #linkError -> false,
+        img -> {
+            w_map = read_u32(img, MACHO_HDR_END);
+            w_wp0 = read_u32(img, MACHO_HDR_END + 8);
+            w_wp1 = read_u32(img, MACHO_HDR_END + 16);
+            imm_map = bitAnd(shr(w_map, 5), 0xFFFF);
+            w_map == MOVZ_W3_MAP_JIT
+                && imm_map == MAP_JIT_FLAGS
+                && bitAnd(imm_map, 0x800) == 0x800
+                && w_wp0 == MOVZ_W0_0
+                && w_wp1 == MOVZ_W0_1
+        },
+    };
+    wx_res = macos_validate_codesign_wx(#macosArm64, true, true, false);
+    wx_ok = if wx_res is MacosPluginErr { false } else {
+        wx_res.adhoc_signed && wx_res.hardened_runtime && wx_res.wx_enforced
+    };
+    wx_rwx_rejected = macos_validate_codesign_wx(#macosArm64, true, true, true) is #errWxViolation;
+    wx_no_hr_rejected = macos_validate_codesign_wx(#macosArm64, true, false, false) is #errWxViolation;
+    caps_res = macos_gate_syscall_caps(OS_ID_MACOS, bitOr(OS_CAP_PROC_EXIT, OS_CAP_VM_MMAP_WX), false);
+    caps_ok = if caps_res is MacosPluginErr { false } else {
+        caps_res.uses_libsystem_wrappers && caps_res.direct_raw_syscall_blocked
+    };
+    caps_rwx_rejected = macos_gate_syscall_caps(OS_ID_MACOS, OS_CAP_FORBIDDEN_RWX, true) is #errWxViolation;
+    abi_ok && jit_insns_ok && wx_ok && wx_rwx_rejected && wx_no_hr_rejected && caps_ok && caps_rwx_rejected
+}
+
+/// Entry point returning `0` when all ARM64 macOS Mach-O `LC_CODE_SIGNATURE`, `libSystem.B.dylib`, and
+/// `MAP_JIT` / `pthread_jit_write_protect_np` tests pass.
+main() -> int = if !test_arm64_codesign_and_entitlements() {
+    1
+} else if !test_arm64_libsystem_import_binding() { 2 } else if !test_map_jit_and_write_protect_lowering() {
+    3
+} else { 0 };
