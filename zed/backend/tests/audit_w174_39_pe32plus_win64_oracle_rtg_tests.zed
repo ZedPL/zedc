@@ -1,0 +1,489 @@
+//! Deep RTG oracle (`PortCaps = []`) verifying PE32+ Windows x64 (`0x8664`) & ARM64 (`0xAA64`) COFF and
+//! optional headers, subsystem & DLL characteristic flags, `kernel32.dll` / `ntdll.dll` IDT/ILT/IAT/Hint-Name
+//! and x64/ARM64 IAT thunks, independent `.pdata`/`.xdata` SEH unwind verification (all x64 frame tiers + XMM
+//! saves + ARM64 packed/full `.pdata`/`.xdata`), `.reloc` `DIR64`, determinism, and negative controls.
+
+PortCaps = [];
+
+import abi.seh_arm64.{ARM64_SEH, ARM64_UW};
+import abi.seh_cfi.{UWOP};
+import link.cross_os_image_parity.{
+    PE_EXT_DLL,
+    pe_build_import_directory,
+    pe_build_pdata_table,
+    pe_verify_image,
+    verify_cross_os_image,
+};
+import link.dispatch.{link_for_target};
+import link.link_bytes.{
+    append,
+    fill,
+    gb,
+    patch_u32,
+    push_u32,
+    read_cstr,
+    read_u16,
+    read_u32,
+    read_u64_end,
+    sb,
+};
+import link.link_demos_win.{demo_a64_windows, demo_x64_windows};
+import link.pe_coff_link.{PE_LAYOUT, pe_coff_link};
+import link.pe_coff_tables.{
+    pe_checksum,
+    pe_unwind_arm64,
+    pe_unwind_arm64_with_saves,
+    pe_unwind_valid,
+    pe_unwind_x64,
+    pe_unwind_x64_with_saves,
+    test_pe_checksum_carry_and_odd_pad,
+};
+import link.pe_consts.{PE_DIR, PE_HDR, PE_UW};
+import link.reloc_apply.{import_stub};
+import link.unit_image.{
+    UI_LIB,
+    UI_RELOC,
+    UI_SEC,
+    UI_TGT,
+    ui_add_atom,
+    ui_add_import,
+    ui_add_reloc,
+    ui_add_unwind,
+    ui_gc_sections,
+    ui_set_entry,
+    unit_image_new,
+};
+
+local read_i32_le(bs: [int], off: int) -> int {
+    u = read_u32(bs, off);
+    if u >= 2147483648 then u - 4294967296 else u
+}
+
+local decode_adrp_pages(w: int) -> int {
+    r = bitAnd(shr(w, 5), 0x7FFFF) * 4 + bitAnd(shr(w, 29), 3);
+    if r >= 1048576 then r - 2097152 else r
+}
+
+local decode_b26_disp(w: int) -> int {
+    r = bitAnd(w, 0x03FFFFFF);
+    (if r >= 33554432 then r - 67108864 else r) * 4
+}
+
+/// Maps a PE32+ [rva] to its raw file offset via the section headers (`-1` if unmapped).
+local pe_rva_to_off(bs: [int], rva: int) -> int {
+    lf = read_u32(bs, PE_HDR[#dosLfanewOff]);
+    nsec = read_u16(bs, lf + PE_HDR[#peSigSize] + PE_HDR[#coffNsecOff]);
+    sh0 = lf + PE_HDR[#peSigSize] + PE_HDR[#coffHdrSize] + PE_HDR[#optHdrSize];
+    loop i {
+        initial .res = -1;
+        while i < nsec && res < 0;
+        so = sh0 + i * PE_HDR[#shdrSize];
+        (vsz, va) = (read_u32(bs, so + 8), read_u32(bs, so + 12));
+        (rsz, roff) = (read_u32(bs, so + 16), read_u32(bs, so + 20));
+        if rva >= va && rva < va + (if vsz > rsz then vsz else rsz) && roff > 0 {
+            res' = roff + (rva - va);
+        };
+    }.res
+}
+
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = gb(a, i) == gb(b, i);
+    }.ok;
+
+/// Independent oracle checker for Win64 x64 `UNWIND_INFO` v1 alignment, slot count, and offset order.
+local oracle_verify_x64_xdata(xd: [int], exp_prolog: int) -> bool {
+    if xd.len < 4 || bitAnd(xd.len, 3) != 0 { false } else {
+        ver = bitAnd(gb(xd, 0), 7);
+        prolog = gb(xd, 1);
+        cnt = gb(xd, 2);
+        exp_len = 4 + (cnt + 1) div 2 * 4;
+        codes_ok = loop step {
+            initial slot = 0;
+            initial prev = prolog;
+            initial .ok = true;
+            while slot < cnt && ok && step <= cnt;
+            off = gb(xd, 4 + slot * 2);
+            oi = gb(xd, 5 + slot * 2);
+            op = bitAnd(oi, 15);
+            need = if op == UWOP[#allocLarge] { if shr(oi, 4) == 0 then 2 else 3 } else if op
+                == UWOP[#saveNonvol]
+                || op == UWOP[#saveXmm128] { 2 } else if op == UWOP[#saveNonvolFar]
+                || op == UWOP[#saveXmm128Far] { 3 } else { 1 };
+            ok' = off <= prolog && off <= prev && slot + need <= cnt;
+            prev' = off;
+            slot' = slot + need;
+        }.ok;
+        ver == 1 && prolog == exp_prolog && xd.len == exp_len && codes_ok
+    }
+}
+
+/// Verifies all 5 section headers (`.text`, `.rdata`, `.pdata`, `.data`, `.reloc`) and unused data dirs.
+local verify_sections_and_unused_dirs(bs: [int], opt_off: int) -> bool {
+    dd_off = opt_off + PE_HDR[#pe32PlusDdOff];
+    unused_ok = loop d {
+        initial .ok = true;
+        while d < PE_HDR[#numDataDirs] && ok;
+        used = d == PE_DIR[#import]
+            || d == PE_DIR[#exception]
+            || d == PE_DIR[#basereloc]
+            || d == PE_DIR[#iat];
+        if !used {
+            ok' = read_u32(bs, dd_off + d * 8) == 0 && read_u32(bs, dd_off + d * 8 + 4) == 0;
+        };
+    }.ok;
+    sh0 = opt_off + PE_HDR[#optHdrSize];
+    names = [".text", ".rdata", ".pdata", ".data", ".reloc"];
+    chars = [PE_DIR[#scnText], PE_DIR[#scnRdata], PE_DIR[#scnRdata], PE_DIR[#scnData], PE_DIR[#scnReloc]];
+    secs_ok = loop i {
+        initial .ok = true;
+        initial prev_va = 0;
+        while i < 5 && ok;
+        so = sh0 + i * PE_HDR[#shdrSize];
+        va = read_u32(bs, so + 12);
+        rsz = read_u32(bs, so + 16);
+        roff = read_u32(bs, so + 20);
+        a_ok = va > prev_va && va mod PE_LAYOUT[#sectAlign] == 0 && rsz mod PE_LAYOUT[#fileAlign] == 0;
+        r_ok = rsz == 0 && roff == 0 || roff >= PE_LAYOUT[#headers] && roff mod PE_LAYOUT[#fileAlign] == 0;
+        ok' = read_cstr(bs, so, 8) == names[i] && read_u32(bs, so + 36) == gb(chars, i) && a_ok && r_ok;
+        prev_va' = va;
+    }.ok;
+    unused_ok && secs_ok
+}
+
+/// Deep header, subsystem, DLL-characteristics, checksum, and section-table check for one PE32+ image.
+local verify_pe32p_full_headers(bs: [int], is_a64: bool) -> bool {
+    lf = read_u32(bs, PE_HDR[#dosLfanewOff]);
+    coff = lf + PE_HDR[#peSigSize];
+    opt = coff + PE_HDR[#coffHdrSize];
+    exp_mach = if is_a64 then PE_HDR[#machineArm64] else PE_HDR[#machineAmd64];
+    exp_min = if is_a64 then PE_HDR[#subsysMinorArm64] else 0;
+    dc = read_u16(bs, opt + 70);
+    dc_ok = dc == PE_HDR[#dllCharsModern] && bitAnd(dc, 0x8160) == 0x8160;
+    dos_ok = gb(bs, 0) == PE_HDR[#dosMagicM] && gb(bs, 1) == PE_HDR[#dosMagicZ] && lf == PE_HDR[#lfanew];
+    c0 = read_u32(bs, lf) == 0x00004550 && read_u16(bs, coff) == exp_mach && read_u16(bs, coff + 2) == 5;
+    c1 = read_u32(bs, coff + 4) == 0 && read_u32(bs, coff + 8) == 0 && read_u32(bs, coff + 12) == 0;
+    c2 = read_u16(bs, coff + 16) == PE_HDR[#optHdrSize]
+        && read_u16(bs, coff + 18) == PE_HDR[#coffCharsExeLarge];
+    o0 = read_u16(bs, opt) == PE_HDR[#pe32PlusMagic] && gb(bs, opt + 2) == PE_HDR[#linkerMajor];
+    o1 = read_u32(bs, opt + 16) >= PE_LAYOUT[#sectAlign] && read_u32(bs, opt + 20) == PE_LAYOUT[#sectAlign];
+    o2 = read_u64_end(bs, opt + 24, true) == PE_LAYOUT[#base]
+        && read_u32(bs, opt + 32) == PE_LAYOUT[#sectAlign];
+    o3 = read_u32(bs, opt + 36) == PE_LAYOUT[#fileAlign] && read_u32(bs, opt + 60) == PE_LAYOUT[#headers];
+    o4 = read_u16(bs, opt + 40) == PE_HDR[#osVerMajor] && read_u16(bs, opt + 42) == exp_min;
+    o5 = read_u16(bs, opt + 48) == PE_HDR[#osVerMajor] && read_u16(bs, opt + 50) == exp_min;
+    o6 = read_u32(bs, opt + 56) mod PE_LAYOUT[#sectAlign] == 0
+        && read_u16(bs, opt + 68) == PE_HDR[#subsysWindowsCui];
+    res = PE_HDR[#stackHeapReserve];
+    com = PE_HDR[#stackHeapCommit];
+    m0 = read_u64_end(bs, opt + 72, true) == res && read_u64_end(bs, opt + 80, true) == com;
+    m1 = read_u64_end(bs, opt + 88, true) == res && read_u64_end(bs, opt + 96, true) == com;
+    chk = read_u32(bs, opt + 64) == pe_checksum(patch_u32(append([], bs), opt + 64, 0));
+    sec = verify_sections_and_unused_dirs(bs, opt);
+    [pe_verify_image(bs).ok, dos_ok, c0, c1, c2, o0, o1, o2, o3, o4, o5, o6, dc_ok, m0, m1, chk, sec].all(
+        x -> x,
+    )
+}
+
+/// Oracle 1: Verifies x64 & ARM64 PE32+ COFF/Optional headers, subsystem & DLL flags, and dispatch parity.
+local oracle_pe32plus_headers_and_subsystem_flags() -> bool {
+    x_img = demo_x64_windows();
+    a_img = demo_a64_windows();
+    (xb, ab) = (pe_coff_link(x_img), pe_coff_link(a_img));
+    (xd, ad) = (link_for_target(#x86_64Windows, x_img, "o"), link_for_target(#aarch64Windows, a_img, "o"));
+    match (xb, ab, xd, ad) {
+        (xbs, abs, x2, a2) -> if xbs is #linkError
+            || abs is #linkError
+            || x2 is #linkError
+            || a2 is #linkError { false } else {
+            h_ok = verify_pe32p_full_headers(xbs, false) && verify_pe32p_full_headers(abs, true);
+            x_ok = verify_cross_os_image(#x86_64Windows, xbs) && verify_cross_os_image(#aarch64Windows, abs);
+            h_ok && x_ok && bytes_eq(xbs, x2) && bytes_eq(abs, a2)
+        },
+    }
+}
+
+/// Walks one DLL's 64-bit ILT & IAT tables in lockstep and returns `(names, slot_rvas)`.
+local walk_dll_ilt_iat(bs: [int], ilt_rva: int, iat_rva: int) -> ([Utf8String], [int]) {
+    ioff = pe_rva_to_off(bs, ilt_rva);
+    aoff = pe_rva_to_off(bs, iat_rva);
+    if ioff < 0 || aoff < 0 { ([], []) } else {
+        r = loop k {
+            initial .nms: [Utf8String] = [];
+            initial .slots: [int] = [];
+            initial .ok = true;
+            initial .done = false;
+            while !done && ok && k < 32;
+            iv = read_u64_end(bs, ioff + k * 8, true);
+            av = read_u64_end(bs, aoff + k * 8, true);
+            if iv == 0 && av == 0 {
+                done' = true;
+            } else if iv != av || iv < 0 || iv >= 4611686018427387904 {
+                ok' = false;
+            } else {
+                hnoff = pe_rva_to_off(bs, iv);
+                ok' = hnoff >= 0 && read_u16(bs, hnoff) == 0;
+                if ok {
+                    nms*.push(read_cstr(bs, hnoff + 2, 64));
+                    slots*.push(iat_rva + k * 8);
+                };
+            };
+        };
+        if r.ok && r.done then (r.nms, r.slots) else ([], [])
+    }
+}
+
+/// Verifies `kernel32.dll` + `ntdll.dll` IDT/ILT/IAT layout and x64 8-byte `FF 25 <disp32>` thunks.
+local verify_x64_kernel32_iat_thunks() -> bool {
+    c0 = push_u32([0x48, 0x83, 0xEC, 0x28, 0xFF, 0x15], 0);
+    c2 = push_u32(push_u32(push_u32(append(c0, [0xFF, 0x15]), 0).push(0xE8), 0).push(0xE8), 0).push(0xCC);
+    img = unit_image_new(#x86_64)
+        .ui_add_atom("mainCRTStartup", UI_SEC[#text], c2, 16, 0)
+        .ui_add_import(UI_LIB[#ntdll], "RtlGetVersion", 0)
+        .ui_add_import(UI_LIB[#kernel32], "GetStdHandle", 0)
+        .ui_add_import(UI_LIB[#kernel32], "WriteFile", 0)
+        .ui_add_import(UI_LIB[#kernel32], "ExitProcess", 0)
+        .ui_add_import(UI_LIB[#kernel32], "Sleep", 0)
+        .ui_add_reloc(0, 6, UI_RELOC[#x64Pc32], 1, UI_TGT[#import], -4)
+        .ui_add_reloc(0, 12, UI_RELOC[#x64Pc32], 2, UI_TGT[#import], -4)
+        .ui_add_reloc(0, 17, UI_RELOC[#x64Plt32], 0, UI_TGT[#import], -4)
+        .ui_add_reloc(0, 22, UI_RELOC[#x64Plt32], 3, UI_TGT[#import], -4)
+        .ui_add_unwind(0, 4, 40, 0)
+        .ui_set_entry(0);
+    match pe_coff_link(img) {
+        #linkError -> false,
+        bs -> {
+            dd = read_u32(bs, PE_HDR[#dosLfanewOff]) + 24 + PE_HDR[#pe32PlusDdOff];
+            idt = pe_rva_to_off(bs, read_u32(bs, dd + PE_DIR[#import] * 8));
+            iat_sz = read_u32(bs, dd + PE_DIR[#iat] * 8 + 4);
+            d0 = read_cstr(bs, pe_rva_to_off(bs, read_u32(bs, idt + 12)), 32);
+            d1 = read_cstr(bs, pe_rva_to_off(bs, read_u32(bs, idt + 32)), 32);
+            null_d = read_u32(bs, idt + 40) == 0 && read_u32(bs, idt + 52) == 0;
+            (kn, ks) = walk_dll_ilt_iat(bs, read_u32(bs, idt), read_u32(bs, idt + 16));
+            (nn, ns) = walk_dll_ilt_iat(bs, read_u32(bs, idt + 20), read_u32(bs, idt + 36));
+            slots = append(ks, ns);
+            th_rva = 0x1020;
+            th_ok = slots.len == 4
+                && loop k {
+                    initial .ok = true;
+                    while k < 4 && ok;
+                    trva = th_rva + k * 8;
+                    toff = pe_rva_to_off(bs, trva);
+                    opc_ok = toff > 0 && gb(bs, toff) == 0xFF && gb(bs, toff + 1) == 0x25;
+                    pad_ok = gb(bs, toff + 6) == 0 && gb(bs, toff + 7) == 0;
+                    ok' = opc_ok && pad_ok && trva + 6 + read_i32_le(bs, toff + 2) == gb(slots, k);
+                }.ok;
+            t0 = pe_rva_to_off(bs, 0x1000);
+            c_dir = 0x100A + read_i32_le(bs, t0 + 6) == gb(slots, 0)
+                && 0x1010 + read_i32_le(bs, t0 + 12) == gb(slots, 1);
+            c_th = 0x1015 + read_i32_le(bs, t0 + 17) == th_rva + 24
+                && 0x101A + read_i32_le(bs, t0 + 22) == th_rva + 16;
+            dlls_ok = iat_sz == 48 && d0 == "kernel32.dll" && d1 == "ntdll.dll" && null_d;
+            nms_ok = kn == ["GetStdHandle", "WriteFile", "ExitProcess"] && nn == ["RtlGetVersion"];
+            [dlls_ok, nms_ok, th_ok, c_dir, c_th].all(x -> x)
+        },
+    }
+}
+
+/// Verifies `kernel32.dll` IDT/ILT/IAT and ARM64 12-byte `adrp x16; ldr x16; br x16` thunks.
+local verify_arm64_kernel32_iat_thunks() -> bool {
+    bl = 0x94000000;
+    code = push_u32(push_u32(push_u32(push_u32([], bl), bl), bl), 0xD65F03C0);
+    i0 = unit_image_new(#aarch64).ui_add_atom("mainCRTStartup", UI_SEC[#text], code, 16, 0);
+    i1 = i0
+        .ui_add_import(UI_LIB[#kernel32], "GetStdHandle", 0)
+        .ui_add_import(UI_LIB[#kernel32], "WriteFile", 0);
+    i2 = i1
+        .ui_add_import(UI_LIB[#kernel32], "ExitProcess", 0)
+        .ui_add_reloc(0, 0, UI_RELOC[#a64Call26], 0, UI_TGT[#import], 0);
+    i3 = i2
+        .ui_add_reloc(0, 4, UI_RELOC[#a64Call26], 1, UI_TGT[#import], 0)
+        .ui_add_reloc(0, 8, UI_RELOC[#a64Call26], 2, UI_TGT[#import], 0);
+    img = i3.ui_add_unwind(0, 4, 16, 1).ui_set_entry(0);
+    match pe_coff_link(img) {
+        #linkError -> false,
+        bs -> {
+            dd = read_u32(bs, PE_HDR[#dosLfanewOff]) + 24 + PE_HDR[#pe32PlusDdOff];
+            idt = pe_rva_to_off(bs, read_u32(bs, dd + PE_DIR[#import] * 8));
+            (kn, ks) = walk_dll_ilt_iat(bs, read_u32(bs, idt), read_u32(bs, idt + 16));
+            toff0 = pe_rva_to_off(bs, 0x1000);
+            th_ok = ks.len == 3
+                && loop k {
+                    initial .ok = true;
+                    while k < 3 && ok;
+                    trva = 0x1000 + k * 4 + decode_b26_disp(read_u32(bs, toff0 + k * 4));
+                    toff = pe_rva_to_off(bs, trva);
+                    pg = trva div 4096 * 4096 + decode_adrp_pages(read_u32(bs, toff)) * 4096;
+                    slot_rva = pg + bitAnd(shr(read_u32(bs, toff + 4), 10), 0xFFF) * 8;
+                    ok' = toff > 0 && read_u32(bs, toff + 8) == 0xD61F0200 && slot_rva == gb(ks, k);
+                }.ok;
+            kn == ["GetStdHandle", "WriteFile", "ExitProcess"] && th_ok
+        },
+    }
+}
+
+local oracle_iat_thunks() -> bool = verify_x64_kernel32_iat_thunks() && verify_arm64_kernel32_iat_thunks();
+
+/// Oracle 3: Verifies Win64 x64 `.pdata`/`.xdata` across all frame tiers, XMM saves, and linked `.pdata`.
+local oracle_seh_pdata_xdata_x64_all_tiers() -> bool {
+    ux0 = pe_unwind_x64(0, 0, 0);
+    ux1 = pe_unwind_x64(8, 48, 1);
+    ux2 = pe_unwind_x64(8, 256, 0);
+    ux3 = pe_unwind_x64(11, 524288, 1);
+    t0 = oracle_verify_x64_xdata(ux0, 0) && oracle_verify_x64_xdata(ux1, 8) && ux0.len == 4 && ux1.len == 8;
+    t1 = oracle_verify_x64_xdata(ux2, 8) && oracle_verify_x64_xdata(ux3, 11);
+    t2 = gb(ux1, 5) == bitOr(shl(5, 4), UWOP[#allocSmall]) && gb(ux1, 7) == PE_UW[#pushRbp];
+    t3 = gb(ux2, 5) == UWOP[#allocLarge] && read_u16(ux2, 6) == 32;
+    t4 = gb(ux3, 5) == PE_UW[#allocLarge32] && read_u32(ux3, 6) == 524288;
+    sx = pe_unwind_x64_with_saves(0x1000, 96, 0x2080, 20, 64, [5, 3], [1, 2], 6, [6, 7], [32, 48], [13, 20]);
+    x0 = sx.pdata.len == 12 && read_u32(sx.pdata, 0) == 0x1000 && read_u32(sx.pdata, 4) == 0x1060;
+    x1 = read_u32(sx.pdata, 8) == 0x2080 && oracle_verify_x64_xdata(sx.xdata, 20);
+    x2 = gb(sx.xdata, 5) == bitOr(shl(7, 4), UWOP[#saveXmm128]) && read_u16(sx.xdata, 6) == 3;
+    x3 = gb(sx.xdata, 9) == bitOr(shl(6, 4), UWOP[#saveXmm128]) && read_u16(sx.xdata, 10) == 2;
+    lk = match pe_coff_link(demo_x64_windows()) {
+        #linkError -> false,
+        bs -> {
+            au = pe_verify_image(bs);
+            po = pe_rva_to_off(bs, au.pdata_rva);
+            p0 = pe_rva_to_off(bs, read_u32(bs, po + 8));
+            p1 = pe_rva_to_off(bs, read_u32(bs, po + 20));
+            (b0, e0) = (read_u32(bs, po), read_u32(bs, po + 4));
+            rng = b0 < e0 && e0 <= read_u32(bs, po + 12) && read_u32(bs, po + 12) < read_u32(bs, po + 16);
+            au.pdata_size == 24
+                && rng
+                && p0 > 0
+                && p1 > 0
+                && bitAnd(gb(bs, p0), 7) == 1
+                && bitAnd(gb(bs, p1), 7) == 1
+        },
+    };
+    [t0, t1, t2, t3, t4, x0, x1, x2, x3, lk].all(x -> x)
+}
+
+local a64_full_ok(pk: bool, pd: [int], xd: [int], beg: int, xrva: int, words: int) -> bool {
+    a = !pk && pd.len == 8 && read_u32(pd, 0) == beg && read_u32(pd, 4) == xrva;
+    b = bitAnd(xd.len, 3) == 0 && bitAnd(read_u32(xd, 0), ARM64_SEH[#xdataWordsMask]) == words;
+    a && b && bitAnd(read_u32(xd, 0), ARM64_SEH[#xdataEBit]) != 0
+}
+
+/// Oracle 4: Verifies Windows ARM64 SEH `.pdata` (packed 1-word & full) and `.xdata` unwind streams.
+local oracle_seh_pdata_xdata_arm64_packed_and_full() -> bool {
+    pk = pe_unwind_arm64_with_saves(0x1000, 64, 0x2000, 48, 0, 0, 0, false);
+    fs = pe_unwind_arm64_with_saves(0x1040, 128, 0x2040, 96, 0, 4, 2, false);
+    fc = pe_unwind_arm64_with_saves(0x1100, 256, 0x2080, 8192, 0, 2, 0, true);
+    pw1 = read_u32(pk.pdata, 4);
+    p0 = pk.is_packed_arm64 && pk.pdata.len == 8 && pk.xdata.len == 0 && read_u32(pk.pdata, 0) == 0x1000;
+    p1 = bitAnd(pw1, 3) == 1 && bitAnd(shr(pw1, ARM64_SEH[#pdataShWords]), ARM64_SEH[#pdataMaxWords]) == 16;
+    p2 = bitAnd(shr(pw1, ARM64_SEH[#pdataShCr]), ARM64_SEH[#pdataCrMask]) == ARM64_SEH[#pdataCrChained]
+        && bitAnd(shr(pw1, ARM64_SEH[#pdataShFrame]), ARM64_SEH[#pdataMaxFrameUnits]) == 3;
+    f0 = a64_full_ok(fs.is_packed_arm64, fs.pdata, fs.xdata, 0x1040, 0x2040, 32);
+    f1 = a64_full_ok(fc.is_packed_arm64, fc.pdata, fc.xdata, 0x1100, 0x2080, 64);
+    ua_s = pe_unwind_arm64(32, 48, 1);
+    ua_m = pe_unwind_arm64(32, 528, 1);
+    ua_l = pe_unwind_arm64(32, 33024, 1);
+    t_ok = ua_s.len == 16
+        && ua_m.len == 16
+        && ua_l.len == 20
+        && bitAnd(read_u32(ua_s, 0), ARM64_SEH[#xdataWordsMask]) == 8
+        && gb(ua_l, 4) == ARM64_UW[#allocL];
+    lk = match pe_coff_link(demo_a64_windows()) {
+        #linkError -> false,
+        bs -> {
+            au = pe_verify_image(bs);
+            po = pe_rva_to_off(bs, au.pdata_rva);
+            u0 = read_u32(bs, po + 4);
+            u1 = read_u32(bs, po + 12);
+            x0 = pe_rva_to_off(bs, u0);
+            x1 = pe_rva_to_off(bs, u1);
+            o_ok = au.pdata_size == 16
+                && read_u32(bs, po) < read_u32(bs, po + 8)
+                && bitAnd(u0, 3) == 0
+                && bitAnd(u1, 3) == 0;
+            e_ok = x0 > 0
+                && x1 > 0
+                && bitAnd(read_u32(bs, x0), ARM64_SEH[#xdataEBit]) != 0
+                && bitAnd(read_u32(bs, x1), ARM64_SEH[#xdataEBit]) != 0;
+            o_ok && e_ok
+        },
+    };
+    [p0, p1, p2, f0, f1, t_ok, lk].all(x -> x)
+}
+
+/// Oracle 5: Verifies `.reloc` `IMAGE_REL_BASED_DIR64` blocks, standalone parity builders, and determinism.
+local oracle_base_reloc_dir64_and_determinism() -> bool {
+    x_img = demo_x64_windows();
+    a_img = demo_a64_windows();
+    det_ok = match (pe_coff_link(x_img), pe_coff_link(x_img), pe_coff_link(a_img)) {
+        (x1, x2, a1) -> if x1 is #linkError || x2 is #linkError || a1 is #linkError { false } else {
+            dd = read_u32(x1, PE_HDR[#dosLfanewOff]) + 24 + PE_HDR[#pe32PlusDdOff];
+            rel_rva = read_u32(x1, dd + PE_DIR[#basereloc] * 8);
+            rel_sz = read_u32(x1, dd + PE_DIR[#basereloc] * 8 + 4);
+            roff = pe_rva_to_off(x1, rel_rva);
+            blk_sz = read_u32(x1, roff + 4);
+            r0 = rel_rva > 0 && rel_sz >= 12 && blk_sz >= 12 && blk_sz <= rel_sz && blk_sz mod 4 == 0;
+            r1 = read_u32(x1, roff) mod PE_DIR[#relocPageSize] == 0
+                && bitAnd(read_u16(x1, roff + 8), 0xF000) == PE_DIR[#relBasedDir64Hi];
+            bytes_eq(x1, x2) && r0 && r1 && pe_verify_image(a1).ok
+        },
+    };
+    dlls = [PE_EXT_DLL[#ntdll], PE_EXT_DLL[#kernel32], PE_EXT_DLL[#kernel32]];
+    ext_imp = pe_build_import_directory(dlls, ["RtlGetVersion", "ExitProcess", "WriteFile"], 0x2000, 0x2100);
+    pd_x = pe_build_pdata_table(false, [0x1080, 0x1000], [0x10C0, 0x1040], [0x2020, 0x2000]);
+    pd_a = pe_build_pdata_table(true, [0x1080, 0x1000], [0x10C0, 0x1040], [0x2020, 0x2000]);
+    imp_ok = ext_imp.dll_count == 2 && ext_imp.total_entries == 5;
+    pd_ok = pd_x.sorted_ok && pd_x.entry_bytes == 12 && pd_a.sorted_ok && pd_a.entry_bytes == 8;
+    [det_ok, test_pe_checksum_carry_and_odd_pad(), imp_ok, pd_ok].all(x -> x)
+}
+
+/// Oracle 6: Fail-closed negative controls for imports, unwind bounds, corrupted headers, and thunk overflow.
+local oracle_fail_closed_negative_controls() -> bool {
+    base_x = unit_image_new(#x86_64).ui_add_atom("m", UI_SEC[#text], fill(16, 0xC3), 16, 0).ui_set_entry(0);
+    base_a = unit_image_new(#aarch64)
+        .ui_add_atom("m", UI_SEC[#text], push_u32([], 0xD65F03C0), 4, 0)
+        .ui_set_entry(0);
+    bad_lib = base_x
+        .ui_add_import(UI_LIB[#libsystem], "exit", 0)
+        .ui_add_reloc(0, 0, UI_RELOC[#x64Pc32], 0, UI_TGT[#import], -4);
+    bad_nm = base_x
+        .ui_add_import(UI_LIB[#kernel32], "", 0)
+        .ui_add_reloc(0, 0, UI_RELOC[#x64Pc32], 0, UI_TGT[#import], -4);
+    bad_wasm = unit_image_new(#wasm32).ui_add_atom("_start", UI_SEC[#text], [11], 1, 0).ui_set_entry(0);
+    bad_uw_x = ui_add_unwind(base_x, 0, 4, 12, 0);
+    bad_uw_a = ui_add_unwind(base_a, 0, 4, 24, 1);
+    bad_a_sz = unit_image_new(#aarch64)
+        .ui_add_atom("m", UI_SEC[#text], [1, 2, 3], 4, 0)
+        .ui_add_unwind(0, 0, 0, 0)
+        .ui_set_entry(0);
+    hdr_neg = match pe_coff_link(demo_x64_windows()) {
+        #linkError -> false,
+        bs -> {
+            lf = read_u32(bs, PE_HDR[#dosLfanewOff]);
+            opt = lf + PE_HDR[#peSigSize] + PE_HDR[#coffHdrSize];
+            bad_chk = sb(append([], bs), PE_LAYOUT[#checksumOff], bitXor(gb(bs, PE_LAYOUT[#checksumOff]), 1));
+            bad_mag = sb(append([], bs), opt + 1, 0x01);
+            bad_mach = sb(sb(append([], bs), lf + 4, 0x4C), lf + 5, 0x01);
+            [bad_chk, bad_mag, bad_mach, [0x4D, 0x5A]].all(b -> !pe_verify_image(b).ok)
+        },
+    };
+    l0 = pe_coff_link(unit_image_new(#x86_64)) is #linkError && pe_coff_link(bad_lib) is #linkError;
+    l1 = pe_coff_link(bad_nm) is #linkError && pe_coff_link(bad_wasm) is #linkError;
+    u0 = !pe_unwind_valid(bad_uw_x, ui_gc_sections(bad_uw_x))
+        && !pe_unwind_valid(bad_uw_a, ui_gc_sections(bad_uw_a));
+    u1 = !pe_unwind_valid(bad_a_sz, ui_gc_sections(bad_a_sz));
+    s0 = import_stub(false, 0x140001000, 0x240001000) is #relocOverflow
+        && import_stub(true, 0x140001000, 0x240001000) is #relocOverflow;
+    [l0, l1, u0, u1, s0, hdr_neg].all(x -> x)
+}
+
+/// RTG oracle entry point (`0` = all 6 PE32+ Win64/ARM64 header, IAT, SEH unwind, and negative checks pass).
+main() -> int = if !oracle_pe32plus_headers_and_subsystem_flags() { 1 } else if !oracle_iat_thunks() {
+    2
+} else if !oracle_seh_pdata_xdata_x64_all_tiers() {
+    3
+} else if !oracle_seh_pdata_xdata_arm64_packed_and_full() {
+    4
+} else if !oracle_base_reloc_dir64_and_determinism() { 5 } else if !oracle_fail_closed_negative_controls() {
+    6
+} else { 0 };
