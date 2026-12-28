@@ -1,0 +1,157 @@
+//! Fail-closed `s1_int_to_lowfloat(v, 0)` elimination (`INEFF-05`, `PortCaps = []`).
+//!
+//! Rewrites `s1_int_to_lowfloat(v, 0)` (`f64(int)`) calls after BigInt range analysis or loop unrolling:
+//! 1. Non-secret compile-time non-BigInt `IR_CONST_I64` -> `IR_CONST_F64` (exact for `|n| <= 2^53`) or
+//!    hardware `IR_I2F` (ties-to-even `cvtsi2sd`/`scvtf`/`fcvt.d.l`/`f64.convert_i64_s` for `|n| > 2^53`).
+//! 2. Provably non-BigInt dynamic `TY_I64` (from `FullRange` / `eff_nb` / proved BigInt-free workspace) ->
+//!    single-instruction hardware `IR_I2F`.
+//! 3. Fails closed on unproven `#int` (preserving `C55` exact BigInt rounding), `uop != 0` (`f32`/`f16`),
+//!    BigInt-tag constants, `#secret` operands, `@cryptosafe` functions, and `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{gi, si};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_bigint_elim_facts.{FullRange, ext_name};
+import stage1_driver.lower_frames.{ExtPool};
+
+local I2F_K = {
+    #absMask -> 9223372036854775807,
+    #maxExactInt -> 9007199254740992,
+    #expBias -> 1023,
+    #mantBits -> 52,
+    #biTagPrefix -> 387709157961,
+};
+
+/// Returns `true` iff 64-bit immediate [c] cannot collide with a tagged `S1BigInt` handle.
+local is_non_bi_imm(c: int) -> bool = shr(c, 24) != I2F_K[#biTagPrefix];
+
+/// Exactly encodes any signed integer [n] with `|n| <= 2^53` to IEEE-754 binary64 bits, or `#inexact`.
+local fold_i64_to_f64_bits(n: int) -> int | #inexact = if n == 0 { 0 } else if n < 0 - I2F_K[#maxExactInt]
+    || n > I2F_K[#maxExactInt] { #inexact } else {
+    neg = n < 0;
+    mag = if neg then 0 - n else n;
+    msb = loop {
+        initial .x = mag;
+        initial .k = 0;
+        while x > 1;
+        (x', k') = (shr(x, 1), k + 1);
+    }.k;
+    rem = mag - shl(1, msb);
+    frac = if msb <= I2F_K[#mantBits] { shl(rem, I2F_K[#mantBits] - msb) } else {
+        shr(rem, msb - I2F_K[#mantBits])
+    };
+    ubits = bitOr(shl(I2F_K[#expBias] + msb, I2F_K[#mantBits]), frac);
+    if neg then bitOr(ubits, bitNot(I2F_K[#absMask])) else ubits
+};
+
+local set_const_f64(f: IrFunc, i: int, bits: int) -> IrFunc = f with {
+    ops = si(f.ops, i, IR[#const_f64]),
+    a0 = si(f.a0, i, 0),
+    a1 = si(f.a1, i, 0),
+    a2 = si(f.a2, i, 0),
+    imm = si(f.imm, i, bits),
+};
+
+local set_i2f(f: IrFunc, i: int, arg: int) -> IrFunc = f with {
+    ops = si(f.ops, i, IR[#i2f]),
+    a0 = si(f.a0, i, arg),
+    a1 = si(f.a1, i, 0),
+    a2 = si(f.a2, i, 0),
+    imm = si(f.imm, i, 0),
+};
+
+/// Returns `(ok, arg_v)` iff instruction [i] is a non-secret `s1_int_to_lowfloat(arg, const 0)` call.
+local match_i2f_call(f: IrFunc, ex: ExtPool, fc: int, i: int) -> (bool, int) {
+    if gi(f.ops, i, -1) != IR[#call]
+        || gi(f.a2, i, 0) != 2
+        || gi(f.types, i, -1) != TY[#f64]
+        || gi(f.secret, i, 0) != 0 {
+        return (false, -1);
+    };
+    if ext_name(ex, fc, gi(f.a0, i, -1)) != "s1_int_to_lowfloat" {
+        return (false, -1);
+    };
+    st = gi(f.a1, i, -1);
+    if st < 0 || st + 1 >= f.call_args.len {
+        return (false, -1);
+    };
+    (arg, uop_v) = (gi(f.call_args, st, -1), gi(f.call_args, st + 1, -1));
+    ok_arg = arg >= 0
+        && arg < f.ops.len
+        && arg != i
+        && gi(f.types, arg, -1) == TY[#i64]
+        && gi(f.secret, arg, 0) == 0;
+    ok_uop = uop_v >= 0
+        && uop_v < f.ops.len
+        && gi(f.ops, uop_v, -1) == IR[#const_i64]
+        && gi(f.secret, uop_v, 0) == 0
+        && gi(f.imm, uop_v, -1) == 0;
+    if ok_arg && ok_uop then (true, arg) else (false, -1)
+}
+
+/// Core rewrite loop transforming proved non-BigInt or constant `s1_int_to_lowfloat(v, 0)` calls.
+local rewrite_i2f_core(f0: IrFunc, ex: ExtPool, fc: int, has_fr: bool, fr: FullRange, ws_free: bool) -> (
+    IrFunc,
+    int,
+) {
+    if f0.cryptosafe || !ex.by_name.contains("s1_int_to_lowfloat") {
+        return (f0, 0);
+    };
+    n = f0.ops.len;
+    r = loop i {
+        initial .f = f0;
+        initial .cnt = 0;
+        while i < n;
+        (ok, arg) = match_i2f_call(f0, ex, fc, i);
+        if ok {
+            if gi(f0.ops, arg, -1) == IR[#const_i64] {
+                cv = gi(f0.imm, arg, 0);
+                if is_non_bi_imm(cv) {
+                    nf = match fold_i64_to_f64_bits(cv) {
+                        #inexact -> set_i2f(f, i, arg),
+                        bits -> set_const_f64(f, i, bits),
+                    };
+                    (f', cnt') = (nf, cnt + 1);
+                };
+            } else {
+                proved = ws_free || has_fr && (gi(fr.known, arg, 0) == 1 || gi(fr.nb, arg, 0) == 1);
+                if proved {
+                    (f', cnt') = (set_i2f(f, i, arg), cnt + 1);
+                };
+            };
+        };
+    };
+    if r.cnt == 0 { (f0, 0) } else if ir_validate(r.f) is [int] { (r.f, r.cnt) } else { (f0, 0) }
+}
+
+local empty_fr() -> FullRange = FullRange(known: [], lo: [], hi: [], bw: [], nn: [], nb: []);
+
+/// Rewrites constant `s1_int_to_lowfloat(const_i64, 0)` calls in [irf] to `IR[#const_f64]` / `IR[#i2f]`.
+optimize_i2f_const_fn(irf: IrFunc, ex: ExtPool, fc: int) -> (IrFunc, int) = rewrite_i2f_core(
+    irf,
+    ex,
+    fc,
+    false,
+    empty_fr(),
+    false,
+);
+
+/// Rewrites `s1_int_to_lowfloat(v, 0)` calls proved non-BigInt by [fr] or [ws_free] to `IR[#const_f64]` /
+/// `IR[#i2f]`, fail-closed via `ir_validate`.
+optimize_i2f_with_range_fn(irf: IrFunc, ex: ExtPool, fc: int, fr: FullRange, ws_free: bool) -> (
+    IrFunc,
+    int,
+) = rewrite_i2f_core(irf, ex, fc, true, fr, ws_free);
+
+/// Rewrites all `s1_int_to_lowfloat(v, 0)` calls in a proved BigInt-free workspace to `IR[#const_f64]` /
+/// `IR[#i2f]`, fail-closed via `ir_validate`.
+optimize_i2f_ws_free_fn(irf: IrFunc, ex: ExtPool, fc: int) -> (IrFunc, int) = rewrite_i2f_core(
+    irf,
+    ex,
+    fc,
+    false,
+    empty_fr(),
+    true,
+);

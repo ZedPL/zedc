@@ -1,0 +1,247 @@
+//! Self-contained Wasm32 exact two's-complement BigInt bitwise runtime (`s1_int_bitand`, `s1_int_bitor`,
+//! `s1_int_bitxor`, `s1_bit_not`, `__rt_bi_bitop`) (`W189-S28-FP-01`, `PortCaps = []`).
+//!
+//! Replaces fail-closed `unreachable` traps on BigInt operands and `> 32`-bit masks with:
+//! 1. Zero-allocation fixnum fast path (`!is_bi(a) && !is_bi(b)`) with `BI_TAG_HI` collision sanitization.
+//! 2. Zero-allocation 64-bit mask fast path for `s1_int_bitand(bi, nonneg_i64_mask)` (covering 56-bit and
+//!    63-bit masks such as `CHK_MASK = 2^56 - 1`).
+//! 3. Single-pass streaming arbitrary-precision two's-complement `__rt_bi_bitop(a, b, op)` (`0=and`, `1=or`,
+//!    `2=xor`) matching `rt_shim.c` / `rt_pure` across all signs and arbitrary limb counts, with zero
+//!    temporary limb buffers and exact `wa_drop_temp_bi` reclamation.
+
+PortCaps = [];
+
+import stage1_driver.wasm_rt_embed_asm.{
+    BI_PTR_MASK,
+    RT_META,
+    WasmRtIdx,
+    wa_blk,
+    wa_body,
+    wa_br,
+    wa_br_if,
+    wa_call,
+    wa_get,
+    wa_i32,
+    wa_i64,
+    wa_is_bi_tag_asm,
+    wa_ld32,
+    wa_op,
+    wa_set,
+    wa_st32,
+};
+import stage1_driver.wasm_rt_embed_bigint_ops.{WasmBiIdx, wa_bi_ld_u64, wa_bi_lptr};
+import stage1_driver.wasm_rt_embed_rc.{wa_drop_temp_bi};
+import wasm_full.consts.{WASM_OP, WASM_VAL};
+
+local U32_MASK = 4294967295;
+
+local wa_end_loop(b: [int]) -> [int] = wa_op(wa_op(wa_br(b, 0), WASM_OP[#end]), WASM_OP[#end]);
+
+/// Returns `true` iff [nm] is handled by `wasm_rt_embed_bigint_bitops`.
+is_bi_bitop_rt_sym(nm: Utf8String) -> bool = nm == "__rt_bi_bitop"
+    || nm == "s1_int_bitand"
+    || nm == "s1_int_bitor"
+    || nm == "s1_int_bitxor"
+    || nm == "s1_bit_not";
+
+/// Returns canonical `(param_types, ret_type)` for a BigInt bitwise runtime symbol [nm], or `#unsupported`.
+bi_bitop_rt_sym_sig(nm: Utf8String) -> ([int], int) | #unsupported {
+    (i32, i64) = (WASM_VAL[#i32], WASM_VAL[#i64]);
+    match nm {
+        "__rt_bi_bitop" -> ([i64, i64, i32], i64),
+        ("s1_int_bitand" | "s1_int_bitor" | "s1_int_bitxor") -> ([i64, i64], i64),
+        "s1_bit_not" -> ([i64], i64),
+        _ -> #unsupported,
+    }
+}
+
+/// Returns direct internal runtime dependencies for a BigInt bitwise runtime symbol [nm].
+bi_bitop_rt_sym_deps(nm: Utf8String) -> [Utf8String] = match nm {
+    "__rt_bi_bitop" -> ["__rt_alloc", "__rt_bi_as_ptr", "__rt_bi_norm", "s1_rc_drop"],
+    ("s1_int_bitand" | "s1_int_bitor" | "s1_int_bitxor" | "s1_bit_not") -> ["__rt_bi_bitop"],
+    _ -> [],
+};
+
+/// Emits streaming two's-complement limb read for operand `(p_loc, s_loc, n_loc, carry_loc)` into `dst_loc`
+/// (`i64`, low 32 bits) using scratch `sum_loc` (`i64`) at loop index `i_loc` (`i32`).
+local emit_twos_limb(
+    b0: [int],
+    p_loc: int,
+    s_loc: int,
+    n_loc: int,
+    i_loc: int,
+    carry_loc: int,
+    dst_loc: int,
+    sum_loc: int,
+) -> [int] {
+    vd = WASM_VAL[#blockVoid];
+    // dst = (i < n) ? zext(ld32(p + (i<<2), 8)) : 0
+    c_in = wa_op(wa_get(wa_get(b0, i_loc), n_loc), WASM_OP[#i32LtS]);
+    b1 = wa_blk(c_in, WASM_OP[#if], WASM_VAL[#i64]);
+    b2 = wa_op(wa_bi_ld_u64(b1, p_loc, i_loc), WASM_OP[#else]);
+    b3 = wa_set(wa_op(wa_i64(b2, 0), WASM_OP[#end]), dst_loc);
+    // if sign < 0: sum = (dst ^ 0xFFFFFFFF) + carry; dst = sum & 0xFFFFFFFF; carry = sum >>u 32
+    b4 = wa_blk(wa_op(wa_i32(wa_get(b3, s_loc), 0), WASM_OP[#i32LtS]), WASM_OP[#if], vd);
+    inv = wa_op(wa_i64(wa_get(b4, dst_loc), U32_MASK), WASM_OP[#i64Xor]);
+    b5 = wa_set(wa_op(wa_get(inv, carry_loc), WASM_OP[#i64Add]), sum_loc);
+    b6 = wa_set(wa_op(wa_i64(wa_get(b5, sum_loc), U32_MASK), WASM_OP[#i64And]), dst_loc);
+    b7 = wa_set(wa_op(wa_i64(wa_get(b6, sum_loc), 32), WASM_OP[#i64ShrU]), carry_loc);
+    wa_op(b7, WASM_OP[#end])
+}
+
+/// Emits `i32` bitwise dispatch on `op_loc` (`0=and`, `1=or`, `2=xor`) for two `i32` locals `(x_loc, y_loc)`.
+local emit_op32_sel(b0: [int], op_loc: int, x_loc: int, y_loc: int) -> [int] {
+    b1 = wa_blk(wa_op(wa_get(b0, op_loc), WASM_OP[#i32Eqz]), WASM_OP[#if], WASM_VAL[#i32]);
+    b2 = wa_op(wa_op(wa_get(wa_get(b1, x_loc), y_loc), WASM_OP[#i32And]), WASM_OP[#else]);
+    b3 = wa_blk(wa_op(wa_i32(wa_get(b2, op_loc), 1), WASM_OP[#i32Eq]), WASM_OP[#if], WASM_VAL[#i32]);
+    b4 = wa_op(wa_op(wa_get(wa_get(b3, x_loc), y_loc), WASM_OP[#i32Or]), WASM_OP[#else]);
+    b5 = wa_op(wa_op(wa_get(wa_get(b4, x_loc), y_loc), WASM_OP[#i32Xor]), WASM_OP[#end]);
+    wa_op(b5, WASM_OP[#end])
+}
+
+/// Emits `i64` bitwise dispatch on `op_loc` (`0=and`, `1=or`, `2=xor`) for two `i64` locals `(x_loc, y_loc)`.
+local emit_op64_sel(b0: [int], op_loc: int, x_loc: int, y_loc: int) -> [int] {
+    b1 = wa_blk(wa_op(wa_get(b0, op_loc), WASM_OP[#i32Eqz]), WASM_OP[#if], WASM_VAL[#i64]);
+    b2 = wa_op(wa_op(wa_get(wa_get(b1, x_loc), y_loc), WASM_OP[#i64And]), WASM_OP[#else]);
+    b3 = wa_blk(wa_op(wa_i32(wa_get(b2, op_loc), 1), WASM_OP[#i32Eq]), WASM_OP[#if], WASM_VAL[#i64]);
+    b4 = wa_op(wa_op(wa_get(wa_get(b3, x_loc), y_loc), WASM_OP[#i64Or]), WASM_OP[#else]);
+    b5 = wa_op(wa_op(wa_get(wa_get(b4, x_loc), y_loc), WASM_OP[#i64Xor]), WASM_OP[#end]);
+    wa_op(b5, WASM_OP[#end])
+}
+
+/// Emits header setup and allocation for `__rt_bi_bitop(a: i64, b: i64, op: i32) -> i64`.
+local emit_bi_bitop_init(idx: WasmRtIdx, bidx: WasmBiIdx) -> [int] {
+    // params: 0=a(i64), 1=b(i64), 2=op(i32) i32 locals 3..15: 3=pa, 4=pb, 5=sa, 6=sb, 7=na, 8=nb, 9=n, 10=pr,
+    // 11=i, 12=ea, 13=eb, 14=er, 15=tr i64 locals 16..22: 16=ca, 17=cb, 18=cr, 19=ta, 20=tb, 21=sum, 22=res
+    b0 = wa_set(wa_call(wa_get(wa_set(wa_call(wa_get([], 0), bidx.f_as_ptr), 3), 1), bidx.f_as_ptr), 4);
+    b1 = wa_set(wa_ld32(wa_get(wa_set(wa_ld32(wa_get(b0, 3), 0), 5), 4), 0), 6);
+    b2 = wa_set(wa_ld32(wa_get(wa_set(wa_ld32(wa_get(b1, 3), 4), 7), 4), 4), 8);
+    mx = wa_op(wa_op(wa_get(wa_get(wa_get(wa_get(b2, 7), 8), 7), 8), WASM_OP[#i32GtS]), WASM_OP[#select]);
+    b3 = wa_set(wa_op(wa_i32(mx, 1), WASM_OP[#i32Add]), 9);
+    nb = wa_op(wa_i32(wa_op(wa_i32(wa_get(b3, 9), 2), WASM_OP[#i32Shl]), 8), WASM_OP[#i32Add]);
+    b4 = wa_set(wa_op(wa_call(wa_i64(nb, RT_META[#kindBi]), idx.f_alloc), WASM_OP[#i32WrapI64]), 10);
+    ea = wa_op(wa_op(wa_i32(wa_get(wa_i32(wa_i32(b4, -1), 0), 5), 0), WASM_OP[#i32LtS]), WASM_OP[#select]);
+    b5 = wa_set(ea, 12);
+    eb = wa_op(wa_op(wa_i32(wa_get(wa_i32(wa_i32(b5, -1), 0), 6), 0), WASM_OP[#i32LtS]), WASM_OP[#select]);
+    b6 = wa_set(emit_op32_sel(wa_set(eb, 13), 2, 12, 13), 14);
+    b7a = wa_st32(
+        wa_op(
+            wa_op(wa_i32(wa_get(wa_i32(wa_i32(wa_get(b6, 10), -1), 1), 14), 0), WASM_OP[#i32Ne]),
+            WASM_OP[#select],
+        ),
+        0,
+    );
+    b7b = wa_st32(wa_get(wa_get(b7a, 10), 9), 4);
+    ca = wa_op(wa_op(wa_i32(wa_get(wa_i64(wa_i64(b7b, 1), 0), 5), 0), WASM_OP[#i32LtS]), WASM_OP[#select]);
+    b8 = wa_set(ca, 16);
+    cb = wa_op(wa_op(wa_i32(wa_get(wa_i64(wa_i64(b8, 1), 0), 6), 0), WASM_OP[#i32LtS]), WASM_OP[#select]);
+    b9 = wa_set(cb, 17);
+    cr = wa_op(wa_op(wa_i32(wa_get(wa_i64(wa_i64(b9, 1), 0), 14), 0), WASM_OP[#i32Ne]), WASM_OP[#select]);
+    wa_set(cr, 18)
+}
+
+/// Emits `__rt_bi_bitop(a: i64, b: i64, op: i32) -> i64` exact arbitrary-precision two's-complement bitop.
+local emit_bi_bitop_rt(idx: WasmRtIdx, bidx: WasmBiIdx) -> [int] {
+    vd = WASM_VAL[#blockVoid];
+    b0 = emit_bi_bitop_init(idx, bidx);
+    b1 = wa_blk(wa_blk(wa_set(wa_i32(b0, 0), 11), WASM_OP[#block], vd), WASM_OP[#loop], vd);
+    b2 = wa_br_if(wa_op(wa_get(wa_get(b1, 11), 9), WASM_OP[#i32GeS]), 1);
+    b3 = emit_twos_limb(b2, 3, 5, 7, 11, 16, 19, 21);
+    b4 = emit_twos_limb(b3, 4, 6, 8, 11, 17, 20, 21);
+    b5 = wa_set(wa_op(emit_op64_sel(b4, 2, 19, 20), WASM_OP[#i32WrapI64]), 15);
+    // if er != 0: sum = (zext(tr) ^ 0xFFFFFFFF) + cr; tr = i32.wrap_i64(sum); cr = sum >>u 32
+    b6 = wa_blk(wa_op(wa_i32(wa_get(b5, 14), 0), WASM_OP[#i32Ne]), WASM_OP[#if], vd);
+    r_inv = wa_op(wa_i64(wa_op(wa_get(b6, 15), WASM_OP[#i64ExtendI32U]), U32_MASK), WASM_OP[#i64Xor]);
+    b7 = wa_set(wa_op(wa_get(r_inv, 18), WASM_OP[#i64Add]), 21);
+    b8 = wa_set(wa_op(wa_get(b7, 21), WASM_OP[#i32WrapI64]), 15);
+    b9 = wa_op(wa_set(wa_op(wa_i64(wa_get(b8, 21), 32), WASM_OP[#i64ShrU]), 18), WASM_OP[#end]);
+    b10 = wa_st32(wa_get(wa_bi_lptr(b9, 10, 11), 15), 8);
+    b11 = wa_end_loop(wa_set(wa_op(wa_i32(wa_get(b10, 11), 1), WASM_OP[#i32Add]), 11));
+    b12 = wa_set(wa_call(wa_get(b11, 10), bidx.f_norm), 22);
+    b13 = wa_drop_temp_bi(wa_drop_temp_bi(b12, idx, 0, 3), idx, 1, 4);
+    wa_body([(13, WASM_VAL[#i32]), (7, WASM_VAL[#i64])], wa_get(b13, 22))
+}
+
+/// Emits zero-alloc 64-bit mask fast path when `bi_loc` is a tagged BigInt and `m_loc` is non-negative `i64`.
+local emit_bitand_bi_mask_fast(b0: [int], bi_loc: int, m_loc: int, p_loc: int, r_loc: int) -> [int] {
+    vd = WASM_VAL[#blockVoid];
+    c0 = wa_op(
+        wa_op(wa_is_bi_tag_asm(wa_is_bi_tag_asm(b0, bi_loc), m_loc), WASM_OP[#i32Eqz]),
+        WASM_OP[#i32And],
+    );
+    c1 = wa_op(wa_op(wa_i64(wa_get(c0, m_loc), 0), WASM_OP[#i64GeS]), WASM_OP[#i32And]);
+    b1 = wa_blk(c1, WASM_OP[#if], vd);
+    p0 = wa_op(
+        wa_i32(
+            wa_op(wa_i32(wa_op(wa_get(b1, bi_loc), WASM_OP[#i32WrapI64]), BI_PTR_MASK), WASM_OP[#i32And]),
+            3,
+        ),
+        WASM_OP[#i32Shl],
+    );
+    b2 = wa_set(p0, p_loc);
+    b3 = wa_blk(wa_op(wa_i32(wa_ld32(wa_get(b2, p_loc), 4), 1), WASM_OP[#i32GeS]), WASM_OP[#if], vd);
+    b4 = wa_set(wa_op(wa_ld32(wa_get(b3, p_loc), 8), WASM_OP[#i64ExtendI32U]), r_loc);
+    b5 = wa_blk(wa_op(wa_i32(wa_ld32(wa_get(b4, p_loc), 4), 2), WASM_OP[#i32GeS]), WASM_OP[#if], vd);
+    hi = wa_op(
+        wa_i64(wa_op(wa_ld32(wa_get(wa_get(b5, r_loc), p_loc), 12), WASM_OP[#i64ExtendI32U]), 32),
+        WASM_OP[#i64Shl],
+    );
+    b6 = wa_op(wa_set(wa_op(hi, WASM_OP[#i64Or]), r_loc), WASM_OP[#end]);
+    b7 = wa_blk(wa_op(wa_i32(wa_ld32(wa_get(b6, p_loc), 0), 0), WASM_OP[#i32LtS]), WASM_OP[#if], vd);
+    b8 = wa_op(wa_set(wa_op(wa_get(wa_i64(b7, 0), r_loc), WASM_OP[#i64Sub]), r_loc), WASM_OP[#end]);
+    b9 = wa_set(wa_op(wa_get(wa_get(b8, r_loc), m_loc), WASM_OP[#i64And]), r_loc);
+    b10 = wa_blk(wa_op(wa_is_bi_tag_asm(b9, r_loc), WASM_OP[#i32Eqz]), WASM_OP[#if], vd);
+    wa_op(
+        wa_op(wa_op(wa_op(wa_get(b10, r_loc), WASM_OP[#return]), WASM_OP[#end]), WASM_OP[#end]),
+        WASM_OP[#end],
+    )
+}
+
+/// Emits `s1_int_bitand(a, b)` with fixnum + 64-bit mask fast paths and `__rt_bi_bitop` fallback.
+local emit_int_bitand_bi(bidx: WasmBiIdx) -> [int] {
+    vd = WASM_VAL[#blockVoid];
+    // params: 0=a, 1=b (i64); locals: 2=p(i32), 3=r(i64)
+    c_plain = wa_op(wa_op(wa_is_bi_tag_asm(wa_is_bi_tag_asm([], 0), 1), WASM_OP[#i32Or]), WASM_OP[#i32Eqz]);
+    b0 = wa_blk(c_plain, WASM_OP[#if], vd);
+    b1 = wa_set(wa_op(wa_get(wa_get(b0, 0), 1), WASM_OP[#i64And]), 3);
+    b2 = wa_blk(wa_op(wa_is_bi_tag_asm(b1, 3), WASM_OP[#i32Eqz]), WASM_OP[#if], vd);
+    b3 = wa_op(wa_op(wa_op(wa_get(b2, 3), WASM_OP[#return]), WASM_OP[#end]), WASM_OP[#end]);
+    b4 = emit_bitand_bi_mask_fast(emit_bitand_bi_mask_fast(b3, 0, 1, 2, 3), 1, 0, 2, 3);
+    wa_body(
+        [(1, WASM_VAL[#i32]), (1, WASM_VAL[#i64])],
+        wa_call(wa_i32(wa_get(wa_get(b4, 0), 1), 0), bidx.f_bitop),
+    )
+}
+
+/// Emits `s1_int_bitor(a, b)` (`op=1`) or `s1_int_bitxor(a, b)` (`op=2`) with fixnum fast path.
+local emit_int_bitor_xor_bi(bidx: WasmBiIdx, wop: int, op_code: int) -> [int] {
+    vd = WASM_VAL[#blockVoid];
+    // params: 0=a, 1=b (i64); local: 2=r(i64)
+    c_plain = wa_op(wa_op(wa_is_bi_tag_asm(wa_is_bi_tag_asm([], 0), 1), WASM_OP[#i32Or]), WASM_OP[#i32Eqz]);
+    b0 = wa_blk(c_plain, WASM_OP[#if], vd);
+    b1 = wa_set(wa_op(wa_get(wa_get(b0, 0), 1), wop), 2);
+    b2 = wa_blk(wa_op(wa_is_bi_tag_asm(b1, 2), WASM_OP[#i32Eqz]), WASM_OP[#if], vd);
+    b3 = wa_op(wa_op(wa_op(wa_get(b2, 2), WASM_OP[#return]), WASM_OP[#end]), WASM_OP[#end]);
+    wa_body([(1, WASM_VAL[#i64])], wa_call(wa_i32(wa_get(wa_get(b3, 0), 1), op_code), bidx.f_bitop))
+}
+
+/// Emits `s1_bit_not(a)` (`~a == a ^ -1`) with fixnum fast path and `__rt_bi_bitop(a, -1, 2)` fallback.
+local emit_bit_not_bi(bidx: WasmBiIdx) -> [int] {
+    vd = WASM_VAL[#blockVoid];
+    // param: 0=a(i64); local: 1=r(i64)
+    b0 = wa_blk(wa_op(wa_is_bi_tag_asm([], 0), WASM_OP[#i32Eqz]), WASM_OP[#if], vd);
+    b1 = wa_set(wa_op(wa_i64(wa_get(b0, 0), -1), WASM_OP[#i64Xor]), 1);
+    b2 = wa_blk(wa_op(wa_is_bi_tag_asm(b1, 1), WASM_OP[#i32Eqz]), WASM_OP[#if], vd);
+    b3 = wa_op(wa_op(wa_op(wa_get(b2, 1), WASM_OP[#return]), WASM_OP[#end]), WASM_OP[#end]);
+    wa_body([(1, WASM_VAL[#i64])], wa_call(wa_i32(wa_i64(wa_get(b3, 0), -1), 2), bidx.f_bitop))
+}
+
+/// Dispatches Code-section body emission for any embedded BigInt bitwise runtime symbol [nm].
+emit_bi_bitop_rt_body(nm: Utf8String, idx: WasmRtIdx, bidx: WasmBiIdx) -> [int] = match nm {
+    "__rt_bi_bitop" -> emit_bi_bitop_rt(idx, bidx),
+    "s1_int_bitand" -> emit_int_bitand_bi(bidx),
+    "s1_int_bitor" -> emit_int_bitor_xor_bi(bidx, WASM_OP[#i64Or], 1),
+    "s1_int_bitxor" -> emit_int_bitor_xor_bi(bidx, WASM_OP[#i64Xor], 2),
+    "s1_bit_not" -> emit_bit_not_bi(bidx),
+    _ -> wa_body([], wa_op([], WASM_OP[#unreachable])),
+};
