@@ -8,8 +8,8 @@
   Module: verify/lean/V091CodemodAstPreserveSound.lean
   Task:   w95_lean_09_v091_codemod
   Mirrors:
-    - scripts/codemod_v091_grammar.py (`CodemodWalker`, `transform_source`)
-    - scripts/tests/test_codemod_v091_grammar.py (Tests 01–32)
+    - zed/selfhost/tooling/codemod_v091_grammar.zed (`transform_source`, `verify_idempotent`, `check_file_v091`)
+    - zed/selfhost/stage1_driver/tests/w231_11_codemod_v091_grammar_rtg_tests.zed
     - zed/selfhost/syntax/post_blitz_grammar_rules.zed
       (`E_SYN_EMPTY_STMT`, `E_SYN_MISSING_SEMI`, `E_SYN_UNDOTTED_FIELD_REF`)
 

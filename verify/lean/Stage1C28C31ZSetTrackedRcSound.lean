@@ -13,7 +13,8 @@
     - `zed/selfhost/stage1_driver/rc_meta.zed` (`RC_KIND`, `RT_RET`, `s1_box_mask48`, `rt_call_rc_sig`)
     - `zed/selfhost/stage1_driver/rc_meta_syms.zed` (`RT_RC_PTR_SYMS` for `s1_zset_*`)
     - `zed/selfhost/stage1_driver/lower_builtins_rt.zed` (`zset`, `zset_*` `#any` lowering)
-    - `zed/selfhost/stage1_driver/lower_rt_coll_check.zed` (`is_zset_elem_ty`, `lower_arr_stream_method`)
+    - `zed/selfhost/stage1_driver/lower_iset_ctor.zed` (`is_zset_elem_ty`)
+    - `zed/selfhost/stage1_driver/lower_rt_coll_check.zed` (`lower_arr_stream_method`)
     - `zed/selfhost/stage1_driver/tests/issue14_dbsp_stream_zset64_rtg_tests.zed`
 
   Scope:
