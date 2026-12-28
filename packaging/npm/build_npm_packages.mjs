@@ -53,6 +53,20 @@ const PLATFORMS = [
 
 const optionalDependencies = {};
 
+function assertStandaloneRegularFile(filePath, label) {
+  let st;
+  try {
+    st = fs.lstatSync(filePath);
+  } catch (_) {
+    console.error(`build_npm_packages: ERROR: missing ${label}: ${filePath}`);
+    process.exit(1);
+  }
+  if (st.isSymbolicLink() || !st.isFile() || st.size <= 0) {
+    console.error(`build_npm_packages: ERROR: ${label} must be a non-empty standalone regular file: ${filePath}`);
+    process.exit(1);
+  }
+}
+
 for (const p of PLATFORMS) {
   for (const badSub of ["lib", "lib64"]) {
     const srcBinLib = path.join(binariesRoot, p.dir, "bin", badSub);
@@ -66,12 +80,21 @@ for (const p of PLATFORMS) {
   fs.mkdirSync(binDir, { recursive: true });
   for (const name of ["zedc", "zedi", "zedsh"]) {
     const src = path.join(binariesRoot, p.dir, "bin", `${name}${p.ext}`);
+    assertStandaloneRegularFile(src, `bin/${name}${p.ext} for ${p.pkg}`);
     const dst = path.join(binDir, `${name}${p.ext}`);
     fs.copyFileSync(src, dst);
     if (!p.ext) fs.chmodSync(dst, 0o755);
   }
   const crossSrc = path.join(binariesRoot, p.dir, "bin", `zedc-cross${p.ext}`);
-  if (fs.existsSync(crossSrc)) {
+  let hasCross = false;
+  try {
+    fs.lstatSync(crossSrc);
+    hasCross = true;
+  } catch (_) {
+    hasCross = false;
+  }
+  if (hasCross) {
+    assertStandaloneRegularFile(crossSrc, `bin/zedc-cross${p.ext} for ${p.pkg}`);
     const crossDst = path.join(binDir, `zedc-cross${p.ext}`);
     fs.copyFileSync(crossSrc, crossDst);
     if (!p.ext) fs.chmodSync(crossDst, 0o755);
@@ -82,17 +105,25 @@ for (const p of PLATFORMS) {
 
   const pureRtArchiveSrc = path.join(binariesRoot, p.dir, "lib", "zed", "rt", "libzed_rt_pure.a");
   const pureStartObjSrc = path.join(binariesRoot, p.dir, "lib", "zed", "rt", "zed_start.o");
-  const hasPureRtArchive = fs.existsSync(pureRtArchiveSrc) && fs.statSync(pureRtArchiveSrc).size > 0;
-  const hasPureStartObj = fs.existsSync(pureStartObjSrc) && fs.statSync(pureStartObjSrc).size > 0;
-  if (requirePureRt || hasPureRtArchive || hasPureStartObj) {
-    if (!hasPureRtArchive) {
-      console.error(`build_npm_packages: ERROR: missing lib/zed/rt/libzed_rt_pure.a for ${p.pkg}: ${pureRtArchiveSrc}`);
-      process.exit(1);
+  const hasPureRtEntry = (() => {
+    try {
+      fs.lstatSync(pureRtArchiveSrc);
+      return true;
+    } catch (_) {
+      return false;
     }
-    if (!hasPureStartObj) {
-      console.error(`build_npm_packages: ERROR: missing lib/zed/rt/zed_start.o for ${p.pkg}: ${pureStartObjSrc}`);
-      process.exit(1);
+  })();
+  const hasPureStartEntry = (() => {
+    try {
+      fs.lstatSync(pureStartObjSrc);
+      return true;
+    } catch (_) {
+      return false;
     }
+  })();
+  if (requirePureRt || hasPureRtEntry || hasPureStartEntry) {
+    assertStandaloneRegularFile(pureRtArchiveSrc, `lib/zed/rt/libzed_rt_pure.a for ${p.pkg}`);
+    assertStandaloneRegularFile(pureStartObjSrc, `lib/zed/rt/zed_start.o for ${p.pkg}`);
     const libZedRtDir = path.join(pkgDir, "lib", "zed", "rt");
     fs.mkdirSync(libZedRtDir, { recursive: true });
     const pureRtArchiveDst = path.join(libZedRtDir, "libzed_rt_pure.a");
@@ -182,10 +213,10 @@ for (const p of PLATFORMS) {
 const mainDir = path.join(outDir, "cli");
 fs.mkdirSync(path.join(mainDir, "bin"), { recursive: true });
 
-const launcherSource = `#!/usr/bin/env node
+function makeLauncherSource(toolName) {
+  return `#!/usr/bin/env node
 const { spawn } = require("node:child_process");
-const path = require("node:path");
-const tool = path.basename(process.argv[1]).replace(/\\.(js|cjs|cmd|ps1)$/i, "");
+const tool = ${JSON.stringify(toolName)};
 const key = \`\${process.platform}-\${process.arch}\`;
 const pkg = \`@zedpl/cli-\${key}\`;
 const ext = process.platform === "win32" ? ".exe" : "";
@@ -234,10 +265,11 @@ child.on("exit", (code, signal) => {
   process.exit(code === null ? 1 : code);
 });
 `;
+}
 
 for (const name of ["zedc", "zedc-cross", "zedi", "zedsh"]) {
   const f = path.join(mainDir, "bin", `${name}.js`);
-  fs.writeFileSync(f, launcherSource, { mode: 0o755 });
+  fs.writeFileSync(f, makeLauncherSource(name), { mode: 0o755 });
 }
 
 const cliReadme = `<p align="center">

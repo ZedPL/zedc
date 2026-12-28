@@ -23,6 +23,14 @@ COPY dist/oci/${TARGETARCH}/zedsh /usr/local/bin/zedsh
 COPY dist/oci/${TARGETARCH}/lib/zed/ /usr/local/lib/zed/
 
 RUN mkdir -p /usr/local/lib/zed/rt /usr/local/lib/zed/backends \
+    && for bad in lib lib64; do \
+         test ! -e "/usr/local/bin/${bad}" && test ! -L "/usr/local/bin/${bad}" \
+           || { echo "ERROR: forbidden nested ${bad} directory inside /usr/local/bin" >&2; exit 1; }; \
+       done \
+    && for b in zedc zedc-cross zedi zedsh; do \
+         test -f "/usr/local/bin/${b}" && test ! -L "/usr/local/bin/${b}" && test -s "/usr/local/bin/${b}" \
+           || { echo "ERROR: missing or non-standalone /usr/local/bin/${b}" >&2; exit 1; }; \
+       done \
     && chmod 0755 /usr/local/bin/zedc /usr/local/bin/zedc-cross /usr/local/bin/zedi /usr/local/bin/zedsh \
     && test -s /usr/local/lib/zed/rt/libzed_rt_pure.a \
     && test -s /usr/local/lib/zed/rt/zed_start.o \

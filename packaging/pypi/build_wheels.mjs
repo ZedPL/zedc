@@ -167,11 +167,35 @@ const initPy = Buffer.from(
   "utf8",
 );
 
-for (const w of WHEELS) {
-  const srcBinLib = path.join(binariesRoot, w.dir, "bin", "lib");
-  if (fs.existsSync(srcBinLib)) {
-    console.error(`build_wheels: ERROR: forbidden bin/lib directory present for ${w.dir}: ${srcBinLib}`);
+function readStandaloneRegularFile(filePath, label) {
+  let st;
+  try {
+    st = fs.lstatSync(filePath);
+  } catch (_) {
+    console.error(`build_wheels: ERROR: missing ${label}: ${filePath}`);
     process.exit(1);
+  }
+  if (st.isSymbolicLink() || !st.isFile() || st.size <= 0) {
+    console.error(`build_wheels: ERROR: ${label} must be a non-empty standalone regular file: ${filePath}`);
+    process.exit(1);
+  }
+  return fs.readFileSync(filePath);
+}
+
+for (const w of WHEELS) {
+  for (const badSub of ["lib", "lib64"]) {
+    const srcBinLib = path.join(binariesRoot, w.dir, "bin", badSub);
+    let badExists = false;
+    try {
+      fs.lstatSync(srcBinLib);
+      badExists = true;
+    } catch (_) {
+      badExists = false;
+    }
+    if (badExists) {
+      console.error(`build_wheels: ERROR: forbidden bin/${badSub} directory present for ${w.dir}: ${srcBinLib}`);
+      process.exit(1);
+    }
   }
   const tags = w.tag.split(".").map((t) => `Tag: py3-none-${t}`);
   const wheelMeta = Buffer.from(
@@ -187,15 +211,22 @@ for (const w of WHEELS) {
     const src = path.join(binariesRoot, w.dir, "bin", `${bin}${w.ext}`);
     entries.push({
       name: `${dataScripts}/${bin}${w.ext}`,
-      data: fs.readFileSync(src),
+      data: readStandaloneRegularFile(src, `bin/${bin}${w.ext} for ${w.dir}`),
       mode: 0o100755,
     });
   }
   const crossSrc = path.join(binariesRoot, w.dir, "bin", `zedc-cross${w.ext}`);
-  if (fs.existsSync(crossSrc)) {
+  let hasCross = false;
+  try {
+    fs.lstatSync(crossSrc);
+    hasCross = true;
+  } catch (_) {
+    hasCross = false;
+  }
+  if (hasCross) {
     entries.push({
       name: `${dataScripts}/zedc-cross${w.ext}`,
-      data: fs.readFileSync(crossSrc),
+      data: readStandaloneRegularFile(crossSrc, `bin/zedc-cross${w.ext} for ${w.dir}`),
       mode: 0o100755,
     });
   } else if (requireCross) {
@@ -205,25 +236,31 @@ for (const w of WHEELS) {
 
   const pureRtArchiveSrc = path.join(binariesRoot, w.dir, "lib", "zed", "rt", "libzed_rt_pure.a");
   const pureStartObjSrc = path.join(binariesRoot, w.dir, "lib", "zed", "rt", "zed_start.o");
-  const hasPureRtArchive = fs.existsSync(pureRtArchiveSrc) && fs.statSync(pureRtArchiveSrc).size > 0;
-  const hasPureStartObj = fs.existsSync(pureStartObjSrc) && fs.statSync(pureStartObjSrc).size > 0;
-  if (requirePureRt || hasPureRtArchive || hasPureStartObj) {
-    if (!hasPureRtArchive) {
-      console.error(`build_wheels: ERROR: missing lib/zed/rt/libzed_rt_pure.a for ${w.dir}: ${pureRtArchiveSrc}`);
-      process.exit(1);
+  const hasPureRtEntry = (() => {
+    try {
+      fs.lstatSync(pureRtArchiveSrc);
+      return true;
+    } catch (_) {
+      return false;
     }
-    if (!hasPureStartObj) {
-      console.error(`build_wheels: ERROR: missing lib/zed/rt/zed_start.o for ${w.dir}: ${pureStartObjSrc}`);
-      process.exit(1);
+  })();
+  const hasPureStartEntry = (() => {
+    try {
+      fs.lstatSync(pureStartObjSrc);
+      return true;
+    } catch (_) {
+      return false;
     }
+  })();
+  if (requirePureRt || hasPureRtEntry || hasPureStartEntry) {
     entries.push({
       name: `${dataRoot}/lib/zed/rt/libzed_rt_pure.a`,
-      data: fs.readFileSync(pureRtArchiveSrc),
+      data: readStandaloneRegularFile(pureRtArchiveSrc, `lib/zed/rt/libzed_rt_pure.a for ${w.dir}`),
       mode: 0o100644,
     });
     entries.push({
       name: `${dataRoot}/lib/zed/rt/zed_start.o`,
-      data: fs.readFileSync(pureStartObjSrc),
+      data: readStandaloneRegularFile(pureStartObjSrc, `lib/zed/rt/zed_start.o for ${w.dir}`),
       mode: 0o100644,
     });
   }
@@ -235,7 +272,14 @@ for (const w of WHEELS) {
       .readdirSync(backendsSrcDir)
       .filter((name) => name.startsWith("libzed_"))
       .sort()
-      .filter((name) => fs.statSync(path.join(backendsSrcDir, name)).isFile());
+      .filter((name) => {
+        const st = fs.lstatSync(path.join(backendsSrcDir, name));
+        if (st.isSymbolicLink()) {
+          console.error(`build_wheels: ERROR: symlinked backend dynlib forbidden in wheel for ${w.dir}: ${name}`);
+          process.exit(1);
+        }
+        return st.isFile();
+      });
   }
   if (requireBackends && backendFiles.length === 0) {
     console.error(`build_wheels: ERROR: missing lib/zed/backends/libzed_* for ${w.dir}: ${backendsSrcDir}`);

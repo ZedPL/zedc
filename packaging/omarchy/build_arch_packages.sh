@@ -181,23 +181,33 @@ build_pkg() {
   fi
   install -m755 "${src}/bin/zedi" "${pkgroot}/usr/bin/zedi"
   install -m755 "${src}/bin/zedsh" "${pkgroot}/usr/bin/zedsh"
-  if [ -s "${src}/lib/zed/rt/libzed_rt_pure.a" ] || [ -s "${src}/lib/zed/rt/zed_start.o" ] || [ "$REQUIRE_PURE_RT" = "1" ]; then
-    [ -s "${src}/lib/zed/rt/libzed_rt_pure.a" ] || die "missing libzed_rt_pure.a for ${arch}: ${src}/lib/zed/rt/libzed_rt_pure.a"
-    [ -s "${src}/lib/zed/rt/zed_start.o" ] || die "missing zed_start.o for ${arch}: ${src}/lib/zed/rt/zed_start.o"
+  if [ -e "${src}/lib/zed/rt/libzed_rt_pure.a" ] || [ -L "${src}/lib/zed/rt/libzed_rt_pure.a" ] \
+    || [ -e "${src}/lib/zed/rt/zed_start.o" ] || [ -L "${src}/lib/zed/rt/zed_start.o" ] \
+    || [ "$REQUIRE_PURE_RT" = "1" ]; then
+    [ -f "${src}/lib/zed/rt/libzed_rt_pure.a" ] && [ ! -L "${src}/lib/zed/rt/libzed_rt_pure.a" ] && [ -s "${src}/lib/zed/rt/libzed_rt_pure.a" ] \
+      || die "missing or invalid libzed_rt_pure.a for ${arch}: ${src}/lib/zed/rt/libzed_rt_pure.a"
+    [ -f "${src}/lib/zed/rt/zed_start.o" ] && [ ! -L "${src}/lib/zed/rt/zed_start.o" ] && [ -s "${src}/lib/zed/rt/zed_start.o" ] \
+      || die "missing or invalid zed_start.o for ${arch}: ${src}/lib/zed/rt/zed_start.o"
     install -Dm644 "${src}/lib/zed/rt/libzed_rt_pure.a" "${pkgroot}/usr/lib/zed/rt/libzed_rt_pure.a"
     install -Dm644 "${src}/lib/zed/rt/zed_start.o" "${pkgroot}/usr/lib/zed/rt/zed_start.o"
   fi
   local has_backends=0
   if [ -d "${src}/lib/zed/backends" ]; then
-    local be
+    local be be_name
     for be in "${src}/lib/zed/backends"/libzed_*; do
+      [ -e "$be" ] || [ -L "$be" ] || continue
+      be_name="$(basename "$be")"
+      case "$be_name" in
+        *.so|*.so.*) ;;
+        *) die "Linux Arch package backend dynlib must end with .so for ${arch}: ${be}" ;;
+      esac
       if [ -L "$be" ]; then
         mkdir -p "${pkgroot}/usr/lib/zed/backends"
-        cp -P "$be" "${pkgroot}/usr/lib/zed/backends/$(basename "$be")"
+        cp -P "$be" "${pkgroot}/usr/lib/zed/backends/${be_name}"
         has_backends=1
       elif [ -f "$be" ]; then
         [ -s "$be" ] || die "empty backend dynlib for ${arch}: ${be}"
-        install -Dm755 "$be" "${pkgroot}/usr/lib/zed/backends/$(basename "$be")"
+        install -Dm755 "$be" "${pkgroot}/usr/lib/zed/backends/${be_name}"
         has_backends=1
       fi
     done

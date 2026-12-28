@@ -44,23 +44,32 @@ const vars = {
   __SHA256_AARCH64_WINDOWS__: needSum(`zedpl-v${version}-aarch64-windows.zip`),
 };
 
-function render(srcRel, dstRel) {
-  let txt = fs.readFileSync(srcRel, "utf8");
-  for (const [k, v] of Object.entries(vars)) {
-    txt = txt.split(k).join(v);
-  }
+const FORBIDDEN_BRAND_RE = new RegExp("zed" + "lang", "i");
+
+function validateManifestText(txt, srcRel, dstRel) {
   const leftover = txt.match(/__[A-Z][A-Z0-9_]+__/g);
   if (leftover) {
     throw new Error(
       `Unexpanded placeholder(s) in ${srcRel} -> ${dstRel}: ${[...new Set(leftover)].join(", ")}`,
     );
   }
-  if (/(^|[^A-Za-z0-9_])bin[\\/]+lib(?:64)?([\\/]|$)|\/usr\/bin\/+lib(?:64)?|%\{_bindir\}\/+lib(?:64)?/i.test(txt)) {
+  if (/(^|[^A-Za-z0-9_])bin[\\/]+(?:\.[\\/]+)?lib(?:64)?([\\/]|$)|\/usr\/bin\/+(?:\.\/+)?lib(?:64)?|%\{_bindir\}\/+(?:\.\/+)?lib(?:64)?/i.test(txt)) {
     throw new Error(`Forbidden bin/lib path detected in rendered manifest ${srcRel} -> ${dstRel}`);
   }
   if (/\bln\s+-sf?\s+zedc\b/.test(txt)) {
     throw new Error(`Forbidden zedc symlink detected in rendered manifest ${srcRel} -> ${dstRel}`);
   }
+  if (FORBIDDEN_BRAND_RE.test(txt)) {
+    throw new Error(`Forbidden stale branding detected in rendered manifest ${srcRel} -> ${dstRel}`);
+  }
+}
+
+function render(srcRel, dstRel) {
+  let txt = fs.readFileSync(srcRel, "utf8");
+  for (const [k, v] of Object.entries(vars)) {
+    txt = txt.split(k).join(v);
+  }
+  validateManifestText(txt, srcRel, dstRel);
   if (dstRel.endsWith(".json")) {
     JSON.parse(txt);
   }
@@ -70,13 +79,21 @@ function render(srcRel, dstRel) {
   console.log(`rendered ${dstRel}`);
 }
 
+function copyValidated(srcRel, dstRel) {
+  const txt = fs.readFileSync(srcRel, "utf8");
+  validateManifestText(txt, srcRel, dstRel);
+  const dst = path.join(outDir, dstRel);
+  fs.mkdirSync(path.dirname(dst), { recursive: true });
+  fs.writeFileSync(dst, txt, "utf8");
+}
+
 render("packaging/homebrew/zedpl.rb.tmpl", "homebrew/Formula/zedpl.rb");
 render("packaging/scoop/zedpl.json.tmpl", "scoop/bucket/zedpl.json");
 render("packaging/omarchy/PKGBUILD.tmpl", "omarchy/PKGBUILD");
 render("packaging/omarchy/.omarchy/package.json.tmpl", "omarchy/.omarchy/package.json");
-fs.copyFileSync("packaging/omarchy/zedpl-bin.install", path.join(outDir, "omarchy/zedpl-bin.install"));
+copyValidated("packaging/omarchy/zedpl-bin.install", "omarchy/zedpl-bin.install");
 render("packaging/aur/PKGBUILD.tmpl", "aur/PKGBUILD");
-fs.copyFileSync("packaging/aur/zedpl-bin.install", path.join(outDir, "aur/zedpl-bin.install"));
+copyValidated("packaging/aur/zedpl-bin.install", "aur/zedpl-bin.install");
 render("packaging/copr/zedpl.spec.tmpl", "copr/zedpl.spec");
 render("packaging/chocolatey/zedpl.nuspec.tmpl", "chocolatey/zedpl.nuspec");
 render(

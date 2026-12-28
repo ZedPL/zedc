@@ -98,10 +98,10 @@ CANONICAL_BACKEND_STEMS=(
   libzed_os_wasi
 )
 
-# Verify zero forbidden package/bin/lib entries across ALL 6 packed platform tarballs.
+# Verify zero forbidden package/bin/lib or package/bin/lib64 entries across ALL 6 packed platform tarballs.
 for plat_tgz in "${OUT_TARBALLS_ABS}/platforms"/*.tgz; do
-  if tar -tzf "$plat_tgz" | grep -Eq '^package/bin/lib(/|$)'; then
-    die "forbidden package/bin/lib path present in ${plat_tgz}"
+  if tar -tzf "$plat_tgz" | grep -Eq '^package/bin/lib(64)?(/|$)'; then
+    die "forbidden package/bin/lib or package/bin/lib64 path present in ${plat_tgz}"
   fi
 done
 
@@ -161,6 +161,7 @@ fi
 "$SMOKE_DIR/node_modules/.bin/zedsh" --version
 HOST_PKG_DIR="${SMOKE_DIR}/node_modules/@zedpl/cli-${NPM_OS}-${NPM_ARCH}"
 [ ! -e "${HOST_PKG_DIR}/bin/lib" ] || die "installed npm package contains forbidden bin/lib"
+[ ! -e "${HOST_PKG_DIR}/bin/lib64" ] || die "installed npm package contains forbidden bin/lib64"
 if [ "$CHECK_PURE_RT" -eq 1 ]; then
   [ -s "${HOST_PKG_DIR}/lib/zed/rt/libzed_rt_pure.a" ] || die "installed npm package missing lib/zed/rt/libzed_rt_pure.a"
   [ -s "${HOST_PKG_DIR}/lib/zed/rt/zed_start.o" ] || die "installed npm package missing lib/zed/rt/zed_start.o"
