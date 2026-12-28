@@ -26,6 +26,15 @@ function Normalize-PathEntry {
       # Keep syntactically normalized entry if host path APIs reject non-canonical forms.
     }
   }
+  while ($Cleaned.Contains('\.\')) {
+    $Cleaned = $Cleaned.Replace('\.\', '\')
+  }
+  while ($Cleaned.Length -gt 2 -and $Cleaned.EndsWith('\.')) {
+    $Cleaned = $Cleaned.Substring(0, $Cleaned.Length - 2)
+  }
+  while ($Cleaned.StartsWith('.\') -and $Cleaned -ne '.') {
+    $Cleaned = $Cleaned.Substring(2)
+  }
   if ($Cleaned -notmatch '^[A-Za-z]:\\$' -and $Cleaned -ne '\') {
     $Cleaned = $Cleaned.TrimEnd('\')
   }
@@ -69,10 +78,20 @@ try {
   Invoke-WebRequest -Uri "$BaseUrl/$Archive" -OutFile $ArchivePath
   Invoke-WebRequest -Uri "$BaseUrl/SHA256SUMS.txt" -OutFile $SumsPath
 
-  $ExpectedLine = Get-Content $SumsPath | Where-Object { $_ -match "^[0-9a-fA-F]{64}\s+\*?$([regex]::Escape($Archive))$" } | Select-Object -First 1
-  if (-not $ExpectedLine) { throw "Checksum entry for $Archive missing from SHA256SUMS.txt." }
-  $Expected = ($ExpectedLine.Trim() -split "\s+")[0].ToLowerInvariant()
+  $MatchingHashes = @(
+    Get-Content $SumsPath | ForEach-Object { $_.TrimEnd("`r") } | Where-Object {
+      $_ -match "^[0-9a-fA-F]{64}\s+\*?$([regex]::Escape($Archive))$"
+    } | ForEach-Object {
+      ($_.Trim() -split "\s+")[0].ToLowerInvariant()
+    } | Select-Object -Unique
+  )
+  if ($MatchingHashes.Count -eq 0) { throw "Checksum entry for $Archive missing from SHA256SUMS.txt." }
+  if ($MatchingHashes.Count -gt 1) { throw "Conflicting SHA-256 entries for $Archive in SHA256SUMS.txt." }
+  $Expected = $MatchingHashes[0]
   $Actual = (Get-FileHash -Path $ArchivePath -Algorithm SHA256).Hash.ToLowerInvariant()
+  if ($Actual -notmatch '^[0-9a-f]{64}$') {
+    throw "Invalid computed SHA-256 digest for ${Archive}: $Actual"
+  }
   if ($Actual -ne $Expected) {
     throw "SHA-256 mismatch for ${Archive}: expected $Expected, got $Actual"
   }
@@ -88,7 +107,7 @@ try {
   $SrcPureStartObj = Join-Path $SrcRoot "lib\zed\rt\zed_start.o"
   $SrcBackendsDir = Join-Path $SrcRoot "lib\zed\backends"
 
-  if (Test-Path -Path (Join-Path $SrcBinDir "lib")) {
+  if ((Test-Path -Path (Join-Path $SrcBinDir "lib")) -or (Test-Path -Path (Join-Path $SrcBinDir "lib64"))) {
     throw "Forbidden bin\lib directory present in archive: $(Join-Path $SrcBinDir 'lib')"
   }
 
@@ -128,12 +147,9 @@ try {
     }
   }
 
-  # Strip ALL trailing slashes ('\' and '/') and strip leaf '\bin' so backend dynlibs
-  # land in <prefix>\lib\zed\backends\ and NEVER in <prefix>\bin\lib\...
-  $TrimmedInstallDir = $InstallDir.Trim().Replace('/', '\')
-  if ($TrimmedInstallDir -notmatch '^[A-Za-z]:\\$' -and $TrimmedInstallDir -ne '\') {
-    $TrimmedInstallDir = $TrimmedInstallDir.TrimEnd('\')
-  }
+  # Normalize slashes/dot segments (e.g. \bin\., \bin///) and strip leaf '\bin' so backend
+  # dynlibs land in <prefix>\lib\zed\backends\ and NEVER in <prefix>\bin\lib\...
+  $TrimmedInstallDir = Normalize-PathEntry $InstallDir
   $InstallDir = $TrimmedInstallDir
   $InstallLeaf = Split-Path -Path $TrimmedInstallDir -Leaf
   if ([string]::Equals($InstallLeaf, "bin", [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -141,14 +157,10 @@ try {
   } else {
     $PrefixDir = $TrimmedInstallDir
   }
-  $RtPureDir = Join-Path $PrefixDir "lib\zed\rt"
-  $DefaultBackendsDir = Join-Path $PrefixDir "lib\zed\backends"
+  $RtPureDir = Normalize-PathEntry (Join-Path $PrefixDir "lib\zed\rt")
+  $DefaultBackendsDir = Normalize-PathEntry (Join-Path $PrefixDir "lib\zed\backends")
   $BackendsDir = if ($env:ZED_LIB_DIR) {
-    $TrimmedLibDir = $env:ZED_LIB_DIR.Trim().Replace('/', '\')
-    if ($TrimmedLibDir -notmatch '^[A-Za-z]:\\$' -and $TrimmedLibDir -ne '\') {
-      $TrimmedLibDir = $TrimmedLibDir.TrimEnd('\')
-    }
-    $TrimmedLibDir
+    Normalize-PathEntry $env:ZED_LIB_DIR
   } else {
     $DefaultBackendsDir
   }
@@ -157,13 +169,11 @@ try {
     throw "Refusing forbidden bin\lib backend directory: $BackendsDir"
   }
 
-  $CheckRtPureDir = $RtPureDir.Trim().Replace('/', '\')
-  while ($CheckRtPureDir.Contains('\\')) { $CheckRtPureDir = $CheckRtPureDir.Replace('\\', '\') }
+  $CheckRtPureDir = Normalize-PathEntry $RtPureDir
   if ($CheckRtPureDir -match '(?i)(^|\\)bin\\lib(64)?(\\|$)') {
     throw "Refusing forbidden bin\lib pure-Zed runtime directory: $RtPureDir"
   }
-  $CheckBackendsDir = $BackendsDir.Trim().Replace('/', '\')
-  while ($CheckBackendsDir.Contains('\\')) { $CheckBackendsDir = $CheckBackendsDir.Replace('\\', '\') }
+  $CheckBackendsDir = Normalize-PathEntry $BackendsDir
   if ($CheckBackendsDir -match '(?i)(^|\\)bin\\lib(64)?(\\|$)') {
     throw "Refusing forbidden bin\lib backend directory: $BackendsDir"
   }

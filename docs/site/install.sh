@@ -29,6 +29,17 @@ normalize_path_lexical() {
   printf '%s' "$_p"
 }
 
+is_valid_sha256_hex() {
+  case "$1" in
+    [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+      return 0
+      ;;
+    *)
+      return 1
+      ;;
+  esac
+}
+
 assert_no_forbidden_bin_lib() {
   _label="$1"
   _raw_path="$2"
@@ -154,16 +165,31 @@ main() {
   fetch_file "${BASE_URL}/${ARCHIVE}" "${ZED_TMPDIR}/${ARCHIVE}"
   fetch_file "${BASE_URL}/SHA256SUMS.txt" "${ZED_TMPDIR}/SHA256SUMS.txt"
 
-  EXPECTED="$(awk -v f="$ARCHIVE" '$2 == f || $2 == ("*" f) { print $1; exit }' "${ZED_TMPDIR}/SHA256SUMS.txt")"
+  EXPECTED="$(awk -v f="$ARCHIVE" '
+    {
+      sub(/\r$/, "")
+      if (NF == 2 && ($2 == f || $2 == ("*" f))) {
+        h = tolower($1)
+        if (seen && h != prev) { conflict = 1; exit }
+        prev = h
+        seen = 1
+      }
+    }
+    END { if (conflict) print "CONFLICT"; else if (seen) print prev }
+  ' "${ZED_TMPDIR}/SHA256SUMS.txt")"
+  [ "$EXPECTED" != "CONFLICT" ] || die "conflicting SHA-256 entries for ${ARCHIVE} in SHA256SUMS.txt"
   [ -n "$EXPECTED" ] || die "checksum entry for ${ARCHIVE} not found in SHA256SUMS.txt"
+  is_valid_sha256_hex "$EXPECTED" || die "malformed SHA-256 entry for ${ARCHIVE} in SHA256SUMS.txt: ${EXPECTED}"
 
   if command -v sha256sum >/dev/null 2>&1; then
-    ACTUAL="$(sha256sum "${ZED_TMPDIR}/${ARCHIVE}" | awk '{print $1}')"
+    ACTUAL_RAW="$(sha256sum "${ZED_TMPDIR}/${ARCHIVE}")"       || die "sha256sum failed while verifying ${ARCHIVE}"
   elif command -v shasum >/dev/null 2>&1; then
-    ACTUAL="$(shasum -a 256 "${ZED_TMPDIR}/${ARCHIVE}" | awk '{print $1}')"
+    ACTUAL_RAW="$(shasum -a 256 "${ZED_TMPDIR}/${ARCHIVE}")"       || die "shasum failed while verifying ${ARCHIVE}"
   else
     die "neither sha256sum nor shasum found to verify download integrity"
   fi
+  ACTUAL="$(printf '%s\n' "$ACTUAL_RAW" | awk '{print tolower($1)}')"
+  is_valid_sha256_hex "$ACTUAL" || die "invalid computed SHA-256 digest for ${ARCHIVE}: ${ACTUAL}"
 
   [ "$ACTUAL" = "$EXPECTED" ] || die "SHA-256 mismatch for ${ARCHIVE}: expected ${EXPECTED}, got ${ACTUAL}"
   say "SHA-256 verified (${ACTUAL})"
@@ -178,7 +204,8 @@ main() {
   SRC_PURE_START_OBJ="${SRC_ROOT}/lib/zed/rt/zed_start.o"
   SRC_BACKENDS_DIR="${SRC_ROOT}/lib/zed/backends"
 
-  if [ -e "${SRC_BIN_DIR}/lib" ] || [ -L "${SRC_BIN_DIR}/lib" ]; then
+  if [ -e "${SRC_BIN_DIR}/lib" ] || [ -L "${SRC_BIN_DIR}/lib" ] \
+    || [ -e "${SRC_BIN_DIR}/lib64" ] || [ -L "${SRC_BIN_DIR}/lib64" ]; then
     die "forbidden bin/lib directory present in archive: ${SRC_BIN_DIR}/lib"
   fi
 
