@@ -3475,6 +3475,8 @@ int64_t s1_box_set(int64_t src_ptr, int64_t nwords, int64_t fpos, int64_t val_w)
                         if (oh->rc != S1_RC_IMMORTAL) oh->rc -= 1u;
 #endif
                     }
+                } else if (__builtin_expect(g_s1_bigint_active != 0, 0)) {
+                    s1_int_drop(old);
                 }
                 return src_ptr;
             }
