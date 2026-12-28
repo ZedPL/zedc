@@ -18,6 +18,41 @@ from pathlib import Path
 from typing import Sequence
 
 FORBIDDEN_LINKERS = frozenset({"cc", "gcc", "clang", "c++", "g++", "clang++", "tcc"})
+MMAP_WRAP_FLAGS: tuple[str, str] = ("--wrap=__rt_sys_mmap", "--wrap=__rt_sys_munmap")
+REQUIRED_MMAP_WRAP_SYMS: tuple[str, str] = ("__wrap___rt_sys_mmap", "__wrap___rt_sys_munmap")
+_ARCHIVE_WRAP_CACHE: dict[tuple[str, int, int], bool] = {}
+
+
+def archive_has_mmap_wrappers(rt_archive: Path) -> bool:
+    """Return True iff `rt_archive` defines both `__wrap___rt_sys_mmap` and `__wrap___rt_sys_munmap`."""
+    try:
+        resolved = rt_archive.resolve()
+        st = resolved.stat()
+    except OSError:
+        return False
+    key = (str(resolved), st.st_mtime_ns, st.st_size)
+    cached = _ARCHIVE_WRAP_CACHE.get(key)
+    if cached is not None:
+        return cached
+    nm_bin = shutil.which("nm") or shutil.which("llvm-nm")
+    if not nm_bin:
+        return False
+    proc = subprocess.run(
+        [nm_bin, "-g", "--defined-only", str(resolved)],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    if proc.returncode != 0:
+        return False
+    defs = {
+        parts[2]
+        for line in proc.stdout.splitlines()
+        if len(parts := line.split()) >= 3 and parts[1] in {"T", "D", "R", "B", "W"}
+    }
+    has_both = all(sym in defs for sym in REQUIRED_MMAP_WRAP_SYMS)
+    _ARCHIVE_WRAP_CACHE[key] = has_both
+    return has_both
 
 
 def is_valid_ar_archive(path: Path) -> bool:
@@ -164,12 +199,23 @@ def link_pure_zed_static_elf(
     *,
     ld_bin: str | None = None,
     extra_flags: Sequence[str] = (),
+    wrap_mmap: bool | None = None,
     cwd: Path | None = None,
     timeout: float = 60.0,
     check: bool = True,
 ) -> subprocess.CompletedProcess[str]:
-    """Link object file(s) statically via `ld.lld -static -nostdlib` (ZERO gcc, ZERO libc)."""
+    """Link object file(s) statically via `ld.lld -static -nostdlib` (ZERO gcc, ZERO libc).
+
+    Automatically passes `--wrap=__rt_sys_mmap --wrap=__rt_sys_munmap` whenever `rt_archive`
+    exports the slab backing-buffer pool wrappers (unless `wrap_mmap=False`).
+    """
     ld = resolve_ld_lld(ld_bin)
+    use_wrap = archive_has_mmap_wrappers(rt_archive) if wrap_mmap is None else wrap_mmap
+    if wrap_mmap is True and not archive_has_mmap_wrappers(rt_archive):
+        raise RuntimeError(
+            f"pure-Zed static link requested --wrap=__rt_sys_mmap/--wrap=__rt_sys_munmap, "
+            f"but {rt_archive} is missing {REQUIRED_MMAP_WRAP_SYMS}"
+        )
     cmd = [
         ld,
         "-static",
@@ -177,15 +223,21 @@ def link_pure_zed_static_elf(
         "--build-id=none",
         "-e",
         "_start",
-        str(start_obj),
-        *(str(p) for p in obj_paths),
-        "--start-group",
-        str(rt_archive),
-        "--end-group",
-        *extra_flags,
-        "-o",
-        str(out_exe),
     ]
+    if use_wrap:
+        cmd.extend(MMAP_WRAP_FLAGS)
+    cmd.extend(
+        [
+            str(start_obj),
+            *(str(p) for p in obj_paths),
+            "--start-group",
+            str(rt_archive),
+            "--end-group",
+            *extra_flags,
+            "-o",
+            str(out_exe),
+        ]
+    )
     proc = subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
@@ -486,6 +538,11 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     p_l.add_argument("--start-obj", required=True)
     p_l.add_argument("--out", required=True)
     p_l.add_argument("--ld", default=None)
+    p_l.add_argument(
+        "--no-wrap-mmap",
+        action="store_true",
+        help="Disable automatic --wrap=__rt_sys_mmap --wrap=__rt_sys_munmap slab pool interposition",
+    )
     p_l.add_argument("objs", nargs="+")
 
     args = ap.parse_args(argv)
@@ -513,6 +570,7 @@ def _cli(argv: Sequence[str] | None = None) -> int:
             Path(args.rt_archive),
             Path(args.start_obj),
             ld_bin=args.ld,
+            wrap_mmap=(False if args.no_wrap_mmap else None),
             check=True,
         )
         return 0

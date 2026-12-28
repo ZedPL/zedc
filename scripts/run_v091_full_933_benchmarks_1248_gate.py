@@ -8,11 +8,12 @@ Runs EVERY C-vs-Zed benchmark across BOTH:
 
 Enforces Luke's mandatory fail-closed pre-v0.9.1 release gate invariants:
   - 100% pure-Zed runtime linking via `<zedc> emit-obj` + `ld.lld -static -nostdlib`
-    against `libzed_rt_pure_full.a` + `z20a_start.o` (auto-built via `stage_z20d`
-    when `--rt-archive` is omitted). ZERO C shim, ZERO libc, ZERO `gcc` fallback.
+    `--wrap=__rt_sys_mmap --wrap=__rt_sys_munmap` against `libzed_rt_pure_full.a` + `z20a_start.o`
+    (auto-built via `stage_z20d` when `--rt-archive` is omitted). ZERO C shim, ZERO libc, ZERO `gcc` fallback.
   - Mandatory ELF64 static audit on every linked Zed binary:
     `0 NEEDED`, `0 PT_INTERP`, `0 PT_DYNAMIC`, `0 nm -u`, `_start`/`zed_main`/
-    `s1_verify_live_zero`/`g_s1_live_objects` present, `0` forbidden C-shim/libc symbols.
+    `s1_verify_live_zero`/`g_s1_live_objects`/`__wrap___rt_sys_mmap`/`__wrap___rt_sys_munmap`
+    present, `0` forbidden C-shim/libc symbols.
   - C reference compiled with `gcc -O3 -ffp-contract=off -std=c11` (adding `-fopenmp`,
     `-pthread`, `-lsqlite3`, `-lm`, and `.conf` `EXTRA_CFLAGS` as needed).
   - Strictly sequential execution (one benchmark at a time, pinned via `taskset -c` to
@@ -560,9 +561,6 @@ def resolve_default_compiler() -> Path:
 def resolve_archive_compiler(explicit: Optional[Path], bench_compiler: Path) -> Path:
     if explicit is not None:
         return explicit.resolve()
-    stage2 = Path("/tmp/stage2_latest")
-    if stage2.is_file() and os.access(stage2, os.X_OK):
-        return stage2.resolve()
     return bench_compiler.resolve()
 
 
@@ -629,12 +627,20 @@ def ensure_pure_rt_archive(
                 f"--rt-start is missing or not a valid ELF64 object (checked {rt_start_arg} and "
                 f"siblings of {arc})"
             )
+        import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
+        if not rt_helper.archive_has_mmap_wrappers(arc):
+            raise RuntimeError(
+                f"--rt-archive {arc} is missing required slab pool wrappers "
+                f"{rt_helper.REQUIRED_MMAP_WRAP_SYMS} needed for --wrap=__rt_sys_mmap --wrap=__rt_sys_munmap"
+            )
         return arc, start_o, {
             "auto_built_via_stage_z20d": False,
             "archive_path": str(arc),
             "start_obj_path": str(start_o),
             "archive_bytes": arc.stat().st_size,
             "start_obj_bytes": start_o.stat().st_size,
+            "mmap_wrap_enabled": True,
         }
 
     # Auto-build via stage_z20d!
@@ -664,6 +670,7 @@ def ensure_pure_rt_archive(
     )
     z20d._CMD_TIMEOUT_SECS = archive_timeout
     z20d.Z14_GAP_REDEFS = filtered_z14_gap_redefs
+    saved_live_zero = os.environ.pop("ZED_S1_VERIFY_LIVE_ZERO", None)
     try:
         archive_a, start_o, arch_defs, arch_info = z20d.build_full_unified_archive(
             repo_root,
@@ -673,6 +680,8 @@ def ensure_pure_rt_archive(
             json_mode=quiet,
         )
     finally:
+        if saved_live_zero is not None:
+            os.environ["ZED_S1_VERIFY_LIVE_ZERO"] = saved_live_zero
         z20d.Z14_GAP_REDEFS = orig_z14_gap_redefs
         z20d._CMD_TIMEOUT_SECS = orig_timeout
 
@@ -694,6 +703,13 @@ def ensure_pure_rt_archive(
         raise RuntimeError(
             f"stage_z20d archive has forbidden C-shim/libc undefs: {arch_info.get('forbidden_c_shim_libc_undefs')}"
         )
+    missing_wraps = [
+        sym for sym in ("__wrap___rt_sys_mmap", "__wrap___rt_sys_munmap") if sym not in arch_defs
+    ]
+    if missing_wraps:
+        raise RuntimeError(
+            f"stage_z20d archive {archive_a} missing required slab pool wrappers: {missing_wraps}"
+        )
 
     meta = {
         "auto_built_via_stage_z20d": True,
@@ -708,6 +724,7 @@ def ensure_pure_rt_archive(
         "duplicate_globals": arch_info.get("duplicate_globals", 0),
         "unresolved_internal_undefs": arch_info.get("unresolved_internal_undefs", 0),
         "forbidden_c_shim_libc_undefs": arch_info.get("forbidden_c_shim_libc_undefs", 0),
+        "mmap_wrap_enabled": True,
     }
     return archive_a.resolve(), start_o.resolve(), meta
 
@@ -1314,7 +1331,14 @@ def audit_pure_rt_elf(exe_path: Path, *, timeout: float = 30.0) -> ElfAuditResul
             elif len(parts) == 2:
                 all_syms.add(parts[1])
 
-    required_syms = ("_start", "zed_main", "s1_verify_live_zero", "g_s1_live_objects")
+    required_syms = (
+        "_start",
+        "zed_main",
+        "s1_verify_live_zero",
+        "g_s1_live_objects",
+        "__wrap___rt_sys_mmap",
+        "__wrap___rt_sys_munmap",
+    )
     missing_req = [s for s in required_syms if s not in defined_syms]
     forbidden = sorted(
         sym
@@ -1472,8 +1496,11 @@ def compile_zed_pure_rt_artifact(
         compile_src = staged_src
         compile_cwd = stage_dir
 
+    emit_env = {k: v for k, v in os.environ.items() if k != "ZED_S1_VERIFY_LIVE_ZERO"}
     emit_cmd = [str(compiler), "emit-obj", *zed_extra_flags, str(compile_src), str(obj_path)]
-    rc_e, out_e, err_e, emit_ms = run_subprocess(emit_cmd, cwd=compile_cwd, timeout=timeout)
+    rc_e, out_e, err_e, emit_ms = run_subprocess(
+        emit_cmd, env=emit_env, cwd=compile_cwd, timeout=timeout
+    )
     if rc_e != 0 or not obj_path.is_file() or obj_path.stat().st_size == 0:
         msg = (out_e + err_e).decode("utf-8", "replace").strip()[:400]
         return CompiledZedArtifact(
@@ -1486,6 +1513,10 @@ def compile_zed_pure_rt_artifact(
             error=f"zed emit-obj failed (rc={rc_e}): {msg}",
         )
 
+    import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
+    rt_helper.normalize_entry_symbols(obj_path, ("zed_main",))
+
     # 100% PURE-RT STATIC LINK: ZERO C SHIM, ZERO LIBC, ZERO GCC FALLBACK!
     link_cmd = [
         ld_bin,
@@ -1494,6 +1525,8 @@ def compile_zed_pure_rt_artifact(
         "--build-id=none",
         "-e",
         "_start",
+        "--wrap=__rt_sys_mmap",
+        "--wrap=__rt_sys_munmap",
         str(rt_start),
         str(obj_path),
         "--start-group",
@@ -2082,7 +2115,10 @@ def build_json_report(
             "compiler": str(compiler),
             "archive_compiler": str(archive_compiler),
             "cc": f"{cc_bin} -O3 -ffp-contract=off -std=c11",
-            "ld": f"{ld_bin} -static -nostdlib --build-id=none -e _start",
+            "ld": (
+                f"{ld_bin} -static -nostdlib --build-id=none -e _start "
+                "--wrap=__rt_sys_mmap --wrap=__rt_sys_munmap"
+            ),
             "cores": list(cores_list),
             "runs_per_core": runs,
             "suite": suite,
@@ -2679,9 +2715,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f"ERROR: C compiler not found: {args.cc}", file=sys.stderr)
         return 2
 
-    ld_bin = shutil.which(args.ld) or (args.ld if os.path.isfile(args.ld) else None)
-    if not ld_bin:
-        print(f"ERROR: Pure-RT static linker not found: {args.ld}", file=sys.stderr)
+    import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
+    try:
+        ld_bin = rt_helper.resolve_ld_lld(args.ld)
+    except RuntimeError as exc:
+        print(f"ERROR: invalid pure-RT static linker --ld {args.ld!r}: {exc}", file=sys.stderr)
         return 2
 
     for tool in ("readelf", "nm"):

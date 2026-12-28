@@ -83,6 +83,8 @@ Z20A_ARCHIVE_ZED_UNITS: tuple[
             ("s1_int_dup", "s1_z13_int_dup"),
             ("s1_int_drop", "s1_z13_int_drop"),
             ("s1_int_return_main", "s1_z13_int_return_main"),
+            ("slab_wrap_sys_mmap", "__wrap___rt_sys_mmap"),
+            ("slab_wrap_sys_munmap", "__wrap___rt_sys_munmap"),
         ),
         (),
     ),
@@ -800,7 +802,8 @@ def emit_packed_elf64_from_zed(
 ) -> bytes:
     src = (repo_root / zed_rel).read_text(encoding="utf-8")
     runner_zed.write_text(src + f"\nmain() -> int = {fn_name}();\n", encoding="utf-8")
-    proc = run_cmd([str(compiler), "run", str(runner_zed)], cwd=repo_root)
+    emit_env = {k: v for k, v in os.environ.items() if k != "ZED_S1_VERIFY_LIVE_ZERO"}
+    proc = run_cmd([str(compiler), "run", str(runner_zed)], cwd=repo_root, env=emit_env)
     line = proc.stdout.strip()
     if not line.startswith("ok: main() => "):
         raise RuntimeError(f"unexpected pure-Zed emitter output for {zed_rel}: {line!r}")
@@ -924,7 +927,8 @@ def compile_archive_zed_unit(
     oname, zrel, loc_mangled, redefs, loc_exact = spec
     zpath = repo_root / zrel
     obj = obj_dir / oname
-    run_cmd([str(compiler), "emit-obj", str(zpath), str(obj)], cwd=repo_root)
+    emit_env = {k: v for k, v in os.environ.items() if k != "ZED_S1_VERIFY_LIVE_ZERO"}
+    run_cmd([str(compiler), "emit-obj", str(zpath), str(obj)], cwd=repo_root, env=emit_env)
     hdr = run_cmd(["readelf", "-h", str(obj)]).stdout
     for tok in ("ELF64", "REL (Relocatable file)", "X86-64"):
         if tok not in hdr:

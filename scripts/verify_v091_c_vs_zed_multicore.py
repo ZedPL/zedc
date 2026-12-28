@@ -84,19 +84,6 @@ ZED_PARALLEL_PATTERN = re.compile(
     r'(?:@foreign\s*\(\s*"c"\s*,\s*"(?:pthread_create|thrd_create|fork|clone)"\s*\)|\bpthread_create\s*\(|\bthrd_create\s*\(|\b[A-Za-z_][A-Za-z0-9_]*\s*><\s*(?:\(|max\b|min\b))'
 )
 
-MAIN_SHIM_SOURCE = """#include <stdint.h>
-extern void s1_init_argv(int argc, char **argv);
-extern int64_t zed_main(int64_t m);
-int main(int argc, char **argv) {
-    s1_init_argv(argc, argv);
-    int64_t rc = zed_main(0);
-    if (rc == 0) {
-        return 0;
-    }
-    return (rc >= 1 && rc <= 123) ? (int)rc : 123;
-}
-"""
-
 PURE_RT_FFI_MAIN_SOURCE = """#include <stdint.h>
 extern void s1_init_argv(int argc, char **argv);
 extern int64_t zed_main(int64_t m);
@@ -461,13 +448,16 @@ def default_repo_root() -> Path:
 
 
 def resolve_default_compiler() -> str:
-    found = shutil.which("zedc")
-    if found:
-        return found
-    for cand in ("/tmp/stage2_latest", "/working_dir/stage2_latest"):
-        if os.path.isfile(cand) and os.access(cand, os.X_OK):
+    for cand in (
+        os.environ.get("ZEDC", ""),
+        "/tmp/s1_v25",
+        shutil.which("zedc") or "",
+        "/tmp/stage2_latest",
+        "/working_dir/stage2_latest",
+    ):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
             return cand
-    return "/tmp/stage2_latest"
+    return "/tmp/s1_v25"
 
 
 def find_conf(entry_dir: Path, stem: str) -> Optional[Path]:
@@ -1210,7 +1200,7 @@ def _detect_obj_c_ffi_undefs(z_obj: Path, zed_src: Path) -> bool:
 
 
 class ZedToolchain:
-    """Manages Zed compilation mode, pure-Zed zero-C-shim runtime / legacy C shim setup, and linking."""
+    """Manages Zed compilation mode and pure-Zed zero-C-shim runtime linking (ZERO rt_shim.c)."""
 
     def __init__(
         self,
@@ -1241,13 +1231,20 @@ class ZedToolchain:
         self._ffi_lock = threading.Lock()
 
         self.emit_mode: str = "emit-obj"
-        self.runtime_mode: str = "rt_shim_auto"
+        self.runtime_mode: str = "zero_c_shim_pure_rt"
         self.rt_archive_path: Optional[Path] = None
         self.start_obj_path: Optional[Path] = None
         self.ld_bin_resolved: Optional[str] = None
         self.rt_shim_obj: Optional[Path] = None
-        self.main_shim_obj: Optional[Path] = None
         self.pure_ffi_main_obj: Optional[Path] = None
+
+    def _pure_helper(self) -> Any:
+        scripts_dir = str(self.repo_root / "scripts")
+        if scripts_dir not in sys.path:
+            sys.path.insert(0, scripts_dir)
+        import pure_zed_rt_link_helper as rt_helper  # noqa: E402
+
+        return rt_helper
 
     def prepare(self) -> None:
         if not self.compiler.is_file() or not os.access(self.compiler, os.X_OK):
@@ -1257,53 +1254,54 @@ class ZedToolchain:
             raise RuntimeError("Conflicting flags: --zero-c-shim and --legacy-c-shim cannot both be set")
         if self.zero_c_shim and self.rt_shim_arg is not None:
             raise RuntimeError("Conflicting flags: --zero-c-shim and --rt-shim cannot both be set")
-        if self.legacy_c_shim and (self.rt_archive_arg is not None or self.start_obj_arg is not None):
-            raise RuntimeError("Conflicting flags: --legacy-c-shim cannot be combined with --rt-archive/--start-obj")
+        if self.legacy_c_shim or self.rt_shim_arg is not None:
+            raise RuntimeError(
+                "Legacy rt_shim.c / --legacy-c-shim / --rt-shim linking has been removed; "
+                "pure-Zed runtime (libzed_rt_pure_full.a + z20a_start.o) is mandatory"
+            )
 
         self.emit_mode = self._detect_emit_mode()
         if self.emit_mode == "direct-build":
             self.runtime_mode = "compiler_direct_build"
             return
 
-        explicit_legacy = self.legacy_c_shim or self.rt_shim_arg is not None
-        use_pure_rt = not explicit_legacy
-
-        if use_pure_rt:
-            archive, start_obj = self._find_pure_zed_runtime()
-            if archive is None or (self.start_obj_arg is None and start_obj is None):
-                staged_arc, staged_start = self._stage_pure_zed_runtime()
-                if archive is None and staged_arc is not None:
-                    archive = staged_arc
-                if start_obj is None and staged_start is not None:
-                    start_obj = staged_start
-            if archive is None:
-                raise RuntimeError(
-                    "Pure-Zed --zero-c-shim mode requires libzed_rt_pure.a (and zed_start.o), "
-                    "but none could be found or staged (pass --rt-archive/--start-obj or set "
-                    "ZED_RT_PURE_ARCHIVE / ZED_START_OBJ)"
-                )
-            self.rt_archive_path = archive
-            self.start_obj_path = start_obj
-            if self.start_obj_path is not None:
-                self.ld_bin_resolved = self._resolve_ld_bin()
-                self.runtime_mode = "zero_c_shim_pure_rt"
-            else:
-                self.runtime_mode = "zero_c_shim_archive"
-                self.pure_ffi_main_obj = self._ensure_pure_ffi_main()
-            return
-
-        self.runtime_mode = "rt_shim_legacy" if self.legacy_c_shim else "rt_shim_auto"
-        self.rt_shim_obj = self._ensure_rt_shim()
-        self.main_shim_obj = self._ensure_main_shim()
+        archive, start_obj = self._find_pure_zed_runtime()
+        if archive is None or (self.start_obj_arg is None and start_obj is None):
+            staged_arc, staged_start = self._stage_pure_zed_runtime()
+            if archive is None and staged_arc is not None:
+                archive = staged_arc
+            if start_obj is None and staged_start is not None:
+                start_obj = staged_start
+        if archive is None:
+            raise RuntimeError(
+                "Pure-Zed mode requires libzed_rt_pure_full.a (and z20a_start.o), "
+                "but none could be found or staged (pass --rt-archive/--start-obj or set "
+                "ZED_RT_PURE_ARCHIVE / ZED_START_OBJ)"
+            )
+        if self.zero_c_shim and start_obj is None:
+            raise RuntimeError(
+                "Strict --zero-c-shim mode requires z20a_start.o/zed_start.o alongside "
+                f"{archive} (ZERO cc fallback)"
+            )
+        self.rt_archive_path = archive
+        self.start_obj_path = start_obj
+        if self.start_obj_path is not None:
+            self.ld_bin_resolved = self._resolve_ld_bin()
+            self.runtime_mode = "zero_c_shim_pure_rt"
+        else:
+            self.runtime_mode = "zero_c_shim_archive"
+            self.pure_ffi_main_obj = self._ensure_pure_ffi_main()
 
     def _detect_emit_mode(self) -> str:
         probe_src = self.work_dir / "_emit_probe.zed"
         probe_obj = self.work_dir / "_emit_probe.o"
         probe_bin = self.work_dir / "_emit_probe_bin"
         probe_src.write_text("main(m: MainArgs) -> int { 0 }\n", encoding="utf-8")
+        emit_env = {k: v for k, v in os.environ.items() if k != "ZED_S1_VERIFY_LIVE_ZERO"}
         try:
             rc, _, _, _ = run_subprocess(
                 [str(self.compiler), "emit-obj", str(probe_src), str(probe_obj)],
+                env=emit_env,
                 timeout=self.timeout,
             )
             if rc == 0 and probe_obj.is_file() and probe_obj.stat().st_size > 0:
@@ -1311,6 +1309,7 @@ class ZedToolchain:
 
             rc, _, _, _ = run_subprocess(
                 [str(self.compiler), "build", "--emit-obj", str(probe_src), "-o", str(probe_obj)],
+                env=emit_env,
                 timeout=self.timeout,
             )
             if rc == 0 and probe_obj.is_file() and probe_obj.stat().st_size > 0:
@@ -1318,6 +1317,7 @@ class ZedToolchain:
 
             rc, _, _, _ = run_subprocess(
                 [str(self.compiler), "build", "-o", str(probe_bin), str(probe_src)],
+                env=emit_env,
                 timeout=self.timeout,
             )
             if rc == 0 and probe_bin.is_file() and os.access(probe_bin, os.X_OK):
@@ -1329,17 +1329,7 @@ class ZedToolchain:
                     p.unlink()
 
     def _resolve_ld_bin(self) -> str:
-        requested = self.ld_bin_arg or os.environ.get("ZED_LD")
-        if requested:
-            resolved = shutil.which(requested) or (requested if os.path.isfile(requested) and os.access(requested, os.X_OK) else None)
-            if not resolved:
-                raise RuntimeError(f"Requested static linker not found or not executable: {requested}")
-            return resolved
-        for cand in ("ld.lld", "ld"):
-            found = shutil.which(cand)
-            if found:
-                return found
-        raise RuntimeError("No pure static ELF linker (ld.lld or ld) found on PATH for --zero-c-shim")
+        return self._pure_helper().resolve_ld_lld(self.ld_bin_arg)
 
     def _find_pure_zed_runtime(self) -> Tuple[Optional[Path], Optional[Path]]:
         if self.rt_archive_arg is not None:
@@ -1378,9 +1368,6 @@ class ZedToolchain:
                     self.repo_root / "build" / "libzed_rt_pure.a",
                     self.repo_root / "target" / "libzed_rt_pure_full.a",
                     self.repo_root / "target" / "libzed_rt_pure.a",
-                    Path("/tmp/libzed_rt_pure_full.a"),
-                    Path("/tmp/libzed_rt_pure.a"),
-                    Path("/tmp/z16_libzed_rt_pure.a"),
                 ]
             )
         archive = next((p.resolve() for p in candidates if _is_valid_ar_archive(p)), None)
@@ -1396,13 +1383,11 @@ class ZedToolchain:
                 start_candidates.append(Path(env_start))
             start_candidates.extend(
                 [
-                    archive.parent / "zed_start.o",
                     archive.parent / "z20a_start.o",
-                    archive.parent / "z16_start.o",
+                    archive.parent / "zed_start.o",
                     archive.parent / "start_rt.o",
+                    self.compiler.parent.parent / "lib" / "zed" / "rt" / "z20a_start.o",
                     self.compiler.parent.parent / "lib" / "zed" / "rt" / "zed_start.o",
-                    Path("/tmp/zed_start.o"),
-                    Path("/tmp/z16_start.o"),
                 ]
             )
         start_obj = next((p.resolve() for p in start_candidates if _is_valid_elf_obj(p)), None)
@@ -1412,23 +1397,43 @@ class ZedToolchain:
         """Auto-stage `libzed_rt_pure_full.a` + `z20a_start.o` (or `stage-pure-rt` fallback)."""
         scripts_dir = self.repo_root / "scripts"
         if (scripts_dir / "stage_z20d_zero_c_shim_cutover_gate.py").is_file():
+            saved_live_zero = os.environ.pop("ZED_S1_VERIFY_LIVE_ZERO", None)
             try:
                 if str(scripts_dir) not in sys.path:
                     sys.path.insert(0, str(scripts_dir))
                 import stage_z20d_zero_c_shim_cutover_gate as z20d  # noqa: E402
-                rt_dir = self.work_dir / "pure_rt_z20d"
-                rt_dir.mkdir(parents=True, exist_ok=True)
-                arc, start_o, _, _ = z20d.build_full_unified_archive(
-                    self.repo_root, self.compiler, rt_dir, jobs=4, json_mode=True
-                )
-                if _is_valid_ar_archive(arc) and _is_valid_elf_obj(start_o):
-                    return arc.resolve(), start_o.resolve()
-            except Exception:
-                pass
+
+                arc_compilers: List[Path] = [self.compiler]
+                for cand_str in ("/tmp/s1_v25", "/tmp/stage2_latest"):
+                    cand = Path(cand_str)
+                    if cand.is_file() and os.access(cand, os.X_OK):
+                        resolved_c = cand.resolve()
+                        if resolved_c not in [c.resolve() for c in arc_compilers]:
+                            arc_compilers.append(resolved_c)
+
+                for idx_c, arc_cc in enumerate(arc_compilers):
+                    rt_dir = self.work_dir / f"pure_rt_z20d_{idx_c}"
+                    rt_dir.mkdir(parents=True, exist_ok=True)
+                    try:
+                        arc, start_o, _, _ = z20d.build_full_unified_archive(
+                            self.repo_root,
+                            arc_cc,
+                            rt_dir,
+                            jobs=min(8, os.cpu_count() or 1),
+                            json_mode=True,
+                        )
+                        if _is_valid_ar_archive(arc) and _is_valid_elf_obj(start_o):
+                            return arc.resolve(), start_o.resolve()
+                    except Exception:
+                        continue
+            finally:
+                if saved_live_zero is not None:
+                    os.environ["ZED_S1_VERIFY_LIVE_ZERO"] = saved_live_zero
         stage_script = self.repo_root / "scripts" / "build_pure_zed_release.sh"
         if not stage_script.is_file():
             return None, None
         stage_dir = self.work_dir / "pure_rt_stage"
+        emit_env = {k: v for k, v in os.environ.items() if k != "ZED_S1_VERIFY_LIVE_ZERO"}
         rc, out, err, _ = run_subprocess(
             [
                 "bash",
@@ -1439,6 +1444,7 @@ class ZedToolchain:
                 "--compiler",
                 str(self.compiler),
             ],
+            env=emit_env,
             cwd=self.repo_root,
             timeout=max(self.timeout, 180.0),
         )
@@ -1450,62 +1456,6 @@ class ZedToolchain:
         if not (_is_valid_ar_archive(arc) and _is_valid_elf_obj(start_o)):
             raise RuntimeError(f"stage-pure-rt did not produce valid libzed_rt_pure.a + zed_start.o in {stage_dir}")
         return arc.resolve(), start_o.resolve()
-
-    def _ensure_rt_shim(self) -> Path:
-        if self.rt_shim_arg is not None:
-            if not self.rt_shim_arg.is_file():
-                raise RuntimeError(f"Specified --rt-shim not found: {self.rt_shim_arg}")
-            if self.rt_shim_arg.suffix == ".o":
-                return self.rt_shim_arg
-            out_o = self.work_dir / "rt_shim.o"
-            rc, out, err, _ = run_subprocess(
-                [self.cc_bin, "-O2", "-g0", "-ffp-contract=off", "-fno-strict-aliasing", "-c", str(self.rt_shim_arg), "-o", str(out_o)],
-                timeout=self.timeout,
-            )
-            if rc != 0:
-                raise RuntimeError(f"Failed to compile rt_shim.c: {(out + err).decode('utf-8', 'replace')[:400]}")
-            return out_o
-
-        env_obj = os.environ.get("RT_SHIM_O")
-        if env_obj:
-            cand = Path(env_obj)
-            if cand.is_file() and cand.stat().st_size > 0:
-                return cand
-
-        rt_shim_c = self.repo_root / "zed" / "selfhost" / "stage1_driver" / "rt_shim.c"
-        rt_shim_c_mtime = rt_shim_c.stat().st_mtime if rt_shim_c.is_file() else 0.0
-        for cand in (self.compiler.parent / "rt_shim.o", Path("/tmp/s2/rt_shim.o")):
-            if cand.is_file() and cand.stat().st_size > 0:
-                if rt_shim_c_mtime == 0.0 or cand.stat().st_mtime >= rt_shim_c_mtime:
-                    return cand
-
-        if not rt_shim_c.is_file():
-            raise RuntimeError(
-                f"Cannot locate rt_shim.o or rt_shim.c (checked {rt_shim_c}); "
-                "use --zero-c-shim (libzed_rt_pure.a + zed_start.o) instead"
-            )
-        out_o = self.work_dir / "rt_shim.o"
-        rc, out, err, _ = run_subprocess(
-            [self.cc_bin, "-O2", "-g0", "-ffp-contract=off", "-fno-strict-aliasing", "-c", str(rt_shim_c), "-o", str(out_o)],
-            timeout=self.timeout,
-        )
-        if rc != 0:
-            raise RuntimeError(f"Failed to compile {rt_shim_c}: {(out + err).decode('utf-8', 'replace')[:400]}")
-        return out_o
-
-    def _ensure_main_shim(self) -> Path:
-        main_c = self.work_dir / "main_shim.c"
-        main_o = self.work_dir / "main_shim.o"
-        if main_o.is_file() and main_o.stat().st_size > 0:
-            return main_o
-        main_c.write_text(MAIN_SHIM_SOURCE, encoding="utf-8")
-        rc, out, err, _ = run_subprocess(
-            [self.cc_bin, "-O2", "-g0", "-ffp-contract=off", "-fno-strict-aliasing", "-c", str(main_c), "-o", str(main_o)],
-            timeout=self.timeout,
-        )
-        if rc != 0:
-            raise RuntimeError(f"Failed to compile main_shim.c: {(out + err).decode('utf-8', 'replace')[:400]}")
-        return main_o
 
     def _ensure_pure_ffi_main(self) -> Path:
         with self._ffi_lock:
@@ -1528,9 +1478,10 @@ class ZedToolchain:
 
     def compile_zed(self, pair: BenchmarkPair, z_obj: Path, z_bin: Path) -> Tuple[bool, float, str]:
         compile_cwd = pair.zed_src.parent
+        emit_env = {k: v for k, v in os.environ.items() if k != "ZED_S1_VERIFY_LIVE_ZERO"}
         if self.emit_mode == "direct-build":
             cmd = [str(self.compiler), "build", *pair.extra_zed_flags, "-o", str(z_bin), str(pair.zed_src)]
-            rc, out, err, elapsed_ms = run_subprocess(cmd, cwd=compile_cwd, timeout=self.timeout)
+            rc, out, err, elapsed_ms = run_subprocess(cmd, env=emit_env, cwd=compile_cwd, timeout=self.timeout)
             if rc != 0 or not z_bin.is_file():
                 msg = (out + err).decode("utf-8", "replace").strip()[:300]
                 return False, elapsed_ms, f"zed build failed (rc={rc}): {msg}"
@@ -1549,23 +1500,32 @@ class ZedToolchain:
         else:
             emit_cmd = [str(self.compiler), "emit-obj", *pair.extra_zed_flags, str(pair.zed_src), str(z_obj)]
 
-        rc, out, err, emit_ms = run_subprocess(emit_cmd, cwd=compile_cwd, timeout=self.timeout)
+        rc, out, err, emit_ms = run_subprocess(emit_cmd, env=emit_env, cwd=compile_cwd, timeout=self.timeout)
         if rc != 0 or not z_obj.is_file() or z_obj.stat().st_size == 0:
             msg = (out + err).decode("utf-8", "replace").strip()[:300]
             return False, emit_ms, f"zed emit-obj failed (rc={rc}): {msg}"
 
+        assert self.rt_archive_path is not None
+        rt_helper = self._pure_helper()
+        rt_helper.normalize_entry_symbols(z_obj, ("zed_main",))
+        has_wraps = rt_helper.archive_has_mmap_wrappers(self.rt_archive_path)
+
         used_static_ld = False
-        if self.rt_archive_path is not None:
-            needs_c_ffi = _detect_obj_c_ffi_undefs(z_obj, pair.zed_src)
-            if self.start_obj_path is not None and not needs_c_ffi:
-                ld_bin = self.ld_bin_resolved or self._resolve_ld_bin()
-                link_cmd = [
-                    ld_bin,
-                    "-static",
-                    "-nostdlib",
-                    "--build-id=none",
-                    "-e",
-                    "_start",
+        needs_c_ffi = _detect_obj_c_ffi_undefs(z_obj, pair.zed_src)
+        if self.start_obj_path is not None and (self.zero_c_shim or not needs_c_ffi):
+            ld_bin = self.ld_bin_resolved or self._resolve_ld_bin()
+            link_cmd = [
+                ld_bin,
+                "-static",
+                "-nostdlib",
+                "--build-id=none",
+                "-e",
+                "_start",
+            ]
+            if has_wraps:
+                link_cmd.extend(rt_helper.MMAP_WRAP_FLAGS)
+            link_cmd.extend(
+                [
                     str(self.start_obj_path),
                     str(z_obj),
                     "--start-group",
@@ -1574,30 +1534,26 @@ class ZedToolchain:
                     "-o",
                     str(z_bin),
                 ]
-                used_static_ld = True
-            else:
-                ffi_main_o = self._ensure_pure_ffi_main()
-                link_cmd = [self.cc_bin, "-O2", "-fno-strict-aliasing", "-pthread"]
-                if self.is_linux:
-                    link_cmd.extend(["-no-pie", "-rdynamic"])
-                link_cmd.extend(
-                    [
-                        str(ffi_main_o),
-                        str(z_obj),
-                        "-Wl,--start-group",
-                        str(self.rt_archive_path),
-                        "-Wl,--end-group",
-                        "-o",
-                        str(z_bin),
-                    ]
-                )
-                if self.is_linux:
-                    link_cmd.extend(["-lpthread", "-ldl", "-lm"])
+            )
+            used_static_ld = True
         else:
+            ffi_main_o = self._ensure_pure_ffi_main()
             link_cmd = [self.cc_bin, "-O2", "-fno-strict-aliasing", "-pthread"]
             if self.is_linux:
                 link_cmd.extend(["-no-pie", "-rdynamic"])
-            link_cmd.extend([str(self.main_shim_obj), str(self.rt_shim_obj), str(z_obj), "-o", str(z_bin)])
+            if has_wraps:
+                link_cmd.extend(["-Wl,--wrap=__rt_sys_mmap", "-Wl,--wrap=__rt_sys_munmap"])
+            link_cmd.extend(
+                [
+                    str(ffi_main_o),
+                    str(z_obj),
+                    "-Wl,--start-group",
+                    str(self.rt_archive_path),
+                    "-Wl,--end-group",
+                    "-o",
+                    str(z_bin),
+                ]
+            )
             if self.is_linux:
                 link_cmd.extend(["-lpthread", "-ldl", "-lm"])
 
@@ -2944,12 +2900,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--rt-shim",
         default=None,
-        help="Explicit path to legacy rt_shim.o or rt_shim.c",
+        help="Removed legacy option (fails closed; pure-Zed runtime is mandatory)",
     )
     parser.add_argument(
         "--cc",
-        default="cc",
-        help="C compiler executable (default: cc)",
+        default=("gcc" if shutil.which("gcc") else "cc"),
+        help="C compiler executable for compiling C reference benchmarks (default: gcc)",
     )
     parser.add_argument(
         "--timeout",
@@ -3004,8 +2960,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if args.zero_c_shim and args.rt_shim is not None:
         print("error: conflicting flags --zero-c-shim and --rt-shim", file=sys.stderr)
         return 2
-    if args.legacy_c_shim and (args.rt_archive is not None or args.start_obj is not None):
-        print("error: conflicting flags --legacy-c-shim and --rt-archive/--start-obj", file=sys.stderr)
+    if args.legacy_c_shim or args.rt_shim is not None:
+        print(
+            "error: legacy rt_shim.c / --legacy-c-shim / --rt-shim linking has been removed; "
+            "pure-Zed runtime (libzed_rt_pure_full.a + z20a_start.o) is mandatory",
+            file=sys.stderr,
+        )
         return 2
 
     effective_compile_timeout = resolve_compile_timeout(args.timeout, args.compile_timeout)
