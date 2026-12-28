@@ -200,7 +200,9 @@ class FileStats:
     continuation_warnings: int = 0
     nested_tuple_unwrapped: int = 0
     loop_tail_guards: int = 0
+    block_tail_guards: int = 0
     lines_over_110_new: int = 0
+    lines_over_500_new: int = 0
 
     @property
     def edits_total(self) -> int:
@@ -214,6 +216,7 @@ class FileStats:
             + self.dot_unpunned
             + self.nested_tuple_unwrapped
             + self.loop_tail_guards
+            + self.block_tail_guards
         )
 
     def add(self, other: FileStats) -> None:
@@ -230,7 +233,9 @@ class FileStats:
         self.continuation_warnings += other.continuation_warnings
         self.nested_tuple_unwrapped += other.nested_tuple_unwrapped
         self.loop_tail_guards += other.loop_tail_guards
+        self.block_tail_guards += other.block_tail_guards
         self.lines_over_110_new += other.lines_over_110_new
+        self.lines_over_500_new += other.lines_over_500_new
 
 
 def _is_ident_start(ch: str) -> bool:
@@ -483,6 +488,9 @@ class CodemodWalker:
         self.edits: list[Edit] = []
         self.edit_index_by_pos: dict[tuple[int, int], int] = {}
         self.stats = FileStats(files_scanned=1)
+        self.in_unannot_fn: bool = False
+        self.has_for: bool = any(t.kind == "KW" and t.text == "for" for t in tokens)
+        self._effect_only_cache: dict[tuple[int, int], bool] = {}
 
     def _add_edit(self, start: int, end: int, replacement: str, tag: str) -> None:
         key = (start, end)
@@ -526,6 +534,8 @@ class CodemodWalker:
             self.stats.nested_tuple_unwrapped += 1
         elif tag == "loop_tail_guard":
             self.stats.loop_tail_guards += 1
+        elif tag == "block_tail_guard":
+            self.stats.block_tail_guards += 1
 
     def _match(self, open_idx: int) -> int:
         return self.dmap.get(open_idx, self.n - 1)
@@ -1306,6 +1316,122 @@ class CodemodWalker:
                     guard_text = f"_ = ();{eol}{indent}"
         self._add_edit(nxt.start, nxt.start, guard_text, "cont_guard")
 
+    def _block_is_effect_only(self, lo: int, hi: int) -> bool:
+        """Reports whether block `[lo, hi)` is effect-only (`#void` / `tail == #none`) prior to codemod."""
+        key = (lo, hi)
+        cached = self._effect_only_cache.get(key)
+        if cached is not None:
+            return cached
+        pos = lo
+        last_effect_only = True
+        while pos < hi:
+            if self._is_kind(pos, "SEMI"):
+                pos += 1
+                continue
+            head = self._skip_annots(pos, hi)
+            if head >= hi:
+                break
+            tok = self.tokens[head]
+            if self._is_kw(head, "import") or self._is_kw(head, "type"):
+                end_i, has_semi = self._find_stmt_end_semi(head, hi)
+                last_effect_only = True
+                pos = end_i + 1 if has_semi else end_i
+                continue
+            eff = head + 1 if self._is_kw(head, "local") else head
+            if eff < hi and (self._is_kw(eff, "type") or self._is_kw(eff, "import")):
+                end_i, has_semi = self._find_stmt_end_semi(head, hi)
+                last_effect_only = True
+                pos = end_i + 1 if has_semi else end_i
+                continue
+            if eff < hi and (
+                self._is_kw(eff, "struct") or self._is_kw(eff, "interface") or self._is_kw(eff, "proof")
+            ):
+                lb = self._find_shallow_kind(eff + 1, hi, "LBRACE")
+                last_effect_only = True
+                pos = self._match(lb) + 1 if (lb < hi and self._is_kind(lb, "LBRACE")) else hi
+                continue
+            if eff < hi and self._is_kw(eff, "law"):
+                end_i, has_semi = self._find_stmt_end_semi(head, hi)
+                last_effect_only = True
+                pos = end_i + 1 if has_semi else end_i
+                continue
+            if self._looks_like_fn_or_method_head(head, hi):
+                j = eff + 1
+                if j + 1 < hi and self._is_kind(j, "DOT") and self._is_kind(j + 1, "IDENT"):
+                    j += 2
+                if j < hi and self._is_kind(j, "LPAREN"):
+                    j = self._match(j) + 1
+                if j < hi and self._is_op(j, "->"):
+                    j = self._skip_return_type(j + 1, hi, frozenset(), frozenset())
+                last_effect_only = True
+                if j < hi and self._is_kind(j, "LBRACE"):
+                    pos = self._match(j) + 1
+                    while pos < hi and (self._is_kw(pos, "test") or self._is_kw(pos, "proof")):
+                        tlb = self._find_shallow_kind(pos + 1, hi, "LBRACE")
+                        if tlb >= hi or not self._is_kind(tlb, "LBRACE"):
+                            break
+                        pos = self._match(tlb) + 1
+                    continue
+                end_i, has_semi = self._find_stmt_end_semi(j, hi)
+                pos = end_i + 1 if has_semi else end_i
+                continue
+            if tok.kind == "KW" and tok.text in ("initial", "while", "until", "return", "emit", "break"):
+                end_i, has_semi = self._find_stmt_end_semi(head, hi)
+                last_effect_only = True
+                pos = end_i + 1 if has_semi else end_i
+                continue
+            if self._is_kw(head, "if"):
+                end_peek = self._skip_ctrl_chain_only(head, hi)
+                if end_peek is not None and not (end_peek < hi and self._is_expr_continuation_after_ctrl(end_peek, hi)):
+                    has_s = end_peek < hi and self._is_kind(end_peek, "SEMI")
+                    if has_s:
+                        last_effect_only = True
+                        pos = end_peek + 1
+                    else:
+                        # Check if all branches of this bare `if` chain are effect-only (or one-armed)
+                        br_has_else, br_blocks = self._collect_if_chain_blocks(head, hi)
+                        last_effect_only = (not br_has_else) or all(
+                            self._block_is_effect_only(bl + 1, br) for bl, br in br_blocks
+                        )
+                        pos = end_peek
+                    continue
+            if self._is_kw(head, "for"):
+                end_peek = self._skip_for_structure(head, hi)
+                if end_peek is not None and not (end_peek < hi and self._is_expr_continuation_after_ctrl(end_peek, hi)):
+                    has_s = end_peek < hi and self._is_kind(end_peek, "SEMI")
+                    last_effect_only = has_s
+                    pos = end_peek + 1 if has_s else end_peek
+                    continue
+            end_i, has_semi = self._find_stmt_end_semi(head, hi)
+            last_effect_only = has_semi
+            pos = end_i + 1 if has_semi else end_i
+        self._effect_only_cache[key] = last_effect_only
+        return last_effect_only
+
+    def _collect_if_chain_blocks(self, head: int, hi: int) -> tuple[bool, list[tuple[int, int]]]:
+        """Collects `(has_else, [(lb, rb), ...])` for every branch block of a braced `if` chain."""
+        has_else = False
+        blocks: list[tuple[int, int]] = []
+        cur = head
+        while cur < hi:
+            plb, psaw = self._find_head_body_brace(cur + 1, hi, stop_on_then=True)
+            if psaw or plb >= hi or not self._is_kind(plb, "LBRACE"):
+                break
+            prb = self._match(plb)
+            blocks.append((plb, prb))
+            paf = prb + 1
+            if paf < hi and self._is_kw(paf, "else"):
+                has_else = True
+                if paf + 1 < hi and self._is_kw(paf + 1, "if"):
+                    cur = paf + 1
+                    continue
+                if paf + 1 < hi and self._is_kind(paf + 1, "LBRACE"):
+                    erb = self._match(paf + 1)
+                    blocks.append((paf + 1, erb))
+                break
+            break
+        return has_else, blocks
+
     def _scan_braced_if(
         self,
         head: int,
@@ -1322,19 +1448,15 @@ class CodemodWalker:
         lb0, saw_then = self._find_head_body_brace(head + 1, hi, stop_on_then=True)
         if saw_then or lb0 >= hi or not self._is_kind(lb0, "LBRACE"):
             return False, head
-        # Pre-check whether this `if` chain has an `else` branch so bare Form-2 `loop` tails
-        # inside multi-branch `if`/`else` expressions keep `blk.tail == #none` (`E_BRANCH_SHAPE_MISMATCH`).
-        has_else = False
-        peek_cur = head
-        while peek_cur < hi:
-            plb, psaw = self._find_head_body_brace(peek_cur + 1, hi, stop_on_then=True)
-            if psaw or plb >= hi or not self._is_kind(plb, "LBRACE"):
-                break
-            paf = self._match(plb) + 1
-            if paf < hi and self._is_kw(paf, "else"):
-                has_else = True
-                break
-            break
+        # Pre-check whether this `if` chain has an `else` branch so:
+        # 1. Bare Form-2 `loop` tails inside multi-branch `if`/`else` keep `blk.tail == #none`.
+        # 2. One-armed `if` or effect-only `if`/`else` chains guard trailing `;`-stripped `for`
+        #    statements with `_ = ();` so they never turn a `#void` branch into `[T]`.
+        has_else, chain_blocks = self._collect_if_chain_blocks(head, hi)
+        guard_for = self.has_for and (
+            (not has_else)
+            or any(self._block_is_effect_only(bl + 1, br) for bl, br in chain_blocks)
+        )
         cur = head
         while cur < hi:
             lb, saw_t = self._find_head_body_brace(cur + 1, hi, stop_on_then=True)
@@ -1352,6 +1474,7 @@ class CodemodWalker:
                 is_unit=False,
                 nested_in_loop=bool(dot_writes),
                 preserve_tail_loop_no_tail=has_else,
+                guard_tail_for=guard_for,
             )
             af = rb + 1
             if af < hi and self._is_kw(af, "else"):
@@ -1368,6 +1491,7 @@ class CodemodWalker:
                         is_unit=False,
                         nested_in_loop=bool(dot_writes),
                         preserve_tail_loop_no_tail=has_else,
+                        guard_tail_for=guard_for,
                     )
                     af = erb + 1
                     break
@@ -1521,24 +1645,30 @@ class CodemodWalker:
             pos = end_i + 1 if has_semi else end_i
         return last_was_tail, last_ctrl_head, last_ctrl_close
 
-    def _emit_loop_tail_guard(self, rb: int, last_ctrl_head: int, last_ctrl_close: int) -> None:
-        """Inserts `_ = ();` after a Form-2 `loop`'s final non-bound `if`/`for` statement so the
-        loop block keeps `tail == #none` for `s5_div_check_ty` and `is_unbound_exposed_block`."""
+    def _emit_tail_guard(
+        self, rb: int, last_ctrl_head: int, last_ctrl_close: int, tag: str = "loop_tail_guard"
+    ) -> None:
+        """Inserts `_ = ();` after a block's final non-bound `if`/`for` statement so the block
+        keeps `tail == #none` (`s5_div_check_ty`, `check_ret_infer`, one-armed `if`, Form-2 block)."""
         rb_tok = self.tokens[rb]
         head_tok = self.tokens[last_ctrl_head]
-        close_tok = self.tokens[last_ctrl_close]
+        last_tok_end = self.tokens[rb - 1].end if rb > 0 else self.tokens[last_ctrl_close].end
         if self.src:
             nl_rb = self.src.rfind("\n", 0, rb_tok.start)
-            if nl_rb >= close_tok.end:
+            if nl_rb >= last_tok_end:
                 eol = "\r\n" if (nl_rb > 0 and self.src[nl_rb - 1] == "\r") else "\n"
                 nl_head = self.src.rfind("\n", 0, head_tok.start)
                 indent = self.src[nl_head + 1 : head_tok.start]
                 if not all(ch in " \t" for ch in indent):
                     rb_indent = self.src[nl_rb + 1 : rb_tok.start]
                     indent = (rb_indent + "    ") if all(ch in " \t" for ch in rb_indent) else "    "
-                self._add_edit(nl_rb + 1, nl_rb + 1, f"{indent}_ = ();{eol}", "loop_tail_guard")
+                self._add_edit(nl_rb + 1, nl_rb + 1, f"{indent}_ = ();{eol}", tag)
                 return
-        self._add_edit(rb_tok.start, rb_tok.start, " _ = (); ", "loop_tail_guard")
+        self._add_edit(rb_tok.start, rb_tok.start, " _ = (); ", tag)
+
+    def _emit_loop_tail_guard(self, rb: int, last_ctrl_head: int, last_ctrl_close: int) -> None:
+        """Inserts `_ = ();` after a Form-2 `loop`'s final non-bound `if`/`for` statement."""
+        self._emit_tail_guard(rb, last_ctrl_head, last_ctrl_close, tag="loop_tail_guard")
 
     def _range_uses_var_field_as_divisor(self, var_name: str, lo: int, hi: int) -> bool:
         """True iff `[lo, hi)` divides (`/`, `div`, `mod`) by `var_name.<field>`."""
@@ -1585,7 +1715,9 @@ class CodemodWalker:
         inner_r = (dot_reads - loop_nondots - idx_set) | loop_dots
         inner_w = (dot_writes - loop_nondots) | loop_dots
         has_tail_ctrl, last_ctrl_head, last_ctrl_close = self._loop_body_tail_info(i + 1, rb)
-        need_tail_guard = preserve_form2_no_tail and bool(loop_dots) and last_ctrl_head >= 0
+        need_tail_guard = (
+            (preserve_form2_no_tail or self.in_unannot_fn) and bool(loop_dots) and last_ctrl_head >= 0
+        )
         self._scan_block(
             i + 1,
             rb,
@@ -1611,9 +1743,12 @@ class CodemodWalker:
 
     def _scan_match_arms(self, lo: int, hi: int, dot_reads: frozenset[str], dot_writes: frozenset[str]) -> None:
         """Scans comma-separated match arms `pat [where guard] -> body` inside `[lo, hi)`."""
+        # Pre-scan arm bodies to detect whether any arm is an effect-only block (`{}` or `;`-ended),
+        # so sibling arm blocks ending in `;`-stripped `for` preserve `#void` (`branch type mismatch`).
+        arms_info: list[tuple[int, int, int, int, int]] = []
+        any_effect_arm = False
         i = lo
         while i < hi:
-            # Find shallow `->` for this arm
             arrow = i
             where_pos = -1
             while arrow < hi and not self._is_op(arrow, "->"):
@@ -1627,27 +1762,47 @@ class CodemodWalker:
                     arrow += 1
             if arrow >= hi:
                 break
+            body_start = arrow + 1
+            if body_start < hi and self._is_kind(body_start, "LBRACE"):
+                rb = self._match(body_start)
+                if self.has_for and not any_effect_arm and not self._looks_like_record_display(body_start, rb):
+                    if self._block_is_effect_only(body_start + 1, rb):
+                        any_effect_arm = True
+                next_i = rb + 1
+                if next_i < hi and self._is_kind(next_i, "COMMA"):
+                    next_i += 1
+                arms_info.append((i, where_pos, arrow, body_start, rb))
+                i = next_i
+            else:
+                body_end = self._skip_to_comma_or_end(body_start, hi)
+                arms_info.append((i, where_pos, arrow, body_start, -1 - body_end))
+                i = body_end + 1 if body_end < hi else hi
+
+        for pat_lo, where_pos, arrow, body_start, body_end_enc in arms_info:
             pat_end = where_pos if where_pos >= 0 else arrow
-            binders = self._extract_pattern_binders(i, pat_end)
+            binders = self._extract_pattern_binders(pat_lo, pat_end)
             # Pattern binders shadow reads only; primed writes still target outer loop state.
             arm_r = dot_reads - binders
             arm_w = dot_writes
             if where_pos >= 0:
                 self._scan_expr_range(where_pos + 1, arrow, arm_r, arm_w)
-            body_start = arrow + 1
-            if body_start < hi and self._is_kind(body_start, "LBRACE"):
-                rb = self._match(body_start)
+            if body_end_enc >= 0:
+                rb = body_end_enc
                 if self._looks_like_record_display(body_start, rb):
                     self._scan_display(body_start, rb, arm_r, arm_w)
                 else:
-                    self._scan_block(body_start + 1, rb, arm_r, arm_w, is_unit=False, nested_in_loop=bool(arm_w))
-                i = rb + 1
-                if i < hi and self._is_kind(i, "COMMA"):
-                    i += 1
+                    self._scan_block(
+                        body_start + 1,
+                        rb,
+                        arm_r,
+                        arm_w,
+                        is_unit=False,
+                        nested_in_loop=bool(arm_w),
+                        guard_tail_for=any_effect_arm,
+                    )
             else:
-                body_end = self._skip_to_comma_or_end(body_start, hi)
+                body_end = -1 - body_end_enc
                 self._scan_expr_range(body_start, body_end, arm_r, arm_w)
-                i = body_end + 1 if body_end < hi else hi
 
     def _scan_with_update(self, lb: int, rb: int, dot_reads: frozenset[str], dot_writes: frozenset[str]) -> None:
         """Scans `with { field = expr, punned, punned:, a[k] = expr }` without dotting field names."""
@@ -2274,34 +2429,39 @@ class CodemodWalker:
         fn_shadow = set() if is_method else {fn_name}
         body_r = frozenset() if is_unit else (dot_reads - params_names - fn_shadow)
         body_w = frozenset()  # Nested functions never mutate outer loop generation state
-        if self._is_kind(i, "LBRACE"):
-            rb = self._match(i)
-            self._scan_block(i + 1, rb, body_r, body_w, is_unit=False)
-            pos = rb + 1
-            pos, _ = self._scan_trailers(pos, hi, body_r, body_w)
-            return True, pos
-        # Equation body `= expr (';' | Trailer+)`
-        eq_pos = i
-        j = eq_pos + 1
-        while j < hi:
-            k = self.tokens[j].kind
-            if k == "SEMI":
-                self._scan_expr_range(eq_pos + 1, j, body_r, body_w)
-                return True, j + 1
-            if self._is_kw(j, "test") or self._is_kw(j, "proof"):
-                self._scan_expr_range(eq_pos + 1, j, body_r, body_w)
-                pos, saw_test = self._scan_trailers(j, hi, body_r, body_w)
-                # ZED-001: Allow at most one optional trailing `;` after an inline `test { ... }` trailer
-                # on expression-bodied functions; any second `;` or `;` after bare `proof` is stray.
-                if saw_test and pos < hi and self._is_kind(pos, "SEMI"):
-                    pos += 1
+        prev_unannot_fn = self.in_unannot_fn
+        self.in_unannot_fn = not has_ret
+        try:
+            if self._is_kind(i, "LBRACE"):
+                rb = self._match(i)
+                self._scan_block(i + 1, rb, body_r, body_w, is_unit=False)
+                pos = rb + 1
+                pos, _ = self._scan_trailers(pos, hi, body_r, body_w)
                 return True, pos
-            if k in ("LBRACE", "LPAREN", "LBRACKET", "INTERP_START"):
-                j = self._match(j) + 1
-            else:
-                j += 1
-        self._scan_expr_range(eq_pos + 1, hi, body_r, body_w)
-        return True, hi
+            # Equation body `= expr (';' | Trailer+)`
+            eq_pos = i
+            j = eq_pos + 1
+            while j < hi:
+                k = self.tokens[j].kind
+                if k == "SEMI":
+                    self._scan_expr_range(eq_pos + 1, j, body_r, body_w)
+                    return True, j + 1
+                if self._is_kw(j, "test") or self._is_kw(j, "proof"):
+                    self._scan_expr_range(eq_pos + 1, j, body_r, body_w)
+                    pos, saw_test = self._scan_trailers(j, hi, body_r, body_w)
+                    # ZED-001: Allow at most one optional trailing `;` after an inline `test { ... }` trailer
+                    # on expression-bodied functions; any second `;` or `;` after bare `proof` is stray.
+                    if saw_test and pos < hi and self._is_kind(pos, "SEMI"):
+                        pos += 1
+                    return True, pos
+                if k in ("LBRACE", "LPAREN", "LBRACKET", "INTERP_START"):
+                    j = self._match(j) + 1
+                else:
+                    j += 1
+            self._scan_expr_range(eq_pos + 1, hi, body_r, body_w)
+            return True, hi
+        finally:
+            self.in_unannot_fn = prev_unannot_fn
 
     def _scan_trailers(
         self, pos: int, hi: int, dot_reads: frozenset[str], dot_writes: frozenset[str]
@@ -2411,6 +2571,120 @@ class CodemodWalker:
             self._add_edit(ctok.start, ctok.end, "", "nested_tuple_unwrap_part")
         self._add_edit(rp_tok.start, rp_tok.end, "", "nested_tuple_unwrap_part")
 
+    def _inspect_indexed_lhs_keys(
+        self, lhs_lo: int, lhs_hi: int, cur_reads: set[str], cur_writes: set[str]
+    ) -> tuple[bool, set[str]]:
+        """Scans `[...]` index keys on an indexed-def LHS (`dp[i in 0..n] = ...` or `dp[i] = ...`).
+
+        Returns `(has_bound_key, bound_key_names)` and scans expression/iterable parts in outer scope.
+        """
+        i = lhs_lo
+        if self._is_kw(i, "local"):
+            i += 1
+        if i < lhs_hi and self._is_kind(i, "DOT"):
+            i += 1
+        if i >= lhs_hi or not self._is_kind(i, "IDENT"):
+            return False, set()
+        i += 1
+        if i >= lhs_hi or not self._is_kind(i, "LBRACKET"):
+            return False, set()
+        has_bound = False
+        bound_names: set[str] = set()
+        while i < lhs_hi and self._is_kind(i, "LBRACKET"):
+            br = self._match(i)
+            # Check for shallow `in` keyword (`k in iter`) inside `[i + 1, br)`
+            in_pos = -1
+            k = i + 1
+            while k < br:
+                tk = self.tokens[k].kind
+                if self._is_kw(k, "in"):
+                    in_pos = k
+                    break
+                if tk in ("LPAREN", "LBRACKET", "LBRACE", "INTERP_START"):
+                    k = self._match(k) + 1
+                else:
+                    k += 1
+            if in_pos >= 0:
+                has_bound = True
+                bound_names |= self._extract_pattern_binders(i + 1, in_pos)
+                self._scan_expr_range(in_pos + 1, br, frozenset(cur_reads), frozenset(cur_writes))
+            else:
+                self._scan_expr_range(i + 1, br, frozenset(cur_reads), frozenset(cur_writes))
+            i = br + 1
+        return has_bound, bound_names
+
+    def _has_exposed_dot_lhs(self, lo: int, hi: int) -> bool:
+        """True iff binding LHS `[lo, hi)` directly exposes at least one non-primed `.field` target."""
+        i = lo
+        if self._is_kw(i, "local"):
+            i += 1
+        while i < hi:
+            tk = self.tokens[i]
+            k = tk.kind
+            if k == "COLON":
+                break
+            if k == "LBRACKET":
+                i = self._match(i) + 1
+                continue
+            if k == "DOT" and i + 1 < hi:
+                nxt = self.tokens[i + 1]
+                if nxt.kind in ("LPAREN", "LBRACE"):
+                    return True
+                if nxt.kind == "IDENT" and not nxt.primed:
+                    is_idx = i + 2 < hi and self._is_kind(i + 2, "LBRACKET")
+                    if not is_idx:
+                        return True
+                i += 2
+                continue
+            if k == "LPAREN":
+                rp = self._match(i)
+                if self._has_exposed_dot_lhs(i + 1, rp):
+                    return True
+                i = rp + 1
+                continue
+            if k == "LBRACE":
+                rb = self._match(i)
+                j = i + 1
+                while j < rb:
+                    end = self._skip_to_comma_or_end(j, rb)
+                    if j < end:
+                        if self._is_field_label_tok(j) and j + 1 < end and self._is_kind(j + 1, "COLON"):
+                            if j + 2 < end and self._has_exposed_dot_lhs(j + 2, end):
+                                return True
+                        elif self._has_exposed_dot_lhs(j, end):
+                            return True
+                    j = end + 1 if end < rb else rb
+                i = rb + 1
+                continue
+            i += 1
+        return False
+
+    def _shadow_import_names(self, lo: int, hi: int, cur_reads: set[str]) -> None:
+        """Discards block-local imported aliases / selective names from `cur_reads`."""
+        i = lo
+        while i < hi:
+            if self._is_kw(i, "as") and i + 1 < hi and self._is_kind(i + 1, "IDENT"):
+                cur_reads.discard(self.tokens[i + 1].base)
+                i += 2
+                continue
+            if self._is_kind(i, "LBRACE"):
+                rb = self._match(i)
+                j = i + 1
+                while j < rb:
+                    end = self._skip_to_comma_or_end(j, rb)
+                    if j < end:
+                        as_i = j
+                        while as_i < end and not self._is_kw(as_i, "as"):
+                            as_i += 1
+                        if as_i + 1 < end and self._is_kind(as_i + 1, "IDENT"):
+                            cur_reads.discard(self.tokens[as_i + 1].base)
+                        elif self._is_kind(j, "IDENT"):
+                            cur_reads.discard(self.tokens[j].base)
+                    j = end + 1 if end < rb else rb
+                i = rb + 1
+                continue
+            i += 1
+
     def _scan_binding_lhs(
         self,
         lhs_lo: int,
@@ -2424,6 +2698,10 @@ class CodemodWalker:
         preserve_rhs_loop_no_tail: bool = False,
     ) -> None:
         """Scans RHS first (top-down scoping!), then processes LHS targets for `.acc'` and local shadows."""
+        has_bound_idx_key, bound_idx_names = self._inspect_indexed_lhs_keys(
+            lhs_lo, lhs_hi, cur_reads, cur_writes
+        )
+        rhs_reads = frozenset(cur_reads - bound_idx_names) if bound_idx_names else frozenset(cur_reads)
         if (
             preserve_rhs_loop_no_tail
             and rhs_lo < rhs_hi
@@ -2432,26 +2710,35 @@ class CodemodWalker:
             end_l = self._scan_loop(
                 rhs_lo,
                 rhs_hi,
-                frozenset(cur_reads),
+                rhs_reads,
                 frozenset(cur_writes),
                 preserve_form2_no_tail=True,
             )
             if end_l < rhs_hi:
-                self._scan_expr_range(end_l, rhs_hi, frozenset(cur_reads), frozenset(cur_writes))
+                self._scan_expr_range(end_l, rhs_hi, rhs_reads, frozenset(cur_writes))
         else:
-            self._scan_expr_range(rhs_lo, rhs_hi, frozenset(cur_reads), frozenset(cur_writes))
+            self._scan_expr_range(rhs_lo, rhs_hi, rhs_reads, frozenset(cur_writes))
         if nested_in_loop or unwrap_primed_tuples:
             self._maybe_unwrap_nested_primed_tuple(lhs_lo, lhs_hi, cur_writes)
         # Scan LHS targets:
-        #   - Indexed def `[idx]` expressions use outer reads
+        #   - Indexed def `[idx]` keys were already scanned by `_inspect_indexed_lhs_keys`
         #   - Primed undotted target `acc'` with `acc in cur_writes` -> insert `.`
-        #   - Unprimed target `name` (not a label before `:`, not inside `: Type`) -> shadows `cur_reads`
+        #   - Non-bound indexed update `dp[idx] = ...` with `dp in cur_reads` -> insert `.`
+        #   - Bound indexed def `dp[i in 0..n] = ...` or plain `name` -> shadows `cur_reads`
         i = lhs_lo
         whole_group_dot = False
         if i < lhs_hi and self._is_kind(i, "DOT") and i + 1 < lhs_hi and self.tokens[i + 1].kind in ("LPAREN", "LBRACE"):
             whole_group_dot = True
             i += 1
-        self._walk_lhs_targets(i, lhs_hi, cur_reads, cur_writes, whole_group_dot)
+        self._walk_lhs_targets(
+            i,
+            lhs_hi,
+            cur_reads,
+            cur_writes,
+            whole_group_dot,
+            skip_brackets=True,
+            has_bound_idx_key=has_bound_idx_key,
+        )
 
     def _walk_lhs_targets(
         self,
@@ -2460,6 +2747,8 @@ class CodemodWalker:
         cur_reads: set[str],
         cur_writes: set[str],
         group_dotted: bool,
+        skip_brackets: bool = False,
+        has_bound_idx_key: bool = False,
     ) -> None:
         i = lo
         while i < hi:
@@ -2470,7 +2759,8 @@ class CodemodWalker:
                 break
             if k == "LBRACKET":
                 br = self._match(i)
-                self._scan_expr_range(i + 1, br, frozenset(cur_reads), frozenset(cur_writes))
+                if not skip_brackets:
+                    self._scan_expr_range(i + 1, br, frozenset(cur_reads), frozenset(cur_writes))
                 i = br + 1
                 continue
             if k == "LPAREN":
@@ -2486,15 +2776,18 @@ class CodemodWalker:
             if k == "DOT" and i + 1 < hi and self._is_kind(i + 1, "IDENT"):
                 nt = self.tokens[i + 1]
                 is_indexed = i + 2 < hi and self._is_kind(i + 2, "LBRACKET")
-                if not nt.primed and not (is_indexed and nt.base in cur_writes):
+                if not nt.primed and (has_bound_idx_key or not (is_indexed and nt.base in cur_reads)):
                     # Dot-exposed non-primed `.x = ...;` inside nested block shadows `x` in cur_reads
                     cur_reads.discard(nt.base)
                 i += 2
                 continue
             if k == "IDENT":
                 is_indexed = i + 1 < hi and self._is_kind(i + 1, "LBRACKET")
-                if tok.primed or (is_indexed and tok.base in cur_writes):
+                if tok.primed:
                     if not group_dotted and tok.base in cur_writes:
+                        self._add_edit(tok.start, tok.start, self._dot_prefix_for(i), "dot_write")
+                elif is_indexed and not has_bound_idx_key and tok.base in cur_reads:
+                    if not group_dotted:
                         self._add_edit(tok.start, tok.start, self._dot_prefix_for(i), "dot_write")
                 else:
                     cur_reads.discard(tok.base)
@@ -2594,10 +2887,12 @@ class CodemodWalker:
         nested_in_loop: bool = False,
         unwrap_primed_tuples: bool = False,
         preserve_tail_loop_no_tail: bool = False,
+        guard_tail_for: bool = False,
     ) -> None:
         """Scans statement sequence `[lo, hi)` (unit top-level or `{ ... }` block)."""
         cur_reads = set(dot_reads)
         cur_writes = set(dot_writes)
+        block_has_exposed_dot = False
         pos = lo
         while pos < hi:
             if self._is_kind(pos, "SEMI"):
@@ -2616,12 +2911,16 @@ class CodemodWalker:
             # 1. `import` / `type` declarations
             if self._is_kw(head, "import") or self._is_kw(head, "type"):
                 end_i, has_semi = self._find_stmt_end_semi(head, hi)
+                if not is_unit and self._is_kw(head, "import") and cur_reads:
+                    self._shadow_import_names(head + 1, end_i, cur_reads)
                 pos = end_i + 1 if has_semi else end_i
                 continue
             # 2. `local` prefix on top-level/braced declarations (`local struct`, `local type`, `local fn`)
             eff = head + 1 if self._is_kw(head, "local") else head
             if eff < hi and (self._is_kw(eff, "type") or self._is_kw(eff, "import")):
                 end_i, has_semi = self._find_stmt_end_semi(head, hi)
+                if not is_unit and self._is_kw(eff, "import") and cur_reads:
+                    self._shadow_import_names(eff + 1, end_i, cur_reads)
                 pos = end_i + 1 if has_semi else end_i
                 continue
             if eff < hi and (self._is_kw(eff, "struct") or self._is_kw(eff, "interface")):
@@ -2707,6 +3006,7 @@ class CodemodWalker:
             if self._is_kw(head, "if"):
                 end_peek = self._skip_ctrl_chain_only(head, hi)
                 if end_peek is not None and not (end_peek < hi and self._is_expr_continuation_after_ctrl(end_peek, hi)):
+                    had_semi = end_peek < hi and self._is_kind(end_peek, "SEMI")
                     was_br, nxt = self._scan_braced_if(
                         head,
                         hi,
@@ -2716,12 +3016,23 @@ class CodemodWalker:
                         is_annotated=(head > pos),
                     )
                     if was_br:
+                        if (
+                            had_semi
+                            and block_has_exposed_dot
+                            and not is_unit
+                            and outer_for_initial is None
+                            and hi < self.n
+                            and self._is_kind(hi, "RBRACE")
+                            and all(self._is_kind(k, "SEMI") for k in range(nxt, hi))
+                        ):
+                            self._emit_tail_guard(hi, pos, end_peek - 1, tag="block_tail_guard")
                         pos = nxt
                         continue
             # 6. Non-bound braced `for` statement!
             if self._is_kw(head, "for"):
                 end_peek = self._skip_for_structure(head, hi)
                 if end_peek is not None and not (end_peek < hi and self._is_expr_continuation_after_ctrl(end_peek, hi)):
+                    had_semi = end_peek < hi and self._is_kind(end_peek, "SEMI")
                     was_for, nxt = self._scan_for(
                         head,
                         hi,
@@ -2731,6 +3042,16 @@ class CodemodWalker:
                         is_annotated=(head > pos),
                     )
                     if was_for:
+                        if (
+                            had_semi
+                            and (guard_tail_for or block_has_exposed_dot)
+                            and not is_unit
+                            and outer_for_initial is None
+                            and hi < self.n
+                            and self._is_kind(hi, "RBRACE")
+                            and all(self._is_kind(k, "SEMI") for k in range(nxt, hi))
+                        ):
+                            self._emit_tail_guard(hi, pos, end_peek - 1, tag="block_tail_guard")
                         pos = nxt
                         continue
             # 7. `while` / `until` / `return` / `emit` / `break` statements
@@ -2748,6 +3069,8 @@ class CodemodWalker:
                     # Top-level module constant binding: scan RHS only
                     self._scan_expr_range(eq_idx + 1, end_i, frozenset(), frozenset())
                 else:
+                    if outer_for_initial is None and self._has_exposed_dot_lhs(head, eq_idx):
+                        block_has_exposed_dot = True
                     preserve_rhs_loop = False
                     if (
                         head == eq_idx - 1
@@ -2825,6 +3148,10 @@ def _count_over_110_new(old_src: str, new_src: str) -> int:
     return max(0, new_over - old_over)
 
 
+def _count_over_500_new(old_src: str, new_src: str) -> int:
+    return 1 if len(old_src.splitlines()) <= 500 < len(new_src.splitlines()) else 0
+
+
 def transform_source(src: str) -> tuple[str, FileStats]:
     """Transforms a single Zed source string and returns `(new_source, FileStats)`."""
     tokens = tokenize(src)
@@ -2834,6 +3161,7 @@ def transform_source(src: str) -> tuple[str, FileStats]:
     if new_src != src:
         walker.stats.files_changed = 1
         walker.stats.lines_over_110_new = _count_over_110_new(src, new_src)
+        walker.stats.lines_over_500_new = _count_over_500_new(src, new_src)
     return new_src, walker.stats
 
 
@@ -2868,6 +3196,7 @@ def _process_one_file(args: tuple[str, bool, bool] | tuple[str, bool, bool, str 
     if fmt_over_110 and stats.lines_over_110_new > 0:
         new_src = _reformat_over_110(new_src, fmt_over_110)
         stats.lines_over_110_new = _count_over_110_new(src, new_src)
+        stats.lines_over_500_new = _count_over_500_new(src, new_src)
     changed = new_src != src
     diff_text = ""
     if changed and want_diff:
@@ -2974,7 +3303,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"continuation_warnings={total.continuation_warnings} "
             f"nested_tuple_unwrapped={total.nested_tuple_unwrapped} "
             f"loop_tail_guards={total.loop_tail_guards} "
-            f"lines_over_110_new={total.lines_over_110_new} elapsed_ms={elapsed_ms:.1f}"
+            f"block_tail_guards={total.block_tail_guards} "
+            f"lines_over_110_new={total.lines_over_110_new} "
+            f"lines_over_500_new={total.lines_over_500_new} elapsed_ms={elapsed_ms:.1f}"
         )
 
     if ns.check and total.files_changed > 0:

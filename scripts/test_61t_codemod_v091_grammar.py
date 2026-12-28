@@ -631,6 +631,220 @@ class Test61tCodemodV091Grammar(unittest.TestCase):
         self.assertEqual(st.dot_reads, 7)
         self.assertEqual(st.dot_writes, 2)
 
+    def test_15_unannot_fn_form2_loop_tail_guard(self) -> None:
+        """Regression (agy64d): Form-2 `loop` inside an unannotated Form-2 function keeps `tail == #none`."""
+        src = (
+            "local bool_preds_find(entries: [int], vid: int) {\n"
+            "    st = loop i {\n"
+            "        initial .found = false;\n"
+            "        initial .val = 0;\n"
+            "        while i < entries.len;\n"
+            "        e = entries[i];\n"
+            "        if e == vid {\n"
+            "            found' = true;\n"
+            "            val' = e;\n"
+            "        };\n"
+            "    };\n"
+            "    .has = st.found;\n"
+            "    .val = st.val;\n"
+            "}\n"
+        )
+        exp = (
+            "local bool_preds_find(entries: [int], vid: int) {\n"
+            "    st = loop i {\n"
+            "        initial .found = false;\n"
+            "        initial .val = 0;\n"
+            "        while i < entries.len;\n"
+            "        e = entries[i];\n"
+            "        if e == vid {\n"
+            "            .found' = true;\n"
+            "            .val' = e;\n"
+            "        }\n"
+            "        _ = ();\n"
+            "    };\n"
+            "    .has = st.found;\n"
+            "    .val = st.val;\n"
+            "}\n"
+        )
+        st = self.assertCodemod(src, exp)
+        self.assertEqual(st.semi_stripped, 1)
+        self.assertEqual(st.loop_tail_guards, 1)
+        self.assertEqual(st.dot_writes, 2)
+
+    def test_16_one_armed_if_effect_if_else_and_match_arm_tail_for_guards(self) -> None:
+        """Regression (agy64d): stripping `;` from a trailing `for` inside one-armed `if`, effect-only
+        `if`/`else`, or effect-only `match` arms preserves `#void` via `_ = ();`."""
+        src = (
+            "f(c: bool, k: int, xs: [int]) -> [int] {\n"
+            "    if c {\n"
+            "        for x in xs {\n"
+            "            _ = x;\n"
+            "        };\n"
+            "    };\n"
+            "    if c {\n"
+            "        _ = 1;\n"
+            "    } else {\n"
+            "        for x in xs {\n"
+            "            _ = x;\n"
+            "        };\n"
+            "    };\n"
+            "    match k {\n"
+            "        0 -> {\n"
+            "            for x in xs {\n"
+            "                _ = x;\n"
+            "            };\n"
+            "        },\n"
+            "        _ -> {},\n"
+            "    };\n"
+            "    if c { for x in xs { x + 1 } } else { [] }\n"
+            "}\n"
+        )
+        exp = (
+            "f(c: bool, k: int, xs: [int]) -> [int] {\n"
+            "    if c {\n"
+            "        for x in xs {\n"
+            "            _ = x;\n"
+            "        }\n"
+            "        _ = ();\n"
+            "    }\n"
+            "    if c {\n"
+            "        _ = 1;\n"
+            "    } else {\n"
+            "        for x in xs {\n"
+            "            _ = x;\n"
+            "        }\n"
+            "        _ = ();\n"
+            "    }\n"
+            "    match k {\n"
+            "        0 -> {\n"
+            "            for x in xs {\n"
+            "                _ = x;\n"
+            "            }\n"
+            "            _ = ();\n"
+            "        },\n"
+            "        _ -> {},\n"
+            "    };\n"
+            "    if c { for x in xs { x + 1 } } else { [] }\n"
+            "}\n"
+        )
+        st = self.assertCodemod(src, exp)
+        self.assertEqual(st.semi_stripped, 5)
+        self.assertEqual(st.block_tail_guards, 3)
+
+    def test_17_form2_exposed_block_tail_if_for_guard(self) -> None:
+        """Regression (agy64d): Form-2 exposed non-loop blocks (`{ .x = 1; ... }`) keep `tail == #none`
+        when stripping `;` from a trailing non-bound `if`/`for`."""
+        src = (
+            "mk(c: bool, xs: [int]) {\n"
+            "    .x = 1;\n"
+            "    if c {\n"
+            "        _ = 2;\n"
+            "    };\n"
+            "}\n"
+            "mk2(xs: [int]) {\n"
+            "    .x = 1;\n"
+            "    for v in xs {\n"
+            "        _ = v;\n"
+            "    };\n"
+            "}\n"
+        )
+        exp = (
+            "mk(c: bool, xs: [int]) {\n"
+            "    .x = 1;\n"
+            "    if c {\n"
+            "        _ = 2;\n"
+            "    }\n"
+            "    _ = ();\n"
+            "}\n"
+            "mk2(xs: [int]) {\n"
+            "    .x = 1;\n"
+            "    for v in xs {\n"
+            "        _ = v;\n"
+            "    }\n"
+            "    _ = ();\n"
+            "}\n"
+        )
+        st = self.assertCodemod(src, exp)
+        self.assertEqual(st.semi_stripped, 2)
+        self.assertEqual(st.block_tail_guards, 2)
+
+    def test_18_indexed_def_bound_key_and_shadowed_local_dp(self) -> None:
+        """Regression (agy64d): bound comprehension `dp[k in 0..acc]` and locally shadowed `dp[0] = 1`
+        inside a loop with `initial .dp` match `v091_strict_ast` scoping."""
+        src = (
+            "f(n: int) -> int = loop step {\n"
+            "    initial .dp[0] = 1;\n"
+            "    initial .k = 2;\n"
+            "    initial .acc = 0;\n"
+            "    while step < n;\n"
+            "    dp[step + 1] = dp[step] + k;\n"
+            "    loc_res = {\n"
+            "        dp[k in 0..k] = k + acc;\n"
+            "        dp[0]\n"
+            "    };\n"
+            "    shad_res = {\n"
+            "        dp = [0, 0];\n"
+            "        dp[0] = acc;\n"
+            "        dp[0]\n"
+            "    };\n"
+            "    acc' = acc + loc_res + shad_res;\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "f(n: int) -> int = loop step {\n"
+            "    initial .dp[0] = 1;\n"
+            "    initial .k = 2;\n"
+            "    initial .acc = 0;\n"
+            "    while step < n;\n"
+            "    .dp[step + 1] = .dp[step] + .k;\n"
+            "    loc_res = {\n"
+            "        dp[k in 0.. .k] = k + .acc;\n"
+            "        dp[0]\n"
+            "    };\n"
+            "    shad_res = {\n"
+            "        dp = [0, 0];\n"
+            "        dp[0] = .acc;\n"
+            "        dp[0]\n"
+            "    };\n"
+            "    .acc' = .acc + loc_res + shad_res;\n"
+            "}.acc;\n"
+        )
+        st = self.assertCodemod(src, exp)
+        self.assertEqual(st.dot_writes, 2)
+        self.assertEqual(st.dot_reads, 6)
+
+    def test_19_block_local_import_shadows_loop_dot_field(self) -> None:
+        """Regression (agy64d): block-local `import` inside a loop shadows matching `.field` reads."""
+        src = (
+            "f(n: int) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    initial .cur = 1;\n"
+            "    while i < n;\n"
+            "    v = {\n"
+            "        import foo.bar.{acc};\n"
+            "        import foo.baz as cur;\n"
+            "        acc() + cur.val\n"
+            "    };\n"
+            "    acc' = acc + cur + v;\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "f(n: int) -> int = loop i {\n"
+            "    initial .acc = 0;\n"
+            "    initial .cur = 1;\n"
+            "    while i < n;\n"
+            "    v = {\n"
+            "        import foo.bar.{acc};\n"
+            "        import foo.baz as cur;\n"
+            "        acc() + cur.val\n"
+            "    };\n"
+            "    .acc' = .acc + .cur + v;\n"
+            "}.acc;\n"
+        )
+        st = self.assertCodemod(src, exp)
+        self.assertEqual(st.dot_reads, 2)
+        self.assertEqual(st.dot_writes, 1)
+
 
 if __name__ == "__main__":
     unittest.main()
