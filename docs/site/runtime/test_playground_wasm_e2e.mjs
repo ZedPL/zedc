@@ -233,6 +233,81 @@ async function main() {
   );
   assert.deepEqual(evalStr.diagnostics, []);
 
+  // Exact arbitrary-precision BigInt recursion (C61: fact(25) == 15511210043330985984000000).
+  const fact25Src = [
+    'fact(n: int) -> int = if n <= 1 then 1 else n * fact(n - 1);',
+    'fact(25)',
+  ].join('\n');
+  const evalFact25 = invokeRawAbi(exports, 'eval_zed', fact25Src).parsed;
+  assert.equal(evalFact25.ok, true, `eval_zed fact(25) failed: ${JSON.stringify(evalFact25)}`);
+  assert.notEqual(evalFact25.trapped, true);
+  assert.equal(evalFact25.value, '15511210043330985984000000');
+  assert.equal(evalFact25.canonical, 'int:15511210043330985984000000');
+  assert.deepEqual(evalFact25.diagnostics, []);
+
+  // Loop generations: private trailing `acc'` and dot-exposed `.acc` loop accumulator.
+  const loopForm3Src = [
+    'loop i {',
+    '  initial acc = 0;',
+    '  while i < 5;',
+    "  acc' = acc + i;",
+    "  acc'",
+    '}',
+  ].join('\n');
+  const evalLoopForm3 = invokeRawAbi(exports, 'eval_zed', loopForm3Src).parsed;
+  assert.equal(evalLoopForm3.ok, true, `eval_zed loop acc' failed: ${JSON.stringify(evalLoopForm3)}`);
+  assert.equal(evalLoopForm3.canonical, 'int:10');
+  assert.deepEqual(evalLoopForm3.diagnostics, []);
+
+  const loopDotAccSrc = [
+    'loop i {',
+    '  initial .acc = 0;',
+    '  while i < 5;',
+    "  acc' = acc + i;",
+    '}.acc',
+  ].join('\n');
+  const evalLoopDotAcc = invokeRawAbi(exports, 'eval_zed', loopDotAccSrc).parsed;
+  assert.equal(evalLoopDotAcc.ok, true, `eval_zed loop .acc failed: ${JSON.stringify(evalLoopDotAcc)}`);
+  assert.equal(evalLoopDotAcc.canonical, 'int:10');
+  assert.deepEqual(evalLoopDotAcc.diagnostics, []);
+
+  // Algebraic reduction `>< (+)` composed with arithmetic `+ 1` (static non-empty + dynamic else #empty).
+  const reduceSrc = [
+    'sumPlusOne(xs: [int]) -> int = (xs >< (+) else #empty -> @sentinel 0) + 1;',
+    'x = [1, 2, 3, 4];',
+    '.staticSum = (x >< (+)) + 1;',
+    '.dynamicSum = sumPlusOne(x);',
+    '.emptySum = sumPlusOne([]);',
+  ].join('\n');
+  const evalReduce = invokeRawAbi(exports, 'eval_zed', reduceSrc).parsed;
+  assert.equal(evalReduce.ok, true, `eval_zed >< (+) + 1 failed: ${JSON.stringify(evalReduce)}`);
+  assert.equal(evalReduce.fields?.staticSum?.canonical, 'int:11');
+  assert.equal(evalReduce.fields?.dynamicSum?.canonical, 'int:11');
+  assert.equal(evalReduce.fields?.emptySum?.canonical, 'int:1');
+  assert.deepEqual(evalReduce.diagnostics, []);
+
+  // Hurwitz normed division algebras: complex, quat, oct (`normSq` and `conj`).
+  const hurwitzSrc = [
+    'z = complex(3.0, 4.0);',
+    'q = quat(1.0, [2.0, 3.0, 4.0]);',
+    'o = oct(1.0, [2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]);',
+    '.cNorm = normSq(z);',
+    '.cConj = conj(z);',
+    '.qNorm = normSq(q);',
+    '.oNorm = normSq(o);',
+  ].join('\n');
+  const evalHurwitz = invokeRawAbi(exports, 'eval_zed', hurwitzSrc).parsed;
+  assert.equal(evalHurwitz.ok, true, `eval_zed Hurwitz algebras failed: ${JSON.stringify(evalHurwitz)}`);
+  assert.notEqual(evalHurwitz.trapped, true);
+  assert.equal(evalHurwitz.fields?.cNorm?.surface, '25.0');
+  assert.equal(evalHurwitz.fields?.qNorm?.surface, '30.0');
+  assert.equal(evalHurwitz.fields?.oNorm?.surface, '204.0');
+  assert.ok(
+    String(evalHurwitz.fields?.cConj?.surface || '').includes('c_im: -4.0'),
+    `eval_zed complex conj mismatch: ${JSON.stringify(evalHurwitz.fields?.cConj)}`,
+  );
+  assert.deepEqual(evalHurwitz.diagnostics, []);
+
   const evalSynErr = invokeRawAbi(exports, 'eval_zed', 'main() -> int = (1 + ;').parsed;
   assertStructuredDiagnostics(evalSynErr, 'eval_zed syntax error');
 
