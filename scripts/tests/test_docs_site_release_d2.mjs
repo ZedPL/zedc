@@ -287,6 +287,89 @@ try {
     assert.equal(pgMode, 0o644, 'D2: committed playground WASM must preserve 0644 permissions');
     await assertNoTempLeftovers(siteDir);
   }
+
+  // 4. Default 4-binary `--mode bins` release layout: host-only `zedc` rejects `doc` with
+  //    "subcommand 'doc' is not available in host-only `zedc`" and rejects `--target`, while sibling
+  //    `zedc-cross` compiles `playground_main.zed` -> must auto-delegate docs & use sibling `zedc-cross`.
+  {
+    const { siteDir, apiDir, wasmDir } =
+      await createIsolatedSite(path.join(tmpDir, 'case_4bin_host_cross'));
+    const binDir = path.join(tmpDir, 'mock_4bin');
+    await fs.mkdir(binDir, { recursive: true });
+    const hostZedc = path.join(binDir, 'zedc');
+    const crossZedc = path.join(binDir, 'zedc-cross');
+    await fs.writeFile(
+      hostZedc,
+      [
+        '#!/usr/bin/env sh',
+        'set -eu',
+        'cmd="${1:-}"',
+        'if [ "$cmd" = "doc" ]; then',
+        '  printf \'%s\\n\' "error: subcommand \'doc\' is not available in host-only \\`zedc\\`" >&2',
+        '  exit 2',
+        'fi',
+        'if [ "$cmd" = "build" ]; then',
+        '  printf \'%s\\n\' "error: unrecognized option \'--target\'" >&2',
+        '  exit 2',
+        'fi',
+        'exit 0',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    await fs.writeFile(
+      crossZedc,
+      [
+        '#!/usr/bin/env sh',
+        'set -eu',
+        'cmd="${1:-}"',
+        'if [ "$cmd" = "build" ]; then',
+        '  tgt=""; out=""; prev=""',
+        '  for a in "$@"; do',
+        '    if [ "$prev" = "--target" ]; then tgt="$a"; fi',
+        '    if [ "$prev" = "-o" ]; then out="$a"; fi',
+        '    prev="$a"',
+        '  done',
+        '  if [ "$tgt" = "wasm32-standalone" ]; then',
+        `    cp "${realPlaygroundWasm}" "$out"`,
+        '    exit 0',
+        '  fi',
+        'fi',
+        'exit 1',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    const validDoc4Bin = path.join(tmpDir, 'valid_build_api_docs_4bin.sh');
+    await fs.writeFile(
+      validDoc4Bin,
+      [
+        '#!/usr/bin/env sh',
+        'set -eu',
+        'out=""; prev=""',
+        'for a in "$@"; do',
+        '  if [ "$prev" = "--out" ]; then out="$a"; fi',
+        '  prev="$a"',
+        'done',
+        'mkdir -p "$out"',
+        'echo "body{color:#fff}" > "$out/style.css"',
+        'printf \'<!doctype html><html><body><a href="../index.html">Docs</a><a class="doc-sym-link" href="m.html#fn-x">x</a></body></html>\\n\' > "$out/index.html"',
+        'printf \'<!doctype html><html><body><article id="fn-x">FOUR_BIN_DELEGATED_OK</article></body></html>\\n\' > "$out/m.html"',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    const res4 = await runCmd(
+      updateScript,
+      ['--tag', 'v0.9.1', '--site-dir', siteDir, '--zedc-bin', hostZedc, '--skip-npm-test'],
+      { env: { ...process.env, ZED_BUILD_API_DOCS_SCRIPT: validDoc4Bin } },
+    );
+    assert.equal(res4.status, 0, `D2 4-bin host+cross run must succeed, stderr=${res4.stderr}`);
+    const body4 = await fs.readFile(path.join(apiDir, 'm.html'), 'utf8');
+    assert.ok(body4.includes('FOUR_BIN_DELEGATED_OK'), 'D2 4-bin auto-delegation must commit staged docs');
+    assert.ok(res4.stdout.includes('zedc-cross'), 'D2 4-bin must use sibling zedc-cross for playground WASM');
+    await assertNoTempLeftovers(siteDir);
+  }
 } finally {
   await fs.rm(tmpDir, { recursive: true, force: true });
 }

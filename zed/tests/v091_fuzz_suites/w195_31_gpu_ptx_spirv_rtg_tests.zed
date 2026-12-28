@@ -1,0 +1,411 @@
+//! Red-Then-Green audit suite (`w195_31`, `PortCaps = []`) for CUDA PTX 8.0 and Vulkan SPIR-V 1.6 codegen in
+//! `zed/backend/gpu_full/`:
+//! 1. Shared-memory barriers (`bar.sync` / `OpControlBarrier`, uniformity, SMEM limits).
+//! 2. Atomic ops (`atom.global.cas.b32` / `OpAtomicCompareExchange`, guard-word safety, divergence taint).
+//! 3. Warp/subgroup reductions (`shfl.sync.{bfly,down}.b32`, `OpGroupNonUniform{ShuffleXor,FAdd}`, parity).
+//! 4. `f32`/`f64` rounding & non-contraction (`.rn.f32`/`.rn.f64`, `div`/`sqrt`/`f32` unrounded rejection,
+//!    `SignedZeroInfNanPreserve`, and `NoContraction` on `OpFMul`/`OpFAdd`/`OpFSub`/`OpFDiv`).
+
+PortCaps = [];
+
+import gpu_full.dense_word_ptx_spv_lower.{
+    DenseGpuBuf,
+    DenseGpuSpec,
+    dense_gpu_buf_new,
+    dense_gpu_emit_ptx_store_cas,
+    dense_gpu_emit_spv_store_cas,
+    dense_gpu_tail_zero_ok,
+    dense_gpu_word_get,
+    dense_gpu_word_set_cas,
+};
+import gpu_full.gpu_noncontract_f64_verify.{
+    GpuPtxFpAudit,
+    GpuSpvFpAudit,
+    gpu_verify_ptx_noncontract_f64,
+    gpu_verify_spirv_noncontract_f64,
+};
+import gpu_full.gpu_parity_diff.{gp_diff_verify_reduce};
+import gpu_full.gpu_parity_kernels.{GpuParityBundle, gp_default_spec, gp_lower_parity_bundle};
+import gpu_full.gpu_perf_opt_ptx.{gpu_emit_bfly_reduce_ptx, gpu_emit_vec_kernel_ptx};
+import gpu_full.gpu_perf_opt_spec.{GpuBflyReduceSpec, GpuVecKernelSpec};
+import gpu_full.gpu_perf_opt_spv.{gpu_emit_bfly_reduce_spv};
+import gpu_full.gpu_perf_opt_spv_vec.{gpu_emit_vec_kernel_spv};
+import gpu_full.gpu_tiled_gemm_warp_reduce.{
+    GpuTiledGemmSpec,
+    gpu_emit_tiled_gemm_warp_reduce_ptx,
+    gpu_emit_tiled_gemm_warp_reduce_spv,
+};
+import gpu_full.kernel_verify.{KvSpirvAudit, kv_verify_spirv_words};
+import gpu_full.ptx_cuda_verify.{kv_verify_ptx_text};
+import gpu_full.zir_to_ptx_lower.{zir_lower_to_ptx};
+import gpu_full.zir_to_spirv_lower.{zir_lower_to_spirv_words};
+import x64_full.bytes_util.{fill_ints};
+import x64_full.ir.{IR, IrFunc, TY};
+import x64_full.isa_tiers.{TIER_BASELINE_MASK};
+
+local W31_SPV = { #magic -> 119734787, #ver16 -> 67072, #main_w -> 1852399981 };
+
+local spv_w(wc: int, op: int) -> int = shl(wc, 16) + op;
+
+local gb(bs: Bytes, i: int) -> int = bs[i] else #outOfBounds -> @sentinel -1;
+
+local gw(ws: [int], i: int) -> int = ws[i] else #outOfBounds -> @sentinel 0;
+
+local has_sub(hay: Utf8String, needle: Utf8String) -> bool {
+    (hb, nb) = (hay.bytes(), needle.bytes());
+    if nb.len == 0 || nb.len > hb.len { false } else {
+        lim = hb.len - nb.len;
+        loop i {
+            initial .found = false;
+            while i <= lim && !found;
+            ok = loop k {
+                initial .m = true;
+                while k < nb.len && m;
+                m' = gb(hb, i + k) == gb(nb, k);
+            }.m;
+            if ok {
+                found' = true;
+            };
+        }.found
+    }
+}
+
+local flat_ws(insns: [[int]]) -> [int] = loop i {
+    initial .out: [int] = [];
+    while i < insns.len;
+    out' = out.concat(insns[i]);
+}.out;
+
+local spv_has_op(ws: [int], target_op: int) -> bool = loop {
+    initial pos = 5;
+    initial .hit = false;
+    while pos < ws.len && !hit;
+    w0 = gw(ws, pos);
+    (wc, op) = (shr(w0, 16), bitAnd(w0, 65535));
+    if wc < 1 || pos + wc > ws.len {
+        break;
+    };
+    if op == target_op {
+        hit' = true;
+    };
+    pos' = pos + wc;
+}.hit;
+
+local spv_has_cap(ws: [int], cap_id: int) -> bool = loop {
+    initial pos = 5;
+    initial .hit = false;
+    while pos < ws.len && !hit;
+    w0 = gw(ws, pos);
+    (wc, op) = (shr(w0, 16), bitAnd(w0, 65535));
+    if wc < 1 || pos + wc > ws.len {
+        break;
+    };
+    if op == 17 && wc >= 2 && gw(ws, pos + 1) == cap_id {
+        hit' = true;
+    };
+    pos' = pos + wc;
+}.hit;
+
+local mk_spv_mod(bnd: int, lx: int, caps: [[int]], decls: [[int]], body: [[int]]) -> [int] {
+    (vty, fty) = (bnd - 2, bnd - 1);
+    hdr = [W31_SPV[#magic], W31_SPV[#ver16], 0, bnd, 0];
+    meta = [[spv_w(2, 17), 1]]
+        .concat(caps)
+        .concat(
+            [
+                [spv_w(3, 14), 0, 1],
+                [spv_w(5, 15), 5, 1, W31_SPV[#main_w], 0],
+                [spv_w(6, 16), 1, 17, lx, 1, 1],
+            ],
+        );
+    fn_open = [[spv_w(2, 19), vty], [spv_w(3, 33), fty, vty], [spv_w(5, 54), vty, 1, 0, fty]];
+    fn_close = [[spv_w(1, 56)]];
+    hdr.concat(flat_ws(meta.concat(decls).concat(fn_open).concat(body).concat(fn_close)))
+}
+
+/// 1. Shared-memory barriers: PTX `bar.sync 0;` + SPIR-V `OpControlBarrier` uniformity and SMEM bounds.
+local test_shared_memory_barriers() -> bool {
+    gspec = GpuTiledGemmSpec(tile_m: 8, tile_n: 8, tile_k: 8, k_tiles: 2);
+    gemm_ok = match (gpu_emit_tiled_gemm_warp_reduce_ptx(gspec), gpu_emit_tiled_gemm_warp_reduce_spv(gspec)) {
+        ((ptx is Utf8String), (spv is [int])) -> {
+            p_ok = has_sub(ptx, "bar.sync 0;") && match kv_verify_ptx_text(ptx) { 2 -> true, _ -> false };
+            s_ok = spv_has_op(spv, 224)
+                && match kv_verify_spirv_words(spv) {
+                    (a is KvSpirvAudit) -> a.barrier_count == 2,
+                    _ -> false,
+                };
+            p_ok && s_ok
+        },
+        _ -> false,
+    };
+    div_ptx = ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry k() {\n"
+        ++ "  .reg .u32 %r0; .reg .pred %p0;\n  mov.u32 %r0, %tid.x; setp.eq.u32 %p0, %r0, 0;\n"
+        ++ "  @%p0 bra L_END;\n  bar.sync 0;\nL_END:\n  ret;\n}\n";
+    smem_ptx = ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry k() {\n"
+        ++ "  .shared .align 8 .f64 big[8192];\n  ret;\n}\n";
+    ptx_neg = match (kv_verify_ptx_text(div_ptx), kv_verify_ptx_text(smem_ptx)) {
+        (#divergentBarrier, #smemLimitExceeded) -> true,
+        _ -> false,
+    };
+    // SPIR-V divergent OpControlBarrier inside LocalInvocationId branch must fail closed.
+    div_spv = mk_spv_mod(
+        30,
+        32,
+        [],
+        [
+            [spv_w(4, 71), 5, 11, 27],
+            [spv_w(2, 20), 2],
+            [spv_w(4, 21), 3, 32, 0],
+            [spv_w(4, 23), 4, 3, 3],
+            [spv_w(4, 32), 6, 1, 4],
+            [spv_w(4, 59), 6, 5, 1],
+            [spv_w(4, 43), 3, 7, 0],
+            [spv_w(4, 43), 3, 8, 2],
+            [spv_w(4, 43), 3, 9, 264],
+        ],
+        [
+            [spv_w(2, 248), 10],
+            [spv_w(4, 61), 4, 11, 5],
+            [spv_w(5, 81), 3, 12, 11, 0],
+            [spv_w(5, 170), 2, 13, 12, 7],
+            [spv_w(3, 247), 15, 0],
+            [spv_w(4, 250), 13, 14, 15],
+            [spv_w(2, 248), 14],
+            [spv_w(4, 224), 8, 8, 9],
+            [spv_w(2, 249), 15],
+            [spv_w(2, 248), 15],
+            [spv_w(1, 253)],
+        ],
+    );
+    spv_neg = match kv_verify_spirv_words(div_spv) { #divergentBarrier -> true, _ -> false };
+    gemm_ok && ptx_neg && spv_neg
+}
+
+/// 2. Atomic ops: PTX `atom.global.cas.b32` & SPIR-V `OpAtomicCompareExchange`, guard-word safety & taint.
+local test_atomic_ops_and_taint() -> bool {
+    sp5 = DenseGpuSpec(width: 5, len: 19, signed_elem: false, local_size: 64);
+    sp8 = DenseGpuSpec(width: 8, len: 16, signed_elem: false, local_size: 64);
+    emit_ok = match (
+        dense_gpu_emit_ptx_store_cas(sp5),
+        dense_gpu_emit_ptx_store_cas(sp8),
+        dense_gpu_emit_spv_store_cas(sp5),
+    ) {
+        ((p5 is Utf8String), (p8 is Utf8String), (s5 is [int])) -> has_sub(p5, "atom.global.cas.b32")
+            && has_sub(p5, "L_CAS_LO:")
+            && has_sub(p5, "L_CAS_HI:")
+            && has_sub(p8, "L_CAS_LO:")
+            && !has_sub(p8, "L_CAS_HI:")
+            && spv_has_op(s5, 227)
+            && spv_has_op(s5, 201)
+            && spv_has_op(s5, 230),
+        _ -> false,
+    };
+    sim_ok = match dense_gpu_buf_new(5, 19, false) {
+        (b0 is DenseGpuBuf) -> {
+            st = loop i {
+                initial .b = b0;
+                initial .ok = true;
+                while i < 19 && ok;
+                match dense_gpu_word_set_cas(b, i, (i * 7 + 3) mod 32) {
+                    (nb is DenseGpuBuf) -> {
+                        b' = nb;
+                    },
+                    _ -> {
+                        ok' = false;
+                    },
+                };
+            };
+            rd_ok = loop i {
+                initial .b = st.b;
+                initial .ok = st.ok;
+                while i < 19 && ok;
+                match dense_gpu_word_get(b, i) {
+                    (nb, v) -> {
+                        (b', ok') = (nb, v == (i * 7 + 3) mod 32);
+                    },
+                    _ -> {
+                        ok' = false;
+                    },
+                };
+            }.ok;
+            rd_ok && !st.b.guard_touched_on_write && dense_gpu_tail_zero_ok(st.b)
+        },
+        _ -> false,
+    };
+    emit_ok && sim_ok
+}
+
+/// 2b. Atomic RMW result is divergent in BOTH PTX (`atom.*`) and SPIR-V (`OpAtomicIAdd` 234).
+local test_atomic_taint_reject() -> bool {
+    ptx_atom_div = ".version 8.0\n.target sm_80\n.address_size 64\n"
+        ++ ".visible .entry k(.param .u64 p_a) {\n"
+        ++ "  .reg .u64 %rd0; .reg .u32 %r0; .reg .pred %p0;\n"
+        ++ "  ld.param.u64 %rd0, [p_a];\n  atom.global.add.u32 %r0, [%rd0], 1;\n"
+        ++ "  setp.eq.u32 %p0, %r0, 0; @%p0 bra L_END;\n  bar.sync 0;\nL_END:\n  ret;\n}\n";
+    ptx_taint = match kv_verify_ptx_text(ptx_atom_div) { #divergentBarrier -> true, _ -> false };
+    spv_atom_div = mk_spv_mod(
+        30,
+        32,
+        [],
+        [
+            [spv_w(2, 20), 2],
+            [spv_w(4, 21), 3, 32, 0],
+            [spv_w(4, 32), 4, 4, 3],
+            [spv_w(4, 59), 4, 5, 4],
+            [spv_w(4, 43), 3, 6, 0],
+            [spv_w(4, 43), 3, 7, 1],
+            [spv_w(4, 43), 3, 8, 2],
+            [spv_w(4, 43), 3, 9, 264],
+        ],
+        [
+            [spv_w(2, 248), 10],
+            [spv_w(7, 234), 3, 11, 5, 8, 6, 7],
+            [spv_w(5, 170), 2, 12, 11, 6],
+            [spv_w(3, 247), 14, 0],
+            [spv_w(4, 250), 12, 13, 14],
+            [spv_w(2, 248), 13],
+            [spv_w(4, 224), 8, 8, 9],
+            [spv_w(2, 249), 14],
+            [spv_w(2, 248), 14],
+            [spv_w(1, 253)],
+        ],
+    );
+    spv_taint = match kv_verify_spirv_words(spv_atom_div) { #divergentBarrier -> true, _ -> false };
+    ptx_taint && spv_taint
+}
+
+/// 3. Warp/subgroup reductions: butterfly shuffle, scalar SMEM fallback, differential parity, divergence
+///    gate.
+local test_warp_and_subgroup_reductions() -> bool {
+    bs_shfl = GpuBflyReduceSpec(op: #sum, dtype: #f64, block_threads: 64, use_shuffle: true);
+    bs_smem = bs_shfl with { use_shuffle = false };
+    bs_div = bs_shfl with { warp_uniform = false, insert_converge_barrier = false };
+    bfly_ok = match (
+        gpu_emit_bfly_reduce_ptx(bs_shfl),
+        gpu_emit_bfly_reduce_spv(bs_shfl),
+        gpu_emit_bfly_reduce_spv(bs_smem),
+    ) {
+        ((p is Utf8String), (s_sh is [int]), (s_sm is [int])) -> has_sub(p, "shfl.sync.bfly.b32")
+            && has_sub(p, "0xffffffff")
+            && has_sub(p, "bar.sync 0;")
+            && has_sub(p, "add.rn.f64")
+            && spv_has_op(s_sh, 346)
+            && spv_has_cap(s_sh, 65)
+            && !spv_has_op(s_sm, 346)
+            && !spv_has_cap(s_sm, 65)
+            && spv_has_op(s_sm, 224),
+        _ -> false,
+    };
+    gate_ok = match (gpu_emit_bfly_reduce_ptx(bs_div), gpu_emit_bfly_reduce_spv(bs_div)) {
+        (#divergentWarpShuffle, #divergentWarpShuffle) -> true,
+        _ -> false,
+    };
+    div_shfl_ptx = ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry k() {\n"
+        ++ "  .reg .u32 %r0, %r1; .reg .pred %p0;\n  mov.u32 %r0, %tid.x; setp.eq.u32 %p0, %r0, 0;\n"
+        ++ "  @%p0 bra L_END;\n  shfl.sync.bfly.b32 %r1, %r0, 1, 31, 0xffffffff;\nL_END:\n  ret;\n}\n";
+    shfl_neg = match kv_verify_ptx_text(div_shfl_ptx) { #divergentBarrier -> true, _ -> false };
+    parity_ok = match gp_lower_parity_bundle(gp_default_spec(#warpReduce)) {
+        (b is GpuParityBundle) -> has_sub(b.ptx_text, "shfl.sync.down.b32")
+            && spv_has_op(b.spirv_words, 350)
+            && gp_diff_verify_reduce(b.spirv_words, b.ptx_text, b.local_threads),
+        _ -> false,
+    };
+    bfly_ok && gate_ok && shfl_neg && parity_ok
+}
+
+/// Builds a 1-block Low-ZIR `f64` kernel computing `sqrt((x * x + x) / (x - x))` + `f2i` conversion.
+local mk_zir_f64_div_sqrt_ir() -> IrFunc = IrFunc(
+    cryptosafe: false,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [7],
+    ops: [IR[#param], IR[#fmul], IR[#fadd], IR[#fsub], IR[#fdiv], IR[#fsqrt], IR[#ret]],
+    types: [TY[#f64], TY[#f64], TY[#f64], TY[#f64], TY[#f64], TY[#f64], TY[#f64]],
+    a0: [0, 0, 1, 0, 2, 4, 5],
+    a1: [0, 0, 0, 0, 3, 0, 0],
+    a2: fill_ints(7, 0),
+    imm: fill_ints(7, 0),
+    secret: fill_ints(7, 0),
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+/// 4. `f32`/`f64` rounding & non-contraction: strict `.rn` emission, unrounded `f32`/`div`/`sqrt` rejection,
+///    and SPIR-V `OpFDiv` `NoContraction` enforcement (Red-Then-Green targets!).
+local test_fp32_fp64_rounding_and_noncontract() -> bool {
+    fn = mk_zir_f64_div_sqrt_ir();
+    zir_ok = match (zir_lower_to_ptx(fn), zir_lower_to_spirv_words(fn)) {
+        ((ptx is Utf8String), (spv is [int])) -> has_sub(ptx, "mul.rn.f64")
+            && has_sub(ptx, "add.rn.f64")
+            && has_sub(ptx, "sub.rn.f64")
+            && has_sub(ptx, "div.rn.f64")
+            && has_sub(ptx, "sqrt.rn.f64")
+            && gpu_verify_ptx_noncontract_f64(ptx, false) is GpuPtxFpAudit
+            && match gpu_verify_spirv_noncontract_f64(spv, false) {
+                (a is GpuSpvFpAudit) -> a.has_preserve_f64 && a.nocontr_count >= 4,
+                _ -> false,
+            },
+        _ -> false,
+    };
+    v32 = GpuVecKernelSpec(
+        kind: #vecDot,
+        dtype: #f32,
+        block_threads: 64,
+        align_bytes: 16,
+        contiguous: true,
+        approx: false,
+    );
+    f32_ok = match (gpu_emit_vec_kernel_ptx(v32), gpu_emit_vec_kernel_spv(v32)) {
+        ((ptx is Utf8String), (spv is [int])) -> has_sub(ptx, "mul.rn.f32")
+            && has_sub(ptx, "add.rn.f32")
+            && !has_sub(ptx, "fma.rn.f32")
+            && gpu_verify_ptx_noncontract_f64(ptx, false) is GpuPtxFpAudit
+            && gpu_verify_spirv_noncontract_f64(spv, false) is GpuSpvFpAudit,
+        _ -> false,
+    };
+    // RED-THEN-GREEN #1: PTX verifier must reject unrounded div.f64, sqrt.f64, mul/add/sub/div/sqrt.f32, and
+    // approximate div.full.f32 when allow_approx == false!
+    bad_ops = [
+        "div.f64 %fd2, %fd0, %fd1;",
+        "sqrt.f64 %fd2, %fd0;",
+        "mul.f32 %f2, %f0, %f1;",
+        "add.f32 %f2, %f0, %f1;",
+        "sub.f32 %f2, %f0, %f1;",
+        "div.f32 %f2, %f0, %f1;",
+        "sqrt.f32 %f2, %f0;",
+        "div.full.f32 %f2, %f0, %f1;",
+    ];
+    ptx_unrnd_ok = loop i {
+        initial .ok = true;
+        while i < bad_ops.len && ok;
+        k_ptx = ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry k() {\n"
+            ++ "  .reg .f64 %fd<3>; .reg .f32 %f<3>;\n  "
+            ++ bad_ops[i]
+            ++ "\n  ret;\n}\n";
+        ok' = match gpu_verify_ptx_noncontract_f64(k_ptx, false) { #ptxUnroundedF64Op -> true, _ -> false };
+    }.ok;
+    // RED-THEN-GREEN #2: SPIR-V verifier must reject OpFDiv (136) missing OpDecorate NoContraction (42)!
+    spv_unnc_div = mk_spv_mod(
+        20,
+        32,
+        [[spv_w(2, 17), 10]],
+        [[spv_w(3, 22), 2, 64], [spv_w(5, 43), 2, 3, 0, 1072693248], [spv_w(5, 43), 2, 4, 0, 1073741824]],
+        [[spv_w(2, 248), 5], [spv_w(5, 136), 2, 6, 3, 4], [spv_w(1, 253)]],
+    );
+    spv_fdiv_neg = match gpu_verify_spirv_noncontract_f64(spv_unnc_div, false) {
+        #spvMissingNoContraction -> true,
+        _ -> false,
+    };
+    zir_ok && f32_ok && ptx_unrnd_ok && spv_fdiv_neg
+}
+
+/// Entrypoint returning `0` when all 4 CUDA PTX + Vulkan SPIR-V audit suites pass (`rc=0`, 0 leaks).
+main() -> int {
+    r1 = test_shared_memory_barriers();
+    r2 = test_atomic_ops_and_taint() && test_atomic_taint_reject();
+    r3 = test_warp_and_subgroup_reductions();
+    r4 = test_fp32_fp64_rounding_and_noncontract();
+    if r1 && r2 && r3 && r4 { 0 } else if !r1 { 1 } else if !r2 { 2 } else if !r3 { 3 } else { 4 }
+}

@@ -4,18 +4,24 @@
 //! Models deterministic, zero-leak POSIX/Zed shell execution semantics:
 //! - Exit-code clamping (`0..=255`) and POSIX signal encoding/decoding (`128 + signo`:
 //!   HUP/INT/QUIT/KILL/PIPE/TERM).
-//! - Pipeline exit status (`pipefail` rightmost non-zero vs last-stage) and streaming `stdin`/`stdout`.
-//! - Redirect routing (`>`, `>>`, `<`, `2>`, `2>>`, `2>&1`, `#drop`) over a virtual filesystem map.
+//! - Pipeline exit status (`pipefail` rightmost non-zero vs last-stage), streaming `stdin`/`stdout`, and
+//!   per-stage subshell isolation for multi-stage pipelines.
+//! - Redirect routing (`>`, `>>`, `<`, `1>`, `1>>`, `2>`, `2>>`, `2>&1`, `/dev/null`) over a virtual
+//!   filesystem map with POSIX `> file 2>&1` fd-target binding and quoted-operator preservation.
 //! - Subshell execution (`( ... )`) isolating `env`, `exported`, `cwd`, and `pipefail` from the parent shell
-//!   while propagating `exit_code`, `stdout`, `stderr`, and virtual file mutations.
+//!   while propagating `exit_code`, `stdout`, `stderr`, and virtual file mutations, and terminating on
+//!   `exit`.
 
 PortCaps = [];
 
 import diag.text_util.{diag_int_dec, str_trim};
 import span.source_file.{utf8_byte_slice};
-import zedsh.shell_expand.{zedsh_split_words};
+import zedsh.shell_expand.{zedsh_split_words_quoted};
+import zedsh.shell_redir.{zedsh_apply_output_redirs, zedsh_parse_redirs_quoted, zedsh_resolve_input_redir};
 
 local B_DASH: int = 45;
+
+local B_PLUS: int = 43;
 
 local B_ZERO: int = 48;
 
@@ -37,15 +43,6 @@ local B_RPAREN: int = 41;
 
 /// Standard POSIX signal numbers handled by `zedsh`.
 type ZedshSignal = #sigHup | #sigInt | #sigQuit | #sigKill | #sigPipe | #sigTerm;
-
-/// Explicit per-stage I/O redirect operation.
-type ZedshRedir = #redirOutTrunc(Utf8String)
-    | #redirOutAppend(Utf8String)
-    | #redirIn(Utf8String)
-    | #redirErrTrunc(Utf8String)
-    | #redirErrAppend(Utf8String)
-    | #redirErrMerge
-    | #redirErrDrop;
 
 /// Mutable-by-value `zedsh` shell session state (isolated across subshells).
 struct ZedshState {
@@ -73,6 +70,23 @@ local slice_s(s: Utf8String, lo: int, hi: int) -> Utf8String = if hi <= lo { "" 
 };
 
 local str_at(xs: [Utf8String], i: int) -> Utf8String = xs[i] else #outOfBounds -> @sentinel "";
+
+local is_ident_start(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95;
+
+local is_ident_cont(b: int) -> bool = is_ident_start(b) || b >= B_ZERO && b <= B_NINE;
+
+local is_valid_ident(s: Utf8String) -> bool {
+    n = s.byte_len;
+    if n == 0 || !is_ident_start(byte_at_or(s, 0)) { false } else {
+        loop i {
+            initial .ok = true;
+            while i < n && ok;
+            if !is_ident_cont(byte_at_or(s, i)) {
+                ok' = false;
+            };
+        }.ok
+    }
+}
 
 /// Creates a fresh `zedsh` session state rooted at [cwd] with initial [env] and virtual [files].
 zedsh_state_new(
@@ -134,8 +148,9 @@ local parse_int_opt(s: Utf8String) -> #some(int) | #none {
     t = str_trim(s);
     n = t.byte_len;
     if n == 0 { #none } else {
-        neg = byte_at_or(t, 0) == B_DASH;
-        st_i = if neg then 1 else 0;
+        b0 = byte_at_or(t, 0);
+        neg = b0 == B_DASH;
+        st_i = if neg || b0 == B_PLUS then 1 else 0;
         if st_i >= n { #none } else {
             st = loop i {
                 initial .acc = 0;
@@ -217,102 +232,6 @@ zedsh_split_shell_pipes(cmd: Utf8String) -> [Utf8String] | #emptyPipe | #untermi
     } else if !st.has_code { [] } else { [str_trim(slice_s(cmd, st.seg_start, n))] }
 }
 
-local parse_redirs_from_words(words: [Utf8String]) -> #ok([Utf8String], [ZedshRedir]) | #err(Utf8String) {
-    st = loop {
-        initial .i = 0;
-        initial .argv: [Utf8String] = [];
-        initial .redirs: [ZedshRedir] = [];
-        initial .err = "";
-        while i < words.len && err == "";
-        w = str_at(words, i);
-        has_next = i + 1 < words.len;
-        nxt = if has_next then str_at(words, i + 1) else "";
-        if w == ">" || w == ">>" || w == "<" || w == "2>" || w == "2>>" {
-            if !has_next {
-                err' = "missing redirect target after " ++ w;
-            } else {
-                r: ZedshRedir = if w == ">" { #redirOutTrunc(nxt) } else if w == ">>" {
-                    #redirOutAppend(nxt)
-                } else if w == "<" { #redirIn(nxt) } else if w == "2>" { #redirErrTrunc(nxt) } else {
-                    #redirErrAppend(nxt)
-                };
-                (redirs', i') = (redirs.push(r), i + 2);
-            };
-        } else if w == "2>&1" {
-            (redirs', i') = (redirs.push(#redirErrMerge), i + 1);
-        } else if w == "2>/dev/null" {
-            (redirs', i') = (redirs.push(#redirErrDrop), i + 1);
-        } else {
-            (argv', i') = (argv.push(w), i + 1);
-        };
-    };
-    if st.err != "" then #err(st.err) else #ok((st.argv, st.redirs))
-}
-
-local resolve_input_redir(
-    redirs: [ZedshRedir],
-    init_stdin: Utf8String,
-    files: Map(Utf8String, Utf8String),
-) -> #ok(Utf8String) | #err(Utf8String) {
-    st = loop i {
-        initial .cur = init_stdin;
-        initial .err = "";
-        while i < redirs.len && err == "";
-        r = redirs[i] else #outOfBounds -> @sentinel #redirErrDrop;
-        match r {
-            #redirIn(path) -> match files.get(path) {
-                #notFound -> {
-                    err' = "no such file: " ++ path;
-                },
-                content -> {
-                    cur' = content;
-                },
-            },
-            _ -> {},
-        };
-    };
-    if st.err != "" then #err(st.err) else #ok(st.cur)
-}
-
-local apply_output_redirs(
-    redirs: [ZedshRedir],
-    stdout_in: Utf8String,
-    stderr_in: Utf8String,
-    files_in: Map(Utf8String, Utf8String),
-) -> (Utf8String, Utf8String, Map(Utf8String, Utf8String)) {
-    st = loop i {
-        initial .so = stdout_in;
-        initial .se = stderr_in;
-        initial .fs = files_in;
-        while i < redirs.len;
-        r = redirs[i] else #outOfBounds -> @sentinel #redirErrDrop;
-        match r {
-            #redirOutTrunc(p) -> {
-                (fs', so') = (fs.set(p, so), "");
-            },
-            #redirOutAppend(p) -> {
-                prev = match fs.get(p) { #notFound -> "", v -> v };
-                (fs', so') = (fs.set(p, prev ++ so), "");
-            },
-            #redirErrTrunc(p) -> {
-                (fs', se') = (fs.set(p, se), "");
-            },
-            #redirErrAppend(p) -> {
-                prev = match fs.get(p) { #notFound -> "", v -> v };
-                (fs', se') = (fs.set(p, prev ++ se), "");
-            },
-            #redirErrMerge -> {
-                (so', se') = (so ++ se, "");
-            },
-            #redirErrDrop -> {
-                se' = "";
-            },
-            #redirIn(_) -> {},
-        };
-    };
-    (st.so, st.se, st.fs)
-}
-
 local count_lines_text(s: Utf8String) -> int {
     if s.byte_len == 0 { 0 } else {
         n = s.byte_len;
@@ -350,7 +269,7 @@ local grep_lines(pat: Utf8String, text: Utf8String) -> (Utf8String, int[0..=255]
     }
 }
 
-local exec_export_builtin(st: ZedshState, arg: Utf8String) -> (ZedshState, int[0..=255], Utf8String) {
+local exec_export_one(st: ZedshState, arg: Utf8String) -> (ZedshState, int[0..=255], Utf8String) {
     n = arg.byte_len;
     eq = loop i {
         initial .pos = -1;
@@ -362,8 +281,60 @@ local exec_export_builtin(st: ZedshState, arg: Utf8String) -> (ZedshState, int[0
     if eq <= 0 { (st, 2, "export: invalid assignment: " ++ arg ++ "\n") } else {
         k = slice_s(arg, 0, eq);
         v = slice_s(arg, eq + 1, n);
-        st2 = st with { env = st.env.set(k, v), exported = st.exported.set(k, true) };
-        (st2, 0, "")
+        if !is_valid_ident(k) { (st, 2, "export: not a valid identifier: " ++ k ++ "\n") } else {
+            st2 = st with { env = st.env.set(k, v), exported = st.exported.set(k, true) };
+            (st2, 0, "")
+        }
+    }
+}
+
+local exec_export_all(st: ZedshState, argv: [Utf8String]) -> (ZedshState, int[0..=255], Utf8String) {
+    if argv.len < 2 { (st, 2, "export: invalid assignment: \n") } else {
+        res = loop i {
+            initial .cur = st;
+            initial .rc: int[0..=255] = 0;
+            initial .err = "";
+            while i + 1 < argv.len && rc == 0;
+            (cur2, rc2, e2) = exec_export_one(cur, str_at(argv, i + 1));
+            (cur', rc', err') = (cur2, rc2, err ++ e2);
+        };
+        (res.cur, res.rc, res.err)
+    }
+}
+
+local exec_unset_all(st: ZedshState, argv: [Utf8String]) -> ZedshState = loop i {
+    initial .cur = st;
+    while i + 1 < argv.len;
+    k = str_at(argv, i + 1);
+    cur' = cur with { env = cur.env.remove(k), exported = cur.exported.remove(k) };
+}.cur;
+
+local exec_cat_builtin(files: Map(Utf8String, Utf8String), argv: [Utf8String], stdin_txt: Utf8String) -> (
+    int[0..=255],
+    Utf8String,
+    Utf8String,
+) {
+    if argv.len < 2 { (0, stdin_txt, "") } else {
+        res = loop i {
+            initial .so = "";
+            initial .se = "";
+            initial .rc: int[0..=255] = 0;
+            while i + 1 < argv.len;
+            p = str_at(argv, i + 1);
+            if p == "-" {
+                so' = so ++ stdin_txt;
+            } else {
+                match files.get(p) {
+                    #notFound -> {
+                        (rc', se') = (1, se ++ "cat: no such file: " ++ p ++ "\n");
+                    },
+                    txt -> {
+                        so' = so ++ txt;
+                    },
+                };
+            };
+        };
+        (res.rc, res.so, res.se)
     }
 }
 
@@ -384,25 +355,27 @@ local exec_simple_builtin(st: ZedshState, argv: [Utf8String], stdin_txt: Utf8Str
     Utf8String,
 ) {
     cmd = str_at(argv, 0);
-    if cmd == "" { (st, 0, "", "") } else if cmd == "true" { (st, 0, "", "") } else if cmd == "false" {
-        (st, 1, "", "")
-    } else if cmd == "echo" { (st, 0, join_args(argv, 1) ++ "\n", "") } else if cmd == "err" {
-        (st, 1, "", join_args(argv, 1) ++ "\n")
-    } else if cmd == "cat" { (st, 0, stdin_txt, "") } else if cmd == "wc" {
-        (st, 0, diag_int_dec(count_lines_text(stdin_txt)) ++ "\n", "")
-    } else if cmd == "grep" {
+    if cmd == "" || cmd == "true" { (st, 0, "", "") } else if cmd == "false" { (st, 1, "", "") } else if cmd
+        == "echo" {
+        if argv.len >= 2 && str_at(argv, 1) == "-n" { (st, 0, join_args(argv, 2), "") } else {
+            (st, 0, join_args(argv, 1) ++ "\n", "")
+        }
+    } else if cmd == "err" { (st, 1, "", join_args(argv, 1) ++ "\n") } else if cmd == "cat" {
+        (crc, co, ce) = exec_cat_builtin(st.files, argv, stdin_txt);
+        (st, crc, co, ce)
+    } else if cmd == "wc" { (st, 0, diag_int_dec(count_lines_text(stdin_txt)) ++ "\n", "") } else if cmd
+        == "grep" {
         (go, grc) = grep_lines(str_at(argv, 1), stdin_txt);
         (st, grc, go, "")
     } else if cmd == "pwd" { (st, 0, st.cwd ++ "\n", "") } else if cmd == "cd" {
-        dir = if argv.len >= 2 then str_at(argv, 1) else "/";
+        dir = if argv.len >= 2 { str_at(argv, 1) } else {
+            match st.env.get("HOME") { #notFound -> "/", h -> if h != "" then h else "/" }
+        };
         (st with { cwd = dir }, 0, "", "")
     } else if cmd == "export" {
-        (st2, rc, e) = exec_export_builtin(st, str_at(argv, 1));
+        (st2, rc, e) = exec_export_all(st, argv);
         (st2, rc, "", e)
-    } else if cmd == "unset" {
-        k = str_at(argv, 1);
-        (st with { env = st.env.remove(k), exported = st.exported.remove(k) }, 0, "", "")
-    } else if cmd == "exit" {
+    } else if cmd == "unset" { (exec_unset_all(st, argv), 0, "", "") } else if cmd == "exit" {
         if argv.len < 2 { (st, st.last_exit, "", "") } else {
             match parse_int_opt(str_at(argv, 1)) {
                 #none -> (st, 2, "", "exit: numeric argument required\n"),
@@ -423,21 +396,40 @@ local mk_err_res(st: ZedshState, rc: int[0..=255], msg: Utf8String) -> ZedshExec
     stage_codes: [rc],
 );
 
+local cmd_is_direct_exit(
+    line: Utf8String,
+    env: Map(Utf8String, Utf8String),
+    last_exit: int,
+) -> bool = match zedsh_split_shell_pipes(line) {
+    #emptyPipe -> false,
+    #unterminated -> false,
+    stages -> if stages.len != 1 { false } else {
+        match zedsh_split_words_quoted(str_at(stages, 0), env, last_exit) {
+            #unterminatedQuote -> false,
+            #unterminatedVar -> false,
+            #ok(qws) -> match zedsh_parse_redirs_quoted(qws) {
+                #err(_) -> false,
+                #ok((argv, _)) -> argv.len >= 1 && str_at(argv, 0) == "exit",
+            },
+        }
+    },
+};
+
 /// Executes a single shell command stage (with optional redirects) against [st] and [stdin_txt].
 zedsh_exec_stage(
     st: ZedshState,
     stage: Utf8String,
     stdin_txt: Utf8String,
-) -> ZedshExecResult = match zedsh_split_words(stage, st.env, st.last_exit) {
+) -> ZedshExecResult = match zedsh_split_words_quoted(stage, st.env, st.last_exit) {
     #unterminatedQuote -> mk_err_res(st, 2, "unterminated quote"),
     #unterminatedVar -> mk_err_res(st, 2, "unterminated variable expansion"),
-    #ok(words) -> match parse_redirs_from_words(words) {
+    #ok(qws) -> match zedsh_parse_redirs_quoted(qws) {
         #err(msg) -> mk_err_res(st, 2, msg),
-        #ok((argv, redirs)) -> match resolve_input_redir(redirs, stdin_txt, st.files) {
+        #ok((argv, redirs)) -> match zedsh_resolve_input_redir(redirs, stdin_txt, st.files) {
             #err(msg) -> mk_err_res(st, 1, msg),
             #ok(eff_in) -> {
                 (st2, rc, so, se) = exec_simple_builtin(st, argv, eff_in);
-                (so2, se2, fs2) = apply_output_redirs(redirs, so, se, st2.files);
+                (so2, se2, fs2) = zedsh_apply_output_redirs(redirs, so, se, st2.files);
                 st3 = st2 with { files = fs2, last_exit = rc };
                 ZedshExecResult(state: st3, exit_code: rc, stdout: so2, stderr: se2, stage_codes: [rc])
             },
@@ -446,21 +438,23 @@ zedsh_exec_stage(
 };
 
 /// Executes a shell pipeline (`cmd1 | cmd2 | ...`) against [st] and initial [stdin_txt], streaming stage `i`
-/// stdout into stage `i + 1` stdin and computing the composite exit code via `st.pipefail`.
+/// stdout into stage `i + 1` stdin, isolating `env`/`exported`/`cwd` across multi-stage pipelines per POSIX,
+/// and computing the composite exit code via `st.pipefail`.
 zedsh_exec_pipeline(st: ZedshState, line: Utf8String, stdin_txt: Utf8String) -> ZedshExecResult {
     match zedsh_split_shell_pipes(line) {
         #emptyPipe -> mk_err_res(st, 2, "syntax error near unexpected token `|'"),
         #unterminated -> mk_err_res(st, 2, "unterminated quote or subshell"),
-        stages -> {
+        stages -> if stages.len == 1 { zedsh_exec_stage(st, str_at(stages, 0), stdin_txt) } else {
             run = loop i {
-                initial .cur_st = st;
+                initial .cur_files = st.files;
                 initial .pipe_in = stdin_txt;
                 initial .all_err = "";
                 initial .codes: [int[0..=255]] = [];
                 while i < stages.len;
-                r = zedsh_exec_stage(cur_st, str_at(stages, i), pipe_in);
-                (cur_st', pipe_in', all_err', codes') = (
-                    r.state,
+                stage_st = st with { files = cur_files };
+                r = zedsh_exec_stage(stage_st, str_at(stages, i), pipe_in);
+                (cur_files', pipe_in', all_err', codes') = (
+                    r.state.files,
                     r.stdout,
                     all_err ++ r.stderr,
                     codes.push(r.exit_code),
@@ -468,7 +462,7 @@ zedsh_exec_pipeline(st: ZedshState, line: Utf8String, stdin_txt: Utf8String) -> 
             };
             rc = zedsh_pipeline_exit_code(run.codes, st.pipefail);
             ZedshExecResult(
-                state: run.cur_st with { last_exit = rc },
+                state: st with { files = run.cur_files, last_exit = rc },
                 exit_code: rc,
                 stdout: run.pipe_in,
                 stderr: run.all_err,
@@ -479,16 +473,20 @@ zedsh_exec_pipeline(st: ZedshState, line: Utf8String, stdin_txt: Utf8String) -> 
 }
 
 /// Executes [commands] inside an isolated subshell: env vars, exports, `cwd`, and `pipefail` changes NEVER
-/// escape to [parent], while `stdout`, `stderr`, `exit_code`, and virtual file writes propagate.
+/// escape to [parent], `exit [N]` terminates the subshell immediately, and `stdout`, `stderr`, `exit_code`,
+/// and virtual file writes propagate.
 zedsh_exec_subshell(parent: ZedshState, commands: [Utf8String], stdin_txt: Utf8String) -> ZedshExecResult {
     run = loop i {
         initial .sub_st = parent;
         initial .so = "";
         initial .se = "";
         initial .rc: int[0..=255] = 0;
-        while i < commands.len;
-        r = zedsh_exec_pipeline(sub_st, str_at(commands, i), if i == 0 then stdin_txt else "");
-        (sub_st', so', se', rc') = (r.state, so ++ r.stdout, se ++ r.stderr, r.exit_code);
+        initial .exited = false;
+        while i < commands.len && !exited;
+        cmd = str_at(commands, i);
+        is_ex = cmd_is_direct_exit(cmd, sub_st.env, sub_st.last_exit);
+        r = zedsh_exec_pipeline(sub_st, cmd, if i == 0 then stdin_txt else "");
+        (sub_st', so', se', rc', exited') = (r.state, so ++ r.stdout, se ++ r.stderr, r.exit_code, is_ex);
     };
     restored = parent with { files = run.sub_st.files, last_exit = run.rc };
     ZedshExecResult(state: restored, exit_code: run.rc, stdout: run.so, stderr: run.se, stage_codes: [run.rc])

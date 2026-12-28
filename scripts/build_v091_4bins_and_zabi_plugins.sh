@@ -290,7 +290,7 @@ sign_macho_pure_zed_spec() {
   local plist_path="$3"
   command -v python3 >/dev/null 2>&1 || die "python3 required for pure-zed Mach-O JIT signing"
   python3 - "$macho_path" "$ident" "$plist_path" <<'PY'
-import hashlib, os, stat, struct, sys
+import hashlib, os, plistlib, stat, struct, sys
 
 macho_path, ident, plist_path = sys.argv[1:4]
 with open(macho_path, "rb") as f:
@@ -329,6 +329,8 @@ for _ in range(ncmds):
         segname = bytes(raw[off + 8 : off + 24]).split(b"\x00", 1)[0]
         fileoff, filesize = struct.unpack_from("<QQ", raw, off + 40)
         nsects = struct.unpack_from("<I", raw, off + 64)[0]
+        if filesize > 0 and fileoff > 0 and fileoff < min_sect_off:
+            min_sect_off = fileoff
         if segname == b"__TEXT":
             text_fileoff, text_filesize = fileoff, filesize
             for s in range(nsects):
@@ -358,7 +360,13 @@ if cs_lc_off is None:
     struct.pack_into("<IIII", raw, cs_lc_off, 0x1D, 16, cs_dataoff, 0)
     struct.pack_into("<II", raw, 16, ncmds + 1, sizeofcmds + 16)
 else:
-    if cs_dataoff <= 0 or cs_dataoff > len(raw):
+    if (
+        cs_dataoff <= 0
+        or cs_dataoff > len(raw)
+        or (cs_dataoff % 16) != 0
+        or cs_dataoff < end_cmds
+        or cs_dataoff < le_fileoff
+    ):
         sys.exit("Mach-O 64 invalid LC_CODE_SIGNATURE dataoff")
     del raw[cs_dataoff:]
 
@@ -381,8 +389,21 @@ struct.pack_into("<I", raw, cs_lc_off + 12, sig_size)
 struct.pack_into("<Q", raw, le_lc_off + 48, new_le_fsz)
 struct.pack_into("<Q", raw, le_lc_off + 32, new_le_vsz)
 
-cs_flags = 0x00010002      # CS_ADHOC | CS_RUNTIME
-execseg_flags = 0x0051     # CS_EXECSEG_MAIN_BINARY | CS_EXECSEG_JIT | CS_EXECSEG_ALLOW_UNSIGNED
+try:
+    ent_dict = plistlib.loads(xml_bytes)
+    if not isinstance(ent_dict, dict):
+        sys.exit("invalid Mach-O entitlements plist root")
+except Exception as exc:
+    sys.exit(f"invalid Mach-O entitlements plist: {exc}")
+
+filetype = struct.unpack_from("<I", raw, 12)[0]
+cs_flags = 0x00010002  # CS_ADHOC | CS_RUNTIME
+execseg_flags = 0x0001 if filetype == 2 else 0  # CS_EXECSEG_MAIN_BINARY for MH_EXECUTE
+if filetype == 2:
+    if ent_dict.get("com.apple.security.cs.allow-jit") is True:
+        execseg_flags |= 0x0040  # CS_EXECSEG_JIT
+    if ent_dict.get("com.apple.security.cs.allow-unsigned-executable-memory") is True:
+        execseg_flags |= 0x0010  # CS_EXECSEG_ALLOW_UNSIGNED
 
 sb = bytearray()
 sb += struct.pack(">III", 0xFADE0CC0, sb_len, 2)

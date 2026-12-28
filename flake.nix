@@ -74,9 +74,8 @@
             pname = "zedpl";
             inherit version;
             src = ./.;
-            nativeBuildInputs = [ pkgs.bash pkgs.clang pkgs.coreutils ]
-              ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.lld ]
-              ++ pkgs.lib.optionals pkgs.stdenv.isDarwin [ pkgs.python3 ];
+            nativeBuildInputs = [ pkgs.bash pkgs.clang pkgs.coreutils pkgs.python3 ]
+              ++ pkgs.lib.optionals pkgs.stdenv.isLinux [ pkgs.lld ];
             dontConfigure = true;
             buildPhase = ''
               runHook preBuild

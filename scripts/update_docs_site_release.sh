@@ -459,12 +459,19 @@ if [ -n "$PLAYGROUND_WASM" ]; then
   chmod 0644 "$PG_WASM_STAGE"
   echo "==> Validated & staged playground WASM candidate from --playground-wasm (awaiting atomic commit)"
 elif [ -n "$ZEDC_BIN" ] && [ -x "$ZEDC_BIN" ] && [ -f "$WASM_DIR/playground_main.zed" ]; then
-  echo "==> Building pure-Zed playground WASM via $ZEDC_BIN into temporary staging file..."
+  PG_BUILDER_BIN="$ZEDC_BIN"
+  SIBLING_CROSS_BIN="$(dirname "$ZEDC_BIN")/zedc-cross"
+  if [ -x "$SIBLING_CROSS_BIN" ]; then
+    PG_BUILDER_BIN="$SIBLING_CROSS_BIN"
+  elif [ -x "${SIBLING_CROSS_BIN}.exe" ]; then
+    PG_BUILDER_BIN="${SIBLING_CROSS_BIN}.exe"
+  fi
+  echo "==> Building pure-Zed playground WASM via $PG_BUILDER_BIN into temporary staging file..."
   PG_WASM_STAGE_DIR="$(mktemp -d "$WASM_DIR/.zed_playground.stage.XXXXXX")"
   PG_WASM_STAGE="$PG_WASM_STAGE_DIR/zed_playground.wasm"
   PG_STANDALONE_ERR_LOG="$(mktemp "${TMPDIR:-/tmp}/.zed_pg_standalone_err.XXXXXX")"
   PG_FALLBACK_ERR_LOG="$(mktemp "${TMPDIR:-/tmp}/.zed_pg_fallback_err.XXXXXX")"
-  if ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm32-standalone --dot-assign \
+  if ZED_S1_VERIFY_LIVE_ZERO=1 "$PG_BUILDER_BIN" build --target wasm32-standalone --dot-assign \
     "$WASM_DIR/playground_main.zed" -o "$PG_WASM_STAGE" 2>"$PG_STANDALONE_ERR_LOG" \
     && [ -s "$PG_WASM_STAGE" ] \
     && validate_wasm_binary "$PG_WASM_STAGE" 2>>"$PG_STANDALONE_ERR_LOG" \
@@ -472,7 +479,7 @@ elif [ -n "$ZEDC_BIN" ] && [ -x "$ZEDC_BIN" ] && [ -f "$WASM_DIR/playground_main
     chmod 0644 "$PG_WASM_STAGE"
     echo "==> Built & verified playground WASM via --target wasm32-standalone (awaiting atomic commit)"
   elif rm -f "$PG_WASM_STAGE" \
-    && ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm32-wasi --dot-assign \
+    && ZED_S1_VERIFY_LIVE_ZERO=1 "$PG_BUILDER_BIN" build --target wasm32-wasi --dot-assign \
       "$WASM_DIR/playground_main.zed" -o "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG" \
     && [ -s "$PG_WASM_STAGE" ] \
     && validate_wasm_binary "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG" \
@@ -480,7 +487,7 @@ elif [ -n "$ZEDC_BIN" ] && [ -x "$ZEDC_BIN" ] && [ -f "$WASM_DIR/playground_main
     chmod 0644 "$PG_WASM_STAGE"
     echo "==> Built & verified playground WASM via --target wasm32-wasi (awaiting atomic commit)"
   elif rm -f "$PG_WASM_STAGE" \
-    && ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm32-wasip1 --dot-assign \
+    && ZED_S1_VERIFY_LIVE_ZERO=1 "$PG_BUILDER_BIN" build --target wasm32-wasip1 --dot-assign \
       "$WASM_DIR/playground_main.zed" -o "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG" \
     && [ -s "$PG_WASM_STAGE" ] \
     && validate_wasm_binary "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG" \
@@ -488,7 +495,7 @@ elif [ -n "$ZEDC_BIN" ] && [ -x "$ZEDC_BIN" ] && [ -f "$WASM_DIR/playground_main
     chmod 0644 "$PG_WASM_STAGE"
     echo "==> Built & verified playground WASM via --target wasm32-wasip1 (awaiting atomic commit)"
   elif rm -f "$PG_WASM_STAGE" \
-    && ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm --standalone --dot-assign \
+    && ZED_S1_VERIFY_LIVE_ZERO=1 "$PG_BUILDER_BIN" build --target wasm --standalone --dot-assign \
       "$WASM_DIR/playground_main.zed" -o "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG" \
     && [ -s "$PG_WASM_STAGE" ] \
     && validate_wasm_binary "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG" \
@@ -496,7 +503,7 @@ elif [ -n "$ZEDC_BIN" ] && [ -x "$ZEDC_BIN" ] && [ -f "$WASM_DIR/playground_main
     chmod 0644 "$PG_WASM_STAGE"
     echo "==> Built & verified playground WASM via --target wasm --standalone (awaiting atomic commit)"
   elif rm -f "$PG_WASM_STAGE" \
-    && ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" build --target wasm --dot-assign \
+    && ZED_S1_VERIFY_LIVE_ZERO=1 "$PG_BUILDER_BIN" build --target wasm --dot-assign \
       "$WASM_DIR/playground_main.zed" -o "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG" \
     && [ -s "$PG_WASM_STAGE" ] \
     && validate_wasm_binary "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG" \
@@ -638,7 +645,7 @@ EOF
       rm -f "$DOC_ERR_LOG"
       DOC_ERR_LOG=""
       if [ "$DOC_GENERATOR" = "auto" ] && printf '%s\n' "$doc_err_text" | grep -Eqi \
-        'unknown flag.*--out|unrecognized subcommand|unknown subcommand|usage: stage1|usage: zedc|unexpected extra argument|is a directory|not a file'; then
+        'unknown flag.*--out|unrecognized subcommand|unknown subcommand|subcommand .* is not available|not available in host-only|usage: stage1|usage: zedc|unexpected extra argument|is a directory|not a file'; then
         echo "==> $ZEDC_BIN does not accept 'doc --out <dir>'; delegating to $BUILD_API_DOCS_SCRIPT..."
         rm -rf "$API_STAGE/prelude" "$API_STAGE/stdlib"
         run_build_api_docs_staged "$API_STAGE"

@@ -178,6 +178,29 @@ else
   fail "P38.1: flake.nix contains undefined Nix \${...} interpolation(s)"
 fi
 
+# 1b. PK1: flake.nix must include pkgs.python3 unconditionally in zedpl nativeBuildInputs (Linux + Darwin)
+if python3 - "$FLAKE_NIX" << 'PYEOF'
+import re
+import sys
+
+src = open(sys.argv[1], "r", encoding="utf-8").read()
+zedpl_idx = src.find("zedpl = pkgs.stdenv.mkDerivation")
+assert zedpl_idx != -1, "Could not locate zedpl derivation"
+zedpl_src = src[zedpl_idx:]
+m = re.search(r"nativeBuildInputs\s*=\s*\[([^\]]*)\]", zedpl_src, re.S)
+assert m, "Could not locate unconditional nativeBuildInputs list in zedpl"
+base_inputs = m.group(1)
+if "pkgs.python3" not in base_inputs:
+    print(f"PK1 FAIL: pkgs.python3 missing from unconditional nativeBuildInputs: [{base_inputs.strip()}]", file=sys.stderr)
+    sys.exit(1)
+print("PK1 OK: pkgs.python3 declared unconditionally in zedpl nativeBuildInputs")
+PYEOF
+then
+  pass "PK1: flake.nix declares pkgs.python3 unconditionally in zedpl nativeBuildInputs"
+else
+  fail "PK1: flake.nix omits pkgs.python3 from Linux nativeBuildInputs"
+fi
+
 # 2. Simulate Nix evaluation of installPhase and installCheckPhase and run them live
 if python3 - "$FLAKE_NIX" "$TMP_DIR" << 'PYEOF'
 import os
