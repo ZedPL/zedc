@@ -1,0 +1,475 @@
+//! Borrowed ADT / Tagged-Union Match Payload RC-Elision IR Pass (`PortCaps = []`, `agy63a`).
+//!
+//! Eliminates redundant `s1_rc_dup(payload)` + balanced `s1_rc_drop(payload)` pairs on ADT payload loads
+//! (`payload = IR[#load_i64](adt, off >= 0)`) across read-only `match` arms iff: (1) outer `adt` stays live
+//! and unmutated/undropped from load through every matched drop; (2) `payload` never escapes (read-only loads
+//! `imm >= 0`, `cmp(imm == 0)`, and borrowed RO calls only); (3) every exit path after `s1_rc_dup` has a
+//! balanced `s1_rc_drop`; (4) `@cryptosafe` functions are skipped verbatim and gated via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_is_rt_op, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{ir_dom_block_term_targets, ir_dom_dominates};
+import ir_validate.{IrValidInfo, ir_validate, ir_validate_with_dom};
+import lower_bigint.{IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_remap_inst, ir_sl_has};
+import stage1_driver.ir_opt_v11_beyond_perceus_helpers.{bp_count_uses, bp_ext_name, bp_find_ext};
+
+local ABM_K = { #max_steps -> 64 };
+
+local ABM_ST = { #ok -> 0, #escape -> 1, #adt_mut -> 2, #unbal -> 3 };
+
+local USE_K = { #none -> 0, #ro -> 1, #drop -> 2, #esc -> 3 };
+
+local RO_BORROW_CALLS = "|s1_arr_len|s1_arr_eq|s1_arr_contains|s1_arr_sum_i64|s1_farr_get|s1_box_get|"
+    ++ "s1_arr_get_unchecked|s1_arr_get_unchecked_borrowed|s1_arr_get_checked|s1_arr_get_checked_borrowed|"
+    ++ "s1_map_len|s1_map_contains|s1_set_len|s1_set_contains|s1_coll_contains|s1_coll_contains_typed|"
+    ++ "s1_str_len|s1_str_byte_len|s1_str_char_len|s1_str_byte_at|s1_str_byte_at_unchecked|"
+    ++ "s1_str_char_at|s1_str_char_at_unchecked|s1_str_eq|s1_str_cmp|s1_str_starts_with|s1_str_ends_with|"
+    ++ "s1_str_contains|s1_str_first_cp|s1_str_to_int|s1_str_to_f64|s1_bytes_len|s1_bytes_get|"
+    ++ "s1_bytes_get_unchecked|s1_val_eq|s1_any_len|s1_iset_len|s1_iset_interval_count|s1_zset_count|"
+    ++ "s1_stdout_write|s1_println|";
+
+local SAFE_LIVE_EXTRA = "|s1_int_add_slow|s1_int_sub_slow|s1_int_mul_slow|s1_int_cmp_slow|s1_int_neg_slow|"
+    ++ "s1_int_div|s1_int_mod|s1_int_pow|s1_bi_op|s1_int_shl|s1_int_shr|s1_int_bitand|s1_int_bitor|"
+    ++ "s1_int_bitxor|s1_bit_not|s1_int_dup|s1_int_drop|s1_rc_dup|s1_rc_dup_tagged|s1_f64_from_bits|"
+    ++ "s1_f64_to_bits|s1_int_to_u64_bits|s1_math_gcd|s1_math_lcm|s1_math_clamp|s1_math_abs_diff|"
+    ++ "s1_math_midpoint|s1_math_isqrt|s1_math_iroot|s1_math_ctz|s1_math_clz|s1_math_popcnt|"
+    ++ "s1_f64_round_away|";
+
+/// Summary counters returned by [optimize_adt_borrow_match_fn] and [optimize_adt_borrow_match_workspace].
+struct AdtBorrowMatchStats {
+    loads_borrowed: int = 0,
+    dups_elided: int = 0,
+    drops_elided: int = 0,
+    rejected_escape: int = 0,
+    rejected_adt_mutated: int = 0,
+    rejected_unbalanced_drop: int = 0,
+    skipped_cryptosafe: int = 0,
+    reverted_validate: int = 0,
+}
+
+/// Returns a zeroed [AdtBorrowMatchStats] record.
+adt_borrow_match_stats_zero() -> AdtBorrowMatchStats = AdtBorrowMatchStats();
+
+local struct AbmCtx { fc: int, en: [Utf8String], dup_s: int, drp_s: int }
+
+local struct AbmSim { status: int, c_out: int, dmask: [int], dcnt: int, vis: [int] }
+
+local struct AbmBfs { st: int, rin: [int], rout: [int], dm: [int], dc: int, vis: [int], wl: [int] }
+
+local add_stats(a: AdtBorrowMatchStats, b: AdtBorrowMatchStats) -> AdtBorrowMatchStats = AdtBorrowMatchStats(
+    loads_borrowed: a.loads_borrowed + b.loads_borrowed,
+    dups_elided: a.dups_elided + b.dups_elided,
+    drops_elided: a.drops_elided + b.drops_elided,
+    rejected_escape: a.rejected_escape + b.rejected_escape,
+    rejected_adt_mutated: a.rejected_adt_mutated + b.rejected_adt_mutated,
+    rejected_unbalanced_drop: a.rejected_unbalanced_drop + b.rejected_unbalanced_drop,
+    skipped_cryptosafe: a.skipped_cryptosafe + b.skipped_cryptosafe,
+    reverted_validate: a.reverted_validate + b.reverted_validate,
+);
+
+local bump_rej(st: AdtBorrowMatchStats, code: int) -> AdtBorrowMatchStats = if code == ABM_ST[#escape] {
+    st with { rejected_escape = st.rejected_escape + 1 }
+} else if code == ABM_ST[#adt_mut] {
+    st with { rejected_adt_mutated = st.rejected_adt_mutated + 1 }
+} else if code == ABM_ST[#unbal] {
+    st with { rejected_unbalanced_drop = st.rejected_unbalanced_drop + 1 }
+} else { st };
+
+local in_tbl(tbl: Utf8String, nm: Utf8String) -> bool = nm != "" && tbl.contains("|" ++ nm ++ "|");
+
+local is_rc_call(f: IrFunc, cx: AbmCtx, us: [int], i: int, is_dup: bool) -> bool {
+    (sym, im) = (gi(f.a0, i, -1), gi(f.imm, i, 0));
+    gi(f.ops, i, -1) == IR[#call]
+        && gi(f.a2, i, 0) == 1
+        && gi(f.secret, i, 0) == 0
+        && gi(us, i, 1) == 0
+        && (im == 0 || im == (if is_dup then IR_RC_DUP_INLINE else IR_RC_DROP_INLINE))
+        && (sym == (if is_dup then cx.dup_s else cx.drp_s)
+            || bp_ext_name(cx.en, cx.fc, sym) == (if is_dup then "s1_rc_dup" else "s1_rc_drop"))
+}
+
+local match_adt_dup_cand(f: IrFunc, cx: AbmCtx, us: [int], di: int) -> (int, int) {
+    cs = if is_rc_call(f, cx, us, di, true) then gi(f.a1, di, -1) else -1;
+    pay = if cs >= 0 && cs < f.call_args.len then gi(f.call_args, cs, -1) else -1;
+    ok_p = pay >= 0
+        && pay < f.ops.len
+        && pay != di
+        && gi(f.ops, pay, -1) == IR[#load_i64]
+        && gi(f.types, pay, -1) == TY[#i64]
+        && gi(f.secret, pay, 0) == 0
+        && gi(f.imm, pay, -1) >= 0;
+    adt = if ok_p then gi(f.a0, pay, -1) else -1;
+    ok_a = adt >= 0
+        && adt < f.ops.len
+        && adt != pay
+        && adt != di
+        && gi(f.types, adt, -1) == TY[#i64]
+        && gi(f.secret, adt, 0) == 0
+        && gi(f.ops, adt, -1) != IR[#const_i64];
+    if ok_a then (pay, adt) else (-1, -1)
+}
+
+local classify_pay_uses(f: IrFunc, cx: AbmCtx, us: [int], pay: int, di: int) -> [int] = loop i {
+    initial .uk = fill_ints(f.ops.len, USE_K[#none]);
+    while i < f.ops.len;
+    if i != di {
+        (op, x0, x1, x2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+        (u0, u1) = (ir_uses_a0(op) && x0 == pay, ir_uses_a1(op) && x1 == pay);
+        u2 = ir_uses_a2(op) && x2 == pay;
+        uca = ir_uses_call_args(op) && ir_sl_has(f.call_args, x1, x2, pay);
+        uph = op == IR[#jmp] && ir_sl_has(f.phi_srcs, x1, x2, pay);
+        if u0 || u1 || u2 || uca || uph {
+            is_ld = (op == IR[#load_i64] || op == IR[#load_f64]) && u0 && !u1 && !u2 && !uca;
+            is_cp = op == IR[#cmp] && (u0 || u1) && !u2 && !uca && gi(f.imm, i, -1) == 0;
+            is_ro = (op == IR[#call] || op == IR[#call_word])
+                && uca
+                && !u0
+                && !u1
+                && !u2
+                && x0 >= cx.fc
+                && in_tbl(RO_BORROW_CALLS, bp_ext_name(cx.en, cx.fc, x0));
+            k = if gi(f.secret, i, 0) != 0 || uph { USE_K[#esc] } else if is_ld && gi(f.imm, i, -1) >= 0
+                || is_cp
+                || is_ro { USE_K[#ro] } else if is_rc_call(f, cx, us, i, false) && uca && !u0 && !u1 && !u2 {
+                USE_K[#drop]
+            } else { USE_K[#esc] };
+            uk' = si(uk, i, k);
+        };
+    };
+}.uk;
+
+local inst_adt_safe(f: IrFunc, cx: AbmCtx, i: int) -> bool {
+    op = gi(f.ops, i, -1);
+    if gi(f.secret, i, 0) != 0 || op == IR[#store_i64] || op == IR[#store_f64] || op == IR[#wipe] {
+        false
+    } else if ir_is_rt_op(op) { op >= IR[#rt_load_u8] && op <= IR[#rt_load_u64] } else if op
+        == IR[#call_indirect]
+        || op == IR[#tail_call]
+        || op == IR[#tail_call_indirect] { false } else if op == IR[#call] || op == IR[#call_word] {
+        sym = gi(f.a0, i, -1);
+        nm = if sym >= cx.fc then bp_ext_name(cx.en, cx.fc, sym) else "";
+        in_tbl(RO_BORROW_CALLS, nm) || in_tbl(SAFE_LIVE_EXTRA, nm)
+    } else { true }
+}
+
+local preds_of(f: IrFunc, tgt: int) -> [int] = loop b {
+    initial .out: [int] = [];
+    while b < f.num_blocks;
+    (_, s0, s1) = ir_dom_block_term_targets(f, b);
+    if s0 == tgt || s1 == tgt {
+        out' = out.push(b);
+    };
+}.out;
+
+local scan_l2d(f: IrFunc, cx: AbmCtx, uk: [int], s: int, e: int) -> int = loop k {
+    initial .st = ABM_ST[#ok];
+    while s + k < e && st == ABM_ST[#ok];
+    idx = s + k;
+    u = gi(uk, idx, USE_K[#none]);
+    st' = if u == USE_K[#esc] { ABM_ST[#escape] } else if u == USE_K[#drop] {
+        ABM_ST[#unbal]
+    } else if !inst_adt_safe(f, cx, idx) { ABM_ST[#adt_mut] } else { ABM_ST[#ok] };
+}.st;
+
+local verify_load_to_dup(f: IrFunc, cx: AbmCtx, vi: IrValidInfo, uk: [int], pay: int, di: int) -> int {
+    (lb, db, nb) = (gi(vi.vblk, pay, -1), gi(vi.vblk, di, -1), f.num_blocks);
+    if lb < 0 || db < 0 || lb >= nb || db >= nb || !ir_dom_dominates(vi.dom, lb, db) {
+        return ABM_ST[#unbal];
+    };
+    if lb == db {
+        return if pay >= di then ABM_ST[#unbal] else scan_l2d(f, cx, uk, pay + 1, di);
+    };
+    r_db = scan_l2d(f, cx, uk, gi(f.block_start, db, 0), di);
+    wl0 = if r_db == ABM_ST[#ok] then preds_of(f, db) else [];
+    if r_db != ABM_ST[#ok] { r_db } else if wl0.len == 0 { ABM_ST[#unbal] } else {
+        loop q {
+            initial .st = ABM_ST[#ok];
+            initial .vis = fill_ints(nb, 0);
+            initial .wl = wl0;
+            while st == ABM_ST[#ok] && q < wl.len;
+            pb = gi(wl, q, -1);
+            if pb < 0 || pb >= nb || pb == db || !ir_dom_dominates(vi.dom, lb, pb) {
+                st' = ABM_ST[#adt_mut];
+            } else if gi(vis, pb, 0) == 0 {
+                vis' = si(vis, pb, 1);
+                (bs, bl) = (gi(f.block_start, pb, 0), gi(f.block_len, pb, 0));
+                rs = scan_l2d(f, cx, uk, if pb == lb then pay + 1 else bs, bs + bl);
+                if rs != ABM_ST[#ok] {
+                    st' = rs;
+                } else if pb != lb {
+                    ps = preds_of(f, pb);
+                    wl' = loop k {
+                        initial .w = wl;
+                        while k < ps.len;
+                        w' = w.push(gi(ps, k, -1));
+                    }.w;
+                };
+            };
+        }.st
+    }
+}
+
+local sim_blk(
+    f: IrFunc,
+    cx: AbmCtx,
+    uk: [int],
+    b: int,
+    s0: int,
+    c0: int,
+    dm0: [int],
+    dc0: int,
+    vis0: [int],
+) -> AbmSim {
+    be = gi(f.block_start, b, 0) + gi(f.block_len, b, 0);
+    r = loop k {
+        initial .st = ABM_ST[#ok];
+        initial .c = c0;
+        initial .dm = dm0;
+        initial .dc = dc0;
+        initial .vis = vis0;
+        while s0 + k < be && st == ABM_ST[#ok];
+        idx = s0 + k;
+        u = gi(uk, idx, USE_K[#none]);
+        if u == USE_K[#esc] {
+            st' = ABM_ST[#escape];
+        } else if u == USE_K[#drop] {
+            if c != 1 {
+                st' = ABM_ST[#unbal];
+            } else {
+                (c', dm', dc', vis') = (0, si(dm, idx, 1), dc + 1, si(vis, idx, 1));
+            };
+        } else if u == USE_K[#ro] {
+            if c != 1 {
+                st' = ABM_ST[#unbal];
+            } else if !inst_adt_safe(f, cx, idx) {
+                st' = ABM_ST[#adt_mut];
+            } else {
+                vis' = si(vis, idx, 1);
+            };
+        } else if c == 1 && !inst_adt_safe(f, cx, idx) {
+            st' = ABM_ST[#adt_mut];
+        };
+    };
+    AbmSim(status: r.st, c_out: r.c, dmask: r.dm, dcnt: r.dc, vis: r.vis)
+}
+
+local step_edge(
+    f: IrFunc,
+    cx: AbmCtx,
+    vi: IrValidInfo,
+    uk: [int],
+    db: int,
+    sb: int,
+    co: int,
+    bfs: AbmBfs,
+) -> AbmBfs = if bfs.st != ABM_ST[#ok] || sb < 0 || sb >= f.num_blocks { bfs } else if sb == db
+    || !ir_dom_dominates(vi.dom, db, sb) {
+    if co != 0 then bfs with { st = ABM_ST[#unbal] } else bfs
+} else if gi(bfs.rin, sb, -1) == -1 {
+    rb = sim_blk(f, cx, uk, sb, gi(f.block_start, sb, 0), co, bfs.dm, bfs.dc, bfs.vis);
+    if rb.status != ABM_ST[#ok] { bfs with { st = rb.status } } else {
+        bfs with {
+            rin = si(bfs.rin, sb, co),
+            rout = si(bfs.rout, sb, rb.c_out),
+            dm = rb.dmask,
+            dc = rb.dcnt,
+            vis = rb.vis,
+            wl = bfs.wl.push(sb),
+        }
+    }
+} else if gi(bfs.rin, sb, -1) != co { bfs with { st = ABM_ST[#unbal] } } else { bfs };
+
+local check_dom_uses(
+    f: IrFunc,
+    vi: IrValidInfo,
+    uk: [int],
+    vis: [int],
+    db: int,
+    di: int,
+    esc_only: bool,
+) -> int = loop b {
+    initial .st = ABM_ST[#ok];
+    while b < f.num_blocks && st == ABM_ST[#ok];
+    if ir_dom_dominates(vi.dom, db, b) {
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        s0 = if b == db then di + 1 else bs;
+        st' = loop k {
+            initial .rs = ABM_ST[#ok];
+            while s0 + k < bs + bl && rs == ABM_ST[#ok];
+            u = gi(uk, s0 + k, USE_K[#none]);
+            rs' = if u == USE_K[#esc] { ABM_ST[#escape] } else if !esc_only
+                && u != USE_K[#none]
+                && gi(vis, s0 + k, 0) == 0 { ABM_ST[#unbal] } else { ABM_ST[#ok] };
+        }.rs;
+    };
+}.st;
+
+local verify_borrow_window(f: IrFunc, cx: AbmCtx, vi: IrValidInfo, uk: [int], di: int) -> (int, [int], int) {
+    (db, nb, z) = (gi(vi.vblk, di, -1), f.num_blocks, fill_ints(f.ops.len, 0));
+    if db < 0 || db >= nb {
+        return (ABM_ST[#unbal], z, 0);
+    };
+    r0 = sim_blk(f, cx, uk, db, di + 1, 1, z, 0, z);
+    if r0.status != ABM_ST[#ok] {
+        return (r0.status, z, 0);
+    };
+    b0 = AbmBfs(
+        st: ABM_ST[#ok],
+        rin: si(fill_ints(nb, -1), db, 0),
+        rout: si(fill_ints(nb, -1), db, r0.c_out),
+        dm: r0.dmask,
+        dc: r0.dcnt,
+        vis: r0.vis,
+        wl: [db],
+    );
+    fin = loop q {
+        initial .bf = b0;
+        while bf.st == ABM_ST[#ok] && q < bf.wl.len;
+        cb = gi(bf.wl, q, -1);
+        co = gi(bf.rout, cb, 0);
+        (_, s0, s1) = ir_dom_block_term_targets(f, cb);
+        bf' = if s0 < 0 && s1 < 0 { if co != 0 then bf with { st = ABM_ST[#unbal] } else bf } else {
+            step_edge(f, cx, vi, uk, db, s1, co, step_edge(f, cx, vi, uk, db, s0, co, bf))
+        };
+    }.bf;
+    if fin.st != ABM_ST[#ok] { (fin.st, z, 0) } else if fin.dc <= 0 { (ABM_ST[#unbal], z, 0) } else {
+        chk = check_dom_uses(f, vi, uk, fin.vis, db, di, false);
+        if chk == ABM_ST[#ok] then (ABM_ST[#ok], fin.dm, fin.dc) else (chk, z, 0)
+    }
+}
+
+local rewrite_elide_dup_drops(f: IrFunc, di: int, dmask: [int]) -> IrFunc {
+    del = si(dmask, di, 1);
+    vm = loop i {
+        initial .m = fill_ints(f.ops.len, -1);
+        initial .c = 0;
+        while i < f.ops.len;
+        if gi(del, i, 0) == 0 {
+            (m', c') = (si(m, i, c), c + 1);
+        };
+    }.m;
+    loop b {
+        initial .acc = ir_empty_like(f);
+        while b < f.num_blocks;
+        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
+        a2 = loop k {
+            initial .a = acc;
+            while k < bl;
+            idx = bs + k;
+            if gi(del, idx, 0) == 0 {
+                a' = ir_remap_inst(f, idx, vm, 0, f.num_blocks, false, a);
+            };
+        }.a;
+        acc' = a2 with {
+            num_blocks = a2.num_blocks + 1,
+            block_start = a2.block_start.push(ns),
+            block_len = a2.block_len.push(a2.ops.len - ns),
+        };
+    }.acc
+}
+
+local analyze_cand(f: IrFunc, cx: AbmCtx, vi: IrValidInfo, us: [int], pay: int, di: int) -> (
+    int,
+    [int],
+    int,
+) {
+    uk = classify_pay_uses(f, cx, us, pay, di);
+    l2d = verify_load_to_dup(f, cx, vi, uk, pay, di);
+    db = gi(vi.vblk, di, -1);
+    if l2d != ABM_ST[#ok] { (l2d, [], 0) } else if db >= 0
+        && check_dom_uses(f, vi, uk, [], db, di, true) != ABM_ST[#ok] { (ABM_ST[#escape], [], 0) } else {
+        verify_borrow_window(f, cx, vi, uk, di)
+    }
+}
+
+local run_round(f: IrFunc, cx: AbmCtx, vi: IrValidInfo) -> (IrFunc, AdtBorrowMatchStats, bool) {
+    us = bp_count_uses(f);
+    sc = loop di {
+        initial .out = f;
+        initial .st = adt_borrow_match_stats_zero();
+        initial .hit = false;
+        while di < f.ops.len && !hit;
+        (pay, adt) = match_adt_dup_cand(f, cx, us, di);
+        if pay >= 0 && adt >= 0 {
+            (code, dmask, dcnt) = analyze_cand(f, cx, vi, us, pay, di);
+            if code == ABM_ST[#ok] {
+                cand = rewrite_elide_dup_drops(f, di, dmask);
+                if ir_validate(cand) is [int] {
+                    (out', hit') = (cand, true);
+                    st' = st with {
+                        loads_borrowed = st.loads_borrowed + 1,
+                        dups_elided = st.dups_elided + 1,
+                        drops_elided = st.drops_elided + dcnt,
+                    };
+                } else {
+                    st' = st with { reverted_validate = st.reverted_validate + 1 };
+                };
+            };
+        };
+    };
+    (sc.out, sc.st, sc.hit)
+}
+
+local tally_rejections(f: IrFunc, cx: AbmCtx, vi: IrValidInfo) -> AdtBorrowMatchStats {
+    us = bp_count_uses(f);
+    loop di {
+        initial .st = adt_borrow_match_stats_zero();
+        while di < f.ops.len;
+        (pay, adt) = match_adt_dup_cand(f, cx, us, di);
+        if pay >= 0 && adt >= 0 {
+            (code, _, _) = analyze_cand(f, cx, vi, us, pay, di);
+            if code != ABM_ST[#ok] {
+                st' = bump_rej(st, code);
+            };
+        };
+    }.st
+}
+
+/// Eliminates redundant `s1_rc_dup(payload)` + balanced `s1_rc_drop(payload)` pairs on non-escaping read-only
+/// ADT payload field loads (`IR[#load_i64]` with `imm >= 0`) in [f], skipping `@cryptosafe`.
+optimize_adt_borrow_match_fn(f: IrFunc, fc: int, exts: [Utf8String]) -> (IrFunc, AdtBorrowMatchStats) {
+    if f.cryptosafe {
+        return (f, adt_borrow_match_stats_zero() with { skipped_cryptosafe = 1 });
+    };
+    (dup_s, drp_s) = (bp_find_ext(exts, fc, "s1_rc_dup"), bp_find_ext(exts, fc, "s1_rc_drop"));
+    if f.ops.len == 0 || f.num_blocks <= 0 || dup_s < 0 || drp_s < 0 {
+        return (f, adt_borrow_match_stats_zero());
+    };
+    cx = AbmCtx(fc:, en: exts, dup_s:, drp_s:);
+    fp = loop round {
+        initial .cur = f;
+        initial .tot = adt_borrow_match_stats_zero();
+        initial .go = true;
+        while round < ABM_K[#max_steps] && go;
+        match ir_validate_with_dom(cur) {
+            (vi is IrValidInfo) -> {
+                (nxt, st, ch) = run_round(cur, cx, vi);
+                (cur', tot', go') = if ch then (nxt, add_stats(tot, st), true) else (
+                    cur,
+                    add_stats(add_stats(tot, st), tally_rejections(cur, cx, vi)),
+                    false,
+                );
+            },
+            _ -> {
+                go' = false;
+            },
+        };
+    };
+    (fp.cur, fp.tot)
+}
+
+/// Runs [optimize_adt_borrow_match_fn] across every function in [irs], accumulating [AdtBorrowMatchStats].
+optimize_adt_borrow_match_workspace(irs: [IrFunc], exts: [Utf8String]) -> ([IrFunc], AdtBorrowMatchStats) {
+    fc = irs.len;
+    r = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = adt_borrow_match_stats_zero();
+        while i < irs.len;
+        (f1, s1) = optimize_adt_borrow_match_fn(irs[i], fc, exts);
+        (out', tot') = (out.push(f1), add_stats(tot, s1));
+    };
+    (r.out, r.tot)
+}
