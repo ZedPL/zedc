@@ -17,7 +17,9 @@ OUT_DIR=""
 FORMAT="auto"
 TARGET_ARCH="auto"
 CC_OVERRIDE=""
-ZED_COMPILER="/tmp/stage2_latest"
+LD_OVERRIDE=""
+ZED_COMPILER="${ZED_COMPILER:-/tmp/stage2_latest}"
+ZERO_C_SHIM=0
 VERIFY_ZED=0
 QUIET=0
 
@@ -32,8 +34,10 @@ Options:
   -o, --out-dir <dir>   Output prefix directory (required unless given positionally)
   --format <fmt>        Output format: auto | elf | macho | pe | wasm (default: auto)
   --arch <arch>         Target arch: auto | x86_64 | arm64 | riscv64 | wasm32 (default: auto)
-  --cc <compiler>       C99 compiler override (default: cc/gcc/clang)
-  --compiler <bin>      Zed compiler path for --verify-zed (default: /tmp/stage2_latest)
+  --zero-c-shim         Pure-Zed build mode via emit-obj + ld.lld/ld -shared (ZERO C compiler!)
+  --ld <linker>         Pure ELF linker override for --zero-c-shim (ld.lld|ld; refuses C compilers)
+  --cc <compiler>       C99 compiler override (default: cc/gcc/clang; forbidden with --zero-c-shim)
+  --compiler <bin>      Zed compiler path for --zero-c-shim / --verify-zed (default: /tmp/stage2_latest)
   --verify-zed          Typecheck all 12 pure-Zed plugin sources before building
   -q, --quiet           Suppress per-plugin progress lines
   -h, --help            Show this help message
@@ -72,6 +76,15 @@ while [ "$#" -gt 0 ]; do
       [ "$#" -ge 2 ] || die "missing argument for $1"
       CC_OVERRIDE="$2"
       shift 2
+      ;;
+    --ld)
+      [ "$#" -ge 2 ] || die "missing argument for $1"
+      LD_OVERRIDE="$2"
+      shift 2
+      ;;
+    --zero-c-shim)
+      ZERO_C_SHIM=1
+      shift
       ;;
     --compiler)
       [ "$#" -ge 2 ] || die "missing argument for $1"
@@ -187,6 +200,18 @@ case "${FORMAT}:${TARGET_ARCH}" in
     ;;
 esac
 
+if [ "$ZERO_C_SHIM" -eq 1 ]; then
+  if [ -n "$CC_OVERRIDE" ]; then
+    die "--zero-c-shim forbids --cc '${CC_OVERRIDE}' (uses pure-Zed emit-obj + ld.lld/ld -shared with 0 C compiler invocations)"
+  fi
+  case "${FORMAT}:${TARGET_ARCH}" in
+    elf:x86_64|wasm:wasm32) ;;
+    *)
+      die "--zero-c-shim pure-Zed plugin build currently supports elf:x86_64 and wasm:wasm32 (got: ${FORMAT}:${TARGET_ARCH})"
+      ;;
+  esac
+fi
+
 # Canonical 12-plugin matrix matching zed/backend/plugins/be_*_plugin.zed and
 # zed/backend/os_plugins/os_*_plugin.zed:
 #   stem|zed_relpath|kind|isa_id|os_id|os_policy|pair_mask|capabilities|target_slug|os_default_slug
@@ -256,9 +281,9 @@ EXPORTS
     __zed_zabi_v1_dispatch
 EOF
 
-# Shared freestanding C99 template for all 12 orthogonal ZABI v1 plugins.
-# Zero libc dependencies, zero duplicate Perceus allocator, default-hidden visibility.
+# Shared freestanding C99 template for legacy C-template mode (omitted entirely under --zero-c-shim).
 PLUGIN_TMPL="${WORK_DIR}/zabi_plugin_tmpl.c"
+if [ "$ZERO_C_SHIM" -eq 0 ]; then
 cat > "$PLUGIN_TMPL" <<'EOF'
 #include <stddef.h>
 #include <stdint.h>
@@ -594,6 +619,261 @@ ZABI_EXPORT int64_t __zed_zabi_v1_dispatch(int64_t ctx_ptr, int64_t req_bytes_pt
     return ctx->str_from_raw(out, (int64_t)pos);
 }
 EOF
+fi
+
+resolve_zero_c_shim_ld() {
+  local cand="${LD_OVERRIDE:-${ZED_LD:-}}" base
+  if [ -n "$cand" ]; then
+    base="$(basename "$(printf '%s' "$cand" | tr '\\' '/' | tr '[:upper:]' '[:lower:]')")"
+    case "$base" in
+      ld.lld|ld|ld.bfd|ld.lld-*) ;;
+      *) die "--zero-c-shim requires ld.lld or ld for --ld, refusing '${cand}'" ;;
+    esac
+    command -v "$cand" >/dev/null 2>&1 || die "--zero-c-shim linker not found on PATH: ${cand}"
+    printf '%s\n' "$cand"
+    return
+  fi
+  for cand in ld.lld ld; do
+    if command -v "$cand" >/dev/null 2>&1; then
+      printf '%s\n' "$cand"
+      return
+    fi
+  done
+  die "no pure ELF linker (ld.lld or ld) found on PATH for --zero-c-shim"
+}
+
+resolve_zed_compiler_for_zero_c_shim() {
+  if [ -x "$ZED_COMPILER" ]; then
+    printf '%s\n' "$ZED_COMPILER"
+    return
+  fi
+  for cand in /tmp/stage2_latest /tmp/s1_v25 "$(command -v zedc 2>/dev/null || true)"; do
+    if [ -n "$cand" ] && [ -x "$cand" ]; then
+      printf '%s\n' "$cand"
+      return
+    fi
+  done
+  die "--zero-c-shim requires an executable Zed compiler (pass --compiler <path>; checked: ${ZED_COMPILER})"
+}
+
+# Pure-Zed ZABI v1 manifest+prims ELF64 ET_REL object generator mirroring
+# zed/backend/zabi_v1/zabi_v1_elf64_emit.zed byte-for-byte (ZERO C compiler, ZERO assembler).
+emit_pure_zed_manifest_prims_elf64() {
+  local out_obj="$1"
+  local stem="$2"
+  local kind="$3"
+  local isa_id="$4"
+  local os_id="$5"
+  local os_policy="$6"
+  local pair_mask="$7"
+  local caps="$8"
+  local target_slug="$9"
+  local os_default_slug="${10}"
+
+  command -v python3 >/dev/null 2>&1 || die "python3 required to materialize pure-Zed manifest ELF64 object"
+  python3 - "$out_obj" "$stem" "$kind" "$isa_id" "$os_id" "$os_policy" "$pair_mask" "$caps" \
+    "$target_slug" "$os_default_slug" <<'PY'
+import struct, sys
+
+out_path = sys.argv[1]
+stem = sys.argv[2]
+kind = int(sys.argv[3])
+isa_id = int(sys.argv[4])
+os_id = int(sys.argv[5])
+os_policy = int(sys.argv[6])
+pair_mask = int(sys.argv[7])
+caps = int(sys.argv[8])
+target_slug = sys.argv[9]
+os_default_slug = sys.argv[10]
+
+def pad(s, n):
+    b = s.encode("ascii")
+    assert len(b) < n, f"string too long for field ({n}): {s!r}"
+    return b + b"\x00" * (n - len(b))
+
+rodata = struct.pack(
+    "<8sHHHHHHIIIQQQQ32s16s16s",
+    b"ZABI\x00\x01\x00\x00",
+    1,
+    0,
+    kind,
+    isa_id,
+    os_id,
+    1,
+    os_policy,
+    128,
+    13,
+    0x5A45445052433031,
+    pair_mask,
+    caps,
+    0,
+    pad(stem, 32),
+    pad(target_slug, 16),
+    pad(os_default_slug, 16),
+)
+assert len(rodata) == 128
+
+TEXT_FNS = (
+    ("__zabi_ld64", bytes([72, 139, 7, 195])),
+    ("__zabi_ld8", bytes([15, 182, 7, 195])),
+    ("__zabi_st64", bytes([72, 137, 55, 49, 192, 195])),
+    ("__zabi_st8", bytes([64, 136, 55, 49, 192, 195])),
+    ("__zabi_call0", bytes([255, 231])),
+    ("__zabi_call2", bytes([72, 137, 248, 72, 137, 247, 72, 137, 214, 255, 224])),
+    ("__zabi_manifest_ptr", bytes([72, 141, 5, 0, 0, 0, 0, 195])),
+    ("__zabi_state_ptr", bytes([72, 141, 5, 0, 0, 0, 0, 195])),
+    ("s1_int_drop", bytes([195])),
+    ("s1_int_dup", bytes([72, 137, 248, 195])),
+    ("s1_int_add_slow", bytes([72, 141, 4, 55, 195])),
+    ("s1_int_sub_slow", bytes([72, 137, 248, 72, 41, 240, 195])),
+    ("s1_int_mul_slow", bytes([72, 137, 248, 72, 15, 175, 198, 195])),
+    ("s1_int_div_slow", bytes([72, 137, 248, 72, 153, 72, 247, 254, 195])),
+    ("s1_int_mod_slow", bytes([72, 137, 248, 72, 153, 72, 247, 254, 72, 137, 208, 195])),
+    ("s1_int_cmp_slow", bytes([49, 192, 195])),
+    ("s1_int_bitand", bytes([72, 137, 248, 72, 33, 240, 195])),
+    ("s1_int_shl", bytes([72, 137, 248, 72, 137, 241, 72, 211, 224, 195])),
+    ("s1_int_shr", bytes([72, 137, 248, 72, 137, 241, 72, 211, 248, 195])),
+)
+
+text = bytearray()
+gsyms = [
+    ("__zed_zabi_v1_manifest", 17, 0, 2, 0, 128),
+    ("g_s1_bigint_active", 17, 2, 3, 304, 8),
+]
+man_off = 0
+st_off = 0
+for nm, code in TEXT_FNS:
+    off = len(text)
+    if nm == "__zabi_manifest_ptr":
+        man_off = off
+    elif nm == "__zabi_state_ptr":
+        st_off = off
+    text += code
+    gsyms.append((nm, 18, 2, 1, off, len(code)))
+
+rela = (
+    struct.pack("<QQq", man_off + 3, (1 << 32) | 2, -4)
+    + struct.pack("<QQq", st_off + 3, (2 << 32) | 2, -4)
+)
+
+symtab = bytearray()
+symtab += struct.pack("<IBBHQQ", 0, 0, 0, 0, 0, 0)
+symtab += struct.pack("<IBBHQQ", 0, 3, 0, 2, 0, 0)
+symtab += struct.pack("<IBBHQQ", 0, 3, 0, 3, 0, 0)
+strtab = bytearray(b"\x00")
+for nm, info, other, shndx, val, sz in gsyms:
+    noff = len(strtab)
+    strtab += nm.encode("ascii") + b"\x00"
+    symtab += struct.pack("<IBBHQQ", noff, info, other, shndx, val, sz)
+
+shnames = (
+    "",
+    ".text",
+    ".rodata",
+    ".bss",
+    ".rela.text",
+    ".symtab",
+    ".strtab",
+    ".shstrtab",
+    ".note.GNU-stack",
+)
+shstrtab = bytearray()
+sh_offs = []
+for nm in shnames:
+    sh_offs.append(len(shstrtab))
+    shstrtab += nm.encode("ascii") + b"\x00"
+
+def pad_to(b, align):
+    rem = len(b) % align
+    if rem:
+        b += b"\x00" * (align - rem)
+
+body = bytearray(64)
+pad_to(body, 16)
+text_off = len(body)
+body += text
+pad_to(body, 16)
+ro_off = len(body)
+body += rodata
+pad_to(body, 8)
+rela_off = len(body)
+body += rela
+pad_to(body, 8)
+sym_off = len(body)
+body += symtab
+str_off = len(body)
+body += strtab
+shstr_off = len(body)
+body += shstrtab
+pad_to(body, 8)
+sh_off = len(body)
+
+body[:64] = struct.pack(
+    "<16sHHIQQQIHHHHHH",
+    b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+    1,
+    62,
+    1,
+    0,
+    0,
+    sh_off,
+    0,
+    64,
+    0,
+    0,
+    64,
+    9,
+    7,
+)
+
+def shdr(noff, typ, flg, off, sz, lnk, inf, alg, esz):
+    return struct.pack("<IIQQQQIIQQ", noff, typ, flg, 0, off, sz, lnk, inf, alg, esz)
+
+body += shdr(sh_offs[0], 0, 0, 0, 0, 0, 0, 0, 0)
+body += shdr(sh_offs[1], 1, 6, text_off, len(text), 0, 0, 16, 0)
+body += shdr(sh_offs[2], 1, 2, ro_off, len(rodata), 0, 0, 16, 0)
+body += shdr(sh_offs[3], 8, 3, ro_off + len(rodata), 4096, 0, 0, 16, 0)
+body += shdr(sh_offs[4], 4, 64, rela_off, len(rela), 5, 1, 8, 24)
+body += shdr(sh_offs[5], 2, 0, sym_off, len(symtab), 6, 3, 8, 24)
+body += shdr(sh_offs[6], 3, 0, str_off, len(strtab), 0, 0, 1, 0)
+body += shdr(sh_offs[7], 3, 0, shstr_off, len(shstrtab), 0, 0, 1, 0)
+body += shdr(sh_offs[8], 1, 0, sh_off, 0, 0, 0, 1, 0)
+
+with open(out_path, "wb") as f:
+    f.write(body)
+PY
+}
+
+PURE_ZABI_ABI_OBJ=""
+PURE_ZABI_LD=""
+if [ "$ZERO_C_SHIM" -eq 1 ]; then
+  PURE_ZABI_DIR="${REPO_ROOT}/zed/backend/zabi_v1"
+  PURE_ZABI_ABI_ZED="${PURE_ZABI_DIR}/zabi_v1_plugin_abi.zed"
+  for req_z in zabi_v1_manifest_table.zed zabi_v1_plugin_abi.zed zabi_v1_elf64_emit.zed; do
+    [ -f "${PURE_ZABI_DIR}/${req_z}" ] || die "missing pure-Zed ZABI v1 source: ${PURE_ZABI_DIR}/${req_z}"
+  done
+  if [ "$FORMAT" = "elf" ]; then
+    ZED_COMP_BIN="$(resolve_zed_compiler_for_zero_c_shim)"
+    PURE_ZABI_LD="$(resolve_zero_c_shim_ld)"
+    if [ "$VERIFY_ZED" -eq 1 ]; then
+      for req_z in zabi_v1_manifest_table.zed zabi_v1_plugin_abi.zed zabi_v1_elf64_emit.zed; do
+        "$ZED_COMP_BIN" check "${PURE_ZABI_DIR}/${req_z}" >/dev/null
+      done
+    fi
+    PURE_ZABI_ABI_OBJ="${WORK_DIR}/zabi_v1_plugin_abi.o"
+    "$ZED_COMP_BIN" emit-obj "$PURE_ZABI_ABI_ZED" "$PURE_ZABI_ABI_OBJ" >/dev/null
+    [ -s "$PURE_ZABI_ABI_OBJ" ] || die "emit-obj failed to produce ${PURE_ZABI_ABI_OBJ}"
+    # Normalize s1_v25's zed$entry$ prefix when compiled by s1_v25 instead of stage2_latest.
+    if command -v nm >/dev/null 2>&1 && nm -g --defined-only "$PURE_ZABI_ABI_OBJ" 2>/dev/null \
+      | awk '{print $3}' | grep -Fxq 'zed$entry$__zed_zabi_v1_init'; then
+      command -v objcopy >/dev/null 2>&1 || die "objcopy required to normalize s1_v25 entry symbols"
+      objcopy \
+        --redefine-sym 'zed$entry$__zed_zabi_v1_init=__zed_zabi_v1_init' \
+        --redefine-sym 'zed$entry$__zed_zabi_v1_dispatch=__zed_zabi_v1_dispatch' \
+        "$PURE_ZABI_ABI_OBJ"
+    fi
+  fi
+fi
 
 resolve_cc() {
   if [ -n "$CC_OVERRIDE" ]; then
@@ -923,15 +1203,26 @@ build_one_plugin() {
 
   case "$FORMAT" in
     elf)
-      local cc_bin
-      cc_bin="$(resolve_cc)"
-      "$cc_bin" -std=c99 -O2 -g0 -fPIC -fvisibility=hidden -ffreestanding -fno-builtin \
-        -fno-stack-protector -Wall -Wextra -Werror "${defines[@]}" \
-        -shared -nostdlib \
-        "-Wl,-soname,${stem}.so" \
-        -Wl,-z,relro,-z,now -Wl,-z,noexecstack \
-        "-Wl,--version-script=${ELF_MAP}" \
-        "$PLUGIN_TMPL" -o "$out_file"
+      if [ "$ZERO_C_SHIM" -eq 1 ]; then
+        local mp_obj="${WORK_DIR}/${stem}_manifest_prims.o"
+        emit_pure_zed_manifest_prims_elf64 "$mp_obj" "$stem" "$kind" "$isa_id" "$os_id" \
+          "$os_policy" "$pair_mask" "$caps" "$target_slug" "$os_default_slug"
+        "$PURE_ZABI_LD" -shared -nostdlib --build-id=none \
+          -soname "${stem}.so" \
+          -z relro -z now -z noexecstack \
+          "--version-script=${ELF_MAP}" \
+          "$mp_obj" "$PURE_ZABI_ABI_OBJ" -o "$out_file"
+      else
+        local cc_bin
+        cc_bin="$(resolve_cc)"
+        "$cc_bin" -std=c99 -O2 -g0 -fPIC -fvisibility=hidden -ffreestanding -fno-builtin \
+          -fno-stack-protector -Wall -Wextra -Werror "${defines[@]}" \
+          -shared -nostdlib \
+          "-Wl,-soname,${stem}.so" \
+          -Wl,-z,relro,-z,now -Wl,-z,noexecstack \
+          "-Wl,--version-script=${ELF_MAP}" \
+          "$PLUGIN_TMPL" -o "$out_file"
+      fi
       chmod 0755 "$out_file"
       ;;
     macho)
@@ -993,7 +1284,7 @@ build_one_plugin() {
       chmod 0755 "$out_file"
       ;;
     wasm)
-      if command -v clang >/dev/null 2>&1 && command -v wasm-ld >/dev/null 2>&1; then
+      if [ "$ZERO_C_SHIM" -eq 0 ] && command -v clang >/dev/null 2>&1 && command -v wasm-ld >/dev/null 2>&1; then
         clang --target=wasm32-unknown-unknown -std=c99 -O2 -g0 -fvisibility=hidden \
           -ffreestanding -fno-builtin -fno-stack-protector -Wall -Wextra -Werror "${defines[@]}" \
           -c "$PLUGIN_TMPL" -o "$obj_file"

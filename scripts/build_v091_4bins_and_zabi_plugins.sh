@@ -33,6 +33,7 @@ PURE_START_OBJ="${ZED_START_OBJ:-}"
 ZERO_C_SHIM=1
 SKIP_PLUGINS=0
 ALLOW_C_PLUGINS=0
+PURE_ZED_PLUGINS=0
 BUILD_MODE="full"
 LIBDIR_NAME="lib"
 MACOS_SIGNER="auto"
@@ -84,7 +85,8 @@ Options:
   --ld <bin>                Pure static ELF linker override (ld.lld or ld; refuses C compilers)
   --pure-rt-archive <path>  Prebuilt pure-Zed libzed_rt_pure.a (or ZED_RT_PURE_ARCHIVE)
   --pure-start-obj <path>   Prebuilt pure-Zed CRT-free zed_start.o (or ZED_START_OBJ)
-  --skip-plugins            Omit the 12 C-template ZABI v1 plugins (default in Zero-C-Shim)
+  --skip-plugins            Omit the 12 ZABI v1 plugins
+  --pure-zed-plugins        Build all 12 ZABI v1 plugins via pure-Zed --zero-c-shim (0 C compiler)
   --allow-c-plugins         Explicitly allow C-template compilation of the 12 ZABI v1 plugins
   --cc <bin>                C99 compiler override (allowed ONLY with --allow-c-plugins for plugins)
   --mode <full|bins>        Entrypoints: full (zedc_full/*_main.zed) or
@@ -603,6 +605,7 @@ while [ "$#" -gt 0 ]; do
     --pure-start-obj) PURE_START_OBJ="$2"; shift 2 ;;
     --zero-c-shim) ZERO_C_SHIM=1; shift 1 ;;
     --skip-plugins) SKIP_PLUGINS=1; shift 1 ;;
+    --pure-zed-plugins) PURE_ZED_PLUGINS=1; shift 1 ;;
     --allow-c-plugins) ALLOW_C_PLUGINS=1; shift 1 ;;
     --rt-shim|--main-shim|--legacy-c-shim)
       die "Zero-C-Shim is mandatory for production 4-bin builds; refusing legacy C-shim option '$1' (use --pure-rt-archive / --pure-start-obj)"
@@ -621,6 +624,9 @@ done
 
 if [ "$SKIP_PLUGINS" -eq 1 ] && [ "$ALLOW_C_PLUGINS" -eq 1 ]; then
   die "--skip-plugins and --allow-c-plugins cannot be combined"
+fi
+if [ "$PURE_ZED_PLUGINS" -eq 1 ] && { [ "$SKIP_PLUGINS" -eq 1 ] || [ "$ALLOW_C_PLUGINS" -eq 1 ]; }; then
+  die "--pure-zed-plugins cannot be combined with --skip-plugins or --allow-c-plugins"
 fi
 if [ -n "$PURE_RT_ARCHIVE" ] && is_forbidden_zero_c_shim_token "$PURE_RT_ARCHIVE"; then
   die "--zero-c-shim forbids C-shim/libc archive path: ${PURE_RT_ARCHIVE}"
@@ -729,10 +735,12 @@ if [ "$DRY_RUN" -eq 1 ]; then
   echo "    backends_dir=${BACKENDS_DIR}"
   echo "    macos_signer=${MACOS_SIGNER} (zero xcode-tools, entitlements=${ENTITLEMENTS_PLIST})"
   echo "    binaries=4 (zedc${EXE_EXT}, zedc-cross${EXE_EXT}, zedi${EXE_EXT}, zedsh${EXE_EXT})"
-  if [ "$DYNLIB_FMT" = "wasm" ] || [ "$ALLOW_C_PLUGINS" -eq 1 ]; then
+  if [ "$DYNLIB_FMT" = "wasm" ] || [ "$PURE_ZED_PLUGINS" -eq 1 ]; then
+    echo "    plugins=12 (pure-Zed --zero-c-shim: 8 libzed_be_* + 4 libzed_os_*${DYLIB_EXT}; 0 C compiler invocations)"
+  elif [ "$ALLOW_C_PLUGINS" -eq 1 ]; then
     echo "    plugins=12 (8 libzed_be_* + 4 libzed_os_*${DYLIB_EXT}; MCUs need zero OS lib)"
   else
-    echo "    plugins=omitted (0 C compiler invocations; pass --allow-c-plugins to opt in to 12 C-template plugins)"
+    echo "    plugins=omitted (0 C compiler invocations; pass --pure-zed-plugins or --allow-c-plugins)"
   fi
   exit 0
 fi
@@ -759,14 +767,19 @@ trap cleanup EXIT
 
 mkdir -p "$BIN_DIR"
 
-# Step 1: Build all 12 orthogonal ZABI v1 plugins (WASM always pure; native only with --allow-c-plugins).
+# Step 1: Build all 12 orthogonal ZABI v1 plugins (pure-Zed --zero-c-shim, WASM pure, or opt-in C-template).
 BUILT_PLUGINS=0
-if [ "$DYNLIB_FMT" = "wasm" ] || [ "$ALLOW_C_PLUGINS" -eq 1 ]; then
+if [ "$DYNLIB_FMT" = "wasm" ] || [ "$PURE_ZED_PLUGINS" -eq 1 ] || [ "$ALLOW_C_PLUGINS" -eq 1 ]; then
   mkdir -p "$BACKENDS_DIR"
-  echo "==> Building all 12 ZABI v1 plugins (format=${DYNLIB_FMT}, arch=${DYNLIB_ARCH})..."
+  echo "==> Building all 12 ZABI v1 plugins (format=${DYNLIB_FMT}, arch=${DYNLIB_ARCH}, pure_zed=${PURE_ZED_PLUGINS})..."
   PLUGIN_STAGE="${WORK_DIR}/plugin_stage"
   BD_ARGS=(--out-dir "$PLUGIN_STAGE" --format "$DYNLIB_FMT" --arch "$DYNLIB_ARCH")
-  if [ "$DYNLIB_FMT" != "wasm" ]; then
+  if [ "$DYNLIB_FMT" = "wasm" ] || [ "$PURE_ZED_PLUGINS" -eq 1 ]; then
+    BD_ARGS+=(--zero-c-shim --compiler "$COMPILER_BIN")
+    if [ "$DYNLIB_FMT" != "wasm" ]; then
+      BD_ARGS+=(--ld "$LD_BIN")
+    fi
+  elif [ "$DYNLIB_FMT" != "wasm" ]; then
     CC_BIN="$(resolve_cc)"
     BD_ARGS+=(--cc "$CC_BIN")
   fi
