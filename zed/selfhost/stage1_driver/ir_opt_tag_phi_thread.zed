@@ -1,0 +1,440 @@
+//! Fail-closed Low-ZIR Tag-PHI Jump Threading & Predecessor Select Sinking (`PortCaps = []`).
+//!
+//! Eliminates dead `#outOfBounds` (`0x322fdf93`) and tag-phi checks on constant-tag fast paths (e.g.
+//! `emit_fast_flat_arr_set` / `emit_fast_flat_arr_get_checked`) by:
+//! 1. Threading constant-tag `IR_JMP` predecessors past pure `block_param -> cmp -> br_if` merge blocks (both
+//!    N-phi trampoline redirects and general single-predecessor target edge-splitting), and
+//! 2. Sinking single-use `block_param -> cmp -> select` (both `TY_I64` and `TY_F64`) into dynamic-tag cold
+//!    predecessors via `ir_opt_tag_phi_select_sink` while folding constant-tag fast paths directly.
+//!
+//! Strictly skips `@cryptosafe` functions verbatim, respects `#secret` taint, and validates fail-closed.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_propagate_secret, ir_validate};
+import stage1_driver.ir_opt_mem_licm_helpers.{licm_empty_ir};
+import stage1_driver.ir_opt_sccp_eval.{ir_count_live_uses, sccp_eval_cmp16};
+import stage1_driver.ir_opt_tag_phi_select_sink.{
+    tp_bp_count,
+    tp_close_blk,
+    tp_collect_jmp_preds,
+    tp_const_tag_val,
+    tp_emit_mapped_inst,
+    tp_extract_tag_cmp,
+    tp_find_phi_src,
+    tp_push_inst,
+    tp_try_sink_select_at,
+};
+
+local LIM = { #max_rounds -> 6 };
+
+/// Telemetry counters returned by [optimize_tag_phi_thread_fn_with_stats].
+struct TagPhiThreadStats {
+    br_tramp_threaded: int,
+    br_split_threaded: int,
+    selects_sunk: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Returns a zeroed [TagPhiThreadStats] record.
+tag_phi_thread_stats_zero() -> TagPhiThreadStats = TagPhiThreadStats(
+    br_tramp_threaded: 0,
+    br_split_threaded: 0,
+    selects_sunk: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+local op(f: IrFunc, i: int) -> int = gi(f.ops, i, -1);
+
+local a0(f: IrFunc, i: int) -> int = gi(f.a0, i, -1);
+
+local a1(f: IrFunc, i: int) -> int = gi(f.a1, i, -1);
+
+local a2(f: IrFunc, i: int) -> int = gi(f.a2, i, -1);
+
+local im(f: IrFunc, i: int) -> int = gi(f.imm, i, 0);
+
+local bs(f: IrFunc, b: int) -> int = gi(f.block_start, b, 0);
+
+local bl(f: IrFunc, b: int) -> int = gi(f.block_len, b, 0);
+
+local bti(f: IrFunc, b: int) -> int = bs(f, b) + bl(f, b) - 1;
+
+local compute_pred_counts(f: IrFunc) -> [int] = loop b {
+    initial .pc = fill_ints(f.num_blocks, 0);
+    while b < f.num_blocks;
+    if bl(f, b) > 0 {
+        t = bti(f, b);
+        o = op(f, t);
+        if o == IR[#jmp] {
+            d = a0(f, t);
+            pc' = if d >= 0 && d < f.num_blocks then si(pc, d, gi(pc, d, 0) + 1) else pc;
+        } else if o == IR[#br_if] {
+            (d1, d2) = (a1(f, t), a2(f, t));
+            p1 = if d1 >= 0 && d1 < f.num_blocks then si(pc, d1, gi(pc, d1, 0) + 1) else pc;
+            pc' = if d2 >= 0 && d2 < f.num_blocks then si(p1, d2, gi(p1, d2, 0) + 1) else p1;
+        };
+    };
+}.pc;
+
+local br_blk_is_pure(f: IrFunc, bp_end: int, jti: int, taint: [int]) -> bool = gi(taint, jti, 0) == 0
+    && loop i {
+        initial .ok = true;
+        while bp_end + i < jti && ok;
+        idx = bp_end + i;
+        o = op(f, idx);
+        ok' = gi(taint, idx, 0) == 0
+            && (o == IR[#const_i64] || o == IR[#const_f64] || o == IR[#cmp] && im(f, idx) == 0);
+    }.ok;
+
+local try_thread_tramp(f: IrFunc, jb: int, jst: int, bp_end: int, p: int, tgt: int) -> (IrFunc, bool) {
+    (tln, tti, pti) = (bl(f, tgt), bti(f, tgt), bti(f, p));
+    if tln != 1 || op(f, tti) != IR[#jmp] {
+        return (f, false);
+    };
+    (cont, pst, pn, jend) = (a0(f, tti), a1(f, tti), a2(f, tti), jst + bl(f, jb));
+    if cont < 0 || cont == jb || cont == p {
+        return (f, false);
+    };
+    tr = loop k {
+        initial .ok = true;
+        initial .pd = f.phi_dsts;
+        initial .ps = f.phi_srcs;
+        while k < pn && ok;
+        (dv, sv) = (gi(f.phi_dsts, pst + k, -1), gi(f.phi_srcs, pst + k, -1));
+        if sv >= jst && sv < bp_end {
+            nsv = tp_find_phi_src(f, pti, sv);
+            if nsv < 0 {
+                ok' = false;
+            } else {
+                (pd', ps') = (pd.push(dv), ps.push(nsv));
+            };
+        } else if sv >= jst && sv < jend {
+            ok' = false;
+        } else {
+            (pd', ps') = (pd.push(dv), ps.push(sv));
+        };
+    };
+    if !tr.ok { (f, false) } else {
+        cand = f with {
+            a0 = si(f.a0, pti, cont),
+            a1 = si(f.a1, pti, f.phi_dsts.len),
+            a2 = si(f.a2, pti, pn),
+            phi_dsts = tr.pd,
+            phi_srcs = tr.ps,
+        };
+        if ir_validate(cand) is [int] then (cand, true) else (f, false)
+    }
+}
+
+local mark_jb_use(dom: DomTree, rng: (int, int, int), arms: (int, int), ub: int, v: int, need: [int]) -> (
+    bool,
+    [int],
+) {
+    (jst, bp_end, jend) = rng;
+    (tgt, oth) = arms;
+    if v < jst || v >= jend { (true, need) } else if ir_dom_dominates(dom, oth, ub) { (true, need) } else if v
+        < bp_end
+        && ir_dom_dominates(dom, tgt, ub) { (true, si(need, v - jst, 1)) } else { (false, need) }
+}
+
+local scan_inst_jb_uses(
+    f: IrFunc,
+    dom: DomTree,
+    rng: (int, int, int),
+    arms: (int, int),
+    b: int,
+    i: int,
+    nd0: [int],
+) -> (bool, [int]) {
+    o = op(f, i);
+    (k0, n0) = if ir_uses_a0(o) then mark_jb_use(dom, rng, arms, b, a0(f, i), nd0) else (true, nd0);
+    (k1, n1) = if k0 && ir_uses_a1(o) then mark_jb_use(dom, rng, arms, b, a1(f, i), n0) else (k0, n0);
+    (k2, n2) = if k1 && ir_uses_a2(o) then mark_jb_use(dom, rng, arms, b, a2(f, i), n1) else (k1, n1);
+    if !k2 || o != IR[#jmp] && !ir_uses_call_args(o) { (k2, n2) } else {
+        xs = if o == IR[#jmp] then f.phi_srcs else f.call_args;
+        (xs_st, xs_n) = (a1(f, i), a2(f, i));
+        ex = loop m {
+            initial .eok = true;
+            initial .en = n2;
+            while m < xs_n && eok;
+            (eok', en') = mark_jb_use(dom, rng, arms, b, gi(xs, xs_st + m, -1), en);
+        };
+        (ex.eok, ex.en)
+    }
+}
+
+local scan_split_live_bps(f: IrFunc, dom: DomTree, jb: int, jst: int, bp_end: int, tgt: int, oth: int) -> (
+    bool,
+    [int],
+) {
+    rng = (jst, bp_end, jst + bl(f, jb));
+    arms = (tgt, oth);
+    st = loop b {
+        initial .ok = true;
+        initial .need = fill_ints(bp_end - jst, 0);
+        while b < f.num_blocks && ok;
+        if b != jb {
+            (bst, bln) = (bs(f, b), bl(f, b));
+            inner = loop k {
+                initial .iok = true;
+                initial .nd = need;
+                while k < bln && iok;
+                (iok', nd') = scan_inst_jb_uses(f, dom, rng, arms, b, bst + k, nd);
+            };
+            (ok', need') = (inner.iok, inner.nd);
+        };
+    };
+    if !st.ok { (false, []) } else {
+        bps = loop k {
+            initial .out: [int] = [];
+            while k < st.need.len;
+            if gi(st.need, k, 0) != 0 {
+                out' = out.push(jst + k);
+            };
+        }.out;
+        (true, bps)
+    }
+}
+
+local bm_shift(x: int, tgt: int) -> int = if x >= tgt then x + 1 else x;
+
+local emit_split_edge_blk(acc: IrFunc, vm_base: [int], tgt: int, tst: int, live_bps: [int]) -> IrFunc {
+    (sp_ns, sp_pst, k) = (acc.ops.len, acc.phi_dsts.len, live_bps.len);
+    sp_pq = loop m {
+        initial .pd = acc.phi_dsts;
+        initial .ps = acc.phi_srcs;
+        while m < k;
+        bpv = gi(live_bps, m, 0);
+        (pd', ps') = (pd.push(tst + 1 + m), ps.push(gi(vm_base, bpv, bpv)));
+    };
+    sp_b = tp_push_inst(
+        acc with { phi_dsts = sp_pq.pd, phi_srcs = sp_pq.ps },
+        IR[#jmp],
+        TY[#i64],
+        tgt + 1,
+        sp_pst,
+        k,
+        0,
+        0,
+    )[0];
+    tp_close_blk(sp_b, sp_ns)
+}
+
+local emit_split_other_term(f: IrFunc, acc1: IrFunc, ti: int, vm_b: [int], tgt: int) -> IrFunc {
+    o = op(f, ti);
+    if o == IR[#jmp] {
+        am = tp_emit_mapped_inst(f, acc1, ti, vm_b);
+        am with { a0 = si(am.a0, am.ops.len - 1, bm_shift(a0(f, ti), tgt)) }
+    } else if o == IR[#br_if] {
+        (cm, n1, n2) = (gi(vm_b, a0(f, ti), a0(f, ti)), bm_shift(a1(f, ti), tgt), bm_shift(a2(f, ti), tgt));
+        tp_push_inst(acc1, IR[#br_if], TY[#i64], cm, n1, n2, 0, gi(f.secret, ti, 0))[0]
+    } else { tp_emit_mapped_inst(f, acc1, ti, vm_b) }
+}
+
+local build_split_threaded(f: IrFunc, dom: DomTree, jb: int, tgt: int, tpreds: [int], live_bps: [int]) -> (
+    IrFunc,
+    bool,
+) {
+    (n, k, tst) = (f.ops.len, live_bps.len, bs(f, tgt));
+    vm_base = for i in 0..<n { if i < tst then i else i + k + 1 };
+    vm_tgt = loop m {
+        initial .v = vm_base;
+        while m < k;
+        v' = si(v, gi(live_bps, m, 0), tst + 1 + m);
+    }.v;
+    is_tp = loop m {
+        initial .mk = fill_ints(f.num_blocks, 0);
+        while m < tpreds.len;
+        mk' = si(mk, gi(tpreds, m, 0), 1);
+    }.mk;
+    cand = loop b {
+        initial .acc = licm_empty_ir(f);
+        while b < f.num_blocks;
+        acc_p = if b == tgt then emit_split_edge_blk(acc, vm_base, tgt, tst, live_bps) else acc;
+        (bst, bln, ns) = (bs(f, b), bl(f, b), acc_p.ops.len);
+        vm_b = if ir_dom_dominates(dom, tgt, b) then vm_tgt else vm_base;
+        acc0 = if b == tgt {
+            loop m {
+                initial .a = acc_p;
+                while m < k;
+                bpv = gi(live_bps, m, 0);
+                a' = tp_push_inst(a, IR[#block_param], gi(f.types, bpv, TY[#i64]), 0, 0, 0, 0, 0)[0];
+            }.a
+        } else { acc_p };
+        acc1 = loop j {
+            initial .a = acc0;
+            while j + 1 < bln;
+            a' = tp_emit_mapped_inst(f, a, bst + j, vm_b);
+        }.a;
+        ti = bst + bln - 1;
+        acc2 = if bln <= 0 { acc1 } else if b == jb {
+            (t1, t2) = (a1(f, ti), a2(f, ti));
+            (ntb, nfb) = (
+                if t1 == tgt then tgt else bm_shift(t1, tgt),
+                if t2 == tgt then tgt else bm_shift(t2, tgt),
+            );
+            c_m = gi(vm_b, a0(f, ti), a0(f, ti));
+            tp_push_inst(acc1, IR[#br_if], TY[#i64], c_m, ntb, nfb, 0, gi(f.secret, ti, 0))[0]
+        } else if gi(is_tp, b, 0) != 0 {
+            pst = acc1.phi_dsts.len;
+            pq = loop m {
+                initial .pd = acc1.phi_dsts;
+                initial .ps = acc1.phi_srcs;
+                while m < k;
+                src = tp_find_phi_src(f, ti, gi(live_bps, m, 0));
+                (pd', ps') = (pd.push(tst + 1 + m), ps.push(gi(vm_b, src, src)));
+            };
+            ap = acc1 with { phi_dsts = pq.pd, phi_srcs = pq.ps };
+            tp_push_inst(ap, IR[#jmp], TY[#i64], tgt + 1, pst, k, 0, gi(f.secret, ti, 0))[0]
+        } else { emit_split_other_term(f, acc1, ti, vm_b, tgt) };
+        acc' = tp_close_blk(acc2, ns);
+    }.acc;
+    if ir_validate(cand) is [int] then (cand, true) else (f, false)
+}
+
+local try_thread_br_at(f: IrFunc, dom: DomTree, pc: [int], taint: [int], jb: int) -> (IrFunc, int, int) {
+    (jst, jln, bpc) = (bs(f, jb), bl(f, jb), tp_bp_count(f, jb));
+    jti = jst + jln - 1;
+    if jb <= 0 || bpc <= 0 || jln < bpc + 1 || op(f, jti) != IR[#br_if] {
+        return (f, 0, 0);
+    };
+    (tb, fb) = (a1(f, jti), a2(f, jti));
+    if tb == fb || tb == jb || fb == jb || !br_blk_is_pure(f, jst + bpc, jti, taint) {
+        return (f, 0, 0);
+    };
+    (ok_c, p_tag, k_v, eff_cc) = tp_extract_tag_cmp(f, jst, jst + bpc, a0(f, jti), taint);
+    jps = if ok_c then tp_collect_jmp_preds(f, jb) else [];
+    if !ok_c || jps.len < 2 || jps.len != gi(pc, jb, 0) {
+        return (f, 0, 0);
+    };
+    cl = loop k {
+        initial .tp_t: [int] = [];
+        initial .tp_f: [int] = [];
+        while k < jps.len;
+        p = gi(jps, k, -1);
+        (is_k, kv) = tp_const_tag_val(f, tp_find_phi_src(f, bti(f, p), p_tag));
+        if is_k {
+            if sccp_eval_cmp16(eff_cc, kv, im(f, k_v)) == 1 {
+                tp_t' = tp_t.push(p);
+            } else {
+                tp_f' = tp_f.push(p);
+            };
+        };
+    };
+    if cl.tp_t.len == 0 && cl.tp_f.len == 0 {
+        return (f, 0, 0);
+    };
+    tr_try = loop k {
+        initial .cur = f;
+        initial .did = 0;
+        initial .rem = jps.len;
+        while k < cl.tp_t.len + cl.tp_f.len && rem > 1;
+        is_t = k < cl.tp_t.len;
+        p = if is_t then gi(cl.tp_t, k, -1) else gi(cl.tp_f, k - cl.tp_t.len, -1);
+        (nf, ok) = try_thread_tramp(cur, jb, jst, jst + bpc, p, if is_t then tb else fb);
+        if ok {
+            (cur', did', rem') = (nf, did + 1, rem - 1);
+        };
+    };
+    if tr_try.did > 0 {
+        return (tr_try.cur, tr_try.did, 0);
+    };
+    loop side {
+        initial .res = (f, 0, 0);
+        initial .done = false;
+        while side < 2 && !done;
+        (tgt, oth, tps) = if side == 0 then (tb, fb, cl.tp_t) else (fb, tb, cl.tp_f);
+        ok_s = tps.len > 0
+            && tps.len < jps.len
+            && tgt > jb
+            && gi(pc, tgt, 0) == 1
+            && loop m {
+                initial .g = true;
+                while m < tps.len && g;
+                p = gi(tps, m, -1);
+                g' = p < tgt && !ir_dom_dominates(dom, tgt, p);
+            }.g;
+        if ok_s {
+            (ok_l, live_bps) = scan_split_live_bps(f, dom, jb, jst, jst + bpc, tgt, oth);
+            if ok_l {
+                (nf, ok_b) = build_split_threaded(f, dom, jb, tgt, tps, live_bps);
+                if ok_b {
+                    (res', done') = ((nf, 0, 1), true);
+                };
+            };
+        };
+    }.res
+}
+
+local run_one_round(f: IrFunc) -> (IrFunc, int, int, int) = match (
+    ir_build_block_map(f),
+    ir_build_dom_tree(f),
+) {
+    ((vb is [int]), (dom is DomTree)) -> {
+        (pc, taint) = (compute_pred_counts(f), ir_propagate_secret(f));
+        br_r = loop b {
+            initial .cur = f;
+            initial .dt = 0;
+            initial .ds = 0;
+            while b < cur.num_blocks && dt == 0 && ds == 0;
+            (nf, nt, ns) = try_thread_br_at(cur, dom, pc, taint, b);
+            (cur', dt', ds') = (nf, nt, ns);
+        };
+        if br_r.dt > 0 || br_r.ds > 0 { (br_r.cur, br_r.dt, br_r.ds, 0) } else {
+            uses = ir_count_live_uses(f, fill_ints(f.ops.len, 0), false);
+            sr = loop b {
+                initial .cur = f;
+                initial .did = 0;
+                while b < cur.num_blocks && did == 0;
+                (nf, ok) = tp_try_sink_select_at(cur, dom, vb, pc, taint, uses, b);
+                if ok {
+                    (cur', did') = (nf, 1);
+                };
+            };
+            (sr.cur, 0, 0, sr.did)
+        }
+    },
+    _ -> (f, 0, 0, 0),
+};
+
+/// Runs Tag-PHI Jump Threading & Predecessor Select Sinking on [f], returning `(out, stats)`.
+optimize_tag_phi_thread_fn_with_stats(f: IrFunc) -> (IrFunc, TagPhiThreadStats) {
+    if f.cryptosafe {
+        return (f, tag_phi_thread_stats_zero() with { fns_skipped_cryptosafe = 1 });
+    };
+    if f.num_blocks < 2 || f.ops.len <= 0 || !(ir_validate(f) is [int]) {
+        return (f, tag_phi_thread_stats_zero());
+    };
+    res = loop rd {
+        initial .cur = f;
+        initial .bt = 0;
+        initial .bs_c = 0;
+        initial .ss = 0;
+        initial .go = true;
+        while rd < LIM[#max_rounds] && go;
+        (nf, dt, ds, dk) = run_one_round(cur);
+        if dt > 0 || ds > 0 || dk > 0 {
+            (cur', bt', bs_c', ss') = (nf, bt + dt, bs_c + ds, ss + dk);
+        } else {
+            go' = false;
+        };
+    };
+    (
+        res.cur,
+        TagPhiThreadStats(
+            br_tramp_threaded: res.bt,
+            br_split_threaded: res.bs_c,
+            selects_sunk: res.ss,
+            fns_skipped_cryptosafe: 0,
+        ),
+    )
+}
+
+/// Runs Tag-PHI Jump Threading & Predecessor Select Sinking on [f] fail-closed.
+optimize_tag_phi_thread_fn(f: IrFunc) -> (IrFunc, TagPhiThreadStats) = optimize_tag_phi_thread_fn_with_stats(
+    f,
+);

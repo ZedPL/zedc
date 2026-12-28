@@ -1,0 +1,465 @@
+//! Fail-closed Low-ZIR constant flat-array guard flag folding & multi-`block_param` phi-branch threading
+//! (`PortCaps = []`). Eliminates surviving `const_i64 1/0` guard checks (`cmp`/`and`/`or`/`br_if`) and
+//! threads multi-`block_param` preheader/tagged-result join diamonds while preserving SSA dominance and
+//! skipping `@cryptosafe`/`#secret` verbatim.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_propagate_secret, ir_validate};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_close_block,
+    irb_emit,
+    irb_finish,
+    irb_new,
+    irb_open_block,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.ir_opt_const_flag_fold_helpers.{
+    JoinPlan,
+    cff_analyze_join_blk,
+    cff_collect_preds,
+    cff_compute_bool01,
+    cff_phi_src_for,
+};
+import stage1_driver.ir_opt_mem_licm_helpers.{ir_compact, irb_copy_inst};
+import stage1_driver.ir_opt_sccp_eval.{ir_resolve_chain, sccp_eval_cmp16};
+
+local CFF_MAX_ROUNDS = 8;
+
+local set_const_op(ops: [int], a0: [int], a1: [int], a2: [int], imm: [int], i: int, k: int) -> (
+    [int],
+    [int],
+    [int],
+    [int],
+    [int],
+) = (si(ops, i, IR[#const_i64]), si(a0, i, 0), si(a1, i, 0), si(a2, i, 0), si(imm, i, k));
+
+local fold_cmp_rule(u2: int, ops: [int], imm: [int], taint: [int], b01: [int], r0: int, r1: int) -> (
+    int,
+    int,
+) {
+    c0 = gi(ops, r0, -1) == IR[#const_i64] && gi(taint, r0, 0) == 0;
+    c1 = gi(ops, r1, -1) == IR[#const_i64] && gi(taint, r1, 0) == 0;
+    if r0 == r1 { (1, sccp_eval_cmp16(u2, 0, 0)) } else if c0 && c1 {
+        (1, sccp_eval_cmp16(u2, gi(imm, r0, 0), gi(imm, r1, 0)))
+    } else if u2 == CC[#ne] && c1 && gi(imm, r1, 0) == 0 && gi(b01, r0, 0) == 1 { (2, r0) } else if u2
+        == CC[#ne]
+        && c0
+        && gi(imm, r0, 0) == 0
+        && gi(b01, r1, 0) == 1 { (2, r1) } else if u2 == CC[#e]
+        && c1
+        && gi(imm, r1, 0) == 1
+        && gi(b01, r0, 0) == 1 { (2, r0) } else if u2 == CC[#e]
+        && c0
+        && gi(imm, r0, 0) == 1
+        && gi(b01, r1, 0) == 1 { (2, r1) } else { (0, 0) }
+}
+
+local fold_bit_rule(op: int, ops: [int], imm: [int], taint: [int], b01: [int], r0: int, r1: int) -> (
+    int,
+    int,
+) {
+    c0 = gi(ops, r0, -1) == IR[#const_i64] && gi(taint, r0, 0) == 0;
+    c1 = gi(ops, r1, -1) == IR[#const_i64] && gi(taint, r1, 0) == 0;
+    (v0, v1) = (gi(imm, r0, 0), gi(imm, r1, 0));
+    if op == IR[#and] {
+        if c0 && v0 == 0 || c1 && v1 == 0 { (1, 0) } else if c0 && c1 { (1, bitAnd(v0, v1)) } else if r0 == r1
+            || c1 && v1 == -1
+            || c1 && v1 == 1 && gi(b01, r0, 0) == 1 { (2, r0) } else if c0 && v0 == -1
+            || c0 && v0 == 1 && gi(b01, r1, 0) == 1 { (2, r1) } else { (0, 0) }
+    } else if c0 && c1 { (1, bitOr(v0, v1)) } else if c0 && v0 == 1 && gi(b01, r1, 0) == 1
+        || c1 && v1 == 1 && gi(b01, r0, 0) == 1 { (1, 1) } else if r0 == r1 || c1 && v1 == 0 {
+        (2, r0)
+    } else if c0 && v0 == 0 { (2, r1) } else { (0, 0) }
+}
+
+/// Folds constant `cmp`/`and`/`or`/`br_if` guard flag expressions (`1 == 1`, `1 != 0`, `and(1, bool01)`,
+/// `and(0, x)`, `br_if(const)`) in one linear pass while skipping `@cryptosafe` & `#secret` verbatim.
+fold_const_guard_ops(f: IrFunc, taint: [int]) -> (IrFunc, int) {
+    n = f.ops.len;
+    if f.cryptosafe || n == 0 {
+        return (f, 0);
+    };
+    b01 = cff_compute_bool01(f, taint);
+    st = loop i {
+        initial .ops = f.ops;
+        initial .a0 = f.a0;
+        initial .a1 = f.a1;
+        initial .a2 = f.a2;
+        initial .imm = f.imm;
+        initial .dd = fill_ints(n, 0);
+        initial .al = fill_ints(n, -1);
+        initial .cnt = 0;
+        while i < n;
+        if gi(taint, i, 0) == 0 {
+            (op, im) = (gi(ops, i, -1), gi(imm, i, 0));
+            (u0, u1, u2) = (gi(a0, i, -1), gi(a1, i, -1), gi(a2, i, -1));
+            r0 = if u0 >= 0 && gi(al, u0, -1) >= 0 then ir_resolve_chain(al, u0, n + 1) else u0;
+            r1 = if u1 >= 0 && gi(al, u1, -1) >= 0 then ir_resolve_chain(al, u1, n + 1) else u1;
+            if (op == IR[#cmp] || op == IR[#and] || op == IR[#or]) && im == 0 && r0 >= 0 && r1 >= 0 {
+                (fk, fv) = if op == IR[#cmp] then fold_cmp_rule(
+                    u2,
+                    ops,
+                    imm,
+                    taint,
+                    b01,
+                    r0,
+                    r1,
+                ) else fold_bit_rule(op, ops, imm, taint, b01, r0, r1);
+                if fk == 1 {
+                    (ops', a0', a1', a2', imm') = set_const_op(ops, a0, a1, a2, imm, i, fv);
+                    cnt' = cnt + 1;
+                } else if fk == 2 {
+                    (dd', al', cnt') = (si(dd, i, 1), si(al, i, fv), cnt + 1);
+                };
+            } else if op == IR[#br_if] && r0 >= 0 && gi(taint, r0, 0) == 0 {
+                if u1 == u2 || gi(ops, r0, -1) == IR[#const_i64] {
+                    tgt = if u1 == u2 || gi(imm, r0, 0) != 0 then u1 else u2;
+                    (ops', a0', a1', a2', cnt') = (
+                        si(ops, i, IR[#jmp]),
+                        si(a0, i, tgt),
+                        si(a1, i, 0),
+                        si(a2, i, 0),
+                        cnt + 1,
+                    );
+                };
+            };
+        };
+    };
+    if st.cnt == 0 { (f, 0) } else {
+        f1 = f with { ops = st.ops, a0 = st.a0, a1 = st.a1, a2 = st.a2, imm = st.imm };
+        cand = ir_compact(f1, st.dd, st.al);
+        if ir_validate(cand) is [int] then (cand, st.cnt) else (f, 0)
+    }
+}
+
+local map_side_v(
+    dom: DomTree,
+    pl: JoinPlan,
+    vm: [int],
+    tb_bps: [int],
+    fb_bps: [int],
+    blk: int,
+    v: int,
+) -> int {
+    off = v - pl.bs;
+    if off >= 0 && off < pl.bl - 1 {
+        if pl.th_t > 0 && pl.need_t.len > 0 && ir_dom_dominates(dom, pl.tb, blk) {
+            ti = gi(tb_bps, off, -1);
+            if ti >= 0 {
+                return ti;
+            };
+        };
+        if pl.th_f > 0 && pl.need_f.len > 0 && ir_dom_dominates(dom, pl.fb, blk) {
+            fi = gi(fb_bps, off, -1);
+            if fi >= 0 {
+                return fi;
+            };
+        };
+    };
+    gi(vm, v, v)
+}
+
+local emit_side_bps(f: IrFunc, b0: IrBuilder, pl: JoinPlan, need: [int], bp0: [int]) -> (IrBuilder, [int]) {
+    r = loop m {
+        initial .cb = b0;
+        initial .bp = bp0;
+        while m < need.len;
+        off = gi(need, m, 0);
+        (cb', nv) = irb_emit(cb, IR[#block_param], gi(f.types, pl.bs + off, TY[#i64]), 0, 0, 0, 0, 0);
+        bp' = si(bp, off, nv);
+    };
+    (r.cb, r.bp)
+}
+
+local emit_tramp(ib: IrBuilder, en: bool, tgt: int) -> (IrBuilder, int) = if en {
+    (ba, _) = irb_open_block(ib);
+    (bb, ji) = irb_emit(ba, IR[#jmp], TY[#i64], tgt, 0, 0, 0, 0);
+    (irb_close_block(bb), ji)
+} else { (ib, -1) };
+
+local struct JoinEmitSt {
+    ib: IrBuilder,
+    vm: [int],
+    tb_bps: [int],
+    fb_bps: [int],
+    oj_ji: [int],
+    oj_oi: [int],
+    oj_bk: [int],
+    tj_ji: [int],
+    tj_side: [int],
+    tj_ps: [int],
+    tj_srcs: [int],
+}
+
+local emit_threaded_srcs(
+    f: IrFunc,
+    pl: JoinPlan,
+    cb: IrBuilder,
+    vc: [int],
+    tsr: [int],
+    idx: int,
+    pi: int,
+    nd: [int],
+) -> (IrBuilder, [int]) {
+    body_n = pl.bl - 1;
+    sr = loop q {
+        initial .bb = cb;
+        initial .ss = tsr;
+        while q < nd.len;
+        off = gi(nd, q, 0);
+        if off < pl.k {
+            sv = cff_phi_src_for(f, idx, pl.bs + off);
+            ss' = ss.push(gi(vc, sv, sv));
+        } else {
+            kv = gi(pl.pred_num, pi * body_n + off, 0);
+            (bb', cv) = irb_emit(bb, IR[#const_i64], TY[#i64], 0, 0, 0, kv, 0);
+            ss' = ss.push(cv);
+        };
+    };
+    (sr.bb, sr.ss)
+}
+
+local prep_join_block(
+    f: IrFunc,
+    dom: DomTree,
+    pl: JoinPlan,
+    add_tb: bool,
+    add_fb: bool,
+    b: int,
+    st: JoinEmitSt,
+) -> (IrBuilder, [int], [int], [int]) {
+    body_n = pl.bl - 1;
+    (b0, _) = if b == 0 then (st.ib, 0) else irb_open_block(st.ib);
+    (b1, tb_bps, fb_bps) = if b == pl.tb && add_tb {
+        (cb, nb_t) = emit_side_bps(f, b0, pl, pl.need_t, st.tb_bps);
+        (cb, nb_t, st.fb_bps)
+    } else if b == pl.fb && add_fb {
+        (cb, nb_f) = emit_side_bps(f, b0, pl, pl.need_f, st.fb_bps);
+        (cb, st.tb_bps, nb_f)
+    } else { (b0, st.tb_bps, st.fb_bps) };
+    in_side = add_tb && ir_dom_dominates(dom, pl.tb, b) || add_fb && ir_dom_dominates(dom, pl.fb, b);
+    v_cur = if in_side {
+        loop off {
+            initial .vv = st.vm;
+            while off < body_n;
+            vv' = si(vv, pl.bs + off, map_side_v(dom, pl, st.vm, tb_bps, fb_bps, b, pl.bs + off));
+        }.vv
+    } else { st.vm };
+    (b1, tb_bps, fb_bps, v_cur)
+}
+
+local emit_join_block(
+    f: IrFunc,
+    dom: DomTree,
+    pl: JoinPlan,
+    bm: [int],
+    p_idx: [int],
+    flags: (bool, bool, bool, bool),
+    tr_blks: (int, int),
+    b: int,
+    st: JoinEmitSt,
+) -> JoinEmitSt {
+    (add_tb, add_fb, tr_t, tr_f) = flags;
+    (b_tr_t, b_tr_f) = tr_blks;
+    (b1, tb_bps, fb_bps, v_cur) = prep_join_block(f, dom, pl, add_tb, add_fb, b, st);
+    (bs0, bl0, pi) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), gi(p_idx, b, -1));
+    pdir = if pi >= 0 then gi(pl.pred_dir, pi, -1) else -1;
+    sb = loop m {
+        initial .cb = b1;
+        initial .vv = st.vm;
+        initial .vc = v_cur;
+        initial .ji = st.oj_ji;
+        initial .oi = st.oj_oi;
+        initial .bk = st.oj_bk;
+        initial .tji = st.tj_ji;
+        initial .tsd = st.tj_side;
+        initial .tps = st.tj_ps;
+        initial .tsr = st.tj_srcs;
+        while m < bl0;
+        (idx, op) = (bs0 + m, gi(f.ops, bs0 + m, -1));
+        if b == pl.j && m == bl0 - 1 {
+            nt = if tr_t then b_tr_t else gi(bm, pl.tb, 0);
+            nf = if tr_f then b_tr_f else gi(bm, pl.fb, 0);
+            (cb', nv) = irb_emit(cb, IR[#br_if], TY[#i64], gi(vc, gi(f.a0, idx, 0), 0), nt, nf, 0, 0);
+            (vv', vc') = (si(vv, idx, nv), si(vc, idx, nv));
+        } else if pdir >= 0 && m == bl0 - 1 {
+            (nd, tgt, ps0) = (
+                if pdir == 1 then pl.need_t else pl.need_f,
+                if pdir == 1 then pl.tb else pl.fb,
+                tsr.len,
+            );
+            (bb1, ss1) = emit_threaded_srcs(f, pl, cb, vc, tsr, idx, pi, nd);
+            (cb', nv) = irb_emit(bb1, IR[#jmp], TY[#i64], gi(bm, tgt, 0), 0, 0, 0, 0);
+            (vv', vc') = (si(vv, idx, nv), si(vc, idx, nv));
+            (tji', tsd', tps', tsr') = (tji.push(nv), tsd.push(pdir), tps.push(ps0), ss1);
+        } else if op == IR[#jmp] {
+            (cb', nv) = irb_emit(cb, IR[#jmp], TY[#i64], gi(bm, gi(f.a0, idx, 0), 0), 0, 0, 0, 0);
+            (vv', vc', ji', oi', bk') = (
+                si(vv, idx, nv),
+                si(vc, idx, nv),
+                ji.push(nv),
+                oi.push(idx),
+                bk.push(b),
+            );
+        } else if op == IR[#br_if] {
+            (nt, nf) = (gi(bm, gi(f.a1, idx, 0), 0), gi(bm, gi(f.a2, idx, 0), 0));
+            (cb', nv) = irb_emit(cb, IR[#br_if], TY[#i64], gi(vc, gi(f.a0, idx, 0), 0), nt, nf, 0, 0);
+            (vv', vc') = (si(vv, idx, nv), si(vc, idx, nv));
+        } else {
+            (cb', nvc) = irb_copy_inst(cb, vc, f, idx, gi(f.imm, idx, 0));
+            (vv', vc') = (si(vv, idx, gi(nvc, idx, 0)), nvc);
+        };
+    };
+    JoinEmitSt(
+        ib: irb_close_block(sb.cb),
+        vm: sb.vv,
+        tb_bps:,
+        fb_bps:,
+        oj_ji: sb.ji,
+        oj_oi: sb.oi,
+        oj_bk: sb.bk,
+        tj_ji: sb.tji,
+        tj_side: sb.tsd,
+        tj_ps: sb.tps,
+        tj_srcs: sb.tsr,
+    )
+}
+
+local patch_join_phis(
+    f: IrFunc,
+    dom: DomTree,
+    pl: JoinPlan,
+    bm: [int],
+    em_st: JoinEmitSt,
+    tr_t: bool,
+    tr_f: bool,
+) -> (IrFunc, bool) {
+    (b_tr1, j_trt) = emit_tramp(em_st.ib, tr_t, gi(bm, pl.tb, 0));
+    (b_tr2, j_trf) = emit_tramp(b_tr1, tr_f, gi(bm, pl.fb, 0));
+    b_p1 = loop q {
+        initial .b = b_tr2;
+        while q < em_st.oj_ji.len;
+        (ji, oi, bk) = (gi(em_st.oj_ji, q, 0), gi(em_st.oj_oi, q, 0), gi(em_st.oj_bk, q, 0));
+        (ps, pn, tgt) = (gi(f.a1, oi, 0), gi(f.a2, oi, 0), gi(bm, gi(f.a0, oi, 0), 0));
+        ds = for m in 0..<pn { gi(em_st.vm, gi(f.phi_dsts, ps + m, 0), 0) };
+        ss = for m in 0..<pn {
+            map_side_v(dom, pl, em_st.vm, em_st.tb_bps, em_st.fb_bps, bk, gi(f.phi_srcs, ps + m, 0))
+        };
+        b' = irb_patch_jmp_phi(b, ji, tgt, ds, ss);
+    }.b;
+    tb_ds = for m in 0..<pl.need_t.len { gi(em_st.tb_bps, gi(pl.need_t, m, 0), 0) };
+    fb_ds = for m in 0..<pl.need_f.len { gi(em_st.fb_bps, gi(pl.need_f, m, 0), 0) };
+    b_p2 = loop q {
+        initial .b = b_p1;
+        while q < em_st.tj_ji.len;
+        (ji, sd, ps0) = (gi(em_st.tj_ji, q, 0), gi(em_st.tj_side, q, 0), gi(em_st.tj_ps, q, 0));
+        (tgt, ds) = if sd == 1 then (gi(bm, pl.tb, 0), tb_ds) else (gi(bm, pl.fb, 0), fb_ds);
+        ss = for m in 0..<ds.len { gi(em_st.tj_srcs, ps0 + m, 0) };
+        b' = irb_patch_jmp_phi(b, ji, tgt, ds, ss);
+    }.b;
+    b_p3 = if tr_t {
+        ss = for m in 0..<pl.need_t.len { gi(em_st.vm, pl.bs + gi(pl.need_t, m, 0), 0) };
+        irb_patch_jmp_phi(b_p2, j_trt, gi(bm, pl.tb, 0), tb_ds, ss)
+    } else { b_p2 };
+    b_p4 = if tr_f {
+        ss = for m in 0..<pl.need_f.len { gi(em_st.vm, pl.bs + gi(pl.need_f, m, 0), 0) };
+        irb_patch_jmp_phi(b_p3, j_trf, gi(bm, pl.fb, 0), fb_ds, ss)
+    } else { b_p3 };
+    cand = irb_finish(b_p4);
+    if ir_validate(cand) is [int] then (cand, true) else (f, false)
+}
+
+local apply_join_plan(f: IrFunc, dom: DomTree, pl: JoinPlan) -> (IrFunc, bool) {
+    (n, nb, body_n) = (f.ops.len, f.num_blocks, pl.bl - 1);
+    (drop_j, add_tb, add_fb) = (
+        pl.stay == 0,
+        pl.th_t > 0 && pl.need_t.len > 0,
+        pl.th_f > 0 && pl.need_f.len > 0,
+    );
+    (tr_t, tr_f) = (pl.stay > 0 && add_tb, pl.stay > 0 && add_fb);
+    bm = loop b {
+        initial .m = fill_ints(nb, -1);
+        initial .c = 0;
+        while b < nb;
+        if !(b == pl.j && drop_j) {
+            (m', c') = (si(m, b, c), c + 1);
+        };
+    };
+    tr_blks = (if tr_t then bm.c else -1, if tr_f then bm.c + (if tr_t then 1 else 0) else -1);
+    p_idx = loop p {
+        initial .m = fill_ints(nb, -1);
+        while p < pl.pred_blks.len;
+        m' = si(m, gi(pl.pred_blks, p, 0), p);
+    }.m;
+    st0 = JoinEmitSt(
+        ib: irb_new(f.cryptosafe) with { host_features = f.host_features },
+        vm: fill_ints(n, -1),
+        tb_bps: fill_ints(body_n, -1),
+        fb_bps: fill_ints(body_n, -1),
+        oj_ji: [],
+        oj_oi: [],
+        oj_bk: [],
+        tj_ji: [],
+        tj_side: [],
+        tj_ps: [],
+        tj_srcs: [],
+    );
+    em_st = loop b {
+        initial .st = st0;
+        while b < nb;
+        if !(b == pl.j && drop_j) {
+            st' = emit_join_block(f, dom, pl, bm.m, p_idx, (add_tb, add_fb, tr_t, tr_f), tr_blks, b, st);
+        };
+    }.st;
+    patch_join_phis(f, dom, pl, bm.m, em_st, tr_t, tr_f)
+}
+
+/// Threads multi-`block_param` constant-flag join diamonds (`(hf, hl, hd)` / `(tag, val)`) fail-closed.
+thread_const_flag_joins(f0: IrFunc) -> (IrFunc, int) {
+    if f0.cryptosafe || f0.num_blocks < 3 || f0.phi_dsts.len == 0 {
+        return (f0, 0);
+    };
+    res = loop rd {
+        initial .cur = f0;
+        initial .cnt = 0;
+        initial .go = true;
+        while rd < CFF_MAX_ROUNDS && go;
+        step = match ir_build_block_map(cur) {
+            #invalidIr -> (cur, false),
+            vb -> match ir_build_dom_tree(cur) {
+                #invalidIr -> (cur, false),
+                dom -> {
+                    taint = ir_propagate_secret(cur);
+                    (pc, pb, pj) = cff_collect_preds(cur);
+                    b01 = cff_compute_bool01(cur, taint);
+                    r = loop j {
+                        initial .nf = cur;
+                        initial .hit = false;
+                        while j < cur.num_blocks && !hit;
+                        pbs = pb[j] else #outOfBounds -> @sentinel [];
+                        pjs = pj[j] else #outOfBounds -> @sentinel [];
+                        match cff_analyze_join_blk(cur, taint, b01, dom, vb, pc, pbs, pjs, j) {
+                            #none -> {},
+                            pl -> {
+                                (cand, ok) = apply_join_plan(cur, dom, pl);
+                                if ok {
+                                    (nf', hit') = (cand, true);
+                                };
+                            },
+                        };
+                    };
+                    (r.nf, r.hit)
+                },
+            },
+        };
+        (nf, hit) = step;
+        (cur', cnt', go') = (nf, cnt + (if hit then 1 else 0), hit);
+    };
+    (res.cur, res.cnt)
+}

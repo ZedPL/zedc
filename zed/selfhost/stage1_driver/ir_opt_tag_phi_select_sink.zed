@@ -1,0 +1,366 @@
+//! Shared Tag-PHI helpers and `tag_phi -> cmp -> select` predecessor sinking (`PortCaps = []`) for
+//! `stage1_driver.ir_opt_tag_phi_thread`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_dom_dominates};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_cfg_devirt_ext.{ext_swap_cc};
+import stage1_driver.ir_opt_mem_licm_helpers.{licm_empty_ir};
+import stage1_driver.ir_opt_sccp_eval.{sccp_eval_cmp16};
+
+local LIM = { #max_dyn_preds -> 4 };
+
+local op(f: IrFunc, i: int) -> int = gi(f.ops, i, -1);
+
+local a0(f: IrFunc, i: int) -> int = gi(f.a0, i, -1);
+
+local a1(f: IrFunc, i: int) -> int = gi(f.a1, i, -1);
+
+local a2(f: IrFunc, i: int) -> int = gi(f.a2, i, -1);
+
+local im(f: IrFunc, i: int) -> int = gi(f.imm, i, 0);
+
+local bs(f: IrFunc, b: int) -> int = gi(f.block_start, b, 0);
+
+local bl(f: IrFunc, b: int) -> int = gi(f.block_len, b, 0);
+
+local bti(f: IrFunc, b: int) -> int = bs(f, b) + bl(f, b) - 1;
+
+local is_c64(f: IrFunc, v: int, k: int) -> bool = v >= 0 && op(f, v) == IR[#const_i64] && im(f, v) == k;
+
+/// Returns `(true, k)` when [v] is a statically constant tag (`IR_CONST_I64` or `x & 0`).
+tp_const_tag_val(f: IrFunc, v: int) -> (bool, int) = if v < 0 { (false, 0) } else if op(f, v)
+    == IR[#const_i64] { (true, im(f, v)) } else if op(f, v) == IR[#and]
+    && im(f, v) == 0
+    && (is_c64(f, a0(f, v), 0) || is_c64(f, a1(f, v), 0)) { (true, 0) } else { (false, 0) };
+
+/// Counts leading `IR_BLOCK_PARAM` instructions in block [b].
+tp_bp_count(f: IrFunc, b: int) -> int {
+    (st, ln) = (bs(f, b), bl(f, b));
+    loop k {
+        initial .c = 0;
+        while k < ln && op(f, st + k) == IR[#block_param];
+        c' = c + 1;
+    }.c
+}
+
+/// Looks up the `phi_srcs` entry for block param [dst] on `IR_JMP` instruction [ti], or `-1`.
+tp_find_phi_src(f: IrFunc, ti: int, dst: int) -> int {
+    (pst, pn) = (a1(f, ti), a2(f, ti));
+    loop k {
+        initial .r = -1;
+        while k < pn && r < 0;
+        r' = if gi(f.phi_dsts, pst + k, -1) == dst then gi(f.phi_srcs, pst + k, -1) else r;
+    }.r
+}
+
+/// Recognizes pure non-secret `IR_CMP(block_param, const_i64, cc)` inside `[jst, bp_end)`.
+tp_extract_tag_cmp(f: IrFunc, jst: int, bp_end: int, cv: int, taint: [int]) -> (bool, int, int, int) {
+    if cv < 0 || op(f, cv) != IR[#cmp] || im(f, cv) != 0 || gi(taint, cv, 0) != 0 {
+        return (false, -1, -1, -1);
+    };
+    (u0, u1, cc) = (a0(f, cv), a1(f, cv), a2(f, cv));
+    u0_bp = u0 >= jst && u0 < bp_end && gi(f.types, u0, -1) == TY[#i64] && gi(taint, u0, 0) == 0;
+    u1_bp = u1 >= jst && u1 < bp_end && gi(f.types, u1, -1) == TY[#i64] && gi(taint, u1, 0) == 0;
+    if u0_bp && u1 >= 0 && op(f, u1) == IR[#const_i64] { (true, u0, u1, cc) } else if u1_bp
+        && u0 >= 0
+        && op(f, u0) == IR[#const_i64] {
+        scc = ext_swap_cc(cc);
+        if scc >= 0 then (true, u1, u0, scc) else (false, -1, -1, -1)
+    } else { (false, -1, -1, -1) }
+}
+
+/// Collects all non-self `IR_JMP` predecessors targeting block [tgt].
+tp_collect_jmp_preds(f: IrFunc, tgt: int) -> [int] = loop b {
+    initial .ps: [int] = [];
+    while b < f.num_blocks;
+    if b != tgt && bl(f, b) > 0 {
+        t = bti(f, b);
+        if op(f, t) == IR[#jmp] && a0(f, t) == tgt {
+            ps' = ps.push(b);
+        };
+    };
+}.ps;
+
+/// Appends one raw instruction to [acc], returning `(updated_ir, new_vreg)`.
+tp_push_inst(acc: IrFunc, o: int, ty: int, u0: int, u1: int, u2: int, w: int, sc: int) -> (IrFunc, int) = (
+    acc with {
+        ops = acc.ops.push(o),
+        types = acc.types.push(ty),
+        a0 = acc.a0.push(u0),
+        a1 = acc.a1.push(u1),
+        a2 = acc.a2.push(u2),
+        imm = acc.imm.push(w),
+        secret = acc.secret.push(sc),
+    },
+    acc.ops.len,
+);
+
+/// Appends instruction [i] from [f] into [acc] with operands remapped via [vm].
+tp_emit_mapped_inst(f: IrFunc, acc: IrFunc, i: int, vm: [int]) -> IrFunc {
+    (o, ty, u0, u1, u2) = (op(f, i), gi(f.types, i, 0), a0(f, i), a1(f, i), a2(f, i));
+    (w, sc) = (im(f, i), gi(f.secret, i, 0));
+    m0 = if ir_uses_a0(o) then gi(vm, u0, u0) else u0;
+    m1 = if ir_uses_a1(o) then gi(vm, u1, u1) else u1;
+    m2 = if ir_uses_a2(o) then gi(vm, u2, u2) else u2;
+    if o == IR[#jmp] {
+        pst = acc.phi_dsts.len;
+        pq = loop k {
+            initial .pd = acc.phi_dsts;
+            initial .ps = acc.phi_srcs;
+            while k < u2;
+            (dv, sv) = (gi(f.phi_dsts, u1 + k, 0), gi(f.phi_srcs, u1 + k, 0));
+            (pd', ps') = (pd.push(gi(vm, dv, dv)), ps.push(gi(vm, sv, sv)));
+        };
+        tp_push_inst(acc with { phi_dsts = pq.pd, phi_srcs = pq.ps }, o, ty, m0, pst, u2, w, sc)[0]
+    } else if ir_uses_call_args(o) {
+        cst = acc.call_args.len;
+        ca = loop k {
+            initial .c = acc.call_args;
+            while k < u2;
+            av = gi(f.call_args, u1 + k, 0);
+            c' = c.push(gi(vm, av, av));
+        }.c;
+        tp_push_inst(acc with { call_args = ca }, o, ty, m0, cst, u2, w, sc)[0]
+    } else { tp_push_inst(acc, o, ty, m0, m1, m2, w, sc)[0] }
+}
+
+/// Closes a newly built basic block starting at [ns] in [acc].
+tp_close_blk(acc: IrFunc, ns: int) -> IrFunc = acc with {
+    num_blocks = acc.num_blocks + 1,
+    block_start = acc.block_start.push(ns),
+    block_len = acc.block_len.push(acc.ops.len - ns),
+};
+
+local struct SinkSite { p_tag: int, cmp_i: int, sel_i: int, k_v: int, eff_cc: int, tv: int, fv: int }
+
+local val_pred_ok(
+    f: IrFunc,
+    dom: DomTree,
+    vb: [int],
+    mb: int,
+    jst: int,
+    bp_end: int,
+    p_tag: int,
+    v: int,
+) -> bool {
+    if v < 0 || v >= f.ops.len { false } else if v >= jst && v < bp_end { v != p_tag } else {
+        b = gi(vb, v, -1);
+        if b == mb { op(f, v) == IR[#const_i64] || op(f, v) == IR[#const_f64] } else {
+            b >= 0 && ir_dom_dominates(dom, b, mb)
+        }
+    }
+}
+
+local pred_extra_ops(f: IrFunc, vb: [int], mb: int, p: int, st: SinkSite) -> int {
+    (is_k, kv) = tp_const_tag_val(f, tp_find_phi_src(f, bti(f, p), st.p_tag));
+    if is_k {
+        ch = if sccp_eval_cmp16(st.eff_cc, kv, im(f, st.k_v)) == 1 then st.tv else st.fv;
+        if gi(vb, ch, -1) == mb && op(f, ch) != IR[#block_param] then 1 else 0
+    } else {
+        ek = if gi(vb, st.k_v, -1) == mb then 1 else 0;
+        et = if gi(vb, st.tv, -1) == mb && op(f, st.tv) != IR[#block_param] then 1 else 0;
+        ef = if gi(vb, st.fv, -1) == mb && op(f, st.fv) != IR[#block_param] then 1 else 0;
+        ek + et + ef + 2
+    }
+}
+
+local emit_pred_val(f: IrFunc, acc: IrFunc, vb: [int], vm: [int], mb: int, pti: int, v: int) -> (
+    IrFunc,
+    int,
+) = if gi(vb, v, -1) == mb {
+    if op(f, v) == IR[#block_param] {
+        sv = tp_find_phi_src(f, pti, v);
+        (acc, gi(vm, sv, sv))
+    } else { tp_push_inst(acc, op(f, v), gi(f.types, v, 0), 0, 0, 0, im(f, v), 0) }
+} else { (acc, gi(vm, v, v)) };
+
+local plan_sink_vm(f: IrFunc, vb: [int], mb: int, is_jp: [int], st: SinkSite) -> ([int], int) {
+    (n, nb, bpc) = (f.ops.len, f.num_blocks, tp_bp_count(f, mb));
+    p1 = loop b {
+        initial .vm = fill_ints(n, -1);
+        initial .cur = 0;
+        initial .nbp = -1;
+        while b < nb;
+        (bst, bln) = (bs(f, b), bl(f, b));
+        if b == mb {
+            bp_r = loop j {
+                initial .v = vm;
+                initial .c = cur;
+                while j < bpc;
+                idx = bst + j;
+                (v', c') = if idx == st.p_tag then (v, c) else (si(v, idx, c), c + 1);
+            };
+            (nbp_i, c_ab) = (bp_r.c, bp_r.c + 1);
+            bd_r = loop j {
+                initial .v = bp_r.v;
+                initial .c = c_ab;
+                while bpc + j < bln;
+                idx = bst + bpc + j;
+                (v', c') = if idx == st.cmp_i { (v, c) } else if idx == st.sel_i {
+                    (si(v, idx, nbp_i), c)
+                } else { (si(v, idx, c), c + 1) };
+            };
+            (vm', cur', nbp') = (bd_r.v, bd_r.c, nbp_i);
+        } else {
+            ex = if gi(is_jp, b, 0) != 0 then pred_extra_ops(f, vb, mb, b, st) else 0;
+            br = loop j {
+                initial .v = vm;
+                initial .c = cur;
+                while j < bln;
+                idx = bst + j;
+                c_at = if j + 1 == bln then c + ex else c;
+                (v', c') = (si(v, idx, c_at), c_at + 1);
+            };
+            (vm', cur') = (br.v, br.c);
+        };
+    };
+    (p1.vm, p1.nbp)
+}
+
+local emit_sink_pred_blk(
+    f: IrFunc,
+    acc0: IrFunc,
+    vb: [int],
+    vm: [int],
+    mb: int,
+    b: int,
+    new_bp: int,
+    st: SinkSite,
+) -> IrFunc {
+    (bst, bln, sel_ty) = (bs(f, b), bl(f, b), gi(f.types, st.sel_i, TY[#i64]));
+    acc1 = loop j {
+        initial .a = acc0;
+        while j + 1 < bln;
+        a' = tp_emit_mapped_inst(f, a, bst + j, vm);
+    }.a;
+    pti = bst + bln - 1;
+    s_tag = tp_find_phi_src(f, pti, st.p_tag);
+    (is_k, kv) = tp_const_tag_val(f, s_tag);
+    (acc2, v_p) = if is_k {
+        ch = if sccp_eval_cmp16(st.eff_cc, kv, im(f, st.k_v)) == 1 then st.tv else st.fv;
+        emit_pred_val(f, acc1, vb, vm, mb, pti, ch)
+    } else {
+        (ak, kp) = emit_pred_val(f, acc1, vb, vm, mb, pti, st.k_v);
+        (at, tp) = emit_pred_val(f, ak, vb, vm, mb, pti, st.tv);
+        (af, fp) = emit_pred_val(f, at, vb, vm, mb, pti, st.fv);
+        (ac, cp) = tp_push_inst(af, IR[#cmp], TY[#i64], gi(vm, s_tag, s_tag), kp, st.eff_cc, 0, 0);
+        tp_push_inst(ac, IR[#select], sel_ty, cp, tp, fp, 0, 0)
+    };
+    (pst, pn, npst) = (a1(f, pti), a2(f, pti), acc2.phi_dsts.len);
+    pq = loop k {
+        initial .pd = acc2.phi_dsts;
+        initial .ps = acc2.phi_srcs;
+        while k < pn;
+        (dv, sv) = (gi(f.phi_dsts, pst + k, 0), gi(f.phi_srcs, pst + k, 0));
+        if dv != st.p_tag {
+            (pd', ps') = (pd.push(gi(vm, dv, dv)), ps.push(gi(vm, sv, sv)));
+        };
+    };
+    acc3 = acc2 with { phi_dsts = pq.pd.push(new_bp), phi_srcs = pq.ps.push(v_p) };
+    tp_push_inst(acc3, IR[#jmp], TY[#i64], mb, npst, pn, 0, gi(f.secret, pti, 0))[0]
+}
+
+local build_sunk_select(f: IrFunc, vb: [int], mb: int, jps: [int], st: SinkSite) -> (IrFunc, bool) {
+    (nb, bpc, sel_ty) = (f.num_blocks, tp_bp_count(f, mb), gi(f.types, st.sel_i, TY[#i64]));
+    is_jp = loop k {
+        initial .m = fill_ints(nb, 0);
+        while k < jps.len;
+        m' = si(m, gi(jps, k, 0), 1);
+    }.m;
+    (vm, new_bp) = plan_sink_vm(f, vb, mb, is_jp, st);
+    cand = loop b {
+        initial .acc = licm_empty_ir(f);
+        while b < nb;
+        (bst, bln, ns) = (bs(f, b), bl(f, b), acc.ops.len);
+        a_out = if b == mb {
+            acc1 = loop j {
+                initial .a = acc;
+                while j < bpc;
+                idx = bst + j;
+                a' = if idx == st.p_tag then a else tp_emit_mapped_inst(f, a, idx, vm);
+            }.a;
+            acc2 = tp_push_inst(acc1, IR[#block_param], sel_ty, 0, 0, 0, 0, 0)[0];
+            loop j {
+                initial .a = acc2;
+                while bpc + j < bln;
+                idx = bst + bpc + j;
+                a' = if idx == st.cmp_i || idx == st.sel_i then a else tp_emit_mapped_inst(f, a, idx, vm);
+            }.a
+        } else if gi(is_jp, b, 0) != 0 { emit_sink_pred_blk(f, acc, vb, vm, mb, b, new_bp, st) } else {
+            loop j {
+                initial .a = acc;
+                while j < bln;
+                a' = tp_emit_mapped_inst(f, a, bst + j, vm);
+            }.a
+        };
+        acc' = tp_close_blk(a_out, ns);
+    }.acc;
+    if ir_validate(cand) is [int] then (cand, true) else (f, false)
+}
+
+/// Attempts to sink one single-use `tag_phi -> cmp -> select` in merge block [mb] into dynamic-tag
+/// predecessors while folding constant-tag predecessors directly (fail-closed via `ir_validate`).
+tp_try_sink_select_at(f: IrFunc, dom: DomTree, vb: [int], pc: [int], taint: [int], uses: [int], mb: int) -> (
+    IrFunc,
+    bool,
+) {
+    (mst, mln, bpc) = (bs(f, mb), bl(f, mb), tp_bp_count(f, mb));
+    if mb <= 0 || bpc <= 0 || mln < bpc + 2 {
+        return (f, false);
+    };
+    jps = tp_collect_jmp_preds(f, mb);
+    no_back = jps.len >= 2
+        && jps.len == gi(pc, mb, 0)
+        && loop k {
+            initial .ok = true;
+            while k < jps.len && ok;
+            ok' = !ir_dom_dominates(dom, mb, gi(jps, k, -1));
+        }.ok;
+    if !no_back {
+        return (f, false);
+    };
+    bp_end = mst + bpc;
+    loop j {
+        initial .res = (f, false);
+        initial .done = false;
+        while bpc + j < mln && !done;
+        sel_i = mst + bpc + j;
+        if op(f, sel_i) == IR[#select] && im(f, sel_i) == 0 && gi(taint, sel_i, 0) == 0 {
+            (cmp_i, tv, fv) = (a0(f, sel_i), a1(f, sel_i), a2(f, sel_i));
+            if cmp_i >= bp_end
+                && cmp_i < sel_i
+                && gi(uses, cmp_i, 0) == 1
+                && gi(taint, tv, 0) == 0
+                && gi(taint, fv, 0) == 0 {
+                (ok_c, p_tag, k_v, eff_cc) = tp_extract_tag_cmp(f, mst, bp_end, cmp_i, taint);
+                if ok_c
+                    && gi(uses, p_tag, 0) == 1
+                    && val_pred_ok(f, dom, vb, mb, mst, bp_end, p_tag, k_v)
+                    && val_pred_ok(f, dom, vb, mb, mst, bp_end, p_tag, tv)
+                    && val_pred_ok(f, dom, vb, mb, mst, bp_end, p_tag, fv) {
+                    cnt = loop k {
+                        initial .ck = 0;
+                        initial .cd = 0;
+                        while k < jps.len;
+                        if tp_const_tag_val(f, tp_find_phi_src(f, bti(f, gi(jps, k, 0)), p_tag))[0] {
+                            ck' = ck + 1;
+                        } else {
+                            cd' = cd + 1;
+                        };
+                    };
+                    if cnt.ck > 0 && cnt.cd <= LIM[#max_dyn_preds] {
+                        st = SinkSite(p_tag:, cmp_i:, sel_i:, k_v:, eff_cc:, tv:, fv:);
+                        (nf, ok_s) = build_sunk_select(f, vb, mb, jps, st);
+                        if ok_s {
+                            (res', done') = ((nf, true), true);
+                        };
+                    };
+                };
+            };
+        };
+    }.res
+}
