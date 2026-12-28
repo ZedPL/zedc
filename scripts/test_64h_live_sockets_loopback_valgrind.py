@@ -33,6 +33,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import os
+import re
 import resource
 import shutil
 import stat
@@ -50,6 +51,9 @@ if str(SCRIPT_DIR) not in sys.path:
 import stage_z20d_zero_c_shim_cutover_gate as z20d  # noqa: E402
 
 VALGRIND_BIN = Path("/usr/bin/valgrind")
+HEAP_USAGE_RE = re.compile(
+    r"total heap usage:\s*([\d,]+)\s+allocs,\s*([\d,]+)\s+frees,\s*([\d,]+)\s+bytes allocated"
+)
 
 EXPECTED_25_NET_SYMS: tuple[str, ...] = (
     "s1_net_tcp_listen",
@@ -619,6 +623,8 @@ def run_strict_and_valgrind(
     work_dir: Path,
     expected_stdout: str,
     extra_args: list[str] | None = None,
+    *,
+    require_heap_allocs: bool = False,
 ) -> None:
     argv = [str(exe), *(extra_args or [])]
     run_env = {"ZED_S1_VERIFY_LIVE_ZERO": "1", "ZED_RT_STRICT": "1"}
@@ -646,6 +652,7 @@ def run_strict_and_valgrind(
             "--tool=memcheck",
             "--leak-check=full",
             "--show-leak-kinds=all",
+            "--errors-for-leak-kinds=definite,indirect,possible",
             "--track-origins=yes",
             "--error-exitcode=99",
             *argv,
@@ -655,7 +662,7 @@ def run_strict_and_valgrind(
         preexec_fn=disable_core_dumps,
         capture_output=True,
         text=True,
-        timeout=60,
+        timeout=120,
     )
     if vg.returncode != 0 or vg.stdout != expected_stdout:
         raise AssertionError(
@@ -668,7 +675,28 @@ def run_strict_and_valgrind(
         "definitely lost: 0 bytes in 0 blocks" not in vg.stderr
     ):
         raise AssertionError(f"[{name}] Valgrind reported leaked blocks:\n{vg.stderr}")
-    print(f"  PASS {name}: native rc=0 (LIVE_ZERO=1 STRICT=1), valgrind rc=0 (0 errors, 0 leaks)", flush=True)
+    m_heap = HEAP_USAGE_RE.search(vg.stderr)
+    heap_info = ""
+    if m_heap:
+        allocs = int(m_heap.group(1).replace(",", ""))
+        frees = int(m_heap.group(2).replace(",", ""))
+        nbytes = int(m_heap.group(3).replace(",", ""))
+        if require_heap_allocs:
+            if allocs <= 0 or allocs != frees:
+                raise AssertionError(
+                    f"[{name}] --valgrind-slab expected balanced N>0 allocs, got {allocs} allocs / {frees} frees:\n{vg.stderr}"
+                )
+            if "All heap blocks were freed -- no leaks are possible" not in vg.stderr:
+                raise AssertionError(
+                    f"[{name}] --valgrind-slab expected all heap blocks freed:\n{vg.stderr}"
+                )
+        heap_info = f" [heap: {allocs} allocs, {frees} frees, {nbytes} bytes]"
+    elif require_heap_allocs:
+        raise AssertionError(f"[{name}] missing total heap usage line in Valgrind stderr:\n{vg.stderr}")
+    print(
+        f"  PASS {name}: native rc=0 (LIVE_ZERO=1 STRICT=1), valgrind rc=0 (0 errors, 0 leaks){heap_info}",
+        flush=True,
+    )
 
 
 def audit_stage1_net_abi_tables() -> None:
@@ -701,6 +729,13 @@ def main(argv: list[str] | None = None) -> int:
         default=None,
         help="Optional fresh prebuilt ELF64 .o for zed/selfhost/stage1_driver/main.zed (never built inline)",
     )
+    ap.add_argument(
+        "--valgrind-slab",
+        action="store_true",
+        help="Use opt-in --valgrind-slab Memcheck slab instrumentation and assert N>0 heap allocs",
+    )
+    ap.add_argument("--archive", type=Path, default=None, help="Optional prebuilt pure-RT archive (.a)")
+    ap.add_argument("--start-obj", type=Path, default=None, help="Optional prebuilt z20a_start.o")
     args = ap.parse_args(argv)
 
     if not VALGRIND_BIN.is_file() or not os.access(VALGRIND_BIN, os.X_OK):
@@ -708,26 +743,61 @@ def main(argv: list[str] | None = None) -> int:
 
     td = Path(tempfile.mkdtemp(prefix="zed_64h_live_sockets_"))
     try:
-        # 1. Build pure-RT archive with all 25 s1_net_* exports
-        prev_lz = os.environ.pop("ZED_S1_VERIFY_LIVE_ZERO", None)
-        try:
-            archive_a, start_o, defined, info = z20d.build_full_unified_archive(
-                REPO_ROOT, args.compiler, td / "rt", jobs=args.jobs, json_mode=True
+        # 1. Resolve or build pure-RT archive with all 25 s1_net_* exports
+        if args.archive is not None or args.start_obj is not None:
+            if args.archive is None or args.start_obj is None:
+                raise RuntimeError("--archive and --start-obj must be passed together")
+            archive_a = args.archive.resolve()
+            start_o = args.start_obj.resolve()
+            nm_def = subprocess.run(
+                ["nm", "-g", "--defined-only", str(archive_a)],
+                capture_output=True,
+                text=True,
+                check=True,
+            ).stdout
+            defined = {
+                parts[2]
+                for ln in nm_def.splitlines()
+                if len(parts := ln.split()) >= 3 and parts[1] in {"T", "D", "R", "B", "W"}
+            }
+            missing_25 = [s for s in EXPECTED_25_NET_SYMS if s not in defined]
+            if missing_25:
+                raise AssertionError(f"Archive missing s1_net_* exports: {missing_25}")
+            vg_slab_active = bool(args.valgrind_slab or "__rt_vg_client_req" in defined)
+            if args.valgrind_slab and "__rt_vg_client_req" not in defined:
+                raise AssertionError(f"--valgrind-slab requested, but {archive_a} lacks __rt_vg_client_req")
+            print(
+                f"[1/6] Using prebuilt pure-RT {archive_a.name} (25/25 s1_net_* exported, "
+                f"valgrind_slab={vg_slab_active}, {time.monotonic() - t_start:.1f}s)",
+                flush=True,
             )
-        finally:
-            if prev_lz is not None:
-                os.environ["ZED_S1_VERIFY_LIVE_ZERO"] = prev_lz
+        else:
+            prev_lz = os.environ.pop("ZED_S1_VERIFY_LIVE_ZERO", None)
+            try:
+                archive_a, start_o, defined, info = z20d.build_full_unified_archive(
+                    REPO_ROOT,
+                    args.compiler,
+                    td / "rt",
+                    jobs=args.jobs,
+                    json_mode=True,
+                    valgrind_slab=bool(args.valgrind_slab),
+                )
+            finally:
+                if prev_lz is not None:
+                    os.environ["ZED_S1_VERIFY_LIVE_ZERO"] = prev_lz
 
-        if info["duplicate_globals"] != 0 or info["unresolved_internal_undefs"] != 0:
-            raise AssertionError(f"Impure archive build: {info}")
-        missing_25 = [s for s in EXPECTED_25_NET_SYMS if s not in defined]
-        if missing_25:
-            raise AssertionError(f"Archive missing s1_net_* exports: {missing_25}")
-        print(
-            f"[1/6] Built pure-RT {archive_a.name} ({info['member_count']} members, 0 dup, "
-            f"0 undef, 25/25 s1_net_* exported, {time.monotonic() - t_start:.1f}s)",
-            flush=True,
-        )
+            if info["duplicate_globals"] != 0 or info["unresolved_internal_undefs"] != 0:
+                raise AssertionError(f"Impure archive build: {info}")
+            missing_25 = [s for s in EXPECTED_25_NET_SYMS if s not in defined]
+            if missing_25:
+                raise AssertionError(f"Archive missing s1_net_* exports: {missing_25}")
+            vg_slab_active = bool(info.get("valgrind_slab"))
+            print(
+                f"[1/6] Built pure-RT {archive_a.name} ({info['member_count']} members, 0 dup, "
+                f"0 undef, 25/25 s1_net_* exported, valgrind_slab={vg_slab_active}, "
+                f"{time.monotonic() - t_start:.1f}s)",
+                flush=True,
+            )
 
         # 2. Prepare sources & compile all fast test objects in parallel (NEVER emit stage1_driver/main.zed!)
         pre_src = td / "surface_pre_upgrade.zed"
@@ -915,12 +985,14 @@ def main(argv: list[str] | None = None) -> int:
             td,
             "ZED_64H_DIRECT_SOCKETS_OK\n",
             extra_args=[str(td / "direct_unix.sock")],
+            require_heap_allocs=vg_slab_active,
         )
         run_strict_and_valgrind(
             "GREEN-1b archive C-ABI 25/25 s1_net_* export probe",
             cabi_exe,
             td,
             "ZED_64H_CABI_25_OK\n",
+            require_heap_allocs=vg_slab_active,
         )
 
         # Optional GREEN-2 & GREEN-3 when caller passes a fresh prebuilt --stage1-obj
@@ -939,6 +1011,7 @@ def main(argv: list[str] | None = None) -> int:
                 td,
                 "ZED_64H_SURFACE_SOCKETS_OK\n",
                 extra_args=[str(td / "surface_unix.sock")],
+                require_heap_allocs=vg_slab_active,
             )
             for tag, hdr in (("empty_portcaps", "PortCaps = [];\n\n"), ("omitted_portcaps", "")):
                 d_src = td / f"cap_denied_{tag}.zed"
@@ -955,6 +1028,7 @@ def main(argv: list[str] | None = None) -> int:
                     d_exe,
                     td,
                     "ZED_64H_CAP_DENIED_OK\n",
+                    require_heap_allocs=vg_slab_active,
                 )
         print("[4/6] Live loopback TCP/UDP/Unix/poll/timeout/options suites GREEN under strict + Valgrind", flush=True)
 
@@ -966,6 +1040,7 @@ def main(argv: list[str] | None = None) -> int:
             mos_exe,
             td,
             "ZED_64H_MULTI_OS_OK\n",
+            require_heap_allocs=vg_slab_active,
         )
         print("[5/6] Multi-OS witness suite GREEN under strict + Valgrind", flush=True)
 
@@ -973,18 +1048,27 @@ def main(argv: list[str] | None = None) -> int:
         audit_stage1_net_abi_tables()
         perf_exe = td / "perf_fast_intern"
         link_pure_rt(start_o, archive_a, perf_obj, perf_exe, td)
-        rp = subprocess.run(
-            [str(perf_exe)],
-            cwd=str(td),
-            env={"ZED_S1_VERIFY_LIVE_ZERO": "1", "ZED_RT_STRICT": "1"},
-            preexec_fn=disable_core_dumps,
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if rp.returncode != 0:
-            raise AssertionError(f"GREEN-5 perf_fast_intern failed: rc={rp.returncode}\n{rp.stdout}\n{rp.stderr}")
-        print("  PASS GREEN-5 stage1_driver 25-sym ABI audit + perf_fast_intern: native pure-RT rc=0 (LIVE_ZERO=1 STRICT=1)", flush=True)
+        if vg_slab_active:
+            run_strict_and_valgrind(
+                "GREEN-5 stage1_driver 25-sym ABI audit + perf_fast_intern",
+                perf_exe,
+                td,
+                "",
+                require_heap_allocs=True,
+            )
+        else:
+            rp = subprocess.run(
+                [str(perf_exe)],
+                cwd=str(td),
+                env={"ZED_S1_VERIFY_LIVE_ZERO": "1", "ZED_RT_STRICT": "1"},
+                preexec_fn=disable_core_dumps,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            if rp.returncode != 0:
+                raise AssertionError(f"GREEN-5 perf_fast_intern failed: rc={rp.returncode}\n{rp.stdout}\n{rp.stderr}")
+            print("  PASS GREEN-5 stage1_driver 25-sym ABI audit + perf_fast_intern: native pure-RT rc=0 (LIVE_ZERO=1 STRICT=1)", flush=True)
         print("[6/6] stage1_driver ABI audit & fast-intern regression GREEN", flush=True)
 
         vgcores = list(REPO_ROOT.glob("vgcore.*")) + list(td.rglob("vgcore.*"))
