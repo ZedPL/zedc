@@ -1372,6 +1372,72 @@ def run_self_test(zedc_bin: Path | None = None) -> dict[str, Any]:
             and c5_allowed["ran"] is False,
         )
 
+    # 7. --zedc resolution & forwarding checks (offline mock compiler)
+    with tempfile.TemporaryDirectory(prefix="zed_evergreen_zedc_fwd_") as td_fwd:
+        fwd_root = Path(td_fwd)
+        (fwd_root / "README.md").write_text(
+            "# ZedPL\n\nWelcome to ZedPL (`zedpl`).\n\n"
+            "<pre><code>main() -&gt; <b>int</b> = 0;</code></pre>\n",
+            encoding="utf-8",
+        )
+        missing_bin, missing_err = resolve_zedc_binary(
+            fwd_root, str(fwd_root / "no_such_zedc")
+        )
+        check(
+            "zedc_fwd_red_missing_explicit_binary",
+            missing_bin is None and missing_err is not None,
+        )
+        non_exec = fwd_root / "non_exec_zedc"
+        non_exec.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(non_exec, 0o644)
+        ne_bin, ne_err = resolve_zedc_binary(fwd_root, str(non_exec))
+        check(
+            "zedc_fwd_red_non_executable_explicit_binary",
+            ne_bin is None and ne_err is not None,
+        )
+        log_file = fwd_root / "invocations.log"
+        mock_ok = fwd_root / "mock_zedc_ok.sh"
+        mock_ok.write_text(
+            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {str(log_file)!r}\nexit 0\n",
+            encoding="utf-8",
+        )
+        os.chmod(mock_ok, 0o755)
+        ok_bin, ok_err = resolve_zedc_binary(fwd_root, str(mock_ok))
+        check(
+            "zedc_fwd_green_resolve_explicit_binary",
+            ok_err is None and ok_bin == mock_ok.resolve(),
+        )
+        res_ok = audit_repo(fwd_root, zedc_bin=ok_bin)
+        c5_ok = res_ok["checks"]["5_complete_examples_zedc_check"]
+        logged_lines = (
+            log_file.read_text(encoding="utf-8").splitlines()
+            if log_file.is_file()
+            else []
+        )
+        check(
+            "zedc_fwd_green_runs_check_and_passes",
+            res_ok["ok"] is True
+            and c5_ok["status"] == "PASS"
+            and c5_ok["ran"] is True
+            and c5_ok["complete_examples_checked"] == 1
+            and len(logged_lines) == 1
+            and logged_lines[0].startswith("check "),
+        )
+        mock_fail = fwd_root / "mock_zedc_fail.sh"
+        mock_fail.write_text(
+            "#!/bin/sh\necho 'E_SYN_TEST: simulated failure' >&2\nexit 1\n",
+            encoding="utf-8",
+        )
+        os.chmod(mock_fail, 0o755)
+        res_fail = audit_repo(fwd_root, zedc_bin=mock_fail.resolve())
+        c5_fail = res_fail["checks"]["5_complete_examples_zedc_check"]
+        check(
+            "zedc_fwd_red_nonzero_compiler_exit_fails",
+            res_fail["ok"] is False
+            and c5_fail["status"] == "FAIL"
+            and c5_fail["violations"] == 1,
+        )
+
     failed = [name for name, ok, _ in cases if not ok]
     return {
         "ok": len(failed) == 0,
