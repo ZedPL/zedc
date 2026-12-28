@@ -17,8 +17,8 @@
     - `zed/backend/x64_full/ir_dom.zed`
         (`DomTree`, `ir_dom_dominates`, `cfg_edges_rpo_reducible`, `ir_build_dom_tree`)
     - `zed/backend/x64_full/ir_validate.zed`
-        (`dom_use_ok`, `ir_propagate_secret`, `ir_validate_typed`)
-        -- note: former helper ir_check_cryptosafe was refactored/removed
+        (`opnd_ok`, `ir_dom_fast`, `ir_propagate_secret`, `ir_validate_typed`)
+        -- note: former helpers ir_check_cryptosafe and dom_use_ok were refactored (dom_use_ok inlined into opnd_ok/ir_dom_fast)
     - `zed/backend/x64_full/rc_verify.zed`
         (`apply_pair_box`, `apply_rc_op`, `merge_succ`,
          `verify_perceus_ownership`; former helper check_exit_live was removed/refactored)
@@ -1083,10 +1083,10 @@ theorem rpo_reducible_cycle_has_dominated_backedge (g : CfgGraph) (dom : DomTree
   have hlt := path_strictly_increasing_end_gt g xs a a hpath hne hcyc (fun _ _ _ _ => trivial) hall_inc
   omega
 
-/-! ### SSA Def-Before-Use Dominance (`dom_use_ok`) -/
+/-! ### SSA Def-Before-Use Dominance (`opnd_ok` / `ir_dom_fast`) -/
 
 /-- Returns `true` iff SSA value `u` dominates and precedes its use at instruction `curI`.
-    Mirrors `dom_use_ok` in `zed/backend/x64_full/ir_validate.zed`. -/
+    Mirrors `opnd_ok` / `ir_dom_fast` (formerly `dom_use_ok`) in `zed/backend/x64_full/ir_validate.zed`. -/
 def domUseOk (dom : DomTree) (vblk : List Nat) (numBlocks : Nat) (u curI : Nat) : Bool :=
   let ub := listGetD vblk u numBlocks
   let ib := listGetD vblk curI numBlocks

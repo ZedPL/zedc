@@ -14,7 +14,7 @@
     - zed/selfhost/stage1_driver/ir_build.zed
         (`irb_emit_ret_word_checked`, `irb_emit_call_word`)
     - zed/selfhost/stage1_driver/ir_opt_inline.zed
-        (`inline_body_ok` rejecting `IR[#ret_word]`)
+        (`scan_callee_meta` rejecting `IR[#ret_word]` for standard call sites)
     - zed/selfhost/stage1_driver/ir_opt_inline_with_helpers.zed
         (`inline_callee_should_refuse` preserving single-block COW helpers)
 
@@ -1067,7 +1067,7 @@ def hasSelfCall (fn : IrFunc) : Bool :=
     | .tTailCall c _ => c == fn.id
     | _ => false)
 
-/-- Mirrors `ir_opt_inline.zed::inline_body_ok`:
+/-- Mirrors `ir_opt_inline.zed::scan_callee_meta` (formerly `inline_body_ok`):
     A callee is structurally safe for inlining iff:
       1. It has at least one basic block (`fn.numBlocks > 0`),
       2. It contains NO `IR[#ret_word]` (the inliner refuses 2-word register-return callees!),
