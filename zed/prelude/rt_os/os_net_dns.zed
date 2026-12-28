@@ -1,0 +1,500 @@
+//! Pure-Zed (`PortCaps = []`) `/etc/hosts` & `/etc/resolv.conf` parsers, `localhost` fast-path, raw Linux
+//! `__rt_syscall6` UDP + TC-bit TCP fallback DNS resolver with bounded retries/timeouts and CNAME chasing,
+//! plus macOS/Windows `getaddrinfo` ABI struct helpers (`zed/prelude/rt_os/os_net_dns.zed`).
+
+PortCaps = [];
+
+import os_net_dns_sys.{
+    AddrInfoAbi,
+    DnsOsAbi,
+    DnsResolveErr,
+    dns_sys_addrinfo_decode,
+    dns_sys_addrinfo_encode,
+    dns_sys_gai_af_inet6,
+    dns_sys_gai_classify_err,
+    dns_sys_gai_symbol,
+    dns_sys_read_etc_file,
+    dns_sys_sockaddr,
+    dns_sys_tcp_exchange,
+    dns_sys_udp_exchange,
+};
+import os_net_dns_wire.{
+    DNS_RCODE,
+    DNS_TYPE,
+    DnsPacket,
+    DnsRR,
+    dns_canonical_ip,
+    dns_decode_header,
+    dns_decode_packet,
+    dns_encode_query,
+    dns_format_ipv4,
+    dns_format_ipv6,
+    dns_hdr_is_response,
+    dns_hdr_is_truncated,
+    dns_hdr_rcode,
+    dns_parse_host_port,
+    dns_reverse_name,
+};
+
+struct HostsEntry { ip: Utf8String, is_ipv6: bool, names: [Utf8String] }
+
+struct ResolvConf {
+    nameservers: [Utf8String],
+    search: [Utf8String],
+    domain: Utf8String,
+    ndots: int,
+    timeout_secs: int,
+    attempts: int,
+}
+
+local bat(s: Utf8String, i: int) -> int = s.byte_at(i) else #outOfBounds -> @sentinel 0;
+
+local sget(xs: [Utf8String], i: int) -> Utf8String = xs[i] else #outOfBounds -> @sentinel "";
+
+local ssub(s: Utf8String, a: int, b: int) -> Utf8String = if a < 0 || b < a || b > s.byte_len { "" } else {
+    str_from_bytes(s.bytes().slice(a, b)) else #badEncoding -> @sentinel ""
+};
+
+local norm_name(s: Utf8String) -> Utf8String {
+    n = if s.byte_len > 0 && bat(s, s.byte_len - 1) == 46 then s.byte_len - 1 else s.byte_len;
+    loop i {
+        initial .acc = "";
+        initial .seg = 0;
+        while i <= n;
+        b = if i == n then 0 else bat(s, i);
+        up = i < n && b >= 65 && b <= 90;
+        tl = if up then from_codepoint(b + 32) else "";
+        (acc', seg') = if up || i == n then (acc ++ ssub(s, seg, i) ++ tl, i + 1) else (acc, seg);
+    }.acc
+}
+
+local split_ws(line: Utf8String) -> [Utf8String] = loop i {
+    initial .out: [Utf8String] = [];
+    initial .st0 = -1;
+    while i <= line.byte_len;
+    b = if i == line.byte_len then 32 else bat(line, i);
+    ws = b == 32 || b == 9 || b == 13;
+    (out', st0') = (
+        if ws && st0 >= 0 then out.push(ssub(line, st0, i)) else out,
+        if ws then -1 else if st0 < 0 then i else st0,
+    );
+}.out;
+
+local split_lines_strip(text: Utf8String, semi: bool) -> [Utf8String] = loop i {
+    initial .out: [Utf8String] = [];
+    initial .st0 = 0;
+    initial .cmt = -1;
+    while i <= text.byte_len;
+    b = if i == text.byte_len then 10 else bat(text, i);
+    c1 = if cmt < 0 && (b == 35 || semi && b == 59) then i else cmt;
+    out' = if b == 10 then out.push(ssub(text, st0, if c1 >= 0 then c1 else i)) else out;
+    (st0', cmt') = if b == 10 then (i + 1, -1) else (st0, c1);
+}.out;
+
+local parse_clamp(s: Utf8String, lo: int, hi: int, dflt: int) -> int {
+    n = s.byte_len;
+    st = loop i {
+        initial .v = 0;
+        initial .ok = n > 0 && n <= 6;
+        while i < n && ok;
+        b = bat(s, i);
+        (ok', v') = (b >= 48 && b <= 57, v * 10 + b - 48);
+    };
+    if !st.ok then dflt else if st.v < lo then lo else if st.v > hi then hi else st.v
+}
+
+/// Returns `true` iff [host] is a `localhost` / `localhost.localdomain` fast-path name.
+dns_is_localhost(host: Utf8String) -> bool {
+    h = norm_name(host);
+    h == "localhost" || h == "localhost.localdomain"
+}
+
+/// Parses `/etc/hosts` text (comments, aliases, IPv4 & IPv6 canonicalized).
+dns_parse_hosts(text: Utf8String) -> [HostsEntry] {
+    ls = split_lines_strip(text, false);
+    loop i {
+        initial .out: [HostsEntry] = [];
+        while i < ls.len;
+        toks = split_ws(sget(ls, i));
+        out' = if toks.len < 2 { out } else {
+            match dns_canonical_ip(sget(toks, 0)) {
+                #err(_) -> out,
+                #ok(ip) -> out.push(
+                    HostsEntry(
+                        ip:,
+                        is_ipv6: ip.contains(":"),
+                        names: for j in 1..<toks.len { norm_name(sget(toks, j)) },
+                    ),
+                ),
+            }
+        };
+    }.out
+}
+
+/// Looks up [host] or reverse-looks up [ip] in parsed `/etc/hosts` [entries].
+dns_hosts_lookup(entries: [HostsEntry], host: Utf8String) -> [Utf8String] {
+    want = norm_name(host);
+    z = HostsEntry(ip: "", is_ipv6: false, names: []);
+    loop i {
+        initial .ips: [Utf8String] = [];
+        while i < entries.len;
+        e = entries[i] else #outOfBounds -> @sentinel z;
+        ips' = if e.names.contains(want) && !ips.contains(e.ip) then ips.push(e.ip) else ips;
+    }.ips
+}
+
+dns_hosts_reverse(entries: [HostsEntry], ip: Utf8String) -> #ok(Utf8String)
+    | #err(DnsResolveErr) = match dns_canonical_ip(ip) {
+    #err(_) -> #err(#invalidHost),
+    #ok(cip) -> {
+        z = HostsEntry(ip: "", is_ipv6: false, names: []);
+        hit = loop i {
+            initial .nm = "";
+            while i < entries.len && nm.byte_len == 0;
+            e = entries[i] else #outOfBounds -> @sentinel z;
+            nm' = if e.ip == cip && e.names.len > 0 then sget(e.names, 0) else "";
+        }.nm;
+        if hit.byte_len > 0 then #ok(hit) else #err(#notFound)
+    },
+};
+
+/// Parses `/etc/resolv.conf` (`nameserver`, `search`, `domain`, `options ndots/timeout/attempts`).
+dns_parse_resolv_conf(text: Utf8String) -> ResolvConf {
+    ls = split_lines_strip(text, true);
+    st = loop i {
+        initial .ns: [Utf8String] = [];
+        initial .srch: [Utf8String] = [];
+        initial .dom = "";
+        initial .ndots = 1;
+        initial .tmo = 5;
+        initial .att = 2;
+        while i < ls.len;
+        toks = split_ws(sget(ls, i));
+        (k, v1) = (if toks.len >= 2 then sget(toks, 0) else "", if toks.len >= 2 then sget(toks, 1) else "");
+        ns' = if k == "nameserver"
+            && ns.len < 8
+            && (dns_canonical_ip(v1) is #ok(_) || dns_parse_host_port(v1) is #ok(_)) then ns.push(v1) else ns;
+        (srch', dom') = if k == "search" then (
+            for j in 1..<toks.len { norm_name(sget(toks, j)) },
+            dom,
+        ) else if k == "domain" then ([norm_name(v1)], norm_name(v1)) else (srch, dom);
+        (ndots', tmo', att') = if k != "options" { (ndots, tmo, att) } else {
+            o = loop j {
+                initial .nd = ndots;
+                initial .tm = tmo;
+                initial .at = att;
+                while j < toks.len;
+                t = sget(toks, j);
+                nd' = if t.starts_with("ndots:") then parse_clamp(ssub(t, 6, t.byte_len), 0, 15, nd) else nd;
+                tm' = if t.starts_with("timeout:") then parse_clamp(
+                    ssub(t, 8, t.byte_len),
+                    1,
+                    30,
+                    tm,
+                ) else tm;
+                at' = if t.starts_with("attempts:") then parse_clamp(
+                    ssub(t, 9, t.byte_len),
+                    1,
+                    5,
+                    at,
+                ) else at;
+            };
+            (o.nd, o.tm, o.at)
+        };
+    };
+    ResolvConf(
+        nameservers: st.ns,
+        search: st.srch,
+        domain: st.dom,
+        ndots: st.ndots,
+        timeout_secs: st.tmo,
+        attempts: st.att,
+    )
+}
+
+/// Expands search candidate FQDNs for [host] according to `conf.ndots` and `conf.search`.
+dns_expand_search(host: Utf8String, conf: ResolvConf) -> [Utf8String] {
+    n = host.byte_len;
+    if n == 0 { [] } else if bat(host, n - 1) == 46 { [ssub(host, 0, n - 1)] } else {
+        dots = loop i {
+            initial .c = 0;
+            while i < n;
+            c' = if bat(host, i) == 46 then c + 1 else c;
+        }.c;
+        suff = for i in 0..<conf.search.len { host ++ "." ++ sget(conf.search, i) };
+        if dots >= conf.ndots then [host] ++ suff else suff ++ [host]
+    }
+}
+
+/// Raw Linux `__rt_syscall6` sockaddr encoder and UDP/TCP DNS transport wrappers.
+dns_sockaddr_encode(ip: Utf8String, port: int) -> #ok((int, [int])) | #err(DnsResolveErr) = dns_sys_sockaddr(
+    ip,
+    port,
+);
+
+dns_udp_exchange(ns_ip: Utf8String, ns_port: int, q: [int], tmo: int) -> #ok([int])
+    | #err(DnsResolveErr) = dns_sys_udp_exchange(ns_ip, ns_port, q, tmo);
+
+dns_tcp_exchange(ns_ip: Utf8String, ns_port: int, q: [int], tmo: int) -> #ok([int])
+    | #err(DnsResolveErr) = dns_sys_tcp_exchange(ns_ip, ns_port, q, tmo);
+
+/// Queries [ns_ip]:[ns_port] over UDP with bounded retries and automatic `TC=1` TCP fallback.
+dns_query_server(
+    ns_ip: Utf8String,
+    ns_port: int,
+    qname: Utf8String,
+    qtype: int,
+    tmo: int,
+    attempts: int,
+) -> #ok(DnsPacket) | #err(DnsResolveErr) {
+    txid = bitOr(bitAnd(qname.byte_len * 257 + qtype * 17 + ns_port, 65535), 1);
+    match dns_encode_query(txid, qname, qtype, true) {
+        #err(_) -> #err(#invalidHost),
+        #ok(q) -> {
+            lim = if attempts < 1 then 1 else if attempts > 5 then 5 else attempts;
+            st = loop k {
+                initial .raw: [int] = [];
+                initial .stop = false;
+                initial .err: DnsResolveErr = #timeout;
+                while raw.len == 0 && !stop && k < lim;
+                (raw', stop', err') = match dns_sys_udp_exchange(ns_ip, ns_port, q, tmo) {
+                    #err(e) -> ([], false, e),
+                    #ok(rb) -> match dns_decode_header(rb) {
+                        #err(_) -> ([], true, #malformedPacket),
+                        #ok(h) -> if h.id != txid || !dns_hdr_is_response(h) {
+                            ([], false, #malformedPacket)
+                        } else if dns_hdr_is_truncated(h) {
+                            match dns_sys_tcp_exchange(ns_ip, ns_port, q, tmo) {
+                                #err(te) -> ([], false, te),
+                                #ok(tb) -> (tb, true, #timeout),
+                            }
+                        } else { (rb, true, #timeout) },
+                    },
+                };
+            };
+            if st.raw.len == 0 { #err(st.err) } else {
+                match dns_decode_packet(st.raw) {
+                    #err(_) -> #err(#malformedPacket),
+                    #ok(p) -> if p.header.id != txid || !dns_hdr_is_response(p.header) then #err(
+                        #malformedPacket,
+                    ) else if dns_hdr_rcode(p.header) == DNS_RCODE[#nxdomain] then #err(
+                        #notFound,
+                    ) else if dns_hdr_rcode(p.header) != 0 then #err(#ioError) else #ok(p),
+                }
+            }
+        },
+    }
+}
+
+local extract_rr_ips(pkt: DnsPacket, qname: Utf8String, qt: int) -> ([Utf8String], Utf8String) {
+    zrr = DnsRR(name: "", rtype: 0, rclass: 0, ttl: 0, rdata: #raw([]));
+    end_nm = loop hop {
+        initial .cur = norm_name(qname);
+        initial .seen: [Utf8String] = [];
+        initial .moved = true;
+        while moved && hop < 8;
+        nxt = loop i {
+            initial .hit = "";
+            while i < pkt.answers.len && hit.byte_len == 0;
+            rr = pkt.answers[i] else #outOfBounds -> @sentinel zrr;
+            hit' = match rr.rdata {
+                #cname(t) -> if norm_name(rr.name) == cur then norm_name(t) else "",
+                _ -> "",
+            };
+        }.hit;
+        ok = nxt.byte_len > 0 && nxt != cur && !seen.contains(nxt);
+        (cur', seen', moved') = if ok then (nxt, seen.push(cur), true) else (cur, seen, false);
+    }.cur;
+    ips = loop i {
+        initial .out: [Utf8String] = [];
+        while i < pkt.answers.len;
+        rr = pkt.answers[i] else #outOfBounds -> @sentinel zrr;
+        nm_ok = norm_name(rr.name) == end_nm || norm_name(rr.name) == norm_name(qname);
+        s = if !nm_ok { "" } else {
+            match rr.rdata {
+                #a(b4) -> if qt == 1 then match dns_format_ipv4(b4) { #ok(x) -> x, #err(_) -> "" } else "",
+                #aaaa(b6) -> if qt == 28 then match dns_format_ipv6(b6) {
+                    #ok(x) -> x,
+                    #err(_) -> "",
+                } else "",
+                _ -> "",
+            }
+        };
+        out' = if s.byte_len > 0 && !out.contains(s) then out.push(s) else out;
+    }.out;
+    (ips, end_nm)
+}
+
+local query_ips_chase(nip: Utf8String, npt: int, cand: Utf8String, qt: int, tmo: int, att: int) -> #ok(
+    [Utf8String],
+)
+    | #err(DnsResolveErr) {
+    st = loop hop {
+        initial .cur = cand;
+        initial .seen: [Utf8String] = [];
+        initial .ips: [Utf8String] = [];
+        initial .err: DnsResolveErr = #notFound;
+        initial .done = false;
+        while !done && hop < 8;
+        (ips', cur', seen', err', done') = match dns_query_server(nip, npt, cur, qt, tmo, att) {
+            #err(e) -> ([], cur, seen, e, true),
+            #ok(p) -> {
+                (got, cname_end) = extract_rr_ips(p, cur, qt);
+                if got.len > 0 then (got, cur, seen, #notFound, true) else if cname_end != norm_name(cur)
+                    && !seen.contains(cname_end) then (
+                    [],
+                    cname_end,
+                    seen.push(norm_name(cur)),
+                    #notFound,
+                    false,
+                ) else ([], cur, seen, #notFound, true)
+            },
+        };
+    };
+    if st.ips.len > 0 then #ok(st.ips) else #err(st.err)
+}
+
+local parse_ns_ep(raw: Utf8String, def_port: int) -> (Utf8String, int) = match dns_parse_host_port(raw) {
+    #ok(hp) -> (hp.host, hp.port),
+    #err(_) -> (raw, def_port),
+};
+
+/// Resolves [host] via literal IP, `/etc/hosts`, `localhost`, and `/etc/resolv.conf` UDP/TCP queries.
+dns_resolve_with_config(
+    host: Utf8String,
+    hosts_txt: Utf8String,
+    resolv_txt: Utf8String,
+    def_port: int,
+    tmo_ov: int,
+) -> #ok([Utf8String]) | #err(DnsResolveErr) = if host.byte_len == 0 { #err(#invalidHost) } else {
+    match dns_canonical_ip(host) {
+        #ok(cip) -> #ok([cip]),
+        #err(_) -> {
+            h_ips = dns_hosts_lookup(dns_parse_hosts(hosts_txt), host);
+            if h_ips.len > 0 { #ok(h_ips) } else if dns_is_localhost(host) {
+                #ok(["127.0.0.1", "::1"])
+            } else {
+                conf = dns_parse_resolv_conf(resolv_txt);
+                if conf.nameservers.len == 0 { #err(#noNameserver) } else {
+                    tmo = if tmo_ov > 0 then tmo_ov else conf.timeout_secs * 1000;
+                    cands = dns_expand_search(host, conf);
+                    st = loop ci {
+                        initial .out: [Utf8String] = [];
+                        initial .le: DnsResolveErr = #notFound;
+                        while ci < cands.len && out.len == 0;
+                        cand = sget(cands, ci);
+                        res = loop ni {
+                            initial .ips: [Utf8String] = [];
+                            initial .e: DnsResolveErr = #notFound;
+                            while ni < conf.nameservers.len && ips.len == 0;
+                            (nip, npt) = parse_ns_ep(sget(conf.nameservers, ni), def_port);
+                            r4 = query_ips_chase(nip, npt, cand, DNS_TYPE[#a], tmo, conf.attempts);
+                            r6 = query_ips_chase(nip, npt, cand, DNS_TYPE[#aaaa], tmo, conf.attempts);
+                            a4 = match r4 { #ok(xs) -> xs, #err(_) -> [] };
+                            a6 = match r6 { #ok(xs) -> xs, #err(_) -> [] };
+                            ips' = loop j {
+                                initial .acc = a4;
+                                while j < a6.len;
+                                v = sget(a6, j);
+                                acc' = if !acc.contains(v) then acc.push(v) else acc;
+                            }.acc;
+                            e' = match (r4, r6) {
+                                (#err(#malformedPacket), _) -> #malformedPacket,
+                                (_, #err(#malformedPacket)) -> #malformedPacket,
+                                (#err(er), _) -> er,
+                                _ -> #notFound,
+                            };
+                        };
+                        (out', le') = (res.ips, if le is #malformedPacket then le else res.e);
+                    };
+                    if st.out.len > 0 then #ok(st.out) else #err(st.le)
+                }
+            }
+        },
+    }
+};
+
+/// Reverse-resolves [ip] via `/etc/hosts` and `PTR` DNS query over UDP (+ TC-bit TCP fallback).
+dns_resolve_reverse_with_config(
+    ip: Utf8String,
+    hosts_txt: Utf8String,
+    resolv_txt: Utf8String,
+    def_port: int,
+    tmo_ov: int,
+) -> #ok(Utf8String) | #err(DnsResolveErr) = match dns_hosts_reverse(dns_parse_hosts(hosts_txt), ip) {
+    #ok(nm) -> #ok(nm),
+    #err(#invalidHost) -> #err(#invalidHost),
+    #err(_) -> match dns_reverse_name(ip) {
+        #err(_) -> #err(#invalidHost),
+        #ok(qname) -> {
+            conf = dns_parse_resolv_conf(resolv_txt);
+            if conf.nameservers.len == 0 { #err(#noNameserver) } else {
+                tmo = if tmo_ov > 0 then tmo_ov else conf.timeout_secs * 1000;
+                zrr = DnsRR(name: "", rtype: 0, rclass: 0, ttl: 0, rdata: #raw([]));
+                st = loop ni {
+                    initial .hit = "";
+                    initial .le: DnsResolveErr = #notFound;
+                    while ni < conf.nameservers.len && hit.byte_len == 0;
+                    (nip, npt) = parse_ns_ep(sget(conf.nameservers, ni), def_port);
+                    (hit', le') = match dns_query_server(
+                        nip,
+                        npt,
+                        qname,
+                        DNS_TYPE[#ptr],
+                        tmo,
+                        conf.attempts,
+                    ) {
+                        #err(e) -> ("", e),
+                        #ok(p) -> (
+                            loop i {
+                                initial .h = "";
+                                while i < p.answers.len && h.byte_len == 0;
+                                rr = p.answers[i] else #outOfBounds -> @sentinel zrr;
+                                h' = match rr.rdata { #ptr(t) -> norm_name(t), _ -> "" };
+                            }.h,
+                            #notFound,
+                        ),
+                    };
+                };
+                if st.hit.byte_len > 0 then #ok(st.hit) else #err(st.le)
+            }
+        },
+    },
+};
+
+/// Live Linux convenience resolvers reading `/etc/hosts` & `/etc/resolv.conf` directly via raw syscalls.
+dns_resolve_host_all(host: Utf8String) -> #ok([Utf8String]) | #err(DnsResolveErr) = dns_resolve_with_config(
+    host,
+    dns_sys_read_etc_file("/etc/hosts"),
+    dns_sys_read_etc_file("/etc/resolv.conf"),
+    53,
+    0,
+);
+
+dns_resolve_host(host: Utf8String) -> #ok(Utf8String) | #err(DnsResolveErr) = match dns_resolve_host_all(
+    host,
+) {
+    #err(e) -> #err(e),
+    #ok(xs) -> if xs.len > 0 then #ok(sget(xs, 0)) else #err(#notFound),
+};
+
+dns_resolve_reverse(ip: Utf8String) -> #ok(Utf8String)
+    | #err(DnsResolveErr) = dns_resolve_reverse_with_config(
+    ip,
+    dns_sys_read_etc_file("/etc/hosts"),
+    dns_sys_read_etc_file("/etc/resolv.conf"),
+    53,
+    0,
+);
+
+/// Cross-OS `getaddrinfo` ABI struct codec (`Linux`/`macOS`/`Windows`), symbol, `AF_INET6`, and errors.
+dns_addrinfo_encode(os: DnsOsAbi, ai: AddrInfoAbi) -> [int] = dns_sys_addrinfo_encode(os, ai);
+
+dns_addrinfo_decode(os: DnsOsAbi, buf: [int]) -> #ok(AddrInfoAbi)
+    | #err(#invalidBuffer) = dns_sys_addrinfo_decode(os, buf);
+
+dns_gai_symbol(os: DnsOsAbi, op: Utf8String) -> (Utf8String, Utf8String) = dns_sys_gai_symbol(os, op);
+
+dns_gai_af_inet6(os: DnsOsAbi) -> int = dns_sys_gai_af_inet6(os);
+
+dns_gai_classify_err(os: DnsOsAbi, code: int) -> DnsResolveErr = dns_sys_gai_classify_err(os, code);
