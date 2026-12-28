@@ -1,0 +1,499 @@
+//! Strict RTG native audit suite for `agy61b` bottom-up REA disassembly C-vs-Zed x86-64 codegen optimizations
+//! (`PortCaps = []`, `main() -> int`).
+//!
+//! Proves BOTH bit-identical semantic results (poisoned-register x86-64 machine interpreter) AND measurable
+//! instruction/code-size reduction across `EXT_OP[#bmi_rorx32]`, V11 `xorpd+movq->mov 0`, generalized
+//! `try_cmov`, `try_const_cond` + `clr_st3` branch safety, `x64_sib_peep_core` XMM5 non-escape +
+//! `vxorpd`/`vfmadd213sd` hot-loop spill promotion, tail-call epilogue analysis, and CFG dead-code DCE.
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi, patch_i32, si};
+import decode.{decode_inst, decode_stream};
+import encode.{encode_inst_into};
+import inst.{CC, OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, inst_zero, mk_inst};
+import isa_tiers.{TIER_BASELINE_MASK, TIER_V3_PLUS_MASK, isa_inst_is_doit_safe};
+import mop_checks.{decode_with_pcs};
+import mop_lower.{mop_inst_liveness, mop_preserves_flags};
+import mop_verify.{VerifyReport, verify_machine_code};
+import x64_hot_loop_peep_opt.{x64_hot_loop_opt_stream};
+import x64_hot_loop_spill_ana.{hlp_analyze_frame};
+import x64_pmu_opt_helpers.{x64_mach_build_cfg};
+import x64_sib_peep_core.{sib_build_dec_meta};
+import x64_v11_ambitious_peep.{x64_v11_ambitious_peep_stream};
+
+local K = { #m32 -> 4294967295, #u32 -> 4294967296, #s32 -> 2147483648, #stk -> 4096, #slots -> 64 };
+
+local w64(x: int) -> int {
+    (lo, hi) = (bitAnd(x, K[#m32]), bitAnd(shr(x, 32), K[#m32]));
+    (if hi >= K[#s32] then hi - K[#u32] else hi) * K[#u32] + lo
+}
+
+local ror32(x: int, k: int) -> int {
+    (v, s) = (bitAnd(x, K[#m32]), bitAnd(k, 31));
+    if s == 0 then v else bitAnd(bitOr(shr(v, s), shl(v, 32 - s)), K[#m32])
+}
+
+local eval_cc_f(fl: int, fr: int, cc: int) -> bool = if cc == CC[#e] { fl == fr } else if cc == CC[#ne] {
+    fl != fr
+} else if cc == CC[#l] { fl < fr } else if cc == CC[#ge] { fl >= fr } else if cc == CC[#le] {
+    fl <= fr
+} else if cc == CC[#g] { fl > fr } else { false };
+
+local sc(r: int, c: int) -> X64Inst = mk_inst(OP[#setcc], r, 0, 0, 0, c, 0, 0);
+
+local cm(d: int, s: int, c: int) -> X64Inst = mk_inst(OP[#cmovcc], d, s, 0, 0, c, 0, 0);
+
+local jc(c: int) -> X64Inst = mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, c, 0, 0);
+
+local rx32(d: int, s: int, k: int) -> X64Inst = mk_inst(EXT_OP[#bmi_rorx32], d, s, 0, 0, 0, 0, k);
+
+local pr(r: int) -> X64Inst = mk_inst(OP[#push_r], 0, r, 0, 0, 0, 0, 0);
+
+local po(r: int) -> X64Inst = mk_inst(OP[#pop_r], r, 0, 0, 0, 0, 0, 0);
+
+local enc_seq(xs: [X64Inst]) -> ([int], [int]) {
+    st = loop k {
+        initial .buf: [int] = [];
+        initial .pcs: [int] = [];
+        while k < xs.len;
+        pcs*.push(buf.len);
+        buf' = encode_inst_into(buf, xs[k]) else #invalidInst -> @sentinel buf;
+    };
+    (st.buf, st.pcs.push(st.buf.len))
+}
+
+local pbr(b: [int], p: [int], j: int, t: int) -> [int] = patch_i32(
+    b,
+    gi(p, j, 0) + 2,
+    gi(p, t, 0) - gi(p, j + 1, 0),
+);
+
+local dec_cnt(code: [int]) -> (bool, [X64Inst]) = match decode_stream(code) {
+    #decodeError -> (false, []),
+    ins -> (true, ins),
+};
+
+local cnt_op(ins: [X64Inst], op: int) -> int = loop i {
+    initial .c = 0;
+    while i < ins.len;
+    c' = c + (if ins[i].op == op then 1 else 0);
+}.c;
+
+local mop_ok(code: [int], mask: int) -> bool = verify_machine_code(
+    code,
+    [],
+    mask,
+    false,
+    0,
+    0,
+) is VerifyReport;
+
+local slot_of(addr: int) -> int {
+    off = addr - K[#stk];
+    if off >= 0 && bitAnd(off, 7) == 0 && off div 8 < K[#slots] then off div 8 else -1
+}
+
+local pc_idx_of(pcs: [int], off: int) -> int = loop i {
+    initial .hit = -1;
+    while i < pcs.len && hit < 0;
+    hit' = if gi(pcs, i, -1) == off then i else hit;
+}.hit;
+
+local struct ExecSt { regs: [int], xmms: [int], mem: [int], fl: int, fr: int, pc: int, ok: bool, done: bool }
+
+local step_gpr(ci: X64Inst, s: ExecSt) -> (ExecSt, bool) {
+    (op, r, d) = (ci.op, s.regs, ci.dst);
+    (vd, vs, vs2) = (gi(r, d, 0), gi(r, ci.src, 0), gi(r, ci.src2, 0));
+    put = (v: int) -> (s with { regs = si(r, d, v), pc = s.pc + 1 }, true);
+    if op == OP[#ret] { (s with { done = true }, true) } else if op == OP[#nop] {
+        (s with { pc = s.pc + 1 }, true)
+    } else if op == OP[#mov_rr] { put(vs) } else if op == EXT_OP[#mov32_rr] {
+        put(bitAnd(vs, K[#m32]))
+    } else if op == OP[#mov_ri32] || op == OP[#movabs] { put(w64(ci.imm)) } else if op == OP[#mov_eax_imm32] {
+        (s with { regs = si(r, REG[#rax], bitAnd(ci.imm, K[#m32])), pc = s.pc + 1 }, true)
+    } else if op == OP[#add_rr] || op == OP[#add_ri] {
+        v = w64(vd + (if op == OP[#add_rr] then vs else ci.imm));
+        (s with { regs = si(r, d, v), fl = v, fr = 0, pc = s.pc + 1 }, true)
+    } else if op == OP[#sub_rr] || op == OP[#sub_ri] {
+        rh = if op == OP[#sub_rr] then vs else ci.imm;
+        (s with { regs = si(r, d, w64(vd - rh)), fl = vd, fr = rh, pc = s.pc + 1 }, true)
+    } else if op == OP[#xor_rr] || op == EXT_OP[#xor32_rr] {
+        v = if op == OP[#xor_rr] then w64(bitXor(vd, vs)) else bitAnd(bitXor(vd, vs), K[#m32]);
+        (s with { regs = si(r, d, v), fl = v, fr = 0, pc = s.pc + 1 }, true)
+    } else if op == OP[#cmp_rr] || op == OP[#cmp_ri] {
+        (s with { fl = vd, fr = if op == OP[#cmp_rr] then vs else ci.imm, pc = s.pc + 1 }, true)
+    } else if op == OP[#test_rr] {
+        (s with { fl = w64(bitAnd(vd, vs)), fr = 0, pc = s.pc + 1 }, true)
+    } else if op == OP[#setcc] {
+        put(bitOr(bitAnd(vd, bitXor(-1, 255)), if eval_cc_f(s.fl, s.fr, ci.cc) then 1 else 0))
+    } else if op == OP[#movzx_r64_r8] { put(bitAnd(vs, 255)) } else if op == OP[#cmovcc] {
+        put(if eval_cc_f(s.fl, s.fr, ci.cc) then vs else vd)
+    } else if op == OP[#lea_mem] { put(w64(vs + ci.disp)) } else if op == EXT_OP[#lea_sib] {
+        put(w64(vs + shl(vs2, ci.scale) + ci.disp))
+    } else if op == EXT_OP[#bmi_rorx32] { put(ror32(vs, ci.imm)) } else { (s, false) }
+}
+
+local step_one(ci: X64Inst, s: ExecSt, nxt_pc: int, pcs: [int]) -> ExecSt {
+    (s1, hit) = step_gpr(ci, s);
+    if hit { s1 } else {
+        (op, r, x, vs) = (ci.op, s.regs, s.xmms, gi(s.regs, ci.src, 0));
+        if op == OP[#xorpd] || op == OP[#vxorpd] {
+            v = if op == OP[#xorpd] then bitXor(gi(x, ci.dst, 0), gi(x, ci.src, 0)) else bitXor(
+                gi(x, ci.src, 0),
+                gi(x, ci.src2, 0),
+            );
+            s with { xmms = si(x, ci.dst, v), pc = s.pc + 1 }
+        } else if op == OP[#vfmadd213sd] {
+            v = w64(gi(x, ci.dst, 0) * gi(x, ci.src, 0) + gi(x, ci.src2, 0));
+            s with { xmms = si(x, ci.dst, v), pc = s.pc + 1 }
+        } else if op == OP[#addsd] {
+            s with { xmms = si(x, ci.dst, w64(gi(x, ci.dst, 0) + gi(x, ci.src, 0))), pc = s.pc + 1 }
+        } else if op == OP[#movq_gpr_xmm] {
+            s with { regs = si(r, ci.dst, gi(x, ci.src, 0)), pc = s.pc + 1 }
+        } else if op == OP[#movq_xmm_gpr] || op == OP[#movsd_rr] {
+            v = if op == OP[#movq_xmm_gpr] then vs else gi(x, ci.src, 0);
+            s with { xmms = si(x, ci.dst, v), pc = s.pc + 1 }
+        } else if op == OP[#push_r] || op == OP[#pop_r] {
+            isp = op == OP[#push_r];
+            sp = gi(r, REG[#rsp], 0) + (if isp then -8 else 0);
+            sl = slot_of(sp);
+            if sl < 0 { s with { ok = false } } else if isp {
+                s with { regs = si(r, REG[#rsp], sp), mem = si(s.mem, sl, vs), pc = s.pc + 1 }
+            } else { s with { regs = si(si(r, ci.dst, gi(s.mem, sl, 0)), REG[#rsp], sp + 8), pc = s.pc + 1 } }
+        } else if op == OP[#load_mem] || op == OP[#store_mem] || op == OP[#store_zero_mem] {
+            is_ld = op == OP[#load_mem];
+            sl = slot_of(gi(r, if is_ld then ci.src else ci.dst, 0) + ci.disp);
+            if sl < 0 { s with { ok = false } } else if is_ld {
+                s with { regs = si(r, ci.dst, gi(s.mem, sl, 0)), pc = s.pc + 1 }
+            } else {
+                sv = if op == OP[#store_zero_mem] then 0 else vs;
+                s with { mem = si(s.mem, sl, sv), pc = s.pc + 1 }
+            }
+        } else if op == OP[#jmp_rel32] || op == OP[#jcc_rel32] {
+            tk = op == OP[#jmp_rel32] || eval_cc_f(s.fl, s.fr, ci.cc);
+            if !tk { s with { pc = s.pc + 1 } } else {
+                ti = pc_idx_of(pcs, nxt_pc + ci.disp);
+                if ti < 0 then s with { ok = false } else s with { pc = ti }
+            }
+        } else { s with { ok = false } }
+    }
+}
+
+/// Executes encoded x86-64 machine code [code] with `(rdi, rsi, rdx)` inputs and poisoned scratch regs.
+local exec_code(code: [int], a0: int, a1: int, a2: int) -> (bool, int, int) = match decode_with_pcs(code) {
+    #decodeError -> (false, 0, 0),
+    ds -> {
+        sp0 = K[#stk] + (K[#slots] - 2) * 8;
+        r0 = for r in 0..<16 {
+            if r == REG[#rdi] { w64(a0) } else if r == REG[#rsi] { w64(a1) } else if r == REG[#rdx] {
+                w64(a2)
+            } else if r == REG[#rsp] || r == REG[#rbp] { sp0 } else { 19088743 + r * 257 }
+        };
+        st = loop step {
+            initial .s = ExecSt(
+                regs: r0,
+                xmms: for k in 0..<16 { 100 + k },
+                mem: fill_ints(K[#slots], 19088743),
+                fl: 0,
+                fr: 0,
+                pc: 0,
+                ok: true,
+                done: false,
+            );
+            while step < 512 && s.ok && !s.done && s.pc >= 0 && s.pc < ds.insts.len;
+            ci = ds.insts[s.pc] else #outOfBounds -> @sentinel inst_zero(OP[#nop]);
+            s' = step_one(ci, s, gi(ds.next_pcs, s.pc, 0), ds.pcs);
+        }.s;
+        (st.ok && st.done, gi(st.regs, REG[#rax], 0), gi(st.xmms, 5, 0))
+    },
+};
+
+local mk_framed(body: [X64Inst], fr: int) -> ([int], [int]) = enc_seq(
+    [pr(REG[#rbp]), inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]), inst_ri(OP[#sub_ri], REG[#rsp], fr)]
+        .concat(body)
+        .concat([inst_ri(OP[#add_ri], REG[#rsp], fr), po(REG[#rbp]), inst_zero(OP[#ret])]),
+);
+
+/// Test 1: `EXT_OP[#bmi_rorx32]` VEX.W=0 canonical round-trip, ISA/DOIT/flags/verify, and CFG DCE.
+local test_bmi_rorx32_codec_and_dce() -> bool {
+    (i0, i1) = (rx32(REG[#rax], REG[#rdi], 7), rx32(REG[#r15], REG[#r8], 31));
+    (b0, b1) = (
+        encode_inst_into([], i0) else #invalidInst -> @sentinel [],
+        encode_inst_into([], i1) else #invalidInst -> @sentinel [],
+    );
+    bad_ok = encode_inst_into([], rx32(REG[#rax], REG[#rdi], 32)) is #invalidInst;
+    rt0 = match decode_inst(b0, 0) {
+        #decodeError -> false,
+        r -> r.next_off == 6 && r.inst.op == EXT_OP[#bmi_rorx32] && r.inst.dst == 0 && r.inst.imm == 7,
+    };
+    rt1 = match decode_inst(b1, 0) {
+        #decodeError -> false,
+        r -> r.next_off == 6 && r.inst.op == EXT_OP[#bmi_rorx32] && r.inst.dst == 15 && r.inst.imm == 31,
+    };
+    vex_ok = gi(b0, 0, 0) == 196 && gi(b0, 2, 0) == 123 && gi(b0, 3, 0) == 240 && gi(b0, 5, 0) == 7;
+    (c, _) = mk_framed([rx32(REG[#r10], REG[#rsi], 18), rx32(REG[#rax], REG[#rdi], 7)], 16);
+    hl = x64_hot_loop_opt_stream(c, [], [], [], [], TIER_V3_PLUS_MASK, false);
+    (okd, ins_a) = dec_cnt(hl.code);
+    (ok_b, rb, _) = exec_code(c, 305419896, 99, 0);
+    (ok_a, ra, _) = exec_code(hl.code, 305419896, 99, 0);
+    meta = isa_inst_is_doit_safe(EXT_OP[#bmi_rorx32])
+        && mop_preserves_flags(i0)
+        && mop_ok(hl.code, TIER_V3_PLUS_MASK)
+        && !mop_ok(hl.code, TIER_BASELINE_MASK);
+    ok_rt = bad_ok && rt0 && rt1 && vex_ok && meta && okd;
+    ok_rt
+        && hl.changed
+        && hl.stats.bytes_after < hl.stats.bytes_before
+        && cnt_op(ins_a, EXT_OP[#bmi_rorx32]) == 1
+        && ok_b
+        && ok_a
+        && rb == ra
+        && ra == ror32(305419896, 7)
+}
+
+/// Test 2: V11 Rule 2 `xorpd xmm, xmm; movq r64, xmm` -> `mov r64, 0` fusion & live-XMM negative control.
+local test_v11_xorpd_movq_zero_fusion() -> bool {
+    (c1, _) = enc_seq(
+        [inst_rr(OP[#xorpd], 2, 2), inst_rr(OP[#movq_gpr_xmm], REG[#rax], 2), inst_zero(OP[#ret])],
+    );
+    (p1, s1) = x64_v11_ambitious_peep_stream(c1, [], [], [], [], false);
+    (o1d, d1) = dec_cnt(p1.code);
+    (ob1, rb1, _) = exec_code(c1, 1, 2, 3);
+    (oa1, ra1, _) = exec_code(p1.code, 1, 2, 3);
+    (c2, _) = enc_seq(
+        [
+            inst_rr(OP[#xorpd], 2, 2),
+            inst_rr(OP[#movq_gpr_xmm], REG[#rax], 2),
+            inst_rr(OP[#addsd], 0, 2),
+            inst_zero(OP[#ret]),
+        ],
+    );
+    (p2, s2) = x64_v11_ambitious_peep_stream(c2, [], [], [], [], false);
+    (o2d, d2) = dec_cnt(p2.code);
+    ok1 = o1d && s1.xdomain_fused == 1 && p1.code.len < c1.len && d1.len == 2 && cnt_op(d1, OP[#xorpd]) == 0;
+    ok1
+        && ob1
+        && oa1
+        && rb1 == 0
+        && ra1 == 0
+        && mop_ok(p1.code, TIER_V3_PLUS_MASK)
+        && o2d
+        && s2.xdomain_fused == 0
+        && cnt_op(d2, OP[#xorpd]) == 1
+}
+
+local const_chain(pre: [X64Inst], cc0: int, want: int) -> bool {
+    (c, _) = mk_framed(
+        [inst_rr(OP[#mov_rr], REG[#rax], REG[#rdi])]
+            .concat(pre)
+            .concat(
+                [
+                    sc(REG[#r10], cc0),
+                    inst_rr(OP[#movzx_r64_r8], REG[#r10], REG[#r10]),
+                    inst_rr(OP[#test_rr], REG[#r10], REG[#r10]),
+                    cm(REG[#rax], REG[#rdx], CC[#ne]),
+                ],
+            ),
+        16,
+    );
+    (v, sv) = x64_v11_ambitious_peep_stream(c, [], [], [], [], false);
+    hl = x64_hot_loop_opt_stream(v.code, [], [], [], [], TIER_V3_PLUS_MASK, false);
+    (od, d) = dec_cnt(hl.code);
+    (ob, rb, _) = exec_code(c, 42, 0, 99);
+    (oa, ra, _) = exec_code(hl.code, 42, 0, 99);
+    od
+        && sv.cmov_lea_fused >= 2
+        && d.len == 7
+        && hl.code.len < c.len
+        && ob
+        && oa
+        && rb == want
+        && ra == want
+        && mop_ok(hl.code, TIER_V3_PLUS_MASK)
+}
+
+/// Test 3: V11 generalized `try_cmov` + `try_const_cond` chained with `x64_hot_loop_opt_stream` CFG DCE.
+local test_v11_gen_cmov_and_const_cond() -> bool {
+    (c1, _) = enc_seq(
+        [
+            inst_rr(OP[#mov_rr], REG[#rax], REG[#rsi]),
+            inst_rr(OP[#cmp_rr], REG[#rdi], REG[#rsi]),
+            sc(REG[#r10], CC[#l]),
+            rx32(REG[#r9], REG[#rdi], 3),
+            inst_rr(OP[#movzx_r64_r8], REG[#r10], REG[#r10]),
+            inst_rr(EXT_OP[#xor32_rr], REG[#r11], REG[#r11]),
+            mk_inst(EXT_OP[#lea_sib], REG[#r8], REG[#r9], REG[#r11], 0, 0, 0, 0),
+            inst_rr(OP[#test_rr], REG[#r10], REG[#r10]),
+            cm(REG[#rax], REG[#rdx], CC[#ne]),
+            inst_rr(OP[#add_rr], REG[#rax], REG[#r8]),
+            inst_zero(OP[#ret]),
+        ],
+    );
+    (p1, s1) = x64_v11_ambitious_peep_stream(c1, [], [], [], [], false);
+    (o1d, d1) = dec_cnt(p1.code);
+    sem1 = loop i {
+        initial .ok = true;
+        while i < 3 && ok;
+        a0 = if i == 0 then 5 else if i == 1 then 10 else 20;
+        (ob, rb, _) = exec_code(c1, a0, 10, 77);
+        (oa, ra, _) = exec_code(p1.code, a0, 10, 77);
+        ok' = ob && oa && rb == ra;
+    }.ok;
+    ok1 = o1d && s1.insts_saved >= 3 && d1.len <= 8 && sem1 && mop_ok(p1.code, TIER_V3_PLUS_MASK);
+    ok2 = const_chain([inst_ri(OP[#mov_ri32], REG[#r8], 5), inst_ri(OP[#cmp_ri], REG[#r8], 0)], CC[#g], 99);
+    ok3 = const_chain([inst_rr(EXT_OP[#xor32_rr], REG[#r8], REG[#r8])], CC[#ne], 42);
+    ok1 && ok2 && ok3
+}
+
+/// Test 4: `clr_st3` branch-safety negative control & `@cryptosafe` verbatim bypass.
+local test_v11_branch_safety_and_cs() -> bool {
+    (c0, pcs) = enc_seq(
+        [
+            inst_ri(OP[#mov_ri32], REG[#rax], 0),
+            inst_ri(OP[#mov_ri32], REG[#r8], 5),
+            inst_ri(OP[#cmp_ri], REG[#r8], 0),
+            sc(REG[#rax], CC[#g]),
+            inst_rr(OP[#test_rr], REG[#rdi], REG[#rdi]),
+            jc(CC[#e]),
+            inst_rr(OP[#movzx_r64_r8], REG[#rax], REG[#rax]),
+            inst_zero(OP[#ret]),
+        ],
+    );
+    c = pbr(c0, pcs, 5, 7);
+    (p, _) = x64_v11_ambitious_peep_stream(c, [], [], [], [], false);
+    (ob0, rb0, _) = exec_code(c, 0, 0, 0);
+    (oa0, ra0, _) = exec_code(p.code, 0, 0, 0);
+    (ob1, rb1, _) = exec_code(c, 7, 0, 0);
+    (oa1, ra1, _) = exec_code(p.code, 7, 0, 0);
+    (pcs_out, scs) = x64_v11_ambitious_peep_stream(c, [], [], [], [], true);
+    ok_s = ob0 && oa0 && rb0 == 1 && ra0 == 1 && ob1 && oa1 && rb1 == 1 && ra1 == 1;
+    ok_s && scs.insts_saved == 0 && pcs_out.code.len == c.len && mop_ok(p.code, TIER_V3_PLUS_MASK)
+}
+
+local in_loop_loads(code: [int]) -> int = match decode_with_pcs(code) {
+    #decodeError -> -1,
+    ds -> {
+        mt = sib_build_dec_meta(code, [], ds);
+        r = loop k {
+            initial .lo = -1;
+            initial .hi = -1;
+            while mt.ok && k < ds.insts.len && lo < 0;
+            t = gi(mt.bt, k, -1);
+            if t >= 0 && t <= k {
+                (lo', hi') = (t, k);
+            };
+        };
+        if r.lo < 0 then -1 else loop k {
+            initial .c = 0;
+            while r.lo + k <= r.hi;
+            c' = c
+                + (if (ds.insts[r.lo + k] else #outOfBounds -> @sentinel inst_zero(OP[#nop])).op
+                    == OP[#load_mem] then 1 else 0);
+        }.c
+    },
+};
+
+/// Test 5: `x64_sib_peep_core` XMM5 non-escape + `mop_lower` `vxorpd`/`vfmadd213sd` + hot-loop spill promo.
+local test_sib_xmm5_fma_loop_spill_promote() -> bool {
+    (vx, fm) = (mk_inst(OP[#vxorpd], 5, 5, 5, 0, 0, 0, 0), mk_inst(OP[#vfmadd213sd], 5, 1, 2, 0, 0, 0, 0));
+    body = [
+        inst_mem(OP[#store_mem], REG[#rbp], REG[#rdx], -8),
+        inst_rr(EXT_OP[#xor32_rr], REG[#rax], REG[#rax]),
+        vx,
+        inst_rr(OP[#movq_xmm_gpr], 1, REG[#rdi]),
+        inst_rr(OP[#movq_xmm_gpr], 2, REG[#rdx]),
+        inst_rr(OP[#test_rr], REG[#rsi], REG[#rsi]),
+        jc(CC[#le]),
+        inst_mem(OP[#load_mem], REG[#r8], REG[#rbp], -8),
+        inst_rr(OP[#add_rr], REG[#rax], REG[#r8]),
+        fm,
+        inst_ri(OP[#sub_ri], REG[#rsi], 1),
+        jc(CC[#g]),
+    ];
+    (c0, pcs) = mk_framed(body, 16);
+    c = pbr(pbr(c0, pcs, 9, 15), pcs, 14, 10);
+    ds_ok = match decode_with_pcs(c) {
+        #decodeError -> false,
+        ds -> {
+            mt = sib_build_dec_meta(c, [], ds);
+            (_, _, _, _, _, _, dk1) = mop_inst_liveness(vx, false, true);
+            (_, _, _, _, _, _, dk2) = mop_inst_liveness(fm, false, true);
+            mt.ok && !mt.esc && dk1 == 1 && dk2 == 1
+        },
+    };
+    hl = x64_hot_loop_opt_stream(c, [], [], [], [], TIER_V3_PLUS_MASK, false);
+    sem = loop i {
+        initial .ok = true;
+        while i < 4 && ok;
+        n = if i == 0 then 0 else if i == 1 then 1 else if i == 2 then 4 else 9;
+        (ob, rb, xb) = exec_code(c, 2, n, 3);
+        (oa, ra, xa) = exec_code(hl.code, 2, n, 3);
+        ok' = ob && oa && rb == ra && xb == xa && rb == n * 3;
+    }.ok;
+    ok_h = ds_ok && hl.changed && hl.stats.verified_ok && hl.stats.loops_promoted >= 1;
+    ok_h && in_loop_loads(c) == 1 && in_loop_loads(hl.code) == 0 && sem && mop_ok(hl.code, TIER_V3_PLUS_MASK)
+}
+
+/// Test 6: Tail-call epilogue `hlp_analyze_frame` + CFG dead `cmp`/`test`/`setcc`/`cmovcc`/`rorx32` DCE.
+local test_tailcall_epilogue_and_cfg_dce() -> bool {
+    (tc_c, tc_pcs) = enc_seq(
+        [
+            pr(REG[#rbp]),
+            inst_rr(OP[#mov_rr], REG[#rbp], REG[#rsp]),
+            pr(REG[#rbx]),
+            inst_ri(OP[#sub_ri], REG[#rsp], 16),
+            inst_rr(OP[#mov_rr], REG[#rax], REG[#rdi]),
+            inst_ri(OP[#add_ri], REG[#rsp], 16),
+            po(REG[#rbx]),
+            po(REG[#rbp]),
+            mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0),
+        ],
+    );
+    rel = [gi(tc_pcs, 8, 0) + 1];
+    tc_ok = match decode_with_pcs(tc_c) {
+        #decodeError -> false,
+        ds -> {
+            mt = sib_build_dec_meta(tc_c, rel, ds);
+            cfg = x64_mach_build_cfg(ds.insts, mt.hr, mt.it, mt.bt);
+            fm = hlp_analyze_frame(ds.insts, mt.hr, cfg);
+            mt.ok && !mt.esc && fm.ok && fm.pushed_g == shl(1, REG[#rbx])
+        },
+    };
+    (dce_c, _) = mk_framed(
+        [
+            inst_rr(OP[#cmp_rr], REG[#rdi], REG[#rsi]),
+            sc(REG[#r10], CC[#l]),
+            cm(REG[#r11], REG[#rsi], CC[#g]),
+            inst_ri(OP[#cmp_ri], REG[#rsi], 42),
+            inst_rr(OP[#test_rr], REG[#rdx], REG[#rdx]),
+            rx32(REG[#r9], REG[#rdi], 11),
+            rx32(REG[#rax], REG[#rdi], 5),
+            inst_rr(OP[#add_rr], REG[#rax], REG[#rsi]),
+        ],
+        16,
+    );
+    hl = x64_hot_loop_opt_stream(dce_c, [], [], [], [], TIER_V3_PLUS_MASK, false);
+    (ob, rb, _) = exec_code(dce_c, 1234567, 89, 0);
+    (oa, ra, _) = exec_code(hl.code, 1234567, 89, 0);
+    (od, ins_a) = dec_cnt(hl.code);
+    ok_a = tc_ok && hl.changed && hl.stats.verified_ok && hl.stats.bytes_after < hl.stats.bytes_before && od;
+    ok_b = cnt_op(ins_a, OP[#cmp_rr]) + cnt_op(ins_a, OP[#cmp_ri]) + cnt_op(ins_a, OP[#test_rr]) == 0
+        && cnt_op(ins_a, OP[#setcc]) + cnt_op(ins_a, OP[#cmovcc]) == 0
+        && cnt_op(ins_a, EXT_OP[#bmi_rorx32]) == 1;
+    ok_a
+        && ok_b
+        && ob
+        && oa
+        && rb == ra
+        && ra == w64(ror32(1234567, 5) + 89)
+        && mop_ok(hl.code, TIER_V3_PLUS_MASK)
+}
+
+/// Runs all 6 `agy61b` REA disassembly codegen optimization RTG suites; returns `0` iff every check passes.
+main() -> int = (if test_bmi_rorx32_codec_and_dce() then 0 else 1)
+    + (if test_v11_xorpd_movq_zero_fusion() then 0 else 2)
+    + (if test_v11_gen_cmov_and_const_cond() then 0 else 4)
+    + (if test_v11_branch_safety_and_cs() then 0 else 8)
+    + (if test_sib_xmm5_fma_loop_spill_promote() then 0 else 16)
+    + (if test_tailcall_epilogue_and_cfg_dce() then 0 else 32);
