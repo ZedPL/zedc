@@ -1,0 +1,499 @@
+//! Wave 222 (`w222_18_backend_ptx_spirv_gpu_audit`) Red-Then-Green (RTG) audit suite (`PortCaps = []`):
+//! verifies CUDA PTX 8.0 & Vulkan SPIR-V 1.6 kernel emission, interpreter parity, fail-closed unsupported-op
+//! diagnostics, and packed `f32`/`f16`/`f64` buffer layouts (`std430`, `@unboxed`, DLPack).
+
+PortCaps = [];
+
+import gpu_full.dlpack.{
+    DlDataType,
+    DlDevice,
+    DlManagedTensor,
+    dlp_build_managed,
+    dlp_encode_managed_words,
+    dlp_validate_dtype,
+    dlp_verify_encoded_words,
+    dlp_vulkan_std430_align,
+};
+import gpu_full.gpu_perf_opt_ptx.{gpu_emit_bfly_reduce_ptx};
+import gpu_full.gpu_perf_opt_spec.{GpuBflyReduceSpec, GpuVecKernelSpec, gpo_ref_balanced_tree};
+import gpu_full.gpu_perf_opt_spv.{gpu_emit_bfly_reduce_spv};
+import gpu_full.gpu_ptx_interp.{ptx_exec_compute};
+import gpu_full.gpu_spv_interp.{SpvExecStats, spv_exec_compute_stats};
+import gpu_full.kernel_verify.{KvSpirvAudit, kv_verify_spirv_words, kv_verify_spirv_words_limits};
+import gpu_full.ptx_cuda_verify.{kv_verify_ptx_text};
+import gpu_full.quant_formats.{
+    qf_aliasing_compatible,
+    qf_carrier_info,
+    qf_check_policy,
+    qf_float_decode,
+    qf_float_encode,
+};
+import gpu_full.zir_to_gpu_helpers.{ZirGpuError};
+import gpu_full.zir_to_ptx_lower.{zir_lower_to_ptx, zir_lower_to_ptx_named};
+import gpu_full.zir_to_spirv_lower.{zir_lower_to_spirv_words};
+import gpu_verify.gpu_f32_unboxed_coalesce_verify.{
+    GpuEndToEndCoalesceReport,
+    GpuLayoutAudit,
+    GpuUnboxedStructSpec,
+    gpu_verify_buf_layout,
+    gpu_verify_emitted_f32_kernel,
+    gpu_verify_unboxed_layout,
+};
+import x64_full.bytes_util.{fill_ints, gi, si};
+import x64_full.inst.{CC};
+import x64_full.ir.{IR, IrFunc, TY};
+import x64_full.isa_tiers.{FEAT, TIER_BASELINE_MASK};
+
+/// IEEE-754 constants, SPIR-V header/opcode tags, and DLPack/quant discriminants.
+local K = {
+    #f_0_25 -> 4598175219545276416,
+    #f_1_0 -> 4607182418800017408,
+    #f_1_5 -> 4609434218613702656,
+    #f_2_5 -> 4612811918334230528,
+    #spv_magic -> 119734787,
+    #spv_v16 -> 67072,
+    #op_load -> 61,
+    #op_store -> 62,
+    #op_bitcount -> 205,
+    #op_phi -> 245,
+    #dev_cuda -> 2,
+    #dev_vulkan -> 7,
+    #dev_metal -> 8,
+    #dl_float -> 2,
+    #dl_bfloat -> 4,
+    #qf_fp16 -> 13,
+    #qf_bf16 -> 14,
+    #qf_i4 -> 2,
+};
+
+local gb(bs: Bytes, i: int) -> int = if i >= 0 && i < bs.len { bs[i] } else { -1 };
+
+local gf(xs: [f64], i: int) -> f64 = xs[i] else #outOfBounds -> @sentinel -999999.0;
+
+local f64_eq(a: f64, b: f64) -> bool = abs(a - b) < 1e-12;
+
+local ptx_ok(s: Utf8String) -> bool = match kv_verify_ptx_text(s) { (is int) -> true, _ -> false };
+
+local spv_ok(ws: [int]) -> bool = match kv_verify_spirv_words(ws) { (is KvSpirvAudit) -> true, _ -> false };
+
+local has_sub(hay: Utf8String, ndl: Utf8String) -> bool {
+    (hb, nb) = (hay.bytes(), ndl.bytes());
+    nb.len > 0
+        && nb.len <= hb.len
+        && loop i {
+            initial .found = false;
+            while i <= hb.len - nb.len && !found;
+            found' = loop k {
+                initial .m = true;
+                while k < nb.len && m;
+                m' = gb(hb, i + k) == gb(nb, k);
+            }.m;
+        }.found
+}
+
+local spv_has_op(words: [int], target_op: int) -> bool = loop {
+    initial pos = 5;
+    initial .hit = false;
+    while pos < words.len && !hit;
+    w0 = gi(words, pos, 0);
+    wc = shr(w0, 16);
+    if wc < 1 || pos + wc > words.len {
+        break;
+    };
+    if bitAnd(w0, 65535) == target_op {
+        hit' = true;
+    };
+    pos' = pos + wc;
+}.hit;
+
+local mk_tys(n: int, ptrs: [int], f64s: [int]) -> [int] {
+    t1 = loop k {
+        initial .a = fill_ints(n, TY[#i64]);
+        while k < ptrs.len;
+        a' = si(a, gi(ptrs, k, 0), TY[#word_ptr]);
+    }.a;
+    loop k {
+        initial .a = t1;
+        while k < f64s.len;
+        a' = si(a, gi(f64s, k, 0), TY[#f64]);
+    }.a
+}
+
+local mk_1blk(
+    ops: [int],
+    tys: [int],
+    a0: [int],
+    a1: [int],
+    a2: [int],
+    imm: [int],
+    feats: int,
+) -> IrFunc = IrFunc(
+    cryptosafe: false,
+    host_features: feats,
+    num_blocks: 1,
+    block_start: [0],
+    block_len: [ops.len],
+    ops:,
+    types: tys,
+    a0:,
+    a1:,
+    a2:,
+    imm:,
+    secret: fill_ints(ops.len, 0),
+    call_args: [],
+    phi_dsts: [],
+    phi_srcs: [],
+);
+
+local mk_axpy_f64_ir() -> IrFunc = mk_1blk(
+    [IR[#param], IR[#param], IR[#param], IR[#const_i64], IR[#shl], IR[#add], IR[#load_f64]].concat(
+        [IR[#const_f64], IR[#const_f64], IR[#fma], IR[#add], IR[#store_f64], IR[#ret]],
+    ),
+    mk_tys(13, [0, 1, 5, 10], [6, 7, 8, 9]),
+    [0, 0, 0, 0, 2, 0, 5, 0, 0, 7, 1, 10, 2],
+    [0, 0, 0, 0, 3, 4, 0, 0, 0, 6, 4, 9, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0],
+    [0, 1, 2, 3, 0, 0, 0, K[#f_2_5], K[#f_1_5], 0, 0, 0, 0],
+    TIER_BASELINE_MASK,
+);
+
+local mk_v2_f64_ir() -> IrFunc = mk_1blk(
+    [IR[#param], IR[#param], IR[#param], IR[#const_i64], IR[#shl], IR[#add], IR[#load_f64]].concat(
+        [
+            IR[#load_f64],
+            IR[#const_f64],
+            IR[#fadd],
+            IR[#fadd],
+            IR[#add],
+            IR[#store_f64],
+            IR[#store_f64],
+            IR[#ret],
+        ],
+    ),
+    mk_tys(15, [0, 1, 5, 11], [6, 7, 8, 9, 10]),
+    [0, 0, 0, 0, 2, 0, 5, 5, 0, 6, 7, 1, 11, 11, 2],
+    [0, 0, 0, 0, 3, 4, 0, 0, 0, 8, 8, 4, 9, 10, 0],
+    fill_ints(15, 0),
+    [0, 1, 2, 4, 0, 0, 0, 8, K[#f_1_0], 0, 0, 0, 0, 8, 0],
+    TIER_BASELINE_MASK,
+);
+
+local mk_loop_fma_ir() -> IrFunc = IrFunc(
+    cryptosafe: false,
+    host_features: TIER_BASELINE_MASK,
+    num_blocks: 4,
+    block_start: [0, 6, 10, 14],
+    block_len: [6, 4, 4, 4],
+    ops: [IR[#param], IR[#const_f64], IR[#const_i64], IR[#const_i64], IR[#const_i64], IR[#jmp]]
+        .concat([IR[#block_param], IR[#block_param], IR[#cmp], IR[#br_if], IR[#add], IR[#i2f]])
+        .concat([IR[#fma], IR[#jmp], IR[#const_f64], IR[#fma], IR[#fsqrt], IR[#ret]]),
+    types: mk_tys(18, [], [0, 1, 6, 11, 12, 14, 15, 16]),
+    a0: [0, 0, 0, 0, 0, 1, 0, 0, 7, 8, 7, 10, 6, 1, 0, 6, 15, 16],
+    a1: [0, 0, 0, 0, 0, 0, 0, 0, 4, 2, 3, 0, 0, 2, 0, 6, 0, 0],
+    a2: [0, 0, 0, 0, 0, 2, 0, 0, CC[#l], 3, 0, 0, 11, 2, 0, 14, 0, 0],
+    imm: [0, K[#f_1_0], 0, 1, 5, 0, 0, 0, 0, 0, 0, 0, 0, 0, K[#f_0_25], 0, 0, 0],
+    secret: fill_ints(18, 0),
+    call_args: [],
+    phi_dsts: [6, 7, 6, 7],
+    phi_srcs: [1, 2, 12, 10],
+);
+
+local mk_popcnt_sel_ir() -> IrFunc = mk_1blk(
+    [IR[#param], IR[#popcnt], IR[#const_i64], IR[#const_i64], IR[#select], IR[#ret]],
+    fill_ints(6, TY[#i64]),
+    [0, 0, 0, 0, 1, 4],
+    [0, 0, 0, 0, 2, 0],
+    [0, 0, 0, 0, 3, 0],
+    [0, 0, 11, 22, 0, 0],
+    bitOr(TIER_BASELINE_MASK, FEAT[#popcnt]),
+);
+
+/// 1. Low-ZIR -> CUDA PTX 8.0 & Vulkan SPIR-V 1.6 kernel emission + post-emit verification.
+local test_zir_ptx_spirv_emission() -> int {
+    r1 = match (
+        zir_lower_to_ptx_named(mk_axpy_f64_ir(), "axpy_f64"),
+        zir_lower_to_spirv_words(mk_axpy_f64_ir()),
+    ) {
+        ((ptx is Utf8String), (spv is [int])) -> has_sub(ptx, ".version 8.0")
+            && has_sub(ptx, ".visible .entry axpy_f64")
+            && has_sub(ptx, "fma.rn.f64")
+            && has_sub(ptx, "ld.global.f64")
+            && has_sub(ptx, "st.global.f64")
+            && ptx_ok(ptx)
+            && gi(spv, 0, 0) == K[#spv_magic]
+            && gi(spv, 1, 0) == K[#spv_v16]
+            && spv_has_op(spv, K[#op_load])
+            && spv_has_op(spv, K[#op_store])
+            && spv_ok(spv),
+        _ -> false,
+    };
+    r2 = match (zir_lower_to_ptx(mk_v2_f64_ir()), zir_lower_to_spirv_words(mk_v2_f64_ir())) {
+        ((ptx is Utf8String), (spv is [int])) -> has_sub(ptx, "ld.global.v2.f64")
+            && has_sub(ptx, "st.global.v2.f64")
+            && ptx_ok(ptx)
+            && spv_ok(spv),
+        _ -> false,
+    };
+    r3 = match (zir_lower_to_ptx(mk_loop_fma_ir()), zir_lower_to_spirv_words(mk_loop_fma_ir())) {
+        ((ptx is Utf8String), (spv is [int])) -> has_sub(ptx, "sqrt.rn.f64")
+            && has_sub(ptx, "fma.rn.f64")
+            && spv_has_op(spv, K[#op_phi])
+            && spv_ok(spv),
+        _ -> false,
+    };
+    r4 = match (zir_lower_to_ptx(mk_popcnt_sel_ir()), zir_lower_to_spirv_words(mk_popcnt_sel_ir())) {
+        ((ptx is Utf8String), (spv is [int])) -> has_sub(ptx, "popc.b64")
+            && has_sub(ptx, "selp.s64")
+            && spv_has_op(spv, K[#op_bitcount])
+            && spv_ok(spv),
+        _ -> false,
+    };
+    if !r1 { 11 } else if !r2 { 12 } else if !r3 { 13 } else if !r4 { 14 } else { 0 }
+}
+
+/// 2. PTX vs SPIR-V butterfly reduction emission, verification, execution parity, and fail-closed guards.
+local test_ptx_spirv_exec_parity() -> int {
+    spec = GpuBflyReduceSpec(op: #sum, dtype: #f64, block_threads: 64, use_shuffle: true);
+    d64 = for i in 0..<64 { f64(i mod 11 + 1) * 0.5 };
+    want = gpo_ref_balanced_tree(d64, #sum);
+    p_ok = match gpu_emit_bfly_reduce_ptx(spec) {
+        (ptx is Utf8String) -> ptx_ok(ptx)
+            && match ptx_exec_compute(ptx, 1, 1, 64, 1, d64, [], [], 1, 1) {
+                (out is [f64]) -> f64_eq(gf(out, 0), want),
+                _ -> false,
+            },
+        _ -> false,
+    };
+    s_ok = match gpu_emit_bfly_reduce_spv(spec) {
+        (ws is [int]) -> match kv_verify_spirv_words_limits(ws, false, 64, 0) {
+            (is KvSpirvAudit) -> true,
+            _ -> false,
+        }
+            && match spv_exec_compute_stats(ws, 1, 1, 32, d64, [], [], 1, 1) {
+                (st is SpvExecStats) -> f64_eq(gf(st.out, 0), want),
+                _ -> false,
+            },
+        _ -> false,
+    };
+    div_sp = spec with { warp_uniform = false, insert_converge_barrier = false };
+    bad_sp = spec with { block_threads = 48 };
+    g_ok = match gpu_emit_bfly_reduce_ptx(div_sp) { #divergentWarpShuffle -> true, _ -> false }
+        && match gpu_emit_bfly_reduce_spv(div_sp) { #divergentWarpShuffle -> true, _ -> false }
+        && match gpu_emit_bfly_reduce_ptx(bad_sp) { #invalidSpec -> true, _ -> false }
+        && match gpu_emit_bfly_reduce_spv(bad_sp) { #invalidSpec -> true, _ -> false };
+    if !p_ok { 21 } else if !s_ok { 22 } else if !g_ok { 23 } else { 0 }
+}
+
+local mk_bad_ir(ops: [int], tys: [int], a0: [int], imm: [int]) -> IrFunc = mk_1blk(
+    ops,
+    tys,
+    a0,
+    fill_ints(ops.len, 0),
+    fill_ints(ops.len, 0),
+    imm,
+    bitOr(TIER_BASELINE_MASK, bitOr(FEAT[#lzcnt], FEAT[#bmi1])),
+);
+
+local zir_err_code(r: Utf8String | [int] | ZirGpuError) -> int = match r {
+    #unsupportedHostCall -> 1,
+    #unsupportedHostSymbol -> 2,
+    #unsupportedGpuOp -> 3,
+    #invalidKernelParams -> 4,
+    #invalidBufferBase -> 5,
+    #unalignedAccess -> 6,
+    _ -> 0,
+};
+
+local both_err(fn: IrFunc, want: int) -> bool = zir_err_code(zir_lower_to_ptx(fn)) == want
+    && zir_err_code(zir_lower_to_spirv_words(fn)) == want;
+
+/// 3. Fail-closed unsupported-op, invalid-param, bad-buffer, alignment, and PTX/SPIR-V verifier gates.
+local test_fail_closed_unsupported_ops() -> int {
+    t3 = fill_ints(3, TY[#i64]);
+    fn_call = mk_bad_ir([IR[#param], IR[#call], IR[#ret]], t3, [0, 0, 1], [0, 0, 0]);
+    fn_bi_add = mk_bad_ir([IR[#param], IR[#add], IR[#ret]], t3, [0, 0, 1], [0, 1, 0]);
+    fn_sym = mk_bad_ir([IR[#param], IR[#rodata_addr], IR[#ret]], mk_tys(3, [1], []), [0, 0, 0], [0, 0, 0]);
+    fn_lz = mk_bad_ir([IR[#param], IR[#lzcnt], IR[#ret]], t3, [0, 0, 1], [0, 0, 0]);
+    fn_tz = mk_bad_ir([IR[#param], IR[#tzcnt], IR[#ret]], t3, [0, 0, 1], [0, 0, 0]);
+    fn_wp = mk_bad_ir(
+        [IR[#param], IR[#const_i64], IR[#wipe], IR[#ret]],
+        fill_ints(4, TY[#i64]),
+        [0, 0, 0, 1],
+        [0, 7, 0, 0],
+    );
+    fn_bad_p = mk_bad_ir([IR[#param], IR[#ret]], fill_ints(2, TY[#i64]), [0, 0], [5, 0]);
+    fn_bad_b = mk_bad_ir([IR[#param], IR[#load_i64], IR[#ret]], t3, [0, 0, 1], [0, 0, 0]);
+    fn_unalign = mk_bad_ir(
+        [IR[#param], IR[#param], IR[#load_f64], IR[#ret]],
+        mk_tys(4, [0, 1], [2]),
+        [0, 0, 0, 2],
+        [0, 1, 4, 0],
+    );
+    ptx_bad = ".version 8.0\n.target sm_80\n.address_size 32\n.visible .entry k() {\n  ret;\n}\n";
+    ptx_div = ".version 8.0\n.target sm_80\n.address_size 64\n.visible .entry k() {\n"
+        ++ "  .reg .u32 %r1; .reg .pred %p1;\n  mov.u32 %r1, %tid.x; setp.lt.u32 %p1, %r1, 16;\n"
+        ++ "  @%p1 bar.sync 0;\n  ret;\n}\n";
+    v_ok = match kv_verify_ptx_text(ptx_bad) { #invalidPtxTarget -> true, _ -> false }
+        && match kv_verify_ptx_text(ptx_div) { #divergentBarrier -> true, _ -> false }
+        && !spv_ok([0, 0, 0, 0, 0]);
+    if !both_err(fn_call, 1) || !both_err(fn_bi_add, 1) { 31 } else if !both_err(fn_sym, 2) {
+        32
+    } else if !both_err(fn_lz, 3) || !both_err(fn_tz, 3) || !both_err(fn_wp, 3) { 33 } else if !both_err(
+        fn_bad_p,
+        4,
+    ) { 34 } else if !both_err(fn_bad_b, 5) { 35 } else if !both_err(fn_unalign, 6) { 36 } else if !v_ok {
+        37
+    } else { 0 }
+}
+
+/// 4. Packed `[f32]` and `@unboxed` `Vec2`/`Vec3`/`Vec4`/struct CUDA vs Vulkan `std430` coalescing.
+local test_packed_f32_unboxed_layouts() -> int {
+    sp_st = GpuVecKernelSpec(kind: #vecStencil, dtype: #f32, align_bytes: 16, contiguous: true);
+    e2e_ok = match gpu_verify_emitted_f32_kernel(sp_st, #packedF32, 4) {
+        (rep is GpuEndToEndCoalesceReport) -> rep.layout.can_coalesce_v4_f32
+            && rep.ptx.ld_v4_f32_count > 0
+            && rep.ptx.st_v4_f32_count > 0
+            && rep.spv.vec4_f32_count > 0,
+        _ -> false,
+    };
+    v4_ok = match gpu_verify_emitted_f32_kernel(sp_st, #unboxedVec4, 16) {
+        (rep is GpuEndToEndCoalesceReport) -> rep.layout.std430_stride == 16 && rep.layout.ptx_vec_width == 4,
+        _ -> false,
+    };
+    v3_ok = match gpu_verify_buf_layout(#unboxedVec3, 16, 16, true, true) {
+        (la is GpuLayoutAudit) -> la.std430_align == 16 && la.std430_stride == 16,
+        _ -> false,
+    }
+        && match gpu_verify_buf_layout(#unboxedVec3, 12, 16, true, true) {
+            #invalidStd430Stride -> true,
+            _ -> false,
+        }
+        && match gpu_verify_buf_layout(#unboxedVec3, 12, 4, true, false) {
+            (la is GpuLayoutAudit) -> la.elem_size == 12 && la.std430_stride == 12,
+            _ -> false,
+        };
+    st_vk = GpuUnboxedStructSpec(
+        fields: [#f32, #vec3f32],
+        offsets: [0, 16],
+        stride_bytes: 32,
+        base_align_bytes: 16,
+        is_vulkan_std430: true,
+    );
+    st_ok = match gpu_verify_unboxed_layout(st_vk) {
+        (la is GpuLayoutAudit) -> la.std430_align == 16 && la.std430_stride == 32,
+        _ -> false,
+    }
+        && match gpu_verify_unboxed_layout(st_vk with { offsets = [0, 4] }) {
+            #invalidStd430Offset -> true,
+            _ -> false,
+        }
+        && match gpu_verify_unboxed_layout(st_vk with { fields = [#f32, #boxedRef], offsets = [] }) {
+            #invalidLayout -> true,
+            _ -> false,
+        };
+    if !e2e_ok { 41 } else if !v4_ok { 42 } else if !v3_ok { 43 } else if !st_ok { 44 } else { 0 }
+}
+
+local chk_dlpack_span(dev: DlDevice, dt: DlDataType, shp: [int], req: int) -> bool = match dlp_build_managed(
+    dev,
+    dt,
+    shp,
+    [],
+    0,
+    req,
+    0,
+) {
+    (mt is DlManagedTensor) -> mt.required_bytes == req
+        && mt.is_c_contiguous
+        && mt.is_zero_copy
+        && match dlp_verify_encoded_words(dlp_encode_managed_words(mt), req) {
+            (n is int) -> n == req,
+            _ -> false,
+        },
+    _ -> false,
+};
+
+/// 5. Packed `f16`/`f32`/`f64` DLPack `std430` vs CUDA layouts, round-trip wire verification, & `fp16` codec.
+local test_packed_f16_f32_f64_dlpack_and_quant() -> int {
+    (cuda, vk, mtl) = (
+        DlDevice(device_type: K[#dev_cuda], device_id: 0),
+        DlDevice(device_type: K[#dev_vulkan], device_id: 0),
+        DlDevice(device_type: K[#dev_metal], device_id: 0),
+    );
+    (f16, f32, f64) = (
+        DlDataType(code: K[#dl_float], bits: 16, lanes: 1),
+        DlDataType(code: K[#dl_float], bits: 32, lanes: 1),
+        DlDataType(code: K[#dl_float], bits: 64, lanes: 1),
+    );
+    (f16x3, f32x3, f64x3) = (
+        DlDataType(code: K[#dl_float], bits: 16, lanes: 3),
+        DlDataType(code: K[#dl_float], bits: 32, lanes: 3),
+        DlDataType(code: K[#dl_float], bits: 64, lanes: 3),
+    );
+    al_ok = dlp_vulkan_std430_align(f16) == 2
+        && dlp_vulkan_std430_align(f32) == 4
+        && dlp_vulkan_std430_align(f64) == 8
+        && dlp_vulkan_std430_align(f16x3) == 8
+        && dlp_vulkan_std430_align(f32x3) == 16
+        && dlp_vulkan_std430_align(f64x3) == 32;
+    sp_ok = chk_dlpack_span(cuda, f16, [4, 8], 64)
+        && chk_dlpack_span(vk, f16, [4, 8], 64)
+        && chk_dlpack_span(cuda, f32, [4, 8], 128)
+        && chk_dlpack_span(vk, f32, [4, 8], 128)
+        && chk_dlpack_span(cuda, f64, [4, 8], 256)
+        && chk_dlpack_span(vk, f64, [4, 8], 256)
+        && chk_dlpack_span(cuda, f16x3, [4], 24)
+        && chk_dlpack_span(vk, f16x3, [4], 32)
+        && chk_dlpack_span(cuda, f32x3, [4], 48)
+        && chk_dlpack_span(vk, f32x3, [4], 64)
+        && chk_dlpack_span(cuda, f64x3, [4], 96)
+        && chk_dlpack_span(vk, f64x3, [4], 128);
+    bf16 = DlDataType(code: K[#dl_bfloat], bits: 16, lanes: 1);
+    bad_f24 = DlDataType(code: K[#dl_float], bits: 24, lanes: 1);
+    fc_ok = match dlp_validate_dtype(vk, bf16) { #unsupportedDeviceDtype -> true, _ -> false }
+        && match dlp_validate_dtype(mtl, f64) { #unsupportedDeviceDtype -> true, _ -> false }
+        && match dlp_validate_dtype(cuda, bad_f24) { #invalidDtype -> true, _ -> false }
+        && match dlp_build_managed(vk, f32, [4], [], 2, 64, 0) { #invalidStride -> true, _ -> false }
+        && match dlp_build_managed(vk, f64, [4], [], 4, 64, 0) { #invalidStride -> true, _ -> false }
+        && match dlp_build_managed(vk, f16, [4, 8], [], 0, 60, 0) { #bufferTooSmall -> true, _ -> false }
+        && match dlp_build_managed(cuda, f32, [4], [0], 0, 16, 0) {
+            #mutableBroadcastAlias -> true,
+            _ -> false,
+        };
+    info16 = qf_carrier_info(K[#qf_fp16]);
+    q_ok = info16.bits == 16
+        && info16.exp_bits == 5
+        && info16.mant_bits == 10
+        && !info16.storage_only
+        && !qf_aliasing_compatible(K[#qf_fp16], K[#qf_bf16])
+        && match qf_float_decode(K[#qf_fp16], qf_float_encode(K[#qf_fp16], -1.5)) {
+            (v is f64) -> f64_eq(v, -1.5),
+            _ -> false,
+        }
+        && match qf_float_decode(K[#qf_fp16], qf_float_encode(K[#qf_fp16], 3.25)) {
+            (v is f64) -> f64_eq(v, 3.25),
+            _ -> false,
+        }
+        && match qf_check_policy(99, true, false, false) { #unknownFormat -> true, _ -> false }
+        && match qf_check_policy(K[#qf_fp16], false, false, false) {
+            #silentPrecisionDowngrade -> true,
+            _ -> false,
+        }
+        && match qf_check_policy(K[#qf_i4], true, false, true) { #storageOnlyCarrier -> true, _ -> false }
+        && match qf_check_policy(K[#qf_fp16], true, true, false) { #cryptosafeViolation -> true, _ -> false };
+    if !al_ok { 51 } else if !sp_ok { 52 } else if !fc_ok { 53 } else if !q_ok { 54 } else { 0 }
+}
+
+main() -> int {
+    r1 = test_zir_ptx_spirv_emission();
+    if r1 != 0 { r1 } else {
+        r2 = test_ptx_spirv_exec_parity();
+        if r2 != 0 { r2 } else {
+            r3 = test_fail_closed_unsupported_ops();
+            if r3 != 0 { r3 } else {
+                r4 = test_packed_f32_unboxed_layouts();
+                if r4 != 0 { r4 } else { test_packed_f16_f32_f64_dlpack_and_quant() }
+            }
+        }
+    }
+}
