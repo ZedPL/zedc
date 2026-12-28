@@ -134,7 +134,49 @@ ownership rule as foreign `with release(f)` handles):
 | `spawn(argv)` / `run(argv)` | `Process` / `{ stdout, stderr, status }` | Stops & reaps child | `port(Process)` |
 | `connect(address)` | `{ input: Stream(u8), output: Stream(u8) }` | Closes socket | `port(Socket)` |
 | `listen(address)` | `Stream({ input, output })` | Closes listener | `port(Socket)` |
+| `netTcpListen(addr)` / `netTcpConnect(addr)` / `netTcpAccept(fd)` | `int \| #permissionDenied \| #ioError \| #timeout` (`netTcpAccept` also `\| #notFound`) | Explicit `netClose(fd)` (`SOCK_CLOEXEC`) | `port(Socket)` (`#net`) |
+| `netTcpSend(fd, s)` / `netTcpRecv(fd, max)` / `netTcpSendBytes` / `netTcpRecvBytes` / `netTcpShutdown` | `int` / `Utf8String` / `Bytes` / `#ok` `\| #notFound \| #permissionDenied \| ...` | Socket remains open until `netClose(fd)` | `port(Socket)` (`#net`) |
+| `netUdpBind(addr)` / `netUdpSendTo` / `netUdpRecvFrom` / `netUdpSendToBytes` / `netUdpRecvFromBytes` | `int` / `(Utf8String, Utf8String)` / `(Utf8String, Bytes)` `\| ...` | Explicit `netClose(fd)` (`SOCK_CLOEXEC`) | `port(Socket)` (`#net`) |
+| `netUnixListen(path)` / `netUnixConnect(path)` / `netUnixAccept(fd)` | `int \| #permissionDenied \| #ioError \| #timeout` (`netUnixAccept` also `\| #notFound`) | Explicit `netClose(fd)` (`AF_UNIX`) | `port(Socket)` (`#net`) |
+| `netLocalAddr(fd)` / `netPeerAddr(fd)` / `netSet*` / `netPoll(fd, ev, ms)` / `netClose(fd)` | `Utf8String` / `#ok` / `int` `\| #notFound \| #permissionDenied \| #ioError \| #timeout` | `netClose(fd)` releases OS descriptor | `port(Socket)` (`#net`) |
+| `dns_resolve_host(host)` / `dns_resolve_host_all(host)` / `dns_resolve_reverse(ip)` | `#ok(Utf8String)` / `#ok([Utf8String])` `\| #err(DnsResolveErr)` | Closes transient UDP/TCP resolver socket before return | `port(Socket)` (`#net`) |
 | `readLine()` | `Utf8String \| () \| #permissionDenied \| #invalidUtf8 \| #ioError \| #timeout` | None (`()` on EOF) | `stdio` |
+
+### Live Multi-OS TCP/UDP/Unix Socket Ports and Pure-Zed DNS Resolution (`PortCaps = [#net]` / `port(Socket)`)
+
+**Normative.** Live incoming and outgoing network I/O is capability-gated behind `port(Socket)` in `zed.manifest` (canonicalized from short alias `net`) and module-level `PortCaps = [#net];` (also accepting `#socket`, `"net"`, `"socket"`, `"port(Socket)"`, `"all"`, or `net: true` in `zed/selfhost/stage1_driver/lower_chunks_net.zed::mod_port_caps_allows_net`). Every socket builtin carries `readsExternal` / `writesExternal` (`commutes(#none)` by default) and fails closed at compile time to `#permissionDenied` with zero external runtime calls whenever the owning unit omits the network capability grant.
+
+1. **25 Capability-Gated Surface Socket Builtins (`zed/selfhost/stage1_driver/lower_builtins_table.zed`, `zed/selfhost/resolve/grants_caps_base.zed`):**
+   - **Incoming & outgoing TCP streams (`s1_gap_net.zed`):** `netTcpListen(addr)` (`SO_REUSEADDR`, `SOCK_CLOEXEC`, backlog `128`), `netTcpConnect(addr)` (IPv4 `host:port` and IPv6 `[addr]:port`), `netTcpAccept(fd)` (`accept4(..., SOCK_CLOEXEC)`), `netTcpSend(fd, text)` (`MSG_NOSIGNAL` full-write loop), `netTcpRecv(fd, max_bytes)` (UTF-8 validated, `""` on EOF, `#invalidUtf8` on malformed bytes, `#limitExceeded` on invalid cap), `netTcpSendBytes(fd, bytes)`, `netTcpRecvBytes(fd, max_bytes)` (lossless binary `Bytes`), and `netTcpShutdown(fd, how)` (`0` read, `1` write, `2` both).
+   - **Connectionless UDP datagrams (`s1_gap_net_dgram.zed`):** `netUdpBind(addr)`, `netUdpSendTo(fd, addr, text)`, `netUdpRecvFrom(fd, max_bytes)` returning `(peer_addr, body)`, `netUdpSendToBytes(fd, addr, bytes)`, and `netUdpRecvFromBytes(fd, max_bytes)` returning `(peer_addr, payload)`.
+   - **Local `AF_UNIX` stream sockets (`s1_gap_net_dgram.zed`):** `netUnixListen(path)`, `netUnixConnect(path)`, and `netUnixAccept(fd)`.
+   - **Introspection, options, readiness polling, and teardown (`s1_gap_net.zed`):** `netLocalAddr(fd)`, `netPeerAddr(fd)`, `netSetReadTimeout(fd, timeout_ms)`, `netSetWriteTimeout(fd, timeout_ms)`, `netSetNodelay(fd, enable)`, `netSetKeepalive(fd, enable)`, `netSetNonblocking(fd, enable)`, `netPoll(fd, events, timeout_ms)` (`POLLIN = 1`, `POLLOUT = 4`, `POLLERR = 8`, `POLLHUP = 16`, `POLLNVAL = 32`), and `netClose(fd)`.
+2. **Multi-OS Zero-C-Shim Socket Substrate (`zed/prelude/rt_os/`):**
+   - **Linux (`os_net_linux.zed`):** Direct `__rt_syscall6` for `x86_64` (`socket = 41`, `connect = 42`, `accept4 = 288`, `poll = 7`) and `asm-generic` `aarch64`/`riscv64` (`socket = 198`, `connect = 203`, `accept4 = 242`, `ppoll = 73`) with `EINTR` automatic retry and zero `libc`.
+   - **macOS (`os_net_macos.zed`):** Darwin BSD ABI over `/usr/lib/libSystem.B.dylib` (`sin_len = 16`, `sin6_len = 28`, `AF_INET6 = 30`, `SO_NOSIGPIPE = 0x1022`, `SOL_SOCKET = 0xffff`).
+   - **Windows (`os_net_windows.zed`):** Winsock2 `ws2_32.dll` ABI with refcounted `WsaLifecycle` (`WSAStartup`/`WSACleanup`), `AF_INET6 = 23`, 16-byte `WSAPOLLFD` / `WSAPoll` event-bit translation, and `WSAGetLastError` mapping.
+   - **WASI (`os_net_wasi.zed`):** `wasi_snapshot_preview1` (`sock_accept`, `sock_recv`, `sock_send`, `sock_shutdown`, `fd_close`, `poll_oneoff`) and WASI Preview 2 (`wasi:sockets/tcp@0.2.0`, `wasi:sockets/udp@0.2.0`, `wasi:sockets/instance-network@0.2.0`, `wasi:io/poll@0.2.0`).
+3. **Pure-Zed RFC-1035 DNS Resolution (Zero `libc` `getaddrinfo`):**
+   - **Pure-Zed OS resolver (`zed/prelude/rt_os/os_net_dns{,_sys,_wire}.zed`):** Exposes `dns_resolve_host`, `dns_resolve_host_all`, `dns_resolve_reverse`, `dns_resolve_with_config`, `dns_resolve_reverse_with_config`, `dns_parse_hosts`, `dns_parse_resolv_conf`, `dns_expand_search`, `dns_query_server`, `dns_parse_host_port`, `dns_canonical_ip`, and `dns_reverse_name`, plus cross-OS `getaddrinfo` ABI codecs (`dns_addrinfo_encode`, `dns_addrinfo_decode`, `dns_gai_symbol`).
+   - **Pure-RT C-ABI exports (`zed/prelude/rt_exports_s1_gap/s1_gap_net_dns{,_sys,_wire}.zed`):** Exports `s1_net_resolve_host`, `s1_net_resolve_host_all`, `s1_net_resolve_reverse`, `s1_net_resolve_reverse_word`, and `s1_net_parse_host_port` into `libzed_rt_pure_full.a` with zero `getaddrinfo`/`getnameinfo`/`gethostbyname` references.
+   - **Deterministic lookup pipeline & safety:** Resolves in strict order: (1) IPv4 and RFC 5952 IPv6 literal canonicalization fast-path, (2) `/etc/hosts` lookup (overridable via `ZED_DNS_HOSTS_FILE`), (3) `localhost` / `localhost.localdomain` fast-path (`["127.0.0.1", "::1"]`), and (4) `/etc/resolv.conf` (`nameserver`, `search`, `domain`, `options ndots/timeout/attempts`; overridable via `ZED_DNS_RESOLV_CONF`, `ZED_DNS_PORT`, `ZED_DNS_TIMEOUT_MS`) issuing RFC 1035 UDP `A` + `AAAA` queries with bounded 8-hop `CNAME` chasing, automatic `TC=1` 2-byte length-prefixed TCP fallback, reverse `in-addr.arpa`/`ip6.arpa` `PTR` lookup, and fail-closed compression-pointer loop rejection (`#pointerLoop` / `#malformedPacket`).
+
+<pre><code><i>// Capability-gated loopback TCP + UDP round-trip using pure-Zed socket builtins.</i>
+PortCaps = [<b>#net</b>];
+
+tcp_echo_once() -&gt; <b>Utf8String</b> | <b>#permissionDenied</b> | <b>#ioError</b> | <b>#timeout</b> | <b>#notFound</b> {
+    lfd = netTcpListen("127.0.0.1:0");
+    addr = netLocalAddr(lfd);
+    cfd = netTcpConnect(addr);
+    _ev = netPoll(lfd, 1, 2000);
+    sfd = netTcpAccept(lfd);
+    _sent = netTcpSend(cfd, "ping");
+    got = netTcpRecv(sfd, 64) <b>else</b> <b>#limitExceeded</b> -&gt; <b><i>@sentinel</i></b> "", <b>#invalidUtf8</b> -&gt; <b><i>@sentinel</i></b> "";
+    _c1 = netClose(sfd);
+    _c2 = netClose(cfd);
+    _c3 = netClose(lfd);
+    got
+}</code></pre>
 | `readStdinBytes(limit)` | `Bytes \| #permissionDenied \| #invalidLimit \| #ioError \| #timeout` | None (`limit >= 0` raw byte cap) | `stdio` |
 | `readFile(path)` / `writeFile(path, text)` | `Utf8String \| #notFound \| ...` / `() \| #permissionDenied \| ...` | Closes FD before return (`PortCaps` path-checked) | `port(Files)` (`fs`) |
 | `readBytes(path)` / `readFileBytes(path)` | `Bytes \| #notFound \| #permissionDenied \| #ioError \| #timeout` | Closes FD before return (raw binary, zero UTF-8 transcoding) | `port(Files)` (`fs`) |

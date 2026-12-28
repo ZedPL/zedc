@@ -8,11 +8,10 @@
   in-memory values/functions for top-level stores, `main::files`, or prelude
   constructors during test rows (zero runtime cost; written ports checked via
   result record `{ result:, portName: }`).
-- **`@nonblocking`:** Every port op and FFI call can block unless marked
-  `@nonblocking` (no `@blocking` keyword exists; `@stateless` implies
-  `@nonblocking`). Inherited transitively across calls (`f::blocking`); checked
-  statically on Zed functions (including implicit last-use foreign releases)
-  and graded `Assumed(site)` on FFI declarations.
+- **`@nonblocking` (`O(1)` Opt-In vs. Default-Blocking Ports):** Every port operation (`#blockingPortOp(p)`), unannotated `@foreign` call (`#unannotatedForeign(f)`), implicit last-use `with release(f)` destructor (`#blockingReleaseHandler(h)`), and transitive blocking callee (`#blockingCallee(c)`) **defaults to blocking** — Zed has **no** `async`, `await`, or `@blocking` surface keywords, eliminating function coloring. Opt-in `@nonblocking` (and `@stateless`, which implies `@nonblocking`) enforces `O(1)` never-blocking execution along every live path through a strict 3-state monotone lattice (`zed/selfhost/check/order_facet/nonblocking.zed`):
+  - **`#nonblocking`:** Statically verified never-blocking on every live path (dead/pruned branches excluded; any port touched inside a `@nonblocking` function MUST carry both `nonblocking` and a non-blocking overflow policy `#full`, `#dropOldest`, or `#dropNewest` — never `#block`).
+  - **`#assumedNonblocking(foreign_name, span)`:** Reaches a trusted `@foreign` declaration annotated `@nonblocking` / `@stateless` (flagged as an error `e_nonblocking_assumed_strict` under `--strict`).
+  - **`#blocking(BlockingReason, span)`:** Reaches a blocking port op, unannotated FFI call, blocking release handler, or live conditional branch calling a blocking callee (total order `#nonblocking < #assumedNonblocking < #blocking` via `nonblocking_join`). Calling a `#blocking` callee from `@nonblocking` emits `NonblockingViolation` (`e_nonblocking_violation`) with the exact live `call_chain` witness; blocking status propagates transitively via `f::blocking`.
 - **Time & Low-Overhead Nanosecond Monotonic Timer (`monotonic_ns_fast` / `Timer`):**
   `type Duration = rat with units("s");` and `struct Instant { s: Duration }`
   measure elapsed monotone SI seconds (`CLOCK_BOOTTIME`, counting suspends).
@@ -105,9 +104,19 @@ rejected — **no blocking data structure can be written in pure Zed**.
 
 - **`v::batches`:** A read-only input view returning `Stream([T])` of non-empty
   arrival batches up to the port's bound (recorded for replay).
-- **Threadless blocking:** Waiting on `#block` suspends the region continuation
-  on a FIFO waiter list or toggles `epoll` interest (`EPOLLIN` off when full)
-  without holding an OS thread or polling.
+- **Threadless M:N park-on-block carrier reuse:** Waiting on `#block` (whether
+  on a socket read/accept/connect, a full bounded output buffer, or an empty
+  input stream) never pins a 1:1 OS thread or busy-polls. Instead, the runtime
+  parks the logical region continuation on a FIFO waiter list, arms or disarms
+  readiness interest in the target OS reactor (`io_uring`/`epoll` on Linux,
+  `kqueue` on macOS, IOCP/`WSAPoll` on Windows, `poll_oneoff` on WASI — e.g.
+  toggling `EPOLLIN` off when a bounded queue hits high water), and immediately
+  returns the OS carrier thread to the Heartbeat work-stealing scheduler to run
+  other ready tasks. When readiness or queue space resumes, the parked
+  continuation is re-enqueued onto a carrier thread with exact Perceus RC
+  preservation. On single-core, `--no-threads`, or `wasm32` targets, `S0`
+  collapses the scheduler to cooperative single-thread `SerialScheduler`
+  (`0 B` thread-pool overhead).
 
 ### Derived Internal Queue Sizes and Deadlock Freedom
 
