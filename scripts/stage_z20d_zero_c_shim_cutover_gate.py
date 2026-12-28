@@ -925,7 +925,8 @@ def compile_archive_zed_unit(
     spec: tuple[str, str, bool, tuple[tuple[str, str], ...], tuple[str, ...]],
 ) -> tuple[str, set[str]]:
     oname, zrel, loc_mangled, redefs, loc_exact = spec
-    zpath = repo_root / zrel
+    zp_raw = Path(zrel)
+    zpath = zp_raw if zp_raw.is_absolute() else (repo_root / zrel)
     obj = obj_dir / oname
     emit_env = {k: v for k, v in os.environ.items() if k != "ZED_S1_VERIFY_LIVE_ZERO"}
     run_cmd([str(compiler), "emit-obj", str(zpath), str(obj)], cwd=repo_root, env=emit_env)
@@ -970,6 +971,7 @@ def build_full_unified_archive(
     *,
     jobs: int,
     json_mode: bool,
+    valgrind_slab: bool = False,
 ) -> tuple[Path, Path, set[str], dict[str, Any]]:
     obj_dir = work_dir / "full_objs"
     obj_dir.mkdir(parents=True, exist_ok=True)
@@ -979,10 +981,27 @@ def build_full_unified_archive(
     tail_units_list = opt_meta.get("zed/prelude/rt_exports_s1_tail", {}).get("units", [])
     has_tail_bytes = any(u.endswith("/s1_tail_bytes_abi.zed") for u in tail_units_list)
 
+    vg_slab_src: str | None = None
+    if valgrind_slab:
+        abi_dir = repo_root / "zed/prelude/rt_exports_s1_abi"
+        vg_stage = work_dir / "vg_slab_stage"
+        vg_stage.mkdir(parents=True, exist_ok=True)
+        for fname in (
+            "zed.manifest",
+            "s1_abi_slab_rc.zed",
+            "s1_abi_slab_aux.zed",
+            "s1_abi_slab_pool.zed",
+        ):
+            shutil.copy2(abi_dir / fname, vg_stage / fname)
+        shutil.copy2(abi_dir / "s1_vg_slab_enabled.zed", vg_stage / "s1_abi_slab_hooks.zed")
+        vg_slab_src = str((vg_stage / "s1_abi_slab_rc.zed").resolve())
+
     z20a_adjusted: list[
         tuple[str, str, bool, tuple[tuple[str, str], ...], tuple[str, ...]]
     ] = []
     for oname, zrel, loc_m, redefs, loc_ex in Z20A_ARCHIVE_ZED_UNITS:
+        if oname == "z13_slab_rc.o" and vg_slab_src is not None:
+            zrel = vg_slab_src
         if oname == "z14_coll_clo_io.o" and has_gap:
             seen = {old for old, _ in redefs}
             redefs = (*redefs, *(p for p in Z14_GAP_REDEFS if p[0] not in seen))
@@ -1063,6 +1082,26 @@ def build_full_unified_archive(
             work_dir / "run_start.zed",
             start_o,
         )
+        fut_vg = None
+        vg_req_o = obj_dir / "z20a_vg_client_req.o"
+        if valgrind_slab:
+            vg_rel = "zed/prelude/rt_exports_s1_abi/s1_vg_client_req_elf.zed"
+            m_vg = re.search(
+                r"VG_CLIENT_REQ_OBJ_BYTES\s*=\s*(\d+)\s*;",
+                (repo_root / vg_rel).read_text(encoding="utf-8"),
+            )
+            if not m_vg:
+                raise RuntimeError(f"missing VG_CLIENT_REQ_OBJ_BYTES in {vg_rel}")
+            fut_vg = ex.submit(
+                emit_packed_elf64_from_zed,
+                repo_root,
+                compiler,
+                vg_rel,
+                "emit_vg_client_req_obj_packed",
+                int(m_vg.group(1)),
+                work_dir / "run_vg_req.zed",
+                vg_req_o,
+            )
 
         for fut in futs:
             oname, undefs = fut.result()
@@ -1081,8 +1120,14 @@ def build_full_unified_archive(
         fut_start.result()
         all_undefs |= nm_undefs(prims_o) | nm_undefs(tramp_o)
         member_names.extend([prims_o.name, tramp_o.name])
+        if fut_vg is not None:
+            fut_vg.result()
+            all_undefs |= nm_undefs(vg_req_o)
+            member_names.append(vg_req_o.name)
 
-    archive_a = work_dir / "libzed_rt_pure_full.a"
+    archive_a = work_dir / (
+        "libzed_rt_pure_valgrind.a" if valgrind_slab else "libzed_rt_pure_full.a"
+    )
     run_cmd(["ar", "rcs", str(archive_a), *member_names], cwd=obj_dir)
     if archive_a.read_bytes()[:8] != b"!<arch>\n":
         raise RuntimeError(f"{archive_a}: invalid archive magic")
@@ -1168,6 +1213,7 @@ def build_full_unified_archive(
         "unresolved_internal_undefs": 0,
         "forbidden_c_shim_libc_undefs": 0,
         "start_obj_bytes": start_o.stat().st_size,
+        "valgrind_slab": bool(valgrind_slab),
     }
     return archive_a, start_o, defined_set, arch_info
 
@@ -2001,6 +2047,11 @@ def main() -> int:
         help="Directly emit full ELF64 .o for stage1_driver/main.zed and zedc_host/main.zed (slow)",
     )
     parser.add_argument(
+        "--valgrind-slab",
+        action="store_true",
+        help="Opt-in compile-time Valgrind Memcheck slab hooks + 16B redzones (libzed_rt_pure_valgrind.a)",
+    )
+    parser.add_argument(
         "--out-archive",
         default=None,
         help="Optional output path to copy built libzed_rt_pure_full.a before temp cleanup",
@@ -2055,9 +2106,14 @@ def main() -> int:
         # 1. Style, non-circularity, purity & compiler checks
         audit_z20d_and_ecs_sources(repo_root, compiler, v21_compiler, json_mode=json_mode)
 
-        # 2. Build unified zero-duplicate libzed_rt_pure_full.a + pure-Zed CRT-free z20a_start.o
+        # 2. Build unified zero-duplicate libzed_rt_pure_full.a (or _valgrind.a) + z20a_start.o
         archive_a, start_o, arch_defs, arch_info = build_full_unified_archive(
-            repo_root, compiler, work_dir, jobs=args.jobs, json_mode=json_mode
+            repo_root,
+            compiler,
+            work_dir,
+            jobs=args.jobs,
+            json_mode=json_mode,
+            valgrind_slab=bool(args.valgrind_slab),
         )
         start_defs = nm_defined_globals(start_o)
         defined_all = arch_defs | start_defs

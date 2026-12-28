@@ -166,27 +166,34 @@ def resolve_or_build_pure_rt(
     start_obj: Path | None = None,
     jobs: int = 4,
     json_mode: bool = True,
+    valgrind_slab: bool = False,
 ) -> tuple[Path, Path]:
-    """Return `(libzed_rt_pure_full.a, z20a_start.o)` (or staged equivalent), auto-building if needed."""
-    arc, st = find_existing_pure_rt(
-        repo_root, compiler, rt_archive=rt_archive, start_obj=start_obj
-    )
-    if arc is not None and st is not None:
-        return arc, st
-    if rt_archive is not None or start_obj is not None:
-        raise RuntimeError(
-            f"Incomplete explicit pure-Zed runtime paths: archive={arc or rt_archive} start={st or start_obj}"
+    """Return `(libzed_rt_pure_full.a|libzed_rt_pure_valgrind.a, z20a_start.o)`, auto-building if needed."""
+    if not valgrind_slab or rt_archive is not None:
+        arc, st = find_existing_pure_rt(
+            repo_root, compiler, rt_archive=rt_archive, start_obj=start_obj
         )
+        if arc is not None and st is not None:
+            return arc, st
+        if rt_archive is not None or start_obj is not None:
+            raise RuntimeError(
+                f"Incomplete explicit pure-Zed runtime paths: archive={arc or rt_archive} start={st or start_obj}"
+            )
 
     scripts_dir = repo_root / "scripts"
     if str(scripts_dir) not in sys.path:
         sys.path.insert(0, str(scripts_dir))
     import stage_z20d_zero_c_shim_cutover_gate as z20d  # noqa: E402
 
-    rt_dir = work_dir / "pure_rt_z20d"
+    rt_dir = work_dir / ("pure_rt_z20d_valgrind" if valgrind_slab else "pure_rt_z20d")
     rt_dir.mkdir(parents=True, exist_ok=True)
     built_arc, built_st, _, _ = z20d.build_full_unified_archive(
-        repo_root, compiler, rt_dir, jobs=max(1, jobs), json_mode=json_mode
+        repo_root,
+        compiler,
+        rt_dir,
+        jobs=max(1, jobs),
+        json_mode=json_mode,
+        valgrind_slab=valgrind_slab,
     )
     return built_arc.resolve(), built_st.resolve()
 
@@ -532,6 +539,11 @@ def _cli(argv: Sequence[str] | None = None) -> int:
     p_b.add_argument("--compiler", required=True, help="Path to Zed compiler binary")
     p_b.add_argument("--out-dir", required=True, help="Output directory for archive and start object")
     p_b.add_argument("--jobs", type=int, default=4, help="Parallel emit-obj workers")
+    p_b.add_argument(
+        "--valgrind-slab",
+        action="store_true",
+        help="Build opt-in Valgrind Memcheck slab archive (libzed_rt_pure_valgrind.a)",
+    )
 
     p_l = sub.add_parser("link", help="Link object(s) via ld.lld -static -nostdlib")
     p_l.add_argument("--rt-archive", required=True)
@@ -552,9 +564,16 @@ def _cli(argv: Sequence[str] | None = None) -> int:
         out_dir = Path(args.out_dir).resolve()
         out_dir.mkdir(parents=True, exist_ok=True)
         arc, st = resolve_or_build_pure_rt(
-            repo_root, Path(args.compiler).resolve(), out_dir, jobs=args.jobs, json_mode=True
+            repo_root,
+            Path(args.compiler).resolve(),
+            out_dir,
+            jobs=args.jobs,
+            json_mode=True,
+            valgrind_slab=bool(args.valgrind_slab),
         )
-        dst_arc = out_dir / "libzed_rt_pure_full.a"
+        dst_arc = out_dir / (
+            "libzed_rt_pure_valgrind.a" if args.valgrind_slab else "libzed_rt_pure_full.a"
+        )
         dst_st = out_dir / "z20a_start.o"
         if arc.resolve() != dst_arc.resolve():
             shutil.copy2(arc, dst_arc)
