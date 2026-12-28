@@ -1,0 +1,490 @@
+//! Pure-Zed RTG test suite for `w213_24_area7_bimap_keypath_remap`: `BiMap` (`K <-> V`), `KeyPath`
+//! (`Struct.field::ref` get/set/compose), and `#remap` collection remapping wired end-to-end into
+//! `stage1_driver` + pure-RT (`PortCaps = []`, zero C shims, zero Perceus RC leaks under
+//! `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1` and Valgrind Memcheck).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, interner_new};
+import ir.{IR_CALL_INDIRECT, IR_CONST_I64, IR_OR, IR_SHL, IR_SHR};
+import span.types.{file_id_new};
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+import syntax.ast.ids.{DeclId, ExprId};
+import syntax.parser.{parse_module_with_mode};
+import stage1_driver.closure_fv.{collect_free_vars};
+import stage1_driver.ir_build.{IrBuilder, irb_const_i64, irb_new};
+import stage1_driver.lower_bimap_remap.{
+    lower_bimap_invert,
+    try_lower_bimap_keypath_call,
+    try_lower_bimap_method,
+    try_lower_keypath_method,
+};
+import stage1_driver.lower_frames.{Emit, ExtPool, LowerRo, LowerSt, LowerVal, Machine, ext_pool_new};
+import stage1_driver.lower_remap_exec.{start_lower_remap, step_remap_frame};
+import stage1_driver.lower_sym_ref.{lower_read_facet_expr};
+import stage1_driver.parse_decl.{parse_stage1_module};
+import stage1_driver.rc_meta.{s1_type_word_is_rc, s1_type_word_rc_tri};
+import stage1_driver.rodata.{rodata_pool_new};
+import stage1_driver.s1_type_res.{resolve_s1_type};
+import stage1_driver.s1_types.{S1Type, s1_type_describe};
+import stage1_driver.types.{ModuleEnv, StructLayout};
+
+local type Str = Utf8String;
+
+struct Leaf { val: int }
+
+struct Inner { tag: Str, leaf: Leaf }
+
+struct Outer { inner: Inner, count: int, label: Str }
+
+local mk_sl(name: Str, fields: [Str], field_types: [S1Type]) -> StructLayout {
+    st = loop i {
+        initial .fi: Map(Str, int) = Map();
+        initial .hd: [bool] = [];
+        initial .da: [Str] = [];
+        initial .df: [int] = [];
+        while i < fields.len;
+        (fi', hd', da', df') = (fi.set(fields[i], i), hd.push(false), da.push(""), df.push(-1));
+    };
+    StructLayout(
+        name:,
+        fields:,
+        field_types:,
+        field_index: st.fi,
+        has_defaults: st.hd,
+        default_atoms: st.da,
+        default_fns: st.df,
+        is_local: false,
+    )
+}
+
+local mk_env() -> ModuleEnv {
+    l_sl = mk_sl("Leaf", ["val"], [#int]);
+    i_sl = mk_sl("Inner", ["tag", "leaf"], [#str, #struct("Leaf")]);
+    o_sl = mk_sl("Outer", ["inner", "count", "label"], [#struct("Inner"), #int, #str]);
+    sb = Map().set("Leaf", 0).set("Inner", 1).set("Outer", 2);
+    sc = Map().set("Leaf", "Leaf").set("Inner", "Inner").set("Outer", "Outer");
+    ModuleEnv(
+        fns: [],
+        fn_by_name: Map(),
+        fn_overloads: Map(),
+        foreigns: Map(),
+        methods: Map(),
+        structs: [l_sl, i_sl, o_sl],
+        struct_by_name: sb,
+        struct_canon: sc,
+        consts: Map(),
+        str_consts: Map(),
+        f64_consts: Map(),
+        const_fns: Map(),
+        aliases: Map(),
+        alias_canon: Map(),
+        alias_int_ranges: Map(),
+        unit_aliases: Set(),
+        atom_fields: Map(),
+        atom_tag_masks: Map(),
+        lambda_syms: Map(),
+        fnref_syms: Map(),
+    )
+}
+
+local has_ext(exts: ExtPool, sym: Str) -> bool = exts.by_name.contains(sym);
+
+local has_op(b: IrBuilder, op: int) -> bool = loop k {
+    initial .found = false;
+    while k < b.ops.len && !found;
+    if gi(b.ops, k, -1) == op {
+        found' = true;
+    };
+}.found;
+
+local parse_rhs(expr_src: Str) -> (AstArena, StringInterner, ExprId) | #fail {
+    (it1, po) = parse_module_with_mode(file_id_new(0), "x = " ++ expr_src ++ ";", interner_new(), #dotAssign);
+    if po.errors.len > 0 || po.top_decls.len == 0 { #fail } else {
+        match arena_decl(po.arena, po.top_decls[0]) { #bind(b) -> (po.arena, it1, b.value), _ -> #fail }
+    }
+}
+
+local mk_ro_m(me: ModuleEnv, a: AstArena, it: StringInterner) -> (LowerRo, Machine) {
+    ro = LowerRo(
+        arena: a,
+        it:,
+        mod_env: me,
+        wipe_vregs: [],
+        is_cryptosafe: false,
+        unit_idx: 0,
+        cur_fn_idx: 0,
+        ret_type: #int,
+    );
+    st = LowerSt(
+        b: irb_new(false),
+        env: Map(),
+        primed: Map(),
+        primed_written: Set(),
+        loop_vars: [],
+        loop_shapes: [],
+        loop_step_var: "",
+        in_loop: false,
+        break_jmps: [],
+        consts: Map(),
+        exts: ext_pool_new(),
+        rodata: rodata_pool_new(),
+        pending_closures: [],
+        terminated: false,
+    );
+    (ro, Machine(st:, frames: [], vals: []))
+}
+
+local res_alias(
+    a: AstArena,
+    it: StringInterner,
+    me: ModuleEnv,
+    ds: [DeclId],
+    idx: int,
+) -> S1Type = match ds[idx] {
+    #outOfBounds -> #any,
+    did -> match arena_decl(a, did) {
+        #typeAlias(ta) -> resolve_s1_type(a, it, me.struct_canon, me.aliases, me.alias_canon, ta.ty)
+            else #unknownType(_) -> #any,
+        _ -> #any,
+    },
+};
+
+/// Verifies `BiMap`, `K <-> V`, `KeyPath`, and `#remap` parsing, type resolution, and `closure_fv`.
+local test_parse_types_and_fv() -> int {
+    me = mk_env();
+    mod_src = "type BM1 = BiMap(Utf8String, int); type BM2 = Utf8String <-> int; "
+        ++ "type KP = KeyPath(Outer, int); bm_lit = { \"a\" <-> 1, \"b\" <-> 2 }; "
+        ++ "rm1 = bm_lit as k -> v into v -> k; "
+        ++ "rm2 = m as (a, b) -> v into (b, a) -> v >< (+); "
+        ++ "rm3 = g as k1 -> k2 -> v into k2 -> k1 -> v;";
+    ok_mod = match parse_stage1_module(mod_src) { #err(_) -> false, _ -> true };
+    (it1, po) = parse_module_with_mode(file_id_new(0), mod_src, interner_new(), #dotAssign);
+    (t0, t1, t2) = (
+        res_alias(po.arena, it1, me, po.top_decls, 0),
+        res_alias(po.arena, it1, me, po.top_decls, 1),
+        res_alias(po.arena, it1, me, po.top_decls, 2),
+    );
+    ok_ty = s1_type_describe(t0) == "Map(Utf8String, int)"
+        && s1_type_describe(t1) == "Map(Utf8String, int)"
+        && s1_type_describe(t2) == "KeyPath(Outer, int)"
+        && s1_type_word_rc_tri(t2) == 0
+        && !s1_type_word_is_rc(me, t2);
+    ok_fv = match parse_rhs("src_m as k -> v into (k + bonus) -> (v + scale) >< red_fn") {
+        #fail -> false,
+        (a, it, eid) -> {
+            z = #val(0, #int);
+            fenv: Map(Str, LowerVal) = Map()
+                .set("src_m", z)
+                .set("bonus", z)
+                .set("scale", z)
+                .set("red_fn", z)
+                .set("k", z)
+                .set("v", z);
+            fvs = collect_free_vars(a, it, eid, [], fenv);
+            fs = loop i {
+                initial .acc: Set(Str) = Set();
+                while i < fvs.len;
+                acc' = acc.insert(fvs[i]);
+            }.acc;
+            fs.contains("src_m")
+                && fs.contains("bonus")
+                && fs.contains("scale")
+                && fs.contains("red_fn")
+                && !fs.contains("k")
+                && !fs.contains("v")
+        },
+    };
+    if !ok_mod { 10 } else if !ok_ty { 11 } else if !ok_fv { 12 } else { 0 }
+}
+
+/// Verifies `BiMap` constructor, inverse, `get_inv`, `contains_val`, bijective upsert, and remove_val IR.
+local test_lower_bimap() -> int {
+    me = mk_env();
+    (b0, p_bm) = irb_const_i64(irb_new(false), 0);
+    (b1, v_k) = irb_const_i64(b0, 1);
+    (b2, v_v) = irb_const_i64(b1, 42);
+    em0 = Emit(b: b2, exts: ext_pool_new());
+    ok_ctor = match try_lower_bimap_keypath_call(me, em0, "BiMap", []) {
+        (em1, #val(v, #map(_, _))) -> gi(em1.b.ops, v, -1) == IR_CONST_I64 && gi(em1.b.imm, v, -1) == 0,
+        _ -> false,
+    };
+    ok_inv = match try_lower_bimap_method(me, em0, p_bm, #str, #int, "inv", []) {
+        (em1, #val(_, ty)) -> s1_type_describe(ty) == "Map(int, Utf8String)"
+            && has_ext(em1.exts, "s1_map_invert"),
+        _ -> false,
+    };
+    ok_get_inv = match try_lower_bimap_method(me, em0, p_bm, #str, #int, "get_inv", [#val(v_v, #int)]) {
+        (em1, #tagged(_, _, _)) -> has_ext(em1.exts, "s1_map_invert") && has_ext(em1.exts, "s1_map_get"),
+        _ -> false,
+    };
+    ok_has_v = match try_lower_bimap_method(me, em0, p_bm, #str, #int, "contains_val", [#val(v_v, #int)]) {
+        (em1, #val(_, #bool)) -> has_ext(em1.exts, "s1_map_invert") && has_ext(em1.exts, "s1_map_contains"),
+        _ -> false,
+    };
+    args_kv = [#val(v_k, #str), #val(v_v, #int)];
+    ok_ups = match try_lower_bimap_method(me, em0, p_bm, #str, #int, "bimap_set", args_kv) {
+        (em1, #val(_, ty)) -> s1_type_describe(ty) == "Map(Utf8String, int)"
+            && has_ext(em1.exts, "s1_map_invert")
+            && has_ext(em1.exts, "s1_map_get")
+            && has_ext(em1.exts, "s1_map_remove")
+            && has_ext(em1.exts, "s1_map_set_rc"),
+        _ -> false,
+    };
+    ok_rmv = match try_lower_bimap_method(me, em0, p_bm, #str, #int, "bimap_remove_val", [#val(v_v, #int)]) {
+        (em1, #val(_, ty)) -> s1_type_describe(ty) == "Map(Utf8String, int)"
+            && has_ext(em1.exts, "s1_map_remove"),
+        _ -> false,
+    };
+    args_f = [#val(p_bm, #map(#str, #int)), #val(v_k, #str), #val(v_v, #int)];
+    ok_free = match try_lower_bimap_keypath_call(me, em0, "bimap_upsert", args_f) {
+        (em1, #val(_, #map(_, _))) -> has_ext(em1.exts, "s1_map_set_rc"),
+        _ -> false,
+    };
+    ok_neg = try_lower_bimap_method(me, em0, p_bm, #str, #int, "get_inv", []) is #err
+        && try_lower_bimap_keypath_call(me, em0, "bimap_inv", [#val(v_k, #int)]) is #err
+        && match lower_bimap_invert(me, em0, p_bm, #int, #str) {
+            (e_i, _) -> has_ext(e_i.exts, "s1_map_invert"),
+        };
+    if !ok_ctor { 20 } else if !ok_inv { 21 } else if !ok_get_inv { 22 } else if !ok_has_v {
+        23
+    } else if !ok_ups { 24 } else if !ok_rmv { 25 } else if !ok_free { 26 } else if !ok_neg { 27 } else { 0 }
+}
+
+local lower_kp_ref(me: ModuleEnv, b_in: IrBuilder, src: Str) -> (int, S1Type, S1Type, IrBuilder)
+    | #fail = match parse_rhs(src) {
+    #fail -> #fail,
+    (a, it, eid) -> match arena_expr(a, eid) {
+        #readFacet(rf) -> {
+            (ro, m0) = mk_ro_m(me, a, it);
+            match lower_read_facet_expr(ro, m0 with { st = m0.st with { b = b_in } }, rf) {
+                #err(_) -> #fail,
+                m1 -> if m1.vals.len == 1 {
+                    match m1.vals[0] { #val(v, #keyPath(s, f)) -> (v, s, f, m1.st.b), _ -> #fail }
+                } else { #fail },
+            }
+        },
+        _ -> #fail,
+    },
+};
+
+local kp_compose_step(me: ModuleEnv, em: Emit, v: int, s: S1Type, f: S1Type, src: Str) -> (
+    Emit,
+    int,
+    S1Type,
+    S1Type,
+)
+    | #fail = match lower_kp_ref(me, em.b, src) {
+    #fail -> #fail,
+    (v2, s2, f2, b2) -> match try_lower_keypath_method(
+        me,
+        Emit(b: b2, exts: em.exts),
+        v,
+        s,
+        f,
+        "compose",
+        [#val(v2, #keyPath(s2, f2))],
+    ) {
+        (em_n, #val(vn, #keyPath(sn, fn_t))) -> (em_n, vn, sn, fn_t),
+        _ -> #fail,
+    },
+};
+
+/// Verifies static 1/2/3-hop `KeyPath` `compose`, `get`, and `set` folding.
+local test_kp_static() -> int {
+    me = mk_env();
+    ok = match lower_kp_ref(me, irb_new(false), "Outer.inner::ref") {
+        #fail -> false,
+        (v1, s1, m1, b1) -> match kp_compose_step(
+            me,
+            Emit(b: b1, exts: ext_pool_new()),
+            v1,
+            s1,
+            m1,
+            "Inner.leaf::ref",
+        ) {
+            #fail -> false,
+            (em12, v12, s12, m12) -> match kp_compose_step(me, em12, v12, s12, m12, "Leaf.val::ref") {
+                #fail -> false,
+                (em123, v123, s123, f123) -> {
+                    exp_p = bitOr(shl(3, 56), shl(1, 8));
+                    ok_f = gi(em123.b.ops, v123, -1) == IR_CONST_I64
+                        && gi(em123.b.imm, v123, -1) == exp_p
+                        && s1_type_describe(#keyPath(s123, f123)) == "KeyPath(Outer, int)";
+                    (bg, p_out) = irb_const_i64(em123.b, 0);
+                    (bg2, v_nv) = irb_const_i64(bg, 99);
+                    em_g = Emit(b: bg2, exts: em123.exts);
+                    box_o = #boxed(p_out, #struct("Outer"));
+                    ok_g = match try_lower_keypath_method(me, em_g, v123, s123, f123, "get", [box_o]) {
+                        (_, #val(_, #int)) -> true,
+                        _ -> false,
+                    };
+                    ok_s = match try_lower_keypath_method(
+                        me,
+                        em_g,
+                        v123,
+                        s123,
+                        f123,
+                        "set",
+                        [box_o, #val(v_nv, #int)],
+                    ) {
+                        (es, #boxed(_, #struct("Outer"))) -> has_ext(es.exts, "s1_box_set"),
+                        _ -> false,
+                    };
+                    ok_f && ok_g && ok_s
+                },
+            },
+        },
+    };
+    if ok then 0 else 30
+}
+
+/// Verifies dynamic (non-const) `KeyPath` `compose`, `get`, `set`, and negative controls.
+local test_kp_dyn() -> int {
+    me = mk_env();
+    (bd0, p_out) = irb_const_i64(irb_new(false), 0);
+    (bd1, v_nv) = irb_const_i64(bd0, 77);
+    em_d = Emit(b: bd1, exts: ext_pool_new());
+    (s_o, s_i, s_l, dyn_kp) = (#struct("Outer"), #struct("Inner"), #struct("Leaf"), 9999);
+    a_cmp = [#val(9998, #keyPath(s_i, s_l))];
+    ok_cmp = match try_lower_keypath_method(me, em_d, dyn_kp, s_o, s_i, "compose", a_cmp) {
+        (em_c, #val(_, #keyPath(#struct("Outer"), #struct("Leaf")))) -> has_op(em_c.b, IR_SHR)
+            && has_op(em_c.b, IR_SHL)
+            && has_op(em_c.b, IR_OR),
+        _ -> false,
+    };
+    box_o = #boxed(p_out, s_o);
+    ok_get = match try_lower_keypath_method(me, em_d, dyn_kp, s_o, #int, "get", [box_o]) {
+        (_, #val(_, #int)) -> true,
+        _ -> false,
+    };
+    ok_set = match try_lower_keypath_method(me, em_d, dyn_kp, s_o, #int, "set", [box_o, #val(v_nv, #int)]) {
+        (em_s, #boxed(_, #struct("Outer"))) -> has_ext(em_s.exts, "s1_box_set"),
+        _ -> false,
+    };
+    a_bad = [#val(9998, #keyPath(s_l, #int))];
+    vv = [#val(v_nv, #int), #val(v_nv, #int)];
+    ok_neg = try_lower_keypath_method(me, em_d, dyn_kp, s_o, #int, "compose", a_bad) is #err
+        && try_lower_bimap_keypath_call(me, em_d, "keypath_get", vv) is #err;
+    if !ok_cmp { 31 } else if !ok_get { 32 } else if !ok_set { 33 } else if !ok_neg { 34 } else { 0 }
+}
+
+local step_rm1(ro: LowerRo, m: Machine, vs: [LowerVal]) -> Machine | #fail = match m.frames[0] {
+    #remapStep(rf) -> match step_remap_frame(ro, m with { frames = [], vals = vs }, rf) {
+        #err(_) -> #fail,
+        m2 -> m2,
+    },
+    _ -> #fail,
+};
+
+local drv(me: ModuleEnv, s: Str, sv: [LowerVal], ks: [LowerVal], ov: LowerVal) -> (Emit, LowerVal)
+    | #fail = match parse_rhs(s) {
+    #fail -> #fail,
+    (a, it, eid) -> match arena_expr(a, eid) {
+        #remap(rc) -> {
+            (ro, m0) = mk_ro_m(me, a, it);
+            match start_lower_remap(ro, m0, rc) {
+                #err(_) -> #fail,
+                m1 -> match step_rm1(ro, m1, sv) {
+                    #fail -> #fail,
+                    m2 -> {
+                        st1 = loop k {
+                            initial .cm = m2;
+                            initial .ok = true;
+                            while k < ks.len && ok;
+                            match step_rm1(ro, cm, cm.vals.push(ks[k])) {
+                                #fail -> {
+                                    ok' = false;
+                                },
+                                nx -> {
+                                    cm' = nx;
+                                },
+                            };
+                        };
+                        if !st1.ok { #fail } else {
+                            match step_rm1(ro, st1.cm, st1.cm.vals.push(ov)) {
+                                #fail -> #fail,
+                                mf -> if mf.vals.len == 1 {
+                                    (Emit(b: mf.st.b, exts: mf.st.exts), mf.vals[0])
+                                } else { #fail },
+                            }
+                        }
+                    },
+                },
+            }
+        },
+        _ -> #fail,
+    },
+};
+
+local chk_rm(res: (Emit, LowerVal) | #fail, exp_ty: Str, exts: [Str], ind: bool) -> bool = match res {
+    (em, #val(_, ty)) -> s1_type_describe(ty) == exp_ty
+        && (!ind || has_op(em.b, IR_CALL_INDIRECT))
+        && loop i {
+            initial .ok = true;
+            while i < exts.len && ok;
+            if !has_ext(em.exts, exts[i]) {
+                ok' = false;
+            };
+        }.ok,
+    _ -> false,
+};
+
+/// Verifies `#remap` lowering for 1-level map/BiMap, array, tupled keys, 2-level transpose, and `>< op`.
+local test_lower_remap() -> int {
+    me = mk_env();
+    ks2 = [#val(1, #str), #val(2, #int)];
+    r1 = drv(me, "m as k -> v into v -> k", [#val(0, #map(#str, #int))], [#val(1, #int)], #val(2, #str));
+    ok_map1 = chk_rm(r1, "Map(int, Utf8String)", ["s1_map_to_keys_arr", "s1_map_set_rc"], false);
+    r2 = drv(me, "xs as i -> v into v -> i", [#arr(0, #str, 0)], [#val(1, #str)], #val(2, #int));
+    ok_arr = chk_rm(r2, "Map(Utf8String, int)", ["s1_arr_get_unchecked", "s1_map_set_rc"], false);
+    t_s = [#val(0, #map(#tuple([#int, #str]), #int))];
+    r3 = drv(me, "m as (a, b) -> v into (b, a) -> v", t_s, ks2, #val(3, #int));
+    ok_tup = chk_rm(r3, "Map((Utf8String, int), int)", ["s1_box_alloc"], false);
+    n_s = [#val(0, #map(#int, #map(#str, #int)))];
+    r4 = drv(me, "g as k1 -> k2 -> v into k2 -> k1 -> v", n_s, ks2, #val(3, #int));
+    ok_nest = chk_rm(r4, "Map(Utf8String, Map(int, int))", ["s1_map_get", "s1_map_set_rc"], false);
+    rd_s = [#val(0, #map(#str, #int)), #val(9, #fn([#int, #int], #int))];
+    r5 = drv(me, "m as k -> v into k -> v >< (+)", rd_s, [#val(1, #str)], #val(2, #int));
+    ok_red = chk_rm(r5, "Map(Utf8String, int)", ["s1_map_get"], true);
+    ok_neg = drv(me, "n as k -> v into v -> k", [#val(0, #int)], [#val(1, #int)], #val(2, #int)) is #fail;
+    if !ok_map1 { 40 } else if !ok_arr { 41 } else if !ok_tup { 42 } else if !ok_nest { 43 } else if !ok_red {
+        44
+    } else if !ok_neg { 45 } else { 0 }
+}
+
+/// Exercises live pure-RT `Map` / `.inv` bijective lookups & updates + `KeyPath` `::ref` runtime values.
+local test_live_pure_rt_bimap_and_kp() -> int {
+    m0: Map(Str, int) = Map().set("alpha", 10).set("beta", 20).set("gamma", 30);
+    inv0 = m0.inv;
+    ok_inv = match inv0.get(20) { #notFound -> false, k -> k == "beta" }
+        && match inv0.get(99) { #notFound -> true, _ -> false };
+    m1 = match m0.inv.get(20) { #notFound -> m0, old_k -> m0.remove(old_k) }.set("delta", 20);
+    ok_bij = m1.len == 3
+        && !m1.contains("beta")
+        && match m1.get("delta") { #notFound -> false, v -> v == 20 }
+        && match m1.inv.get(20) { #notFound -> false, k -> k == "delta" };
+    o0 = Outer(inner: Inner(tag: "t1", leaf: Leaf(val: 10)), count: 3, label: "ok");
+    o1 = o0 with { inner = o0.inner with { leaf = o0.inner.leaf with { val = 99 } } };
+    ok_kp = o0.inner.leaf.val == 10 && o1.inner.leaf.val == 99 && o1.inner.tag == "t1" && o1.count == 3;
+    if !ok_inv { 50 } else if !ok_bij { 51 } else if !ok_kp { 52 } else { 0 }
+}
+
+main() -> int {
+    rs = [
+        test_parse_types_and_fv(),
+        test_lower_bimap(),
+        test_kp_static(),
+        test_kp_dyn(),
+        test_lower_remap(),
+        test_live_pure_rt_bimap_and_kp(),
+    ];
+    loop i {
+        initial .rc = 0;
+        while i < rs.len && rc == 0;
+        if rs[i] != 0 {
+            rc' = rs[i];
+        };
+    }.rc
+}

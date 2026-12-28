@@ -1,0 +1,205 @@
+//! Checked contract lowering helpers (`PortCaps = []`) for `@requires`, `@ensures`, and `@invariant`.
+//!
+//! Propagates statically verified `@requires` and `@invariant` predicates into `GuardFactTable` and
+//! `BceFactTable` for zero-overhead proof erasure, shares contract clause extraction with
+//! `static_contracts_wire`, and provides `emit_contract_assert_ir` for checked Low-ZIR contract branches.
+
+PortCaps = [];
+
+import intern.interner.{StringInterner, SymId, interner_get, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_decl, arena_decl_count, arena_expr};
+import syntax.ast.decl_annot.{Annot};
+import syntax.ast.expr.{ExprAnnotated};
+import syntax.ast.ids.{DeclId, ExprId};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_const_i64,
+    irb_emit_br_placeholder,
+    irb_emit_ret_checked,
+    irb_open_block,
+    irb_patch_br_else,
+};
+import stage1_driver.lower_bce.{bce_facts_propagate_cond_pol, seed_param_len_guards};
+import stage1_driver.lower_bce_types.{BceFactTable, bce_fact_table_empty};
+import stage1_driver.lower_frames.{LowerRo, LowerVal, Machine};
+import stage1_driver.lower_guard_facts.{add_guard_facts_for_cond_tbl};
+import stage1_driver.lower_guard_facts_types.{GuardFactTable};
+import stage1_driver.types.{CompileErr, err_check};
+
+local type Str = Utf8String;
+
+/// Extracted `@requires`, `@ensures`, and `@invariant` predicate handles for one declaration or expression.
+struct ContractClauses { requires: [ExprId], ensures: [ExprId], invariants: [ExprId] }
+
+/// Empty [ContractClauses] value.
+contract_clauses_empty() -> ContractClauses = ContractClauses(requires: [], ensures: [], invariants: []);
+
+local res(it: StringInterner, s: SymId) -> Str = interner_resolve_or_empty(it, s);
+
+/// Fast `O(1)` interner gate: `true` iff [it] contains any contract annotation keyword.
+arena_has_contract_annots(it: StringInterner) -> bool = !(interner_get(it, "requires") is #none)
+    || !(interner_get(it, "require") is #none)
+    || !(interner_get(it, "ensures") is #none)
+    || !(interner_get(it, "ensure") is #none)
+    || !(interner_get(it, "invariant") is #none)
+    || !(interner_get(it, "invariants") is #none);
+
+/// Classifies contract keyword [nm]: `1` = requires, `2` = ensures, `3` = invariant, `0` = other.
+contract_kw_kind(nm: Str) -> int = if nm == "require" || nm == "requires" { 1 } else if nm == "ensure"
+    || nm == "ensures" { 2 } else if nm == "invariant" || nm == "invariants" { 3 } else { 0 };
+
+/// Strips leading `#annotated` wrappers from expression handle [eid].
+unwrap_annot_expr(a: AstArena, eid: ExprId) -> ExprId = loop {
+    initial .cur = eid;
+    while cur >= 0 && arena_expr(a, cur) is #annotated(_);
+    cur' = match arena_expr(a, cur) { #annotated(ae) -> ae.expr, _ -> cur };
+}.cur;
+
+/// Validates and extracts the single unlabeled boolean predicate handle from contract annotation [ann].
+extract_contract_clause_checked(a: AstArena, ann: Annot, kw: Str) -> ExprId | CompileErr = if !ann.has_parens
+    || ann.args.len != 1 {
+    err_check("E_CONTRACT_SYNTAX: `@" ++ kw ++ "` requires one boolean predicate argument")
+} else if !(ann.args[0].label is #none) {
+    err_check("E_CONTRACT_SYNTAX: `@" ++ kw ++ "` predicate argument must not be labeled")
+} else {
+    match ann.args[0].value {
+        #none -> err_check("E_CONTRACT_SYNTAX: `@" ++ kw ++ "` missing predicate expression"),
+        eid -> match arena_expr(a, unwrap_annot_expr(a, eid)) {
+            #int(_) -> err_check("E_CONTRACT_TYPE: `@" ++ kw ++ "` predicate must be bool"),
+            #string(_) -> err_check("E_CONTRACT_TYPE: `@" ++ kw ++ "` predicate must be bool"),
+            #float(_) -> err_check("E_CONTRACT_TYPE: `@" ++ kw ++ "` predicate must be bool"),
+            _ -> eid,
+        },
+    }
+};
+
+local annot_pred_expr(ann: Annot) -> ExprId = if ann.has_parens && ann.args.len == 1 {
+    arg = ann.args[0];
+    if arg.label is #none { match arg.value { #none -> -1, eid -> eid } } else { -1 }
+} else { -1 };
+
+/// Extracts `@requires`, `@ensures`, and `@invariant` predicate handles from an annotation list [annots].
+collect_annots_contract_clauses(it: StringInterner, annots: [Annot]) -> ContractClauses {
+    st = loop k {
+        initial .reqs: [ExprId] = [];
+        initial .enss: [ExprId] = [];
+        initial .invs: [ExprId] = [];
+        while k < annots.len;
+        an = annots[k];
+        kk = contract_kw_kind(res(it, an.name));
+        eid = annot_pred_expr(an);
+        if eid >= 0 {
+            if kk == 1 {
+                reqs' = reqs.push(eid);
+            } else if kk == 2 {
+                enss' = enss.push(eid);
+            } else if kk == 3 {
+                invs' = invs.push(eid);
+            };
+        };
+    };
+    ContractClauses(requires: st.reqs, ensures: st.enss, invariants: st.invs)
+}
+
+/// Extracts [ContractClauses] attached to declaration [decl_id] (outer `#annotated` or inner target).
+collect_decl_contract_clauses(
+    arena: AstArena,
+    it: StringInterner,
+    decl_id: DeclId,
+) -> ContractClauses = if decl_id < 0 || !arena_has_contract_annots(it) { contract_clauses_empty() } else {
+    match arena_decl(arena, decl_id) {
+        #annotated(da) -> collect_annots_contract_clauses(it, da.annots),
+        _ -> {
+            dc = arena_decl_count(arena);
+            st = loop idx {
+                initial .found = contract_clauses_empty();
+                initial .done = false;
+                while idx < dc && !done;
+                match arena_decl(arena, idx) {
+                    #annotated(da) -> if da.decl == decl_id {
+                        found' = collect_annots_contract_clauses(it, da.annots);
+                        done' = true;
+                    },
+                    _ -> {},
+                };
+            };
+            st.found
+        },
+    }
+};
+
+/// Seeds function-entry [GuardFactTable] and [BceFactTable] from parameter length bounds plus statically
+/// verified `@require`/`@requires` preconditions on [decl_id].
+seed_fn_entry_facts(ro: LowerRo, env: Map(Utf8String, LowerVal), decl_id: DeclId) -> (
+    GuardFactTable,
+    BceFactTable,
+) {
+    gf0 = seed_param_len_guards(ro, env, decl_id);
+    bce0 = bce_fact_table_empty();
+    if ro.is_cryptosafe || !arena_has_contract_annots(ro.it) { (gf0, bce0) } else {
+        cs = collect_decl_contract_clauses(ro.arena, ro.it, decl_id);
+        if cs.requires.len == 0 { (gf0, bce0) } else {
+            st = loop k {
+                initial .gf = gf0;
+                initial .bce = bce0;
+                while k < cs.requires.len;
+                req_e = cs.requires[k];
+                gf' = add_guard_facts_for_cond_tbl(ro, env, gf, req_e, false);
+                bce' = bce_facts_propagate_cond_pol(ro, env, bce, req_e, "", false);
+            };
+            (st.gf, st.bce)
+        }
+    }
+}
+
+/// Lowers an `#annotated` expression node [ann], propagating any `@invariant` predicates into `guard_facts`
+/// and `bce_facts` with `#restoreFacts` cleanup while rejecting misplaced `@requires`/`@ensures`.
+lower_annotated_expr_contracts(ro: LowerRo, m: Machine, ann: ExprAnnotated, in_tail: bool) -> Machine
+    | CompileErr = if !arena_has_contract_annots(ro.it) {
+    m with { frames = m.frames.push(#eval(ann.expr, in_tail)) }
+} else {
+    bad = loop k {
+        initial .e: CompileErr | #none = #none;
+        while k < ann.annots.len && e is #none;
+        kw = res(ro.it, ann.annots[k].name);
+        kk = contract_kw_kind(kw);
+        if kk == 1 || kk == 2 {
+            e' = err_check("E_CONTRACT_PLACEMENT: `@" ++ kw ++ "` is not valid on an expression");
+        };
+    }.e;
+    match bad {
+        #err(e) -> #err(e),
+        #none -> {
+            cs = collect_annots_contract_clauses(ro.it, ann.annots);
+            if cs.invariants.len == 0 || ro.is_cryptosafe {
+                m with { frames = m.frames.push(#eval(ann.expr, in_tail)) }
+            } else {
+                saved_gf = m.st.guard_facts;
+                saved_bce = m.st.bce_facts;
+                st = loop k {
+                    initial .gf = saved_gf;
+                    initial .bce = saved_bce;
+                    while k < cs.invariants.len;
+                    inv_e = cs.invariants[k];
+                    gf' = add_guard_facts_for_cond_tbl(ro, m.st.env, gf, inv_e, false);
+                    bce' = bce_facts_propagate_cond_pol(ro, m.st.env, bce, inv_e, m.st.loop_step_var, false);
+                };
+                fs = m.frames.push(#restoreFacts(saved_gf, saved_bce)).push(#eval(ann.expr, in_tail));
+                m with { st = m.st with { guard_facts = st.gf, bce_facts = st.bce }, frames = fs }
+            }
+        },
+    }
+};
+
+/// Emits a checked Low-ZIR contract assertion branching on [cond_vreg]: continues in a fresh `ok` block when
+/// true, or returns [fail_code] in a dedicated failure block when false (passing `ir_validate`).
+emit_contract_assert_ir(b: IrBuilder, cond_vreg: int, fail_code: int) -> IrBuilder {
+    ok_blk = b.block_start.len + 1;
+    (b1, br_idx) = irb_emit_br_placeholder(b, cond_vreg, ok_blk);
+    (b2, fail_blk) = irb_open_block(b1);
+    b3 = irb_patch_br_else(b2, br_idx, fail_blk);
+    (b4, fv) = irb_const_i64(b3, fail_code);
+    b5 = irb_emit_ret_checked(b4, fv, []);
+    (b6, _ok_id) = irb_open_block(b5);
+    b6
+}
