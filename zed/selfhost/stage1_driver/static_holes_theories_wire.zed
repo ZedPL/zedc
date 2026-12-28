@@ -1,0 +1,473 @@
+//! Fail-closed static wiring of `check/typed_holes.zed` (`?` hole expected-type and local-binding
+//! diagnostics) and `check/theories.zed` / `check/theories_wire.zed` (monoid, group, ring, and semiring
+//! algebraic law checking) into `zed/selfhost/stage1_driver/` (`PortCaps = []`).
+
+PortCaps = [];
+
+import check.s5a_core.bridge_lower.{lower_ast_type};
+import check.s5a_core.env_ops.{type_env_new};
+import check.s5a_core.types.{CheckInputs, CheckMode, TypeEnv};
+import check.s5a_core.types_ops.{resolved_view_empty};
+import check.theories.{theories_module_summary};
+import check.theories_wire.{check_unit_theories};
+import check.typed_holes.{
+    ast_type_hole_id,
+    check_expr_hole,
+    finish_bind_hole_if_any,
+    is_ast_type_hole,
+    lower_bind_ann_or_hole,
+    record_type_hole,
+};
+import check.typed_holes.scan.{finalize_unrecorded_type_holes};
+import diag.bag.{diag_bag_has_errors, diag_bag_new};
+import diag.model.{DiagDoc};
+import intern.interner.{StringInterner, SymId, interner_get};
+import resolve.model.{DefId};
+import span.types.{span_synthetic};
+import stage1_driver.parse_decl.{parse_stage1_module};
+import stage1_driver.types.{CompileErr, err_check};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_expr_span, arena_stmt, arena_stmt_span};
+import syntax.ast.expr.{ExprBinary};
+import syntax.ast.expr_ops.{CallArg, Param};
+import syntax.ast.ids as ast_ids;
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+import types.arena.{ty_arena_new};
+import types.arena_node.{TypeId, type_id_eq};
+
+local type AstTypeId = ast_ids.TypeId;
+
+local type HoleFrame = #expr(ExprId, TypeId) | #stmt(StmtId, TypeId) | #restoreScope(int);
+
+local unit_has_any_hole(arena: AstArena) -> bool {
+    e_hit = loop i {
+        initial .hit = false;
+        while i < arena.exprs.len && !hit;
+        hit' = arena.exprs[i] is #hole;
+    }.hit;
+    if e_hit { true } else {
+        loop i {
+            initial .hit = false;
+            while i < arena.types.len && !hit;
+            hit' = arena.types[i] is #hole;
+        }.hit
+    }
+}
+
+local unit_has_theory_keywords(it: StringInterner) -> bool = !(interner_get(it, "theory") is #none
+    && interner_get(it, "model") is #none
+    && interner_get(it, "chain") is #none
+    && interner_get(it, "decides") is #none
+    && interner_get(it, "reflect") is #none);
+
+local diag_to_compile_err(unit_name: Utf8String, d: DiagDoc) -> CompileErr {
+    note_sfx = loop i {
+        initial .acc = "";
+        while i < d.notes.len;
+        acc' = acc ++ "; " ++ d.notes[i];
+    }.acc;
+    err_check("[" ++ unit_name ++ "] " ++ d.code.raw ++ ": " ++ d.headline ++ note_sfx)
+}
+
+local first_error_diag(items: [DiagDoc]) -> DiagDoc | #none = loop i {
+    initial .hit: DiagDoc | #none = #none;
+    while i < items.len && hit is #none;
+    if items[i].severity is #error {
+        hit' = items[i];
+    };
+}.hit;
+
+local bind_local_sym(env: TypeEnv, sym: SymId, ty: TypeId, next_def: int) -> (TypeEnv, int) {
+    def_id = DefId(raw: next_def);
+    h1 = env.holes with { local_scope_stack = env.holes.local_scope_stack.push((sym, def_id)) };
+    e1 = env with {
+        scope_syms = env.scope_syms.set(sym.raw, def_id),
+        def_types = env.def_types.set(next_def, ty),
+        def_names = env.def_names.set(next_def, sym),
+        holes = h1,
+    };
+    (e1, next_def + 1)
+}
+
+local pop_local_scope_to(env: TypeEnv, saved_len: int) -> TypeEnv {
+    st = loop {
+        initial .stk = env.holes.local_scope_stack;
+        while stk.len > saved_len;
+        (stk', _) = stk.pop();
+    }.stk;
+    env with { holes = env.holes with { local_scope_stack = st } }
+}
+
+local lookup_sym_ty(env: TypeEnv, sym: SymId) -> TypeId = match env.scope_syms.get(sym.raw) {
+    #notFound -> env.arena.any,
+    d -> env.def_types.get(d.raw) else #notFound -> @sentinel env.arena.any,
+};
+
+local binop_is_bool(bn: ExprBinary) -> bool = match bn.op {
+    (#eq | #ne | #lt | #le | #gt | #ge | #and | #or | #in | #notIn) -> true,
+    _ -> false,
+};
+
+local synth_atom_ty(env: TypeEnv, ast: AstArena, eid: ExprId) -> TypeId = match arena_expr(ast, eid) {
+    #int(_) -> env.arena.int_ty,
+    #float(_) -> env.arena.f64_ty,
+    #rat(_) -> env.arena.rat_ty,
+    #bool(_) -> env.arena.bool_ty,
+    #string(_) -> env.arena.str_ty,
+    #stringInterp(_) -> env.arena.str_ty,
+    #name(s) -> lookup_sym_ty(env, s),
+    _ -> env.arena.any,
+};
+
+local unwrap_synth_expr(ast: AstArena, eid: ExprId) -> ExprId = loop {
+    initial .e = eid;
+    initial .steps = 0;
+    while steps < 16;
+    next_e: ExprId | #none = match arena_expr(ast, e) {
+        #block(blk) -> blk.tail,
+        #annotated(an) -> an.expr,
+        #if(fi) -> fi.then_branch,
+        _ -> #none,
+    };
+    (e', steps') = match next_e { #none -> (e, 16), ne -> (ne, steps + 1) };
+}.e;
+
+local synth_simple_ty(env: TypeEnv, ast: AstArena, eid: ExprId) -> TypeId {
+    cur = unwrap_synth_expr(ast, eid);
+    match arena_expr(ast, cur) {
+        #unary(un) -> match un.op { #not -> env.arena.bool_ty, _ -> synth_atom_ty(env, ast, un.operand) },
+        #binary(bn) -> if binop_is_bool(bn) { env.arena.bool_ty } else {
+            lt = synth_atom_ty(env, ast, bn.lhs);
+            if !type_id_eq(lt, env.arena.any) { lt } else { synth_atom_ty(env, ast, bn.rhs) }
+        },
+        _ -> synth_atom_ty(env, ast, cur),
+    }
+}
+
+local push_exprs_rev(stk: [HoleFrame], es: [ExprId], exp: TypeId) -> [HoleFrame] = loop {
+    initial i = es.len - 1;
+    initial .s = stk;
+    while i >= 0 && i < es.len;
+    s' = s.push(#expr(es[i], exp));
+    i' = i - 1;
+}.s;
+
+local push_call_args_rev(stk: [HoleFrame], args: [CallArg], exp: TypeId) -> [HoleFrame] = loop {
+    initial i = args.len - 1;
+    initial .s = stk;
+    while i >= 0 && i < args.len;
+    s' = match args[i].value { #none -> s, v -> s.push(#expr(v, exp)) };
+    i' = i - 1;
+}.s;
+
+local expand_expr_compound(
+    env: TypeEnv,
+    ast: AstArena,
+    eid: ExprId,
+    exp: TypeId,
+    stk: [HoleFrame],
+) -> [HoleFrame] {
+    any_ty = env.arena.any;
+    match arena_expr(ast, eid) {
+        #infixCall(ic) -> stk.push(#expr(ic.rhs, any_ty)).push(#expr(ic.lhs, any_ty)),
+        #field(fl) -> stk.push(#expr(fl.receiver, any_ty)),
+        #safeField(sf) -> stk.push(#expr(sf.receiver, any_ty)),
+        #index(ix) -> stk.push(#expr(ix.index, any_ty)).push(#expr(ix.receiver, any_ty)),
+        #tuple(es) -> push_exprs_rev(stk, es, any_ty),
+        #array(es) -> push_exprs_rev(stk, es, any_ty),
+        #record(fs) -> loop {
+            initial i = fs.len - 1;
+            initial .s = stk;
+            while i >= 0 && i < fs.len;
+            s' = match fs[i].value { #none -> s, v -> s.push(#expr(v, any_ty)) };
+            i' = i - 1;
+        }.s,
+        #lambda(lm) -> stk.push(#expr(lm.body, any_ty)),
+        #with(w) -> loop {
+            initial i = w.updates.len - 1;
+            initial .s = stk;
+            while i >= 0 && i < w.updates.len;
+            s' = s.push(#expr(w.updates[i].value, any_ty));
+            i' = i - 1;
+        }.s.push(#expr(w.base, any_ty)),
+        #loop(lp) -> stk.push(#expr(lp.body, any_ty)),
+        #for(fr) -> match fr.guard {
+            #none -> stk.push(#expr(fr.body, any_ty)),
+            g -> stk.push(#expr(fr.body, any_ty)).push(#expr(g, env.arena.bool_ty)),
+        },
+        #annotated(an) -> stk.push(#expr(an.expr, exp)),
+        #stringInterp(si) -> loop {
+            initial i = si.parts.len - 1;
+            initial .s = stk;
+            while i >= 0 && i < si.parts.len;
+            s' = match si.parts[i] { #hole(he) -> s.push(#expr(he, any_ty)), _ -> s };
+            i' = i - 1;
+        }.s,
+        _ -> stk,
+    }
+}
+
+local expand_expr_children(
+    env: TypeEnv,
+    ast: AstArena,
+    eid: ExprId,
+    exp: TypeId,
+    stk: [HoleFrame],
+) -> [HoleFrame] {
+    any_ty = env.arena.any;
+    match arena_expr(ast, eid) {
+        #block(blk) -> {
+            s0 = stk.push(#restoreScope(env.holes.local_scope_stack.len));
+            s1 = match blk.tail { #none -> s0, t -> s0.push(#expr(t, exp)) };
+            loop {
+                initial i = blk.stmts.len - 1;
+                initial .s = s1;
+                while i >= 0 && i < blk.stmts.len;
+                s' = s.push(#stmt(blk.stmts[i], any_ty));
+                i' = i - 1;
+            }.s
+        },
+        #if(fi) -> {
+            s0 = match fi.else_branch { #none -> stk, eb -> stk.push(#expr(eb, exp)) };
+            s0.push(#expr(fi.then_branch, exp)).push(#expr(fi.cond, env.arena.bool_ty))
+        },
+        #match(mc) -> loop {
+            initial i = mc.arms.len - 1;
+            initial .s = stk;
+            while i >= 0 && i < mc.arms.len;
+            arm = mc.arms[i];
+            s1 = s.push(#expr(arm.body, exp));
+            s' = match arm.guard { #none -> s1, g -> s1.push(#expr(g, env.arena.bool_ty)) };
+            i' = i - 1;
+        }.s.push(#expr(mc.scrutinee, any_ty)),
+        #else(el) -> loop {
+            initial i = el.arms.len - 1;
+            initial .s = stk;
+            while i >= 0 && i < el.arms.len;
+            s' = s.push(#expr(el.arms[i].body, exp));
+            i' = i - 1;
+        }.s.push(#expr(el.expr, exp)),
+        #binary(bn) -> {
+            op_exp = if binop_is_bool(bn) then any_ty else exp;
+            stk.push(#expr(bn.rhs, op_exp)).push(#expr(bn.lhs, op_exp))
+        },
+        #unary(un) -> {
+            u_exp = match un.op { #not -> env.arena.bool_ty, _ -> exp };
+            stk.push(#expr(un.operand, u_exp))
+        },
+        #call(cl) -> push_call_args_rev(stk, cl.args, any_ty).push(#expr(cl.callee, any_ty)),
+        #methodCall(mc) -> push_call_args_rev(stk, mc.args, any_ty).push(#expr(mc.receiver, any_ty)),
+        #mutMethodCall(mc) -> push_call_args_rev(stk, mc.args, any_ty).push(#expr(mc.receiver, any_ty)),
+        _ -> expand_expr_compound(env, ast, eid, exp, stk),
+    }
+}
+
+local lower_decl_ty_or_hole(
+    env: TypeEnv,
+    inputs: CheckInputs,
+    ty_opt: AstTypeId | #none,
+    body: ExprId,
+    owner: SymId | #none,
+) -> (TypeEnv, TypeId) = match ast_type_hole_id(inputs.ast, ty_opt) {
+    #none -> match ty_opt {
+        #none -> (env, env.arena.any),
+        tid -> lower_ast_type(env, inputs.ast, inputs.resolved, inputs.interner, tid),
+    },
+    hole_tid -> {
+        inf = synth_simple_ty(env, inputs.ast, body);
+        (record_type_hole(env, inputs, hole_tid, inf, owner), inf)
+    },
+};
+
+local step_hole_stmt(env: TypeEnv, inputs: CheckInputs, sid: StmtId, stk: [HoleFrame], next_def: int) -> (
+    TypeEnv,
+    [HoleFrame],
+    int,
+) {
+    sp = arena_stmt_span(inputs.ast, sid) else #none -> @sentinel span_synthetic();
+    match arena_stmt(inputs.ast, sid) {
+        #bind(b) -> {
+            (e1, ann_opt) = lower_bind_ann_or_hole(env, inputs, b.ty, b.value, sp, false);
+            (e2, val_ty) = match ann_opt {
+                #none -> {
+                    vt = synth_simple_ty(e1, inputs.ast, b.value);
+                    (finish_bind_hole_if_any(e1, inputs, sp, vt), vt)
+                },
+                (ann_ty, _) -> (e1, ann_ty),
+            };
+            b_res = loop i {
+                initial .ce = e2;
+                initial .nd = next_def;
+                while i < b.targets.len;
+                (ce', nd') = match b.targets[i] {
+                    #name(sym) -> bind_local_sym(ce, sym, val_ty, nd),
+                    #wild -> (ce, nd),
+                };
+            };
+            (b_res.ce, stk.push(#expr(b.value, val_ty)), b_res.nd)
+        },
+        #initial(ini) -> match ini.target {
+            #typed(t) -> {
+                (e1, vt) = lower_decl_ty_or_hole(env, inputs, t.ty, ini.value, t.name);
+                (e2, nd1) = bind_local_sym(e1, t.name, vt, next_def);
+                (e2, stk.push(#expr(ini.value, vt)), nd1)
+            },
+            #names(ns) -> {
+                vt = synth_simple_ty(env, inputs.ast, ini.value);
+                r = loop i {
+                    initial .ce = env;
+                    initial .nd = next_def;
+                    while i < ns.len;
+                    (ce', nd') = bind_local_sym(ce, ns[i], vt, nd);
+                };
+                (r.ce, stk.push(#expr(ini.value, vt)), r.nd)
+            },
+            _ -> (env, stk.push(#expr(ini.value, env.arena.any)), next_def),
+        },
+        #expr(e) -> (env, stk.push(#expr(e, env.arena.any)), next_def),
+        #while(c) -> (env, stk.push(#expr(c, env.arena.bool_ty)), next_def),
+        #until(c) -> (env, stk.push(#expr(c, env.arena.bool_ty)), next_def),
+        #return(es) -> (env, push_exprs_rev(stk, es, env.arena.any), next_def),
+        _ -> (env, stk, next_def),
+    }
+}
+
+local walk_expr_holes(
+    env: TypeEnv,
+    inputs: CheckInputs,
+    root_eid: ExprId,
+    root_exp: TypeId,
+    next_def: int,
+) -> (TypeEnv, int) {
+    st = loop {
+        initial .e = env;
+        initial .stk: [HoleFrame] = [#expr(root_eid, root_exp)];
+        initial .nd = next_def;
+        while stk.len > 0;
+        (rest, top) = stk.pop();
+        match top {
+            #restoreScope(saved) -> {
+                e' = pop_local_scope_to(e, saved);
+                stk' = rest;
+            },
+            #stmt(sid, _) -> {
+                (e', stk', nd') = step_hole_stmt(e, inputs, sid, rest, nd);
+            },
+            #expr(eid, exp) -> match arena_expr(inputs.ast, eid) {
+                #hole -> {
+                    sp = arena_expr_span(inputs.ast, eid) else #none -> @sentinel span_synthetic();
+                    mode: CheckMode = if type_id_eq(exp, e.arena.any) then #synth else #check(exp);
+                    (e', _) = check_expr_hole(e, inputs, mode, sp);
+                    stk' = rest;
+                },
+                _ -> {
+                    stk' = expand_expr_children(e, inputs.ast, eid, exp, rest);
+                },
+            },
+        };
+    };
+    (st.e, st.nd)
+}
+
+local check_callable_holes(
+    env: TypeEnv,
+    inputs: CheckInputs,
+    name: SymId,
+    params: [Param],
+    ret_ty: AstTypeId | #none,
+    body: ExprId,
+    next_def: int,
+) -> (TypeEnv, int) {
+    saved_len = env.holes.local_scope_stack.len;
+    e0 = env with { holes = env.holes with { active_decl_name = name } };
+    p_st = loop i {
+        initial .ce = e0;
+        initial .nd = next_def;
+        while i < params.len;
+        p = params[i];
+        (ce1, pty) = match p.ty {
+            #none -> (ce, ce.arena.any),
+            tid -> if is_ast_type_hole(inputs.ast, tid) { (ce, ce.arena.any) } else {
+                lower_ast_type(ce, inputs.ast, inputs.resolved, inputs.interner, tid)
+            },
+        };
+        (ce', nd') = bind_local_sym(ce1, p.name, pty, nd);
+    };
+    (e_ret, exp_ret) = lower_decl_ty_or_hole(p_st.ce, inputs, ret_ty, body, name);
+    (e_done, nd_done) = walk_expr_holes(e_ret, inputs, body, exp_ret, p_st.nd);
+    e_pop = pop_local_scope_to(e_done, saved_len);
+    (e_pop with { holes = e_pop.holes with { active_decl_name = #none } }, nd_done)
+}
+
+local unwrap_annot_decl(arena: AstArena, did: DeclId) -> DeclId = loop {
+    initial .cur = did;
+    initial .steps = 0;
+    while steps < 16;
+    (cur', steps') = match arena_decl(arena, cur) { #annotated(an) -> (an.decl, steps + 1), _ -> (cur, 16) };
+}.cur;
+
+local check_unit_typed_holes(
+    unit_name: Utf8String,
+    it: StringInterner,
+    arena: AstArena,
+    top_decls: [DeclId],
+) -> #ok | CompileErr = if !unit_has_any_hole(arena) { #ok } else {
+    (env0, it1) = type_env_new(resolved_view_empty(), it);
+    inputs = CheckInputs(ast: arena, resolved: resolved_view_empty(), interner: it1, source: "");
+    st = loop i {
+        initial .e = env0;
+        initial .nd = 1;
+        while i < top_decls.len;
+        (e', nd') = match arena_decl(arena, unwrap_annot_decl(arena, top_decls[i])) {
+            #function(f) -> check_callable_holes(e, inputs, f.name, f.params, f.ret_ty, f.body, nd),
+            #method(m) -> check_callable_holes(e, inputs, m.name, m.params, m.ret_ty, m.body, nd),
+            #bind(bd) -> {
+                bname: SymId | #none = if bd.targets.len > 0 {
+                    match bd.targets[0] { #name(s) -> s, #wild -> #none }
+                } else { #none };
+                (eb1, exp_ty) = lower_decl_ty_or_hole(e, inputs, bd.ty, bd.value, bname);
+                walk_expr_holes(eb1, inputs, bd.value, exp_ty, nd)
+            },
+            #expr(eid) -> walk_expr_holes(e, inputs, eid, e.arena.any, nd),
+            _ -> (e, nd),
+        };
+    };
+    e_fin = finalize_unrecorded_type_holes(st.e, inputs, top_decls);
+    match first_error_diag(e_fin.diags) { #none -> #ok, d -> diag_to_compile_err(unit_name, d) }
+};
+
+local check_unit_theories_gate(
+    unit_name: Utf8String,
+    it: StringInterner,
+    arena: AstArena,
+    top_decls: [DeclId],
+) -> #ok | CompileErr = if !unit_has_theory_keywords(it) { #ok } else {
+    (summary, diags) = check_unit_theories(ty_arena_new(), diag_bag_new(), arena, top_decls, Map(), it);
+    if !diag_bag_has_errors(diags) { match summary { #none -> #ok, _ -> #ok } } else {
+        match first_error_diag(diags.items) { #none -> #ok, d -> diag_to_compile_err(unit_name, d) }
+    }
+};
+
+/// Verifies that `check/theories.zed` core algebraic diagnostics, hash tags, and proof-grade predicates are
+/// transitively linked and sound.
+theories_facade_wired_ok() -> bool {
+    sum = theories_module_summary();
+    sum.diag_codes == 13 && sum.tags_count == 4 && sum.proof_grade_ok
+}
+
+/// Runs both `check/typed_holes.zed` and `check/theories_wire.zed` fail-closed static checks on one parsed
+/// stage1 compilation unit (`PortCaps = []`).
+check_unit_holes_and_theories(
+    unit_name: Utf8String,
+    it: StringInterner,
+    arena: AstArena,
+    top_decls: [DeclId],
+) -> #ok | CompileErr = match check_unit_typed_holes(unit_name, it, arena, top_decls) {
+    #err(e) -> #err(e),
+    #ok -> check_unit_theories_gate(unit_name, it, arena, top_decls),
+};
+
+/// Parses [src] via `parse_stage1_module` and runs `check_unit_holes_and_theories` (`PortCaps = []`).
+check_source_holes_and_theories(src: Utf8String) -> #ok | CompileErr = match parse_stage1_module(src) {
+    #err(e) -> #err(e),
+    (it, arena, top_decls) -> check_unit_holes_and_theories("__main", it, arena, top_decls),
+};
