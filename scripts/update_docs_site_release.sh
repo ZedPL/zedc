@@ -293,6 +293,7 @@ validate_staged_api_docs() {
     const idRe = /\bid\s*=\s*"([^"]+)"/gi;
     const refRe = /<(?:a|link|script|img)\b[^>]*(?:\bhref|\bsrc)\s*=\s*"([^"]*)"/gi;
     const staleRustRe = /(?:crates\/zed(?:c|-)|target\/(?:release|debug)\/|cargo\s+(?:build|run|test)|\/(?:home|working_dir)\/)/i;
+    const staleZedlangUrlRe = /(?:https?:\/\/[^\s"\x27<>]*zedlang|\bzedlang\.org\b)/i;
     const symLinkRe = /<a\b[^>]*\bclass="[^"]*\b(?:doc-sym-link|zed-doc-link)\b[^"]*"[^>]*\bhref="/i;
     let totalSymLinks = 0;
 
@@ -301,6 +302,9 @@ validate_staged_api_docs() {
       const txt = fs.readFileSync(file, "utf8");
       if (staleRustRe.test(txt)) {
         errors.push(`${relSrc}: stale Rust or host path detected`);
+      }
+      if (staleZedlangUrlRe.test(txt)) {
+        errors.push(`${relSrc}: stale zedlang URL detected`);
       }
       if (symLinkRe.test(txt)) totalSymLinks += 1;
       const ids = new Set();

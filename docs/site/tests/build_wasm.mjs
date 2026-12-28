@@ -37,7 +37,10 @@ try {
   for (const [id, bytes] of blobs) {
     const dest = new URL('wasm/' + id + '.wasm', site);
     if (process.argv.includes('--check')) assert.deepEqual(bytes, fs.readFileSync(dest), id);
-    else fs.writeFileSync(dest, bytes);
+    else {
+      fs.writeFileSync(dest, bytes, { mode: 0o644 });
+      fs.chmodSync(dest, 0o644);
+    }
   }
   console.log(`${seen.size} distinct programs, ${blobs.size} standalone modules`);
 } finally {

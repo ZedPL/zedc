@@ -121,7 +121,11 @@ if [ "$CHECK_ONLY" -eq 1 ]; then
 fi
 
 STAGE_DIR="$(mktemp -d "${TMPDIR:-/tmp}/zed_pg_wasm_build.XXXXXX")"
+PROMOTE_TMP=""
 cleanup() {
+  if [ -n "${PROMOTE_TMP:-}" ] && [ -e "$PROMOTE_TMP" ]; then
+    rm -f "$PROMOTE_TMP"
+  fi
   if [ -n "${STAGE_DIR:-}" ] && [ -d "$STAGE_DIR" ]; then
     rm -rf "$STAGE_DIR"
   fi
@@ -254,6 +258,7 @@ NODE
     mkdir -p "$(dirname "$PURE_ABI_OUT")"
     chmod 0644 "$PURE_ABI_WASM"
     cp -f "$PURE_ABI_WASM" "$PURE_ABI_OUT"
+    chmod 0644 "$PURE_ABI_OUT"
   fi
 
   # Stage the verified full-curriculum zed_playground.wasm so every site curriculum test
@@ -277,8 +282,12 @@ if [ "$SKIP_E2E" -eq 0 ]; then
   node "$E2E_TEST" --wasm "$STAGED_WASM"
 fi
 
-mkdir -p "$(dirname "$OUT_WASM")"
-chmod 0644 "$STAGED_WASM"
-mv -f "$STAGED_WASM" "$OUT_WASM"
+OUT_DIR="$(dirname "$OUT_WASM")"
+mkdir -p "$OUT_DIR"
+PROMOTE_TMP="$(mktemp "$OUT_DIR/.zed_playground.promote.XXXXXX")"
+cp -f "$STAGED_WASM" "$PROMOTE_TMP"
+chmod 0644 "$PROMOTE_TMP"
+mv -f "$PROMOTE_TMP" "$OUT_WASM"
+PROMOTE_TMP=""
 chmod 0644 "$OUT_WASM"
 echo "==> Promoted verified playground WASM (0644) to $OUT_WASM"

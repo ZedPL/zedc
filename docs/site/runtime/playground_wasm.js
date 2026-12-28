@@ -101,7 +101,11 @@ async function compileWasmFromUrl(wasmUrl, { timeoutMs = WASM_DOWNLOAD_TIMEOUT_M
       makeAbortErr,
     );
     if (!resp.ok) {
-      throw new Error(`Unable to load Zed compiler WebAssembly (HTTP ${resp.status})`);
+      const err = new Error(`Unable to load Zed compiler WebAssembly (HTTP ${resp.status})`);
+      err.code = 'E_WASM_HTTP';
+      err.status = resp.status;
+      err.retryable = true;
+      throw err;
     }
     const contentType = resp.headers?.get?.('content-type') || '';
     const mimeEssence = contentType.split(';')[0].trim().toLowerCase();
@@ -120,12 +124,16 @@ async function compileWasmFromUrl(wasmUrl, { timeoutMs = WASM_DOWNLOAD_TIMEOUT_M
           throw timedOut ? createDownloadTimeoutError(timeoutMs) : streamErr;
         }
         const retry = await raceWithAbort(
-          fetch(wasmUrl, { signal: controller.signal }),
+          fetch(wasmUrl, fetchInit),
           controller.signal,
           makeAbortErr,
         );
         if (!retry.ok) {
-          throw new Error(`Unable to load Zed compiler WebAssembly (HTTP ${retry.status})`);
+          const err = new Error(`Unable to load Zed compiler WebAssembly (HTTP ${retry.status})`);
+          err.code = 'E_WASM_HTTP';
+          err.status = retry.status;
+          err.retryable = true;
+          throw err;
         }
         const bytes = await raceWithAbort(retry.arrayBuffer(), controller.signal, makeAbortErr);
         return await raceWithAbort(WebAssembly.compile(bytes), controller.signal, makeAbortErr);
@@ -263,28 +271,54 @@ export async function instantiatePlaygroundCompiler(mod) {
     const inPtr = exports.alloc(input.length) >>> 0;
     if (inPtr === 0) throw new Error('WASM allocator returned null');
     let packed;
+    let trapped = false;
     try {
       new Uint8Array(exports.memory.buffer, inPtr, input.length).set(input);
       packed = BigInt(fn(inPtr, input.length));
     } catch (err) {
       if (isWasmTrapError(err)) {
+        trapped = true;
         return formatWasmTrapDiagnostic(err);
       }
       throw err;
     } finally {
-      exports.dealloc(inPtr, input.length);
+      if (trapped) {
+        try {
+          exports.dealloc(inPtr, input.length);
+        } catch {
+          // Ignore secondary dealloc failure after a WASM runtime trap.
+        }
+      } else {
+        exports.dealloc(inPtr, input.length);
+      }
     }
 
     const outPtr = Number((packed >> 32n) & 0xffffffffn);
     const outLen = Number(packed & 0xffffffffn);
     if (outPtr === 0) throw new Error('WASM returned empty response buffer');
+    const memLen = exports.memory.buffer.byteLength;
+    if (outLen === 0 || outPtr + outLen > memLen) {
+      const err = new Error(
+        `WASM ${fnName} returned out-of-bounds response buffer (ptr=${outPtr}, len=${outLen}, mem=${memLen})`,
+      );
+      err.code = 'E_WASM_BOUNDS';
+      throw err;
+    }
     let jsonText;
     try {
       jsonText = decoder.decode(new Uint8Array(exports.memory.buffer, outPtr, outLen));
     } finally {
       exports.dealloc(outPtr, outLen);
     }
-    return JSON.parse(jsonText);
+    try {
+      return JSON.parse(jsonText);
+    } catch (parseErr) {
+      const err = new Error(
+        `WASM ${fnName} returned malformed JSON response: ${parseErr?.message || parseErr}`,
+      );
+      err.code = 'E_WASM_BAD_JSON';
+      throw err;
+    }
   }
 
   return {
