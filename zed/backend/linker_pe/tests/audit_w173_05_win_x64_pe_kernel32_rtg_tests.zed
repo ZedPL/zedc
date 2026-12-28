@@ -1,0 +1,472 @@
+//! Pure-Zed (`PortCaps = []`) Win64 PE32+ zero-CRT / zero-C-shim verification & RTG test suite.
+//!
+//! Audits `zed/backend/link/` (`pe_coff_link`, `pe_coff_tables`, `pe_consts`, `reloc_apply`, `abi_spec`,
+//! `cross_os_image_parity`, `ctor_audit`) for:
+//! 1. Win64 PE32+ `mainCRTStartup` entry point RVA, header geometry, checksum, and machine-code prologue.
+//! 2. `kernel32.dll`, `ws2_32.dll`, and `bcrypt.dll` IDT/ILT/IAT/Hint-Name and 8-byte x64 thunk layout.
+//! 3. Win64 32-byte shadow space, 16-byte stack alignment, and SEH `.pdata`/`.xdata` unwind validation.
+//! 4. Zero CRT/C-shim DLLs, sections, or byte references, plus fail-closed negative controls and determinism.
+
+PortCaps = [];
+
+import link.abi_spec.{
+    abi_effective_arg_gpr,
+    abi_frame_bytes,
+    abi_needs_stack_probe,
+    abi_spec_check_rules,
+    abi_spec_for,
+    abi_word_passing,
+};
+import link.cross_os_image_parity.{pe_verify_image};
+import link.ctor_audit.{audit_binary_ctors};
+import link.link_bytes.{append, gb, read_cstr, read_u16, read_u32, read_u64_end, sb};
+import link.link_demos_win.{demo_x64_windows};
+import link.pe_coff_link.{PE_LAYOUT, pe_coff_link};
+import link.pe_coff_tables.{pe_unwind_valid, pe_unwind_x64, pe_unwind_x64_with_saves};
+import link.pe_consts.{PE_DIR, PE_HDR};
+import link.reloc_apply.{import_stub};
+import link.sha256.{sha256_bytes};
+import link.unit_image.{
+    UI_LIB,
+    UI_RELOC,
+    UI_SEC,
+    UI_TGT,
+    UnitImage,
+    ui_add_atom,
+    ui_add_import,
+    ui_add_reloc,
+    ui_add_unwind,
+    ui_gc_sections,
+    ui_set_entry,
+    unit_image_new,
+};
+
+local OPT_ENTRY_OFF = 16;
+
+local OPT_BASE_OF_CODE_OFF = 20;
+
+local OPT_IMAGE_BASE_OFF = 24;
+
+local OPT_SUBSYS_OFF = 68;
+
+local OPT_DLL_CHARS_OFF = 70;
+
+local COFF_TIMESTAMP_OFF = 4;
+
+local SHDR_VADDR_OFF = 12;
+
+local SHDR_RAW_OFF = 20;
+
+local IDT_NAME_OFF = 12;
+
+local IDT_FT_OFF = 16;
+
+local I32_SIGN_BIT = 2147483648;
+
+local U32_MOD = 4294967296;
+
+local BIT63_U64 = 4611686018427387904;
+
+/// Decodes a little-endian signed 32-bit integer at [off].
+local read_i32_le(bs: [int], off: int) -> int {
+    u = read_u32(bs, off);
+    if u >= I32_SIGN_BIT then u - U32_MOD else u
+}
+
+/// Translates a PE32+ [rva] into a raw file offset using the 5 section headers (`-1` if unmapped).
+local pe_rva_to_off(bs: [int], rva: int) -> int {
+    lfanew = read_u32(bs, PE_HDR[#dosLfanewOff]);
+    nsec = read_u16(bs, lfanew + PE_HDR[#peSigSize] + PE_HDR[#coffNsecOff]);
+    sh_base = lfanew + PE_HDR[#peSigSize] + PE_HDR[#coffHdrSize] + PE_HDR[#optHdrSize];
+    loop i {
+        initial .res = -1;
+        while i < nsec && res < 0;
+        so = sh_base + i * PE_HDR[#shdrSize];
+        va = read_u32(bs, so + SHDR_VADDR_OFF);
+        vsz = read_u32(bs, so + PE_HDR[#shdrVsizeOff]);
+        rsz = read_u32(bs, so + PE_HDR[#shdrRawszOff]);
+        roff = read_u32(bs, so + SHDR_RAW_OFF);
+        span = if vsz > rsz then vsz else rsz;
+        if rva >= va && rva < va + span && roff > 0 {
+            res' = roff + (rva - va);
+        };
+    }.res
+}
+
+/// Returns `true` when raw byte buffer [bs] contains ASCII substring [needle] (case-insensitive).
+local bytes_contain_ascii_ci(bs: [int], needle: Utf8String) -> bool {
+    n = needle.byte_len;
+    if n == 0 || n > bs.len { false } else {
+        low = needle.lower();
+        loop i {
+            initial .hit = false;
+            while i + n <= bs.len && !hit;
+            matched = loop j {
+                initial .ok = true;
+                while j < n && ok;
+                b = gb(bs, i + j);
+                lb = if b >= 65 && b <= 90 then b + 32 else b;
+                nb = low.byte_at(j) else #outOfBounds -> @sentinel 0;
+                ok' = lb == nb;
+            }.ok;
+            if matched {
+                hit' = true;
+            };
+        }.hit
+    }
+}
+
+/// Returns `true` when two byte arrays are bit-for-bit identical.
+local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = gb(a, i) == gb(b, i);
+    }.ok;
+
+/// Machine code for `mainCRTStartup` (49 B): `push rbp; mov rbp, rsp; sub rsp, 32` + direct/thunk OS calls.
+local maincrtstartup_code() -> [int] = append(
+    [0x55, 0x48, 0x89, 0xE5, 0x48, 0x83, 0xEC, 0x20, 0xE8, 0, 0, 0, 0, 0xFF, 0x15, 0, 0, 0, 0],
+    append(
+        [0xFF, 0x15, 0, 0, 0, 0, 0xFF, 0x15, 0, 0, 0, 0, 0xE8, 0, 0, 0, 0],
+        [0xE8, 0, 0, 0, 0, 0x89, 0xC1, 0xE8, 0, 0, 0, 0, 0xCC],
+    ),
+);
+
+/// Builds a `x86_64-windows` `UnitImage` with `mainCRTStartup` (non-zero offset) + 3 OS DLLs + dead import.
+local build_maincrtstartup_image() -> UnitImage {
+    // `sub rsp, 40; xor eax, eax; add rsp, 40; ret; 5x nop` (16 B, 32 B shadow + 8 B align pad).
+    user_main = [
+        0x48,
+        0x83,
+        0xEC,
+        0x28,
+        0x31,
+        0xC0,
+        0x48,
+        0x83,
+        0xC4,
+        0x28,
+        0xC3,
+        0x90,
+        0x90,
+        0x90,
+        0x90,
+        0x90,
+    ];
+    dead_fn = [0xFF, 0x15, 0, 0, 0, 0, 0xC3];
+    // Unsorted import registration order to verify canonical DLL grouping (`kernel32`, `ws2_32`, `bcrypt`).
+    unit_image_new(#x86_64)
+        .ui_add_atom("zed_user_main", UI_SEC[#text], user_main, 16, 0)
+        .ui_add_atom("mainCRTStartup", UI_SEC[#text], maincrtstartup_code(), 16, 0)
+        .ui_add_atom("dead_sleep", UI_SEC[#text], dead_fn, 16, 0)
+        .ui_add_import(UI_LIB[#bcrypt], "BCryptGenRandom", 0)
+        .ui_add_import(UI_LIB[#kernel32], "GetStdHandle", 0)
+        .ui_add_import(UI_LIB[#ws2_32], "WSAStartup", 0)
+        .ui_add_import(UI_LIB[#kernel32], "WriteFile", 0)
+        .ui_add_import(UI_LIB[#ws2_32], "WSACleanup", 0)
+        .ui_add_import(UI_LIB[#kernel32], "ExitProcess", 0)
+        .ui_add_import(UI_LIB[#kernel32], "Sleep", 0)
+        .ui_add_reloc(1, 9, UI_RELOC[#x64Pc32], 0, UI_TGT[#atom], -4)
+        .ui_add_reloc(1, 15, UI_RELOC[#x64Pc32], 1, UI_TGT[#import], -4)
+        .ui_add_reloc(1, 21, UI_RELOC[#x64Pc32], 3, UI_TGT[#import], -4)
+        .ui_add_reloc(1, 27, UI_RELOC[#x64Pc32], 2, UI_TGT[#import], -4)
+        .ui_add_reloc(1, 32, UI_RELOC[#x64Plt32], 4, UI_TGT[#import], -4)
+        .ui_add_reloc(1, 37, UI_RELOC[#x64Plt32], 0, UI_TGT[#import], -4)
+        .ui_add_reloc(1, 44, UI_RELOC[#x64Plt32], 5, UI_TGT[#import], -4)
+        .ui_add_reloc(2, 2, UI_RELOC[#x64Pc32], 6, UI_TGT[#import], -4)
+        .ui_add_unwind(0, 4, 40, 0)
+        .ui_add_unwind(1, 8, 32, 1)
+        .ui_set_entry(1)
+}
+
+/// Test 1: Verifies Win64 PE32+ `mainCRTStartup` entry RVA, optional header fields, prologue, and checksum.
+local test_win64_maincrtstartup_pe32p_image() -> bool {
+    match pe_coff_link(build_maincrtstartup_image()) {
+        #linkError -> false,
+        bs -> {
+            au = pe_verify_image(bs);
+            lfanew = read_u32(bs, PE_HDR[#dosLfanewOff]);
+            coff_off = lfanew + PE_HDR[#peSigSize];
+            opt_off = coff_off + PE_HDR[#coffHdrSize];
+            entry_rva = read_u32(bs, opt_off + OPT_ENTRY_OFF);
+            base_code = read_u32(bs, opt_off + OPT_BASE_OF_CODE_OFF);
+            img_base = read_u64_end(bs, opt_off + OPT_IMAGE_BASE_OFF, true);
+            subsys = read_u16(bs, opt_off + OPT_SUBSYS_OFF);
+            dll_ch = read_u16(bs, opt_off + OPT_DLL_CHARS_OFF);
+            tstamp = read_u32(bs, coff_off + COFF_TIMESTAMP_OFF);
+            eoff = pe_rva_to_off(bs, entry_rva);
+            prolog_ok = eoff >= PE_LAYOUT[#headers]
+                && gb(bs, eoff) == 0x55
+                && gb(bs, eoff + 1) == 0x48
+                && gb(bs, eoff + 2) == 0x89
+                && gb(bs, eoff + 3) == 0xE5
+                && gb(bs, eoff + 4) == 0x48
+                && gb(bs, eoff + 5) == 0x83
+                && gb(bs, eoff + 6) == 0xEC
+                && gb(bs, eoff + 7) == 0x20;
+            call_main_target = entry_rva + 13 + read_i32_le(bs, eoff + 9);
+            au.ok
+                && au.machine == PE_HDR[#machineAmd64]
+                && au.opt_magic == PE_HDR[#pe32PlusMagic]
+                && au.sect_align == PE_LAYOUT[#sectAlign]
+                && au.file_align == PE_LAYOUT[#fileAlign]
+                && entry_rva == 0x1010
+                && base_code == 0x1000
+                && img_base == PE_LAYOUT[#base]
+                && subsys == PE_HDR[#subsysWindowsCui]
+                && dll_ch == PE_HDR[#dllCharsModern]
+                && tstamp == 0
+                && prolog_ok
+                && call_main_target == 0x1000
+                && audit_binary_ctors(bs, false, false) == #clean
+        },
+    }
+}
+
+/// Walks one DLL's 64-bit ILT & IAT tables in lockstep and returns `(symbol_names, slot_rvas)`.
+local walk_dll_iat_names(bs: [int], ilt_rva: int, iat_rva: int) -> ([Utf8String], [int]) {
+    ilt_off = pe_rva_to_off(bs, ilt_rva);
+    iat_off = pe_rva_to_off(bs, iat_rva);
+    if ilt_off < 0 || iat_off < 0 { ([], []) } else {
+        r = loop k {
+            initial .names: [Utf8String] = [];
+            initial .slots: [int] = [];
+            initial .ok = true;
+            initial .done = false;
+            while !done && ok && k < 32;
+            iv = read_u64_end(bs, ilt_off + k * 8, true);
+            av = read_u64_end(bs, iat_off + k * 8, true);
+            if iv != av {
+                ok' = false;
+            } else if iv == 0 {
+                done' = true;
+            } else if iv < 0 || iv >= BIT63_U64 {
+                ok' = false;
+            } else {
+                hnoff = pe_rva_to_off(bs, iv);
+                if hnoff < 0 || read_u16(bs, hnoff) != 0 {
+                    ok' = false;
+                } else {
+                    names*.push(read_cstr(bs, hnoff + 2, 64));
+                    slots*.push(iat_rva + k * 8);
+                };
+            };
+        };
+        if r.ok && r.done then (r.names, r.slots) else ([], [])
+    }
+}
+
+/// Verifies every 8-byte x64 IAT thunk (`FF 25 <disp32> 00 00`) and all 6 call fixups in `mainCRTStartup`.
+local verify_x64_thunks_and_calls(bs: [int], all_slots: [int], th_base_rva: int) -> bool {
+    thunks_ok = all_slots.len == 6
+        && loop k {
+            initial .ok = true;
+            while k < 6 && ok;
+            trva = th_base_rva + k * 8;
+            toff = pe_rva_to_off(bs, trva);
+            target = trva + 6 + read_i32_le(bs, toff + 2);
+            ok' = toff > 0
+                && gb(bs, toff) == 0xFF
+                && gb(bs, toff + 1) == 0x25
+                && gb(bs, toff + 6) == 0x00
+                && gb(bs, toff + 7) == 0x00
+                && target == gb(all_slots, k);
+        }.ok;
+    eoff = pe_rva_to_off(bs, 0x1010);
+    c_getstd = 0x1010 + 19 + read_i32_le(bs, eoff + 15) == gb(all_slots, 0);
+    c_write = 0x1010 + 25 + read_i32_le(bs, eoff + 21) == gb(all_slots, 1);
+    c_wsa = 0x1010 + 31 + read_i32_le(bs, eoff + 27) == gb(all_slots, 3);
+    c_wsac = 0x1010 + 36 + read_i32_le(bs, eoff + 32) == th_base_rva + 4 * 8;
+    c_bcry = 0x1010 + 41 + read_i32_le(bs, eoff + 37) == th_base_rva + 5 * 8;
+    c_exit = 0x1010 + 48 + read_i32_le(bs, eoff + 44) == th_base_rva + 2 * 8;
+    thunks_ok && c_getstd && c_write && c_wsa && c_wsac && c_bcry && c_exit
+}
+
+/// Test 2: Verifies `kernel32.dll`/`ws2_32.dll`/`bcrypt.dll` IDT/ILT/IAT layout, dead-import GC, and thunks.
+local test_iat_idt_ilt_thunk_layout_kernel32_ws2_bcrypt() -> bool {
+    match pe_coff_link(build_maincrtstartup_image()) {
+        #linkError -> false,
+        bs -> {
+            lfanew = read_u32(bs, PE_HDR[#dosLfanewOff]);
+            opt_off = lfanew + PE_HDR[#peSigSize] + PE_HDR[#coffHdrSize];
+            dd_off = opt_off + PE_HDR[#pe32PlusDdOff];
+            idt_rva = read_u32(bs, dd_off + PE_DIR[#import] * PE_DIR[#entrySize]);
+            iat_dir_rva = read_u32(bs, dd_off + PE_DIR[#iat] * PE_DIR[#entrySize]);
+            iat_dir_sz = read_u32(bs, dd_off + PE_DIR[#iat] * PE_DIR[#entrySize] + 4);
+            idt_off = pe_rva_to_off(bs, idt_rva);
+            d0_ok = idt_off > 0 && read_u32(bs, idt_off + 4) == 0 && read_u32(bs, idt_off + 8) == 0;
+            d0_dll = read_cstr(bs, pe_rva_to_off(bs, read_u32(bs, idt_off + IDT_NAME_OFF)), 32);
+            d1_dll = read_cstr(bs, pe_rva_to_off(bs, read_u32(bs, idt_off + 20 + IDT_NAME_OFF)), 32);
+            d2_dll = read_cstr(bs, pe_rva_to_off(bs, read_u32(bs, idt_off + 40 + IDT_NAME_OFF)), 32);
+            null_desc = read_u32(bs, idt_off + 60) == 0
+                && read_u32(bs, idt_off + 60 + IDT_NAME_OFF) == 0
+                && read_u32(bs, idt_off + 60 + IDT_FT_OFF) == 0;
+            (k_nms, k_slots) = walk_dll_iat_names(
+                bs,
+                read_u32(bs, idt_off),
+                read_u32(bs, idt_off + IDT_FT_OFF),
+            );
+            (w_nms, w_slots) = walk_dll_iat_names(
+                bs,
+                read_u32(bs, idt_off + 20),
+                read_u32(bs, idt_off + 20 + IDT_FT_OFF),
+            );
+            (b_nms, b_slots) = walk_dll_iat_names(
+                bs,
+                read_u32(bs, idt_off + 40),
+                read_u32(bs, idt_off + 40 + IDT_FT_OFF),
+            );
+            all_slots = append(append(k_slots, w_slots), b_slots);
+            d0_ok
+                && iat_dir_rva == 0x2000
+                && iat_dir_sz == 72
+                && d0_dll == "kernel32.dll"
+                && d1_dll == "ws2_32.dll"
+                && d2_dll == "bcrypt.dll"
+                && null_desc
+                && k_nms == ["GetStdHandle", "WriteFile", "ExitProcess"]
+                && w_nms == ["WSAStartup", "WSACleanup"]
+                && b_nms == ["BCryptGenRandom"]
+                && !bytes_contain_ascii_ci(bs, "Sleep")
+                && verify_x64_thunks_and_calls(bs, all_slots, 0x1050)
+        },
+    }
+}
+
+/// Test 3: Verifies Win64 32-byte shadow space, 16-byte stack alignment, and SEH `.pdata`/`.xdata` rules.
+local test_win64_shadow_space_and_stack_alignment() -> bool {
+    spec = abi_spec_for(#x86_64Windows);
+    abi_ok = abi_spec_check_rules(spec)
+        && spec.shadow_space_bytes == 32
+        && spec.stack_align == 16
+        && spec.red_zone_bytes == 0
+        && spec.arg_gpr == [1, 2, 8, 9]
+        && spec.callee_saved_vec == [6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+        && spec.emit_seh_unwind
+        && spec.syscall_regs.len == 0
+        && abi_word_passing(spec, true) == #hiddenPtr
+        && abi_word_passing(spec, false) == #regPair
+        && abi_effective_arg_gpr(spec, true) == [2, 8, 9]
+        && abi_needs_stack_probe(spec, 4096)
+        && !abi_needs_stack_probe(spec, 4088);
+    // Frame sizing with mandatory 32-byte shadow space and 16-byte call-site alignment.
+    frames_ok = abi_frame_bytes(spec, 0, true) == 32
+        && abi_frame_bytes(spec, 1, true) == 48
+        && abi_frame_bytes(spec, 8, true) == 48
+        && abi_frame_bytes(spec, 16, true) == 48
+        && abi_frame_bytes(spec, 24, true) == 64
+        && abi_frame_bytes(spec, 0, false) == 0;
+    // Direct Win64 SEH `UNWIND_INFO` emission (32 B shadow + `push rbp`, plus XMM6..7 callee-saved).
+    uw_basic = pe_unwind_x64(8, 32, 1);
+    uw_saves = pe_unwind_x64_with_saves(
+        0x1000,
+        64,
+        0x2080,
+        16,
+        48,
+        [5, 3],
+        [1, 2],
+        8,
+        [6, 7],
+        [32, 48],
+        [12, 16],
+    );
+    seh_ok = uw_basic.len >= 8
+        && bitAnd(gb(uw_basic, 0), 7) == 1
+        && uw_saves.pdata.len == 12
+        && uw_saves.xdata.len >= 12
+        && bitAnd(gb(uw_saves.xdata, 0), 7) == 1;
+    // Check `.pdata` sorting & `.xdata` version=1 on `demo_x64_windows()` linked PE32+.
+    pdata_ok = match pe_coff_link(demo_x64_windows()) {
+        #linkError -> false,
+        bs -> {
+            au = pe_verify_image(bs);
+            poff = pe_rva_to_off(bs, au.pdata_rva);
+            b0 = read_u32(bs, poff);
+            e0 = read_u32(bs, poff + 4);
+            x0 = pe_rva_to_off(bs, read_u32(bs, poff + 8));
+            b1 = read_u32(bs, poff + 12);
+            e1 = read_u32(bs, poff + 16);
+            x1 = pe_rva_to_off(bs, read_u32(bs, poff + 20));
+            au.ok
+                && au.pdata_size == 24
+                && b0 < e0
+                && e0 <= b1
+                && b1 < e1
+                && x0 > 0
+                && x1 > 0
+                && bitAnd(gb(bs, x0), 7) == 1
+                && bitAnd(gb(bs, x1), 7) == 1
+        },
+    };
+    // Negative control: misaligned x64 unwind frame (`12` bytes) must be rejected.
+    bad_uw = unit_image_new(#x86_64)
+        .ui_add_atom("mainCRTStartup", UI_SEC[#text], [0xC3, 0x90, 0x90, 0x90], 16, 0)
+        .ui_add_unwind(0, 4, 12, 0)
+        .ui_set_entry(0);
+    abi_ok && frames_ok && seh_ok && pdata_ok && !pe_unwind_valid(bad_uw, ui_gc_sections(bad_uw))
+}
+
+/// Checks that a linked PE32+ image has zero CRT/C-shim DLLs, zero `.CRT$`/`.tls` sections, and zero
+/// forbidden C-shim ASCII references.
+local verify_zero_crt_and_c_shim_in_pe(bs: [int]) -> bool {
+    lfanew = read_u32(bs, PE_HDR[#dosLfanewOff]);
+    opt_off = lfanew + PE_HDR[#peSigSize] + PE_HDR[#coffHdrSize];
+    dd_off = opt_off + PE_HDR[#pe32PlusDdOff];
+    tls_off = dd_off + PE_DIR[#tls] * PE_DIR[#entrySize];
+    tls_empty = read_u32(bs, tls_off) == 0 && read_u32(bs, tls_off + 4) == 0;
+    sh_base = opt_off + PE_HDR[#optHdrSize];
+    sects_ok = read_cstr(bs, sh_base, 8) == ".text"
+        && read_cstr(bs, sh_base + 40, 8) == ".rdata"
+        && read_cstr(bs, sh_base + 80, 8) == ".pdata"
+        && read_cstr(bs, sh_base + 120, 8) == ".data"
+        && read_cstr(bs, sh_base + 160, 8) == ".reloc";
+    no_crt_bytes = !bytes_contain_ascii_ci(bs, "ucrtbase")
+        && !bytes_contain_ascii_ci(bs, "msvcrt")
+        && !bytes_contain_ascii_ci(bs, "vcruntime")
+        && !bytes_contain_ascii_ci(bs, "libcmt")
+        && !bytes_contain_ascii_ci(bs, "rt_shim")
+        && !bytes_contain_ascii_ci(bs, "main_shim")
+        && !bytes_contain_ascii_ci(bs, ".CRT$");
+    tls_empty && sects_ok && no_crt_bytes && audit_binary_ctors(bs, false, false) == #clean
+}
+
+/// Test 4: Verifies zero CRT/C-shim references, fail-closed negative controls, and deterministic emission.
+local test_zero_crt_negative_controls_and_determinism() -> bool {
+    img = build_maincrtstartup_image();
+    match (pe_coff_link(img), pe_coff_link(img), pe_coff_link(demo_x64_windows())) {
+        (bs1, bs2, demo_bs) -> if bs1 is #linkError || bs2 is #linkError || demo_bs is #linkError {
+            false
+        } else {
+            det_ok = bytes_eq(bs1, bs2) && bytes_eq(sha256_bytes(bs1), sha256_bytes(bs2));
+            clean_ok = verify_zero_crt_and_c_shim_in_pe(bs1) && verify_zero_crt_and_c_shim_in_pe(demo_bs);
+            bad_lib = unit_image_new(#x86_64)
+                .ui_add_atom("mainCRTStartup", UI_SEC[#text], [0xFF, 0x15, 0, 0, 0, 0, 0xC3], 16, 0)
+                .ui_add_import(UI_LIB[#libsystem], "exit", 0)
+                .ui_add_reloc(0, 2, UI_RELOC[#x64Pc32], 0, UI_TGT[#import], -4)
+                .ui_set_entry(0);
+            bad_chk = sb(
+                append([], bs1),
+                PE_LAYOUT[#checksumOff],
+                bitXor(gb(bs1, PE_LAYOUT[#checksumOff]), 1),
+            );
+            opt_off = read_u32(bs1, PE_HDR[#dosLfanewOff]) + PE_HDR[#peSigSize] + PE_HDR[#coffHdrSize];
+            bad_mag = sb(append([], bs1), opt_off + 1, 0x01);
+            neg_ok = pe_coff_link(bad_lib) is #linkError
+                && !pe_verify_image(bad_chk).ok
+                && !pe_verify_image(bad_mag).ok
+                && import_stub(false, 0x140001000, 0x240001000) is #relocOverflow;
+            det_ok && clean_ok && neg_ok
+        },
+    }
+}
+
+/// RTG entry point (`0` = all Win64 PE32+ `mainCRTStartup`/IAT/shadow-space/zero-CRT checks passed).
+main() -> int = if !test_win64_maincrtstartup_pe32p_image() {
+    1
+} else if !test_iat_idt_ilt_thunk_layout_kernel32_ws2_bcrypt() {
+    2
+} else if !test_win64_shadow_space_and_stack_alignment() {
+    3
+} else if !test_zero_crt_negative_controls_and_determinism() { 4 } else { 0 };
