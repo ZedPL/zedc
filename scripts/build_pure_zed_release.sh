@@ -6190,9 +6190,10 @@ boot_audit_readelf_rc_relocs() {
   command -v readelf >/dev/null 2>&1 || die "readelf is required for Perceus RC relocation telemetry"
   command -v node >/dev/null 2>&1 || die "node is required for Perceus RC relocation telemetry"
   node - "$target_path" "$out_json" <<'NODE'
-const { spawnSync } = require("node:child_process");
+const { spawn } = require("node:child_process");
 const fs = require("node:fs");
 const path = require("node:path");
+const readline = require("node:readline");
 
 const [targetPath, outJson] = process.argv.slice(2);
 const CORE_SYMS = ["s1_rc_dup", "s1_rc_drop", "s1_int_drop", "s1_box_alloc"];
@@ -6204,12 +6205,6 @@ const EXT_SYMS = [
 const ALL_SYMS = [...CORE_SYMS, ...EXT_SYMS];
 const ALL_SET = new Set(ALL_SYMS);
 
-const r = spawnSync("readelf", ["-r", "-W", targetPath], { encoding: "utf8", maxBuffer: 128 * 1024 * 1024 });
-if (r.status !== 0) {
-  console.error(`readelf -r -W failed on ${targetPath}: ${(r.stderr || "").trim()}`);
-  process.exit(1);
-}
-
 const makeZero = () => Object.fromEntries(ALL_SYMS.map((s) => [s, 0]));
 const perSymbol = makeZero();
 const byMemberRaw = new Map();
@@ -6219,15 +6214,26 @@ let totalRelocs = 0;
 const RELA_FILE_RE = /^File:\s+.*\(([^)]+)\)\s*$/;
 const RELA_SYM_RE = /^\s*[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+\S+\s+[0-9a-fA-F]+\s+([A-Za-z0-9_.$@]+)/;
 
-for (const line of (r.stdout || "").split(/\r?\n/)) {
+const child = spawn("readelf", ["-r", "-W", targetPath], { stdio: ["ignore", "pipe", "pipe"] });
+let stderrBuf = "";
+child.stderr.on("data", (chunk) => {
+  if (stderrBuf.length < 65536) stderrBuf += chunk.toString("utf8");
+});
+child.on("error", (err) => {
+  console.error(`readelf -r -W spawn failed on ${targetPath}: ${err.message}`);
+  process.exit(1);
+});
+
+const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+rl.on("line", (line) => {
   const mf = line.match(RELA_FILE_RE);
   if (mf) {
     curMember = mf[1];
     if (!byMemberRaw.has(curMember)) byMemberRaw.set(curMember, makeZero());
-    continue;
+    return;
   }
   const ms = line.match(RELA_SYM_RE);
-  if (!ms) continue;
+  if (!ms) return;
   totalRelocs += 1;
   const sym = ms[1].split("@", 1)[0];
   if (ALL_SET.has(sym)) {
@@ -6235,32 +6241,42 @@ for (const line of (r.stdout || "").split(/\r?\n/)) {
     if (!byMemberRaw.has(curMember)) byMemberRaw.set(curMember, makeZero());
     byMemberRaw.get(curMember)[sym] += 1;
   }
-}
+});
 
-const coreTotal = CORE_SYMS.reduce((acc, s) => acc + perSymbol[s], 0);
-const allTotal = ALL_SYMS.reduce((acc, s) => acc + perSymbol[s], 0);
-const byMember = {};
-for (const m of [...byMemberRaw.keys()].sort()) {
-  const cnts = byMemberRaw.get(m);
-  const nonZero = {};
-  for (const s of ALL_SYMS) if (cnts[s] > 0) nonZero[s] = cnts[s];
-  byMember[m] = {
-    core_rc_total: CORE_SYMS.reduce((acc, s) => acc + cnts[s], 0),
-    all_rc_box_total: ALL_SYMS.reduce((acc, s) => acc + cnts[s], 0),
-    per_symbol: nonZero,
+let rlDone = false;
+let exitCode = null;
+const finish = () => {
+  if (!rlDone || exitCode === null) return;
+  if (exitCode !== 0) {
+    console.error(`readelf -r -W failed on ${targetPath} (rc=${exitCode}): ${stderrBuf.trim()}`);
+    process.exit(1);
+  }
+  const coreTotal = CORE_SYMS.reduce((acc, s) => acc + perSymbol[s], 0);
+  const allTotal = ALL_SYMS.reduce((acc, s) => acc + perSymbol[s], 0);
+  const byMember = {};
+  for (const m of [...byMemberRaw.keys()].sort()) {
+    const cnts = byMemberRaw.get(m);
+    const nonZero = {};
+    for (const s of ALL_SYMS) if (cnts[s] > 0) nonZero[s] = cnts[s];
+    byMember[m] = {
+      core_rc_total: CORE_SYMS.reduce((acc, s) => acc + cnts[s], 0),
+      all_rc_box_total: ALL_SYMS.reduce((acc, s) => acc + cnts[s], 0),
+      per_symbol: nonZero,
+    };
+  }
+  const payload = {
+    artifact: path.basename(targetPath),
+    per_symbol: perSymbol,
+    core_rc_total: coreTotal,
+    all_rc_box_total: allTotal,
+    total_relocations: totalRelocs,
+    member_count: byMemberRaw.size > 0 ? byMemberRaw.size : 1,
+    by_member: byMember,
   };
-}
-
-const payload = {
-  artifact: path.basename(targetPath),
-  per_symbol: perSymbol,
-  core_rc_total: coreTotal,
-  all_rc_box_total: allTotal,
-  total_relocations: totalRelocs,
-  member_count: byMemberRaw.size > 0 ? byMemberRaw.size : 1,
-  by_member: byMember,
+  fs.writeFileSync(outJson, JSON.stringify(payload, null, 2) + "\n", "utf8");
 };
-fs.writeFileSync(outJson, JSON.stringify(payload, null, 2) + "\n", "utf8");
+rl.on("close", () => { rlDone = true; finish(); });
+child.on("close", (code) => { exitCode = code === null ? 1 : code; finish(); });
 NODE
 }
 
@@ -6925,6 +6941,7 @@ boot_write_json_atomic() {
 cmd_boot_fixpoint() {
   local stage0="" out_dir="" jobs="" selfhost_timeout=1800 cmd_timeout=300
   local ld_override="" allow_shim_present=0 dry_run=0 json_mode=0 keep_workdir=0
+  local reuse_s2_obj=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --stage0) stage0="$2"; shift 2 ;;
@@ -6933,6 +6950,7 @@ cmd_boot_fixpoint() {
       --selfhost-timeout) selfhost_timeout="$2"; shift 2 ;;
       --timeout) cmd_timeout="$2"; shift 2 ;;
       --ld) ld_override="$2"; shift 2 ;;
+      --reuse-s2-obj) reuse_s2_obj="$2"; shift 2 ;;
       --allow-shim-present) allow_shim_present=1; shift 1 ;;
       --dry-run) dry_run=1; shift 1 ;;
       --json) json_mode=1; shift 1 ;;
@@ -7138,11 +7156,19 @@ NODE
   t2_start="$(date +%s)"
   local s2_o="${boot_dir}/s2.o"
   local s2_exe="${boot_dir}/s2"
-  _bf_log "[Stage 2/6] Emitting zed/selfhost/stage1_driver/main.zed -> s2.o via stage0..."
-  (
-    cd "$REPO_ROOT"
-    boot_run_with_timeout "$selfhost_timeout" env -u ZED_S1_VERIFY_LIVE_ZERO "$stage0" emit-obj "zed/selfhost/stage1_driver/main.zed" "$s2_o"
-  )
+  if [ -n "$reuse_s2_obj" ]; then
+    [ -s "$reuse_s2_obj" ] || die "--reuse-s2-obj file missing or empty: ${reuse_s2_obj}"
+    _bf_log "[Stage 2/6] Reusing pre-emitted s2.o from ${reuse_s2_obj}..."
+    if [ "$(cd "$(dirname "$reuse_s2_obj")" && pwd)/$(basename "$reuse_s2_obj")" != "$s2_o" ]; then
+      cp "$reuse_s2_obj" "$s2_o"
+    fi
+  else
+    _bf_log "[Stage 2/6] Emitting zed/selfhost/stage1_driver/main.zed -> s2.o via stage0..."
+    (
+      cd "$REPO_ROOT"
+      boot_run_with_timeout "$selfhost_timeout" env -u ZED_S1_VERIFY_LIVE_ZERO "$stage0" emit-obj "zed/selfhost/stage1_driver/main.zed" "$s2_o"
+    )
+  fi
   boot_audit_readelf_rc_relocs "$s2_o" "${work_dir}/s2_o_relocs.json"
   link_stage_binary_zero_c_shim "$ld_bin" "x86_64-linux" "$s0_start" "$s0_ar" "$s2_o" "$s2_exe" 0
   boot_audit_static_zero_shim_elf "stage2/s2" "$s2_exe" 0 "${work_dir}/s2_elf_audit.json"
