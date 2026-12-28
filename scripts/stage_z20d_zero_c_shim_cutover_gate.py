@@ -447,7 +447,8 @@ FORBIDDEN_EXACT_SYMS: frozenset[str] = frozenset(
         "fclose",
         "exit",
         "_exit",
-        "abort",
+        # Note: pure-Zed `s1_gap_os_cli.zed` intentionally exports `@export_c("abort")` via Linux
+        # `SYS_exit_group(134)` (0 libc) for compiler trap paths.
         "main",
     }
 )
