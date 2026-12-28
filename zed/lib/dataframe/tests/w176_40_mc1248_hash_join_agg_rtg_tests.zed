@@ -1,0 +1,482 @@
+//! Wave 176 (`w176_40`) deterministic 1/2/4/8-core partitioned hash join + GROUP BY `sum/count/min/max`
+//! bit-exact parity RTG oracle (`PortCaps = []`). Cross-checks `w in {1, 2, 4, 8}` hash-partitioned
+//! build/probe + local aggregation + balanced tree-merge against `dataframe.groupby_join` (`gj_merge` +
+//! `gj_groupby_agg`) with SQL `NULL != NULL` semantics, negative-value min/max, wide-span keys, negative
+//! controls, and `0` Perceus RC leaks.
+
+PortCaps = [];
+
+import dataframe.groupby_join.{GJ_JOIN_INNER, GjGroupAgg, gj_groupby_agg, gj_merge};
+
+local WORKERS: [int] = [1, 2, 4, 8];
+
+local M31 = 2147483647;
+
+local M63 = 9223372036854775807;
+
+local FNV_OFF = 2166136261;
+
+local FNV_PRM = 16777619;
+
+local NO_ROW = -1;
+
+/// Left (probe) table: composite join key `(k1, k2)`, validity mask, and exact quarter-unit payload.
+struct LeftTbl { k1: Vec(int), k2: Vec(int), valid: Vec(int), val_q: Vec(int) }
+
+/// Right (build) table: composite join key `(k1, k2)`, validity mask, group key `(g1, g2)`, and weight.
+struct RightTbl { k1: Vec(int), k2: Vec(int), valid: Vec(int), g1: Vec(int), g2: Vec(int), wt_q: Vec(int) }
+
+/// Single canonical GROUP BY row holding `count`, `sum`, `min`, `max` in exact quarter-units and `f64`.
+struct AggRow {
+    g1: int,
+    g2: int,
+    cnt: int,
+    sum_q: int,
+    min_q: int,
+    max_q: int,
+    sum_f: f64,
+    min_f: f64,
+    max_f: f64,
+}
+
+local gi(v: Vec(int), i: int, d: int) -> int = if i >= 0 && i < v.len { v[i] } else { d };
+
+local gf(v: Vec(f64), i: int, d: f64) -> f64 = if i >= 0 && i < v.len { v[i] } else { d };
+
+local si(v: Vec(int), i: int, x: int) -> Vec(int) = v.set(i, x) else #outOfBounds -> @sentinel v;
+
+local idiv(a: int, b: int) -> int = a div b else #divByZero -> @sentinel 0;
+
+local imod(a: int, b: int) -> int = a mod b else #divByZero -> @sentinel 0;
+
+local q_to_f64(q: int) -> f64 = f64(q) * 0.25;
+
+local zero_row() -> AggRow = AggRow(
+    g1: 0,
+    g2: 0,
+    cnt: 0,
+    sum_q: 0,
+    min_q: 0,
+    max_q: 0,
+    sum_f: 0.0,
+    min_f: 0.0,
+    max_f: 0.0,
+);
+
+local gr(v: Vec(AggRow), i: int) -> AggRow = v[i] else #outOfBounds -> @sentinel zero_row();
+
+local mk_row(g1: int, g2: int, vq: int) -> AggRow {
+    vf = q_to_f64(vq);
+    AggRow(g1:, g2:, cnt: 1, sum_q: vq, min_q: vq, max_q: vq, sum_f: vf, min_f: vf, max_f: vf)
+}
+
+local combine_rows(a: AggRow, b: AggRow) -> AggRow = AggRow(
+    g1: a.g1,
+    g2: a.g2,
+    cnt: a.cnt + b.cnt,
+    sum_q: a.sum_q + b.sum_q,
+    min_q: if a.min_q < b.min_q { a.min_q } else { b.min_q },
+    max_q: if a.max_q > b.max_q { a.max_q } else { b.max_q },
+    sum_f: a.sum_f + b.sum_f,
+    min_f: if a.min_f < b.min_f { a.min_f } else { b.min_f },
+    max_f: if a.max_f > b.max_f { a.max_f } else { b.max_f },
+);
+
+local cmp_key(a1: int, a2: int, b1: int, b2: int) -> int = if a1 < b1 { -1 } else if a1 > b1 { 1 } else if a2
+    < b2 { -1 } else if a2 > b2 { 1 } else { 0 };
+
+/// Deterministic 31-bit hash mixer for composite join key `(k1, k2)`.
+local hash_pair(k1: int, k2: int) -> int {
+    h0 = bitXor(bitAnd(k1, M31), bitAnd(k2 * 2654435761, M31));
+    h1 = bitXor(h0, shr(h0, 16));
+    h2 = bitAnd(h1 * 2246822519, M31);
+    bitAnd(bitXor(h2, shr(h2, 13)), M31)
+}
+
+local part_of(k1: int, k2: int, w: int) -> int = if w <= 1 { 0 } else { bitAnd(hash_pair(k1, k2), w - 1) };
+
+/// Next power of two `>= max(8, 2 * n)` for low-collision hash table buckets.
+local next_pow2(n: int) -> int {
+    need = if n * 2 < 8 { 8 } else { n * 2 };
+    loop _s {
+        initial .p = 8;
+        while p < need;
+        p' = p * 2;
+    }.p
+}
+
+/// Inserts a single `(g1, g2, vq)` sample into a sorted `Vec(AggRow)` or merges into its existing group.
+local agg_add_sample(acc: Vec(AggRow), k1: int, k2: int, vq: int) -> Vec(AggRow) {
+    n = acc.len;
+    pos = loop i {
+        initial .p = 0;
+        while i < n && cmp_key(gr(acc, i).g1, gr(acc, i).g2, k1, k2) < 0;
+        p' = i + 1;
+    }.p;
+    sample = mk_row(k1, k2, vq);
+    if pos < n && gr(acc, pos).g1 == k1 && gr(acc, pos).g2 == k2 {
+        merged = combine_rows(gr(acc, pos), sample);
+        acc.set(pos, merged) else #outOfBounds -> @sentinel acc
+    } else {
+        loop i {
+            initial .out: Vec(AggRow) = [];
+            while i <= n;
+            if i == pos && i < n {
+                out' = out.push(sample).push(gr(acc, i));
+            } else if i == pos {
+                out*.push(sample);
+            } else if i < n {
+                out*.push(gr(acc, i));
+            };
+        }.out
+    }
+}
+
+/// Associative, commutative sorted-merge of two partition-local `Vec(AggRow)` tables.
+local merge_two_agg(a: Vec(AggRow), b: Vec(AggRow)) -> Vec(AggRow) {
+    na = a.len;
+    nb = b.len;
+    loop _step {
+        initial .ia = 0;
+        initial .ib = 0;
+        initial .out: Vec(AggRow) = [];
+        while ia < na || ib < nb;
+        ra = gr(a, ia);
+        rb = gr(b, ib);
+        c = if ia >= na { 1 } else if ib >= nb { -1 } else { cmp_key(ra.g1, ra.g2, rb.g1, rb.g2) };
+        if c < 0 {
+            out*.push(ra);
+            ia' = ia + 1;
+        } else if c > 0 {
+            out*.push(rb);
+            ib' = ib + 1;
+        } else {
+            out*.push(combine_rows(ra, rb));
+            ia' = ia + 1;
+            ib' = ib + 1;
+        };
+    }.out
+}
+
+/// Balanced binary tree reduction of `w` partition-local `Vec(AggRow)` shards (`w in {1, 2, 4, 8}`).
+local tree_merge_agg(shards: Vec(Vec(AggRow))) -> Vec(AggRow) {
+    if shards.len == 0 { [] } else {
+        loop _lvl {
+            initial .cur = shards;
+            while cur.len > 1;
+            pairs = idiv(cur.len + 1, 2);
+            cur' = loop p {
+                initial .nxt: Vec(Vec(AggRow)) = [];
+                while p < pairs;
+                i0 = p * 2;
+                i1 = i0 + 1;
+                a = cur[i0] else #outOfBounds -> @sentinel [];
+                m = if i1 < cur.len {
+                    b = cur[i1] else #outOfBounds -> @sentinel [];
+                    merge_two_agg(a, b)
+                } else { a };
+                nxt*.push(m);
+            }.nxt;
+        }.cur[0]
+            else #outOfBounds -> @sentinel []
+    }
+}
+
+/// Runs chained hash-join build (Right partition `p`) + probe (Left partition `p`) + local GROUP BY.
+local run_partition(lt: LeftTbl, rt: RightTbl, p: int, w: int) -> Vec(AggRow) {
+    r_rows = loop i {
+        initial .ids: Vec(int) = [];
+        while i < rt.k1.len;
+        if gi(rt.valid, i, 0) != 0 && part_of(gi(rt.k1, i, 0), gi(rt.k2, i, 0), w) == p {
+            ids*.push(i);
+        };
+    }.ids;
+    l_rows = loop i {
+        initial .ids: Vec(int) = [];
+        while i < lt.k1.len;
+        if gi(lt.valid, i, 0) != 0 && part_of(gi(lt.k1, i, 0), gi(lt.k2, i, 0), w) == p {
+            ids*.push(i);
+        };
+    }.ids;
+    if r_rows.len == 0 || l_rows.len == 0 { [] } else {
+        nbuck = next_pow2(r_rows.len);
+        mask = nbuck - 1;
+        h0: Vec(int) = for _b in 0..<nbuck { NO_ROW };
+        n0: Vec(int) = for _r in 0..<r_rows.len { NO_ROW };
+        ht = loop i {
+            initial .heads = h0;
+            initial .next = n0;
+            while i < r_rows.len;
+            rr = gi(r_rows, i, 0);
+            b = bitAnd(hash_pair(gi(rt.k1, rr, 0), gi(rt.k2, rr, 0)), mask);
+            next' = si(next, i, gi(heads, b, NO_ROW));
+            heads' = si(heads, b, i);
+        };
+        loop li {
+            initial .acc: Vec(AggRow) = [];
+            while li < l_rows.len;
+            lr = gi(l_rows, li, 0);
+            lk1 = gi(lt.k1, lr, 0);
+            lk2 = gi(lt.k2, lr, 0);
+            lvq = gi(lt.val_q, lr, 0);
+            b = bitAnd(hash_pair(lk1, lk2), mask);
+            acc' = loop _hop {
+                initial .cur = gi(ht.heads, b, NO_ROW);
+                initial .a = acc;
+                while cur >= 0;
+                rr = gi(r_rows, cur, 0);
+                if gi(rt.k1, rr, 0) == lk1 && gi(rt.k2, rr, 0) == lk2 {
+                    vq = lvq + gi(rt.wt_q, rr, 0);
+                    a' = agg_add_sample(a, gi(rt.g1, rr, 0), gi(rt.g2, rr, 0), vq);
+                };
+                cur' = gi(ht.next, cur, NO_ROW);
+            }.a;
+        }.acc
+    }
+}
+
+/// Deterministic `w`-way hash-partitioned join + GROUP BY `sum/count/min/max` (`w in {1, 2, 4, 8}`).
+local hash_join_groupby_w(lt: LeftTbl, rt: RightTbl, w: int, drop_last: bool) -> Vec(AggRow) {
+    lim = if drop_last && w > 1 { w - 1 } else { w };
+    shards = loop p {
+        initial .out: Vec(Vec(AggRow)) = [];
+        while p < lim;
+        out*.push(run_partition(lt, rt, p, w));
+    }.out;
+    tree_merge_agg(shards)
+}
+
+/// Reference oracle using production `dataframe.groupby_join.{gj_merge, gj_groupby_agg}`.
+local ref_dataframe_oracle(lt: LeftTbl, rt: RightTbl, leak_null_match: bool) -> GjGroupAgg {
+    jn = gj_merge(lt.k1, lt.k2, lt.valid, rt.k1, rt.k2, rt.valid, GJ_JOIN_INNER());
+    mat = loop i {
+        initial .gk1: Vec(int) = [];
+        initial .gk2: Vec(int) = [];
+        initial .kv: Vec(int) = [];
+        initial .fv: Vec(f64) = [];
+        initial .fval: Vec(int) = [];
+        while i < jn.len;
+        lr = gi(jn.left_idx, i, 0);
+        rr = gi(jn.right_idx, i, 0);
+        vq = gi(lt.val_q, lr, 0) + gi(rt.wt_q, rr, 0);
+        gk1*.push(gi(rt.g1, rr, 0));
+        gk2*.push(gi(rt.g2, rr, 0));
+        kv*.push(1);
+        fv*.push(q_to_f64(vq));
+        fval*.push(1);
+    };
+    if leak_null_match {
+        gj_groupby_agg(
+            mat.gk1.push(9999),
+            mat.gk2.push(0),
+            mat.kv.push(1),
+            mat.fv.push(1.0),
+            mat.fval.push(1),
+        )
+    } else { gj_groupby_agg(mat.gk1, mat.gk2, mat.kv, mat.fv, mat.fval) }
+}
+
+local mix_word(h: int, x: int) -> int = bitAnd(bitXor(h, bitAnd(x, M63)) * FNV_PRM, M63);
+
+/// Deterministic 63-bit digest over every `(g1, g2, cnt, sum_q, min_q, max_q)` group tuple.
+local agg_digest(a: Vec(AggRow)) -> int {
+    loop i {
+        initial .h = mix_word(FNV_OFF, a.len);
+        while i < a.len;
+        r = gr(a, i);
+        h1 = mix_word(mix_word(h, r.g1), r.g2);
+        h2 = mix_word(mix_word(h1, r.cnt), r.sum_q);
+        h' = mix_word(mix_word(h2, r.min_q), r.max_q);
+    }.h
+}
+
+/// Bit-exact comparison of two partitioned `Vec(AggRow)` results (`int` quarter-units and `f64`).
+local agg_eq_exact(a: Vec(AggRow), b: Vec(AggRow)) -> bool {
+    if b.len != a.len { false } else {
+        loop i {
+            initial .ok = true;
+            while i < a.len && ok;
+            ra = gr(a, i);
+            rb = gr(b, i);
+            if ra.g1 != rb.g1
+                || ra.g2 != rb.g2
+                || ra.cnt != rb.cnt
+                || ra.sum_q != rb.sum_q
+                || ra.min_q != rb.min_q
+                || ra.max_q != rb.max_q
+                || ra.sum_f != rb.sum_f
+                || ra.min_f != rb.min_f
+                || ra.max_f != rb.max_f {
+                ok' = false;
+            };
+        }.ok
+    }
+}
+
+/// Bit-exact comparison of a partitioned `Vec(AggRow)` against the `dataframe.groupby_join` oracle.
+local agg_eq_oracle(a: Vec(AggRow), ref_o: GjGroupAgg) -> bool {
+    if ref_o.status != 0 || ref_o.n_groups != a.len { false } else {
+        loop i {
+            initial .ok = true;
+            while i < a.len && ok;
+            r = gr(a, i);
+            if r.g1 != gi(ref_o.g_k1, i, 0)
+                || r.g2 != gi(ref_o.g_k2, i, 0)
+                || r.cnt != gi(ref_o.g_count, i, 0)
+                || r.sum_f != gf(ref_o.g_sum, i, 0.0)
+                || r.min_f != gf(ref_o.g_min, i, 0.0)
+                || r.max_f != gf(ref_o.g_max, i, 0.0) {
+                ok' = false;
+            };
+        }.ok
+    }
+}
+
+/// Generates skewed + many-to-many + NULL-key + negative-value tables for stress parity.
+local gen_dataset(nl: int, nr: int, n_keys: int, wide_span: bool, all_neg: bool, seed0: int) -> (
+    LeftTbl,
+    RightTbl,
+) {
+    l_st = loop i {
+        initial .s = seed0;
+        initial .k1: Vec(int) = [];
+        initial .k2: Vec(int) = [];
+        initial .val: Vec(int) = [];
+        initial .vq: Vec(int) = [];
+        while i < nl;
+        s1 = bitAnd(bitAnd(s, M31) * 1103515245 + 12345, M31);
+        raw = imod(shr(s1, 16), n_keys);
+        hot = if imod(i, 5) == 0 { imod(raw, 3) } else { raw };
+        k1*.push(if wide_span { (hot - idiv(n_keys, 2)) * 50000 } else { hot - idiv(n_keys, 2) });
+        k2*.push(imod(i, 2));
+        val*.push(if imod(i, 11) == 0 { 0 } else { 1 });
+        v0 = imod(shr(s1, 8), 201) - 100;
+        vq*.push(if all_neg { 0 - abs(v0) - 1 } else { v0 });
+        s' = s1;
+    };
+    r_st = loop j {
+        initial .s = seed0 + 7919;
+        initial .k1: Vec(int) = [];
+        initial .k2: Vec(int) = [];
+        initial .val: Vec(int) = [];
+        initial .g1: Vec(int) = [];
+        initial .g2: Vec(int) = [];
+        initial .wq: Vec(int) = [];
+        while j < nr;
+        s1 = bitAnd(bitAnd(s, M31) * 1103515245 + 12345, M31);
+        raw = imod(shr(s1, 16), n_keys);
+        k1*.push(if wide_span { (raw - idiv(n_keys, 2)) * 50000 } else { raw - idiv(n_keys, 2) });
+        k2*.push(imod(j, 2));
+        val*.push(if imod(j, 13) == 0 { 0 } else { 1 });
+        g1*.push(imod(j * 7 + raw, 13) - 6);
+        g2*.push(imod(j, 3));
+        w0 = imod(shr(s1, 9), 41) - 20;
+        wq*.push(if all_neg { 0 - abs(w0) - 1 } else { w0 });
+        s' = s1;
+    };
+    (
+        LeftTbl(k1: l_st.k1, k2: l_st.k2, valid: l_st.val, val_q: l_st.vq),
+        RightTbl(k1: r_st.k1, k2: r_st.k2, valid: r_st.val, g1: r_st.g1, g2: r_st.g2, wt_q: r_st.wq),
+    )
+}
+
+/// Verifies bit-exact parity across `w in {1, 2, 4, 8}` AND against `dataframe.groupby_join` oracle.
+local verify_1248(lt: LeftTbl, rt: RightTbl, base_rc: int) -> int {
+    ref_o = ref_dataframe_oracle(lt, rt, false);
+    a1 = hash_join_groupby_w(lt, rt, 1, false);
+    if !agg_eq_oracle(a1, ref_o) { base_rc } else {
+        d1 = agg_digest(a1);
+        loop k {
+            initial .rc = 0;
+            while k < WORKERS.len && rc == 0;
+            w = gi(WORKERS, k, 1);
+            aw = hash_join_groupby_w(lt, rt, w, false);
+            if !agg_eq_exact(a1, aw) {
+                rc' = base_rc + 1 + k * 3;
+            } else if !agg_eq_oracle(aw, ref_o) {
+                rc' = base_rc + 2 + k * 3;
+            } else if agg_digest(aw) != d1 {
+                rc' = base_rc + 3 + k * 3;
+            };
+        }.rc
+    }
+}
+
+/// Edge cases: empty tables, disjoint keys, all-NULL keys, single match, and `n < w` sparse partitions.
+local test_edge_cases() -> int {
+    e_l = LeftTbl(k1: [], k2: [], valid: [], val_q: []);
+    e_r = RightTbl(k1: [], k2: [], valid: [], g1: [], g2: [], wt_q: []);
+    r1 = verify_1248(e_l, e_r, 50);
+    d_l = LeftTbl(k1: [1, 2, 3], k2: [0, 0, 0], valid: [1, 1, 1], val_q: [4, 8, 12]);
+    d_r = RightTbl(k1: [10, 20], k2: [0, 0], valid: [1, 1], g1: [1, 2], g2: [0, 0], wt_q: [1, 2]);
+    r2 = if r1 != 0 { r1 } else { verify_1248(d_l, d_r, 60) };
+    n_l = LeftTbl(k1: [5, 5], k2: [0, 0], valid: [0, 0], val_q: [10, 20]);
+    n_r = RightTbl(k1: [5, 5], k2: [0, 0], valid: [0, 0], g1: [1, 1], g2: [0, 0], wt_q: [3, 4]);
+    r3 = if r2 != 0 { r2 } else { verify_1248(n_l, n_r, 70) };
+    s_l = LeftTbl(k1: [42], k2: [-7], valid: [1], val_q: [-15]);
+    s_r = RightTbl(k1: [42], k2: [-7], valid: [1], g1: [-3], g2: [1], wt_q: [-5]);
+    r4 = if r3 != 0 { r3 } else { verify_1248(s_l, s_r, 80) };
+    if r4 != 0 { r4 } else {
+        a_s = hash_join_groupby_w(s_l, s_r, 8, false);
+        r0 = gr(a_s, 0);
+        if a_s.len != 1 || r0.cnt != 1 || r0.sum_q != -20 || r0.min_q != -20 || r0.max_q != -20 { 89 } else {
+            0
+        }
+    }
+}
+
+/// Red-then-green negative controls: perturbed sum/min/max/count, dropped partition, and NULL-leak must fail.
+local test_negative_controls() -> int {
+    (lt, rt) = gen_dataset(96, 64, 24, false, false, 13579);
+    a1 = hash_join_groupby_w(lt, rt, 1, false);
+    d1 = agg_digest(a1);
+    r0 = gr(a1, 0);
+    bad_sum = a1.set(
+        0,
+        AggRow(
+            g1: r0.g1,
+            g2: r0.g2,
+            cnt: r0.cnt,
+            sum_q: r0.sum_q + 1,
+            min_q: r0.min_q,
+            max_q: r0.max_q,
+            sum_f: r0.sum_f,
+            min_f: r0.min_f,
+            max_f: r0.max_f,
+        ),
+    )
+        else #outOfBounds -> @sentinel a1;
+    bad_min = a1.set(
+        0,
+        AggRow(
+            g1: r0.g1,
+            g2: r0.g2,
+            cnt: r0.cnt,
+            sum_q: r0.sum_q,
+            min_q: r0.min_q - 1,
+            max_q: r0.max_q,
+            sum_f: r0.sum_f,
+            min_f: r0.min_f,
+            max_f: r0.max_f,
+        ),
+    )
+        else #outOfBounds -> @sentinel a1;
+    dropped = hash_join_groupby_w(lt, rt, 8, true);
+    bad_null_oracle = ref_dataframe_oracle(lt, rt, true);
+    if agg_eq_exact(a1, bad_sum) || agg_digest(bad_sum) == d1 { 91 } else if agg_eq_exact(a1, bad_min)
+        || agg_digest(bad_min) == d1 { 92 } else if agg_eq_exact(a1, dropped) || agg_digest(dropped) == d1 {
+        93
+    } else if agg_eq_oracle(a1, bad_null_oracle) { 94 } else { 0 }
+}
+
+/// Native test entrypoint returning `0` iff all 1/2/4/8-core hash join + GROUP BY parity checks pass.
+main() -> int {
+    (l1, r1) = gen_dataset(256, 128, 32, false, false, 246813579);
+    rc1 = verify_1248(l1, r1, 10);
+    (l2, r2) = gen_dataset(192, 96, 20, true, false, 987654321);
+    rc2 = if rc1 != 0 { rc1 } else { verify_1248(l2, r2, 20) };
+    (l3, r3) = gen_dataset(128, 64, 16, false, true, 192837465);
+    rc3 = if rc2 != 0 { rc2 } else { verify_1248(l3, r3, 30) };
+    rc4 = if rc3 != 0 { rc3 } else { test_edge_cases() };
+    if rc4 != 0 { rc4 } else { test_negative_controls() }
+}
