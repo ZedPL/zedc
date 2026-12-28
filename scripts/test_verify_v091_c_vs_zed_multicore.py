@@ -303,6 +303,8 @@ class TestContext:
         compiler: Path,
         cc_bin: str,
         rt_shim_o: Optional[Path],
+        rt_archive: Optional[Path],
+        start_obj: Optional[Path],
         runs: int,
         timeout: float,
         root: Path,
@@ -310,6 +312,8 @@ class TestContext:
         self.compiler = compiler
         self.cc_bin = cc_bin
         self.rt_shim_o = rt_shim_o
+        self.rt_archive = rt_archive
+        self.start_obj = start_obj
         self.runs = runs
         self.timeout = timeout
         self.root = root
@@ -323,7 +327,11 @@ class TestContext:
             "--timeout",
             str(self.timeout),
         ]
-        if self.rt_shim_o is not None:
+        if self.rt_archive is not None:
+            args.extend(["--rt-archive", str(self.rt_archive)])
+        if self.start_obj is not None:
+            args.extend(["--start-obj", str(self.start_obj)])
+        if self.rt_shim_o is not None and self.rt_archive is None:
             args.extend(["--rt-shim", str(self.rt_shim_o)])
         return args
 
@@ -898,7 +906,11 @@ def test_11_builtin_self_test_cli(ctx: TestContext) -> str:
         "--runs",
         "1",
     ]
-    if ctx.rt_shim_o is not None:
+    if ctx.rt_archive is not None:
+        cmd.extend(["--rt-archive", str(ctx.rt_archive)])
+    if ctx.start_obj is not None:
+        cmd.extend(["--start-obj", str(ctx.start_obj)])
+    if ctx.rt_shim_o is not None and ctx.rt_archive is None:
         cmd.extend(["--rt-shim", str(ctx.rt_shim_o)])
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=ctx.timeout)
     _assert(
@@ -972,18 +984,22 @@ def main(argv: Optional[List[str]] = None) -> int:
         shared_rt_dir = root / "_shared_rt"
         shared_rt_dir.mkdir()
         t_prep = time.perf_counter()
-        rt_shim_o = harness._prepare_shared_rt_shim(
+        rt_shim_o, rt_archive_path, start_obj_path = harness._prepare_shared_rt_shim(
             compiler_path=compiler_path,
             cc_bin=args.cc,
             repo_root=REPO_ROOT,
             work_dir=shared_rt_dir,
             zero_c_shim=False,
             rt_archive=None,
+            start_obj=None,
+            ld_bin=None,
             rt_shim=None,
+            legacy_c_shim=False,
             timeout=args.timeout,
         )
         print(
             f"[setup] compiler={compiler_path} cc={args.cc} rt_shim_o={rt_shim_o} "
+            f"rt_archive={rt_archive_path} start_obj={start_obj_path} "
             f"({time.perf_counter() - t_prep:.1f}s)"
         )
 
@@ -991,6 +1007,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             compiler=compiler_path,
             cc_bin=args.cc,
             rt_shim_o=rt_shim_o,
+            rt_archive=rt_archive_path,
+            start_obj=start_obj_path,
             runs=args.runs,
             timeout=args.timeout,
             root=root,
