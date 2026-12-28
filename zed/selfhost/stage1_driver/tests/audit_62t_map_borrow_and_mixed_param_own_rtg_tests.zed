@@ -1,0 +1,478 @@
+//! Pure-Zed RED-THEN-GREEN native RTG audit suite (`PortCaps = []`) for `#1 P0 agy62t`:
+//! - Tier-2 borrowed `Map` read pass (`stage1_driver.ir_opt_map_borrow_read`): rewrites non-escaping
+//!   `s1_map_get` / `s1_map_index_get` lookups to zero-RC `s1_map_get_borrowed` / `s1_map_index_get_borrowed`
+//!   (`0` `s1_rc_dup` / `0` loop `s1_rc_drop`), fails closed on mutation, escape, imbalance, or
+//!   `@cryptosafe`.
+//! - Multi-level `[Map(K, [T])]` & `Map(K0, Map(K1, [T]))` ancestor-mutation borrow safety.
+//! - `H-MIXED-PARAM-OWN` (`stage1_driver.ir_opt_v11_beyond_perceus_borrow` + `ir_opt_v11_mixed_shell`):
+//!   pre-SROA and post-SROA mixed-struct params infer borrowed (`0` `s1_rc_drop`), while escaping shells stay
+//!   owned (`0` leaks under `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_RC_GUARD, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_close_block,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_call_word,
+    irb_emit_jmp_placeholder,
+    irb_finish,
+    irb_load_i64,
+    irb_new,
+    irb_open_block,
+    irb_param,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+    irb_store_i64,
+};
+import stage1_driver.ir_opt_map_borrow_read.{
+    map_borrow_read_stats_zero,
+    optimize_map_borrow_read_fn,
+    optimize_map_borrow_read_workspace,
+};
+import stage1_driver.ir_opt_v11_beyond_perceus.{v11_bp_elide_borrow_rc, v11_bp_infer_borrowed_params};
+
+local type Str = Utf8String;
+
+local EXTS = [
+    "s1_map_get",
+    "s1_map_index_get",
+    "s1_map_get_borrowed",
+    "s1_map_index_get_borrowed",
+    "s1_map_set_rc",
+    "s1_arr_len",
+    "s1_arr_get_checked",
+    "s1_arr_set_rc",
+    "s1_str_len",
+    "s1_box_alloc",
+    "s1_box_alloc_rc",
+    "s1_box_pair_rc",
+    "s1_box_get",
+    "s1_box_set",
+    "s1_rc_dup",
+    "s1_rc_drop",
+    "s1_int_drop",
+    "s1_bigint_from_i64",
+    "ext_escape_sink",
+];
+
+local SX = {
+    #mget -> 0,
+    #mget_idx -> 1,
+    #mget_bor -> 2,
+    #mget_idx_bor -> 3,
+    #mset_rc -> 4,
+    #arr_len -> 5,
+    #arr_get_chk -> 6,
+    #arr_set_rc -> 7,
+    #str_len -> 8,
+    #box_alloc -> 9,
+    #box_alloc_rc -> 10,
+    #box_pair_rc -> 11,
+    #box_get -> 12,
+    #box_set -> 13,
+    #rc_dup -> 14,
+    #rc_drop -> 15,
+    #int_drop -> 16,
+    #bi_new -> 17,
+    #sink -> 18,
+};
+
+local ok_ir(f: IrFunc) -> bool = ir_validate(f) is [int];
+
+local open_b(b: IrBuilder) -> IrBuilder = irb_open_block(b)[0];
+
+local emit_c(b0: IrBuilder, sym: int, args: [int], im: int) -> (IrBuilder, int) {
+    (b1, cs, cl) = irb_push_call_args(b0, args);
+    irb_emit(b1, IR[#call], TY[#i64], sym, cs, cl, im, 0)
+}
+
+local emit_rc(b0: IrBuilder, fc: int, dup: bool, v: int) -> IrBuilder {
+    sym = fc + (if dup then SX[#rc_dup] else SX[#rc_drop]);
+    emit_c(b0, sym, [v], if dup then IR_RC_DUP_INLINE else IR_RC_DROP_INLINE)[0]
+}
+
+local cnt_sym(f: IrFunc, sym: int) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    op = gi(f.ops, i, -1);
+    c' = c + (if (op == IR[#call] || op == IR[#call_word]) && gi(f.a0, i, -1) == sym then 1 else 0);
+}.c;
+
+/// Builds a clean `#notFound`-branched loop doing `m.get(i)` / `m[i]`, reading `s1_str_len(v)` and dropping
+/// `v` on the hit branch (optionally mutating `m` via `s1_map_set_rc` before the read).
+local build_valid_map_loop_fn(fc: int, use_idx: bool, mutate_hit: bool, cs: bool) -> IrFunc {
+    (b0, mp) = irb_param(irb_new(cs), 0, 0);
+    (b1, n) = irb_param(b0, 1, 0);
+    (b2, c0) = irb_const_i64(b1, 0);
+    (b3, c1) = irb_const_i64(b2, 1);
+    (b4, cnf) = irb_const_i64(b3, 7);
+    (b5, coob) = irb_const_i64(b4, 9);
+    (b6, j0) = irb_emit_jmp_placeholder(b5);
+    (b7, pi) = irb_block_param(open_b(b6));
+    (b8, psum) = irb_block_param(b7);
+    (b9, tag, val) = if use_idx { irb_emit_call_word(b8, fc + SX[#mget_idx], [mp, pi, c0, coob, cnf]) } else {
+        irb_emit_call_word(b8, fc + SX[#mget], [mp, pi, c0, cnf])
+    };
+    (b10, cmp_nf) = irb_emit(b9, IR[#cmp], TY[#i64], tag, cnf, CC[#e], 0, 0);
+    (b11, br_nf) = irb_emit_br_placeholder(b10, cmp_nf, 2);
+    (b12, j_nf) = irb_emit_jmp_placeholder(open_b(b11));
+    b13 = open_b(b12);
+    b14 = if mutate_hit { emit_c(b13, fc + SX[#mset_rc], [mp, pi, c0], 0)[0] } else { b13 };
+    (b15, ln) = emit_c(b14, fc + SX[#str_len], [val], 0);
+    (b17, s_hit) = irb_emit(emit_rc(b15, fc, false, val), IR[#add], TY[#i64], psum, ln, 0, 0, 0);
+    (b18, j_hit) = irb_emit_jmp_placeholder(b17);
+    (b19, p_acc) = irb_block_param(open_b(b18));
+    (b20, ni) = irb_emit(b19, IR[#add], TY[#i64], pi, c1, 0, 0, 0);
+    (b21, lt) = irb_emit(b20, IR[#cmp], TY[#i64], ni, n, CC[#l], 0, 0);
+    (b22, br_lp) = irb_emit_br_placeholder(b21, lt, 5);
+    (b23, j_bk) = irb_emit_jmp_placeholder(open_b(b22));
+    (b24, _) = irb_emit(open_b(b23), IR[#ret], TY[#i64], p_acc, 0, 0, 0, 0);
+    b25 = irb_patch_br_else(irb_patch_br_else(irb_close_block(b24), br_nf, 3), br_lp, 6);
+    b26 = irb_patch_jmp_phi(irb_patch_jmp_phi(b25, j0, 1, [pi, psum], [c0, c0]), j_nf, 4, [p_acc], [psum]);
+    irb_finish(
+        irb_patch_jmp_phi(
+            irb_patch_jmp_phi(b26, j_hit, 4, [p_acc], [s_hit]),
+            j_bk,
+            1,
+            [pi, psum],
+            [ni, p_acc],
+        ),
+    )
+}
+
+/// Builds single-lookup cases: `0` BigInt `s1_int_drop`, `1` map drop, `2` ret escape, `3` store escape, `4`
+/// unbalanced RC.
+local build_map_case_fn(fc: int, mode: int) -> IrFunc {
+    (b0, mp) = irb_param(irb_new(false), 0, 0);
+    (b1, k) = irb_param(b0, 1, 0);
+    (b2, c0) = irb_const_i64(b1, 0);
+    (b3, c1) = irb_const_i64(b2, 1);
+    (b4, cnf) = irb_const_i64(b3, 7);
+    (b5, _t, v) = irb_emit_call_word(b4, fc + SX[#mget], [mp, k, c0, cnf]);
+    if mode == 0 {
+        (ba, s) = irb_emit(b5, IR[#add], TY[#i64], v, c1, 0, 0, 0);
+        (bb, _) = emit_c(ba, fc + SX[#int_drop], [v], IR_INT_RC_GUARD);
+        (bc, _) = irb_emit(bb, IR[#ret], TY[#i64], s, 0, 0, 0, 0);
+        irb_finish(irb_close_block(bc))
+    } else if mode == 1 {
+        (bb, ln) = emit_c(emit_rc(b5, fc, false, mp), fc + SX[#str_len], [v], 0);
+        (bc, _) = irb_emit(emit_rc(bb, fc, false, v), IR[#ret], TY[#i64], ln, 0, 0, 0, 0);
+        irb_finish(irb_close_block(bc))
+    } else if mode == 2 {
+        (ba, _) = irb_emit(b5, IR[#ret], TY[#i64], v, 0, 0, 0, 0);
+        irb_finish(irb_close_block(ba))
+    } else if mode == 3 {
+        (ba, bx) = emit_c(b5, fc + SX[#box_alloc], [c1, c1], 0);
+        (bc, _) = emit_c(irb_store_i64(ba, bx, v, 0), fc + SX[#sink], [bx], 0);
+        (bd, _) = irb_emit(emit_rc(bc, fc, false, v), IR[#ret], TY[#i64], c0, 0, 0, 0, 0);
+        irb_finish(irb_close_block(bd))
+    } else {
+        (ba, ln) = emit_c(b5, fc + SX[#str_len], [v], 0);
+        (bb, _) = irb_emit(ba, IR[#ret], TY[#i64], ln, 0, 0, 0, 0);
+        irb_finish(irb_close_block(bb))
+    }
+}
+
+/// Test 1: Borrowed `Map` loop & index rewrites (`0` `s1_rc_dup` / `0` loop `s1_rc_drop`) + fail-closed negs.
+local test_map_borrow_pos_and_neg() -> int {
+    fc = 1;
+    f_lp = build_valid_map_loop_fn(fc, false, false, false);
+    f_idx = build_valid_map_loop_fn(fc, true, false, false);
+    f_bi = build_map_case_fn(fc, 0);
+    f_mut = build_valid_map_loop_fn(fc, false, true, false);
+    f_drp = build_map_case_fn(fc, 1);
+    f_ret = build_map_case_fn(fc, 2);
+    f_sto = build_map_case_fn(fc, 3);
+    f_unb = build_map_case_fn(fc, 4);
+    f_cs = build_valid_map_loop_fn(fc, false, false, true);
+    red = ok_ir(f_lp)
+        && cnt_sym(f_lp, fc + SX[#mget]) == 1
+        && cnt_sym(f_lp, fc + SX[#rc_drop]) == 1
+        && cnt_sym(f_lp, fc + SX[#mget_bor]) == 0;
+    (o_lp, st_lp) = optimize_map_borrow_read_fn(f_lp, fc, EXTS);
+    (o_idx, st_idx) = optimize_map_borrow_read_fn(f_idx, fc, EXTS);
+    (o_bi, st_bi) = optimize_map_borrow_read_fn(f_bi, fc, EXTS);
+    pos = red
+        && ok_ir(o_lp)
+        && st_lp.lookups_borrowed == 1
+        && st_lp.drops_eliminated == 1
+        && cnt_sym(o_lp, fc + SX[#mget]) == 0
+        && cnt_sym(o_lp, fc + SX[#mget_bor]) == 1
+        && cnt_sym(o_lp, fc + SX[#rc_dup]) == 0
+        && cnt_sym(o_lp, fc + SX[#rc_drop]) == 0
+        && ok_ir(o_idx)
+        && st_idx.lookups_borrowed == 1
+        && cnt_sym(o_idx, fc + SX[#mget_idx_bor]) == 1
+        && cnt_sym(o_idx, fc + SX[#rc_drop]) == 0
+        && ok_ir(o_bi)
+        && st_bi.lookups_borrowed == 1
+        && cnt_sym(o_bi, fc + SX[#int_drop]) == 0;
+    if !pos {
+        return 10;
+    };
+    (ws_out, ws_st) = optimize_map_borrow_read_workspace([f_mut, f_drp, f_ret, f_sto, f_unb, f_cs], fc, EXTS);
+    neg = map_borrow_read_stats_zero().lookups_borrowed == 0
+        && ws_out.len == 6
+        && ws_st.lookups_borrowed == 0
+        && ws_st.drops_eliminated == 0
+        && ws_st.rejected_mutated == 2
+        && ws_st.rejected_escape == 2
+        && ws_st.rejected_unbalanced == 1
+        && ws_st.fns_skipped_cryptosafe == 1
+        && cnt_sym(ws_out[0], fc + SX[#mget]) == 1
+        && cnt_sym(ws_out[0], fc + SX[#rc_drop]) == 1
+        && ws_out[5].ops.len == f_cs.ops.len;
+    if neg then 0 else 11
+}
+
+/// Builds multi-level `[Map(K, [T])]` / `Map(K0, Map(K1, [T]))` borrow-safety IR:
+/// - `mode 0`: unmutated `[Map(K, [T])]` -> inner `Map` borrows cleanly (`0` inner `s1_rc_drop`).
+/// - `mode 1`: mutates outer `[Map(K, [T])]` via `s1_arr_set_rc` while inner `[T]` is live -> rejects!
+/// - `mode 2`: drops outer `[Map(K, [T])]` via `s1_rc_drop(outer)` while inner `[T]` is live -> rejects!
+/// - `mode 3`: mutates outer container via `s1_box_set` after borrowed `s1_box_get` inner map -> rejects!
+/// - `mode 4`: nested `Map(K0, Map(K1, [T]))` mutating outer `Map` via `s1_map_set_rc` while inner `[T]` is
+///   live -> inner lookup stays owned (`rejected_mutated == 1`)!
+local build_multilevel_fn(fc: int, mode: int) -> IrFunc {
+    (b0, outer) = irb_param(irb_new(false), 0, 0);
+    (b1, k) = irb_param(b0, 1, 0);
+    (b2, c0) = irb_const_i64(b1, 0);
+    (b3, cnf) = irb_const_i64(b2, 7);
+    (b4, coob) = irb_const_i64(b3, 9);
+    if mode == 3 {
+        (ba, inner_m) = emit_c(b4, fc + SX[#box_get], [outer, c0], 0);
+        (bb, _) = emit_c(ba, fc + SX[#box_set], [outer, c0, c0], 0);
+        (bc, _, v_arr) = irb_emit_call_word(bb, fc + SX[#mget], [inner_m, k, c0, cnf]);
+        (bd, ln) = emit_c(bc, fc + SX[#arr_len], [v_arr], 0);
+        (be, _) = irb_emit(emit_rc(bd, fc, false, v_arr), IR[#ret], TY[#i64], ln, 0, 0, 0, 0);
+        irb_finish(irb_close_block(be))
+    } else if mode == 4 {
+        (ba, _, m1) = irb_emit_call_word(b4, fc + SX[#mget], [outer, k, c0, cnf]);
+        (bb, _, v_arr) = irb_emit_call_word(ba, fc + SX[#mget], [m1, k, c0, cnf]);
+        (bc, _) = emit_c(bb, fc + SX[#mset_rc], [outer, k, c0], 0);
+        (bd, ln) = emit_c(bc, fc + SX[#arr_len], [v_arr], 0);
+        be = emit_rc(emit_rc(bd, fc, false, v_arr), fc, false, m1);
+        (bf, _) = irb_emit(be, IR[#ret], TY[#i64], ln, 0, 0, 0, 0);
+        irb_finish(irb_close_block(bf))
+    } else {
+        (ba, _, inner_m) = irb_emit_call_word(b4, fc + SX[#arr_get_chk], [outer, c0, coob]);
+        (bb, _, v_arr) = irb_emit_call_word(ba, fc + SX[#mget], [inner_m, k, c0, cnf]);
+        bc = if mode == 1 { emit_c(bb, fc + SX[#arr_set_rc], [outer, c0, c0], 0)[0] } else if mode == 2 {
+            emit_rc(bb, fc, false, outer)
+        } else { bb };
+        (bd, ln) = emit_c(bc, fc + SX[#arr_len], [v_arr], 0);
+        be = emit_rc(emit_rc(bd, fc, false, v_arr), fc, false, inner_m);
+        (bf, _) = irb_emit(be, IR[#ret], TY[#i64], ln, 0, 0, 0, 0);
+        irb_finish(irb_close_block(bf))
+    }
+}
+
+/// Test 2: Multi-level `[Map(K, [T])]` borrow safety — mutating ANY ancestor prevents inner borrowing.
+local test_multilevel_ancestor_safety() -> int {
+    fc = 1;
+    (o0, s0) = optimize_map_borrow_read_fn(build_multilevel_fn(fc, 0), fc, EXTS);
+    (o1, s1) = optimize_map_borrow_read_fn(build_multilevel_fn(fc, 1), fc, EXTS);
+    (o2, s2) = optimize_map_borrow_read_fn(build_multilevel_fn(fc, 2), fc, EXTS);
+    (o3, s3) = optimize_map_borrow_read_fn(build_multilevel_fn(fc, 3), fc, EXTS);
+    (o4, s4) = optimize_map_borrow_read_fn(build_multilevel_fn(fc, 4), fc, EXTS);
+    ok = ok_ir(o0)
+        && s0.lookups_borrowed == 1
+        && cnt_sym(o0, fc + SX[#mget_bor]) == 1
+        && cnt_sym(o0, fc + SX[#rc_drop]) == 1
+        && ok_ir(o1)
+        && s1.lookups_borrowed == 0
+        && s1.rejected_mutated == 1
+        && cnt_sym(o1, fc + SX[#mget]) == 1
+        && ok_ir(o2)
+        && s2.lookups_borrowed == 0
+        && s2.rejected_mutated == 1
+        && cnt_sym(o2, fc + SX[#mget]) == 1
+        && ok_ir(o3)
+        && s3.lookups_borrowed == 0
+        && s3.rejected_mutated == 1
+        && cnt_sym(o3, fc + SX[#mget]) == 1
+        && ok_ir(o4)
+        && s4.rejected_mutated == 1
+        && cnt_sym(o4, fc + SX[#mget]) == 1;
+    if ok then 0 else 20
+}
+
+/// Builds mixed-struct callees (`0`: pre-SROA `s1_box_alloc_rc`; `1..3`: escaping box/sink/slot; `4`:
+/// post-SROA diamond; `5`: post-SROA straight-line; `6`: pre-SROA `s1_box_pair_rc`).
+local build_mixed_param_callee(fc: int, mode: int) -> IrFunc {
+    (b0, ps) = irb_param(irb_new(false), 0, 0);
+    (b1, pcond) = irb_param(b0, 1, 0);
+    (b2, c1) = irb_const_i64(b1, 1);
+    (b3, c3) = irb_const_i64(b2, 3);
+    (b4, c4) = irb_const_i64(b3, 4);
+    (b5, c42) = irb_const_i64(b4, 42);
+    if mode == 4 {
+        ba = emit_rc(b5, fc, true, ps);
+        (bb, br) = irb_emit_br_placeholder(ba, pcond, 1);
+        (bc, ln1) = emit_c(open_b(bb), fc + SX[#str_len], [ps], 0);
+        bd = emit_rc(emit_rc(bc, fc, false, ps), fc, false, ps);
+        (be, _) = irb_emit(bd, IR[#ret], TY[#i64], ln1, 0, 0, 0, 0);
+        (bf, ln2) = emit_c(open_b(irb_close_block(be)), fc + SX[#str_len], [ps], 0);
+        bg = emit_rc(emit_rc(bf, fc, false, ps), fc, false, ps);
+        (bh, _) = irb_emit(bg, IR[#ret], TY[#i64], ln2, 0, 0, 0, 0);
+        irb_finish(irb_patch_br_else(irb_close_block(bh), br, 2))
+    } else if mode == 5 {
+        (ba, vbi) = emit_c(b5, fc + SX[#bi_new], [pcond], 0);
+        (bc, ln) = emit_c(emit_rc(ba, fc, true, ps), fc + SX[#str_len], [ps], 0);
+        (bd, _) = emit_c(bc, fc + SX[#int_drop], [vbi], IR_INT_RC_GUARD);
+        be = emit_rc(emit_rc(bd, fc, false, ps), fc, false, ps);
+        (bf, _) = irb_emit(be, IR[#ret], TY[#i64], ln, 0, 0, 0, 0);
+        irb_finish(irb_close_block(bf))
+    } else if mode == 6 {
+        (bb, pr) = emit_c(emit_rc(b5, fc, true, ps), fc + SX[#box_pair_rc], [ps, c42, c1], 0);
+        (bc, ls) = irb_load_i64(bb, pr, 0);
+        (bd, ln) = emit_c(bc, fc + SX[#str_len], [ls], 0);
+        be = emit_rc(emit_rc(bd, fc, false, pr), fc, false, ps);
+        (bf, _) = irb_emit(be, IR[#ret], TY[#i64], ln, 0, 0, 0, 0);
+        irb_finish(irb_close_block(bf))
+    } else {
+        (b6, vbi) = emit_c(b5, fc + SX[#bi_new], [pcond], 0);
+        (b8, bx) = emit_c(emit_rc(b6, fc, true, ps), fc + SX[#box_alloc_rc], [c3, c1, c4], 0);
+        b9 = irb_store_i64(irb_store_i64(irb_store_i64(b8, bx, ps, 0), bx, c42, 8), bx, vbi, 16);
+        (b10, ls) = irb_load_i64(b9, bx, 0);
+        if mode == 1 {
+            (ba, _) = irb_emit(emit_rc(b10, fc, false, ps), IR[#ret], TY[#i64], bx, 0, 0, 0, 0);
+            irb_finish(irb_close_block(ba))
+        } else if mode == 2 {
+            (ba, _) = emit_c(b10, fc + SX[#sink], [bx], 0);
+            bb = emit_rc(emit_rc(ba, fc, false, bx), fc, false, ps);
+            (bc, _) = irb_emit(bb, IR[#ret], TY[#i64], c42, 0, 0, 0, 0);
+            irb_finish(irb_close_block(bc))
+        } else if mode == 3 {
+            ba = emit_rc(emit_rc(b10, fc, false, bx), fc, false, ps);
+            (bb, _) = irb_emit(ba, IR[#ret], TY[#i64], ls, 0, 0, 0, 0);
+            irb_finish(irb_close_block(bb))
+        } else {
+            (ba, ln) = emit_c(b10, fc + SX[#str_len], [ls], 0);
+            bb = emit_rc(emit_rc(ba, fc, false, bx), fc, false, ps);
+            (bc, _) = irb_emit(bb, IR[#ret], TY[#i64], ln, 0, 0, 0, 0);
+            irb_finish(irb_close_block(bc))
+        }
+    }
+}
+
+/// Builds a caller duplicating `s`, calling `callee_sym(s, cond)`, and dropping `s`.
+local build_mixed_caller(fc: int, callee_sym: int) -> IrFunc {
+    (b0, ps) = irb_param(irb_new(false), 0, 0);
+    (b1, pc) = irb_param(b0, 1, 0);
+    (b3, res) = emit_c(emit_rc(b1, fc, true, ps), callee_sym, [ps, pc], 0);
+    (b4, _) = irb_emit(emit_rc(b3, fc, false, ps), IR[#ret], TY[#i64], res, 0, 0, 0, 0);
+    irb_finish(irb_close_block(b4))
+}
+
+/// Test 3 (`H-MIXED-PARAM-OWN`): SROA'd & pre-SROA mixed-struct param `s` infers borrowed (`0` drops), while
+/// escaping mixed-struct param `s` stays owned.
+local test_mixed_param_own() -> int {
+    fc = 2;
+    f_caller = build_mixed_caller(fc, 1);
+    (f_pre, f_sroa, f_pair, f_dia) = (
+        build_mixed_param_callee(fc, 0),
+        build_mixed_param_callee(fc, 5),
+        build_mixed_param_callee(fc, 6),
+        build_mixed_param_callee(fc, 4),
+    );
+    red = ok_ir(f_sroa) && cnt_sym(f_sroa, fc + SX[#rc_dup]) == 1 && cnt_sym(f_sroa, fc + SX[#rc_drop]) == 2;
+    ms_sroa = v11_bp_infer_borrowed_params([f_caller, f_sroa], EXTS);
+    (out_sroa, du_s, dr_s, in_s) = v11_bp_elide_borrow_rc([f_caller, f_sroa], EXTS, ms_sroa);
+    ms_pre = v11_bp_infer_borrowed_params([f_caller, f_pre], EXTS);
+    (out_pre, _, dr_p, _) = v11_bp_elide_borrow_rc([f_caller, f_pre], EXTS, ms_pre);
+    ms_pair = v11_bp_infer_borrowed_params([f_caller, f_pair], EXTS);
+    (out_pair, _, _, _) = v11_bp_elide_borrow_rc([f_caller, f_pair], EXTS, ms_pair);
+    ms_dia = v11_bp_infer_borrowed_params([f_caller, f_dia], EXTS);
+    (out_dia, _, _, _) = v11_bp_elide_borrow_rc([f_caller, f_dia], EXTS, ms_dia);
+    pos = red
+        && out_sroa.len == 2
+        && out_pre.len == 2
+        && out_pair.len == 2
+        && out_dia.len == 2
+        && gi(ms_sroa, 1, 0) == 1
+        && ok_ir(out_sroa[1])
+        && du_s >= 2
+        && dr_s >= 2
+        && in_s == 0
+        && cnt_sym(out_sroa[1], fc + SX[#rc_dup]) == 0
+        && cnt_sym(out_sroa[1], fc + SX[#rc_drop]) == 0
+        && cnt_sym(out_sroa[0], fc + SX[#rc_dup]) == 0
+        && gi(ms_pre, 1, 0) == 1
+        && ok_ir(out_pre[1])
+        && dr_p >= 1
+        && cnt_sym(out_pre[1], fc + SX[#rc_drop]) == 1
+        && gi(ms_pair, 1, 0) == 1
+        && ok_ir(out_pair[1])
+        && cnt_sym(out_pair[1], fc + SX[#rc_drop]) == 1
+        && gi(ms_dia, 1, 0) == 1
+        && ok_ir(out_dia[1])
+        && cnt_sym(out_dia[1], fc + SX[#rc_dup]) == 0
+        && cnt_sym(out_dia[1], fc + SX[#rc_drop]) == 0;
+    if !pos {
+        return 30;
+    };
+    ms_e1 = v11_bp_infer_borrowed_params([f_caller, build_mixed_param_callee(fc, 1)], EXTS);
+    ms_e2 = v11_bp_infer_borrowed_params([f_caller, build_mixed_param_callee(fc, 2)], EXTS);
+    ms_e3 = v11_bp_infer_borrowed_params([f_caller, build_mixed_param_callee(fc, 3)], EXTS);
+    if gi(ms_e1, 1, -1) == 0 && gi(ms_e2, 1, -1) == 0 && gi(ms_e3, 1, -1) == 0 then 0 else 31
+}
+
+local struct MixedBox { id: int, label: Str, vals: [int], big: int }
+
+local eval_sroa_mixed(s: Str, k: int) -> int {
+    b = MixedBox(id: k, label: s, vals: [k, k + 1], big: shl(1, 104) + k);
+    b.label.byte_len + b.vals.len + b.id
+}
+
+local make_escaping_mixed(s: Str, k: int) -> MixedBox = MixedBox(
+    id: k,
+    label: s,
+    vals: [k, k + 2],
+    big: shl(1, 104) + k,
+);
+
+/// Test 4: Native strict zero-leak runtime execution of borrowed `Map` loops, nested `[Map(K, [T])]` reads +
+/// ancestor mutation, and SROA'd vs escaping mixed-struct params.
+local test_native_runtime_zero_leak() -> int {
+    m0: Map(Str, [int]) = Map().set("a", [1, 2, 3]).set("b", [4, 5]).set("c", [6, 7, 8, 9]);
+    keys = ["a", "b", "missing", "c"];
+    sum_m = loop i {
+        initial .acc = 0;
+        while i < 16;
+        k = keys[i mod 4] else #outOfBounds -> "missing";
+        ln = match m0.get(k) { #notFound -> 0, xs -> xs.len };
+        acc' = acc + ln;
+    }.acc;
+    nested0: [Map(Str, [int])] = [m0, Map().set("a", [10, 20])];
+    got0 = match nested0[0] { #outOfBounds -> [], im -> match im.get("c") { #notFound -> [], xs -> xs } };
+    nested1 = nested0.set(0, Map().set("c", [99]));
+    s0 = "mixed-param-payload";
+    r_bor = eval_sroa_mixed(s0, 5);
+    esc = make_escaping_mixed(s0, 7);
+    got_sum = (got0[0] else #outOfBounds -> 0) + (got0[3] else #outOfBounds -> 0);
+    ok = sum_m == 36
+        && got0.len == 4
+        && got_sum == 15
+        && nested1.len == 2
+        && r_bor == 26
+        && esc.label == s0
+        && esc.vals.len == 2;
+    if ok then 0 else 40
+}
+
+main() -> int {
+    r1 = test_map_borrow_pos_and_neg();
+    r2 = if r1 != 0 then r1 else test_multilevel_ancestor_safety();
+    r3 = if r2 != 0 then r2 else test_mixed_param_own();
+    if r3 != 0 then r3 else test_native_runtime_zero_leak()
+}
