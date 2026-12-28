@@ -1,0 +1,488 @@
+//! Low-ZIR inline slab-bump allocation & `slab_rc_drop` fast-path outlining pass (`PortCaps = []`).
+//!
+//! Lowers small-class slab allocations (`slab_alloc_raw`, `slab_alloc_raw_uninit`, `slab_bump_alloc`,
+//! `s1_box_alloc`) to an inline bump-pointer fast path against `st + 80/88` with 32-byte Perceus header
+//! initialization and an isolated cold slow-path block (`IR_COLD_CALL = 5`). Outlines `slab_rc_drop` /
+//! `slab_rc_drop_raw` / `s1_rc_drop` so hot `rc > 1` decrements stay inline while cold `rc == 1 -> 0`
+//! recursive frees execute in an isolated cold block in canonical RPO layout. Strictly bypasses all rewrites
+//! under `--valgrind-slab` and `@cryptosafe`, and gates every rewrite fail-closed on `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY_I64, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_validate};
+
+/// Symbolic ABI offsets, flags, and limits grounded in `s1_abi_slab_rc.zed` & `s1_abi_slab_pool.zed`.
+local SB_K = {
+    #hdr_magic -> 6499034978852458307,
+    #hdr_bytes -> 32,
+    #rc_off -> -16,
+    #off_live_obj -> 0,
+    #off_live_bytes -> 8,
+    #off_total_alloc -> 16,
+    #off_bump_cur -> 80,
+    #off_bump_end -> 88,
+    #max_small_bytes -> 1024,
+    #rc_drop_inline -> 3,
+    #int_rc_guard -> 4,
+    #cold_call -> 5,
+    #max_sites -> 64,
+};
+
+/// Configuration for [optimize_slab_bump_fastpath_fn] and [optimize_slab_bump_fastpath_workspace].
+struct SlabBumpConfig {
+    valgrind_slab: bool = false,
+    enable_slab_bump: bool = true,
+    enable_rc_drop_outline: bool = true,
+    max_inline_alloc_bytes: int = 1024,
+}
+
+/// Telemetry and rejection counters returned by [optimize_slab_bump_fastpath_fn].
+struct SlabBumpStats {
+    allocs_inlined: int = 0,
+    drops_outlined: int = 0,
+    cold_blocks_added: int = 0,
+    skipped_valgrind_slab: int = 0,
+    skipped_cryptosafe: int = 0,
+    rejected_secret: int = 0,
+    rejected_nonconst_size: int = 0,
+    rejected_oversize: int = 0,
+    rejected_missing_state_sym: int = 0,
+    rejected_int_rc_guard: int = 0,
+    rejected_used_drop: int = 0,
+    rejected_invalid_ir: int = 0,
+    reverted_verify: int = 0,
+}
+
+local struct SbSite {
+    kind: int = 0,
+    blk: int = -1,
+    idx: int = -1,
+    callee: int = -1,
+    st_sym: int = -1,
+    nb: int = 0,
+    cls: int = -1,
+    aux_v: int = -1,
+}
+
+local struct SbSt { ir: IrFunc, vmap: [int] }
+
+/// Returns default configuration (`valgrind_slab: false`, both fast paths enabled up to 1024 B).
+slab_bump_config_default() -> SlabBumpConfig = SlabBumpConfig();
+
+/// Returns `--valgrind-slab` configuration (`valgrind_slab: true`, bypassing all inline rewrites).
+slab_bump_config_valgrind() -> SlabBumpConfig = SlabBumpConfig(valgrind_slab: true);
+
+/// Returns zeroed [SlabBumpStats].
+slab_bump_stats_zero() -> SlabBumpStats = SlabBumpStats();
+
+/// Sums two [SlabBumpStats] records field-by-field.
+slab_bump_stats_add(a: SlabBumpStats, b: SlabBumpStats) -> SlabBumpStats = SlabBumpStats(
+    allocs_inlined: a.allocs_inlined + b.allocs_inlined,
+    drops_outlined: a.drops_outlined + b.drops_outlined,
+    cold_blocks_added: a.cold_blocks_added + b.cold_blocks_added,
+    skipped_valgrind_slab: a.skipped_valgrind_slab + b.skipped_valgrind_slab,
+    skipped_cryptosafe: a.skipped_cryptosafe + b.skipped_cryptosafe,
+    rejected_secret: a.rejected_secret + b.rejected_secret,
+    rejected_nonconst_size: a.rejected_nonconst_size + b.rejected_nonconst_size,
+    rejected_oversize: a.rejected_oversize + b.rejected_oversize,
+    rejected_missing_state_sym: a.rejected_missing_state_sym + b.rejected_missing_state_sym,
+    rejected_int_rc_guard: a.rejected_int_rc_guard + b.rejected_int_rc_guard,
+    rejected_used_drop: a.rejected_used_drop + b.rejected_used_drop,
+    rejected_invalid_ir: a.rejected_invalid_ir + b.rejected_invalid_ir,
+    reverted_verify: a.reverted_verify + b.reverted_verify,
+);
+
+/// Returns total fast-path rewrites (`allocs_inlined + drops_outlined`).
+slab_bump_total_rewrites(s: SlabBumpStats) -> int = s.allocs_inlined + s.drops_outlined;
+
+/// Maps [bytes] to small-slab size class `0..=6` (or `-1` if `<= 0` or `> 1024`).
+slab_bump_size_class(bytes: int) -> int = if bytes <= 0 || bytes > SB_K[#max_small_bytes] { -1 } else {
+    nb = shl(shr(bytes + 7, 3), 3);
+    if nb <= 16 { 0 } else if nb <= 32 { 1 } else if nb <= 64 { 2 } else if nb <= 128 { 3 } else if nb
+        <= 256 { 4 } else if nb <= 512 { 5 } else if nb <= 1024 { 6 } else { -1 }
+};
+
+/// Returns default (non-Valgrind) small-slab slot stride `32 + (16 << cls)` for size class [cls].
+slab_bump_slot_stride(cls: int) -> int = if cls < 0 || cls > 6 then 0 else SB_K[#hdr_bytes] + shl(16, cls);
+
+local dec_old(x: int, vm: [int]) -> int = if x <= -2 then gi(vm, 0 - x - 2, 0) else x;
+
+local find_state_sym(fc: int, exts: [Utf8String]) -> int = loop i {
+    initial .sym = -1;
+    while i < exts.len && sym < 0;
+    nm = exts[i] else #outOfBounds -> "";
+    sym' = if nm == "__rt_state_base" || nm == "slab_state_base" then fc + i else -1;
+}.sym;
+
+local vreg_is_used(f: IrFunc, tv: int) -> bool = loop i {
+    initial .hit = false;
+    while i < f.ops.len && !hit;
+    op = gi(f.ops, i, -1);
+    hit' = ir_uses_a0(op) && gi(f.a0, i, -1) == tv
+        || ir_uses_a1(op) && gi(f.a1, i, -1) == tv
+        || ir_uses_a2(op) && gi(f.a2, i, -1) == tv;
+}.hit
+    || f.call_args.contains(tv)
+    || f.phi_srcs.contains(tv);
+
+local call_args_secret(f: IrFunc, ci: int) -> bool = gi(f.secret, ci, 0) != 0
+    || loop k {
+        initial .sec = false;
+        while k < gi(f.a2, ci, 0) && !sec;
+        v = gi(f.call_args, gi(f.a1, ci, 0) + k, -1);
+        sec' = v >= 0 && gi(f.secret, v, 0) != 0;
+    }.sec;
+
+local check_alloc(
+    f: IrFunc,
+    b: int,
+    i: int,
+    cal: int,
+    nm: Utf8String,
+    st_sym: int,
+    cfg: SlabBumpConfig,
+    st: SlabBumpStats,
+) -> (SbSite, SlabBumpStats) {
+    (as0, al, want) = (gi(f.a1, i, 0), gi(f.a2, i, 0), if nm == "s1_box_alloc" then 1 else 2);
+    sz_v = gi(f.call_args, as0, -1);
+    if al != want { (SbSite(), st) } else if call_args_secret(f, i) {
+        (SbSite(), st with { rejected_secret = st.rejected_secret + 1 })
+    } else if st_sym < 0 {
+        (SbSite(), st with { rejected_missing_state_sym = st.rejected_missing_state_sym + 1 })
+    } else if sz_v < 0 || gi(f.ops, sz_v, -1) != IR[#const_i64] {
+        (SbSite(), st with { rejected_nonconst_size = st.rejected_nonconst_size + 1 })
+    } else {
+        bytes = gi(f.imm, sz_v, 0);
+        cap = if cfg.max_inline_alloc_bytes < SB_K[#max_small_bytes] { cfg.max_inline_alloc_bytes } else {
+            SB_K[#max_small_bytes]
+        };
+        cls = if bytes > cap then -1 else slab_bump_size_class(bytes);
+        if cls < 0 { (SbSite(), st with { rejected_oversize = st.rejected_oversize + 1 }) } else {
+            nb = shl(shr(bytes + 7, 3), 3);
+            mv = if al == 2 then gi(f.call_args, as0 + 1, -1) else -1;
+            (SbSite(kind: 1, blk: b, idx: i, callee: cal, st_sym:, nb:, cls:, aux_v: mv), st)
+        }
+    }
+}
+
+local check_drop(f: IrFunc, b: int, i: int, cal: int, st: SlabBumpStats) -> (SbSite, SlabBumpStats) {
+    (as0, al, im) = (gi(f.a1, i, 0), gi(f.a2, i, 0), gi(f.imm, i, 0));
+    pv = gi(f.call_args, as0, -1);
+    if im == SB_K[#int_rc_guard] {
+        (SbSite(), st with { rejected_int_rc_guard = st.rejected_int_rc_guard + 1 })
+    } else if al != 1 || im != 0 && im != SB_K[#rc_drop_inline] { (SbSite(), st) } else if call_args_secret(
+        f,
+        i,
+    ) { (SbSite(), st with { rejected_secret = st.rejected_secret + 1 }) } else if vreg_is_used(f, i) {
+        (SbSite(), st with { rejected_used_drop = st.rejected_used_drop + 1 })
+    } else if pv < 0 { (SbSite(), st) } else { (SbSite(kind: 2, blk: b, idx: i, callee: cal, aux_v: pv), st) }
+}
+
+local find_next_site(f: IrFunc, fc: int, exts: [Utf8String], st_sym: int, cfg: SlabBumpConfig) -> (
+    SbSite,
+    SlabBumpStats,
+) {
+    res = loop b {
+        initial .found = SbSite();
+        initial .st = slab_bump_stats_zero();
+        while b < f.num_blocks && found.kind == 0;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        inner = loop k {
+            initial .fd = found;
+            initial .s = st;
+            while k + 1 < bl && fd.kind == 0;
+            i = bs + k;
+            im = gi(f.imm, i, 0);
+            if gi(f.ops, i, -1) == IR[#call] && im != SB_K[#cold_call] {
+                cal = gi(f.a0, i, -1);
+                ei = cal - fc;
+                nm = if ei >= 0 && ei < exts.len then (exts[ei] else #outOfBounds -> "") else "";
+                is_al = nm == "slab_alloc_raw"
+                    || nm == "slab_alloc_raw_uninit"
+                    || nm == "slab_bump_alloc"
+                    || nm == "s1_box_alloc";
+                is_dr = nm == "slab_rc_drop" || nm == "slab_rc_drop_raw" || nm == "s1_rc_drop";
+                (fd', s') = if cfg.enable_slab_bump && is_al && im == 0 {
+                    check_alloc(f, b, i, cal, nm, st_sym, cfg, s)
+                } else if cfg.enable_rc_drop_outline && is_dr {
+                    check_drop(f, b, i, cal, s)
+                } else if cfg.enable_rc_drop_outline
+                    && (nm == "s1_int_drop" || nm == "slab_z13_bi_drop" || im == SB_K[#int_rc_guard]) {
+                    (fd, s with { rejected_int_rc_guard = s.rejected_int_rc_guard + 1 })
+                } else { (fd, s) };
+            };
+        };
+        (found', st') = (inner.fd, inner.s);
+    };
+    (res.found, res.st)
+}
+
+local eop(s: SbSt, op: int, ty: int, a: int, b: int, c: int, im: int, sec: int) -> (SbSt, int) {
+    (ir, v) = (s.ir, s.ir.ops.len);
+    ir1 = ir with { ops = ir.ops.push(op), types = ir.types.push(ty), a0 = ir.a0.push(a) };
+    ir2 = ir1 with { a1 = ir1.a1.push(b), a2 = ir1.a2.push(c), imm = ir1.imm.push(im) };
+    (s with { ir = ir2 with { secret = ir2.secret.push(sec) } }, v)
+}
+
+local ev(s: SbSt, op: int, a: int, b: int, c: int, m: int) -> (SbSt, int) = eop(s, op, TY_I64, a, b, c, m, 0);
+
+local es(s: SbSt, op: int, a: int, b: int, c: int, m: int) -> SbSt {
+    (s1, _) = eop(s, op, TY_I64, a, b, c, m, 0);
+    s1
+}
+
+local em_jmp1(s: SbSt, tgt: int, dst: int, src: int) -> SbSt {
+    p0 = s.ir.phi_dsts.len;
+    ir1 = s.ir with { phi_dsts = s.ir.phi_dsts.push(dst), phi_srcs = s.ir.phi_srcs.push(src) };
+    es(s with { ir = ir1 }, IR[#jmp], tgt, p0, 1, 0)
+}
+
+local em_close(s: SbSt, start: int) -> SbSt {
+    ir = s.ir;
+    ir1 = ir with { num_blocks = ir.num_blocks + 1, block_start = ir.block_start.push(start) };
+    s with { ir = ir1 with { block_len = ir1.block_len.push(ir1.ops.len - start) } }
+}
+
+local em_stat(s: SbSt, base: int, off: int, dv: int) -> SbSt {
+    (s1, cur) = ev(s, IR[#load_i64], base, 0, 0, off);
+    (s2, nxt) = ev(s1, IR[#add], cur, dv, 0, 0);
+    es(s2, IR[#store_i64], base, nxt, 0, off)
+}
+
+local copy_range(s: SbSt, f: IrFunc, lo: int, hi: int, bmap: [int]) -> SbSt = loop i {
+    initial .cur = s;
+    while lo + i < hi;
+    oi = lo + i;
+    op = gi(f.ops, oi, -1);
+    (ty, sec, im) = (gi(f.types, oi, TY_I64), gi(f.secret, oi, 0), gi(f.imm, oi, 0));
+    (o0, o1, o2, ir) = (gi(f.a0, oi, 0), gi(f.a1, oi, 0), gi(f.a2, oi, 0), cur.ir);
+    (s1, u0, u1, u2) = if op == IR[#jmp] {
+        ps = ir.phi_dsts.len;
+        lp = loop j {
+            initial .pd = ir.phi_dsts;
+            initial .psrc = ir.phi_srcs;
+            while j < o2;
+            pd' = pd.push(0 - gi(f.phi_dsts, o1 + j, 0) - 2);
+            psrc' = psrc.push(0 - gi(f.phi_srcs, o1 + j, 0) - 2);
+        };
+        (cur with { ir = ir with { phi_dsts = lp.pd, phi_srcs = lp.psrc } }, gi(bmap, o0, o0), ps, o2)
+    } else if op == IR[#br_if] {
+        (cur, 0 - o0 - 2, gi(bmap, o1, o1), gi(bmap, o2, o2))
+    } else if ir_uses_call_args(op) {
+        cs = ir.call_args.len;
+        ca = loop j {
+            initial .xs = ir.call_args;
+            while j < o2;
+            xs' = xs.push(0 - gi(f.call_args, o1 + j, 0) - 2);
+        }.xs;
+        (cur with { ir = ir with { call_args = ca } }, if ir_uses_a0(op) then 0 - o0 - 2 else o0, cs, o2)
+    } else {
+        (
+            cur,
+            if ir_uses_a0(op) then 0 - o0 - 2 else o0,
+            if ir_uses_a1(op) then 0 - o1 - 2 else o1,
+            if ir_uses_a2(op) then 0 - o2 - 2 else o2,
+        )
+    };
+    (s2, nv) = eop(s1, op, ty, u0, u1, u2, im, sec);
+    cur' = s2 with { vmap = si(s2.vmap, oi, nv) };
+}.cur;
+
+local copy_blocks(s: SbSt, f: IrFunc, lo: int, hi: int, bmap: [int]) -> SbSt = loop k {
+    initial .cur = s;
+    while lo + k < hi;
+    b = lo + k;
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    cur' = em_close(copy_range(cur, f, bs, bs + bl, bmap), cur.ir.ops.len);
+}.cur;
+
+local emit_cold_blk(s: SbSt, f: IrFunc, site: SbSite, b_cont: int, vm: int) -> SbSt {
+    (as0, al, cs) = (gi(f.a1, site.idx, 0), gi(f.a2, site.idx, 0), s.ir.call_args.len);
+    ca = loop j {
+        initial .xs = s.ir.call_args;
+        while j < al;
+        xs' = xs.push(0 - gi(f.call_args, as0 + j, 0) - 2);
+    }.xs;
+    sc = s.ir.ops.len;
+    s1 = s with { ir = s.ir with { call_args = ca } };
+    (e1, vc) = ev(s1, IR[#call], site.callee, cs, al, SB_K[#cold_call]);
+    e2 = if site.kind == 1 then em_jmp1(e1, b_cont, vm, vc) else es(
+        e1,
+        IR[#jmp],
+        b_cont,
+        e1.ir.phi_dsts.len,
+        0,
+        0,
+    );
+    em_close(e2, sc)
+}
+
+local emit_alloc_split(s0: SbSt, f: IrFunc, site: SbSite, bmap: [int]) -> SbSt {
+    (bs, bl) = (gi(f.block_start, site.blk, 0), gi(f.block_len, site.blk, 0));
+    (b_fast, b_cold, b_cont) = (site.blk + 1, site.blk + 2, site.blk + 3);
+    stride = slab_bump_slot_stride(site.cls);
+    sp = s0.ir.ops.len;
+    e0 = copy_range(s0, f, bs, site.idx, bmap);
+    (e1, v_st) = ev(e0, IR[#call], site.st_sym, e0.ir.call_args.len, 0, 0);
+    (e2, v_cur) = ev(e1, IR[#load_i64], v_st, 0, 0, SB_K[#off_bump_cur]);
+    (e3, v_end) = ev(e2, IR[#load_i64], v_st, 0, 0, SB_K[#off_bump_end]);
+    (e4, c0) = ev(e3, IR[#const_i64], 0, 0, 0, 0);
+    (e5, v_gt0) = ev(e4, IR[#cmp], v_cur, c0, CC[#g], 0);
+    (e6, c_str) = ev(e5, IR[#const_i64], 0, 0, 0, stride);
+    (e7, v_nxt) = ev(e6, IR[#add], v_cur, c_str, 0, 0);
+    (e8, v_le) = ev(e7, IR[#cmp], v_nxt, v_end, CC[#le], 0);
+    (e9, v_ok) = ev(e8, IR[#and], v_gt0, v_le, 0, 0);
+    e10 = em_close(es(e9, IR[#br_if], v_ok, b_fast, b_cold, 0), sp);
+    sf = e10.ir.ops.len;
+    f0 = es(e10, IR[#store_i64], v_st, v_nxt, 0, SB_K[#off_bump_cur]);
+    (f1, c_info) = ev(f0, IR[#const_i64], 0, 0, 0, site.cls + 1);
+    (f2, c_mag) = ev(f1, IR[#const_i64], 0, 0, 0, SB_K[#hdr_magic]);
+    (f3, c1) = ev(f2, IR[#const_i64], 0, 0, 0, 1);
+    (f4, vm0) = if site.aux_v >= 0 then (f3, 0 - site.aux_v - 2) else ev(f3, IR[#const_i64], 0, 0, 0, 0);
+    f5 = es(f4, IR[#store_i64], v_cur, c_info, 0, 0);
+    f6 = es(f5, IR[#store_i64], v_cur, c_mag, 0, 8);
+    f7 = es(f6, IR[#store_i64], v_cur, c1, 0, 16);
+    f8 = em_stat(es(f7, IR[#store_i64], v_cur, vm0, 0, 24), v_st, SB_K[#off_live_obj], c1);
+    (f9, c_nb) = ev(f8, IR[#const_i64], 0, 0, 0, site.nb);
+    f10 = em_stat(em_stat(f9, v_st, SB_K[#off_live_bytes], c_nb), v_st, SB_K[#off_total_alloc], c1);
+    (f11, c32) = ev(f10, IR[#const_i64], 0, 0, 0, SB_K[#hdr_bytes]);
+    (f12, v_fast) = ev(f11, IR[#add], v_cur, c32, 0, 0);
+    vm_idx = f12.ir.ops.len + 3;
+    f13 = em_close(em_jmp1(f12, b_cont, vm_idx, v_fast), sf);
+    c14 = emit_cold_blk(f13, f, site, b_cont, vm_idx);
+    sc = c14.ir.ops.len;
+    (ce0, vm) = ev(c14, IR[#block_param], 0, 0, 0, 0);
+    ce1 = ce0 with { vmap = si(ce0.vmap, site.idx, vm) };
+    em_close(copy_range(ce1, f, site.idx + 1, bs + bl, bmap), sc)
+}
+
+local emit_drop_split(s0: SbSt, f: IrFunc, site: SbSite, bmap: [int]) -> SbSt {
+    (bs, bl) = (gi(f.block_start, site.blk, 0), gi(f.block_len, site.blk, 0));
+    (b_nn, b_fast, b_chk1) = (site.blk + 1, site.blk + 2, site.blk + 3);
+    (b_cold, b_cont) = (site.blk + 4, site.blk + 5);
+    pr = 0 - site.aux_v - 2;
+    sp = s0.ir.ops.len;
+    (e1, c0) = ev(copy_range(s0, f, bs, site.idx, bmap), IR[#const_i64], 0, 0, 0, 0);
+    (e2, nz) = ev(e1, IR[#cmp], pr, c0, CC[#ne], 0);
+    e3 = em_close(es(e2, IR[#br_if], nz, b_nn, b_cont, 0), sp);
+    sn = e3.ir.ops.len;
+    (n0, v_rc) = ev(e3, IR[#load_i64], pr, 0, 0, SB_K[#rc_off]);
+    (n1, c1) = ev(n0, IR[#const_i64], 0, 0, 0, 1);
+    (n2, gt1) = ev(n1, IR[#cmp], v_rc, c1, CC[#g], 0);
+    n3 = em_close(es(n2, IR[#br_if], gt1, b_fast, b_chk1, 0), sn);
+    sf = n3.ir.ops.len;
+    (d0, v_dec) = ev(n3, IR[#sub], v_rc, c1, 0, 0);
+    d1 = es(d0, IR[#store_i64], pr, v_dec, 0, SB_K[#rc_off]);
+    d2 = em_close(es(d1, IR[#jmp], b_cont, d1.ir.phi_dsts.len, 0, 0), sf);
+    sk = d2.ir.ops.len;
+    (k0, eq1) = ev(d2, IR[#cmp], v_rc, c1, CC[#e], 0);
+    k1 = em_close(es(k0, IR[#br_if], eq1, b_cold, b_cont, 0), sk);
+    c2 = emit_cold_blk(k1, f, site, b_cont, -1);
+    em_close(copy_range(c2, f, site.idx + 1, bs + bl, bmap), c2.ir.ops.len)
+}
+
+local apply_site(f: IrFunc, site: SbSite) -> IrFunc {
+    z: [int] = [];
+    ir0 = f with { num_blocks = 0, block_start = z, block_len = z, ops = z, types = z, a0 = z, a1 = z };
+    s0 = SbSt(
+        ir: ir0 with { a2 = z, imm = z, secret = z, call_args = z, phi_dsts = z, phi_srcs = z },
+        vmap: fill_ints(f.ops.len, -1),
+    );
+    extra = if site.kind == 1 then 3 else 5;
+    bmap = for k in 0..<f.num_blocks { if k <= site.blk then k else k + extra };
+    e0 = copy_blocks(s0, f, 0, site.blk, bmap);
+    e1 = if site.kind == 1 then emit_alloc_split(e0, f, site, bmap) else emit_drop_split(e0, f, site, bmap);
+    fin = copy_blocks(e1, f, site.blk + 1, f.num_blocks, bmap);
+    (ir, vmap) = (fin.ir, fin.vmap);
+    fix = loop i {
+        initial .na0 = ir.a0;
+        initial .na1 = ir.a1;
+        initial .na2 = ir.a2;
+        while i < ir.ops.len;
+        op = gi(ir.ops, i, -1);
+        na0' = if ir_uses_a0(op) then si(na0, i, dec_old(gi(na0, i, 0), vmap)) else na0;
+        na1' = if ir_uses_a1(op) then si(na1, i, dec_old(gi(na1, i, 0), vmap)) else na1;
+        na2' = if ir_uses_a2(op) then si(na2, i, dec_old(gi(na2, i, 0), vmap)) else na2;
+    };
+    ir with {
+        a0 = fix.na0,
+        a1 = fix.na1,
+        a2 = fix.na2,
+        call_args = for x in ir.call_args { dec_old(x, vmap) },
+        phi_dsts = for x in ir.phi_dsts { dec_old(x, vmap) },
+        phi_srcs = for x in ir.phi_srcs { dec_old(x, vmap) },
+    }
+}
+
+/// Returns `true` iff every `IR_COLD_CALL` in [f] is isolated in its own non-entry 2-op cold stub block.
+slab_bump_cold_tail_ok(f: IrFunc) -> bool = loop b {
+    initial .ok = true;
+    while b < f.num_blocks && ok;
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    has_cold = loop k {
+        initial .c = false;
+        while k < bl && !c;
+        i = bs + k;
+        c' = gi(f.ops, i, -1) == IR[#call] && gi(f.imm, i, 0) == SB_K[#cold_call];
+    }.c;
+    ok' = if !has_cold { true } else {
+        b > 0
+            && bl == 2
+            && gi(f.ops, bs, -1) == IR[#call]
+            && gi(f.imm, bs, 0) == SB_K[#cold_call]
+            && gi(f.ops, bs + 1, -1) == IR[#jmp]
+    };
+}.ok;
+
+/// Runs inline slab-bump allocation & `slab_rc_drop` fast-path outlining on [f].
+optimize_slab_bump_fastpath_fn(f: IrFunc, fn_count: int, exts: [Utf8String], cfg: SlabBumpConfig) -> (
+    IrFunc,
+    SlabBumpStats,
+) = if cfg.valgrind_slab {
+    (f, slab_bump_stats_zero() with { skipped_valgrind_slab = 1 })
+} else if f.cryptosafe { (f, slab_bump_stats_zero() with { skipped_cryptosafe = 1 }) } else if f.ops.len == 0
+    || !(ir_validate(f) is [int]) { (f, slab_bump_stats_zero() with { rejected_invalid_ir = 1 }) } else {
+    st_sym = find_state_sym(fn_count, exts);
+    res = loop step {
+        initial .cur = f;
+        initial .tot = slab_bump_stats_zero();
+        initial .go = true;
+        while step < SB_K[#max_sites] && go;
+        (site, rej) = find_next_site(cur, fn_count, exts, st_sym, cfg);
+        if site.kind == 0 {
+            (cur', tot', go') = (cur, slab_bump_stats_add(tot, rej), false);
+        } else {
+            nxt = apply_site(cur, site);
+            if ir_validate(nxt) is [int] {
+                inc = slab_bump_stats_zero() with {
+                    allocs_inlined = if site.kind == 1 then 1 else 0,
+                    drops_outlined = if site.kind == 2 then 1 else 0,
+                    cold_blocks_added = 1,
+                };
+                (cur', tot', go') = (nxt, slab_bump_stats_add(tot, inc), true);
+            } else {
+                (cur', tot', go') = (cur, tot with { reverted_verify = tot.reverted_verify + 1 }, false);
+            };
+        };
+    };
+    (res.cur, res.tot)
+};
+
+/// Runs inline slab-bump allocation & `slab_rc_drop` fast-path outlining across workspace [irs].
+optimize_slab_bump_fastpath_workspace(irs: [IrFunc], exts: [Utf8String], cfg: SlabBumpConfig) -> (
+    [IrFunc],
+    SlabBumpStats,
+) {
+    fc = irs.len;
+    r = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = slab_bump_stats_zero();
+        while i < fc;
+        (f1, st) = optimize_slab_bump_fastpath_fn(irs[i], fc, exts, cfg);
+        (out', tot') = (out.push(f1), slab_bump_stats_add(tot, st));
+    };
+    (r.out, r.tot)
+}

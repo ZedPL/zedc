@@ -1,0 +1,496 @@
+//! Pure-Zed Low-ZIR P12 CFG peephole pass (`PortCaps = []`):
+//! - Degenerate `IR_BR_IF(c, L, L) -> IR_JMP(L)` simplification (P12a),
+//! - Jump-threading through 0-PHI empty trampoline blocks (P12b),
+//! - Pure small diamond (`<= 2` non-trapping scalar ops/arm) -> branchless `IR_SELECT` (P12c),
+//! - Single-predecessor `IR_JMP` block merging and unreachable/empty block elision.
+//!
+//! Fail-closed: validates every transformed `IrFunc` via `ir_validate` before returning.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_validate.{ir_validate};
+import ir_validate_wipe.{ir_build_block_map_core};
+
+/// Limits and soundness rejection codes for diamond-to-`IR_SELECT` conversion.
+CFG_PEEP_K = {
+    #max_arm_ops -> 2,
+    #max_rounds -> 8,
+    #ok -> 0,
+    #rej_bad_cfg -> 1,
+    #rej_arm_too_big -> 2,
+    #rej_side_effect -> 3,
+    #rej_checked_int -> 4,
+    #rej_bad_type -> 5,
+};
+
+/// Transformation counters returned by [opt_cfg_select_thread_with_stats].
+struct CfgPeepStats {
+    br_same_folded: int,
+    jumps_threaded: int,
+    diamonds_selected: int,
+    blocks_elided: int,
+    blocks_merged: int,
+    rounds: int,
+}
+
+/// Returns zeroed [CfgPeepStats].
+cfg_peep_stats_zero() -> CfgPeepStats = CfgPeepStats(
+    br_same_folded: 0,
+    jumps_threaded: 0,
+    diamonds_selected: 0,
+    blocks_elided: 0,
+    blocks_merged: 0,
+    rounds: 0,
+);
+
+local empty_ir(f: IrFunc) -> IrFunc = f with {
+    num_blocks = 0,
+    block_start = [],
+    block_len = [],
+    ops = [],
+    types = [],
+    a0 = [],
+    a1 = [],
+    a2 = [],
+    imm = [],
+    secret = [],
+    call_args = [],
+    phi_dsts = [],
+    phi_srcs = [],
+};
+
+/// Returns `true` iff `(op, ty, imm)` is strictly pure, non-trapping, and safe to speculate in a branchless
+/// `IR_SELECT` diamond arm (`i64`/`f64`, zero checked-int flags, no mem/call/div).
+is_pure_select_arm_op(op: int, ty: int, imm: int) -> bool = if ty != TY[#i64] && ty != TY[#f64] {
+    false
+} else if op == IR[#const_i64] || op == IR[#const_f64] { true } else if imm != 0 { false } else {
+    op >= IR[#add] && op <= IR[#mul]
+        || op >= IR[#and] && op <= IR[#select]
+        || op >= IR[#fadd] && op <= IR[#fmul]
+        || op == IR[#fcmp]
+        || op == IR[#f64_to_bits]
+        || op == IR[#f64_from_bits]
+};
+
+local blk_term_idx(f: IrFunc, b: int) -> int = if gi(f.block_len, b, 0) <= 0 { -1 } else {
+    gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1
+};
+
+local inc_if_valid(pc: [int], d: int, nb: int) -> [int] = if d >= 0 && d < nb {
+    si(pc, d, gi(pc, d, 0) + 1)
+} else { pc };
+
+local compute_pred_counts(f: IrFunc) -> [int] {
+    nb = f.num_blocks;
+    r = loop b {
+        initial .pc = fill_ints(nb, 0);
+        while b < nb;
+        ti = blk_term_idx(f, b);
+        op = if ti >= 0 then gi(f.ops, ti, -1) else -1;
+        pc' = if op == IR[#jmp] { inc_if_valid(pc, gi(f.a0, ti, -1), nb) } else if op == IR[#br_if] {
+            inc_if_valid(inc_if_valid(pc, gi(f.a1, ti, -1), nb), gi(f.a2, ti, -1), nb)
+        } else { pc };
+    };
+    r.pc
+}
+
+local is_empty_trampoline(f: IrFunc, bps: [int], b: int) -> int = if b <= 0
+    || b >= f.num_blocks
+    || gi(bps, b, 1) != 0
+    || gi(f.block_len, b, 0) != 1 { -1 } else {
+    i = gi(f.block_start, b, 0);
+    d = gi(f.a0, i, -1);
+    if gi(f.ops, i, -1) == IR[#jmp] && gi(f.a2, i, -1) == 0 && d >= 0 && d < f.num_blocks && d != b {
+        d
+    } else { -1 }
+};
+
+local resolve_tramp(f: IrFunc, bps: [int], start: int) -> int {
+    r = loop step {
+        initial .cur = start;
+        initial .done = false;
+        while step < f.num_blocks && !done;
+        nxt = is_empty_trampoline(f, bps, cur);
+        (cur', done') = if nxt < 0 || nxt == cur then (cur, true) else (nxt, false);
+    };
+    r.cur
+}
+
+local thread_tgt(f: IrFunc, bps: [int], d0: int) -> int {
+    d1 = resolve_tramp(f, bps, d0);
+    if d1 != d0 && gi(bps, d1, 1) == 0 then d1 else d0
+}
+
+local pass_fold_and_thread(f: IrFunc) -> (IrFunc, int, int) {
+    (ok, _, bps) = ir_build_block_map_core(f, true);
+    if !ok { (f, 0, 0) } else {
+        r = loop b {
+            initial .ops = f.ops;
+            initial .a0 = f.a0;
+            initial .a1 = f.a1;
+            initial .a2 = f.a2;
+            initial .folded = 0;
+            initial .threaded = 0;
+            while b < f.num_blocks;
+            ti = blk_term_idx(f, b);
+            op = if ti >= 0 then gi(ops, ti, -1) else -1;
+            (ops', a0', a1', a2', folded', threaded') = if op == IR[#br_if] {
+                (t0, e0) = (gi(a1, ti, -1), gi(a2, ti, -1));
+                (nt, ne) = (thread_tgt(f, bps, t0), thread_tgt(f, bps, e0));
+                th = (if nt != t0 then 1 else 0) + (if ne != e0 then 1 else 0);
+                if nt == ne {
+                    (
+                        si(ops, ti, IR[#jmp]),
+                        si(a0, ti, nt),
+                        si(a1, ti, 0),
+                        si(a2, ti, 0),
+                        folded + 1,
+                        threaded + th,
+                    )
+                } else { (ops, a0, si(a1, ti, nt), si(a2, ti, ne), folded, threaded + th) }
+            } else if op == IR[#jmp] && gi(a2, ti, -1) == 0 {
+                d0 = gi(a0, ti, -1);
+                d1 = thread_tgt(f, bps, d0);
+                if d1 != d0 { (ops, si(a0, ti, d1), a1, a2, folded, threaded + 1) } else {
+                    (ops, a0, a1, a2, folded, threaded)
+                }
+            } else { (ops, a0, a1, a2, folded, threaded) };
+        };
+        if r.folded == 0 && r.threaded == 0 { (f, 0, 0) } else {
+            (f with { ops = r.ops, a0 = r.a0, a1 = r.a1, a2 = r.a2 }, r.folded, r.threaded)
+        }
+    }
+}
+
+local check_arm_purity(f: IrFunc, b: int) -> int {
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    if bl <= 0 || bl - 1 > CFG_PEEP_K[#max_arm_ops] { CFG_PEEP_K[#rej_arm_too_big] } else {
+        r = loop k {
+            initial .rc = CFG_PEEP_K[#ok];
+            while k < bl - 1 && rc == CFG_PEEP_K[#ok];
+            idx = bs + k;
+            (op, ty, im) = (gi(f.ops, idx, -1), gi(f.types, idx, -1), gi(f.imm, idx, 0));
+            chk = im != 0 && (op == IR[#add] || op == IR[#sub] || op == IR[#mul] || op == IR[#neg]);
+            rc' = if is_pure_select_arm_op(op, ty, im) { CFG_PEEP_K[#ok] } else if ty != TY[#i64]
+                && ty != TY[#f64] { CFG_PEEP_K[#rej_bad_type] } else if chk {
+                CFG_PEEP_K[#rej_checked_int]
+            } else { CFG_PEEP_K[#rej_side_effect] };
+        };
+        r.rc
+    }
+}
+
+local find_phi_src(f: IrFunc, off: int, cnt: int, dst: int) -> int {
+    r = loop j {
+        initial .res = -1;
+        while j < cnt && res < 0;
+        res' = if gi(f.phi_dsts, off + j, -1) == dst then gi(f.phi_srcs, off + j, -1) else -1;
+    };
+    r.res
+}
+
+local check_diamond_phis(f: IrFunc, t_ti: int, f_ti: int) -> int {
+    (tc, fc) = (gi(f.a2, t_ti, 0), gi(f.a2, f_ti, 0));
+    if tc <= 0 || tc != fc { CFG_PEEP_K[#rej_bad_cfg] } else {
+        (to, fo) = (gi(f.a1, t_ti, 0), gi(f.a1, f_ti, 0));
+        r = loop j {
+            initial .rc = CFG_PEEP_K[#ok];
+            while j < tc && rc == CFG_PEEP_K[#ok];
+            dst = gi(f.phi_dsts, to + j, -1);
+            dty = gi(f.types, dst, -1);
+            rc' = if dty != TY[#i64] && dty != TY[#f64] { CFG_PEEP_K[#rej_bad_type] } else if find_phi_src(
+                f,
+                fo,
+                fc,
+                dst,
+            )
+                < 0 { CFG_PEEP_K[#rej_bad_cfg] } else { CFG_PEEP_K[#ok] };
+        };
+        r.rc
+    }
+}
+
+/// Classifies whether block [b] is a sound pure small diamond eligible for `IR_SELECT` conversion. Returns
+/// `CFG_PEEP_K[#ok]` (`0`) when eligible, or a non-zero rejection code otherwise.
+classify_diamond_reject(f: IrFunc, b: int) -> int {
+    (ok, _, bps) = ir_build_block_map_core(f, true);
+    ti = if ok && b >= 0 && b < f.num_blocks then blk_term_idx(f, b) else -1;
+    if ti < 0 || gi(f.ops, ti, -1) != IR[#br_if] { CFG_PEEP_K[#rej_bad_cfg] } else {
+        (tb, fb) = (gi(f.a1, ti, -1), gi(f.a2, ti, -1));
+        pc = compute_pred_counts(f);
+        bad_arms = tb <= 0
+            || fb <= 0
+            || tb == fb
+            || tb == b
+            || fb == b
+            || gi(pc, tb, 0) != 1
+            || gi(pc, fb, 0) != 1
+            || gi(bps, tb, 1) != 0
+            || gi(bps, fb, 1) != 0;
+        (t_ti, f_ti) = if bad_arms then (-1, -1) else (blk_term_idx(f, tb), blk_term_idx(f, fb));
+        jb = if t_ti >= 0 && f_ti >= 0 && gi(f.ops, t_ti, -1) == IR[#jmp] && gi(f.ops, f_ti, -1) == IR[#jmp] {
+            gi(f.a0, t_ti, -1)
+        } else { -1 };
+        if jb < 0 || jb != gi(f.a0, f_ti, -1) || jb == b || jb == tb || jb == fb {
+            CFG_PEEP_K[#rej_bad_cfg]
+        } else {
+            rt = check_arm_purity(f, tb);
+            if rt != CFG_PEEP_K[#ok] { rt } else {
+                rf = check_arm_purity(f, fb);
+                if rf != CFG_PEEP_K[#ok] then rf else check_diamond_phis(f, t_ti, f_ti)
+            }
+        }
+    }
+}
+
+local emit_inst(o: IrFunc, op: int, ty: int, x0: int, x1: int, x2: int, im: int, s: int) -> (IrFunc, int) = (
+    o with {
+        ops = o.ops.push(op),
+        types = o.types.push(ty),
+        a0 = o.a0.push(x0),
+        a1 = o.a1.push(x1),
+        a2 = o.a2.push(x2),
+        imm = o.imm.push(im),
+        secret = o.secret.push(s),
+    },
+    o.ops.len,
+);
+
+local remap_v(vmap: [int], v: int) -> int = if v >= 0 && v < vmap.len then gi(vmap, v, v) else v;
+
+local copy_inst_mapped(f: IrFunc, out: IrFunc, vmap: [int], idx: int) -> (IrFunc, [int]) {
+    op = gi(f.ops, idx, 0);
+    if op == IR[#jmp] {
+        (cnt, poff) = (gi(f.a2, idx, 0), out.phi_dsts.len);
+        r = loop j {
+            initial .pd = out.phi_dsts;
+            initial .ps = out.phi_srcs;
+            while j < cnt;
+            pd' = pd.push(gi(f.phi_dsts, gi(f.a1, idx, 0) + j, 0));
+            ps' = ps.push(remap_v(vmap, gi(f.phi_srcs, gi(f.a1, idx, 0) + j, 0)));
+        };
+        o2 = out with { phi_dsts = r.pd, phi_srcs = r.ps };
+        (o3, nid) = emit_inst(o2, IR[#jmp], TY[#i64], gi(f.a0, idx, 0), poff, cnt, 0, 0);
+        (o3, si(vmap, idx, nid))
+    } else {
+        x0 = if ir_uses_a0(op) then remap_v(vmap, gi(f.a0, idx, 0)) else gi(f.a0, idx, 0);
+        x1 = if ir_uses_a1(op) then remap_v(vmap, gi(f.a1, idx, 0)) else gi(f.a1, idx, 0);
+        x2 = if ir_uses_a2(op) then remap_v(vmap, gi(f.a2, idx, 0)) else gi(f.a2, idx, 0);
+        (o2, rx1) = if ir_uses_call_args(op) {
+            (cnt, coff) = (gi(f.a2, idx, 0), out.call_args.len);
+            r = loop j {
+                initial .ca = out.call_args;
+                while j < cnt;
+                ca' = ca.push(remap_v(vmap, gi(f.call_args, gi(f.a1, idx, 0) + j, 0)));
+            };
+            (out with { call_args = r.ca }, coff)
+        } else { (out, x1) };
+        (ty, im, sc) = (gi(f.types, idx, 0), gi(f.imm, idx, 0), gi(f.secret, idx, 0));
+        (o3, nid) = emit_inst(o2, op, ty, x0, rx1, x2, im, sc);
+        (o3, si(vmap, idx, nid))
+    }
+}
+
+local copy_range(f: IrFunc, o0: IrFunc, v0: [int], st: int, n: int, sbp: bool) -> (IrFunc, [int]) {
+    r = loop k {
+        initial .o = o0;
+        initial .vm = v0;
+        while k < n;
+        idx = st + k;
+        (o', vm') = if sbp && gi(f.ops, idx, -1) == IR[#block_param] { (o, vm) } else {
+            copy_inst_mapped(f, o, vm, idx)
+        };
+    };
+    (r.o, r.vm)
+}
+
+local emit_select_phi(out: IrFunc, cond: int, csec: int, tv: int, fv: int, dty: int) -> (IrFunc, int) {
+    sec = if csec != 0 || gi(out.secret, tv, 0) != 0 || gi(out.secret, fv, 0) != 0 then 1 else 0;
+    if dty == TY[#i64] { emit_inst(out, IR[#select], TY[#i64], cond, tv, fv, 0, sec) } else {
+        (o1, tb) = emit_inst(out, IR[#f64_to_bits], TY[#i64], tv, 0, 0, 0, gi(out.secret, tv, 0));
+        (o2, fb) = emit_inst(o1, IR[#f64_to_bits], TY[#i64], fv, 0, 0, 0, gi(out.secret, fv, 0));
+        (o3, sb) = emit_inst(o2, IR[#select], TY[#i64], cond, tb, fb, 0, sec);
+        emit_inst(o3, IR[#f64_from_bits], TY[#f64], sb, 0, 0, 0, sec)
+    }
+}
+
+local emit_diamond_block(f: IrFunc, out: IrFunc, vmap: [int], b: int) -> (IrFunc, [int]) {
+    ti = blk_term_idx(f, b);
+    (tb, fb) = (gi(f.a1, ti, -1), gi(f.a2, ti, -1));
+    (t_ti, f_ti) = (blk_term_idx(f, tb), blk_term_idx(f, fb));
+    (o1, v1) = copy_range(f, out, vmap, gi(f.block_start, b, 0), gi(f.block_len, b, 0) - 1, false);
+    (o2, v2) = copy_range(f, o1, v1, gi(f.block_start, tb, 0), gi(f.block_len, tb, 0) - 1, false);
+    (o3, v3) = copy_range(f, o2, v2, gi(f.block_start, fb, 0), gi(f.block_len, fb, 0) - 1, false);
+    (cond, tc, to, fo) = (
+        remap_v(v3, gi(f.a0, ti, 0)),
+        gi(f.a2, t_ti, 0),
+        gi(f.a1, t_ti, 0),
+        gi(f.a1, f_ti, 0),
+    );
+    (csec, poff) = (gi(o3.secret, cond, 0), o3.phi_dsts.len);
+    r = loop j {
+        initial .o = o3;
+        initial .pd = o3.phi_dsts;
+        initial .ps = o3.phi_srcs;
+        while j < tc;
+        dst = gi(f.phi_dsts, to + j, 0);
+        (tv, fv) = (remap_v(v3, gi(f.phi_srcs, to + j, 0)), remap_v(v3, find_phi_src(f, fo, tc, dst)));
+        (o4, sv) = emit_select_phi(o, cond, csec, tv, fv, gi(f.types, dst, 0));
+        (o', pd', ps') = (o4, pd.push(dst), ps.push(sv));
+    };
+    o4 = r.o with { phi_dsts = r.pd, phi_srcs = r.ps };
+    (o5, _) = emit_inst(o4, IR[#jmp], TY[#i64], gi(f.a0, t_ti, 0), poff, tc, 0, 0);
+    (o5, v3)
+}
+
+local remap_cfg_targets(o: IrFunc, bmap: [int], vmap: [int]) -> IrFunc {
+    r = loop i {
+        initial .a0 = o.a0;
+        initial .a1 = o.a1;
+        initial .a2 = o.a2;
+        while i < o.ops.len;
+        op = gi(o.ops, i, -1);
+        (a0', a1', a2') = if op == IR[#jmp] { (si(a0, i, gi(bmap, gi(a0, i, 0), 0)), a1, a2) } else if op
+            == IR[#br_if] {
+            (a0, si(a1, i, gi(bmap, gi(a1, i, 0), 0)), si(a2, i, gi(bmap, gi(a2, i, 0), 0)))
+        } else { (a0, a1, a2) };
+    };
+    rp = loop i {
+        initial .pd = o.phi_dsts;
+        while i < pd.len;
+        pd' = si(pd, i, remap_v(vmap, gi(pd, i, 0)));
+    };
+    o with { a0 = r.a0, a1 = r.a1, a2 = r.a2, phi_dsts = rp.pd }
+}
+
+local merge_dst_into_src(f: IrFunc, o1: IrFunc, v1: [int], src_b: int, dst_b: int) -> (IrFunc, [int]) {
+    ti = blk_term_idx(f, src_b);
+    (po, pcnt) = (gi(f.a1, ti, 0), gi(f.a2, ti, 0));
+    vp = loop j {
+        initial .v = v1;
+        while j < pcnt;
+        v' = si(v, gi(f.phi_dsts, po + j, 0), remap_v(v, gi(f.phi_srcs, po + j, 0)));
+    };
+    copy_range(f, o1, vp.v, gi(f.block_start, dst_b, 0), gi(f.block_len, dst_b, 0), true)
+}
+
+local rebuild_cfg(f: IrFunc, keep: [int], diam_b: int, src_b: int, dst_b: int) -> IrFunc {
+    r = loop b {
+        initial .bmap = fill_ints(f.num_blocks, -1);
+        initial .o = empty_ir(f);
+        initial .vm = fill_ints(f.ops.len, -1);
+        initial .bstart = [];
+        initial .blen = [];
+        initial .nnb = 0;
+        while b < f.num_blocks;
+        (bmap', o', vm', bstart', blen', nnb') = if gi(keep, b, 0) == 0 || b == dst_b {
+            (bmap, o, vm, bstart, blen, nnb)
+        } else {
+            st = o.ops.len;
+            (o2, v2) = if b == diam_b { emit_diamond_block(f, o, vm, b) } else if b == src_b {
+                (o1, v1) = copy_range(f, o, vm, gi(f.block_start, b, 0), gi(f.block_len, b, 0) - 1, false);
+                merge_dst_into_src(f, o1, v1, src_b, dst_b)
+            } else { copy_range(f, o, vm, gi(f.block_start, b, 0), gi(f.block_len, b, 0), false) };
+            (si(bmap, b, nnb), o2, v2, bstart.push(st), blen.push(o2.ops.len - st), nnb + 1)
+        };
+    };
+    remap_cfg_targets(
+        r.o with { num_blocks = r.nnb, block_start = r.bstart, block_len = r.blen },
+        r.bmap,
+        r.vm,
+    )
+}
+
+local pass_one_diamond_select(f: IrFunc) -> (IrFunc, int) {
+    fd = loop b {
+        initial .tgt = -1;
+        while b < f.num_blocks && tgt < 0;
+        tgt' = if classify_diamond_reject(f, b) == CFG_PEEP_K[#ok] then b else -1;
+    };
+    if fd.tgt < 0 { (f, 0) } else { (rebuild_cfg(f, fill_ints(f.num_blocks, 1), fd.tgt, -1, -1), 1) }
+}
+
+local visit_edge(vis: [int], q: [int], d: int, nb: int) -> ([int], [int]) = if d >= 0
+    && d < nb
+    && gi(vis, d, 0) == 0 { (si(vis, d, 1), q.push(d)) } else { (vis, q) };
+
+local pass_elide_unreachable(f: IrFunc) -> (IrFunc, int) {
+    nb = f.num_blocks;
+    if nb <= 0 { (f, 0) } else {
+        bfs = loop step {
+            initial .vis = si(fill_ints(nb, 0), 0, 1);
+            initial .q = [0];
+            initial .head = 0;
+            while head < q.len && step < nb * 2 + 1;
+            ti = blk_term_idx(f, gi(q, head, 0));
+            op = if ti >= 0 then gi(f.ops, ti, -1) else -1;
+            (vis', q') = if op == IR[#jmp] { visit_edge(vis, q, gi(f.a0, ti, -1), nb) } else if op
+                == IR[#br_if] {
+                (v1, q1) = visit_edge(vis, q, gi(f.a1, ti, -1), nb);
+                visit_edge(v1, q1, gi(f.a2, ti, -1), nb)
+            } else { (vis, q) };
+            head' = head + 1;
+        };
+        dead = nb - bfs.q.len;
+        if dead <= 0 { (f, 0) } else { (rebuild_cfg(f, bfs.vis, -1, -1, -1), dead) }
+    }
+}
+
+local pass_merge_one_single_pred(f: IrFunc) -> (IrFunc, int) {
+    pc = compute_pred_counts(f);
+    fd = loop b {
+        initial .src_b = -1;
+        initial .dst_b = -1;
+        while b < f.num_blocks && src_b < 0;
+        ti = blk_term_idx(f, b);
+        d = if ti >= 0 && gi(f.ops, ti, -1) == IR[#jmp] then gi(f.a0, ti, -1) else -1;
+        (src_b', dst_b') = if d > 0 && d != b && gi(pc, d, 0) == 1 then (b, d) else (-1, -1);
+    };
+    if fd.src_b < 0 { (f, 0) } else {
+        (rebuild_cfg(f, fill_ints(f.num_blocks, 1), -1, fd.src_b, fd.dst_b), 1)
+    }
+}
+
+/// Runs the full P12 CFG peephole fixed-point pass and returns `(optimized_fn, stats)`. Fails closed via
+/// `ir_validate`: returns original [f] on any structural error.
+opt_cfg_select_thread_with_stats(f: IrFunc) -> (IrFunc, CfgPeepStats) {
+    zst = cfg_peep_stats_zero();
+    if f.num_blocks <= 0 { (f, zst) } else {
+        r = loop round {
+            initial .cur = f;
+            initial .st = zst;
+            initial .done = false;
+            while round < CFG_PEEP_K[#max_rounds] && !done;
+            (c1, bf, jt) = pass_fold_and_thread(cur);
+            (c2, ds) = pass_one_diamond_select(c1);
+            (c3, el) = pass_elide_unreachable(c2);
+            (c4, mg) = pass_merge_one_single_pred(c3);
+            (cur', st', done') = if bf + jt + ds + el + mg == 0 { (cur, st, true) } else {
+                (
+                    c4,
+                    st with {
+                        br_same_folded = st.br_same_folded + bf,
+                        jumps_threaded = st.jumps_threaded + jt,
+                        diamonds_selected = st.diamonds_selected + ds,
+                        blocks_elided = st.blocks_elided + el,
+                        blocks_merged = st.blocks_merged + mg,
+                        rounds = st.rounds + 1,
+                    },
+                    false,
+                )
+            };
+        };
+        if r.st.rounds == 0 { (f, r.st) } else if ir_validate(r.cur) is [int] { (r.cur, r.st) } else {
+            (f, zst)
+        }
+    }
+}
+
+/// Pure-Zed P12 Low-ZIR CFG peephole entry point (jump-threading, degenerate `br_if`, pure diamond ->
+/// `IR_SELECT`, and empty/unreachable block elision).
+opt_cfg_select_thread(f: IrFunc) -> IrFunc {
+    (out, _) = opt_cfg_select_thread_with_stats(f);
+    out
+}

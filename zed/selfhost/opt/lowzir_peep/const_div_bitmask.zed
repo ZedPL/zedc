@@ -1,0 +1,496 @@
+//! Pure-Zed Low-ZIR algebraic, bitwise, shift-mask, known-bits (`known_zero`/`known_one`), redundant
+//! mask/zext/sext elimination, and unsigned/signed constant-divisor magic-multiplier peephole pass
+//! (`PortCaps = []`).
+//!
+//! Implements `w226_03` rules `P6` (known-bits mask & shift-mask peepholes) and `P11` (algebraic &
+//! constant-divisor strength reduction) on validated `IrFunc` SSA. Skips `@cryptosafe` functions and
+//! `secret != 0` or `IR_INT_CHECKED` (`imm != 0`) ops verbatim, and fails closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_pipeline_ext.{ir_empty_like, ir_remap_inst};
+
+/// Numeric limits and constant-division strength-reduction plan tags for `const_div_bitmask`.
+CDB_K = {
+    #i64_max -> 9223372036854775807,
+    #i62_max -> 4611686018427387903,
+    #plan_none -> 0,
+    #plan_div_one -> 1,
+    #plan_div_neg_one -> 2,
+    #plan_const_zero -> 3,
+    #plan_mod_self -> 4,
+    #plan_upow2 -> 5,
+    #plan_spow2 -> 6,
+    #plan_umagic -> 7,
+    #plan_smagic -> 8,
+};
+
+/// 64-bit known-bits abstract domain (`zero` bit k=1 => bit k is 0; `one` bit k=1 => bit k is 1).
+struct KnownBits { zero: int, one: int }
+
+/// Closed integer interval `[lo, hi]` known for SSA vreg [vreg].
+struct CdbBound { vreg: int, lo: int, hi: int }
+
+/// Exact 64-bit strength-reduction plan for `x div d` (`is_div = true`) or `x mod d`.
+struct CdbMagicPlan {
+    kind: int,
+    is_div: bool,
+    pre_shr: int,
+    mult: int,
+    post_shr: int,
+    neg_div: bool,
+    divisor: int,
+}
+
+/// Summary counters returned by [optimize_const_div_bitmask_fn].
+struct ConstDivBitmaskStats {
+    alg_folded: int,
+    mask_elided: int,
+    zext_elided: int,
+    sext_elided: int,
+    const_bits_folded: int,
+    div_unsigned_magic: int,
+    div_signed_magic: int,
+    div_pow2_folded: int,
+    div_rejected: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Returns a zeroed [ConstDivBitmaskStats] record.
+cdb_stats_zero() -> ConstDivBitmaskStats = ConstDivBitmaskStats(
+    alg_folded: 0,
+    mask_elided: 0,
+    zext_elided: 0,
+    sext_elided: 0,
+    const_bits_folded: 0,
+    div_unsigned_magic: 0,
+    div_signed_magic: 0,
+    div_pow2_folded: 0,
+    div_rejected: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+cdb_ushr64(x: int, s: int) -> int = if s <= 0 then x else if s >= 64 then 0 else bitAnd(
+    shr(x, s),
+    shr(CDB_K[#i64_max], s - 1),
+);
+
+cdb_low_mask(k: int) -> int = if k <= 0 then 0 else if k >= 64 then -1 else shr(CDB_K[#i64_max], 63 - k);
+
+cdb_high_mask(k: int) -> int = bitXor(cdb_low_mask(64 - k), -1);
+
+cdb_shl64(x: int, s: int) -> int = if s <= 0 { x } else if s >= 64 { 0 } else {
+    lo = shl(bitAnd(x, cdb_low_mask(63 - s)), s);
+    if bitAnd(cdb_ushr64(x, 63 - s), 1) != 0 then bitOr(lo, cdb_high_mask(1)) else lo
+};
+
+kb_is_valid(kb: KnownBits) -> bool = bitAnd(kb.zero, kb.one) == 0;
+
+kb_is_nonneg(kb: KnownBits) -> bool = kb.zero < 0;
+
+kb_is_const(kb: KnownBits) -> bool = bitOr(kb.zero, kb.one) == -1;
+
+local kb(z: int, o: int) -> KnownBits = KnownBits(zero: z, one: o);
+
+local mk_p(k: int, idv: bool, pre: int, m: int, post: int, nd: bool, d: int) -> CdbMagicPlan = CdbMagicPlan(
+    kind: k,
+    is_div: idv,
+    pre_shr: pre,
+    mult: m,
+    post_shr: post,
+    neg_div: nd,
+    divisor: d,
+);
+
+cdb_plan_none(d: int) -> CdbMagicPlan = mk_p(CDB_K[#plan_none], true, 0, 0, 0, false, d);
+
+local const_of(f: IrFunc, v: int) -> (bool, int) = if v >= 0
+    && v < f.ops.len
+    && gi(f.ops, v, -1) == IR[#const_i64] { (true, gi(f.imm, v, 0)) } else { (false, 0) };
+
+/// Factors positive `d = 2^k * d_odd` and returns `(k, d_odd)`.
+cdb_factor_pow2(d: int) -> (int, int) = if d <= 0 { (0, d) } else {
+    r = loop {
+        initial .x = d;
+        initial .k = 0;
+        while k < 62 && bitAnd(x, 1) == 0;
+        (x', k') = (shr(x, 1), k + 1);
+    };
+    (r.k, r.x)
+};
+
+/// Returns `k in 1..=62` when `d == 2^k`, else `-1`.
+cdb_pow2_shift(d: int) -> int {
+    (k, odd) = cdb_factor_pow2(d);
+    if d >= 2 && odd == 1 then k else -1
+}
+
+local transfer_kb(f: IrFunc, kz: [int], ko: [int], idx: int) -> KnownBits {
+    (op, ty, im) = (gi(f.ops, idx, -1), gi(f.types, idx, 0), gi(f.imm, idx, 0));
+    (u0, u1, u2) = (gi(f.a0, idx, -1), gi(f.a1, idx, -1), gi(f.a2, idx, -1));
+    if ty != TY[#i64] { kb(0, 0) } else if op == IR[#const_i64] { kb(bitXor(im, -1), im) } else if op
+        == IR[#rt_load_u8] { kb(bitXor(255, -1), 0) } else if op == IR[#rt_load_u16] {
+        kb(bitXor(65535, -1), 0)
+    } else if op == IR[#rt_load_u32] { kb(bitXor(4294967295, -1), 0) } else if op == IR[#cmp]
+        || op == IR[#fcmp] { kb(bitXor(1, -1), 0) } else if op >= IR[#popcnt] && op <= IR[#tzcnt] {
+        kb(bitXor(127, -1), 0)
+    } else if im != 0 { kb(0, 0) } else {
+        (z0, o0, z1, o1) = (gi(kz, u0, 0), gi(ko, u0, 0), gi(kz, u1, 0), gi(ko, u1, 0));
+        if op == IR[#and] { kb(bitOr(z0, z1), bitAnd(o0, o1)) } else if op == IR[#or] {
+            kb(bitAnd(z0, z1), bitOr(o0, o1))
+        } else if op == IR[#xor] {
+            kb(bitOr(bitAnd(z0, z1), bitAnd(o0, o1)), bitOr(bitAnd(z0, o1), bitAnd(o0, z1)))
+        } else if op >= IR[#shl] && op <= IR[#shr] {
+            (ok, k) = const_of(f, u1);
+            if !ok || k < 0 || k > 63 { kb(0, 0) } else if op == IR[#shl] {
+                kb(bitOr(cdb_shl64(z0, k), cdb_low_mask(k)), cdb_shl64(o0, k))
+            } else if op == IR[#shr] {
+                kb(bitOr(cdb_ushr64(z0, k), cdb_high_mask(k)), cdb_ushr64(o0, k))
+            } else { kb(shr(z0, k), shr(o0, k)) }
+        } else if op == IR[#select] {
+            (z2, o2) = (gi(kz, u2, 0), gi(ko, u2, 0));
+            (ck, cv) = const_of(f, u0);
+            if ck then if cv != 0 then kb(z1, o1) else kb(z2, o2) else kb(bitAnd(z1, z2), bitAnd(o1, o2))
+        } else if op == IR[#add] && bitAnd(bitXor(z0, -1), bitXor(z1, -1)) == 0 {
+            kb(bitAnd(z0, z1), bitOr(o0, o1))
+        } else { kb(0, 0) }
+    }
+}
+
+/// Computes forward 64-bit `(known_zero, known_one)` bitmask tables for every SSA vreg in [f].
+compute_known_bits(f: IrFunc) -> ([int], [int]) {
+    r = loop i {
+        initial .kz = fill_ints(f.ops.len, 0);
+        initial .ko = fill_ints(f.ops.len, 0);
+        while i < f.ops.len;
+        v = transfer_kb(f, kz, ko, i);
+        (kz', ko') = (si(kz, i, v.zero), si(ko, i, v.one));
+    };
+    (r.kz, r.ko)
+}
+
+local search_magic(d_pos: int, xb: int, plim: int) -> (bool, int, int) = if d_pos < 3 || xb < 0 {
+    (false, 0, 0)
+} else {
+    res = loop s {
+        initial .found = false;
+        initial .mult = 0;
+        initial .post_s = 0;
+        while s < 62 && !found;
+        (sh, p2) = (s + 1, shl(1, s + 1));
+        if p2 > d_pos {
+            m = (p2 - 1) div d_pos + 1;
+            if m > 0 && m <= CDB_K[#i64_max] div d_pos {
+                eps = m * d_pos - p2;
+                if (eps == 0 || xb <= (p2 - 1) div eps) && (xb == 0 || xb <= plim div m) {
+                    (found', mult', post_s') = (true, m, sh);
+                };
+            };
+        };
+    };
+    (res.found, res.mult, res.post_s)
+};
+
+/// Synthesizes an overflow-safe 64-bit unsigned/non-negative [CdbMagicPlan] for `0 <= x <= xmax`, `d >= 1`.
+synth_cdb_unsigned_magic(d: int, xmax: int, is_div: bool) -> CdbMagicPlan {
+    if d < 1 || xmax < 0 { cdb_plan_none(d) } else if d == 1 {
+        mk_p(if is_div then CDB_K[#plan_div_one] else CDB_K[#plan_const_zero], is_div, 0, 0, 0, false, d)
+    } else if xmax < d {
+        mk_p(if is_div then CDB_K[#plan_const_zero] else CDB_K[#plan_mod_self], is_div, 0, 0, 0, false, d)
+    } else {
+        pk = cdb_pow2_shift(d);
+        if pk >= 1 { mk_p(CDB_K[#plan_upow2], is_div, 0, d - 1, pk, false, d) } else {
+            (pre_k, d_odd) = cdb_factor_pow2(d);
+            (ok, m, sh) = search_magic(d_odd, if pre_k > 0 then shr(xmax, pre_k) else xmax, CDB_K[#i64_max]);
+            if ok then mk_p(CDB_K[#plan_umagic], is_div, pre_k, m, sh, false, d) else cdb_plan_none(d)
+        }
+    }
+}
+
+/// Synthesizes an overflow-safe 64-bit signed [CdbMagicPlan] for `lo <= x <= hi` and non-zero `d`.
+synth_cdb_signed_magic(d: int, lo: int, hi: int, is_div: bool) -> CdbMagicPlan {
+    if d == 0 || lo > hi || d < -CDB_K[#i64_max] || lo < -CDB_K[#i64_max] { cdb_plan_none(d) } else if lo >= 0
+        && d > 0 { synth_cdb_unsigned_magic(d, hi, is_div) } else if d == 1 {
+        mk_p(if is_div then CDB_K[#plan_div_one] else CDB_K[#plan_const_zero], is_div, 0, 0, 0, false, d)
+    } else if d == -1 {
+        mk_p(if is_div then CDB_K[#plan_div_neg_one] else CDB_K[#plan_const_zero], is_div, 0, 0, 0, true, d)
+    } else {
+        (neg_div, d_abs, abs_max) = (d < 0, if d < 0 then -d else d, max(abs(lo), abs(hi)));
+        pk = cdb_pow2_shift(d_abs);
+        if pk >= 1 {
+            if abs_max > CDB_K[#i64_max] - (d_abs - 1) then cdb_plan_none(d) else mk_p(
+                CDB_K[#plan_spow2],
+                is_div,
+                0,
+                64 - pk,
+                pk,
+                neg_div,
+                d,
+            )
+        } else {
+            (ok, m, sh) = search_magic(d_abs, abs_max, CDB_K[#i62_max]);
+            if ok then mk_p(CDB_K[#plan_smagic], is_div, 0, m, sh, neg_div, d) else cdb_plan_none(d)
+        }
+    }
+}
+
+/// Evaluates [p] on concrete 64-bit input [x] using the exact strength-reduced shift/mul sequence.
+eval_cdb_magic(p: CdbMagicPlan, x: int) -> int {
+    k = p.kind;
+    if k == CDB_K[#plan_div_one] || k == CDB_K[#plan_mod_self] { x } else if k == CDB_K[#plan_div_neg_one] {
+        -x
+    } else if k == CDB_K[#plan_const_zero] { 0 } else if k == CDB_K[#plan_upow2] {
+        if p.is_div then cdb_ushr64(x, p.post_shr) else bitAnd(x, p.mult)
+    } else if k == CDB_K[#plan_spow2] {
+        q0 = shr(x + cdb_ushr64(shr(x, 63), p.mult), p.post_shr);
+        if p.is_div then if p.neg_div then -q0 else q0 else x - shl(q0, p.post_shr)
+    } else if k == CDB_K[#plan_umagic] {
+        q = cdb_ushr64((if p.pre_shr > 0 then cdb_ushr64(x, p.pre_shr) else x) * p.mult, p.post_shr);
+        if p.is_div then q else x - q * p.divisor
+    } else if k == CDB_K[#plan_smagic] {
+        q0 = shr(x * p.mult, p.post_shr) + cdb_ushr64(x, 63);
+        q = if p.neg_div then -q0 else q0;
+        if p.is_div then q else x - q * p.divisor
+    } else { 0 }
+}
+
+local push_op(a: IrFunc, op: int, u0: int, u1: int, im: int) -> IrFunc = a with {
+    ops = a.ops.push(op),
+    types = a.types.push(TY[#i64]),
+    a0 = a.a0.push(u0),
+    a1 = a.a1.push(u1),
+    a2 = a.a2.push(0),
+    imm = a.imm.push(im),
+    secret = a.secret.push(0),
+};
+
+local emit_cbin(a: IrFunc, op: int, x: int, cval: int) -> (IrFunc, int) = (
+    push_op(push_op(a, IR[#const_i64], 0, 0, cval), op, x, a.ops.len, 0),
+    a.ops.len + 1,
+);
+
+local lookup_bound(bounds: [CdbBound], kz: [int], ko: [int], v: int) -> (bool, int, int) {
+    hit = loop i {
+        initial .ok = false;
+        initial .lo = 0;
+        initial .hi = 0;
+        while i < bounds.len && !ok;
+        b = bounds[i] else #outOfBounds -> CdbBound(vreg: -1, lo: 0, hi: 0);
+        if b.vreg == v {
+            (ok', lo', hi') = (true, b.lo, b.hi);
+        };
+    };
+    (zv, ov) = (gi(kz, v, 0), gi(ko, v, 0));
+    if hit.ok then (true, hit.lo, hit.hi) else if bitOr(zv, ov) == -1 then (true, ov, ov) else if zv
+        < 0 then (true, 0, bitXor(zv, -1)) else (false, 0, 0)
+}
+
+local emit_plan_ir(a0: IrFunc, x: int, p: CdbMagicPlan) -> (IrFunc, int) {
+    k = p.kind;
+    if k == CDB_K[#plan_div_one] || k == CDB_K[#plan_mod_self] { (a0, x) } else if k
+        == CDB_K[#plan_div_neg_one] { (push_op(a0, IR[#neg], x, 0, 0), a0.ops.len) } else if k
+        == CDB_K[#plan_const_zero] { (push_op(a0, IR[#const_i64], 0, 0, 0), a0.ops.len) } else if k
+        == CDB_K[#plan_upow2] {
+        if p.is_div then emit_cbin(a0, IR[#shr], x, p.post_shr) else emit_cbin(a0, IR[#and], x, p.mult)
+    } else if k == CDB_K[#plan_spow2] {
+        (a1, sgn) = emit_cbin(a0, IR[#sar], x, 63);
+        (a2, bias) = emit_cbin(a1, IR[#shr], sgn, p.mult);
+        (a3, q0) = emit_cbin(push_op(a2, IR[#add], x, bias, 0), IR[#sar], a2.ops.len, p.post_shr);
+        if p.is_div { if p.neg_div then (push_op(a3, IR[#neg], q0, 0, 0), a3.ops.len) else (a3, q0) } else {
+            (a4, qd) = emit_cbin(a3, IR[#shl], q0, p.post_shr);
+            (push_op(a4, IR[#sub], x, qd, 0), a4.ops.len)
+        }
+    } else if k == CDB_K[#plan_umagic] {
+        (a1, xs) = if p.pre_shr > 0 then emit_cbin(a0, IR[#shr], x, p.pre_shr) else (a0, x);
+        (a2, pr) = emit_cbin(a1, IR[#mul], xs, p.mult);
+        (a3, q) = emit_cbin(a2, IR[#shr], pr, p.post_shr);
+        if p.is_div { (a3, q) } else {
+            (a4, qd) = emit_cbin(a3, IR[#mul], q, p.divisor);
+            (push_op(a4, IR[#sub], x, qd, 0), a4.ops.len)
+        }
+    } else {
+        (a1, pr) = emit_cbin(a0, IR[#mul], x, p.mult);
+        (a2, hi) = emit_cbin(a1, IR[#sar], pr, p.post_shr);
+        (a3, sg) = emit_cbin(a2, IR[#shr], x, 63);
+        (q0, a4) = (a3.ops.len, push_op(a3, IR[#add], hi, sg, 0));
+        (a5, q) = if p.neg_div then (push_op(a4, IR[#neg], q0, 0, 0), a4.ops.len) else (a4, q0);
+        if p.is_div { (a5, q) } else {
+            (a6, qd) = emit_cbin(a5, IR[#mul], q, p.divisor);
+            (push_op(a6, IR[#sub], x, qd, 0), a6.ops.len)
+        }
+    }
+}
+
+local is_already_sext(f: IrFunc, kz: [int], ko: [int], v: int, k: int) -> bool {
+    hm = cdb_high_mask(k + 1);
+    if bitAnd(gi(kz, v, 0), hm) == hm || bitAnd(gi(ko, v, 0), hm) == hm { true } else if gi(f.ops, v, -1)
+        == IR[#sar]
+        && gi(f.imm, v, 0) == 0 {
+        (ok, k2) = const_of(f, gi(f.a1, v, -1));
+        ok && k2 >= k && k2 <= 63
+    } else { false }
+}
+
+local try_bitmask_alg(f: IrFunc, kz: [int], ko: [int], idx: int) -> (int, int, int) {
+    (op, u0, u1, u2) = (gi(f.ops, idx, -1), gi(f.a0, idx, -1), gi(f.a1, idx, -1), gi(f.a2, idx, -1));
+    (c0, v0) = const_of(f, u0);
+    (c1, v1) = const_of(f, u1);
+    if op == IR[#and] {
+        if c1 && bitOr(gi(kz, u0, 0), v1) == -1 { (1, u0, 1) } else if c0 && bitOr(gi(kz, u1, 0), v0) == -1 {
+            (1, u1, 1)
+        } else if c1 && gi(f.ops, u0, -1) == IR[#and] && gi(f.imm, u0, 0) == 0 {
+            (ic, iv) = const_of(f, gi(f.a1, u0, -1));
+            if ic then (3, gi(f.a0, u0, -1), bitAnd(iv, v1)) else (0, 0, 0)
+        } else if u0 == u1 { (1, u0, 0) } else { (0, 0, 0) }
+    } else if op == IR[#or] {
+        if c1 && bitAnd(gi(ko, u0, 0), v1) == v1 { (1, u0, 1) } else if c0
+            && bitAnd(gi(ko, u1, 0), v0) == v0 { (1, u1, 1) } else if c1
+            && gi(f.ops, u0, -1) == IR[#or]
+            && gi(f.imm, u0, 0) == 0 {
+            (ic, iv) = const_of(f, gi(f.a1, u0, -1));
+            if ic then (4, gi(f.a0, u0, -1), bitOr(iv, v1)) else (0, 0, 0)
+        } else if u0 == u1 { (1, u0, 0) } else { (0, 0, 0) }
+    } else if op == IR[#xor] {
+        if c1 && v1 == 0 { (1, u0, 0) } else if c0 && v0 == 0 { (1, u1, 0) } else if u0 == u1 {
+            (2, 0, 0)
+        } else if c1 && gi(f.ops, u0, -1) == IR[#xor] && gi(f.imm, u0, 0) == 0 {
+            (ic, iv) = const_of(f, gi(f.a1, u0, -1));
+            if ic && iv == v1 then (1, gi(f.a0, u0, -1), 0) else (0, 0, 0)
+        } else { (0, 0, 0) }
+    } else if op == IR[#shr] || op == IR[#sar] {
+        if c1 && v1 == 0 { (1, u0, 0) } else if c1
+            && v1 >= 1
+            && v1 <= 63
+            && gi(f.ops, u0, -1) == IR[#shl]
+            && gi(f.imm, u0, 0) == 0 {
+            (sk, sv) = const_of(f, gi(f.a1, u0, -1));
+            inner = gi(f.a0, u0, -1);
+            if !sk || sv != v1 { (0, 0, 0) } else if op == IR[#shr]
+                && bitAnd(gi(kz, inner, 0), cdb_high_mask(v1)) == cdb_high_mask(v1) {
+                (1, inner, 2)
+            } else if op == IR[#sar] && is_already_sext(f, kz, ko, inner, v1) { (1, inner, 3) } else {
+                (0, 0, 0)
+            }
+        } else { (0, 0, 0) }
+    } else if op == IR[#shl] && c1 && v1 == 0 { (1, u0, 0) } else if op == IR[#add] {
+        if c1 && v1 == 0 then (1, u0, 0) else if c0 && v0 == 0 then (1, u1, 0) else (0, 0, 0)
+    } else if op == IR[#sub] {
+        if c1 && v1 == 0 then (1, u0, 0) else if u0 == u1 then (2, 0, 0) else (0, 0, 0)
+    } else if op == IR[#mul] && (c0 || c1) {
+        (rx, cv) = if c1 then (u0, v1) else (u1, v0);
+        sh = cdb_pow2_shift(cv);
+        if cv == 0 then (2, 0, 0) else if cv == 1 then (1, rx, 0) else if sh >= 1 then (5, rx, sh) else (
+            0,
+            0,
+            0,
+        )
+    } else if op == IR[#neg] && gi(f.ops, u0, -1) == IR[#neg] && gi(f.imm, u0, 0) == 0 {
+        (1, gi(f.a0, u0, -1), 0)
+    } else if op == IR[#select] {
+        if u1 == u2 then (1, u1, 0) else if c0 then (1, if v0 != 0 then u1 else u2, 0) else (0, 0, 0)
+    } else { (0, 0, 0) }
+}
+
+local rewrite_inst(
+    f: IrFunc,
+    bs: [CdbBound],
+    kbs: ([int], [int]),
+    i: int,
+    a: IrFunc,
+    vm: [int],
+    s: ConstDivBitmaskStats,
+) -> (IrFunc, [int], ConstDivBitmaskStats, bool) {
+    (kz, ko) = kbs;
+    (op, ty, im, sec) = (gi(f.ops, i, -1), gi(f.types, i, 0), gi(f.imm, i, 0), gi(f.secret, i, 0));
+    (nid, keep) = (a.ops.len, ir_remap_inst(f, i, vm, 0, f.num_blocks, false, a));
+    if ty != TY[#i64] || im != 0 || sec != 0 || op <= IR[#block_param] {
+        (keep, si(vm, i, nid), s, false)
+    } else if op == IR[#div] || op == IR[#mod] {
+        (u0, u1) = (gi(f.a0, i, -1), gi(f.a1, i, -1));
+        (c_ok, d) = const_of(f, u1);
+        if !c_ok { (keep, si(vm, i, nid), s, false) } else {
+            (b_ok, lo, hi) = lookup_bound(bs, kz, ko, u0);
+            p = if b_ok then synth_cdb_signed_magic(d, lo, hi, op == IR[#div]) else cdb_plan_none(d);
+            if p.kind != CDB_K[#plan_none] {
+                (a2, rv) = emit_plan_ir(a, gi(vm, u0, 0), p);
+                s2 = if p.kind == CDB_K[#plan_umagic] {
+                    s with { div_unsigned_magic = s.div_unsigned_magic + 1 }
+                } else if p.kind == CDB_K[#plan_smagic] {
+                    s with { div_signed_magic = s.div_signed_magic + 1 }
+                } else if p.kind == CDB_K[#plan_upow2] || p.kind == CDB_K[#plan_spow2] {
+                    s with { div_pow2_folded = s.div_pow2_folded + 1 }
+                } else { s with { alg_folded = s.alg_folded + 1 } };
+                (a2, si(vm, i, rv), s2, true)
+            } else { (keep, si(vm, i, nid), s with { div_rejected = s.div_rejected + 1 }, false) }
+        }
+    } else if bitOr(gi(kz, i, 0), gi(ko, i, 0)) == -1 && op >= IR[#add] && op <= IR[#select] {
+        a2 = push_op(a, IR[#const_i64], 0, 0, gi(ko, i, 0));
+        (a2, si(vm, i, nid), s with { const_bits_folded = s.const_bits_folded + 1 }, true)
+    } else {
+        (tag, arg, aux) = try_bitmask_alg(f, kz, ko, i);
+        if tag == 1 || tag == 2 {
+            s2 = if aux == 1 { s with { mask_elided = s.mask_elided + 1 } } else if aux == 2 {
+                s with { zext_elided = s.zext_elided + 1 }
+            } else if aux == 3 { s with { sext_elided = s.sext_elided + 1 } } else {
+                s with { alg_folded = s.alg_folded + 1 }
+            };
+            if tag == 1 { (a, si(vm, i, gi(vm, arg, 0)), s2, true) } else {
+                (push_op(a, IR[#const_i64], 0, 0, arg), si(vm, i, nid), s2, true)
+            }
+        } else if tag == 3 || tag == 4 {
+            (a2, rv) = emit_cbin(a, if tag == 3 then IR[#and] else IR[#or], gi(vm, arg, 0), aux);
+            (a2, si(vm, i, rv), s with { mask_elided = s.mask_elided + 1 }, true)
+        } else if tag == 5 {
+            (a2, rv) = emit_cbin(a, IR[#shl], gi(vm, arg, 0), aux);
+            (a2, si(vm, i, rv), s with { alg_folded = s.alg_folded + 1 }, true)
+        } else { (keep, si(vm, i, nid), s, false) }
+    }
+}
+
+/// Runs pure-Zed Low-ZIR known-bits, algebraic/bitwise/shift-mask/zext/sext, and unsigned/signed
+/// constant-divisor magic-multiplier peephole optimization on [f], failing closed via `ir_validate`.
+optimize_const_div_bitmask_fn(f: IrFunc, bounds: [CdbBound]) -> (IrFunc, ConstDivBitmaskStats) {
+    zst = cdb_stats_zero();
+    if f.cryptosafe { (f, zst with { fns_skipped_cryptosafe = 1 }) } else {
+        r = loop rd {
+            initial .cur = f;
+            initial .st = zst;
+            initial .go = true;
+            while rd < 2 && go;
+            (kz, ko) = compute_known_bits(cur);
+            bnds = if rd == 0 then bounds else [];
+            pass = loop b {
+                initial .acc = ir_empty_like(cur);
+                initial .vm = fill_ints(cur.ops.len, -1);
+                initial .s = st;
+                initial .chg = false;
+                while b < cur.num_blocks;
+                (bs, bl, ns) = (gi(cur.block_start, b, 0), gi(cur.block_len, b, 0), acc.ops.len);
+                blk = loop k {
+                    initial .a = acc;
+                    initial .vmap = vm;
+                    initial .ss = s;
+                    initial .c = chg;
+                    while k < bl;
+                    (a', vmap', ss', hit) = rewrite_inst(cur, bnds, (kz, ko), bs + k, a, vmap, ss);
+                    c' = c || hit;
+                };
+                acc' = blk.a with {
+                    num_blocks = blk.a.num_blocks + 1,
+                    block_start = blk.a.block_start.push(ns),
+                    block_len = blk.a.block_len.push(blk.a.ops.len - ns),
+                };
+                (vm', s', chg') = (blk.vmap, blk.ss, blk.c);
+            };
+            if ir_validate(pass.acc) is [int] {
+                (cur', st', go') = (pass.acc, pass.s, pass.chg);
+            } else {
+                go' = false;
+            };
+        };
+        (r.cur, r.st)
+    }
+}

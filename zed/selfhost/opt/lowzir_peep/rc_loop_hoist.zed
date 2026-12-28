@@ -1,0 +1,497 @@
+//! Low-ZIR Perceus loop-invariant borrow-window RC hoisting (`w226_03` P3, `PortCaps = []`).
+//!
+//! Hoists balanced per-iteration `(retain(x), release(x))` pairs (`s1_rc_dup`/`s1_rc_drop`,
+//! `IR_RC_DUP_INLINE`/`IR_RC_DROP_INLINE`, `s1_int_dup`/`s1_int_drop`) on loop-invariant borrowed collections
+//! out of hot natural loops into the preheader and loop-exclusive exits, or elides the redundant `+1/-1`
+//! borrow window when `x` is proven externally live across the loop. Fails closed under `@cryptosafe`, secret
+//! taint, aliasing, mutation/COW, escape, or unbalanced CFG.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_dom_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import stage1_driver.ir_opt_analysis_cache.{snap_build_dom_fast};
+import stage1_driver.ir_opt_rc_coalesce_cfg.{
+    RC_RO_SYMS,
+    RcEdits,
+    cfg_arg0,
+    cfg_bfs_avoid,
+    cfg_blk_succs,
+    cfg_ext_name,
+    cfg_inst_uses,
+    cfg_live_out,
+    cfg_slice_has,
+    cfg_sym_has,
+    rc_cfg_rebuild_edits,
+};
+import stage1_driver.ir_opt_str_bytes_scan.{NatLoop, find_natural_loops};
+
+local REJ = {
+    #none -> 0,
+    #aliasing -> 1,
+    #mutation -> 2,
+    #escape -> 3,
+    #unbalanced -> 4,
+    #cryptosafe -> 5,
+    #exit_cfg -> 6,
+};
+
+local COW_MUT_SYMS = "|s1_arr_set|s1_arr_set_unchecked|s1_arr_set_i64|s1_arr_set_f64|s1_arr_push|"
+    ++ "s1_arr_push_i64|s1_arr_push_f64|s1_arr_pop|s1_arr_swap|s1_arr_sort|s1_arr_reverse|s1_arr_clear|"
+    ++ "s1_arr_extend|s1_arr_insert|s1_arr_remove|s1_map_set|s1_map_insert|s1_map_remove|s1_map_delete|"
+    ++ "s1_set_insert|s1_set_remove|s1_box_set|s1_box_take_field|s1_bytes_set|s1_bytes_push|"
+    ++ "s1_str_push|s1_str_builder_push|";
+
+/// Summary counters returned by [optimize_rc_loop_hoist_fn] and [optimize_rc_loop_hoist_workspace].
+struct RcLoopHoistStats {
+    loops_scanned: int,
+    pairs_hoisted: int,
+    pairs_elided: int,
+    rejected_aliasing: int,
+    rejected_mutation: int,
+    rejected_escape: int,
+    rejected_unbalanced: int,
+    rejected_exit_cfg: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Returns a zeroed [RcLoopHoistStats] record.
+rc_loop_hoist_stats_zero() -> RcLoopHoistStats = RcLoopHoistStats(
+    loops_scanned: 0,
+    pairs_hoisted: 0,
+    pairs_elided: 0,
+    rejected_aliasing: 0,
+    rejected_mutation: 0,
+    rejected_escape: 0,
+    rejected_unbalanced: 0,
+    rejected_exit_cfg: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+/// Component-wise sum of two [RcLoopHoistStats] records.
+rc_loop_hoist_stats_add(a: RcLoopHoistStats, b: RcLoopHoistStats) -> RcLoopHoistStats = RcLoopHoistStats(
+    loops_scanned: a.loops_scanned + b.loops_scanned,
+    pairs_hoisted: a.pairs_hoisted + b.pairs_hoisted,
+    pairs_elided: a.pairs_elided + b.pairs_elided,
+    rejected_aliasing: a.rejected_aliasing + b.rejected_aliasing,
+    rejected_mutation: a.rejected_mutation + b.rejected_mutation,
+    rejected_escape: a.rejected_escape + b.rejected_escape,
+    rejected_unbalanced: a.rejected_unbalanced + b.rejected_unbalanced,
+    rejected_exit_cfg: a.rejected_exit_cfg + b.rejected_exit_cfg,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+);
+
+local bump_rej(st: RcLoopHoistStats, code: int) -> RcLoopHoistStats = if code == REJ[#aliasing] {
+    st with { rejected_aliasing = st.rejected_aliasing + 1 }
+} else if code == REJ[#mutation] { st with { rejected_mutation = st.rejected_mutation + 1 } } else if code
+    == REJ[#escape] { st with { rejected_escape = st.rejected_escape + 1 } } else if code
+    == REJ[#unbalanced] { st with { rejected_unbalanced = st.rejected_unbalanced + 1 } } else if code
+    == REJ[#cryptosafe] { st with { fns_skipped_cryptosafe = st.fns_skipped_cryptosafe + 1 } } else if code
+    == REJ[#exit_cfg] { st with { rejected_exit_cfg = st.rejected_exit_cfg + 1 } } else { st };
+
+/// Classifies unary RC calls (`1=rc_dup`, `2=rc_drop`, `3=int_dup`, `4=int_drop`) even when secret-tainted.
+local raw_rc_kind(f: IrFunc, fc: int, en: [Utf8String], i: int) -> int {
+    (op, a1, a2) = (gi(f.ops, i, -1), gi(f.a1, i, -1), gi(f.a2, i, 0));
+    if op != IR[#call] || a2 != 1 || a1 < 0 || a1 >= f.call_args.len { 0 } else {
+        (sym, im) = (gi(f.a0, i, -1), gi(f.imm, i, 0));
+        nm = cfg_ext_name(en, fc, sym);
+        if nm == "s1_rc_dup" || nm == "" && sym >= fc && im == IR_RC_DUP_INLINE { 1 } else if nm
+            == "s1_rc_drop"
+            || nm == "" && sym >= fc && im == IR_RC_DROP_INLINE { 2 } else if nm == "s1_int_dup" {
+            3
+        } else if nm == "s1_int_drop" { 4 } else { 0 }
+    }
+}
+
+local bump_slice_uses(u: [int], arr: [int], s: int, l: int, n: int) -> [int] = loop k {
+    initial .c = u;
+    while k < l;
+    v = gi(arr, s + k, -1);
+    c' = if v >= 0 && v < n then si(c, v, gi(c, v, 0) + 1) else c;
+}.c;
+
+local count_uses(f: IrFunc) -> [int] = loop i {
+    initial .u = fill_ints(f.ops.len, 0);
+    while i < f.ops.len;
+    n = f.ops.len;
+    (op, a0, a1, a2) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+    u1 = if ir_uses_a0(op) && a0 >= 0 && a0 < n then si(u, a0, gi(u, a0, 0) + 1) else u;
+    u2 = if ir_uses_a1(op) && a1 >= 0 && a1 < n then si(u1, a1, gi(u1, a1, 0) + 1) else u1;
+    u3 = if ir_uses_a2(op) && a2 >= 0 && a2 < n then si(u2, a2, gi(u2, a2, 0) + 1) else u2;
+    u4 = if ir_uses_call_args(op) then bump_slice_uses(u3, f.call_args, a1, a2, n) else u3;
+    u' = if op == IR[#jmp] then bump_slice_uses(u4, f.phi_srcs, a1, a2, n) else u4;
+}.u;
+
+/// Returns all loop-exclusive exit blocks of [lp] (empty if any exit has an outside predecessor).
+local loop_excl_exits(f: IrFunc, lp: NatLoop) -> [int] {
+    exits = loop b {
+        initial .ex: [int] = [];
+        while b < f.num_blocks;
+        (s0, s1) = cfg_blk_succs(f, b);
+        if gi(lp.in_loop, b, 0) != 0 {
+            e1 = if s0 >= 0 && gi(lp.in_loop, s0, 0) == 0 && !cfg_slice_has(ex, 0, ex.len, s0) {
+                ex.push(s0)
+            } else { ex };
+            ex' = if s1 >= 0 && gi(lp.in_loop, s1, 0) == 0 && !cfg_slice_has(e1, 0, e1.len, s1) {
+                e1.push(s1)
+            } else { e1 };
+        };
+    }.ex;
+    if exits.len == 0 || cfg_slice_has(exits, 0, exits.len, lp.preheader) { [] } else {
+        ok = loop b {
+            initial .g = true;
+            while b < f.num_blocks && g;
+            (s0, s1) = cfg_blk_succs(f, b);
+            g' = gi(lp.in_loop, b, 0) != 0
+                || !cfg_slice_has(exits, 0, exits.len, s0) && !cfg_slice_has(exits, 0, exits.len, s1);
+        }.g;
+        if ok then exits else []
+    }
+}
+
+/// Returns `true` iff vreg [p] is [x] or a pointer loaded/offset from [x] (e.g. `data_ptr + idx*8`).
+local ptr_from_x(f: IrFunc, p: int, x: int) -> bool {
+    if p == x { true } else if p < 0 || p >= f.ops.len { false } else {
+        (op, a0, a1) = (gi(f.ops, p, -1), gi(f.a0, p, -1), gi(f.a1, p, -1));
+        if op == IR[#load_i64] { a0 == x } else if op == IR[#add] || op == IR[#sub] {
+            a0 == x
+                || a1 == x
+                || a0 >= 0 && gi(f.ops, a0, -1) == IR[#load_i64] && gi(f.a0, a0, -1) == x
+                || a1 >= 0 && gi(f.ops, a1, -1) == IR[#load_i64] && gi(f.a0, a1, -1) == x
+        } else { false }
+    }
+}
+
+/// Classifies an in-loop instruction [i] (`i != di && i != pi`) against borrow-window invariants.
+local check_loop_inst(
+    f: IrFunc,
+    fc: int,
+    en: [Utf8String],
+    vb: [int],
+    lp: NatLoop,
+    dk: int,
+    x: int,
+    i: int,
+) -> int {
+    op = gi(f.ops, i, -1);
+    if gi(f.secret, i, 0) != 0 || op == IR[#wipe] { REJ[#cryptosafe] } else {
+        jk = raw_rc_kind(f, fc, en, i);
+        if jk != 0 {
+            ya = cfg_arg0(f, i);
+            if ya == x { REJ[#unbalanced] } else if jk == 4 && dk == 1 { REJ[#none] } else if jk == 2
+                || jk == 4 {
+                fresh = ya >= 0 && gi(lp.in_loop, gi(vb, ya, -1), 0) != 0 && gi(f.ops, ya, -1) == IR[#call];
+                if fresh then REJ[#none] else REJ[#aliasing]
+            } else { REJ[#none] }
+        } else if op == IR[#store_i64] || op == IR[#store_f64] {
+            if gi(f.a1, i, -1) == x { REJ[#escape] } else if ptr_from_x(f, gi(f.a0, i, -1), x) {
+                REJ[#mutation]
+            } else { REJ[#none] }
+        } else if op >= IR[#rt_store_u8] && op <= IR[#rt_memset] && op != IR[#rt_syscall6] {
+            REJ[#mutation]
+        } else if op == IR[#rt_syscall6]
+            || op == IR[#ret]
+            || op == IR[#ret_word]
+            || op == IR[#call_indirect]
+            || op == IR[#tail_call]
+            || op == IR[#tail_call_indirect] { REJ[#escape] } else if op == IR[#load_i64]
+            && gi(f.imm, i, 0) < -8
+            || op == IR[#select] && (gi(f.a1, i, -1) == x || gi(f.a2, i, -1) == x)
+            || op >= IR[#add] && op <= IR[#shr] && (gi(f.a0, i, -1) == x || gi(f.a1, i, -1) == x)
+            || op == IR[#jmp] && cfg_slice_has(f.phi_srcs, gi(f.a1, i, 0), gi(f.a2, i, 0), x) {
+            REJ[#aliasing]
+        } else if op == IR[#call] || op == IR[#call_word] {
+            nm = cfg_ext_name(en, fc, gi(f.a0, i, -1));
+            uses_x = cfg_slice_has(f.call_args, gi(f.a1, i, 0), gi(f.a2, i, 0), x);
+            if gi(f.a0, i, -1) >= fc && cfg_sym_has(RC_RO_SYMS, nm) { REJ[#none] } else if nm.starts_with(
+                "s1_rc_drop",
+            ) { REJ[#aliasing] } else if uses_x && cfg_sym_has(COW_MUT_SYMS, nm) { REJ[#mutation] } else {
+                REJ[#escape]
+            }
+        } else if ir_is_call(op) { REJ[#escape] } else { REJ[#none] }
+    }
+}
+
+/// Verifies every instruction inside [lp] preserves borrow-window soundness for `(di, pi)` on [x].
+local verify_loop_body(
+    f: IrFunc,
+    fc: int,
+    en: [Utf8String],
+    vb: [int],
+    lp: NatLoop,
+    dk: int,
+    x: int,
+    di: int,
+    pi: int,
+) -> int = loop i {
+    initial .rej = REJ[#none];
+    while i < f.ops.len && rej == REJ[#none];
+    if gi(lp.in_loop, gi(vb, i, -1), 0) != 0 && i != di && i != pi {
+        rej' = check_loop_inst(f, fc, en, vb, lp, dk, x, i);
+    };
+}.rej;
+
+/// Verifies 1:1 per-iteration CFG balance between retain block [ib] and release block [pb] in [lp].
+local verify_pair_cfg_balance(f: IrFunc, lp: NatLoop, exbs: [int], ib: int, pb: int) -> bool {
+    if ib == pb { true } else {
+        (ad, ap, ah) = (cfg_bfs_avoid(f, ib, pb), cfg_bfs_avoid(f, pb, ib), cfg_bfs_avoid(f, lp.header, ib));
+        ex_ok = loop e {
+            initial .ok = true;
+            while e < exbs.len && ok;
+            ok' = gi(ad, gi(exbs, e, -1), 0) == 0;
+        }.ok;
+        ex_ok && gi(ad, ib, 0) == 0 && gi(ap, pb, 0) == 0 && gi(ah, pb, 0) == 0
+    }
+}
+
+local used_in_or_after(f: IrFunc, b: int, x: int, xb: int) -> bool {
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    in_b = loop k {
+        initial .u = false;
+        while k < bl && !u;
+        u' = cfg_inst_uses(f, bs + k, x);
+    }.u;
+    in_b || cfg_live_out(f, b, x, xb)
+}
+
+/// Returns `true` iff [x] is an unowned borrowed parameter never dropped, stored, or escaped in [f].
+local is_borrowed_param(f: IrFunc, fc: int, en: [Utf8String], x: int, di: int, pi: int) -> bool = x >= 0
+    && gi(f.ops, x, -1) == IR[#param]
+    && loop i {
+        initial .ok = true;
+        while i < f.ops.len && ok;
+        if i != di && i != pi {
+            (op, jk) = (gi(f.ops, i, -1), raw_rc_kind(f, fc, en, i));
+            is_c = op == IR[#call]
+                || op == IR[#call_word]
+                || op == IR[#tail_call]
+                || op == IR[#call_indirect];
+            bad_drop = (jk == 2 || jk == 4) && cfg_arg0(f, i) == x;
+            bad_st = (op == IR[#store_i64] || op == IR[#store_f64])
+                && (gi(f.a0, i, -1) == x || gi(f.a1, i, -1) == x);
+            bad_ret = op == IR[#ret] && gi(f.a0, i, -1) == x
+                || op == IR[#ret_word] && (gi(f.a0, i, -1) == x || gi(f.a1, i, -1) == x);
+            bad_call = is_c
+                && cfg_slice_has(f.call_args, gi(f.a1, i, 0), gi(f.a2, i, 0), x)
+                && jk != 1
+                && jk != 3
+                && !(gi(f.a0, i, -1) >= fc && cfg_sym_has(RC_RO_SYMS, cfg_ext_name(en, fc, gi(f.a0, i, -1))));
+            ok' = !(bad_drop || bad_st || bad_ret || bad_call);
+        };
+    }.ok;
+
+local is_externally_live(
+    f: IrFunc,
+    fc: int,
+    en: [Utf8String],
+    xb: int,
+    exbs: [int],
+    x: int,
+    di: int,
+    pi: int,
+) -> bool = is_borrowed_param(f, fc, en, x, di, pi)
+    || exbs.len > 0
+        && loop e {
+            initial .ok = true;
+            while e < exbs.len && ok;
+            ok' = used_in_or_after(f, gi(exbs, e, -1), x, xb);
+        }.ok;
+
+local find_matching_release(
+    f: IrFunc,
+    fc: int,
+    en: [Utf8String],
+    dom: DomTree,
+    vb: [int],
+    us: [int],
+    lp: NatLoop,
+    di: int,
+    kd: int,
+    x: int,
+) -> int {
+    (ib, want) = (gi(vb, di, -1), if kd == 1 then 2 else 4);
+    loop j {
+        initial .p = -1;
+        while j < f.ops.len && p < 0;
+        jb = gi(vb, j, -1);
+        if j != di
+            && gi(lp.in_loop, jb, 0) != 0
+            && gi(us, j, 1) == 0
+            && raw_rc_kind(f, fc, en, j) == want
+            && cfg_arg0(f, j) == x
+            && (ib == jb && j > di || ib != jb && ir_dom_dominates(dom, ib, jb)) {
+            p' = j;
+        };
+    }.p
+}
+
+/// Scans [lp] for one hoistable/elidable balanced RC pair; returns `(di, pi, rej_code)`.
+local scan_loop_candidate(
+    f: IrFunc,
+    fc: int,
+    en: [Utf8String],
+    dom: DomTree,
+    vb: [int],
+    us: [int],
+    lp: NatLoop,
+    exbs: [int],
+) -> (int, int, int) {
+    res = loop i {
+        initial .fd = -1;
+        initial .fp = -1;
+        initial .rej = REJ[#none];
+        while i < f.ops.len && fd < 0;
+        ib = gi(vb, i, -1);
+        kd = if gi(lp.in_loop, ib, 0) != 0 && gi(us, i, 1) == 0 then raw_rc_kind(f, fc, en, i) else 0;
+        if kd == 1 || kd == 3 {
+            x = cfg_arg0(f, i);
+            xb = if x >= 0 then gi(vb, x, -1) else -1;
+            inv = x >= 0 && xb >= 0 && gi(lp.in_loop, xb, 0) == 0 && ir_dom_dominates(dom, xb, lp.preheader);
+            if inv {
+                if gi(f.secret, i, 0) != 0 || gi(f.secret, x, 0) != 0 {
+                    rej' = if rej == REJ[#none] then REJ[#cryptosafe] else rej;
+                } else {
+                    pj = find_matching_release(f, fc, en, dom, vb, us, lp, i, kd, x);
+                    if pj < 0 {
+                        rej' = if rej == REJ[#none] then REJ[#unbalanced] else rej;
+                    } else if gi(f.secret, pj, 0) != 0 {
+                        rej' = if rej == REJ[#none] then REJ[#cryptosafe] else rej;
+                    } else if !verify_pair_cfg_balance(f, lp, exbs, ib, gi(vb, pj, -1)) {
+                        rej' = if rej == REJ[#none] then REJ[#unbalanced] else rej;
+                    } else {
+                        brej = verify_loop_body(f, fc, en, vb, lp, kd, x, i, pj);
+                        if brej == REJ[#none] {
+                            (fd', fp') = (i, pj);
+                        } else {
+                            rej' = if rej == REJ[#none] then brej else rej;
+                        };
+                    };
+                };
+            };
+        };
+    };
+    (res.fd, res.fp, res.rej)
+}
+
+/// Applies one hoist or elision edit for balanced pair `(di, pi)` in [lp], validating the result.
+local apply_pair_edit(
+    f: IrFunc,
+    fc: int,
+    en: [Utf8String],
+    vb: [int],
+    lp: NatLoop,
+    exbs: [int],
+    di: int,
+    pi: int,
+    allow_elide: bool,
+) -> (IrFunc, int, int) {
+    x = cfg_arg0(f, di);
+    elide = allow_elide && is_externally_live(f, fc, en, gi(vb, x, -1), exbs, x, di, pi);
+    del = si(si(fill_ints(f.ops.len, 0), di, 1), pi, 1);
+    ed = if elide { RcEdits(del:, pb: [], ps: [], pa: [], pi: [], xb: [], xs: 0, xa: 0, xi: 0) } else {
+        RcEdits(
+            del:,
+            pb: [lp.preheader],
+            ps: [gi(f.a0, di, 0)],
+            pa: [x],
+            pi: [gi(f.imm, di, 0)],
+            xb: exbs,
+            xs: gi(f.a0, pi, 0),
+            xa: x,
+            xi: gi(f.imm, pi, 0),
+        )
+    };
+    cand = rc_cfg_rebuild_edits(f, ed);
+    if ir_validate(cand) is [int] { (cand, if elide then 0 else 1, if elide then 1 else 0) } else {
+        (f, 0, 0)
+    }
+}
+
+local hoist_one_step(
+    f: IrFunc,
+    fc: int,
+    en: [Utf8String],
+    st0: RcLoopHoistStats,
+    count_loops: bool,
+    allow_elide: bool,
+) -> (IrFunc, RcLoopHoistStats, bool) {
+    (dom_r, _, _) = snap_build_dom_fast(f);
+    match dom_r {
+        #invalidIr -> (f, st0, false),
+        dom -> {
+            (loops, vb, us) = (find_natural_loops(f, dom), ir_build_block_map(f), count_uses(f));
+            st1 = if count_loops then st0 with { loops_scanned = st0.loops_scanned + loops.len } else st0;
+            r = loop k {
+                initial .cur = f;
+                initial .st = st1;
+                initial .ch = false;
+                while k < loops.len && !ch;
+                lp = loops[k];
+                exbs = loop_excl_exits(cur, lp);
+                if exbs.len == 0 {
+                    st' = if count_loops then bump_rej(st, REJ[#exit_cfg]) else st;
+                } else {
+                    (di, pi, rej) = scan_loop_candidate(cur, fc, en, dom, vb, us, lp, exbs);
+                    if di >= 0 && pi >= 0 {
+                        (nf, nh, ne) = apply_pair_edit(cur, fc, en, vb, lp, exbs, di, pi, allow_elide);
+                        if nh > 0 || ne > 0 {
+                            (cur', st', ch') = (
+                                nf,
+                                st with {
+                                    pairs_hoisted = st.pairs_hoisted + nh,
+                                    pairs_elided = st.pairs_elided + ne,
+                                },
+                                true,
+                            );
+                        };
+                    } else if count_loops && rej != REJ[#none] {
+                        st' = bump_rej(st, rej);
+                    };
+                };
+            };
+            (r.cur, r.st, r.ch)
+        },
+    }
+}
+
+/// Runs bounded loop-invariant borrow-window RC hoisting on [f] with explicit elision toggle [allow_elide].
+optimize_rc_loop_hoist_mode(f: IrFunc, fn_cnt: int, exts: [Utf8String], allow_elide: bool) -> (
+    IrFunc,
+    RcLoopHoistStats,
+) {
+    z = rc_loop_hoist_stats_zero();
+    if f.cryptosafe { (f, z with { fns_skipped_cryptosafe = 1 }) } else if !(ir_validate(f) is [int]) {
+        (f, z)
+    } else {
+        r = loop rd {
+            initial .cur = f;
+            initial .st = z;
+            initial .ch = true;
+            while rd < 16 && ch;
+            (nf, nst, nch) = hoist_one_step(cur, fn_cnt, exts, st, rd == 0, allow_elide);
+            (cur', st', ch') = (nf, nst, nch);
+        };
+        (r.cur, r.st)
+    }
+}
+
+/// Runs Low-ZIR Perceus loop-invariant borrow-window RC hoisting (with external-liveness elision) on [f].
+optimize_rc_loop_hoist_fn(f: IrFunc, fn_cnt: int, exts: [Utf8String]) -> (
+    IrFunc,
+    RcLoopHoistStats,
+) = optimize_rc_loop_hoist_mode(f, fn_cnt, exts, true);
+
+/// Runs [optimize_rc_loop_hoist_fn] across every function in workspace [fns].
+optimize_rc_loop_hoist_workspace(fns: [IrFunc], exts: [Utf8String]) -> ([IrFunc], RcLoopHoistStats) {
+    r = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = rc_loop_hoist_stats_zero();
+        while i < fns.len;
+        (nf, st) = optimize_rc_loop_hoist_fn(fns[i], fns.len, exts);
+        (out', tot') = (out.push(nf), rc_loop_hoist_stats_add(tot, st));
+    };
+    (r.out, r.tot)
+}

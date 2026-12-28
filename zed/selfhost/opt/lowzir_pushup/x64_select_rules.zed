@@ -1,0 +1,443 @@
+//! Pure-Zed (`PortCaps = []`) x86-64 direct instruction-selection lowering helpers for top pushed-up Low-ZIR
+//! primitives (`docs/v091_audits/w226_01_cpu_wasm_low_zir_pushup_audit.md`):
+//! 1. Perceus RC fast-path (`rc_is_unique`, `rc_retain`, `rc_release`) — Audit P1.
+//! 2. `@dense` bitfield word-count, extract, and guard-word-safe insert — Audit P3.
+//! 3. Hardware bit-ops (`popcnt`, `clz`, `ctz`, `blsr`, `andn`, `rorx`, `rotl`/`rotr`) — Audit P9.
+//! 4. Alias-aware branchless `cmov`/`select` (zero `setcc+movzx` bloat) — Audit P10.
+//! 5. Scaled-index address-mode folding `[base + idx*scale + disp]` (`load`/`store`/`lea`) — Audit P4.
+
+PortCaps = [];
+
+import x64_full.bytes_util.{EXT_OP, fits_i32};
+import x64_full.encode.{encode_inst_into};
+import x64_full.encode_simd.{reg_ok};
+import x64_full.inst.{CC, OP, REG, X64Inst, inst_mem, inst_ri, inst_rr, mk_inst};
+import x64_full.isa_tiers.{FEAT, isa_has_features};
+import x64_full.x64_v11_inline_rc_farr_helpers.{S1_ABI};
+
+/// Fail-closed selection error atoms for x86-64 direct Low-ZIR lowering.
+type SelErr = #badReg
+    | #regAlias
+    | #badScale
+    | #rspIndex
+    | #badDisp
+    | #badWidth
+    | #badLen
+    | #badIdx
+    | #badCc
+    | #badImm
+    | #missingFeat
+    | #cryptosafeForbidden
+    | #encodeErr;
+
+/// Memory/addressing operation kind for `[base + idx*scale + disp]` folding.
+type AddrOpKind = #load64 | #store64 | #lea64;
+
+/// Pushed-up 64-bit hardware bit-manipulation primitive kind.
+type BitOpKind = #popcnt | #clz | #ctz | #blsr | #andn | #rorx | #rotlImm | #rotrImm;
+
+/// Ownership & side-channel flags carried by Low-ZIR Perceus RC primitives (Audit P1).
+struct RcSelFlags {
+    nonnull: bool,
+    known_unique: bool,
+    known_shared: bool,
+    immortal_possible: bool,
+    cryptosafe: bool,
+}
+
+/// Encoded x86-64 instruction-selection output (`insts`, canonical bytes, and cold branch offsets).
+struct X64SelEmit { insts: [X64Inst], bytes: [int], cold_jcc_offs: [int] }
+
+/// Default dynamic Perceus RC flags (nullable, unknown uniqueness, immortal-possible, non-cryptosafe).
+x64_rc_flags_dynamic() -> RcSelFlags = RcSelFlags(
+    nonnull: false,
+    known_unique: false,
+    known_shared: false,
+    immortal_possible: true,
+    cryptosafe: false,
+);
+
+/// Encodes all [insts] with canonical `x64_full/encode` and returns fail-closed [X64SelEmit].
+x64_sel_encode_all(insts: [X64Inst], cold_jcc_offs: [int]) -> X64SelEmit | SelErr {
+    r = loop k {
+        initial .buf: [int] = [];
+        initial .ok = true;
+        while ok && k < insts.len;
+        match encode_inst_into(buf, insts[k]) {
+            #invalidInst -> {
+                ok' = false;
+            },
+            b1 -> {
+                buf' = b1;
+            },
+        };
+    };
+    if !r.ok { #encodeErr } else { X64SelEmit(insts:, bytes: r.buf, cold_jcc_offs:) }
+}
+
+local enc_seq_len(xs: [X64Inst]) -> int | SelErr = match x64_sel_encode_all(xs, []) {
+    (e is SelErr) -> e,
+    em -> em.bytes.len,
+};
+
+local prepend_null_guard(ptr: int, body: [X64Inst], cold_idx: int) -> X64SelEmit | SelErr = match enc_seq_len(
+    body,
+) {
+    (e is SelErr) -> e,
+    skip_len -> {
+        pre = [inst_rr(OP[#test_rr], ptr, ptr), mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], skip_len, 0)];
+        all = loop k {
+            initial .out = pre;
+            while k < body.len;
+            out*.push(body[k]);
+        }.out;
+        if cold_idx < 0 { x64_sel_encode_all(all, []) } else {
+            match enc_seq_len(all.slice(0, cold_idx + 2)) {
+                (e2 is SelErr) -> e2,
+                coff -> x64_sel_encode_all(all, [coff]),
+            }
+        }
+    },
+};
+
+local scale_shift(s: int) -> int = if s == 1 { 0 } else if s == 2 { 1 } else if s == 4 { 2 } else if s == 8 {
+    3
+} else { -1 };
+
+local is_pow2_w(w: int) -> bool = w >= 1 && w <= 64 && bitAnd(w, w - 1) == 0;
+
+// -----------------------------------------------------------------------------
+// 1. Perceus RC Fast-Path Selection (Audit P1)
+// -----------------------------------------------------------------------------
+
+/// Direct x86-64 selection for `rc_is_unique(ptr) -> i1` (`mov scr, [ptr-16]; cmp scr, 1; sete; movzx`).
+x64_sel_rc_is_unique(dst: int, ptr: int, scratch: int) -> X64SelEmit | SelErr {
+    if !reg_ok(dst) || !reg_ok(ptr) || !reg_ok(scratch) { #badReg } else if dst == ptr
+        || scratch == ptr
+        || scratch == dst { #regAlias } else {
+        ins = [
+            inst_mem(OP[#load_mem], scratch, ptr, S1_ABI[#rc_off]),
+            inst_ri(OP[#cmp_ri], scratch, S1_ABI[#rc_unique]),
+            mk_inst(OP[#setcc], dst, 0, 0, 0, CC[#e], 0, 0),
+            inst_rr(OP[#movzx_r64_r8], dst, dst),
+        ];
+        x64_sel_encode_all(ins, [])
+    }
+}
+
+/// Direct x86-64 selection for `rc_retain(ptr, flags)` with branchless non-null/mortal fast path.
+x64_sel_rc_retain(ptr: int, scratch: int, flags: RcSelFlags) -> X64SelEmit | SelErr {
+    if !reg_ok(ptr) || !reg_ok(scratch) { #badReg } else if ptr == scratch {
+        #regAlias
+    } else if flags.cryptosafe && (!flags.nonnull || flags.immortal_possible) { #cryptosafeForbidden } else {
+        ld = inst_mem(OP[#load_mem], scratch, ptr, S1_ABI[#rc_off]);
+        inc = inst_ri(OP[#add_ri], scratch, 1);
+        st = inst_mem(OP[#store_mem], ptr, scratch, S1_ABI[#rc_off]);
+        if flags.nonnull && !flags.immortal_possible { x64_sel_encode_all([ld, inc, st], []) } else {
+            match enc_seq_len([inc, st]) {
+                (e is SelErr) -> e,
+                inc_st_len -> {
+                    body = if flags.immortal_possible {
+                        [
+                            ld,
+                            inst_ri(OP[#cmp_ri], scratch, S1_ABI[#rc_immortal]),
+                            mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], inc_st_len, 0),
+                            inc,
+                            st,
+                        ]
+                    } else { [ld, inc, st] };
+                    if flags.nonnull { x64_sel_encode_all(body, []) } else {
+                        prepend_null_guard(ptr, body, -1)
+                    }
+                },
+            }
+        }
+    }
+}
+
+/// Direct x86-64 selection for `rc_release(ptr, flags, cold_disp)` with known-shared/unique fast paths.
+x64_sel_rc_release(ptr: int, scratch: int, flags: RcSelFlags, cold_disp: int) -> X64SelEmit | SelErr {
+    if !reg_ok(ptr) || !reg_ok(scratch) { #badReg } else if ptr == scratch { #regAlias } else if !fits_i32(
+        cold_disp,
+    ) { #badDisp } else if flags.known_unique && flags.known_shared { #badImm } else if flags.cryptosafe
+        && !(flags.known_shared && flags.nonnull && !flags.immortal_possible) {
+        #cryptosafeForbidden
+    } else if flags.known_shared && flags.nonnull && !flags.immortal_possible {
+        ins = [
+            inst_mem(OP[#load_mem], scratch, ptr, S1_ABI[#rc_off]),
+            inst_ri(OP[#sub_ri], scratch, 1),
+            inst_mem(OP[#store_mem], ptr, scratch, S1_ABI[#rc_off]),
+        ];
+        x64_sel_encode_all(ins, [])
+    } else if flags.known_unique {
+        call_i = [mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, cold_disp, 0)];
+        if flags.nonnull { x64_sel_encode_all(call_i, [0]) } else { prepend_null_guard(ptr, call_i, 0) }
+    } else {
+        ld = inst_mem(OP[#load_mem], scratch, ptr, S1_ABI[#rc_off]);
+        cmp1 = inst_ri(OP[#cmp_ri], scratch, S1_ABI[#rc_unique]);
+        j_cold = mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], cold_disp, 0);
+        dec = inst_ri(OP[#sub_ri], scratch, 1);
+        st = inst_mem(OP[#store_mem], ptr, scratch, S1_ABI[#rc_off]);
+        match enc_seq_len([cmp1, j_cold, dec, st]) {
+            (e is SelErr) -> e,
+            tail_len -> {
+                core = if flags.immortal_possible {
+                    [
+                        ld,
+                        inst_ri(OP[#cmp_ri], scratch, S1_ABI[#rc_immortal]),
+                        mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], tail_len, 0),
+                        cmp1,
+                        j_cold,
+                        dec,
+                        st,
+                    ]
+                } else { [ld, cmp1, j_cold, dec, st] };
+                cidx = if flags.immortal_possible { 4 } else { 2 };
+                if flags.nonnull {
+                    match enc_seq_len(core.slice(0, cidx)) {
+                        (e2 is SelErr) -> e2,
+                        coff -> x64_sel_encode_all(core, [coff]),
+                    }
+                } else { prepend_null_guard(ptr, core, cidx) }
+            },
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 2. @dense Bitfield Word-Count, Extract & Guard-Word-Safe Insert (Audit P3)
+// -----------------------------------------------------------------------------
+
+/// Computes `(data_words, alloc_words)` per Chapter 5.9b (`+1` guard word iff `len > 0` and non-pow2 `W`).
+x64_sel_dense_word_count(len: int, width: int) -> (int, int) | SelErr = if width < 1 || width > 64 {
+    #badWidth
+} else if len < 0 { #badLen } else if len == 0 { (0, 0) } else {
+    dw = shr(len * width + 63, 6);
+    gw = if is_pow2_w(width) { 0 } else { 1 };
+    (dw, dw + gw)
+};
+
+/// Direct x86-64 selection for constant-index `@dense` extract (single-word & 2-word straddle, BMI2 `bzhi`).
+x64_sel_dense_extract_const(
+    dst: int,
+    base: int,
+    idx: int,
+    width: int,
+    is_signed: bool,
+    feat_mask: int,
+    scratch: int,
+) -> X64SelEmit | SelErr {
+    if width < 1 || width > 64 { #badWidth } else if idx < 0 { #badIdx } else if !reg_ok(dst)
+        || !reg_ok(base)
+        || !reg_ok(scratch) { #badReg } else if dst == base || scratch == base || scratch == dst {
+        #regAlias
+    } else {
+        bp = idx * width;
+        widx = shr(bp, 6);
+        boff = bitAnd(bp, 63);
+        disp0 = shl(widx, 3);
+        straddles = boff + width > 64;
+        if !fits_i32(disp0) || straddles && !fits_i32(disp0 + 8) { #badDisp } else {
+            s0: [X64Inst] = [inst_mem(OP[#load_mem], dst, base, disp0)];
+            s1 = if boff > 0 { s0.push(inst_ri(OP[#shr_ri], dst, boff)) } else { s0 };
+            s2 = if straddles {
+                s1
+                    .push(inst_mem(OP[#load_mem], scratch, base, disp0 + 8))
+                    .push(inst_ri(OP[#shl_ri], scratch, 64 - boff))
+                    .push(inst_rr(OP[#or_rr], dst, scratch))
+            } else { s1 };
+            s3 = if width == 64 { s2 } else if is_signed {
+                s2.push(inst_ri(OP[#shl_ri], dst, 64 - width)).push(inst_ri(OP[#sar_ri], dst, 64 - width))
+            } else if isa_has_features(feat_mask, FEAT[#bmi2]) {
+                s2
+                    .push(inst_ri(OP[#mov_ri32], scratch, width))
+                    .push(mk_inst(EXT_OP[#bmi_bzhi], dst, dst, scratch, 0, 0, 0, 0))
+            } else if width <= 31 { s2.push(inst_ri(OP[#and_ri], dst, shl(1, width) - 1)) } else {
+                s2.push(inst_ri(OP[#shl_ri], dst, 64 - width)).push(inst_ri(OP[#shr_ri], dst, 64 - width))
+            };
+            x64_sel_encode_all(s3, [])
+        }
+    }
+}
+
+local emit_dense_rmw_word(
+    ins: [X64Inst],
+    base: int,
+    disp: int,
+    val: int,
+    lo_bits: int,
+    bit_off: int,
+    t0: int,
+    t1: int,
+) -> [X64Inst] {
+    if lo_bits == 64 && bit_off == 0 { ins.push(inst_mem(OP[#store_mem], base, val, disp)) } else {
+        s0 = ins.push(inst_mem(OP[#load_mem], t0, base, disp));
+        hi_bits = 64 - (bit_off + lo_bits);
+        s1 = if bit_off == 0 {
+            s0.push(inst_ri(OP[#shr_ri], t0, lo_bits)).push(inst_ri(OP[#shl_ri], t0, lo_bits))
+        } else if hi_bits == 0 {
+            s0.push(inst_ri(OP[#shl_ri], t0, lo_bits)).push(inst_ri(OP[#shr_ri], t0, lo_bits))
+        } else {
+            // Clear interior bitfield `[bit_off, bit_off + lo_bits)` via inverted mask in `t1`.
+            mask = shl(shl(1, lo_bits) - 1, bit_off);
+            s0.push(inst_ri(OP[#movabs], t1, bitXor(mask, -1))).push(inst_rr(OP[#and_rr], t0, t1))
+        };
+        s2 = s1
+            .push(inst_rr(OP[#mov_rr], t1, val))
+            .push(inst_ri(OP[#shl_ri], t1, 64 - lo_bits))
+            .push(inst_ri(OP[#shr_ri], t1, 64 - lo_bits));
+        s3 = if bit_off > 0 { s2.push(inst_ri(OP[#shl_ri], t1, bit_off)) } else { s2 };
+        s3.push(inst_rr(OP[#or_rr], t0, t1)).push(inst_mem(OP[#store_mem], base, t0, disp))
+    }
+}
+
+/// Direct x86-64 selection for constant-index `@dense` insert (touches only data words, never guard word).
+x64_sel_dense_insert_const(base: int, val: int, idx: int, width: int, t0: int, t1: int) -> X64SelEmit
+    | SelErr {
+    if width < 1 || width > 64 { #badWidth } else if idx < 0 { #badIdx } else if !reg_ok(base)
+        || !reg_ok(val)
+        || !reg_ok(t0)
+        || !reg_ok(t1) { #badReg } else if base == val
+        || base == t0
+        || base == t1
+        || val == t0
+        || val == t1
+        || t0 == t1 { #regAlias } else {
+        bp = idx * width;
+        widx = shr(bp, 6);
+        boff = bitAnd(bp, 63);
+        disp0 = shl(widx, 3);
+        straddles = boff + width > 64;
+        if !fits_i32(disp0) || straddles && !fits_i32(disp0 + 8) { #badDisp } else if !straddles {
+            x64_sel_encode_all(emit_dense_rmw_word([], base, disp0, val, width, boff, t0, t1), [])
+        } else {
+            lo_bits = 64 - boff;
+            hi_bits = width - lo_bits;
+            s0 = emit_dense_rmw_word([], base, disp0, val, lo_bits, boff, t0, t1);
+            s1 = s0
+                .push(inst_mem(OP[#load_mem], t0, base, disp0 + 8))
+                .push(inst_ri(OP[#shr_ri], t0, hi_bits))
+                .push(inst_ri(OP[#shl_ri], t0, hi_bits))
+                .push(inst_rr(OP[#mov_rr], t1, val))
+                .push(inst_ri(OP[#shr_ri], t1, lo_bits))
+                .push(inst_ri(OP[#shl_ri], t1, 64 - hi_bits))
+                .push(inst_ri(OP[#shr_ri], t1, 64 - hi_bits))
+                .push(inst_rr(OP[#or_rr], t0, t1))
+                .push(inst_mem(OP[#store_mem], base, t0, disp0 + 8));
+            x64_sel_encode_all(s1, [])
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 3. Hardware Bit-Ops Selection (Audit P9, ISA-Gated & Constant-Time)
+// -----------------------------------------------------------------------------
+
+local sel_rotate_imm(dst: int, src: int, k: int, is_left: bool, scratch: int, feat_mask: int) -> X64SelEmit
+    | SelErr {
+    if k < 0 || k > 63 { #badImm } else if k == 0 {
+        x64_sel_encode_all(if dst == src { [] } else { [inst_rr(OP[#mov_rr], dst, src)] }, [])
+    } else if isa_has_features(feat_mask, FEAT[#bmi2]) {
+        rk = if is_left { 64 - k } else { k };
+        x64_sel_encode_all([mk_inst(EXT_OP[#bmi_rorx], dst, src, 0, 0, 0, 0, rk)], [])
+    } else if !reg_ok(scratch) { #badReg } else if scratch == dst || scratch == src { #regAlias } else {
+        (op_a, op_b) = if is_left { (OP[#shl_ri], OP[#shr_ri]) } else { (OP[#shr_ri], OP[#shl_ri]) };
+        s0: [X64Inst] = [inst_rr(OP[#mov_rr], scratch, src)];
+        s1 = if dst == src { s0 } else { s0.push(inst_rr(OP[#mov_rr], dst, src)) };
+        ins = s1
+            .push(inst_ri(op_a, dst, k))
+            .push(inst_ri(op_b, scratch, 64 - k))
+            .push(inst_rr(OP[#or_rr], dst, scratch));
+        x64_sel_encode_all(ins, [])
+    }
+}
+
+/// Direct ISA-gated x86-64 selection for pushed-up 64-bit bit-manipulation ops (all `@cryptosafe`-clean).
+x64_sel_bitop(kind: BitOpKind, dst: int, src: int, aux: int, scratch: int, feat_mask: int) -> X64SelEmit
+    | SelErr {
+    if !reg_ok(dst) || !reg_ok(src) { #badReg } else {
+        match kind {
+            #popcnt -> if !isa_has_features(feat_mask, FEAT[#popcnt]) { #missingFeat } else {
+                x64_sel_encode_all([inst_rr(OP[#popcnt], dst, src)], [])
+            },
+            #clz -> if !isa_has_features(feat_mask, FEAT[#lzcnt]) { #missingFeat } else {
+                x64_sel_encode_all([inst_rr(OP[#lzcnt], dst, src)], [])
+            },
+            #ctz -> if !isa_has_features(feat_mask, FEAT[#bmi1]) { #missingFeat } else {
+                x64_sel_encode_all([inst_rr(OP[#tzcnt], dst, src)], [])
+            },
+            #blsr -> if !isa_has_features(feat_mask, FEAT[#bmi1]) { #missingFeat } else {
+                x64_sel_encode_all([mk_inst(EXT_OP[#bmi_blsr], dst, src, 0, 0, 0, 0, 0)], [])
+            },
+            #andn -> if !isa_has_features(feat_mask, FEAT[#bmi1]) { #missingFeat } else if !reg_ok(aux) {
+                #badReg
+            } else { x64_sel_encode_all([mk_inst(EXT_OP[#bmi_andn], dst, src, aux, 0, 0, 0, 0)], []) },
+            #rorx -> if !isa_has_features(feat_mask, FEAT[#bmi2]) { #missingFeat } else if aux < 0
+                || aux > 63 { #badImm } else {
+                x64_sel_encode_all([mk_inst(EXT_OP[#bmi_rorx], dst, src, 0, 0, 0, 0, aux)], [])
+            },
+            #rotlImm -> sel_rotate_imm(dst, src, aux, true, scratch, feat_mask),
+            #rotrImm -> sel_rotate_imm(dst, src, aux, false, scratch, feat_mask),
+        }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 4. Branchless CMOV / Select Lowering (Audit P10, Zero setcc+movzx Bloat)
+// -----------------------------------------------------------------------------
+
+local select_tail(cmp_inst: X64Inst, dst: int, cc: int, tval: int, fval: int) -> X64SelEmit | SelErr = if tval
+    == fval {
+    x64_sel_encode_all(if dst == tval { [] } else { [inst_rr(OP[#mov_rr], dst, tval)] }, [])
+} else if dst == fval {
+    x64_sel_encode_all([cmp_inst, mk_inst(OP[#cmovcc], dst, tval, 0, 0, cc, 0, 0)], [])
+} else if dst == tval {
+    inv_cc = bitXor(cc, 1);
+    x64_sel_encode_all([cmp_inst, mk_inst(OP[#cmovcc], dst, fval, 0, 0, inv_cc, 0, 0)], [])
+} else {
+    ins = [cmp_inst, inst_rr(OP[#mov_rr], dst, fval), mk_inst(OP[#cmovcc], dst, tval, 0, 0, cc, 0, 0)];
+    x64_sel_encode_all(ins, [])
+};
+
+/// Direct branchless `cmp lhs, rhs; cmov<cc>` selection for `select(lhs <cc> rhs, tval, fval)`.
+x64_sel_select_cmp(dst: int, lhs: int, rhs: int, cc: int, tval: int, fval: int) -> X64SelEmit
+    | SelErr = if !reg_ok(dst) || !reg_ok(lhs) || !reg_ok(rhs) || !reg_ok(tval) || !reg_ok(fval) {
+    #badReg
+} else if cc < 0 || cc > 15 { #badCc } else {
+    select_tail(inst_rr(OP[#cmp_rr], lhs, rhs), dst, cc, tval, fval)
+};
+
+/// Direct branchless `test cond, cond; cmovne` selection for `select(cond != 0, tval, fval)`.
+x64_sel_select_bool(dst: int, cond: int, tval: int, fval: int) -> X64SelEmit | SelErr = if !reg_ok(dst)
+    || !reg_ok(cond)
+    || !reg_ok(tval)
+    || !reg_ok(fval) { #badReg } else {
+    select_tail(inst_rr(OP[#test_rr], cond, cond), dst, CC[#ne], tval, fval)
+};
+
+// -----------------------------------------------------------------------------
+// 5. Scaled-Index Address-Mode Folding `[base + idx*scale + disp]` (Audit P4)
+// -----------------------------------------------------------------------------
+
+/// Direct x86-64 selection for `[base + idx*scale + disp]` (`idx == -1` folds to `[base + disp]`).
+x64_sel_addr_mode(kind: AddrOpKind, reg: int, base: int, idx: int, scale_bytes: int, disp: int) -> X64SelEmit
+    | SelErr {
+    if !reg_ok(reg) || !reg_ok(base) { #badReg } else if !fits_i32(disp) { #badDisp } else if idx == -1 {
+        ins = match kind {
+            #load64 -> [inst_mem(OP[#load_mem], reg, base, disp)],
+            #store64 -> [inst_mem(OP[#store_mem], base, reg, disp)],
+            #lea64 -> [inst_mem(OP[#lea_mem], reg, base, disp)],
+        };
+        x64_sel_encode_all(ins, [])
+    } else if !reg_ok(idx) { #badReg } else if idx == REG[#rsp] { #rspIndex } else {
+        sh = scale_shift(scale_bytes);
+        if sh < 0 { #badScale } else {
+            ins = match kind {
+                #load64 -> [mk_inst(OP[#load_sib], reg, base, idx, sh, 0, disp, 0)],
+                #store64 -> [mk_inst(EXT_OP[#store_sib], base, reg, idx, sh, 0, disp, 0)],
+                #lea64 -> [mk_inst(EXT_OP[#lea_sib], reg, base, idx, sh, 0, disp, 0)],
+            };
+            x64_sel_encode_all(ins, [])
+        }
+    }
+}

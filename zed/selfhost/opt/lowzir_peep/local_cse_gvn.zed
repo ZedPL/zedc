@@ -1,0 +1,396 @@
+//! Low-ZIR local & dominator-scoped CSE / Value-Numbering peephole pass (`PortCaps = []`).
+//!
+//! Grounded in `docs/v091_audits/w226_03_benchmark_low_zir_peephole_audit.md`:
+//! - Eliminates redundant 64-bit constants (`IR_CONST_I64`, `IR_CONST_F64` keyed by exact 64-bit IEEE-754 bit
+//!   pattern so `+0.0` and `-0.0` are never merged), `.rodata`/symbol addresses (`IR_RODATA_ADDR`,
+//!   `IR_RODATA_F64`, `IR_RODATA_LUT_LOAD`, `IR_SYM_ADDR_ABS64`, `IR_SYM_ADDR_PC32`), and pure
+//!   address/offset/ALU/FP recomputations across dominator-tree scopes (`GvnIntTable`).
+//! - Canonicalizes commutative pure ops and folds unchecked integer/select/bitcast identities.
+//! - Performs aliasing-aware same-block redundant load elimination (RLE) and full-width store-to-load
+//!   forwarding via canonical `(base, disp)` address decomposition; strictly invalidates on any may-alias
+//!   store, overlapping offset, sub-word store, call, atomic, memset/memcpy, or block entry.
+//! - Fail-closed: skips `@cryptosafe` functions verbatim, never touches `#secret`-tainted or `IR_INT_CHECKED`
+//!   (`imm != 0`) ops, and validates input and output with `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import ir_dom.{DomTree, ir_build_dom_tree};
+import ir_validate.{ir_validate};
+import opt.lowzir_peep.local_cse_gvn_helpers.{
+    MemTable,
+    canon_mem_addr,
+    is_any_c64,
+    is_c64,
+    is_mem_barrier,
+    is_mem_load,
+    is_mem_store,
+    mem_op_has_disp,
+    mem_op_width,
+    mem_tbl_clobber,
+    mem_tbl_empty,
+    mem_tbl_lookup,
+    mem_tbl_push,
+    rebuild_ir,
+    resolve_alias,
+};
+import stage1_driver.ir_opt_gvn_intkey.{
+    GvnIntTable,
+    gvn_key_hash,
+    gvn_tbl_insert_h,
+    gvn_tbl_lookup,
+    gvn_tbl_lookup_h,
+    gvn_tbl_new,
+    gvn_tbl_new_buckets,
+    gvn_tbl_unwind,
+};
+
+local NONE = -1;
+
+/// Summary counters returned by [optimize_local_cse_gvn_fn] and [optimize_local_cse_gvn_workspace].
+struct LocalCseGvnStats {
+    pure_cse_elided: int,
+    consts_elided: int,
+    loads_elided: int,
+    store_fwd_elided: int,
+    identities_elided: int,
+    comm_canonicalized: int,
+    fns_optimized: int,
+    fns_skipped_cryptosafe: int,
+    fns_failed_closed: int,
+}
+
+/// Returns a zeroed [LocalCseGvnStats] record.
+local_cse_gvn_stats_zero() -> LocalCseGvnStats = LocalCseGvnStats(
+    pure_cse_elided: 0,
+    consts_elided: 0,
+    loads_elided: 0,
+    store_fwd_elided: 0,
+    identities_elided: 0,
+    comm_canonicalized: 0,
+    fns_optimized: 0,
+    fns_skipped_cryptosafe: 0,
+    fns_failed_closed: 0,
+);
+
+/// Returns total instructions eliminated across all categories in [st].
+local_cse_gvn_total_elided(st: LocalCseGvnStats) -> int = st.pure_cse_elided
+    + st.consts_elided
+    + st.loads_elided
+    + st.store_fwd_elided
+    + st.identities_elided;
+
+local add_stats(a: LocalCseGvnStats, b: LocalCseGvnStats) -> LocalCseGvnStats = LocalCseGvnStats(
+    pure_cse_elided: a.pure_cse_elided + b.pure_cse_elided,
+    consts_elided: a.consts_elided + b.consts_elided,
+    loads_elided: a.loads_elided + b.loads_elided,
+    store_fwd_elided: a.store_fwd_elided + b.store_fwd_elided,
+    identities_elided: a.identities_elided + b.identities_elided,
+    comm_canonicalized: a.comm_canonicalized + b.comm_canonicalized,
+    fns_optimized: a.fns_optimized + b.fns_optimized,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+    fns_failed_closed: a.fns_failed_closed + b.fns_failed_closed,
+);
+
+local struct WalkState {
+    tbl: GvnIntTable,
+    scope_tout: [int],
+    scope_mark: [int],
+    sp: int,
+    mem: MemTable,
+    dead: [int],
+    alias: [int],
+    swap_comm: [int],
+    pure_elided: int,
+    const_elided: int,
+    load_elided: int,
+    fwd_elided: int,
+    id_elided: int,
+    comm_canon: int,
+}
+
+local is_const_op(op: int) -> bool = op == IR[#const_i64] || op == IR[#const_f64];
+
+local is_imm_key_op(op: int) -> bool = is_const_op(op)
+    || op == IR[#rodata_addr]
+    || op == IR[#rodata_f64]
+    || op == IR[#rodata_lut_load]
+    || op == IR[#sym_addr_abs64]
+    || op == IR[#sym_addr_pc32];
+
+local is_comm_op(op: int, cc: int) -> bool = op == IR[#add]
+    || op == IR[#mul]
+    || op == IR[#and]
+    || op == IR[#or]
+    || op == IR[#xor]
+    || op == IR[#fadd]
+    || op == IR[#fmul]
+    || (op == IR[#cmp] || op == IR[#fcmp]) && (cc == CC[#e] || cc == CC[#ne]);
+
+local is_pure_gvn_op(op: int, im: int) -> bool = if is_imm_key_op(op) { true } else if im != 0 {
+    false
+} else {
+    op >= IR[#add] && op <= IR[#tzcnt] && op != IR[#div] && op != IR[#mod]
+        || op == IR[#f64_to_bits]
+        || op == IR[#f64_from_bits]
+};
+
+local simplify_id(
+    f: IrFunc,
+    taint: [int],
+    tbl: GvnIntTable,
+    op: int,
+    im: int,
+    u0: int,
+    u1: int,
+    u2: int,
+) -> int = if im != 0 { NONE } else if (op == IR[#f64_to_bits]
+    && u0 >= 0
+    && gi(f.ops, u0, NONE) == IR[#f64_from_bits]
+    || op == IR[#f64_from_bits] && u0 >= 0 && gi(f.ops, u0, NONE) == IR[#f64_to_bits])
+    && gi(f.secret, u0, 0) == 0
+    && gi(taint, u0, 0) == 0 { gi(f.a0, u0, NONE) } else if op == IR[#select] {
+    if u1 == u2 { u1 } else if is_c64(f, taint, u0, 0) { u2 } else if is_any_c64(f, taint, u0)
+        && gi(f.imm, u0, 0) != 0 { u1 } else { NONE }
+} else if op == IR[#neg]
+    && u0 >= 0
+    && gi(f.ops, u0, NONE) == IR[#neg]
+    && gi(f.imm, u0, 0) == 0
+    && gi(f.secret, u0, 0) == 0
+    && gi(taint, u0, 0) == 0 { gi(f.a0, u0, NONE) } else if op == IR[#add]
+    || op == IR[#or]
+    || op == IR[#xor] {
+    if is_c64(f, taint, u1, 0) { u0 } else if is_c64(f, taint, u0, 0) { u1 } else if op == IR[#or]
+        && u0 == u1 { u0 } else if op == IR[#xor] && u0 == u1 {
+        gvn_tbl_lookup(tbl, IR[#const_i64], TY[#i64], 0, 0, 0, 0)
+    } else { NONE }
+} else if op == IR[#sub] || op == IR[#shl] || op == IR[#shr] || op == IR[#sar] {
+    if is_c64(f, taint, u1, 0) { u0 } else if op == IR[#sub] && u0 == u1 {
+        gvn_tbl_lookup(tbl, IR[#const_i64], TY[#i64], 0, 0, 0, 0)
+    } else { NONE }
+} else if op == IR[#mul] {
+    if is_c64(f, taint, u1, 1) { u0 } else if is_c64(f, taint, u0, 1) { u1 } else if is_c64(f, taint, u0, 0) {
+        u0
+    } else if is_c64(f, taint, u1, 0) { u1 } else { NONE }
+} else if op == IR[#and] {
+    if is_c64(f, taint, u1, -1) || u0 == u1 { u0 } else if is_c64(f, taint, u0, -1) { u1 } else if is_c64(
+        f,
+        taint,
+        u0,
+        0,
+    ) { u0 } else if is_c64(f, taint, u1, 0) { u1 } else { NONE }
+} else { NONE };
+
+local step_pure(st: WalkState, f: IrFunc, taint: [int], bs: int, i: int, op: int, im: int) -> WalkState {
+    (ty, r0, r1, r2) = (gi(f.types, i, 0), gi(f.a0, i, 0), gi(f.a1, i, 0), gi(f.a2, i, 0));
+    u0 = if ir_uses_a0(op) then resolve_alias(st.alias, r0) else 0;
+    u1 = if ir_uses_a1(op) then resolve_alias(st.alias, r1) else 0;
+    u2 = if ir_uses_a2(op) { resolve_alias(st.alias, r2) } else if op == IR[#cmp] || op == IR[#fcmp] {
+        r2
+    } else { 0 };
+    simp = simplify_id(f, taint, st.tbl, op, im, u0, u1, u2);
+    if simp >= 0 && simp < i && gi(f.types, simp, NONE) == ty {
+        st with {
+            dead = si(st.dead, i, 1),
+            alias = si(st.alias, i, resolve_alias(st.alias, simp)),
+            id_elided = st.id_elided + 1,
+        }
+    } else {
+        swapped = is_comm_op(op, r2) && u0 > u1;
+        (n0, n1) = if swapped then (u1, u0) else (u0, u1);
+        im_k = if is_imm_key_op(op) then im else 0;
+        h = gvn_key_hash(op, ty, n0, n1, u2, im_k);
+        hit = gvn_tbl_lookup_h(st.tbl, h, op, ty, n0, n1, u2, im_k);
+        is_cmp = op == IR[#cmp] || op == IR[#fcmp];
+        if hit >= 0 && hit < i && (!is_cmp || hit >= bs) {
+            is_c = is_const_op(op);
+            st with {
+                dead = si(st.dead, i, 1),
+                alias = si(st.alias, i, hit),
+                const_elided = st.const_elided + (if is_c then 1 else 0),
+                pure_elided = st.pure_elided + (if is_c then 0 else 1),
+                comm_canon = st.comm_canon + (if swapped then 1 else 0),
+            }
+        } else {
+            put = hit < 0 || is_cmp && hit < bs;
+            st with {
+                tbl = if put then gvn_tbl_insert_h(st.tbl, h, op, ty, n0, n1, u2, im_k, i) else st.tbl,
+                swap_comm = if swapped then si(st.swap_comm, i, 1) else st.swap_comm,
+                comm_canon = st.comm_canon + (if swapped then 1 else 0),
+            }
+        }
+    }
+}
+
+local step_mem(st: WalkState, f: IrFunc, taint: [int], i: int, op: int, im: int, is_sec: bool) -> WalkState {
+    if is_mem_barrier(op) { st with { mem = mem_tbl_empty() } } else if is_mem_store(op) {
+        (r0, r1) = (gi(f.a0, i, NONE), gi(f.a1, i, NONE));
+        disp = if mem_op_has_disp(op) then im else 0;
+        (cb, cd) = canon_mem_addr(f, taint, st.alias, r0, disp);
+        w = mem_op_width(op);
+        m1 = mem_tbl_clobber(st.mem, cb, cd, w);
+        u1 = resolve_alias(st.alias, r1);
+        full_w = op == IR[#store_i64] || op == IR[#store_f64] || op == IR[#rt_store_u64];
+        v_sec = gi(f.secret, u1, 0) != 0 || gi(taint, u1, 0) != 0;
+        if full_w && !is_sec && !v_sec && u1 >= 0 && u1 < i {
+            st_ty = if op == IR[#store_f64] then TY[#f64] else TY[#i64];
+            st with { mem = mem_tbl_push(m1, cb, cd, w, st_ty, u1, 1) }
+        } else { st with { mem = m1 } }
+    } else if is_mem_load(op) && !is_sec {
+        (r0, ty) = (gi(f.a0, i, NONE), gi(f.types, i, 0));
+        disp = if mem_op_has_disp(op) then im else 0;
+        (cb, cd) = canon_mem_addr(f, taint, st.alias, r0, disp);
+        w = mem_op_width(op);
+        (hit, fs) = mem_tbl_lookup(st.mem, cb, cd, w, ty);
+        if hit >= 0 && hit < i && gi(f.types, hit, NONE) == ty {
+            st with {
+                dead = si(st.dead, i, 1),
+                alias = si(st.alias, i, hit),
+                fwd_elided = st.fwd_elided + (if fs != 0 then 1 else 0),
+                load_elided = st.load_elided + (if fs == 0 then 1 else 0),
+            }
+        } else { st with { mem = mem_tbl_push(st.mem, cb, cd, w, ty, i, 0) } }
+    } else { st }
+}
+
+local process_block(st0: WalkState, f: IrFunc, taint: [int], blk: int) -> WalkState {
+    (bs, bl) = (gi(f.block_start, blk, 0), gi(f.block_len, blk, 0));
+    loop k {
+        initial .st = st0 with { mem = mem_tbl_empty() };
+        while k < bl;
+        i = bs + k;
+        (op, im) = (gi(f.ops, i, NONE), gi(f.imm, i, 0));
+        is_sec = gi(f.secret, i, 0) != 0 || gi(taint, i, 0) != 0;
+        if !is_sec && is_pure_gvn_op(op, im) {
+            st' = step_pure(st, f, taint, bs, i, op, im);
+        } else if is_mem_barrier(op) || is_mem_store(op) || is_mem_load(op) {
+            st' = step_mem(st, f, taint, i, op, im, is_sec);
+        };
+    }.st
+}
+
+local dom_preorder_blocks(nb: int, dom: DomTree) -> [int] = loop b {
+    initial .ord = fill_ints(nb, NONE);
+    while b < nb;
+    t = gi(dom.tin, b, 0) - 1;
+    if t >= 0 && t < nb {
+        ord' = si(ord, t, b);
+    };
+}.ord;
+
+local pop_exited_scopes(st: WalkState, cur_tin: int) -> WalkState {
+    res = loop {
+        initial .sp = st.sp;
+        initial .mark = st.tbl.top;
+        while sp > 0 && gi(st.scope_tout, sp - 1, 0) < cur_tin;
+        mark' = gi(st.scope_mark, sp - 1, 0);
+        sp' = sp - 1;
+    };
+    if res.sp == st.sp { st } else { st with { tbl = gvn_tbl_unwind(st.tbl, res.mark), sp = res.sp } }
+}
+
+local run_dom_dfs(f: IrFunc, dom: DomTree, taint: [int], init_tbl: GvnIntTable) -> WalkState {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    st0 = WalkState(
+        tbl: init_tbl,
+        scope_tout: if nb > 1 then fill_ints(nb, 0) else [],
+        scope_mark: if nb > 1 then fill_ints(nb, 0) else [],
+        sp: 0,
+        mem: mem_tbl_empty(),
+        dead: fill_ints(n, 0),
+        alias: fill_ints(n, NONE),
+        swap_comm: fill_ints(n, 0),
+        pure_elided: 0,
+        const_elided: 0,
+        load_elided: 0,
+        fwd_elided: 0,
+        id_elided: 0,
+        comm_canon: 0,
+    );
+    if nb == 1 { process_block(st0, f, taint, 0) } else {
+        order = dom_preorder_blocks(nb, dom);
+        loop idx {
+            initial .st = st0;
+            while idx < nb;
+            b = gi(order, idx, NONE);
+            if b >= 0 {
+                (btin, btout) = (gi(dom.tin, b, 1), gi(dom.tout, b, 1));
+                st1 = pop_exited_scopes(st, btin);
+                st2 = st1 with {
+                    scope_tout = si(st1.scope_tout, st1.sp, btout),
+                    scope_mark = si(st1.scope_mark, st1.sp, st1.tbl.top),
+                    sp = st1.sp + 1,
+                };
+                st' = process_block(st2, f, taint, b);
+            };
+        }.st
+    }
+}
+
+/// Runs local/dominator-scoped CSE & value numbering on [irf] with explicit hash bucket count.
+optimize_local_cse_gvn_fn_with_buckets(irf: IrFunc, num_buckets: int) -> (IrFunc, LocalCseGvnStats) {
+    if irf.cryptosafe {
+        (irf, local_cse_gvn_stats_zero() with { fns_skipped_cryptosafe = 1 })
+    } else if irf.ops.len <= 0 || irf.num_blocks <= 0 {
+        (irf, local_cse_gvn_stats_zero() with { fns_failed_closed = 1 })
+    } else {
+        match ir_validate(irf) {
+            #invalidIr -> (irf, local_cse_gvn_stats_zero() with { fns_failed_closed = 1 }),
+            #cryptoViolation -> (irf, local_cse_gvn_stats_zero() with { fns_failed_closed = 1 }),
+            taint -> match ir_build_dom_tree(irf) {
+                #invalidIr -> (irf, local_cse_gvn_stats_zero() with { fns_failed_closed = 1 }),
+                dom -> {
+                    tbl0 = if num_buckets > 0 then gvn_tbl_new_buckets(num_buckets) else gvn_tbl_new(
+                        irf.ops.len,
+                    );
+                    res = run_dom_dfs(irf, dom, taint, tbl0);
+                    changed = res.pure_elided
+                        + res.const_elided
+                        + res.load_elided
+                        + res.fwd_elided
+                        + res.id_elided
+                        + res.comm_canon;
+                    if changed == 0 { (irf, local_cse_gvn_stats_zero()) } else {
+                        cand = rebuild_ir(irf, res.dead, res.alias, res.swap_comm);
+                        if ir_validate(cand) is [int] {
+                            (
+                                cand,
+                                LocalCseGvnStats(
+                                    pure_cse_elided: res.pure_elided,
+                                    consts_elided: res.const_elided,
+                                    loads_elided: res.load_elided,
+                                    store_fwd_elided: res.fwd_elided,
+                                    identities_elided: res.id_elided,
+                                    comm_canonicalized: res.comm_canon,
+                                    fns_optimized: 1,
+                                    fns_skipped_cryptosafe: 0,
+                                    fns_failed_closed: 0,
+                                ),
+                            )
+                        } else { (irf, local_cse_gvn_stats_zero() with { fns_failed_closed = 1 }) }
+                    }
+                },
+            },
+        }
+    }
+}
+
+/// Runs the fail-closed Low-ZIR local/dominator-scoped CSE & value-numbering pass on [irf].
+optimize_local_cse_gvn_fn(irf: IrFunc) -> (IrFunc, LocalCseGvnStats) = optimize_local_cse_gvn_fn_with_buckets(
+    irf,
+    0,
+);
+
+/// Runs [optimize_local_cse_gvn_fn] across every Low-ZIR function in [irs] and aggregates stats.
+optimize_local_cse_gvn_workspace(irs: [IrFunc]) -> ([IrFunc], LocalCseGvnStats) {
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .tot = local_cse_gvn_stats_zero();
+        while i < irs.len;
+        (f_opt, st) = optimize_local_cse_gvn_fn(irs[i]);
+        (out', tot') = (out.push(f_opt), add_stats(tot, st));
+    };
+    (res.out, res.tot)
+}

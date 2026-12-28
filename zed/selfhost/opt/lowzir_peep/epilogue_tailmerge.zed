@@ -1,0 +1,495 @@
+//! Pure-Zed Low-ZIR identical epilogue, failure-stub, and RC-cleanup tail-merging plus function-wide
+//! constant-pool deduplication pass (`w230_11`, `PortCaps = []`).
+//!
+//! Grounded in `docs/v091_audits/w226_03_benchmark_low_zir_peephole_audit.md` (P2, P8, Cat 4/5B/6/7):
+//! exact-bit constant-pool CSE, largest-index tail-block merging, multi-return epilogue canonicalization
+//! (`IR_RET` per type & `IR_RET_WORD`), `@cryptosafe` skip, and fail-closed `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import x64_full.ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import x64_full.ir_dom.{DomTree, ir_build_dom_tree, ir_dom_dominates};
+import x64_full.ir_validate.{ir_build_block_map, ir_validate};
+import x64_full.lower_bigint.{IR_INT_RC_GUARD, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+
+/// Sentinel index for absent block/vreg references (matches `ir.zed` `IR_NONE`).
+local TM_NONE = -1;
+
+/// Return-merge thresholds and 32-bit signed immediate bounds.
+local TM_LIM = { #min_rets_def -> 3, #min_rets_min -> 2, #i32_lo -> -2147483648, #i32_hi -> 2147483647 };
+
+/// `w226_03` per-opcode lowered x86-64 `.text` byte-size estimates (constants & control flow).
+local TM_SZ_CF = { #movabs -> 10, #mov32 -> 5, #rodata -> 7, #ret_epi -> 18, #jmp -> 3, #br_if -> 6 };
+
+/// `w226_03` per-opcode lowered x86-64 `.text` byte-size estimates (RC/calls & scalar ops).
+local TM_SZ_OP = { #rc_drop -> 28, #rc_dup -> 18, #int_rc -> 24, #call -> 5, #scalar -> 4 };
+
+/// Configuration flags and return-merge threshold for [optimize_epilogue_tailmerge_fn].
+struct TailMergeConfig {
+    min_rets: int,
+    enable_const_dedup: bool,
+    enable_tail_merge: bool,
+    enable_epilogue_canon: bool,
+}
+
+/// Code-size and rewrite telemetry returned by [optimize_epilogue_tailmerge_fn].
+struct TailMergeStats {
+    consts_deduped: int,
+    tail_blocks_merged: int,
+    ret_epilogues_merged: int,
+    est_bytes_before: int,
+    est_bytes_after: int,
+    fns_skipped_cryptosafe: int,
+    fns_rejected_invalid: int,
+}
+
+/// Returns the default `w226_03` configuration (`min_rets: 3`, all three sub-passes enabled).
+tail_merge_config_default() -> TailMergeConfig = TailMergeConfig(
+    min_rets: TM_LIM[#min_rets_def],
+    enable_const_dedup: true,
+    enable_tail_merge: true,
+    enable_epilogue_canon: true,
+);
+
+/// Returns estimated bytes saved (`max(0, est_bytes_before - est_bytes_after)`).
+tail_merge_bytes_saved(s: TailMergeStats) -> int = if s.est_bytes_before
+    > s.est_bytes_after then s.est_bytes_before - s.est_bytes_after else 0;
+
+/// Returns a zero-initialized [TailMergeStats] record.
+tail_merge_stats_zero() -> TailMergeStats = TailMergeStats(
+    consts_deduped: 0,
+    tail_blocks_merged: 0,
+    ret_epilogues_merged: 0,
+    est_bytes_before: 0,
+    est_bytes_after: 0,
+    fns_skipped_cryptosafe: 0,
+    fns_rejected_invalid: 0,
+);
+
+/// Combines two [TailMergeStats] records by summing every counter field.
+tail_merge_stats_add(a: TailMergeStats, b: TailMergeStats) -> TailMergeStats = TailMergeStats(
+    consts_deduped: a.consts_deduped + b.consts_deduped,
+    tail_blocks_merged: a.tail_blocks_merged + b.tail_blocks_merged,
+    ret_epilogues_merged: a.ret_epilogues_merged + b.ret_epilogues_merged,
+    est_bytes_before: a.est_bytes_before + b.est_bytes_before,
+    est_bytes_after: a.est_bytes_after + b.est_bytes_after,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+    fns_rejected_invalid: a.fns_rejected_invalid + b.fns_rejected_invalid,
+);
+
+local is_valid_ir(fn: IrFunc) -> bool = !(ir_validate(fn) is #invalidIr | #cryptoViolation);
+
+local inst_est_bytes(op: int, im: int) -> int = if op == IR[#param] || op == IR[#block_param] { 0 } else if op
+    == IR[#const_f64] { TM_SZ_CF[#movabs] } else if op == IR[#const_i64] {
+    if im < TM_LIM[#i32_lo] || im > TM_LIM[#i32_hi] then TM_SZ_CF[#movabs] else TM_SZ_CF[#mov32]
+} else if op == IR[#rodata_addr] || op == IR[#rodata_f64] { TM_SZ_CF[#rodata] } else if op == IR[#ret]
+    || op == IR[#ret_word] { TM_SZ_CF[#ret_epi] } else if op == IR[#jmp] { TM_SZ_CF[#jmp] } else if op
+    == IR[#br_if] { TM_SZ_CF[#br_if] } else if op == IR[#call] && im == IR_RC_DROP_INLINE {
+    TM_SZ_OP[#rc_drop]
+} else if op == IR[#call] && im == IR_RC_DUP_INLINE { TM_SZ_OP[#rc_dup] } else if op == IR[#call]
+    && im == IR_INT_RC_GUARD { TM_SZ_OP[#int_rc] } else if ir_is_call(op)
+    || op == IR[#tail_call]
+    || op == IR[#tail_call_indirect] { TM_SZ_OP[#call] } else { TM_SZ_OP[#scalar] };
+
+/// Estimates lowered x86-64 `.text` byte size of [fn] using `w226_03` per-opcode weights.
+estimate_ir_code_bytes(fn: IrFunc) -> int = loop i {
+    initial .acc = 0;
+    while i < fn.ops.len;
+    acc' = acc + inst_est_bytes(gi(fn.ops, i, TM_NONE), gi(fn.imm, i, 0));
+}.acc;
+
+local map_v(repl: [int], vmap: [int], v: int) -> int = gi(vmap, gi(repl, v, v), v);
+
+local id_seq(n: int) -> [int] = loop i {
+    initial .acc = [];
+    while i < n;
+    acc' = acc ++ [i];
+}.acc;
+
+local remap_vec(xs: [int], repl: [int], vmap: [int]) -> [int] = loop p {
+    initial .acc = [];
+    while p < xs.len;
+    acc' = acc ++ [map_v(repl, vmap, gi(xs, p, 0))];
+}.acc;
+
+local build_remap(fn: IrFunc, canon: [int], del: [int]) -> ([int], [int], [int], [int]) {
+    st = loop b {
+        initial .bmap = fill_ints(fn.num_blocks, TM_NONE);
+        initial .vmap = fill_ints(fn.ops.len, TM_NONE);
+        initial .bs_o = [];
+        initial .bl_o = [];
+        initial .ni_n = 0;
+        while b < fn.num_blocks;
+        if gi(canon, b, b) == b {
+            bmap' = si(bmap, b, bs_o.len);
+            (bs, bl, st_i) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0), ni_n);
+            inner = loop k {
+                initial .vm = vmap;
+                initial .ni = ni_n;
+                while k < bl;
+                idx = bs + k;
+                if gi(del, idx, 0) == 0 {
+                    (vm', ni') = (si(vm, idx, ni), ni + 1);
+                };
+            };
+            (vmap', ni_n', bs_o', bl_o') = (inner.vm, inner.ni, bs_o ++ [st_i], bl_o ++ [inner.ni - st_i]);
+        };
+    };
+    (st.bmap, st.vmap, st.bs_o, st.bl_o)
+}
+
+local rebuild_ir_fn(fn: IrFunc, canon: [int], del: [int], repl: [int]) -> IrFunc {
+    (bmap, vmap, bs_o, bl_o) = build_remap(fn, canon, del);
+    st = loop idx {
+        initial .oo = [];
+        initial .to = [];
+        initial .o0 = [];
+        initial .o1 = [];
+        initial .o2 = [];
+        initial .im = [];
+        initial .sc = [];
+        initial .ca = [];
+        while idx < fn.ops.len;
+        if gi(vmap, idx, TM_NONE) != TM_NONE {
+            (op, r0, r1, r2) = (
+                gi(fn.ops, idx, TM_NONE),
+                gi(fn.a0, idx, 0),
+                gi(fn.a1, idx, 0),
+                gi(fn.a2, idx, 0),
+            );
+            n0 = if op == IR[#jmp] { gi(bmap, gi(canon, r0, r0), r0) } else if ir_uses_a0(op) {
+                map_v(repl, vmap, r0)
+            } else { r0 };
+            n1 = if op == IR[#br_if] { gi(bmap, gi(canon, r1, r1), r1) } else if ir_uses_call_args(op) {
+                ca.len
+            } else if ir_uses_a1(op) { map_v(repl, vmap, r1) } else { r1 };
+            n2 = if op == IR[#br_if] { gi(bmap, gi(canon, r2, r2), r2) } else if ir_uses_a2(op) {
+                map_v(repl, vmap, r2)
+            } else { r2 };
+            ca2 = if ir_uses_call_args(op) {
+                loop j {
+                    initial .acc = ca;
+                    while j < r2;
+                    acc' = acc ++ [map_v(repl, vmap, gi(fn.call_args, r1 + j, 0))];
+                }.acc
+            } else { ca };
+            (oo', to', o0', o1') = (oo ++ [op], to ++ [gi(fn.types, idx, 0)], o0 ++ [n0], o1 ++ [n1]);
+            (o2', im', sc', ca') = (
+                o2 ++ [n2],
+                im ++ [gi(fn.imm, idx, 0)],
+                sc ++ [gi(fn.secret, idx, 0)],
+                ca2,
+            );
+        };
+    };
+    IrFunc(
+        cryptosafe: fn.cryptosafe,
+        host_features: fn.host_features,
+        num_blocks: bs_o.len,
+        block_start: bs_o,
+        block_len: bl_o,
+        ops: st.oo,
+        types: st.to,
+        a0: st.o0,
+        a1: st.o1,
+        a2: st.o2,
+        imm: st.im,
+        secret: st.sc,
+        call_args: st.ca,
+        phi_dsts: remap_vec(fn.phi_dsts, repl, vmap),
+        phi_srcs: remap_vec(fn.phi_srcs, repl, vmap),
+    )
+}
+
+local find_dom_const(fn: IrFunc, vblk: [int], dom: DomTree, del: [int], idx: int) -> int {
+    (op, ty, im, sc, ib) = (
+        gi(fn.ops, idx, TM_NONE),
+        gi(fn.types, idx, 0),
+        gi(fn.imm, idx, 0),
+        gi(fn.secret, idx, 0),
+        gi(vblk, idx, TM_NONE),
+    );
+    loop c {
+        initial .hit = TM_NONE;
+        while c < idx && hit == TM_NONE;
+        if gi(del, c, 0) == 0
+            && gi(fn.ops, c, TM_NONE) == op
+            && gi(fn.types, c, 0) == ty
+            && gi(fn.imm, c, 0) == im
+            && gi(fn.secret, c, 0) == sc
+            && ir_dom_dominates(dom, gi(vblk, c, TM_NONE), ib) {
+            hit' = c;
+        };
+    }.hit
+}
+
+/// Deduplicates dominated `IR_CONST_I64`, exact-bit `IR_CONST_F64`, `IR_RODATA_ADDR`, and `IR_RODATA_F64`
+/// constants in [fn], returning `(rewritten_fn, consts_deduped)`.
+dedup_const_pool_fn(fn: IrFunc) -> (IrFunc, int) = if fn.cryptosafe || !is_valid_ir(fn) { (fn, 0) } else {
+    match ir_build_block_map(fn) {
+        #invalidIr -> (fn, 0),
+        vblk -> match ir_build_dom_tree(fn) {
+            #invalidIr -> (fn, 0),
+            dom -> {
+                n = fn.ops.len;
+                st = loop i {
+                    initial .del = fill_ints(n, 0);
+                    initial .repl = id_seq(n);
+                    initial .cnt = 0;
+                    while i < n;
+                    op = gi(fn.ops, i, TM_NONE);
+                    is_c = op == IR[#const_i64]
+                        || op == IR[#const_f64]
+                        || op == IR[#rodata_addr]
+                        || op == IR[#rodata_f64];
+                    hit = if is_c then find_dom_const(fn, vblk, dom, del, i) else TM_NONE;
+                    if hit != TM_NONE {
+                        (del', repl', cnt') = (si(del, i, 1), si(repl, i, hit), cnt + 1);
+                    };
+                };
+                if st.cnt == 0 { (fn, 0) } else {
+                    cand = rebuild_ir_fn(fn, id_seq(fn.num_blocks), st.del, st.repl);
+                    if is_valid_ir(cand) then (cand, st.cnt) else (fn, 0)
+                }
+            },
+        },
+    }
+};
+
+local is_tail_cand(fn: IrFunc, b: int) -> bool {
+    (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+    b > 0
+        && bl > 0
+        && bs >= 0
+        && bs + bl <= fn.ops.len
+        && {
+            (fop, lop) = (gi(fn.ops, bs, TM_NONE), gi(fn.ops, bs + bl - 1, TM_NONE));
+            no_wipe = loop k {
+                initial .ok = true;
+                while k < bl && ok;
+                if gi(fn.ops, bs + k, TM_NONE) == IR[#wipe] {
+                    ok' = false;
+                };
+            }.ok;
+            fop != IR[#block_param]
+                && (lop == IR[#ret] || lop == IR[#ret_word] || lop == IR[#tail_call])
+                && no_wipe
+        }
+}
+
+local opnd_eq(u1: int, u2: int, bs1: int, bl1: int, bs2: int, bl2: int) -> bool {
+    (loc1, loc2) = (u1 >= bs1 && u1 < bs1 + bl1, u2 >= bs2 && u2 < bs2 + bl2);
+    if loc1 && loc2 { u1 - bs1 == u2 - bs2 } else if !loc1 && !loc2 { u1 == u2 } else { false }
+}
+
+local tail_blocks_eq(fn: IrFunc, b1: int, b2: int) -> bool {
+    (bs1, bl1, bs2, bl2) = (
+        gi(fn.block_start, b1, 0),
+        gi(fn.block_len, b1, 0),
+        gi(fn.block_start, b2, 0),
+        gi(fn.block_len, b2, 0),
+    );
+    bl1 == bl2
+        && loop k {
+            initial .eq = true;
+            while k < bl1 && eq;
+            (i1, i2, op1) = (bs1 + k, bs2 + k, gi(fn.ops, bs1 + k, TM_NONE));
+            (r0a, r1a, r2a) = (gi(fn.a0, i1, 0), gi(fn.a1, i1, 0), gi(fn.a2, i1, 0));
+            (r0b, r1b, r2b) = (gi(fn.a0, i2, 0), gi(fn.a1, i2, 0), gi(fn.a2, i2, 0));
+            hdr = op1 == gi(fn.ops, i2, TM_NONE)
+                && gi(fn.types, i1, 0) == gi(fn.types, i2, 0)
+                && gi(fn.imm, i1, 0) == gi(fn.imm, i2, 0)
+                && gi(fn.secret, i1, 0) == gi(fn.secret, i2, 0);
+            a0_ok = if ir_uses_a0(op1) then opnd_eq(r0a, r0b, bs1, bl1, bs2, bl2) else r0a == r0b;
+            a1_ok = if ir_uses_call_args(op1) { true } else if ir_uses_a1(op1) {
+                opnd_eq(r1a, r1b, bs1, bl1, bs2, bl2)
+            } else { r1a == r1b };
+            a2_ok = if ir_uses_a2(op1) then opnd_eq(r2a, r2b, bs1, bl1, bs2, bl2) else r2a == r2b;
+            ca_ok = !ir_uses_call_args(op1)
+                || r2a == r2b
+                    && loop j {
+                        initial .cok = true;
+                        while j < r2a && cok;
+                        cok' = opnd_eq(
+                            gi(fn.call_args, r1a + j, 0),
+                            gi(fn.call_args, r1b + j, 0),
+                            bs1,
+                            bl1,
+                            bs2,
+                            bl2,
+                        );
+                    }.cok;
+            eq' = hdr && a0_ok && a1_ok && a2_ok && ca_ok;
+        }.eq
+}
+
+/// Merges identical failure-stub and RC-cleanup tail blocks in [fn], keeping the largest-index block in each
+/// equivalence class as canonical to preserve reducible RPO.
+merge_identical_tail_blocks_fn(fn: IrFunc) -> (IrFunc, int) = if fn.cryptosafe || !is_valid_ir(fn) {
+    (fn, 0)
+} else {
+    nb = fn.num_blocks;
+    cf = loop b {
+        initial .acc = fill_ints(nb, 0);
+        while b < nb;
+        acc' = si(acc, b, if is_tail_cand(fn, b) then 1 else 0);
+    }.acc;
+    st = loop b {
+        initial .canon = id_seq(nb);
+        initial .merged = 0;
+        while b < nb;
+        if gi(cf, b, 0) == 1 {
+            hit = loop later {
+                initial .h = TM_NONE;
+                while later < nb;
+                if later > b && gi(cf, later, 0) == 1 && tail_blocks_eq(fn, b, later) {
+                    h' = later;
+                };
+            }.h;
+            if hit != TM_NONE {
+                (canon', merged') = (si(canon, b, hit), merged + 1);
+            };
+        };
+    };
+    if st.merged == 0 { (fn, 0) } else {
+        cand = rebuild_ir_fn(fn, st.canon, fill_ints(fn.ops.len, 0), id_seq(fn.ops.len));
+        if is_valid_ir(cand) then (cand, st.merged) else (fn, 0)
+    }
+};
+
+local append_epilogue(fn: IrFunc, ret_ty: int, is_word: bool, sites: [int]) -> IrFunc {
+    (epi_b, v0, v1, arity) = (fn.num_blocks, fn.ops.len, fn.ops.len + 1, if is_word then 2 else 1);
+    rw = loop k {
+        initial .ops = fn.ops;
+        initial .tys = fn.types;
+        initial .a0 = fn.a0;
+        initial .a1 = fn.a1;
+        initial .a2 = fn.a2;
+        initial .imm = fn.imm;
+        initial .sec = fn.secret;
+        initial .pd = fn.phi_dsts;
+        initial .ps = fn.phi_srcs;
+        while k < sites.len;
+        (ti, pst) = (gi(sites, k, TM_NONE), pd.len);
+        (ops', tys', a0', a1') = (
+            si(ops, ti, IR[#jmp]),
+            si(tys, ti, TY[#i64]),
+            si(a0, ti, epi_b),
+            si(a1, ti, pst),
+        );
+        (a2', imm', sec') = (si(a2, ti, arity), si(imm, ti, 0), si(sec, ti, 0));
+        pd' = if is_word then pd ++ [v0, v1] else pd ++ [v0];
+        ps' = if is_word { ps ++ [gi(fn.a0, ti, 0), gi(fn.a1, ti, 0)] } else { ps ++ [gi(fn.a0, ti, 0)] };
+    };
+    ext_ops = if is_word { [IR[#block_param], IR[#block_param], IR[#ret_word]] } else {
+        [IR[#block_param], IR[#ret]]
+    };
+    ext_tys = if is_word then [TY[#i64], TY[#i64], TY[#i64]] else [ret_ty, ret_ty];
+    (ext_a0, ext_a1, ext_z) = if is_word { ([0, 0, v0], [0, 0, v1], [0, 0, 0]) } else {
+        ([0, v0], [0, 0], [0, 0])
+    };
+    IrFunc(
+        cryptosafe: fn.cryptosafe,
+        host_features: fn.host_features,
+        num_blocks: fn.num_blocks + 1,
+        block_start: fn.block_start ++ [v0],
+        block_len: fn.block_len ++ [ext_ops.len],
+        ops: rw.ops ++ ext_ops,
+        types: rw.tys ++ ext_tys,
+        a0: rw.a0 ++ ext_a0,
+        a1: rw.a1 ++ ext_a1,
+        a2: rw.a2 ++ ext_z,
+        imm: rw.imm ++ ext_z,
+        secret: rw.sec ++ ext_z,
+        call_args: fn.call_args,
+        phi_dsts: rw.pd,
+        phi_srcs: rw.ps,
+    )
+}
+
+/// Canonicalizes `>= min_rets` scalar `IR_RET` (per return type) and `IR_RET_WORD` sites in [fn] into shared
+/// epilogue blocks with `IR_BLOCK_PARAM`s, returning `(rewritten_fn, merged_count)`.
+canonicalize_ret_epilogues_fn(fn: IrFunc, min_rets: int) -> (IrFunc, int) {
+    lim = if min_rets < TM_LIM[#min_rets_min] then TM_LIM[#min_rets_min] else min_rets;
+    if fn.cryptosafe || !is_valid_ir(fn) { (fn, 0) } else {
+        sc = loop b {
+            initial .i64_s = [];
+            initial .f64_s = [];
+            initial .w_s = [];
+            while b < fn.num_blocks;
+            (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+            if bl > 0 && bs >= 0 && bs + bl <= fn.ops.len {
+                (ti, op) = (bs + bl - 1, gi(fn.ops, bs + bl - 1, TM_NONE));
+                if op == IR[#ret]
+                    && gi(fn.secret, ti, 0) == 0
+                    && gi(fn.secret, gi(fn.a0, ti, TM_NONE), 0) == 0 {
+                    if gi(fn.types, gi(fn.a0, ti, TM_NONE), TY[#i64]) == TY[#f64] {
+                        f64_s' = f64_s ++ [ti];
+                    } else {
+                        i64_s' = i64_s ++ [ti];
+                    };
+                } else if op == IR[#ret_word]
+                    && gi(fn.secret, ti, 0) == 0
+                    && gi(fn.secret, gi(fn.a0, ti, TM_NONE), 0) == 0
+                    && gi(fn.secret, gi(fn.a1, ti, TM_NONE), 0) == 0 {
+                    w_s' = w_s ++ [ti];
+                };
+            };
+        };
+        (f1, m1) = if sc.i64_s.len >= lim {
+            (append_epilogue(fn, TY[#i64], false, sc.i64_s), sc.i64_s.len - 1)
+        } else { (fn, 0) };
+        (f2, m2) = if sc.f64_s.len >= lim {
+            (append_epilogue(f1, TY[#f64], false, sc.f64_s), m1 + sc.f64_s.len - 1)
+        } else { (f1, m1) };
+        (f3, m3) = if sc.w_s.len >= lim {
+            (append_epilogue(f2, TY[#i64], true, sc.w_s), m2 + sc.w_s.len - 1)
+        } else { (f2, m2) };
+        if m3 == 0 { (fn, 0) } else if is_valid_ir(f3) { (f3, m3) } else { (fn, 0) }
+    }
+}
+
+/// Runs constant-pool deduplication, identical tail-block merging, and multi-return epilogue canonicalization
+/// on [fn] under [cfg], gated fail-closed on `ir_validate`.
+optimize_epilogue_tailmerge_fn(fn: IrFunc, cfg: TailMergeConfig) -> (IrFunc, TailMergeStats) {
+    eb = estimate_ir_code_bytes(fn);
+    valid = !fn.cryptosafe && is_valid_ir(fn);
+    (out, cd, tm, em) = if !valid { (fn, 0, 0, 0) } else {
+        (f1, c1) = if cfg.enable_const_dedup then dedup_const_pool_fn(fn) else (fn, 0);
+        (f2, t1) = if cfg.enable_tail_merge then merge_identical_tail_blocks_fn(f1) else (f1, 0);
+        (f3, e1) = if cfg.enable_epilogue_canon { canonicalize_ret_epilogues_fn(f2, cfg.min_rets) } else {
+            (f2, 0)
+        };
+        if is_valid_ir(f3) then (f3, c1, t1, e1) else (fn, 0, 0, 0)
+    };
+    (
+        out,
+        TailMergeStats(
+            consts_deduped: cd,
+            tail_blocks_merged: tm,
+            ret_epilogues_merged: em,
+            est_bytes_before: eb,
+            est_bytes_after: estimate_ir_code_bytes(out),
+            fns_skipped_cryptosafe: if fn.cryptosafe then 1 else 0,
+            fns_rejected_invalid: if !fn.cryptosafe && !valid then 1 else 0,
+        ),
+    )
+}
+
+/// Applies [optimize_epilogue_tailmerge_fn] across every function in [fns] and aggregates stats.
+optimize_epilogue_tailmerge_workspace(fns: [IrFunc], cfg: TailMergeConfig) -> ([IrFunc], TailMergeStats) {
+    st = loop i {
+        initial .out = [];
+        initial .tot = tail_merge_stats_zero();
+        while i < fns.len;
+        match fns[i] {
+            #outOfBounds -> {},
+            f -> {
+                (f2, s2) = optimize_epilogue_tailmerge_fn(f, cfg);
+                (out', tot') = (out ++ [f2], tail_merge_stats_add(tot, s2));
+            },
+        };
+    };
+    (st.out, st.tot)
+}

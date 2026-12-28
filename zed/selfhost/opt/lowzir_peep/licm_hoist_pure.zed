@@ -1,0 +1,496 @@
+//! Pure-Zed Low-ZIR Loop-Invariant Pure-Expression, Constant-Materialization, and Invariant-Length / Bounds
+//! Hoisting Pass (`PortCaps = []`), grounded in `w226_03` (Rule P2 & Low-ZIR LICM).
+//!
+//! 1. Exact-bit-pattern `IR_CONST_I64` / `IR_CONST_F64` CSE across dominating preheaders & loop blocks (never
+//!    merging `+0.0` with `-0.0`, distinct NaN payloads, or secret/public values).
+//! 2. Register-pressure-aware constant-materialization & `.rodata`/symbol table-base hoisting.
+//! 3. Fixpoint loop-invariant pure-expression hoisting (`imm == 0` unchecked integer/bitwise & non-trapping
+//!    FP ops; never hoisting `IR_INT_CHECKED`, `IR_DIV`, `IR_MOD`, calls, stores, or wipes).
+//! 4. Aliasing-safe, trap-safe invariant length/header loads and invariant bounds checks
+//!    (`IR_CMP`/`IR_SELECT`).
+//! 5. Skips `@cryptosafe` functions verbatim and gates every rewrite fail-closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_dom_dominates};
+import ir_validate.{IrValidInfo, ir_propagate_secret, ir_validate, ir_validate_with_dom};
+import stage1_driver.ir_opt_mem_licm_helpers.{
+    LicmEdges,
+    ir_compact,
+    licm_apply_hoist,
+    licm_build_edges,
+    licm_collect_nat_loop,
+    licm_find_preheader,
+    licm_is_readonly,
+    licm_prederef_max_off,
+};
+
+local KIND = { #none -> 0, #const -> 1, #base -> 2, #pure -> 3, #len_load -> 4, #bounds -> 5 };
+
+local LIMIT = { #max_pass -> 32 };
+
+/// Configuration knobs for register-pressure-aware constant hoisting (`w226_03` P2 Soundness #2).
+struct LicmHoistPureConfig { max_hoist_f64: int, max_hoist_i64: int, max_live_xmm: int, max_live_gpr: int }
+
+/// Returns the default `w226_03` P2 configuration (`4` FP consts, `3` i64 consts, `10` XMM, `9` GPR).
+licm_hoist_pure_config_default() -> LicmHoistPureConfig = LicmHoistPureConfig(
+    max_hoist_f64: 4,
+    max_hoist_i64: 3,
+    max_live_xmm: 10,
+    max_live_gpr: 9,
+);
+
+/// Diagnostic telemetry counters returned by [run_licm_hoist_pure_with_stats].
+struct LicmHoistPureStats {
+    loops_analyzed: int,
+    loops_hoisted: int,
+    consts_hoisted: int,
+    consts_deduped: int,
+    table_bases_hoisted: int,
+    pure_ops_hoisted: int,
+    len_loads_hoisted: int,
+    bounds_ops_hoisted: int,
+    total_hoisted: int,
+    loop_ops_before: int,
+    loop_ops_after: int,
+    skipped_pressure_consts: int,
+    fns_skipped_cryptosafe: int,
+}
+
+/// Returns a zeroed [LicmHoistPureStats] record.
+licm_hoist_pure_stats_zero() -> LicmHoistPureStats = LicmHoistPureStats(
+    loops_analyzed: 0,
+    loops_hoisted: 0,
+    consts_hoisted: 0,
+    consts_deduped: 0,
+    table_bases_hoisted: 0,
+    pure_ops_hoisted: 0,
+    len_loads_hoisted: 0,
+    bounds_ops_hoisted: 0,
+    total_hoisted: 0,
+    loop_ops_before: 0,
+    loop_ops_after: 0,
+    skipped_pressure_consts: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+local struct LoopCtx { hdr: int, pre: int, in_lp: [int], vblk: [int], dom: DomTree, taint: [int] }
+
+local struct MarkResult { hoist: [int], cnt: [int], nf64: int, ni64: int, skipped_p: int }
+
+local struct StepResult {
+    found: bool,
+    nf: IrFunc,
+    fhdr: int,
+    cnt: [int],
+    dedup: int,
+    nf64: int,
+    ni64: int,
+    skipped_p: int,
+    seen: Set(int),
+}
+
+local is_const_op(op: int) -> bool = op == IR[#const_i64] || op == IR[#const_f64];
+
+local is_bounds_op(op: int) -> bool = op == IR[#cmp] || op == IR[#select];
+
+local is_pure_int_arith(op: int) -> bool = op >= IR[#add] && op <= IR[#mul]
+    || op >= IR[#and] && op <= IR[#shr]
+    || op >= IR[#popcnt] && op <= IR[#tzcnt];
+
+local is_pure_fp_op(op: int) -> bool = op >= IR[#fadd] && op <= IR[#fmul]
+    || op == IR[#fcmp]
+    || op == IR[#i2f]
+    || op == IR[#fma]
+    || op == IR[#f64_to_bits]
+    || op == IR[#f64_from_bits];
+
+local is_table_base_op(op: int) -> bool = op == IR[#rodata_addr]
+    || op == IR[#rodata_f64]
+    || op == IR[#sym_addr_abs64]
+    || op == IR[#sym_addr_pc32];
+
+local sum_cnt(c: [int]) -> int = gi(c, 1, 0) + gi(c, 2, 0) + gi(c, 3, 0) + gi(c, 4, 0) + gi(c, 5, 0);
+
+local no_traps_before(f: IrFunc, blk: int, stop_i: int) -> bool {
+    (bs, bl) = (gi(f.block_start, blk, 0), gi(f.block_len, blk, 0));
+    lim = if stop_i >= bs && stop_i < bs + bl then stop_i else bs + bl;
+    loop k {
+        initial .ok = true;
+        while bs + k < lim && ok;
+        o = gi(f.ops, bs + k, -1);
+        ok' = !(ir_is_call(o)
+            || o == IR[#div]
+            || o == IR[#mod]
+            || o == IR[#wipe]
+            || o >= IR[#rt_store_u8] && o <= IR[#rt_memset]);
+    }.ok
+}
+
+local is_reducible_nat_loop(nb: int, dom: DomTree, e: LicmEdges, hdr: int, in_lp: [int]) -> bool = loop b {
+    initial .ok = true;
+    while b < nb && ok;
+    if gi(in_lp, b, 0) != 0 {
+        dom_ok = b >= hdr && ir_dom_dominates(dom, hdr, b);
+        entry_ok = b == hdr
+            || loop p {
+                initial .g = true;
+                while p < nb && g;
+                ext_edge = gi(in_lp, p, 0) == 0
+                    && gi(dom.tin, p, 0) > 0
+                    && (gi(e.s0, p, -1) == b || gi(e.s1, p, -1) == b);
+                g' = !ext_edge;
+            }.g;
+        ok' = dom_ok && entry_ok;
+    };
+}.ok;
+
+local vreg_is_inv(v: int, n: int, lc: LoopCtx, hoist: [int]) -> bool = if v < 0 || v >= n {
+    false
+} else if gi(hoist, v, 0) != 0 { true } else {
+    vb = gi(lc.vblk, v, -1);
+    vb >= 0 && vb <= lc.pre && gi(lc.in_lp, vb, 0) == 0 && ir_dom_dominates(lc.dom, vb, lc.pre)
+};
+
+local mark_ext_use(seen: [int], vblk: [int], in_lp: [int], v: int) -> [int] {
+    if v < 0 || v >= seen.len { seen } else {
+        vb = gi(vblk, v, -1);
+        if vb >= 0 && gi(in_lp, vb, 0) == 0 then si(seen, v, 1) else seen
+    }
+}
+
+/// Estimates live-across-loop `(gpr_live, xmm_live)` register pressure for [lc].
+local count_loop_live_regs(f: IrFunc, lc: LoopCtx) -> (int, int) {
+    n = f.ops.len;
+    seen = loop i {
+        initial .m = fill_ints(n, 0);
+        while i < n;
+        blk = gi(lc.vblk, i, -1);
+        if gi(lc.in_lp, blk, 0) != 0 {
+            o = gi(f.ops, i, -1);
+            m0 = if blk == lc.hdr && o == IR[#block_param] then si(m, i, 1) else m;
+            m1 = if ir_uses_a0(o) then mark_ext_use(m0, lc.vblk, lc.in_lp, gi(f.a0, i, -1)) else m0;
+            m2 = if ir_uses_a1(o) then mark_ext_use(m1, lc.vblk, lc.in_lp, gi(f.a1, i, -1)) else m1;
+            m3 = if ir_uses_a2(o) then mark_ext_use(m2, lc.vblk, lc.in_lp, gi(f.a2, i, -1)) else m2;
+            m' = if ir_uses_call_args(o) || o == IR[#jmp] {
+                xs = if o == IR[#jmp] then f.phi_srcs else f.call_args;
+                (st, ln) = (gi(f.a1, i, 0), gi(f.a2, i, 0));
+                loop k {
+                    initial .q = m3;
+                    while k < ln;
+                    q' = mark_ext_use(q, lc.vblk, lc.in_lp, gi(xs, st + k, -1));
+                }.q
+            } else { m3 };
+        };
+    }.m;
+    res = loop i {
+        initial .gpr = 0;
+        initial .xmm = 0;
+        while i < n;
+        if gi(seen, i, 0) != 0 {
+            if gi(f.types, i, 0) == TY[#f64] {
+                xmm' = xmm + 1;
+            } else {
+                gpr' = gpr + 1;
+            };
+        };
+    };
+    (res.gpr, res.xmm)
+}
+
+local find_dom_const(
+    f: IrFunc,
+    i: int,
+    blk: int,
+    op: int,
+    imm: int,
+    lc: LoopCtx,
+    dead: [int],
+) -> int = loop j {
+    initial .hit = -1;
+    while j < f.ops.len && hit < 0;
+    if j != i && gi(dead, j, 0) == 0 && gi(f.ops, j, -1) == op && gi(f.imm, j, 0) == imm {
+        sec = gi(f.secret, j, 0) != 0 || gi(lc.taint, j, 0) != 0;
+        jb = gi(lc.vblk, j, -1);
+        out_dom = jb >= 0 && jb <= lc.pre && gi(lc.in_lp, jb, 0) == 0 && ir_dom_dominates(lc.dom, jb, lc.pre);
+        in_dom = jb >= 0
+            && gi(lc.in_lp, jb, 0) != 0
+            && (jb == blk && j < i || jb != blk && ir_dom_dominates(lc.dom, jb, blk));
+        if !sec && (out_dom || in_dom) {
+            hit' = j;
+        };
+    };
+}.hit;
+
+/// Deduplicates exact-bit-pattern non-secret constants inside [lc] against dominating occurrences.
+local dedup_loop_consts(f: IrFunc, lc: LoopCtx) -> (IrFunc, int) {
+    n = f.ops.len;
+    st = loop i {
+        initial .dead = fill_ints(n, 0);
+        initial .alias = fill_ints(n, -1);
+        initial .cnt = 0;
+        while i < n;
+        (blk, op) = (gi(lc.vblk, i, -1), gi(f.ops, i, -1));
+        sec = gi(f.secret, i, 0) != 0 || gi(lc.taint, i, 0) != 0;
+        if gi(lc.in_lp, blk, 0) != 0 && is_const_op(op) && !sec {
+            canon = find_dom_const(f, i, blk, op, gi(f.imm, i, 0), lc, dead);
+            if canon >= 0 {
+                (dead', alias', cnt') = (si(dead, i, 1), si(alias, i, canon), cnt + 1);
+            };
+        };
+    };
+    if st.cnt == 0 { (f, 0) } else {
+        cand = ir_compact(f, st.dead, st.alias);
+        if ir_validate(cand) is [int] then (cand, st.cnt) else (f, 0)
+    }
+}
+
+local classify_hoist_kind(f: IrFunc, i: int, blk: int, hdr: int, ro: bool, prederef: [int]) -> int {
+    (op, im) = (gi(f.ops, i, -1), gi(f.imm, i, 0));
+    if is_const_op(op) { KIND[#const] } else if is_table_base_op(op)
+        || op == IR[#rodata_lut_load] && blk == hdr && no_traps_before(f, hdr, i) {
+        KIND[#base]
+    } else if is_bounds_op(op) && im == 0 { KIND[#bounds] } else if is_pure_int_arith(op) && im == 0
+        || is_pure_fp_op(op) { KIND[#pure] } else if ro
+        && (op == IR[#load_i64] || op == IR[#load_f64])
+        && im >= 0 {
+        base = gi(f.a0, i, -1);
+        if blk == hdr && no_traps_before(f, hdr, i)
+            || im <= gi(prederef, base, -1) then KIND[#len_load] else KIND[#none]
+    } else { KIND[#none] }
+}
+
+local const_pressure_ok(
+    k: int,
+    op: int,
+    gpr_l: int,
+    xmm_l: int,
+    nf: int,
+    ni: int,
+    cfg: LicmHoistPureConfig,
+) -> bool = if k != KIND[#const] { true } else if op == IR[#const_f64] {
+    xmm_l <= cfg.max_live_xmm && nf < cfg.max_hoist_f64
+} else { gpr_l <= cfg.max_live_gpr && ni < cfg.max_hoist_i64 };
+
+/// Computes the fixpoint hoist mask, per-kind counts, and pressure-skipped const count for one loop.
+local mark_loop_hoistable(
+    f: IrFunc,
+    lc: LoopCtx,
+    cfg: LicmHoistPureConfig,
+    prior_f64: int,
+    prior_i64: int,
+) -> MarkResult {
+    n = f.ops.len;
+    ro = licm_is_readonly(f, lc.vblk, lc.in_lp);
+    prederef = if ro then licm_prederef_max_off(f, lc.dom, lc.vblk, lc.pre, lc.in_lp) else [];
+    (gpr_l, xmm_l) = count_loop_live_regs(f, lc);
+    res = loop pass {
+        initial .hoist = fill_ints(n, 0);
+        initial .cnt = [0, 0, 0, 0, 0, 0];
+        initial .hf64 = prior_f64;
+        initial .hi64 = prior_i64;
+        initial .go = true;
+        while pass < n + 1 && go;
+        st = loop i {
+            initial .h = hoist;
+            initial .cc = cnt;
+            initial .nf = hf64;
+            initial .ni = hi64;
+            initial .chg = false;
+            while i < n;
+            blk = gi(lc.vblk, i, -1);
+            sec = gi(f.secret, i, 0) != 0 || gi(lc.taint, i, 0) != 0;
+            if gi(h, i, 0) == 0 && gi(lc.in_lp, blk, 0) != 0 && !sec {
+                k = classify_hoist_kind(f, i, blk, lc.hdr, ro, prederef);
+                op = gi(f.ops, i, -1);
+                pok = k != KIND[#none] && const_pressure_ok(k, op, gpr_l, xmm_l, nf, ni, cfg);
+                ok0 = pok && (!ir_uses_a0(op) || vreg_is_inv(gi(f.a0, i, -1), n, lc, h));
+                ok1 = ok0 && (!ir_uses_a1(op) || vreg_is_inv(gi(f.a1, i, -1), n, lc, h));
+                ok2 = ok1 && (!ir_uses_a2(op) || vreg_is_inv(gi(f.a2, i, -1), n, lc, h));
+                if ok2 {
+                    nf1 = if k == KIND[#const] && op == IR[#const_f64] then nf + 1 else nf;
+                    ni1 = if k == KIND[#const] && op == IR[#const_i64] then ni + 1 else ni;
+                    (h', cc', nf', ni', chg') = (si(h, i, k), si(cc, k, gi(cc, k, 0) + 1), nf1, ni1, true);
+                };
+            };
+        };
+        (hoist', cnt', hf64', hi64', go') = (st.h, st.cc, st.nf, st.ni, st.chg);
+    };
+    sp = loop i {
+        initial .c = 0;
+        while i < n;
+        (blk, op) = (gi(lc.vblk, i, -1), gi(f.ops, i, -1));
+        sec = gi(f.secret, i, 0) != 0 || gi(lc.taint, i, 0) != 0;
+        if gi(res.hoist, i, 0) == 0 && gi(lc.in_lp, blk, 0) != 0 && is_const_op(op) && !sec {
+            c' = c + 1;
+        };
+    }.c;
+    MarkResult(hoist: res.hoist, cnt: res.cnt, nf64: res.hf64, ni64: res.hi64, skipped_p: sp)
+}
+
+local count_all_loop_ops(f: IrFunc) -> int = match ir_validate_with_dom(f) {
+    (vi is IrValidInfo) -> {
+        (nb, e) = (f.num_blocks, licm_build_edges(f));
+        um = loop k {
+            initial .u = fill_ints(nb, 0);
+            while k < nb - 1;
+            hdr = nb - 1 - k;
+            (in_lp, has_be) = licm_collect_nat_loop(nb, vi.dom, e, hdr);
+            if has_be
+                && is_reducible_nat_loop(nb, vi.dom, e, hdr, in_lp)
+                && licm_find_preheader(f, vi.dom, e, hdr, in_lp, true) >= 0 {
+                u' = for b in 0..<nb { if gi(in_lp, b, 0) != 0 then 1 else gi(u, b, 0) };
+            };
+        }.u;
+        loop b {
+            initial .s = 0;
+            while b < nb;
+            s' = s + (if gi(um, b, 0) != 0 then gi(f.block_len, b, 0) else 0);
+        }.s
+    },
+    _ -> 0,
+};
+
+local step_one_loop(
+    cur: IrFunc,
+    vi: IrValidInfo,
+    seen0: Set(int),
+    cfg: LicmHoistPureConfig,
+    hf64_h: [int],
+    hi64_h: [int],
+) -> StepResult {
+    (nb, e, taint) = (cur.num_blocks, licm_build_edges(cur), ir_propagate_secret(cur));
+    r = loop k {
+        initial .found = false;
+        initial .nf = cur;
+        initial .fhdr = -1;
+        initial .cnt = [0, 0, 0, 0, 0, 0];
+        initial .dedup = 0;
+        initial .nf64 = 0;
+        initial .ni64 = 0;
+        initial .sp = 0;
+        initial .seen = seen0;
+        while k < nb - 1 && !found;
+        hdr = nb - 1 - k;
+        (in_lp, has_be) = licm_collect_nat_loop(nb, vi.dom, e, hdr);
+        if has_be && is_reducible_nat_loop(nb, vi.dom, e, hdr, in_lp) {
+            pre = licm_find_preheader(cur, vi.dom, e, hdr, in_lp, true);
+            if pre >= 0 {
+                seen' = seen.insert(hdr);
+                lc = LoopCtx(hdr:, pre:, in_lp:, vblk: vi.vblk, dom: vi.dom, taint:);
+                (pf, pi) = (gi(hf64_h, hdr, 0), gi(hi64_h, hdr, 0));
+                (df, dc) = dedup_loop_consts(cur, lc);
+                if dc > 0 {
+                    (found', nf', fhdr', dedup', nf64', ni64') = (true, df, hdr, dc, pf, pi);
+                } else {
+                    mr = mark_loop_hoistable(cur, lc, cfg, pf, pi);
+                    if sum_cnt(mr.cnt) > 0 {
+                        cand = licm_apply_hoist(cur, pre, mr.hoist);
+                        if ir_validate(cand) is [int] {
+                            (found', nf', fhdr', cnt', nf64', ni64') = (
+                                true,
+                                cand,
+                                hdr,
+                                mr.cnt,
+                                mr.nf64,
+                                mr.ni64,
+                            );
+                        };
+                    } else {
+                        sp' = sp + mr.skipped_p;
+                    };
+                };
+            };
+        };
+    };
+    StepResult(
+        found: r.found,
+        nf: r.nf,
+        fhdr: r.fhdr,
+        cnt: r.cnt,
+        dedup: r.dedup,
+        nf64: r.nf64,
+        ni64: r.ni64,
+        skipped_p: r.sp,
+        seen: r.seen,
+    )
+}
+
+/// Runs Low-ZIR loop-invariant pure-expression, constant-materialization, and invariant-length/bounds
+/// hoisting on [f] using [cfg]. Skips `@cryptosafe` verbatim and gates every rewrite via `ir_validate`.
+run_licm_hoist_pure_with_config(f: IrFunc, cfg: LicmHoistPureConfig) -> (IrFunc, LicmHoistPureStats) {
+    if f.cryptosafe {
+        return (f, licm_hoist_pure_stats_zero() with { fns_skipped_cryptosafe = 1 });
+    };
+    if f.num_blocks < 2 || f.ops.len == 0 || !(ir_validate(f) is [int]) {
+        return (f, licm_hoist_pure_stats_zero());
+    };
+    ops_before = count_all_loop_ops(f);
+    fp = loop step {
+        initial .cur = f;
+        initial .acc = [0, 0, 0, 0, 0, 0];
+        initial .c_dedup = 0;
+        initial .c_sp = 0;
+        initial .hf64_h = fill_ints(f.num_blocks, 0);
+        initial .hi64_h = fill_ints(f.num_blocks, 0);
+        initial .seen: Set(int) = Set();
+        initial .hit: Set(int) = Set();
+        initial .go = true;
+        while step < LIMIT[#max_pass] && go;
+        match ir_validate_with_dom(cur) {
+            (vi is IrValidInfo) -> {
+                sr = step_one_loop(cur, vi, seen, cfg, hf64_h, hi64_h);
+                if sr.found {
+                    a1 = for k in 0..<6 { gi(acc, k, 0) + gi(sr.cnt, k, 0) };
+                    (cur', acc', c_dedup', hf64_h', hi64_h', seen', hit') = (
+                        sr.nf,
+                        a1,
+                        c_dedup + sr.dedup,
+                        si(hf64_h, sr.fhdr, sr.nf64),
+                        si(hi64_h, sr.fhdr, sr.ni64),
+                        sr.seen,
+                        hit.insert(sr.fhdr),
+                    );
+                } else {
+                    (c_sp', seen', go') = (sr.skipped_p, sr.seen, false);
+                };
+            },
+            _ -> {
+                go' = false;
+            },
+        };
+    };
+    ops_after = count_all_loop_ops(fp.cur);
+    (
+        fp.cur,
+        LicmHoistPureStats(
+            loops_analyzed: fp.seen.len(),
+            loops_hoisted: fp.hit.len(),
+            consts_hoisted: gi(fp.acc, 1, 0),
+            consts_deduped: fp.c_dedup,
+            table_bases_hoisted: gi(fp.acc, 2, 0),
+            pure_ops_hoisted: gi(fp.acc, 3, 0),
+            len_loads_hoisted: gi(fp.acc, 4, 0),
+            bounds_ops_hoisted: gi(fp.acc, 5, 0),
+            total_hoisted: sum_cnt(fp.acc),
+            loop_ops_before: ops_before,
+            loop_ops_after: ops_after,
+            skipped_pressure_consts: fp.c_sp,
+            fns_skipped_cryptosafe: 0,
+        ),
+    )
+}
+
+/// Runs Low-ZIR loop-invariant hoisting with default `w226_03` P2 pressure caps, returning `(out, stats)`.
+run_licm_hoist_pure_with_stats(f: IrFunc) -> (IrFunc, LicmHoistPureStats) = run_licm_hoist_pure_with_config(
+    f,
+    licm_hoist_pure_config_default(),
+);
+
+/// Runs Low-ZIR loop-invariant hoisting with default `w226_03` P2 pressure caps, returning only [IrFunc].
+run_licm_hoist_pure(f: IrFunc) -> IrFunc {
+    (out, _) = run_licm_hoist_pure_with_stats(f);
+    out
+}

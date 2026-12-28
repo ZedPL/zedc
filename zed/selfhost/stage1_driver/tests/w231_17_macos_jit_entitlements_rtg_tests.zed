@@ -1,0 +1,494 @@
+//! Pure-Zed RED->GREEN verification suite (`w231_17`, `PortCaps = []`, zero Xcode / `codesign` tools) for
+//! macOS Mach-O `LC_CODE_SIGNATURE` ad-hoc & Hardened Runtime JIT entitlement blobs:
+//! 1. Full `macho64_link_entitled` (`aarch64-macos` 16 KiB & `x86_64-macos` 4 KiB) across all 3 presets
+//!    (`zedc_jit_entitlements`, `minimal_jit_entitlements`, `aot_hardened_entitlements`), checking
+//!    `com.apple.security.cs.allow-jit`, `com.apple.security.cs.allow-unsigned-executable-memory`,
+//!    `com.apple.security.cs.disable-library-validation`, `CS_ADHOC | CS_RUNTIME`, `CS_EXECSEG_JIT`, special
+//!    slot `-5` SHA-256 digest, 4 KiB page hashes, CDHash, `audit_macho64`, and `macho_verify_codesign`.
+//! 2. `resign_macho_with_entitlements` upgrade from plain `macho64_link` + 7 fail-closed negative controls
+//!    (code tamper, XML tamper, `<false/>` plist spoof, overlapping `hashOffset`, dirty special slot `-4`,
+//!    `execSegLimit` mismatch, and invalid/truncated Mach-O rejection).
+//! 3. Pure-Zed signed `MH_DYLIB` (`#arm64` 16 KiB & `#x86_64` 4 KiB) + wrong-arch & tamper negative controls.
+//! 4. Apple Silicon ABI JIT hook plan (`MAP_JIT`, `_pthread_jit_write_protect_np`, `_sys_icache_invalidate`).
+//! 5. Darwin `libSystem` `mmap`/`munmap` `MAP_JIT` W^X VM enforcement + `#perm`/`#inval` negative controls.
+//! 6. End-to-end Hardened Runtime `MAP_JIT` + `pthread_jit_write_protect_np` W^X state machine gated by real
+//!    `audit_macho_entitled_image` entitlements (`allow-jit`, `CS_EXECSEG_JIT`) and `abi_jit_hook_plan`.
+
+PortCaps = [];
+
+import abi.consts.{ABI_GEOM};
+import abi.spec.{abi_apple_reloc_descriptors, abi_jit_hook_plan, abi_mangle_symbol, abi_spec_for_tag};
+import driver.pure_zed_be.audit.{audit_macho64};
+import dynlib.zabi_macho_dylib_emitter.{
+    MachoDylibSpec,
+    MachoDylibSummary,
+    macho_dylib_dep,
+    macho_dylib_export,
+    macho_emit_dylib,
+    macho_verify_dylib,
+};
+import link.cross_os_image_parity.{macho_verify_codesign};
+import link.link_bytes.{gb, push_str, push_u32_be, read_u32, read_u32_end, sb};
+import link.macho64_codesign.{CS_CFG};
+import link.macho64_link.{macho64_link, macho64_link_entitled};
+import link.macho_codesign_entitlements.{
+    MACHO_ENT_CFG,
+    MachoEntitledAudit,
+    MachoEntitlementsSpec,
+    aot_hardened_entitlements,
+    audit_macho_entitled_image,
+    entitled_codesign_blob,
+    entitled_codesign_size,
+    minimal_jit_entitlements,
+    resign_macho_with_entitlements,
+    verify_entitled_codesign,
+    zedc_jit_entitlements,
+};
+import link.macho_consts.{MACHO_LC};
+import link.sha256.{sha256_bytes};
+import link.unit_image.{
+    UI_LIB,
+    UI_SEC,
+    UnitImage,
+    ui_add_atom,
+    ui_add_import,
+    ui_add_root,
+    ui_set_entry,
+    unit_image_new,
+};
+import rt_os.os_macos_libsystem as osl;
+
+/// Named Mach-O, Hardened Runtime codesign, and Darwin `MAP_JIT` constants.
+local CFG = {
+    #page16k -> 16384,
+    #page4k -> 4096,
+    #ver100 -> 0x00010000,
+    #csAdhocRuntime -> 0x00010002,
+    #execsegJitFull -> 0x0051,
+    #execsegJitMin -> 0x0041,
+    #execsegAotOnly -> 0x0001,
+    #protRwx -> 7,
+    #protWx -> 6,
+    #mapPrivAnon -> 0x1002,
+    #mapPrivAnonJit -> 0x1802,
+    #mapPrivJitNoAnon -> 0x0802,
+    #mapSharedAnonJit -> 0x1801,
+};
+
+/// Hardened Runtime `MAP_JIT` + `pthread_jit_write_protect_np` W^X region mode.
+type JitWxMode = #unmapped | #writable | #executable;
+
+/// Hardened Runtime `MAP_JIT` + `pthread_jit_write_protect_np` transition result status.
+type JitWxStatus = #ok | #noEntitlement | #noMapJit | #wxViolation | #roViolation | #invalidOp;
+
+/// End-to-end Apple Silicon JIT region state bound to a verified `MachoEntitledAudit`.
+struct JitWxRegion {
+    has_allow_jit: bool,
+    has_execseg_jit: bool,
+    has_map_jit: bool,
+    mode: JitWxMode,
+    icache_flushes: int,
+    status: JitWxStatus,
+}
+
+/// Builds a minimal Mach-O 64 `UnitImage` targeting `aarch64-macos` or `x86_64-macos`.
+local mk_macos_unit(a64: bool) -> UnitImage {
+    isa = if a64 then #aarch64 else #x86_64;
+    code = if a64 then [0xC0, 0x03, 0x5F, 0xD6] else [0x31, 0xC0, 0xC3];
+    unit_image_new(isa)
+        .ui_add_atom("main", UI_SEC[#text], code, 4, 0)
+        .ui_add_import(UI_LIB[#libsystem], "_exit", 0)
+        .ui_add_root(0)
+        .ui_set_entry(0)
+}
+
+/// Returns `true` when [xs] contains at least one non-zero byte.
+local has_nonzero(xs: [int]) -> bool = loop i {
+    initial .nz = false;
+    while i < xs.len && !nz;
+    nz' = gb(xs, i) != 0;
+}.nz;
+
+/// Overwrites big-endian 32-bit word [v] at [off] inside [buf].
+local patch_be32(buf: [int], off: int, v: int) -> [int] = buf
+    .sb(off, bitAnd(shr(v, 24), 0xFF))
+    .sb(off + 1, bitAnd(shr(v, 16), 0xFF))
+    .sb(off + 2, bitAnd(shr(v, 8), 0xFF))
+    .sb(off + 3, bitAnd(v, 0xFF));
+
+/// Locates `LC_CODE_SIGNATURE` `(dataoff, datasize)` inside Mach-O 64 image [img].
+local find_cs_lc(img: [int]) -> (bool, int, int) {
+    ncmds = read_u32(img, 16);
+    end_c = 32 + read_u32(img, 20);
+    sc = loop i {
+        initial .off = 32;
+        initial .found = false;
+        initial .doff = 0;
+        initial .dsz = 0;
+        while i < ncmds && !found && off + 8 <= end_c;
+        cmd = read_u32(img, off);
+        csz = read_u32(img, off + 4);
+        if cmd == MACHO_LC[#codeSignature] && csz == 16 {
+            found' = true;
+            doff' = read_u32(img, off + 8);
+            dsz' = read_u32(img, off + 12);
+        };
+        off' = off + csz;
+    };
+    (sc.found, sc.doff, sc.dsz)
+}
+
+/// Checks one entitled Mach-O 64 image against expected flags, entitlement booleans, and dual auditors.
+local check_entitled_img(
+    a64: bool,
+    ident: Utf8String,
+    spec: MachoEntitlementsSpec,
+    want_execseg: int,
+    want_jit: bool,
+    want_uexec: bool,
+) -> bool = match macho64_link_entitled(mk_macos_unit(a64), ident, spec) {
+    #linkError -> false,
+    img -> {
+        au = audit_macho_entitled_image(img);
+        cs = macho_verify_codesign(img);
+        m_ok = match audit_macho64(img, a64) { #ok -> true, #err(_) -> false };
+        au.ok
+            && au.ent_hash_ok
+            && au.code_hashes_ok
+            && au.cs_flags == CFG[#csAdhocRuntime]
+            && au.execseg_flags == want_execseg
+            && au.n_special_slots == MACHO_ENT_CFG[#nSpecialSlotsEnt]
+            && au.has_allow_jit == want_jit
+            && au.has_allow_unsigned_exec_mem == want_uexec
+            && au.has_disable_library_validation
+            && au.cdhash.len == 32
+            && has_nonzero(au.cdhash)
+            && cs.ok
+            && m_ok
+    },
+};
+
+/// Suite 1: Hardened Runtime + JIT entitlement presets on `aarch64-macos` and `x86_64-macos` (zero Xcode).
+local test_entitled_presets_arm64_x64() -> int {
+    full = zedc_jit_entitlements();
+    min_j = minimal_jit_entitlements();
+    aot = aot_hardened_entitlements();
+    if !check_entitled_img(true, "org.zedpl.jit.arm64", full, CFG[#execsegJitFull], true, true) {
+        11
+    } else if !check_entitled_img(false, "org.zedpl.jit.x64", full, CFG[#execsegJitFull], true, true) {
+        12
+    } else if !check_entitled_img(true, "org.zedpl.minjit.arm64", min_j, CFG[#execsegJitMin], true, false) {
+        13
+    } else if !check_entitled_img(false, "org.zedpl.minjit.x64", min_j, CFG[#execsegJitMin], true, false) {
+        14
+    } else if !check_entitled_img(true, "org.zedpl.aot.arm64", aot, CFG[#execsegAotOnly], false, false) {
+        15
+    } else if !check_entitled_img(false, "org.zedpl.aot.x64", aot, CFG[#execsegAotOnly], false, false) {
+        16
+    } else { 0 }
+}
+
+/// Builds a validly hashed entitled SuperBlob whose plist sets both JIT keys to `<false/>` (spoof control).
+local build_false_plist_blob(base_blob: [int], s0: int, ho: int) -> [int] {
+    xml_f = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\"><dict>"
+        ++ "<key>com.apple.security.cs.allow-jit</key>\n    <false/>\n"
+        ++ "<key>com.apple.security.cs.allow-unsigned-executable-memory</key>\n    <false/>\n"
+        ++ "</dict></plist>\n";
+    eb = push_u32_be([], MACHO_ENT_CFG[#magicEmbeddedEntitlements])
+        .push_u32_be(8 + xml_f.byte_len)
+        .push_str(xml_f);
+    eh = sha256_bytes(eb);
+    cd_len = read_u32_end(base_blob, s0 + 4, false);
+    sb0 = push_u32_be([], CS_CFG[#magicEmbeddedSignature])
+        .push_u32_be(28 + cd_len + eb.len)
+        .push_u32_be(2)
+        .push_u32_be(0)
+        .push_u32_be(28)
+        .push_u32_be(5)
+        .push_u32_be(28 + cd_len);
+    sb1 = loop i {
+        initial .out = sb0;
+        while i < cd_len;
+        v = if i >= ho - 160 && i < ho - 128 { gb(eh, i - (ho - 160)) } else { gb(base_blob, s0 + i) };
+        out*.push(v);
+    }.out;
+    loop i {
+        initial .out = sb1;
+        while i < eb.len;
+        out*.push(gb(eb, i));
+    }.out
+}
+
+/// Suite 2: `resign_macho_with_entitlements` upgrade + 7 fail-closed RED->GREEN negative soundness controls.
+local test_resign_and_tamper_neg_controls() -> int {
+    spec = zedc_jit_entitlements();
+    plain = match macho64_link(mk_macos_unit(true), "org.zedpl.plain") { #linkError -> [], img -> img };
+    resigned = match resign_macho_with_entitlements(plain, "org.zedpl.resigned", spec) {
+        #invalidMacho -> [],
+        img -> img,
+    };
+    if plain.len == 0 || resigned.len == 0 {
+        return 21;
+    };
+    au = audit_macho_entitled_image(resigned);
+    (cs_ok, doff, dsz) = find_cs_lc(resigned);
+    want_sz = entitled_codesign_size(doff, "org.zedpl.resigned", spec);
+    if !au.ok || !cs_ok || dsz != want_sz || !au.has_allow_jit || !au.has_allow_unsigned_exec_mem {
+        return 22;
+    };
+    s1_off = read_u32_end(resigned, doff + 24, false);
+    s0_img = read_u32_end(resigned, doff + 16, false);
+    bad_code = audit_macho_entitled_image(sb(resigned, 40, bitXor(gb(resigned, 40), 0xFF)));
+    bad_xml = audit_macho_entitled_image(
+        sb(resigned, doff + s1_off + 12, bitXor(gb(resigned, doff + s1_off + 12), 1)),
+    );
+    bad_lim = audit_macho_entitled_image(patch_be32(resigned, doff + s0_img + 76, 99999));
+    if bad_code.ok || bad_xml.ok || bad_xml.ent_hash_ok || bad_lim.ok {
+        return 23;
+    };
+    tiny = [0xCF, 0xFA, 0xED, 0xFE, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    b0 = entitled_codesign_blob(tiny, tiny.len, "org.zedpl.spoof", 0, tiny.len, spec);
+    s0 = read_u32_end(b0, 16, false);
+    ho = read_u32_end(b0, s0 + 16, false);
+    bad_ho = verify_entitled_codesign(tiny, tiny.len, patch_be32(b0, s0 + 16, 160));
+    bad_s4 = verify_entitled_codesign(tiny, tiny.len, sb(b0, s0 + ho - 120, 0x42));
+    af = verify_entitled_codesign(tiny, tiny.len, build_false_plist_blob(b0, s0, ho));
+    if bad_ho.ok || bad_s4.ok || !af.ok || af.has_allow_jit || af.has_allow_unsigned_exec_mem {
+        return 24;
+    };
+    bad_id = match resign_macho_with_entitlements(plain, "", spec) { #invalidMacho -> true, _ -> false };
+    bad_tr = match resign_macho_with_entitlements([0xCF, 0xFA, 0xED, 0xFE], "org.zedpl.x", spec) {
+        #invalidMacho -> true,
+        _ -> false,
+    };
+    if !bad_id || !bad_tr { 25 } else { 0 }
+}
+
+/// Suite 3: Signed Apple Silicon 16 KiB & x86-64 4 KiB `MH_DYLIB` (`LC_CODE_SIGNATURE`, zero Xcode).
+local test_signed_macho_dylib_no_xcode() -> int {
+    ver = CFG[#ver100];
+    arm_spec = MachoDylibSpec(
+        arch: #arm64,
+        page_size: CFG[#page16k],
+        base_vmaddr: 0,
+        install_name: "@rpath/libzed_be_arm64.dylib",
+        current_version: ver,
+        compat_version: ver,
+        deps: [macho_dylib_dep("/usr/lib/libSystem.B.dylib", ver, ver)],
+        text_bytes: [0xC0, 0x03, 0x5F, 0xD6, 0x1F, 0x20, 0x03, 0xD5],
+        got_bytes: [0, 0, 0, 0, 0, 0, 0, 0],
+        abi_bytes: [0x5A, 0x41, 0x42, 0x49, 1, 0, 0, 0],
+        linkedit_bytes: [1, 2, 3, 4],
+        exports: [macho_dylib_export("zed_jit_entry", 0)],
+    );
+    x64_spec = arm_spec with {
+        arch = #x86_64,
+        page_size = CFG[#page4k],
+        install_name = "@rpath/libzed_be_x64.dylib",
+    };
+    arm_ok = match macho_emit_dylib(arm_spec) {
+        (img is [int]) -> {
+            v_ok = match macho_verify_dylib(img, #arm64) { (s is MachoDylibSummary) -> true, _ -> false };
+            w_rej = match macho_verify_dylib(img, #x86_64) { #badCpuType -> true, _ -> false };
+            cs = macho_verify_codesign(img);
+            t_code = macho_verify_codesign(sb(img, 4096, bitXor(gb(img, 4096), 1)));
+            t_cs = macho_verify_codesign(sb(img, cs.dataoff, bitXor(gb(img, cs.dataoff), 1)));
+            v_ok
+                && w_rej
+                && cs.ok
+                && cs.cd_digest.len == 32
+                && has_nonzero(cs.cd_digest)
+                && !t_code.ok
+                && !t_cs.ok
+        },
+        _ -> false,
+    };
+    x64_ok = match macho_emit_dylib(x64_spec) {
+        (img is [int]) -> {
+            v_ok = match macho_verify_dylib(img, #x86_64) { (s is MachoDylibSummary) -> true, _ -> false };
+            w_rej = match macho_verify_dylib(img, #arm64) { #badCpuType -> true, _ -> false };
+            cs = macho_verify_codesign(img);
+            v_ok && w_rej && cs.ok && cs.cd_digest.len == 32 && has_nonzero(cs.cd_digest)
+        },
+        _ -> false,
+    };
+    if !arm_ok { 31 } else if !x64_ok { 32 } else { 0 }
+}
+
+/// Suite 4: Apple Silicon ABI JIT hook plan (`MAP_JIT` + `_pthread_jit_write_protect_np` + icache flush).
+local test_apple_abi_jit_hooks() -> int {
+    a64 = abi_spec_for_tag(#aarch64Macos);
+    jit = abi_jit_hook_plan(a64);
+    relocs = abi_apple_reloc_descriptors(a64);
+    x64_mac = abi_jit_hook_plan(abi_spec_for_tag(#x86_64Macos));
+    lin_a64 = abi_spec_for_tag(#aarch64Linux);
+    lin_jit = abi_jit_hook_plan(lin_a64);
+    win_jit = abi_jit_hook_plan(abi_spec_for_tag(#x86_64Windows));
+    want_mj = ABI_GEOM[#mapJitFlag] else #notFound -> -1;
+    darw_mj = osl.DARWIN_ABI[#mapJit] else #notFound -> -2;
+    if !jit.enabled || jit.map_jit_flag != want_mj || jit.map_jit_flag != darw_mj {
+        41
+    } else if jit.write_protect_sym != "_pthread_jit_write_protect_np"
+        || jit.icache_invalidate_sym != "_sys_icache_invalidate" { 42 } else if relocs.len != 5
+        || abi_mangle_symbol(a64, "pthread_jit_write_protect_np") != "_pthread_jit_write_protect_np"
+        || abi_mangle_symbol(lin_a64, "pthread_jit_write_protect_np") != "pthread_jit_write_protect_np" {
+        43
+    } else if x64_mac.enabled
+        || lin_jit.enabled
+        || win_jit.enabled
+        || lin_jit.map_jit_flag != 0
+        || lin_jit.write_protect_sym != "" { 44 } else { 0 }
+}
+
+/// Suite 5: Darwin `libSystem` `mmap`/`munmap` `MAP_JIT` W^X VM enforcement & `#perm`/`#inval` controls.
+local test_darwin_map_jit_wx_vm() -> int {
+    if osl.macos_symbol_for_op(#mmap, true) != "_mmap"
+        || osl.macos_symbol_for_op(#munmap, true) != "_munmap" {
+        return 50;
+    };
+    vm64 = osl.macos_vm_new(true);
+    vmx = osl.macos_vm_new(false);
+    p16 = CFG[#page16k];
+    p4 = CFG[#page4k];
+    ok_a64 = match osl.macos_vm_mmap(vm64, 5000, CFG[#protRwx], CFG[#mapPrivAnonJit], -1, 0) {
+        (vm1, addr) -> {
+            al_ok = addr > 0 && addr mod p16 == 0 && vm1.next_addr - addr == p16;
+            un_ok = match osl.macos_vm_munmap(vm1, addr, 5000) {
+                (vm2 is osl.DarwinVmMap) -> vm2.regions.len == 1,
+                _ -> false,
+            };
+            bad_un = match osl.macos_vm_munmap(vm1, addr + p4, p4) { #inval -> true, _ -> false };
+            al_ok && un_ok && bad_un
+        },
+        _ -> false,
+    };
+    ok_x64 = match osl.macos_vm_mmap(vmx, 128, CFG[#protRwx], CFG[#mapPrivAnonJit], -1, 0) {
+        (vm1, addr) -> addr > 0 && addr mod p4 == 0 && vm1.next_addr - addr == p4,
+        _ -> false,
+    };
+    n1 = match osl.macos_vm_mmap(vm64, p16, CFG[#protRwx], CFG[#mapPrivAnon], -1, 0) {
+        #perm -> true,
+        _ -> false,
+    };
+    n2 = match osl.macos_vm_mmap(vm64, p16, CFG[#protWx], CFG[#mapPrivAnon], -1, 0) {
+        #perm -> true,
+        _ -> false,
+    };
+    n3 = match osl.macos_vm_mmap(vm64, p16, CFG[#protRwx], CFG[#mapPrivJitNoAnon], -1, 0) {
+        #inval -> true,
+        _ -> false,
+    };
+    n4 = match osl.macos_vm_mmap(vm64, p16, CFG[#protRwx], CFG[#mapSharedAnonJit], -1, 0) {
+        #inval -> true,
+        _ -> false,
+    };
+    n5 = match osl.macos_vm_mmap(vm64, p16, CFG[#protRwx], CFG[#mapPrivAnonJit], 3, 0) {
+        #inval -> true,
+        _ -> false,
+    };
+    n6 = match osl.macos_vm_mmap(vm64, p16, CFG[#protRwx], CFG[#mapPrivAnonJit], -1, p16) {
+        #inval -> true,
+        _ -> false,
+    };
+    if !ok_a64 { 51 } else if !ok_x64 { 52 } else if !(n1 && n2 && n3 && n4 && n5 && n6) { 53 } else { 0 }
+}
+
+/// Initializes a `JitWxRegion` directly from a real `MachoEntitledAudit` and `MAP_JIT` flag.
+local jit_wx_from_audit(au: MachoEntitledAudit, has_map_jit: bool) -> JitWxRegion = JitWxRegion(
+    has_allow_jit: au.ok && au.has_allow_jit,
+    has_execseg_jit: au.ok && bitAnd(au.execseg_flags, MACHO_ENT_CFG[#execsegJit]) != 0,
+    has_map_jit:,
+    mode: #unmapped,
+    icache_flushes: 0,
+    status: #ok,
+);
+
+/// Evaluates Apple Silicon `MAP_JIT` + `pthread_jit_write_protect_np` W^X transitions: `0`=mmap(`MAP_JIT`),
+/// `1`=`write_protect(0)`, `2`=emit, `3`=`write_protect(1)`+icache, `4`=exec.
+local jit_wx_step(st: JitWxRegion, op: int) -> JitWxRegion = if !st.has_allow_jit || !st.has_execseg_jit {
+    st with { status = #noEntitlement }
+} else if !st.has_map_jit { st with { status = #noMapJit } } else if op == 0 {
+    st with { mode = #writable, status = #ok }
+} else if op == 1 {
+    if st.mode == #unmapped { st with { status = #invalidOp } } else {
+        st with { mode = #writable, status = #ok }
+    }
+} else if op == 2 {
+    if st.mode == #writable { st with { status = #ok } } else { st with { status = #roViolation } }
+} else if op == 3 {
+    if st.mode == #unmapped { st with { status = #invalidOp } } else {
+        st with { mode = #executable, icache_flushes = st.icache_flushes + 1, status = #ok }
+    }
+} else if op == 4 {
+    if st.mode == #executable { st with { status = #ok } } else { st with { status = #wxViolation } }
+} else { st with { status = #invalidOp } };
+
+/// Suite 6: End-to-end `LC_CODE_SIGNATURE` audit -> `MAP_JIT` + `pthread_jit_write_protect_np` W^X lifecycle.
+local test_hardened_jit_wx_lifecycle() -> int {
+    jit_img = match macho64_link_entitled(mk_macos_unit(true), "org.zedpl.wx", zedc_jit_entitlements()) {
+        #linkError -> [],
+        img -> img,
+    };
+    aot_img = match macho64_link_entitled(mk_macos_unit(true), "org.zedpl.aot", aot_hardened_entitlements()) {
+        #linkError -> [],
+        img -> img,
+    };
+    if jit_img.len == 0 || aot_img.len == 0 {
+        return 60;
+    };
+    base = jit_wx_from_audit(audit_macho_entitled_image(jit_img), true);
+    s0 = jit_wx_step(base, 0);
+    s1 = jit_wx_step(s0, 2);
+    s2 = jit_wx_step(s1, 3);
+    s3 = jit_wx_step(s2, 4);
+    s4 = jit_wx_step(s3, 1);
+    s5 = jit_wx_step(s4, 2);
+    s6 = jit_wx_step(s5, 3);
+    s7 = jit_wx_step(s6, 4);
+    if s0.status != #ok
+        || s0.mode != #writable
+        || s1.status != #ok
+        || s2.status != #ok
+        || s2.mode != #executable
+        || s3.status != #ok
+        || s4.mode != #writable
+        || s5.status != #ok
+        || s6.mode != #executable
+        || s7.status != #ok
+        || s7.icache_flushes != 2 {
+        return 61;
+    };
+    wx_err = jit_wx_step(s0, 4).status == #wxViolation;
+    ro_err = jit_wx_step(s2, 2).status == #roViolation;
+    aot_base = jit_wx_from_audit(audit_macho_entitled_image(aot_img), true);
+    no_ent = jit_wx_step(aot_base, 0).status == #noEntitlement;
+    no_esg = jit_wx_step(base with { has_execseg_jit = false }, 0).status == #noEntitlement;
+    no_mj = jit_wx_step(jit_wx_from_audit(audit_macho_entitled_image(jit_img), false), 0).status == #noMapJit;
+    unm_wp = jit_wx_step(base, 1).status == #invalidOp && jit_wx_step(base, 3).status == #invalidOp;
+    if !(wx_err && ro_err && no_ent && no_esg && no_mj && unm_wp) { 62 } else { 0 }
+}
+
+/// Entrypoint running all 6 pure-Zed macOS JIT entitlements & codesign RED->GREEN suites (`0` = PASS).
+main() -> int {
+    r1 = test_entitled_presets_arm64_x64();
+    if r1 != 0 {
+        return r1;
+    };
+    r2 = test_resign_and_tamper_neg_controls();
+    if r2 != 0 {
+        return r2;
+    };
+    r3 = test_signed_macho_dylib_no_xcode();
+    if r3 != 0 {
+        return r3;
+    };
+    r4 = test_apple_abi_jit_hooks();
+    if r4 != 0 {
+        return r4;
+    };
+    r5 = test_darwin_map_jit_wx_vm();
+    if r5 != 0 {
+        return r5;
+    };
+    test_hardened_jit_wx_lifecycle()
+}

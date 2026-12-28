@@ -1,0 +1,498 @@
+//! Pure-Zed Low-ZIR Scalar Replacement of Aggregates (SROA) peephole pass (`PortCaps = []`) for non-escaping
+//! tuples, small records (<= 8 words, `rc_mask == 0`, or word-aligned `rt_stack_alloca`), fat slices
+//! `(ptr, len)`, and Hurwitz pairs (`Complex` / `Quaternion`), with fail-closed escape, dominance, type,
+//! alignment, `#secret`, `@cryptosafe`, and `ir_validate` soundness gates.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, ir_uses_a0, ir_uses_a1, ir_uses_a2, ir_uses_call_args};
+import ir_dom.{DomTree, ir_build_dom_tree, ir_dom_inst_dominates};
+import ir_validate.{ir_build_block_map, ir_validate};
+
+/// Summary counters returned by [optimize_fat_slice_sroa_fn] and [optimize_fat_slice_sroa_workspace].
+struct FatSliceSroaStats {
+    tuples_scalarized: int,
+    records_scalarized: int,
+    fat_slices_scalarized: int,
+    hurwitz_scalarized: int,
+    loads_scalarized: int,
+    stores_eliminated: int,
+    rc_ops_eliminated: int,
+    fns_skipped_cryptosafe: int,
+    rejected_escape: int,
+    rejected_secret: int,
+    rejected_rc_or_size: int,
+    rejected_type_or_align: int,
+    rejected_dom_or_init: int,
+}
+
+local struct Ctx { f: IrFunc, fn_cnt: int, exts: [Utf8String], vblk: [int], dom: DomTree }
+
+local struct CandSpec { kind: int, n_slots: int, rej: int, init_vals: [int] }
+
+local struct ScanAcc {
+    rej: int,
+    rem: [int],
+    repl: [int],
+    slot_val: [int],
+    slot_def: [int],
+    slot_multi: [int],
+    loads: int,
+    stores: int,
+    rc_ops: int,
+}
+
+/// Returns a zeroed [FatSliceSroaStats] record.
+fat_slice_sroa_stats_zero() -> FatSliceSroaStats = FatSliceSroaStats(
+    tuples_scalarized: 0,
+    records_scalarized: 0,
+    fat_slices_scalarized: 0,
+    hurwitz_scalarized: 0,
+    loads_scalarized: 0,
+    stores_eliminated: 0,
+    rc_ops_eliminated: 0,
+    fns_skipped_cryptosafe: 0,
+    rejected_escape: 0,
+    rejected_secret: 0,
+    rejected_rc_or_size: 0,
+    rejected_type_or_align: 0,
+    rejected_dom_or_init: 0,
+);
+
+/// Adds two [FatSliceSroaStats] records field-by-field.
+fat_slice_sroa_stats_add(a: FatSliceSroaStats, b: FatSliceSroaStats) -> FatSliceSroaStats = FatSliceSroaStats(
+    tuples_scalarized: a.tuples_scalarized + b.tuples_scalarized,
+    records_scalarized: a.records_scalarized + b.records_scalarized,
+    fat_slices_scalarized: a.fat_slices_scalarized + b.fat_slices_scalarized,
+    hurwitz_scalarized: a.hurwitz_scalarized + b.hurwitz_scalarized,
+    loads_scalarized: a.loads_scalarized + b.loads_scalarized,
+    stores_eliminated: a.stores_eliminated + b.stores_eliminated,
+    rc_ops_eliminated: a.rc_ops_eliminated + b.rc_ops_eliminated,
+    fns_skipped_cryptosafe: a.fns_skipped_cryptosafe + b.fns_skipped_cryptosafe,
+    rejected_escape: a.rejected_escape + b.rejected_escape,
+    rejected_secret: a.rejected_secret + b.rejected_secret,
+    rejected_rc_or_size: a.rejected_rc_or_size + b.rejected_rc_or_size,
+    rejected_type_or_align: a.rejected_type_or_align + b.rejected_type_or_align,
+    rejected_dom_or_init: a.rejected_dom_or_init + b.rejected_dom_or_init,
+);
+
+/// Returns total scalarized aggregates across all four families.
+fat_slice_sroa_total_scalarized(st: FatSliceSroaStats) -> int = st.tuples_scalarized
+    + st.records_scalarized
+    + st.fat_slices_scalarized
+    + st.hurwitz_scalarized;
+
+// 5=dom/init.
+local add_rej(st: FatSliceSroaStats, rej: int) -> FatSliceSroaStats = if rej == 1 {
+    st with { rejected_escape = st.rejected_escape + 1 }
+} else if rej == 2 { st with { rejected_secret = st.rejected_secret + 1 } } else if rej == 3 {
+    st with { rejected_rc_or_size = st.rejected_rc_or_size + 1 }
+} else if rej == 4 { st with { rejected_type_or_align = st.rejected_type_or_align + 1 } } else if rej == 5 {
+    st with { rejected_dom_or_init = st.rejected_dom_or_init + 1 }
+} else { st };
+
+local add_kind(st: FatSliceSroaStats, kind: int, ld: int, sv: int, rc: int) -> FatSliceSroaStats = st with {
+    tuples_scalarized = st.tuples_scalarized + (if kind == 1 then 1 else 0),
+    records_scalarized = st.records_scalarized + (if kind == 2 then 1 else 0),
+    fat_slices_scalarized = st.fat_slices_scalarized + (if kind == 3 then 1 else 0),
+    hurwitz_scalarized = st.hurwitz_scalarized + (if kind == 4 then 1 else 0),
+    loads_scalarized = st.loads_scalarized + ld,
+    stores_eliminated = st.stores_eliminated + sv,
+    rc_ops_eliminated = st.rc_ops_eliminated + rc,
+};
+
+local ext_name(cx: Ctx, i: int) -> Utf8String {
+    op = gi(cx.f.ops, i, -1);
+    ei = if op == IR[#call] || op == IR[#call_word] then gi(cx.f.a0, i, -1) - cx.fn_cnt else -1;
+    if ei >= 0 && ei < cx.exts.len then cx.exts[ei] else ""
+}
+
+local const_i64_or(f: IrFunc, v: int, def: int) -> int = if v >= 0
+    && v < f.ops.len
+    && gi(f.ops, v, -1) == IR[#const_i64] then gi(f.imm, v, def) else def;
+
+local call_arg(f: IrFunc, i: int, k: int) -> int = if k >= 0 && k < gi(f.a2, i, 0) then gi(
+    f.call_args,
+    gi(f.a1, i, 0) + k,
+    -1,
+) else -1;
+
+local collect_args(f: IrFunc, i: int, cnt: int) -> [int] = loop k {
+    initial .acc: [int] = [];
+    while k < cnt;
+    acc' = acc.push(call_arg(f, i, k));
+}.acc;
+
+local classify_alloc_call(f: IrFunc, i: int, nm: Utf8String) -> CandSpec {
+    cnt = gi(f.a2, i, 0);
+    if nm == "s1_pair_new" || nm == "s1_box_pair" {
+        if cnt == 2 { CandSpec(kind: 1, n_slots: 2, rej: 0, init_vals: collect_args(f, i, 2)) } else {
+            CandSpec(kind: 1, n_slots: 0, rej: 3, init_vals: [])
+        }
+    } else if nm == "s1_box_pair_rc" {
+        if cnt == 3 && const_i64_or(f, call_arg(f, i, 2), -1) == 0 {
+            CandSpec(kind: 1, n_slots: 2, rej: 0, init_vals: collect_args(f, i, 2))
+        } else { CandSpec(kind: 1, n_slots: 2, rej: 3, init_vals: []) }
+    } else if nm == "s1_tuple_new" {
+        if cnt >= 1 && cnt <= 8 {
+            CandSpec(kind: 1, n_slots: cnt, rej: 0, init_vals: collect_args(f, i, cnt))
+        } else { CandSpec(kind: 1, n_slots: 0, rej: 3, init_vals: []) }
+    } else if nm == "s1_box_alloc" || nm == "s1_rec_new" || nm == "zed_s1_alloc" {
+        nw = const_i64_or(f, call_arg(f, i, 0), -1);
+        rc_ok = const_i64_or(f, call_arg(f, i, 1), -1) == 0;
+        if cnt == 2 && nw >= 1 && nw <= 8 && rc_ok {
+            CandSpec(kind: 2, n_slots: nw, rej: 0, init_vals: fill_ints(nw, -1))
+        } else { CandSpec(kind: 2, n_slots: 0, rej: 3, init_vals: []) }
+    } else if nm == "s1_fat_slice_new" || nm == "s1_slice_new" || nm == "s1_slice_from_raw" {
+        if cnt == 2 { CandSpec(kind: 3, n_slots: 2, rej: 0, init_vals: collect_args(f, i, 2)) } else {
+            CandSpec(kind: 3, n_slots: 0, rej: 3, init_vals: [])
+        }
+    } else if nm == "s1_complex_new" || nm == "s1_hurwitz_complex" {
+        if cnt == 2 { CandSpec(kind: 4, n_slots: 2, rej: 0, init_vals: collect_args(f, i, 2)) } else {
+            CandSpec(kind: 4, n_slots: 0, rej: 3, init_vals: [])
+        }
+    } else if nm == "s1_quat_new" || nm == "s1_hurwitz_quat" {
+        if cnt == 4 { CandSpec(kind: 4, n_slots: 4, rej: 0, init_vals: collect_args(f, i, 4)) } else {
+            CandSpec(kind: 4, n_slots: 0, rej: 3, init_vals: [])
+        }
+    } else { CandSpec(kind: 0, n_slots: 0, rej: 0, init_vals: []) }
+}
+
+local classify_cand(cx: Ctx, i: int) -> CandSpec {
+    op = gi(cx.f.ops, i, -1);
+    if op == IR[#rt_stack_alloca] {
+        sz = const_i64_or(cx.f, gi(cx.f.a0, i, -1), -1);
+        nw = sz / 8;
+        if sz > 0 && sz == gi(cx.f.imm, i, 0) && sz mod 8 == 0 && nw >= 1 && nw <= 8 {
+            CandSpec(kind: 2, n_slots: nw, rej: 0, init_vals: fill_ints(nw, -1))
+        } else { CandSpec(kind: 2, n_slots: 0, rej: 3, init_vals: []) }
+    } else if op != IR[#call] { CandSpec(kind: 0, n_slots: 0, rej: 0, init_vals: []) } else {
+        nm = ext_name(cx, i);
+        if nm == "" then CandSpec(kind: 0, n_slots: 0, rej: 0, init_vals: []) else classify_alloc_call(
+            cx.f,
+            i,
+            nm,
+        )
+    }
+}
+
+local accessor_slot(kind: int, n_slots: int, nm: Utf8String) -> int = if kind == 3 {
+    if nm == "s1_slice_ptr" || nm == "s1_fat_slice_ptr" { 0 } else if nm == "s1_slice_len"
+        || nm == "s1_fat_slice_len" { 1 } else { -1 }
+} else if kind == 4 {
+    if nm == "s1_complex_re" || nm == "s1_alg_re_f64" || nm == "s1_quat_w" { 0 } else if nm == "s1_complex_im"
+        || nm == "s1_alg_im_cf"
+        || nm == "s1_quat_x" { 1 } else if nm == "s1_quat_y" && n_slots >= 3 { 2 } else if nm == "s1_quat_z"
+        && n_slots >= 4 { 3 } else { -1 }
+} else { -1 };
+
+local vreg_used_anywhere(f: IrFunc, target: int) -> bool {
+    n = f.ops.len;
+    u_inst = loop i {
+        initial .hit = false;
+        while i < n && !hit;
+        op = gi(f.ops, i, -1);
+        hc = if ir_uses_call_args(op) {
+            loop k {
+                initial .found = false;
+                while k < gi(f.a2, i, 0) && !found;
+                found' = gi(f.call_args, gi(f.a1, i, 0) + k, -1) == target;
+            }.found
+        } else { false };
+        hit' = ir_uses_a0(op) && gi(f.a0, i, -1) == target
+            || ir_uses_a1(op) && gi(f.a1, i, -1) == target
+            || ir_uses_a2(op) && gi(f.a2, i, -1) == target
+            || hc;
+    }.hit;
+    u_inst
+        || loop p {
+            initial .hit = false;
+            while p < f.phi_srcs.len && !hit;
+            hit' = gi(f.phi_srcs, p, -1) == target || gi(f.phi_dsts, p, -1) == target;
+        }.hit
+}
+
+local step_read(acc: ScanAcc, cx: Ctx, i: int, sl: int, n_slots: int) -> ScanAcc = if sl < 0
+    || sl >= n_slots { acc with { rej = 4 } } else {
+    sv = gi(acc.slot_val, sl, -1);
+    sd = gi(acc.slot_def, sl, -1);
+    dom_ok = sv >= 0
+        && sd >= 0
+        && ir_dom_inst_dominates(cx.dom, cx.vblk, sd, i)
+        && gi(acc.slot_multi, sl, 0) == 0;
+    if !dom_ok { acc with { rej = 5 } } else if gi(cx.f.types, sv, -1) != gi(cx.f.types, i, -1) {
+        acc with { rej = 4 }
+    } else { acc with { rem = si(acc.rem, i, 1), repl = si(acc.repl, i, sv), loads = acc.loads + 1 } }
+};
+
+local step_write(
+    acc: ScanAcc,
+    cx: Ctx,
+    i: int,
+    cand: int,
+    sl: int,
+    n_slots: int,
+    val_v: int,
+) -> ScanAcc = if val_v >= 0 && gi(cx.f.secret, val_v, 0) != 0 { acc with { rej = 2 } } else if sl < 0
+    || sl >= n_slots { acc with { rej = 4 } } else {
+    prev_d = gi(acc.slot_def, sl, -1);
+    non_dom = prev_d >= 0 && prev_d != cand && !ir_dom_inst_dominates(cx.dom, cx.vblk, prev_d, i);
+    acc with {
+        rem = si(acc.rem, i, 1),
+        slot_val = si(acc.slot_val, sl, val_v),
+        slot_def = si(acc.slot_def, sl, i),
+        slot_multi = if non_dom then si(acc.slot_multi, sl, 1) else acc.slot_multi,
+        stores = acc.stores + 1,
+    }
+};
+
+local step_call_use(acc: ScanAcc, cx: Ctx, i: int, cand: int, spec: CandSpec) -> ScanAcc {
+    nm = ext_name(cx, i);
+    cnt = gi(cx.f.a2, i, 0);
+    is_rc = nm == "s1_rc_dup" || nm == "s1_rc_drop" || nm == "s1_rc_dec" || nm == "s1_rc_inc";
+    acc_sl = if cnt == 1 then accessor_slot(spec.kind, spec.n_slots, nm) else -1;
+    if is_rc && cnt == 1 {
+        if vreg_used_anywhere(cx.f, i) { acc with { rej = 1 } } else {
+            acc with { rem = si(acc.rem, i, 1), rc_ops = acc.rc_ops + 1 }
+        }
+    } else if acc_sl >= 0 { step_read(acc, cx, i, acc_sl, spec.n_slots) } else if (nm == "s1_box_get"
+        || nm == "s1_tuple_get")
+        && cnt == 2 {
+        step_read(acc, cx, i, const_i64_or(cx.f, call_arg(cx.f, i, 1), -1), spec.n_slots)
+    } else if nm == "s1_box_set" && cnt == 3 {
+        sl = const_i64_or(cx.f, call_arg(cx.f, i, 1), -1);
+        step_write(acc, cx, i, cand, sl, spec.n_slots, call_arg(cx.f, i, 2))
+    } else { acc with { rej = 1 } }
+}
+
+local analyze_cand(cx: Ctx, cand: int, spec: CandSpec) -> ScanAcc {
+    f = cx.f;
+    init_sec = loop k {
+        initial .sec = false;
+        while k < spec.init_vals.len && !sec;
+        v = gi(spec.init_vals, k, -1);
+        sec' = v >= 0 && gi(f.secret, v, 0) != 0;
+    }.sec;
+    phi_esc = loop p {
+        initial .hit = false;
+        while p < f.phi_srcs.len && !hit;
+        hit' = gi(f.phi_srcs, p, -1) == cand || gi(f.phi_dsts, p, -1) == cand;
+    }.hit;
+    n = f.ops.len;
+    acc0 = ScanAcc(
+        rej: if gi(f.secret, cand, 0) != 0 || init_sec then 2 else if phi_esc then 1 else 0,
+        rem: si(fill_ints(n, 0), cand, 1),
+        repl: fill_ints(n, -1),
+        slot_val: spec.init_vals,
+        slot_def: fill_ints(spec.n_slots, cand),
+        slot_multi: fill_ints(spec.n_slots, 0),
+        loads: 0,
+        stores: 0,
+        rc_ops: 0,
+    );
+    loop i {
+        initial .acc = acc0;
+        while i < n && acc.rej == 0;
+        op = gi(f.ops, i, -1);
+        u0 = ir_uses_a0(op) && gi(f.a0, i, -1) == cand;
+        u1 = ir_uses_a1(op) && gi(f.a1, i, -1) == cand;
+        u2 = ir_uses_a2(op) && gi(f.a2, i, -1) == cand;
+        ca_hits = if ir_uses_call_args(op) {
+            loop k {
+                initial .c = 0;
+                while k < gi(f.a2, i, 0);
+                c' = if gi(f.call_args, gi(f.a1, i, 0) + k, -1) == cand then c + 1 else c;
+            }.c
+        } else { 0 };
+        disp = gi(f.imm, i, -1);
+        sl = if disp >= 0 && disp mod 8 == 0 && disp / 8 < spec.n_slots then disp / 8 else -1;
+        subw = op >= IR[#rt_load_u8] && op <= IR[#rt_store_u64];
+        acc' = if !u0 && !u1 && !u2 && ca_hits == 0 { acc } else if (op == IR[#load_i64]
+            || op == IR[#load_f64])
+            && u0
+            && !u1
+            && !u2 { step_read(acc, cx, i, sl, spec.n_slots) } else if (op == IR[#store_i64]
+            || op == IR[#store_f64])
+            && u0
+            && !u1
+            && !u2 { step_write(acc, cx, i, cand, sl, spec.n_slots, gi(f.a1, i, -1)) } else if op == IR[#call]
+            && ca_hits == 1
+            && !u0
+            && !u1
+            && !u2
+            && call_arg(f, i, 0) == cand { step_call_use(acc, cx, i, cand, spec) } else if subw
+            && u0
+            && !u1
+            && !u2 { acc with { rej = 4 } } else { acc with { rej = 1 } };
+    }.acc
+}
+
+local resolve_vreg(v: int, o2n: [int], repl: [int]) -> int = gi(
+    o2n,
+    if v >= 0 && v < repl.len && gi(repl, v, -1) >= 0 then gi(repl, v, -1) else v,
+    v,
+);
+
+local push_remapped(src: [int], acc: [int], base: int, cnt: int, o2n: [int], repl: [int]) -> [int] = loop k {
+    initial .out = acc;
+    while k < cnt;
+    out' = out.push(resolve_vreg(gi(src, base + k, -1), o2n, repl));
+}.out;
+
+local compact_ir(f: IrFunc, rem: [int], repl: [int]) -> IrFunc {
+    n = f.ops.len;
+    o2n = loop i {
+        initial .m = fill_ints(n, -1);
+        initial .nxt = 0;
+        while i < n;
+        keep = gi(rem, i, 0) == 0;
+        m' = if keep then si(m, i, nxt) else m;
+        nxt' = if keep then nxt + 1 else nxt;
+    }.m;
+    b_st = loop b {
+        initial .bs: [int] = [];
+        initial .bl: [int] = [];
+        initial .cur = 0;
+        while b < f.num_blocks;
+        s0 = gi(f.block_start, b, 0);
+        l0 = gi(f.block_len, b, 0);
+        kept = loop k {
+            initial .c = 0;
+            while k < l0;
+            c' = if gi(rem, s0 + k, 0) == 0 then c + 1 else c;
+        }.c;
+        bs' = bs.push(cur);
+        bl' = bl.push(kept);
+        cur' = cur + kept;
+    };
+    loop i {
+        initial .acc = f with {
+            block_start = b_st.bs,
+            block_len = b_st.bl,
+            ops = [],
+            types = [],
+            a0 = [],
+            a1 = [],
+            a2 = [],
+            imm = [],
+            secret = [],
+            call_args = [],
+            phi_dsts = [],
+            phi_srcs = [],
+        };
+        while i < n;
+        acc' = if gi(rem, i, 0) != 0 { acc } else {
+            op = gi(f.ops, i, -1);
+            oa0 = gi(f.a0, i, 0);
+            oa1 = gi(f.a1, i, 0);
+            oa2 = gi(f.a2, i, 0);
+            ra0 = if ir_uses_a0(op) then resolve_vreg(oa0, o2n, repl) else oa0;
+            ra1 = if ir_uses_a1(op) then resolve_vreg(oa1, o2n, repl) else if ir_uses_call_args(
+                op,
+            ) then acc.call_args.len else if op == IR[#jmp] then acc.phi_dsts.len else oa1;
+            ra2 = if ir_uses_a2(op) then resolve_vreg(oa2, o2n, repl) else oa2;
+            acc with {
+                ops = acc.ops.push(op),
+                types = acc.types.push(gi(f.types, i, 0)),
+                a0 = acc.a0.push(ra0),
+                a1 = acc.a1.push(ra1),
+                a2 = acc.a2.push(ra2),
+                imm = acc.imm.push(gi(f.imm, i, 0)),
+                secret = acc.secret.push(gi(f.secret, i, 0)),
+                call_args = if ir_uses_call_args(op) {
+                    push_remapped(f.call_args, acc.call_args, oa1, oa2, o2n, repl)
+                } else { acc.call_args },
+                phi_dsts = if op == IR[#jmp] {
+                    push_remapped(f.phi_dsts, acc.phi_dsts, oa1, oa2, o2n, repl)
+                } else { acc.phi_dsts },
+                phi_srcs = if op == IR[#jmp] {
+                    push_remapped(f.phi_srcs, acc.phi_srcs, oa1, oa2, o2n, repl)
+                } else { acc.phi_srcs },
+            }
+        };
+    }.acc
+}
+
+local run_one_round(f: IrFunc, fn_cnt: int, exts: [Utf8String], st0: FatSliceSroaStats) -> (
+    IrFunc,
+    FatSliceSroaStats,
+    bool,
+) = match ir_build_block_map(f) {
+    #invalidIr -> (f, st0, false),
+    vblk -> match ir_build_dom_tree(f) {
+        #invalidIr -> (f, st0, false),
+        dom -> {
+            cx = Ctx(f:, fn_cnt:, exts:, vblk:, dom:);
+            n = f.ops.len;
+            step = loop i {
+                initial .done = false;
+                initial .out_f = f;
+                initial .st = st0;
+                initial .rej_acc = fat_slice_sroa_stats_zero();
+                while i < n && !done;
+                spec = classify_cand(cx, i);
+                (d1, f1, s1, r1) = if spec.kind == 0 { (false, out_f, st, rej_acc) } else if spec.rej != 0 {
+                    (false, out_f, st, add_rej(rej_acc, spec.rej))
+                } else {
+                    plan = analyze_cand(cx, i, spec);
+                    if plan.rej != 0 { (false, out_f, st, add_rej(rej_acc, plan.rej)) } else {
+                        cand_f = compact_ir(f, plan.rem, plan.repl);
+                        ok = match ir_validate(cand_f) {
+                            #invalidIr -> false,
+                            #cryptoViolation -> false,
+                            _ -> true,
+                        };
+                        if ok {
+                            (
+                                true,
+                                cand_f,
+                                add_kind(st, spec.kind, plan.loads, plan.stores, plan.rc_ops),
+                                rej_acc,
+                            )
+                        } else { (false, out_f, st, add_rej(rej_acc, 4)) }
+                    }
+                };
+                done' = d1;
+                out_f' = f1;
+                st' = s1;
+                rej_acc' = r1;
+            };
+            fin_st = if step.done then step.st else fat_slice_sroa_stats_add(step.st, step.rej_acc);
+            (step.out_f, fin_st, step.done)
+        },
+    },
+};
+
+/// Runs pure-Zed Low-ZIR SROA for non-escaping tuples, small records, fat slices `(ptr, len)`, and Hurwitz
+/// pairs (`Complex`/`Quaternion`) on a single [IrFunc] until fixpoint (<= 4 rounds).
+optimize_fat_slice_sroa_fn(f: IrFunc, fn_cnt: int, exts: [Utf8String]) -> (IrFunc, FatSliceSroaStats) {
+    z = fat_slice_sroa_stats_zero();
+    if f.cryptosafe { (f, z with { fns_skipped_cryptosafe = 1 }) } else {
+        res = loop r {
+            initial .cur_f = f;
+            initial .st = z;
+            initial .cont = true;
+            while r < 4 && cont;
+            (nf, nst, chg) = run_one_round(cur_f, fn_cnt, exts, st);
+            cur_f' = nf;
+            st' = nst;
+            cont' = chg;
+        };
+        (res.cur_f, res.st)
+    }
+}
+
+/// Runs [optimize_fat_slice_sroa_fn] across a workspace batch of [IrFunc] values.
+optimize_fat_slice_sroa_workspace(fns: [IrFunc], exts: [Utf8String]) -> ([IrFunc], FatSliceSroaStats) {
+    fn_cnt = fns.len;
+    res = loop i {
+        initial .out: [IrFunc] = [];
+        initial .st = fat_slice_sroa_stats_zero();
+        while i < fn_cnt;
+        (nf, fst) = optimize_fat_slice_sroa_fn(fns[i], fn_cnt, exts);
+        out' = out.push(nf);
+        st' = fat_slice_sroa_stats_add(st, fst);
+    };
+    (res.out, res.st)
+}
