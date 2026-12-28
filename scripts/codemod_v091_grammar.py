@@ -1235,12 +1235,17 @@ class CodemodWalker:
         is_annotated: bool = False,
     ) -> bool:
         """True iff stripping `;` before `tokens[nxt_idx]` would cause the parser to continue the preceding
-        non-bound `if`/`for` via `(`, `[`, `-`, or a non-binding leading-`.` expression (including after
-        `.acc` / `.acc'` / `.st.field*.m(...)` dotting, and annotated `@annot if`/`for` before `.xs*.m(...)`)."""
+        non-bound `if`/`for` via `(`, `[`, `-`, `+`, `..`/`..=`/`..<`, `not`, or a non-binding leading-`.`
+        expression (including after `.acc` / `.acc'` / `.st.field*.m(...)` dotting, and annotated
+        `@annot if`/`for` before `.xs*.m(...)`)."""
         if nxt_idx >= hi:
             return False
         nxt = self.tokens[nxt_idx]
-        if nxt.kind == "LBRACKET" or (nxt.kind == "OP" and nxt.text == "-"):
+        if (
+            nxt.kind == "LBRACKET"
+            or (nxt.kind == "OP" and nxt.text in ("-", "+", "..", "..=", "..<"))
+            or (nxt.kind == "KW" and nxt.text == "not")
+        ):
             return True
         if nxt.kind == "LPAREN":
             end_i, _ = self._find_stmt_end_semi(nxt_idx, hi)

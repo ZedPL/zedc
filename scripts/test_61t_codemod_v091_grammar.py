@@ -426,6 +426,211 @@ class Test61tCodemodV091Grammar(unittest.TestCase):
             self.assertEqual(r_idem.returncode, 0, r_idem.stdout + r_idem.stderr)
             self.assertIn("CODEMOD_V091_CHECK: files=2 changed=0", r_idem.stdout)
 
+    def test_11_continuation_guards_for_unary_minus_bracket_dot_expr_and_annot_mut(self) -> None:
+        """Regression (agy62c): stripping `;` before `-`, `[`, `+`, `not`, `.expr`, nested `.st.xs*.m`,
+        indexed `.g[0]*.m`, or annotated `@annot if` before `.xs*.m` inserts `_ = ();` guards."""
+        src = (
+            "f_cont(c: bool) -> int {\n"
+            "    if c { _ = 1; };\n"
+            "    -1\n"
+            "}\n"
+            "f_arr(c: bool) -> [int] {\n"
+            "    if c { _ = 1; };\n"
+            "    [1, 2]\n"
+            "}\n"
+            "f_defensive_ops(c: bool, n: int) -> bool = loop i {\n"
+            "    initial .acc = true;\n"
+            "    while i < n;\n"
+            "    if c { _ = 1; };\n"
+            "    not acc;\n"
+            "    if c { _ = 1; };\n"
+            "    +1;\n"
+            "}.acc;\n"
+            "f_dot_and_mut(c: bool, n: int) -> int = loop i {\n"
+            "    initial .xs: [int] = [];\n"
+            "    initial .st = { xs: [1] };\n"
+            "    initial .g = [[1]];\n"
+            "    initial .acc = 0;\n"
+            "    while i < n;\n"
+            "    if c { _ = 1; };\n"
+            "    xs*.push(i);\n"
+            "    @likely\n"
+            "    if c { _ = 1; };\n"
+            "    xs*.push(i);\n"
+            "    if c { _ = 1; };\n"
+            "    st.xs*.push(i);\n"
+            "    if c { _ = 1; };\n"
+            "    g[0]*.push(i);\n"
+            "    if c { _ = 1; };\n"
+            "    acc + 1;\n"
+            "}.acc;\n"
+        )
+        exp = (
+            "f_cont(c: bool) -> int {\n"
+            "    if c { _ = 1; }\n"
+            "    _ = ();\n"
+            "    -1\n"
+            "}\n"
+            "f_arr(c: bool) -> [int] {\n"
+            "    if c { _ = 1; }\n"
+            "    _ = ();\n"
+            "    [1, 2]\n"
+            "}\n"
+            "f_defensive_ops(c: bool, n: int) -> bool = loop i {\n"
+            "    initial .acc = true;\n"
+            "    while i < n;\n"
+            "    if c { _ = 1; }\n"
+            "    _ = ();\n"
+            "    not .acc;\n"
+            "    if c { _ = 1; }\n"
+            "    _ = ();\n"
+            "    +1;\n"
+            "}.acc;\n"
+            "f_dot_and_mut(c: bool, n: int) -> int = loop i {\n"
+            "    initial .xs: [int] = [];\n"
+            "    initial .st = { xs: [1] };\n"
+            "    initial .g = [[1]];\n"
+            "    initial .acc = 0;\n"
+            "    while i < n;\n"
+            "    if c { _ = 1; }\n"
+            "    .xs*.push(i);\n"
+            "    @likely\n"
+            "    if c { _ = 1; }\n"
+            "    _ = ();\n"
+            "    .xs*.push(i);\n"
+            "    if c { _ = 1; }\n"
+            "    _ = ();\n"
+            "    .st.xs*.push(i);\n"
+            "    if c { _ = 1; }\n"
+            "    _ = ();\n"
+            "    .g[0]*.push(i);\n"
+            "    if c { _ = 1; }\n"
+            "    _ = ();\n"
+            "    .acc + 1;\n"
+            "}.acc;\n"
+        )
+        st = self.assertCodemod(src, exp)
+        self.assertEqual(st.semi_stripped, 9)
+        self.assertEqual(st.continuation_guards, 8)
+        self.assertEqual(st.dot_mut_calls, 2)
+        self.assertEqual(st.dot_reads, 4)
+
+    def test_12_stray_empty_semicolons_hard_stripped_everywhere(self) -> None:
+        """Regression (agy62c): every stray `;` (`E_SYN_EMPTY_STMT`) is stripped cleanly."""
+        src = (
+            ";\n"
+            "struct S { x: int };\n"
+            "interface I { y: int };\n"
+            "f(c: bool) -> int {\n"
+            "    x = 1;;\n"
+            "    if c { ; };;\n"
+            "    x\n"
+            "};\n"
+        )
+        exp = (
+            "\n"
+            "struct S { x: int }\n"
+            "interface I { y: int }\n"
+            "f(c: bool) -> int {\n"
+            "    x = 1;\n"
+            "    if c {  }\n"
+            "    x\n"
+            "}\n"
+        )
+        st = self.assertCodemod(src, exp)
+        self.assertEqual(st.semi_stripped, 1)
+        self.assertEqual(st.empty_semi_stripped, 7)
+
+    def test_13_nested_primed_tuple_unwrap_and_divisor_loop_tail_guard(self) -> None:
+        """Regression (agy62c): nested `(a', b')` unwraps cleanly and divisor-used loops keep tail guard."""
+        src = (
+            "f(c: bool, n: int) -> int {\n"
+            "    r = loop i {\n"
+            "        initial .a = 1;\n"
+            "        initial .b = 2;\n"
+            "        while i < n;\n"
+            "        if c {\n"
+            "            (a', b') = (a + 1, b + 2);\n"
+            "        };\n"
+            "    };\n"
+            "    (100 div r.a) else #divByZero -> 0\n"
+            "}\n"
+        )
+        exp = (
+            "f(c: bool, n: int) -> int {\n"
+            "    r = loop i {\n"
+            "        initial .a = 1;\n"
+            "        initial .b = 2;\n"
+            "        while i < n;\n"
+            "        if c {\n"
+            "            .a', .b' = (.a + 1, .b + 2);\n"
+            "        }\n"
+            "        _ = ();\n"
+            "    };\n"
+            "    (100 div r.a) else #divByZero -> 0\n"
+            "}\n"
+        )
+        st = self.assertCodemod(src, exp)
+        self.assertEqual(st.semi_stripped, 1)
+        self.assertEqual(st.nested_tuple_unwrapped, 1)
+        self.assertEqual(st.loop_tail_guards, 1)
+        self.assertEqual(st.dot_reads, 2)
+        self.assertEqual(st.dot_writes, 2)
+
+    def test_14_nested_loop_outer_dot_in_init_sibling_init_and_for_iter_scoping(self) -> None:
+        """Regression (agy62c): inner `initial` RHS sees outer `.x` (never sibling `.gi`), private inner
+        `initial x` shadows outer `.x`, and `for xs in xs` dots iterable `.xs` while shadowing body `xs`."""
+        src = (
+            "f(n: int, pl: [int]) -> int = loop i {\n"
+            "    initial .x = 0;\n"
+            "    initial .xs = [1, 2];\n"
+            "    initial .gi = 10;\n"
+            "    initial .smp = gi(pl, 2);\n"
+            "    while i < n;\n"
+            "    y = loop j {\n"
+            "        initial .y = x;\n"
+            "        while j < 2;\n"
+            "        y' = y + x;\n"
+            "    }.y;\n"
+            "    z = loop j {\n"
+            "        initial x = 1;\n"
+            "        while j < 2;\n"
+            "        x' = x + 1;\n"
+            "        x'\n"
+            "    };\n"
+            "    for xs in xs {\n"
+            "        x' = x + xs + y + z + gi + smp;\n"
+            "    };\n"
+            "}.x;\n"
+        )
+        exp = (
+            "f(n: int, pl: [int]) -> int = loop i {\n"
+            "    initial .x = 0;\n"
+            "    initial .xs = [1, 2];\n"
+            "    initial .gi = 10;\n"
+            "    initial .smp = gi(pl, 2);\n"
+            "    while i < n;\n"
+            "    y = loop j {\n"
+            "        initial .y = .x;\n"
+            "        while j < 2;\n"
+            "        .y' = .y + .x;\n"
+            "    }.y;\n"
+            "    z = loop j {\n"
+            "        initial x = 1;\n"
+            "        while j < 2;\n"
+            "        x' = x + 1;\n"
+            "        x'\n"
+            "    };\n"
+            "    for xs in .xs {\n"
+            "        .x' = .x + xs + y + z + .gi + .smp;\n"
+            "    }\n"
+            "}.x;\n"
+        )
+        st = self.assertCodemod(src, exp)
+        self.assertEqual(st.semi_stripped, 1)
+        self.assertEqual(st.dot_reads, 7)
+        self.assertEqual(st.dot_writes, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
