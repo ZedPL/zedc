@@ -126,7 +126,7 @@ b3sum build/bootstrap/out/stage3.o build/bootstrap/out/stage4.o \
       build/bootstrap/out/stage3   build/bootstrap/out/stage4
 ```
 
-Self-compiled `zedc` natively supports `--version`, `targets`, `fmt [--check] <in.zed>`, `check [--deny-warnings] [--dot-assign] <in.zed>`, `test`, `bench`, `lsp`, `mcp`, and hermetic `emit-obj <in.zed> <out.o>` with zero external compiler dependencies.
+Self-compiled `zedc` natively supports `--version`, `targets`, `fmt [--check] <in.zed>`, `check [--deny-warnings] [--dot-assign] <in.zed>`, `test`, `lsp`, `mcp`, and hermetic `emit-obj <in.zed> <out.o>` with zero external compiler dependencies.
 
 ### Wheeler Diverse Double-Compiling (DDC) Verification
 
@@ -192,9 +192,8 @@ for dir in \
     ./zedc-x86_64-linux test --no-cache --dot-assign "$suite"
   done
 done
-for suite in zed/tests/selfhost_bench_suite/b0[1-8]_*.zed zed/tests/selfhost_bench_suite/b1[0-5]_*.zed; do
-  ./zedc-x86_64-linux bench --dot-assign --size 64 "$suite"
-done
+# Planned command (not yet implemented in zedc; refused with exit code 2): `zedc bench ...`.
+# Today, verify the benchmark suite modules via `check` and `test` above.
 
 # WASI Preview 1 validation and live execution
 wasm-validate zedc-wasm32-wasi.wasm
@@ -224,7 +223,7 @@ Verify zero ambient SDK, C-compiler, or system-linker reliance:
    A build that attempts to shell out to `gcc`, `clang`, `ld`, `lld`, `link.exe`, Apple `ld64`, `codesign`, or `wasm-ld` fails immediately when `PATH=/nonexistent`.
 2. **Standalone binary hygiene audit:**
    ```bash
-   ./zedc-x86_64-linux check-exe path/to/built_user_binary
+   # Planned command (not yet implemented in zedc; refused with exit code 2): `zedc check-exe <bin>`
    readelf -d path/to/built_user_binary   # verify zero DT_RPATH / DT_RUNPATH
    readelf -S path/to/built_user_binary   # verify zero .debug_* sections
    readelf -l path/to/built_user_binary   # verify zero RWX PT_LOAD segments and non-exec GNU_STACK
@@ -240,9 +239,10 @@ Verify zero ambient SDK, C-compiler, or system-linker reliance:
 To reproduce bare-metal hardware performance-counter (PMU) `1x -> 8x` scaling checks and native vs. WASI Preview 1 output parity using pure-Zed `zedc` (zero Cargo/Rust), run the pinned single-core benchmark suite:
 
 ```bash
+# Note: `zedc bench` is currently planned (exit code 2); use `check`/`test` for pure-Zed suite validation today:
 for suite in zed/tests/selfhost_bench_suite/b0[1-8]_*.zed zed/tests/selfhost_bench_suite/b1[0-5]_*.zed; do
-  ZED_RT_ASSERT_UNIQUE=1 ZED_BENCH_REQUIRE_PMU=1 taskset -c 0 \
-    ./zedc-x86_64-linux bench --require-pmu --dot-assign --size 64 --runs 5 "$suite"
+  ZED_RT_ASSERT_UNIQUE=1 taskset -c 0 \
+    ./zedc-x86_64-linux test --no-cache --dot-assign "$suite"
 done
 ```
 

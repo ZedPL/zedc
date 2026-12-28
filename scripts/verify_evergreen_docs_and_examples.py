@@ -534,7 +534,7 @@ def check_pre_code_highlighting(
 
         without_bold = re.sub(r"<b>(?:<i>)?[\s\S]*?(?:</i>)?</b>", "", body)
         for im in re.finditer(r"<i>([\s\S]*?)</i>", without_bold):
-            if not im.group(1).lstrip().startswith("//"):
+            if not im.group(1).lstrip().startswith(("//", "#!")):
                 violations.append(
                     f"{rel_path}:{block_line}: standalone <i>...</i> must only wrap comments"
                 )

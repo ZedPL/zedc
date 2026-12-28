@@ -30,7 +30,9 @@ Long-form conceptual guides and walkthroughs live in the canonical **[`ZedPL/zed
 11. **[Verification & Formal Proofs](https://github.com/ZedPL/zedc/wiki/Verification)** — End-to-end verification architecture (zero-trust Lean 4 theorems, `zed-verify` replay, 4-way parity, and adversarial satisfiability-modulo-theories (SMT) fuzzing).
 12. **[Bootstrapping](https://github.com/ZedPL/zedc/wiki/Bootstrapping)** — Reproducible self-rebuild across native targets + `wasm32-wasi`, cross-compilation, and hermetic Wheeler Diverse Double-Compiling (DDC) fixpoint verification.
 13. **[Fuzzing & Concolic Testing](https://github.com/ZedPL/zedc/wiki/Fuzzing-and-Concolic-Testing)** — Structure-aware compiler and binary-format fuzzing, deterministic fault-injection simulation (VOPR via `zedc sim`), and pure-Zed concolic SMT testing.
-14. **[Wiki Sidebar Index](https://github.com/ZedPL/zedc/wiki/_Sidebar)** — Canonical navigation sidebar ordering all Wiki guides and companion `ZedPL/*` links.
+14. **[Dynamic Libraries & `ZABI v1`](https://github.com/ZedPL/zedc/wiki/Dynamic-Libraries)** — Four-binary toolchain architecture (`zedc`, `zedc-cross`, `zedi`, `zedsh`), orthogonal `libzed_be_*` × `libzed_os_*` `ZABI v1` plugins, and Zero-C-Shim runtime layout (`lib/zed/rt/{libzed_rt_pure.a,zed_start.o}`).
+15. **[FPGA Synthesis & OpenXC7](https://github.com/ZedPL/zedc/wiki/FPGA-and-OpenXC7)** — Direct pure-Zed ZIR → Xilinx Kintex-7 `.bit` bitstream compilation (`--target=kintex7 --part=xc7k70t --emit=bit|fasm|sv`), EXDC `LUT6` minimization, bounded incremental CDCL SAT passes, and OpenXC7 / Verilator post-bitstream verification.
+16. **[Wiki Sidebar Index](https://github.com/ZedPL/zedc/wiki/_Sidebar)** — Canonical navigation sidebar ordering all Wiki guides and companion `ZedPL/*` links.
 
 ---
 

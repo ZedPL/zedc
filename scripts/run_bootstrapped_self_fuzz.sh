@@ -1232,8 +1232,13 @@ run_kernel(n: int) -> int {
     };
     ${for_line}
     mp0 = Map((0, st.acc), (1, ys.len));
-    mp1 = mp0.set(2, st.arr.len);
+    mp1 = mp0.set(2, st.arr.len).set(3, 0).remove(1);
+    mp_zero = mp1[3] else #notFound -> @sentinel -77;
+    mp_miss = mp1[1] else #notFound -> @sentinel 1;
+    mp_has = if mp1.contains(3) && !mp1.contains(1) { 1 } else { 0 };
     s0 = Set(0, 1, 2);
+    s1 = s0.insert(3).remove(1);
+    set_alg = s0.union(s1).len + s0.intersect(s1).len + s0.diff(s1).len;
     has_key = if 2 in s0 then 1 else 0;
     m_val: Maybe(int) = if st.arr.len > 0 { #some(st.arr[0] else #outOfBounds -> @sentinel 0) } else { #none };
     is_hit = if m_val is #some(_) then 1 else 0;
@@ -1244,9 +1249,15 @@ run_kernel(n: int) -> int {
     r_ok = handle_res(#ok(tr1.id));
     r_miss = handle_res(#missing);
     v_map = mp1[2] else #notFound -> @sentinel 0;
-    big_ok = (9_223_372_036_854_775_807 + ${c1}) - 9_223_372_036_854_775_807;
+    big_base = 9_223_372_036_854_775_807 + ${c1};
+    big_hi = big_base - 9_223_372_036_854_775_807;
+    big_lo = ((0 - 9_223_372_036_854_775_807 - 1) - ${c1}) - (0 - 9_223_372_036_854_775_807 - 1);
+    big_mul = if big_base * ${c2} > 9_223_372_036_854_775_807 { 1 } else { 0 };
+    big_div = if big_base div ${c2} > 0 { 1 } else { 0 };
+    big_mod = big_base mod ${c3};
+    big_ok = big_hi + big_lo + big_mul + big_div + big_mod;
     ct = ct_mix(${secret_bit}, ${c1}, ${c2});
-    st.acc + ys.len + v_map + has_key + is_hit + r_ok + r_miss + big_ok + ct
+    st.acc + ys.len + v_map + mp_zero + mp_miss + mp_has + set_alg + has_key + is_hit + r_ok + r_miss + big_ok + ct
 }
 
 main() -> int {
@@ -1287,7 +1298,7 @@ EOF
 generate_negative_mutant() {
   local seed_k="$1"
   local out_file="$2"
-  local variant=$(( seed_k % 10 ))
+  local variant=$(( seed_k % 11 ))
 
   case "$variant" in
     0)
@@ -1403,6 +1414,14 @@ main() -> int {
 EOF
       echo "neg_unclosed_string"
       ;;
+    9)
+      cat >"$out_file" <<'EOF'
+PortCaps = [];
+type BadDensePtr = Ptr(@dense [bool]);
+main() -> int = 0;
+EOF
+      echo "neg_dense_ptr_borrow"
+      ;;
     *)
       cat >"$out_file" <<EOF
 PortCaps = [];
@@ -1440,6 +1459,7 @@ EOF
 import self_fuzz.fuzz_common as fc;
 import self_fuzz.fuzz_ecs_4_pillars_gen as g_ecs;
 import self_fuzz.gen_algebraic_pe_mix as g_pe;
+import self_fuzz.gen_bigint_map_set_adt_dense as g_5p;
 import self_fuzz.gen_array_2d_slice_bounds as g_a2d;
 import self_fuzz.gen_async_effect_rows as g_eff;
 import self_fuzz.gen_closure_capture_rc as g_cl;
@@ -1567,8 +1587,8 @@ local emit_entry(seed_k: int, gen_name: Str, mode: Str, exp_exit: int, src: Str)
     emit_entry_full(seed_k, gen_name, mode, exp_exit, "", "", src);
 
 local emit_one(seed_k: int, dot_acc: bool, has_mix: bool, ecs_mask: int, ecs_rej_mask: int) -> Str {
-    slot = seed_k mod 16;
-    q = seed_k div 16;
+    slot = seed_k mod 17;
+    q = seed_k div 17;
     qseed = fc.fuzz_rng_seed(q + 1);
     if slot == 0 {
         cs = g_s76.s76_generate_corpus(qseed, 6, true);
@@ -1685,13 +1705,23 @@ local emit_one(seed_k: int, dot_acc: bool, has_mix: bool, ecs_mask: int, ecs_rej
         md = if !dot_acc { "stress" } else if c.verdict == #valid { "valid" } else { "reject" };
         dc = if md == "reject" { c.diag_code } else { "" };
         emit_entry_full(seed_k, "v091_dot_loop", md, 0, "", dc, c.source)
-    } else {
+    } else if slot == 15 {
         v = q mod g_uadt.fuzz_variant_count();
         c = g_uadt.gen_union_adt_case(qseed, v);
         md = if g_uadt.case_oracle_is_accept(c) { "valid" } else { "reject" };
         exp = if g_uadt.case_oracle_is_accept(c) { c.expected_exit } else { 0 };
         dc = if md == "reject" { c.expected_err } else { "" };
         emit_entry_full(seed_k, "s86_s90_uadt", md, exp, "", dc, c.source)
+    } else {
+        p_idx = q mod g_5p.gen_5p_variant_count();
+        want_rej = (q mod 10) >= 5;
+        c = g_5p.gen_5p_case(qseed, p_idx, want_rej);
+        md = if c.oracle == #expectAccept {
+            if c.pillar == #pillarDense { "stress" } else { "valid" }
+        } else { "reject" };
+        exp = if md == "valid" { c.expected_exit } else { 0 };
+        dc = if md == "reject" { c.expected_diag } else { "" };
+        emit_entry_full(seed_k, "five_pillar_" ++ g_5p.gen_5p_pillar_name(c.pillar), md, exp, "", dc, c.source)
     }
 }
 
