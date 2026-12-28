@@ -29,7 +29,9 @@ from dataclasses import dataclass
 import difflib
 import os
 from pathlib import Path
+import subprocess
 import sys
+import tempfile
 import time
 from typing import Iterable, Sequence
 
@@ -197,6 +199,8 @@ class FileStats:
     continuation_guards: int = 0
     continuation_warnings: int = 0
     nested_tuple_unwrapped: int = 0
+    loop_tail_guards: int = 0
+    lines_over_110_new: int = 0
 
     @property
     def edits_total(self) -> int:
@@ -209,6 +213,7 @@ class FileStats:
             + self.dot_mut_calls
             + self.dot_unpunned
             + self.nested_tuple_unwrapped
+            + self.loop_tail_guards
         )
 
     def add(self, other: FileStats) -> None:
@@ -224,6 +229,8 @@ class FileStats:
         self.continuation_guards += other.continuation_guards
         self.continuation_warnings += other.continuation_warnings
         self.nested_tuple_unwrapped += other.nested_tuple_unwrapped
+        self.loop_tail_guards += other.loop_tail_guards
+        self.lines_over_110_new += other.lines_over_110_new
 
 
 def _is_ident_start(ch: str) -> bool:
@@ -517,6 +524,8 @@ class CodemodWalker:
             self.stats.dot_unpunned += 1
         elif tag == "nested_tuple_unwrap":
             self.stats.nested_tuple_unwrapped += 1
+        elif tag == "loop_tail_guard":
+            self.stats.loop_tail_guards += 1
 
     def _match(self, open_idx: int) -> int:
         return self.dmap.get(open_idx, self.n - 1)
@@ -1308,6 +1317,19 @@ class CodemodWalker:
         lb0, saw_then = self._find_head_body_brace(head + 1, hi, stop_on_then=True)
         if saw_then or lb0 >= hi or not self._is_kind(lb0, "LBRACE"):
             return False, head
+        # Pre-check whether this `if` chain has an `else` branch so bare Form-2 `loop` tails
+        # inside multi-branch `if`/`else` expressions keep `blk.tail == #none` (`E_BRANCH_SHAPE_MISMATCH`).
+        has_else = False
+        peek_cur = head
+        while peek_cur < hi:
+            plb, psaw = self._find_head_body_brace(peek_cur + 1, hi, stop_on_then=True)
+            if psaw or plb >= hi or not self._is_kind(plb, "LBRACE"):
+                break
+            paf = self._match(plb) + 1
+            if paf < hi and self._is_kw(paf, "else"):
+                has_else = True
+                break
+            break
         cur = head
         while cur < hi:
             lb, saw_t = self._find_head_body_brace(cur + 1, hi, stop_on_then=True)
@@ -1317,7 +1339,15 @@ class CodemodWalker:
             self._scan_expr_range(cur + 1, lb, dot_reads, dot_writes)
             rb = self._match(lb)
             # Scan `then` block
-            self._scan_block(lb + 1, rb, dot_reads, dot_writes, is_unit=False, nested_in_loop=bool(dot_writes))
+            self._scan_block(
+                lb + 1,
+                rb,
+                dot_reads,
+                dot_writes,
+                is_unit=False,
+                nested_in_loop=bool(dot_writes),
+                preserve_tail_loop_no_tail=has_else,
+            )
             af = rb + 1
             if af < hi and self._is_kw(af, "else"):
                 if af + 1 < hi and self._is_kw(af + 1, "if"):
@@ -1325,7 +1355,15 @@ class CodemodWalker:
                     continue
                 if af + 1 < hi and self._is_kind(af + 1, "LBRACE"):
                     erb = self._match(af + 1)
-                    self._scan_block(af + 2, erb, dot_reads, dot_writes, is_unit=False, nested_in_loop=bool(dot_writes))
+                    self._scan_block(
+                        af + 2,
+                        erb,
+                        dot_reads,
+                        dot_writes,
+                        is_unit=False,
+                        nested_in_loop=bool(dot_writes),
+                        preserve_tail_loop_no_tail=has_else,
+                    )
                     af = erb + 1
                     break
             break
@@ -1375,7 +1413,159 @@ class CodemodWalker:
             return True, end_idx + 1
         return True, end_idx
 
-    def _scan_loop(self, head: int, hi: int, dot_reads: frozenset[str], dot_writes: frozenset[str]) -> int:
+    def _loop_body_tail_info(self, lo: int, hi: int) -> tuple[bool, int, int]:
+        """Inspects direct statements of a `loop` body `[lo, hi)` without emitting edits.
+
+        Returns `(has_tail_ctrl_or_expr, last_ctrl_head, last_ctrl_close)` where:
+        - `has_tail_ctrl_or_expr` is True iff the last non-empty statement is a non-bound braced `if`/`for`
+          (whose trailing `;` will be stripped, becoming `blk.tail`) or a bare tail expression without `;`.
+        - `last_ctrl_head` / `last_ctrl_close` are the token indices of that final non-bound `if`/`for`
+          (or `-1, -1` if the last item is not a non-bound braced `if`/`for`).
+        """
+        pos = lo
+        last_was_tail = False
+        last_ctrl_head = -1
+        last_ctrl_close = -1
+        while pos < hi:
+            if self._is_kind(pos, "SEMI"):
+                pos += 1
+                continue
+            head = self._skip_annots(pos, hi)
+            if head >= hi:
+                break
+            tok = self.tokens[head]
+            if self._is_kw(head, "import") or self._is_kw(head, "type"):
+                end_i, has_semi = self._find_stmt_end_semi(head, hi)
+                last_was_tail = False
+                last_ctrl_head = -1
+                last_ctrl_close = -1
+                pos = end_i + 1 if has_semi else end_i
+                continue
+            eff = head + 1 if self._is_kw(head, "local") else head
+            if eff < hi and (self._is_kw(eff, "type") or self._is_kw(eff, "import")):
+                end_i, has_semi = self._find_stmt_end_semi(head, hi)
+                last_was_tail = False
+                last_ctrl_head = -1
+                last_ctrl_close = -1
+                pos = end_i + 1 if has_semi else end_i
+                continue
+            if eff < hi and (self._is_kw(eff, "struct") or self._is_kw(eff, "interface") or self._is_kw(eff, "proof")):
+                lb = self._find_shallow_kind(eff + 1, hi, "LBRACE")
+                last_was_tail = False
+                last_ctrl_head = -1
+                last_ctrl_close = -1
+                pos = self._match(lb) + 1 if (lb < hi and self._is_kind(lb, "LBRACE")) else hi
+                continue
+            if eff < hi and self._is_kw(eff, "law"):
+                end_i, has_semi = self._find_stmt_end_semi(head, hi)
+                last_was_tail = False
+                last_ctrl_head = -1
+                last_ctrl_close = -1
+                pos = end_i + 1 if has_semi else end_i
+                continue
+            if self._looks_like_fn_or_method_head(head, hi):
+                # Advance past nested function body
+                j = eff + 1
+                if j + 1 < hi and self._is_kind(j, "DOT") and self._is_kind(j + 1, "IDENT"):
+                    j += 2
+                if j < hi and self._is_kind(j, "LPAREN"):
+                    j = self._match(j) + 1
+                if j < hi and self._is_op(j, "->"):
+                    j = self._skip_return_type(j + 1, hi, frozenset(), frozenset())
+                last_was_tail = False
+                last_ctrl_head = -1
+                last_ctrl_close = -1
+                if j < hi and self._is_kind(j, "LBRACE"):
+                    pos = self._match(j) + 1
+                    while pos < hi and (self._is_kw(pos, "test") or self._is_kw(pos, "proof")):
+                        tlb = self._find_shallow_kind(pos + 1, hi, "LBRACE")
+                        if tlb >= hi or not self._is_kind(tlb, "LBRACE"):
+                            break
+                        pos = self._match(tlb) + 1
+                    continue
+                end_i, has_semi = self._find_stmt_end_semi(j, hi)
+                pos = end_i + 1 if has_semi else end_i
+                continue
+            if tok.kind == "KW" and tok.text in ("initial", "while", "until", "return", "emit", "break"):
+                end_i, has_semi = self._find_stmt_end_semi(head, hi)
+                last_was_tail = False
+                last_ctrl_head = -1
+                last_ctrl_close = -1
+                pos = end_i + 1 if has_semi else end_i
+                continue
+            if self._is_kw(head, "if"):
+                end_peek = self._skip_ctrl_chain_only(head, hi)
+                if end_peek is not None and not (end_peek < hi and self._is_expr_continuation_after_ctrl(end_peek, hi)):
+                    last_was_tail = True
+                    last_ctrl_head = pos
+                    last_ctrl_close = end_peek - 1
+                    pos = end_peek + 1 if (end_peek < hi and self._is_kind(end_peek, "SEMI")) else end_peek
+                    continue
+            if self._is_kw(head, "for"):
+                end_peek = self._skip_for_structure(head, hi)
+                if end_peek is not None and not (end_peek < hi and self._is_expr_continuation_after_ctrl(end_peek, hi)):
+                    last_was_tail = True
+                    last_ctrl_head = pos
+                    last_ctrl_close = end_peek - 1
+                    pos = end_peek + 1 if (end_peek < hi and self._is_kind(end_peek, "SEMI")) else end_peek
+                    continue
+            end_i, has_semi = self._find_stmt_end_semi(head, hi)
+            last_was_tail = not has_semi
+            last_ctrl_head = -1
+            last_ctrl_close = -1
+            pos = end_i + 1 if has_semi else end_i
+        return last_was_tail, last_ctrl_head, last_ctrl_close
+
+    def _emit_loop_tail_guard(self, rb: int, last_ctrl_head: int, last_ctrl_close: int) -> None:
+        """Inserts `_ = ();` after a Form-2 `loop`'s final non-bound `if`/`for` statement so the
+        loop block keeps `tail == #none` for `s5_div_check_ty` and `is_unbound_exposed_block`."""
+        rb_tok = self.tokens[rb]
+        head_tok = self.tokens[last_ctrl_head]
+        close_tok = self.tokens[last_ctrl_close]
+        if self.src:
+            nl_rb = self.src.rfind("\n", 0, rb_tok.start)
+            if nl_rb >= close_tok.end:
+                eol = "\r\n" if (nl_rb > 0 and self.src[nl_rb - 1] == "\r") else "\n"
+                nl_head = self.src.rfind("\n", 0, head_tok.start)
+                indent = self.src[nl_head + 1 : head_tok.start]
+                if not all(ch in " \t" for ch in indent):
+                    rb_indent = self.src[nl_rb + 1 : rb_tok.start]
+                    indent = (rb_indent + "    ") if all(ch in " \t" for ch in rb_indent) else "    "
+                self._add_edit(nl_rb + 1, nl_rb + 1, f"{indent}_ = ();{eol}", "loop_tail_guard")
+                return
+        self._add_edit(rb_tok.start, rb_tok.start, " _ = (); ", "loop_tail_guard")
+
+    def _range_uses_var_field_as_divisor(self, var_name: str, lo: int, hi: int) -> bool:
+        """True iff `[lo, hi)` divides (`/`, `div`, `mod`) by `var_name.<field>`."""
+        i = lo
+        while i < hi:
+            tk = self.tokens[i]
+            if (tk.kind == "OP" and tk.text == "/") or (tk.kind == "KW" and tk.text in ("div", "mod")):
+                j = i + 1
+                while j < hi and (
+                    self.tokens[j].kind == "LPAREN"
+                    or (self.tokens[j].kind == "OP" and self.tokens[j].text == "-")
+                ):
+                    j += 1
+                if (
+                    j + 2 < hi
+                    and self.tokens[j].kind == "IDENT"
+                    and self.tokens[j].text == var_name
+                    and self.tokens[j + 1].kind == "DOT"
+                    and self.tokens[j + 2].kind == "IDENT"
+                ):
+                    return True
+            i += 1
+        return False
+
+    def _scan_loop(
+        self,
+        head: int,
+        hi: int,
+        dot_reads: frozenset[str],
+        dot_writes: frozenset[str],
+        preserve_form2_no_tail: bool = False,
+    ) -> int:
         """Scans `loop [idx] { ... }` starting at `head`, returning index after `}`."""
         i = head + 1
         idx_set: set[str] = set()
@@ -1389,6 +1579,8 @@ class CodemodWalker:
         self.stats.initial_dot_fields += len(loop_dots)
         inner_r = (dot_reads - loop_nondots - idx_set) | loop_dots
         inner_w = (dot_writes - loop_nondots) | loop_dots
+        has_tail_ctrl, last_ctrl_head, last_ctrl_close = self._loop_body_tail_info(i + 1, rb)
+        need_tail_guard = preserve_form2_no_tail and bool(loop_dots) and last_ctrl_head >= 0
         self._scan_block(
             i + 1,
             rb,
@@ -1396,7 +1588,10 @@ class CodemodWalker:
             inner_w,
             is_unit=False,
             outer_for_initial=(dot_reads, dot_writes),
+            unwrap_primed_tuples=(has_tail_ctrl and not need_tail_guard),
         )
+        if need_tail_guard:
+            self._emit_loop_tail_guard(rb, last_ctrl_head, last_ctrl_close)
         return rb + 1
 
     def _scan_match(self, head: int, hi: int, dot_reads: frozenset[str], dot_writes: frozenset[str]) -> int:
@@ -2021,6 +2216,7 @@ class CodemodWalker:
             i += 1
         if i >= hi or not self._is_kind(i, "IDENT"):
             return False, head
+        fn_name = self.tokens[i].base
         i += 1
         is_method = False
         if i + 1 < hi and self._is_kind(i, "DOT") and self._is_kind(i + 1, "IDENT"):
@@ -2049,7 +2245,8 @@ class CodemodWalker:
             pass
         if lp >= 0:
             params_names = self._extract_param_names(lp, rp, dot_reads, dot_writes)
-        body_r = frozenset() if is_unit else (dot_reads - params_names)
+        fn_shadow = set() if is_method else {fn_name}
+        body_r = frozenset() if is_unit else (dot_reads - params_names - fn_shadow)
         body_w = frozenset()  # Nested functions never mutate outer loop generation state
         if self._is_kind(i, "LBRACE"):
             rb = self._match(i)
@@ -2197,10 +2394,27 @@ class CodemodWalker:
         rhs_lo: int,
         rhs_hi: int,
         nested_in_loop: bool = False,
+        unwrap_primed_tuples: bool = False,
+        preserve_rhs_loop_no_tail: bool = False,
     ) -> None:
         """Scans RHS first (top-down scoping!), then processes LHS targets for `.acc'` and local shadows."""
-        self._scan_expr_range(rhs_lo, rhs_hi, frozenset(cur_reads), frozenset(cur_writes))
-        if nested_in_loop:
+        if (
+            preserve_rhs_loop_no_tail
+            and rhs_lo < rhs_hi
+            and self._is_kw(rhs_lo, "loop")
+        ):
+            end_l = self._scan_loop(
+                rhs_lo,
+                rhs_hi,
+                frozenset(cur_reads),
+                frozenset(cur_writes),
+                preserve_form2_no_tail=True,
+            )
+            if end_l < rhs_hi:
+                self._scan_expr_range(end_l, rhs_hi, frozenset(cur_reads), frozenset(cur_writes))
+        else:
+            self._scan_expr_range(rhs_lo, rhs_hi, frozenset(cur_reads), frozenset(cur_writes))
+        if nested_in_loop or unwrap_primed_tuples:
             self._maybe_unwrap_nested_primed_tuple(lhs_lo, lhs_hi, cur_writes)
         # Scan LHS targets:
         #   - Indexed def `[idx]` expressions use outer reads
@@ -2350,6 +2564,8 @@ class CodemodWalker:
         is_unit: bool,
         outer_for_initial: tuple[frozenset[str], frozenset[str]] | None = None,
         nested_in_loop: bool = False,
+        unwrap_primed_tuples: bool = False,
+        preserve_tail_loop_no_tail: bool = False,
     ) -> None:
         """Scans statement sequence `[lo, hi)` (unit top-level or `{ ... }` block)."""
         cur_reads = set(dot_reads)
@@ -2504,6 +2720,21 @@ class CodemodWalker:
                     # Top-level module constant binding: scan RHS only
                     self._scan_expr_range(eq_idx + 1, end_i, frozenset(), frozenset())
                 else:
+                    preserve_rhs_loop = False
+                    if (
+                        head == eq_idx - 1
+                        and self._is_kind(head, "IDENT")
+                        and not self.tokens[head].primed
+                        and eq_idx + 1 < end_i
+                        and self._is_kw(eq_idx + 1, "loop")
+                    ):
+                        lj = eq_idx + 2
+                        if lj < end_i and self._is_kind(lj, "IDENT"):
+                            lj += 1
+                        if lj < end_i and self._is_kind(lj, "LBRACE") and self._match(lj) + 1 == end_i:
+                            var_name = self.tokens[head].text
+                            if self._range_uses_var_field_as_divisor(var_name, end_i + 1, hi):
+                                preserve_rhs_loop = True
                     self._scan_binding_lhs(
                         head,
                         eq_idx,
@@ -2512,9 +2743,31 @@ class CodemodWalker:
                         eq_idx + 1,
                         end_i,
                         nested_in_loop=nested_in_loop,
+                        unwrap_primed_tuples=unwrap_primed_tuples,
+                        preserve_rhs_loop_no_tail=preserve_rhs_loop,
                     )
             else:
-                self._scan_expr_range(head, end_i, frozenset(cur_reads), frozenset(cur_writes))
+                handled_tail_loop = False
+                if (
+                    preserve_tail_loop_no_tail
+                    and not has_semi
+                    and end_i == hi
+                    and self._is_kw(head, "loop")
+                ):
+                    lj = head + 1
+                    if lj < end_i and self._is_kind(lj, "IDENT"):
+                        lj += 1
+                    if lj < end_i and self._is_kind(lj, "LBRACE") and self._match(lj) + 1 == end_i:
+                        self._scan_loop(
+                            head,
+                            end_i,
+                            frozenset(cur_reads),
+                            frozenset(cur_writes),
+                            preserve_form2_no_tail=True,
+                        )
+                        handled_tail_loop = True
+                if not handled_tail_loop:
+                    self._scan_expr_range(head, end_i, frozenset(cur_reads), frozenset(cur_writes))
             pos = end_i + 1 if has_semi else end_i
 
     def run(self) -> list[Edit]:
@@ -2538,6 +2791,12 @@ def apply_edits(src: str, edits: Sequence[Edit]) -> str:
     return out
 
 
+def _count_over_110_new(old_src: str, new_src: str) -> int:
+    old_over = sum(1 for ln in old_src.splitlines() if len(ln) > 110)
+    new_over = sum(1 for ln in new_src.splitlines() if len(ln) > 110)
+    return max(0, new_over - old_over)
+
+
 def transform_source(src: str) -> tuple[str, FileStats]:
     """Transforms a single Zed source string and returns `(new_source, FileStats)`."""
     tokens = tokenize(src)
@@ -2546,14 +2805,41 @@ def transform_source(src: str) -> tuple[str, FileStats]:
     new_src = apply_edits(src, edits)
     if new_src != src:
         walker.stats.files_changed = 1
+        walker.stats.lines_over_110_new = _count_over_110_new(src, new_src)
     return new_src, walker.stats
 
 
-def _process_one_file(args: tuple[str, bool, bool]) -> tuple[str, bool, FileStats, str]:
-    path_str, write_mode, want_diff = args
+def _reformat_over_110(new_src: str, fmt_bin: str) -> str:
+    """Reformats `new_src` via `<fmt_bin> fmt` and re-applies `transform_source` so newly
+    >110C lines are canonically wrapped while preserving zero legacy syntax."""
+    with tempfile.NamedTemporaryFile("w", suffix=".zed", encoding="utf-8", delete=False) as tf:
+        tf.write(new_src)
+        tmp_path = tf.name
+    try:
+        proc = subprocess.run([fmt_bin, "fmt", tmp_path], capture_output=True, text=True, check=False)
+        if proc.returncode != 0 or not proc.stdout:
+            return new_src
+        cleaned, _ = transform_source(proc.stdout)
+        return cleaned
+    finally:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+
+def _process_one_file(args: tuple[str, bool, bool] | tuple[str, bool, bool, str | None]) -> tuple[str, bool, FileStats, str]:
+    if len(args) == 3:
+        path_str, write_mode, want_diff = args
+        fmt_over_110 = None
+    else:
+        path_str, write_mode, want_diff, fmt_over_110 = args
     path = Path(path_str)
     src = path.read_text(encoding="utf-8")
     new_src, stats = transform_source(src)
+    if fmt_over_110 and stats.lines_over_110_new > 0:
+        new_src = _reformat_over_110(new_src, fmt_over_110)
+        stats.lines_over_110_new = _count_over_110_new(src, new_src)
     changed = new_src != src
     diff_text = ""
     if changed and want_diff:
@@ -2613,6 +2899,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--diff", action="store_true", help="Print unified diffs for changed files.")
     parser.add_argument("--jobs", "-j", type=int, default=max(1, min(16, os.cpu_count() or 1)), help="Worker processes.")
     parser.add_argument("--exclude", action="append", default=[], help="Additional directory names to exclude.")
+    parser.add_argument(
+        "--fmt-over-110",
+        default=None,
+        metavar="ZEDC_BIN",
+        help="Optional compiler binary (e.g. /tmp/s1_v25) to run `fmt` on changed files that gain >110C lines.",
+    )
     parser.add_argument("paths", nargs="+", help="Files or directories to process.")
     ns = parser.parse_args(argv)
 
@@ -2625,7 +2917,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     total = FileStats()
     changed_files: list[str] = []
 
-    work = [(f, ns.write, ns.diff) for f in files]
+    work = [(f, ns.write, ns.diff, ns.fmt_over_110) for f in files]
     if ns.jobs > 1 and len(work) >= 16:
         with ProcessPoolExecutor(max_workers=ns.jobs) as pool:
             results = list(pool.map(_process_one_file, work, chunksize=max(1, len(work) // (ns.jobs * 4))))
@@ -2652,7 +2944,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             f"dot_unpunned={total.dot_unpunned} initial_dot_fields={total.initial_dot_fields} "
             f"continuation_guards={total.continuation_guards} "
             f"continuation_warnings={total.continuation_warnings} "
-            f"nested_tuple_unwrapped={total.nested_tuple_unwrapped} elapsed_ms={elapsed_ms:.1f}"
+            f"nested_tuple_unwrapped={total.nested_tuple_unwrapped} "
+            f"loop_tail_guards={total.loop_tail_guards} "
+            f"lines_over_110_new={total.lines_over_110_new} elapsed_ms={elapsed_ms:.1f}"
         )
 
     if ns.check and total.files_changed > 0:
