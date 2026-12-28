@@ -545,11 +545,18 @@ local read_inputs(files: [Utf8String], stdin_s: Utf8String) -> #ok(Utf8String) |
     }
 }
 
+local needs_stdin(files: [Utf8String]) -> bool = files.len == 0
+    || loop i {
+        initial .found = false;
+        while i < files.len && !found;
+        found' = files[i] == "-";
+    }.found;
+
 main(m: MainArgs) -> int {
     (flags, files) = split_flags_and_files(m.args);
     match sort_parse_flags(flags) {
         (opts is SortOpts) -> {
-            sin = if files.len == 0 { stdin_text(m.stdin) } else { "" };
+            sin = if needs_stdin(files) { stdin_text(m.stdin) } else { "" };
             match read_inputs(files, sin) {
                 #err -> 2,
                 #ok(txt) -> match sort_text(txt, opts) {
@@ -813,7 +820,8 @@ main(m: MainArgs) -> int {
                 initial .err = false;
                 while i < cli.files.len && !err;
                 p = cli.files[i];
-                match load_file(p) {
+                txt_r = if p == "-" { #ok(stdin_text(m.stdin)) } else { load_file(p) };
+                match txt_r {
                     #err -> {
                         err' = true;
                     },
