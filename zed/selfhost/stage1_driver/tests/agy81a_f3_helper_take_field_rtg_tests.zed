@@ -1,0 +1,446 @@
+//! RED->GREEN RTG test suite for Finding F3 (`b_tree_ordered_set` helper `s1_box_take_field` & inline
+//! zero-slot steal elimination of the `RC == 2` CoW cliff, `PortCaps = []`).
+//!
+//! Verifies:
+//! 1. Full compiler pipeline (`optimize_workspace_full_verified`, `gate_mismatches == 0`) emits
+//!    `s1_box_take_field` in ALL AVL helper functions (`update_node`, `rotate_right`, `rotate_left`,
+//!    `rebalance_node`, and `avl_step`) when updating `t.height.set(...)` / `t.sz.set(...)` /
+//!    `t.left.set(...)` / `t.right.set(...)` on `AvlArena` parameters and rebuilding `AvlArena(...)`.
+//! 2. Standalone helper module without `s1_box_take_field` in `ExtPool` still eliminates `RC == 2` via the
+//!    inline zero-slot `rc == 1` steal diamond (`store [st + fp*8] = 0`, header `meta` bit preserved).
+//! 3. Adversarial negative controls: post-`.set` field read, returned/aliased `t`, and `@cryptosafe` helper
+//!    MUST NOT steal (`0` steals).
+//! 4. Direct IR unit test of post-`cfg_simplify` `br_if (t != 0)` + 2nd-field `emit_fast_slot_store` +
+//!    sibling-branch `else { t.a }` `s1_rc_dup` handling in `v11_unique_field_arr_steal_at`.
+//! 5. Runtime soundness under pure-RT + Valgrind-slab (`0` leaks / `0` errors): linear `RC == 1` updates AND
+//!    shared `RC == 2` persistent caller sees 100% untouched original arrays.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC};
+import ir.{IR, IR_CALL, IR_CALL_WORD, IR_CMP, IR_RET, IR_WORD_HI, IrFunc, TY_I64};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_close_block,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_finish,
+    irb_load_i64,
+    irb_new,
+    irb_open_block,
+    irb_param,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+    irb_store_i64,
+};
+import stage1_driver.ir_opt_pipeline.{optimize_workspace_full_verified};
+import stage1_driver.ir_opt_pipeline_beyond_perceus.{bp_handles_step, bp_pass_gate_req, bp_pipeline_seq};
+import stage1_driver.ir_opt_rc_coalesce.{rc_find_ext_sym};
+import stage1_driver.ir_opt_v11_unique_field_arr_steal.{v11_unique_field_arr_steal_at};
+import stage1_driver.lower_expr.{lower_fn_to_ir_with_closures_ws};
+import stage1_driver.lower_frames.{ExtPool, UnitView, ext_pool_intern, ext_pool_new};
+import stage1_driver.mod_graph.{build_workspace_env};
+import stage1_driver.rodata.{rodata_pool_new};
+import stage1_driver.types.{FnSig};
+
+local type Str = Utf8String;
+
+local AVL_SRC = "struct AvlArena {\n"
+    ++ "    keys: [int], left: [int], right: [int], height: [int], sz: [int], root: int\n"
+    ++ "}\n"
+    ++ "local i_at(xs: [int], idx: int) -> int = xs[idx] else #outOfBounds -> @sentinel 0;\n"
+    ++ "local update_node(t: AvlArena, u: int) -> AvlArena {\n"
+    ++ "    l = i_at(t.left, u); r = i_at(t.right, u);\n"
+    ++ "    hl = i_at(t.height, l); hr = i_at(t.height, r);\n"
+    ++ "    sl = i_at(t.sz, l); sr = i_at(t.sz, r);\n"
+    ++ "    nh = if u >= 0 && u < t.height.len { t.height.set(u, 1 + max(hl, hr)) } else { t.height };\n"
+    ++ "    ns = if u >= 0 && u < t.sz.len { t.sz.set(u, 1 + sl + sr) } else { t.sz };\n"
+    ++ "    AvlArena(keys: t.keys, left: t.left, right: t.right, height: nh, sz: ns, root: t.root)\n"
+    ++ "}\n"
+    ++ "local rotate_right(t: AvlArena, y: int) -> (AvlArena, int) {\n"
+    ++ "    x = i_at(t.left, y); t2 = i_at(t.right, x);\n"
+    ++ "    nl = if y >= 0 && y < t.left.len { t.left.set(y, t2) } else { t.left };\n"
+    ++ "    nr = if x >= 0 && x < t.right.len { t.right.set(x, y) } else { t.right };\n"
+    ++ "    t_rot = AvlArena(keys: t.keys, left: nl, right: nr, height: t.height, sz: t.sz, root: t.root);\n"
+    ++ "    t_y = update_node(t_rot, y);\n"
+    ++ "    (update_node(t_y, x), x)\n"
+    ++ "}\n"
+    ++ "local rotate_left(t: AvlArena, x: int) -> (AvlArena, int) {\n"
+    ++ "    y = i_at(t.right, x); t2 = i_at(t.left, y);\n"
+    ++ "    nr = if x >= 0 && x < t.right.len { t.right.set(x, t2) } else { t.right };\n"
+    ++ "    nl = if y >= 0 && y < t.left.len { t.left.set(y, x) } else { t.left };\n"
+    ++ "    t_rot = AvlArena(keys: t.keys, left: nl, right: nr, height: t.height, sz: t.sz, root: t.root);\n"
+    ++ "    t_x = update_node(t_rot, x);\n"
+    ++ "    (update_node(t_x, y), y)\n"
+    ++ "}\n"
+    ++ "local rebalance_node(t0: AvlArena, u: int) -> (AvlArena, int) {\n"
+    ++ "    t = update_node(t0, u);\n"
+    ++ "    l = i_at(t.left, u); r = i_at(t.right, u);\n"
+    ++ "    bf = i_at(t.height, l) - i_at(t.height, r);\n"
+    ++ "    if bf > 1 {\n"
+    ++ "        (t1, nr0) = rotate_left(t, l);\n"
+    ++ "        nl_arr = if u >= 0 && u < t1.left.len { t1.left.set(u, nr0) } else { t1.left };\n"
+    ++ "        t2 = AvlArena(\n"
+    ++ "            keys: t1.keys, left: nl_arr, right: t1.right,\n"
+    ++ "            height: t1.height, sz: t1.sz, root: t1.root,\n"
+    ++ "        );\n"
+    ++ "        rotate_right(t2, u)\n"
+    ++ "    } else if bf < -1 {\n"
+    ++ "        (t1, nr0) = rotate_right(t, r);\n"
+    ++ "        nr_arr = if u >= 0 && u < t1.right.len { t1.right.set(u, nr0) } else { t1.right };\n"
+    ++ "        t2 = AvlArena(\n"
+    ++ "            keys: t1.keys, left: t1.left, right: nr_arr,\n"
+    ++ "            height: t1.height, sz: t1.sz, root: t1.root,\n"
+    ++ "        );\n"
+    ++ "        rotate_left(t2, u)\n"
+    ++ "    } else { (t, u) }\n"
+    ++ "}\n"
+    ++ "local avl_step(t: AvlArena, k: int, p: int, dir: int) -> AvlArena {\n"
+    ++ "    t0 = AvlArena(\n"
+    ++ "        keys: t.keys.push(k), left: t.left.push(0), right: t.right.push(0),\n"
+    ++ "        height: t.height.push(1), sz: t.sz.push(1), root: t.root,\n"
+    ++ "    );\n"
+    ++ "    nid = t0.keys.len - 1;\n"
+    ++ "    linked = if dir == 0 {\n"
+    ++ "        nl = if p >= 0 && p < t0.left.len { t0.left.set(p, nid) } else { t0.left };\n"
+    ++ "        AvlArena(\n"
+    ++ "            keys: t0.keys, left: nl, right: t0.right,\n"
+    ++ "            height: t0.height, sz: t0.sz, root: t0.root,\n"
+    ++ "        )\n"
+    ++ "    } else {\n"
+    ++ "        nr = if p >= 0 && p < t0.right.len { t0.right.set(p, nid) } else { t0.right };\n"
+    ++ "        AvlArena(\n"
+    ++ "            keys: t0.keys, left: t0.left, right: nr,\n"
+    ++ "            height: t0.height, sz: t0.sz, root: t0.root,\n"
+    ++ "        )\n"
+    ++ "    };\n"
+    ++ "    rebalance_node(linked, p)[0]\n"
+    ++ "}\n"
+    ++ "main() -> int {\n"
+    ++ "    t0 = AvlArena(keys: [0], left: [0], right: [0], height: [0], sz: [0], root: 0);\n"
+    ++ "    t1 = avl_step(t0, 10, 0, 0);\n"
+    ++ "    t1.keys.len\n"
+    ++ "}\n";
+
+local opt_source_verified(src: Str) -> ([FnSig], [IrFunc], ExtPool, int) | #fail {
+    match build_workspace_env(Map().set("__main", src), "__main") {
+        #err(_) -> #fail,
+        ws -> {
+            uviews = for i in 0..<ws.units.len {
+                u = ws.units[i];
+                UnitView(arena: u.arena, it: u.it, scope: u.scope)
+            };
+            st = loop i {
+                initial .irs: [IrFunc] = [];
+                initial .exts = ext_pool_new();
+                initial .rd = rodata_pool_new();
+                initial .ok = true;
+                while i < ws.fns.len && ok;
+                sig = ws.fns[i];
+                match ws.units[sig.unit_idx] {
+                    #outOfBounds -> {
+                        ok' = false;
+                    },
+                    u -> match lower_fn_to_ir_with_closures_ws(
+                        u.arena,
+                        u.it,
+                        u.scope,
+                        sig,
+                        Map(),
+                        Map(),
+                        uviews,
+                        exts,
+                        rd,
+                    ) {
+                        #err(_) -> {
+                            ok' = false;
+                        },
+                        out -> {
+                            (irs', exts', rd') = (irs.push(out.irf), out.exts, out.rd);
+                        },
+                    },
+                };
+            };
+            if !st.ok { #fail } else {
+                (opt, gs) = optimize_workspace_full_verified(ws.fns, st.irs, st.exts);
+                (ws.fns, opt, st.exts, gs.gate_mismatches)
+            }
+        },
+    }
+}
+
+local find_fn_idx(fns: [FnSig], name: Str) -> int = loop i {
+    initial .hit = -1;
+    while i < fns.len && hit < 0;
+    hit' = if fns[i].name == name then i else hit;
+}.hit;
+
+local count_ext_calls(f: IrFunc, exts: ExtPool, fc: int, sym_nm: Str) -> int {
+    sid = rc_find_ext_sym(exts.names, fc, sym_nm);
+    if sid < 0 { 0 } else {
+        loop i {
+            initial .c = 0;
+            while i < f.ops.len;
+            op = gi(f.ops, i, -1);
+            c' = c + (if (op == IR[#call] || op == IR[#call_word]) && gi(f.a0, i, -1) == sid then 1 else 0);
+        }.c
+    }
+}
+
+local count_ext_calls_at(
+    opt: [IrFunc],
+    idx: int,
+    exts: ExtPool,
+    fc: int,
+    sym_nm: Str,
+) -> int = match opt[idx] { #outOfBounds -> -1, f -> count_ext_calls(f, exts, fc, sym_nm) };
+
+local count_zero_slot_stores(f: IrFunc) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    if gi(f.ops, i, -1) == IR[#store_i64] && gi(f.imm, i, -1) >= 0 {
+        v = gi(f.a1, i, -1);
+        if v >= 0 && gi(f.ops, v, -1) == IR[#const_i64] && gi(f.imm, v, -1) == 0 {
+            c' = c + 1;
+        };
+    };
+}.c;
+
+local count_zero_slot_stores_at(opt: [IrFunc], idx: int) -> int = match opt[idx] {
+    #outOfBounds -> -1,
+    f -> count_zero_slot_stores(f),
+};
+
+local all_valid_ir(irs: [IrFunc]) -> bool = loop i {
+    initial .ok = true;
+    while i < irs.len && ok;
+    ok' = ir_validate(irs[i]) is [int];
+}.ok;
+
+/// Test 1: Pipeline step `42` wiring + full verified optimization of AVL helper functions emits
+/// `s1_box_take_field` across `update_node` (2), `rotate_right` (2), `rotate_left` (2), `rebalance_node` (2),
+/// and `avl_step` (>= 7) with `0` gate mismatches!
+local test_avl_helpers_emit_take_field() -> int {
+    seq = bp_pipeline_seq();
+    c42 = loop i {
+        initial .c = 0;
+        while i < seq.len;
+        c' = c + (if gi(seq, i, 0) == 42 then 1 else 0);
+    }.c;
+    (ra, ry) = bp_pass_gate_req(42);
+    ok_wire = bp_handles_step(42) && c42 == 1 && ra > 0 && ry == 0;
+    ok_opt = match opt_source_verified(AVL_SRC) {
+        #fail -> false,
+        (fns, opt, exts, mm) -> {
+            fc = fns.len;
+            iu = find_fn_idx(fns, "update_node");
+            irr = find_fn_idx(fns, "rotate_right");
+            irl = find_fn_idx(fns, "rotate_left");
+            irb = find_fn_idx(fns, "rebalance_node");
+            ias = find_fn_idx(fns, "avl_step");
+            mm == 0
+                && all_valid_ir(opt)
+                && iu >= 0
+                && irr >= 0
+                && irl >= 0
+                && irb >= 0
+                && ias >= 0
+                && count_ext_calls_at(opt, iu, exts, fc, "s1_box_take_field") >= 2
+                && count_ext_calls_at(opt, irr, exts, fc, "s1_box_take_field") >= 2
+                && count_ext_calls_at(opt, irl, exts, fc, "s1_box_take_field") >= 2
+                && count_ext_calls_at(opt, irb, exts, fc, "s1_box_take_field") >= 2
+                && count_ext_calls_at(opt, ias, exts, fc, "s1_box_take_field") >= 7
+        },
+    };
+    if ok_wire && ok_opt then 0 else 1
+}
+
+/// Test 2: Standalone helper WITHOUT `s1_box_take_field` in `ExtPool` uses inline zero-slot `rc == 1` steal
+/// diamonds cleanly (`0` gate mismatches, `ir_validate` pass).
+local test_standalone_helper_inline_zero_steal() -> int {
+    src = "struct PairArr { a: [int], b: [int] }\n"
+        ++ "upd(t: PairArr, i: int, v: int) -> PairArr {\n"
+        ++ "    na = if i >= 0 && i < t.a.len { t.a.set(i, v) } else { t.a };\n"
+        ++ "    nb = if i >= 0 && i < t.b.len { t.b.set(i, v + 1) } else { t.b };\n"
+        ++ "    PairArr(a: na, b: nb)\n"
+        ++ "}\n"
+        ++ "main() -> int { p = upd(PairArr(a: [1, 2], b: [3, 4]), 1, 9); p.a.len + p.b.len }\n";
+    ok_opt = match opt_source_verified(src) {
+        #fail -> false,
+        (fns, opt, exts, mm) -> {
+            iu = find_fn_idx(fns, "upd");
+            mm == 0
+                && all_valid_ir(opt)
+                && iu >= 0
+                && !exts.by_name.contains("s1_box_take_field")
+                && count_zero_slot_stores_at(opt, iu) >= 2
+        },
+    };
+    if ok_opt then 0 else 2
+}
+
+/// Test 3: Adversarial negative controls — field read AFTER `.set`, shared returned `t`, and `@cryptosafe`
+/// helper MUST NOT steal (`0` `s1_box_take_field` calls)!
+local test_soundness_negative_controls() -> int {
+    src = "struct PairArr { a: [int], b: [int] }\n"
+        ++ "seed_take(t: PairArr, v: int) -> PairArr = PairArr(a: t.a.push(v), b: t.b);\n"
+        ++ "neg_read_after(t: PairArr, i: int, v: int) -> (PairArr, int) {\n"
+        ++ "    na = if i >= 0 && i < t.a.len { t.a.set(i, v) } else { t.a };\n"
+        ++ "    old0 = t.a[0] else #outOfBounds -> @sentinel 0;\n"
+        ++ "    (PairArr(a: na, b: t.b), old0)\n"
+        ++ "}\n"
+        ++ "neg_return_orig(t: PairArr, i: int, v: int) -> (PairArr, PairArr) {\n"
+        ++ "    na = if i >= 0 && i < t.a.len { t.a.set(i, v) } else { t.a };\n"
+        ++ "    (PairArr(a: na, b: t.b), t)\n"
+        ++ "}\n"
+        ++ "@cryptosafe\n"
+        ++ "neg_cryptosafe(t: PairArr, i: int, v: int) -> PairArr {\n"
+        ++ "    na = if i >= 0 && i < t.a.len { t.a.set(i, v) } else { t.a };\n"
+        ++ "    PairArr(a: na, b: t.b)\n"
+        ++ "}\n"
+        ++ "main() -> int { p = seed_take(PairArr(a: [1], b: [2]), 3); p.a.len }\n";
+    ok = match opt_source_verified(src) {
+        #fail -> false,
+        (fns, opt, exts, mm) -> {
+            fc = fns.len;
+            i1 = find_fn_idx(fns, "neg_read_after");
+            i2 = find_fn_idx(fns, "neg_return_orig");
+            i3 = find_fn_idx(fns, "neg_cryptosafe");
+            mm == 0
+                && all_valid_ir(opt)
+                && i1 >= 0
+                && i2 >= 0
+                && i3 >= 0
+                && count_ext_calls_at(opt, i1, exts, fc, "s1_box_take_field") == 0
+                && count_ext_calls_at(opt, i2, exts, fc, "s1_box_take_field") == 0
+                && count_ext_calls_at(opt, i3, exts, fc, "s1_box_take_field") == 0
+        },
+    };
+    if ok then 0 else 4
+}
+
+local emit_c(b0: IrBuilder, sym: int, args: [int], hint: int) -> (IrBuilder, int) {
+    (b1, cs, cl) = irb_push_call_args(b0, args);
+    irb_emit(b1, IR_CALL, TY_I64, sym, cs, cl, hint, 0)
+}
+
+/// Test 4: Direct IR unit test of post-`cfg_simplify` `br_if (t != 0)` + 2nd-field `emit_fast_slot_store` AND
+/// sibling-branch `else { t.a }` `s1_rc_dup` handling in `v11_unique_field_arr_steal_at`.
+local test_direct_post_cfg_br_and_sibling_dup() -> int {
+    (e1, dup) = ext_pool_intern(ext_pool_new(), 0, "s1_rc_dup");
+    (e2, drp) = ext_pool_intern(e1, 0, "s1_rc_drop");
+    (e3, _tk) = ext_pool_intern(e2, 0, "s1_box_take_field");
+    (e4, bset) = ext_pool_intern(e3, 0, "s1_box_set");
+    (e5, aset) = ext_pool_intern(e4, 0, "s1_arr_set_checked_rc");
+    (b0, t) = irb_param(irb_new(false), 0, 0);
+    (b1, idx) = irb_param(b0, 1, 0);
+    (b2, val) = irb_param(b1, 2, 0);
+    (b3, c0) = irb_const_i64(b2, 0);
+    (b4, c1) = irb_const_i64(b3, 1);
+    (b5, c2) = irb_const_i64(b4, 2);
+    (b6, ld0) = irb_load_i64(b5, t, 0);
+    (b7, ln0) = irb_load_i64(b6, ld0, 0);
+    (b8, ok0) = irb_emit(b7, IR_CMP, TY_I64, idx, ln0, CC[#b], 0, 0);
+    (b9, br_if0) = irb_emit_br_placeholder(b8, ok0, 1);
+    (b10, _) = irb_open_block(b9);
+    (b11, _) = emit_c(b10, dup, [ld0], IR_RC_DUP_INLINE);
+    (b12, cs0, cl0) = irb_push_call_args(b11, [ld0, idx, val, c0, c0]);
+    (b13, cw0) = irb_emit(b12, IR_CALL_WORD, TY_I64, aset, cs0, cl0, 0, 0);
+    (b14, nv0) = irb_emit(b13, IR_WORD_HI, TY_I64, cw0, 0, 0, 0, 0);
+    (b15, j_th) = irb_emit_jmp_placeholder(b14);
+    (b16, b_el) = irb_open_block(b15);
+    (b17, _) = emit_c(b16, dup, [ld0], IR_RC_DUP_INLINE);
+    (b18, j_el) = irb_emit_jmp_placeholder(b17);
+    (b19, b_jn) = irb_open_block(b18);
+    (b20, na) = irb_block_param(b19);
+    (b21, ld1) = irb_load_i64(b20, t, 8);
+    (b22, _) = emit_c(b21, dup, [ld1], IR_RC_DUP_INLINE);
+    (b23, cs1, cl1) = irb_push_call_args(b22, [ld1, idx, val, c0, c0]);
+    (b24, cw1) = irb_emit(b23, IR_CALL_WORD, TY_I64, aset, cs1, cl1, 0, 0);
+    (b25, nb) = irb_emit(b24, IR_WORD_HI, TY_I64, cw1, 0, 0, 0, 0);
+    (b26, nz) = irb_emit(b25, IR_CMP, TY_I64, t, c0, CC[#ne], 0, 0);
+    (b27, br_nz) = irb_emit_br_placeholder(b26, nz, 4);
+    (b28, _) = irb_open_block(b27);
+    (b29, rc) = irb_load_i64(b28, t, -16);
+    (b30, uq) = irb_emit(b29, IR_CMP, TY_I64, rc, c1, CC[#e], 0, 0);
+    (b31, br_uq) = irb_emit_br_placeholder(b30, uq, 5);
+    (b32, _) = irb_open_block(b31);
+    (b33, o0) = irb_load_i64(b32, t, 0);
+    b34 = irb_store_i64(b33, t, na, 0);
+    (b35, _) = emit_c(b34, drp, [o0], IR_RC_DROP_INLINE);
+    (b36, j_fa) = irb_emit_jmp_placeholder(b35);
+    (b37, b_sl) = irb_open_block(b36);
+    (b38, np) = emit_c(b37, bset, [t, c2, c0, na], 0);
+    (b39, j_sl) = irb_emit_jmp_placeholder(b38);
+    (b40, b_mb) = irb_open_block(b39);
+    (b41, op) = irb_block_param(b40);
+    (b42, o1) = irb_load_i64(b41, op, 8);
+    b43 = irb_store_i64(b42, op, nb, 8);
+    (b44, _) = emit_c(b43, drp, [o1], IR_RC_DROP_INLINE);
+    (b45, _) = irb_emit(b44, IR_RET, TY_I64, op, 0, 0, 0, 0);
+    b46 = irb_patch_br_else(
+        irb_patch_br_else(irb_patch_br_else(irb_close_block(b45), br_if0, b_el), br_nz, b_sl),
+        br_uq,
+        b_sl,
+    );
+    b47 = irb_patch_jmp_phi(irb_patch_jmp_phi(b46, j_th, b_jn, [na], [nv0]), j_el, b_jn, [na], [ld0]);
+    irf = irb_finish(
+        irb_patch_jmp_phi(irb_patch_jmp_phi(b47, j_fa, b_mb, [op], [t]), j_sl, b_mb, [op], [np]),
+    );
+    (opt, cnt) = v11_unique_field_arr_steal_at(irf, e5, 0);
+    ok = ir_validate(irf) is [int]
+        && ir_validate(opt) is [int]
+        && cnt == 2
+        && count_ext_calls(opt, e5, 0, "s1_box_take_field") == 2
+        && count_ext_calls(opt, e5, 0, "s1_rc_dup") == 1;
+    if ok then 0 else 8
+}
+
+local struct MiniArena { height: [int], sz: [int], tag: int }
+
+local gi_a(xs: [int], i: int) -> int = xs[i] else #outOfBounds -> @sentinel -1;
+
+local mini_upd(t: MiniArena, u: int, h: int, s: int) -> MiniArena {
+    nh = if u >= 0 && u < t.height.len { t.height.set(u, h) } else { t.height };
+    ns = if u >= 0 && u < t.sz.len { t.sz.set(u, s) } else { t.sz };
+    MiniArena(height: nh, sz: ns, tag: t.tag + 1)
+}
+
+/// Test 5: Live runtime soundness under pure-RT + Valgrind (`RC == 1` linear updates AND `RC == 2` shared
+/// persistent caller isolation with zero leaks).
+local test_runtime_linear_and_shared_cow() -> int {
+    n = 256;
+    a0 = MiniArena(height: for k in 0..<n { k }, sz: for k in 0..<n { k * 2 }, tag: 0);
+    a1 = loop k {
+        initial .cur = a0;
+        while k < n;
+        cur' = mini_upd(cur, k, k * 3 + 1, k * 5 + 2);
+    }.cur;
+    // Shared RC == 2 caller: `a1` MUST remain 100% untouched after `a2` updates slots 10 and 20!
+    a2 = mini_upd(mini_upd(a1, 10, 99999, 88888), 20, 77777, 66666);
+    ok = a1.tag == n
+        && a2.tag == n + 2
+        && gi_a(a1.height, 10) == 31
+        && gi_a(a1.sz, 10) == 52
+        && gi_a(a1.height, 20) == 61
+        && gi_a(a1.sz, 20) == 102
+        && gi_a(a2.height, 10) == 99999
+        && gi_a(a2.sz, 10) == 88888
+        && gi_a(a2.height, 20) == 77777
+        && gi_a(a2.sz, 20) == 66666;
+    if ok then 0 else 16
+}
+
+/// Runs all Finding F3 RED->GREEN tests; returns `0` iff all suites pass.
+main() -> int = test_avl_helpers_emit_take_field()
+    + test_standalone_helper_inline_zero_steal()
+    + test_soundness_negative_controls()
+    + test_direct_post_cfg_br_and_sibling_dup()
+    + test_runtime_linear_and_shared_cow();
