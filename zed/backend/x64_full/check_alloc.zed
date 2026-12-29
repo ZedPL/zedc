@@ -5,7 +5,10 @@
 //! across basic blocks, call clobbers, spills/reloads, parallel copies, and live-in/live-out joins, rejecting
 //! any misallocated, unaligned, reserved, unsaved, or clobbered register fail-closed.
 
+PortCaps = [];
+
 import bytes_util.{fill_ints, gi, si};
+import if_convert.{x64_count_val_uses};
 import ir.{
     IR,
     IrFunc,
@@ -19,7 +22,16 @@ import ir.{
     ir_uses_call_args,
 };
 import isa_tiers.{FEAT, isa_has_features};
-import liveness.{LiveInfo, compute_liveness, is_inline_call_no_clobber};
+import liveness.{
+    LiveInfo,
+    call_out_stack_slots,
+    cold_save_fits,
+    compute_liveness,
+    is_cold_preserving_call,
+    is_inline_f32_round,
+    is_inline_f64_round,
+    is_inline_rc_dup,
+};
 import lower_bigint.{BI_RELOC, is_checked_int_op};
 import x64_abi_consts.{ABI};
 
@@ -64,14 +76,6 @@ local bit_has(mask: int, idx: int) -> bool = idx >= 0
     && bitAnd(shr(mask, idx), CHK_K[#bit_on]) != 0;
 
 /// Maps SSA vreg [vid] to its dense location key (`0..15` GPR, `16..31` XMM, `32+slot` spill, or `-1`).
-///
-/// ## Params
-/// - [fn]: Low-ZIR function.
-/// - [ra]: Register allocation plan.
-/// - [vid]: Virtual register ID.
-///
-/// ## Returns
-/// Dense location key, or `-1` if [vid] has no valid home location.
 vreg_eq_loc(fn: IrFunc, ra: RegAllocPlan, vid: int) -> int {
     r = gi(ra.vreg_reg, vid, CHK_K[#none]);
     sp = gi(ra.vreg_spill, vid, CHK_K[#none]);
@@ -328,13 +332,25 @@ local check_phi_edge(
     }.s
 };
 
-/// Returns `true` iff instruction [i] clobbers caller-saved registers (call, soft-FMA, or checked-int).
-local inst_clobbers_call(fn: IrFunc, i: int, op: int) -> bool {
-    fma_call = op == IR[#fma] && !isa_has_features(fn.host_features, bitOr(FEAT[#avx], FEAT[#fma]));
-    bi_call = !fn.cryptosafe && gi(fn.imm, i, 0) == BI_RELOC[#ir_int_checked] && is_checked_int_op(op);
+/// Returns `true` iff [i] clobbers caller-saved registers (real call, soft-FMA, or unpreserved cold stub).
+local inst_clobbers_call(fn: IrFunc, uses: [int], cold_fits: bool, i: int, op: int) -> bool {
     im = gi(fn.imm, i, 0);
-    inl_dup = is_inline_call_no_clobber(fn, i, op, im);
-    ir_is_call(op) && !inl_dup || fma_call || bi_call
+    fma_call = op == IR[#fma] && !isa_has_features(fn.host_features, bitOr(FEAT[#avx], FEAT[#fma]));
+    bi_div = !fn.cryptosafe && im == BI_RELOC[#ir_int_checked] && (op == IR[#div] || op == IR[#mod]);
+    bi_cold = !fn.cryptosafe && im == BI_RELOC[#ir_int_checked] && is_checked_int_op(op) && !bi_div;
+    inl_ok = is_inline_rc_dup(fn, uses, i, op, im)
+        || is_inline_f32_round(fn, i, op, im)
+        || is_inline_f64_round(fn, i, op, im);
+    cold_rc = !fn.cryptosafe
+        && op == IR[#call]
+        && gi(fn.a2, i, 0) == 1
+        && gi(uses, i, 1) == 0
+        && (im == BI_RELOC[#ir_rc_drop_inline] || im == BI_RELOC[#ir_int_rc_guard]);
+    cold_call = is_cold_preserving_call(fn, i, op, im, call_out_stack_slots(fn, i));
+    ir_is_call(op) && !inl_ok && !(cold_fits && (cold_rc || cold_call))
+        || fma_call
+        || bi_div
+        || bi_cold && !cold_fits
 }
 
 /// Validates a single instruction [i] in the `O(n log n)` Rideau–Leroy equational sweep.
@@ -343,6 +359,8 @@ local step_inst_eq(
     fn: IrFunc,
     vblk: [int],
     live: LiveInfo,
+    uses: [int],
+    cold_fits: bool,
     ra: RegAllocPlan,
     i: int,
 ) -> EqState {
@@ -356,7 +374,9 @@ local step_inst_eq(
     s3 = if ir_uses_a2(op) then check_use_eq(s2, fn, ra, u2) else s2;
     s4 = if ir_uses_call_args(op) then check_call_arg_eqs(s3, fn, ra, u1, u2) else s3;
     s5 = if op == IR[#jmp] then check_phi_edge(s4, fn, vblk, ra, u0, u1, u2) else s4;
-    s6 = if s5.err == #ok && inst_clobbers_call(fn, i, op) { clobber_caller_saved(s5, live, i) } else { s5 };
+    s6 = if s5.err == #ok && inst_clobbers_call(fn, uses, cold_fits, i, op) {
+        clobber_caller_saved(s5, live, i)
+    } else { s5 };
     if s6.err != #ok || !ir_produces_val(op) { s6 } else {
         loc = vreg_eq_loc(fn, ra, i);
         held = gi(s6.loc_val, loc, CHK_K[#none]);
@@ -377,45 +397,36 @@ check_alloc(fn: IrFunc, vblk: [int], ra: RegAllocPlan) -> AllocCheckReport
     cal_mask = build_callee_mask(ra);
     if vblk.len != fn.ops.len || !verify_plan_structure(fn, ra, cal_mask) { #invalidPlan } else {
         live = compute_liveness(fn, vblk);
-        n = fn.ops.len;
-        init_st = EqState(
-            loc_val: fill_ints(CHK_K[#spill_base] + ra.spill_slots, CHK_K[#none]),
-            heap: LiveHeap(ends: [], locs: [], vregs: [], len: 0),
-            uses_ok: 0,
-            phis_ok: 0,
-            err: #ok,
-        );
-        fin = loop i {
-            initial .st = init_st;
-            while i < n && st.err == #ok;
-            st' = step_inst_eq(st, fn, vblk, live, ra, i);
-        }.st;
-        match fin.err {
-            #ok -> AllocCheckReport(
-                checked_insts: n,
-                checked_uses: fin.uses_ok,
-                checked_phis: fin.phis_ok,
-                spill_slots: ra.spill_slots,
-            ),
-            #clobberViolation -> #clobberViolation,
-            #allocMismatch -> #allocMismatch,
+        if ra.max_out_stack < live.max_out_stack { #invalidPlan } else {
+            (n, uses, cold_fits) = (fn.ops.len, x64_count_val_uses(fn), cold_save_fits(fn, ra));
+            init_st = EqState(
+                loc_val: fill_ints(CHK_K[#spill_base] + ra.spill_slots, CHK_K[#none]),
+                heap: LiveHeap(ends: [], locs: [], vregs: [], len: 0),
+                uses_ok: 0,
+                phis_ok: 0,
+                err: #ok,
+            );
+            fin = loop i {
+                initial .st = init_st;
+                while i < n && st.err == #ok;
+                st' = step_inst_eq(st, fn, vblk, live, uses, cold_fits, ra, i);
+            }.st;
+            match fin.err {
+                #ok -> AllocCheckReport(
+                    checked_insts: n,
+                    checked_uses: fin.uses_ok,
+                    checked_phis: fin.phis_ok,
+                    spill_slots: ra.spill_slots,
+                ),
+                #clobberViolation -> #clobberViolation,
+                #allocMismatch -> #allocMismatch,
+            }
         }
     }
 }
 
 /// Symbolically validates that sequential moves `seq_dsts[t] <- seq_srcs[t]` implement the simultaneous
 /// parallel copy `dsts[j] <- srcs[j]` without clobbering any non-destination live location in `O(k log k)`.
-///
-/// ## Params
-/// - [dsts]: Distinct parallel-copy destination location IDs.
-/// - [srcs]: Parallel-copy source location IDs matching [dsts].
-/// - [seq_dsts]: Lowered sequential move destination location IDs.
-/// - [seq_srcs]: Lowered sequential move source location IDs matching [seq_dsts].
-/// - [scratch]: Dedicated scratch location ID allowed to be overwritten during cycle breaking.
-///
-/// ## Returns
-/// `true` iff every `(dsts[j], srcs[j])` equation holds after symbolic execution and no other non-scratch
-/// location is clobbered.
 check_par_copy_equiv(dsts: [int], srcs: [int], seq_dsts: [int], seq_srcs: [int], scratch: int) -> bool {
     k = dsts.len;
     m = seq_dsts.len;
@@ -424,8 +435,8 @@ check_par_copy_equiv(dsts: [int], srcs: [int], seq_dsts: [int], seq_srcs: [int],
             initial .ds: Map(int, int) = Map();
             initial .ok = true;
             while j < k && ok;
-            d = gi(dsts, j, CHK_K[#none]);
-            if d < 0 || d == scratch || ds.contains(d) {
+            (d, s) = (gi(dsts, j, CHK_K[#none]), gi(srcs, j, CHK_K[#none]));
+            if d < 0 || s < 0 || d == scratch || ds.contains(d) {
                 ok' = false;
             } else {
                 ds*.set(d, CHK_K[#seen]);
@@ -435,34 +446,32 @@ check_par_copy_equiv(dsts: [int], srcs: [int], seq_dsts: [int], seq_srcs: [int],
             exec = loop t {
                 initial .env: Map(int, int) = Map();
                 initial .touched: [int] = [];
-                while t < m;
-                sd = gi(seq_dsts, t, CHK_K[#none]);
-                ss = gi(seq_srcs, t, CHK_K[#none]);
-                val = mget(env, ss, ss);
-                env*.set(sd, val);
-                touched*.push(sd);
-            };
-            ok_dsts = loop j {
                 initial .ok = true;
-                while j < k && ok;
-                d = gi(dsts, j, CHK_K[#none]);
-                s = gi(srcs, j, CHK_K[#none]);
-                got = mget(exec.env, d, d);
-                if got != s {
+                while t < m && ok;
+                (sd, ss) = (gi(seq_dsts, t, CHK_K[#none]), gi(seq_srcs, t, CHK_K[#none]));
+                if sd < 0 || ss < 0 {
                     ok' = false;
+                } else {
+                    env*.set(sd, mget(env, ss, ss));
+                    touched*.push(sd);
                 };
-            }.ok;
+            };
+            ok_dsts = exec.ok
+                && loop j {
+                    initial .ok = true;
+                    while j < k && ok;
+                    (d, s) = (gi(dsts, j, CHK_K[#none]), gi(srcs, j, CHK_K[#none]));
+                    if mget(exec.env, d, d) != s {
+                        ok' = false;
+                    };
+                }.ok;
             if !ok_dsts { false } else {
                 loop t {
                     initial .ok = true;
                     while t < exec.touched.len && ok;
                     loc = gi(exec.touched, t, CHK_K[#none]);
-                    in_dst = dst_set.ds.contains(loc);
-                    if loc != scratch && !in_dst {
-                        got = mget(exec.env, loc, loc);
-                        if got != loc {
-                            ok' = false;
-                        };
+                    if loc != scratch && !dst_set.ds.contains(loc) && mget(exec.env, loc, loc) != loc {
+                        ok' = false;
                     };
                 }.ok
             }
