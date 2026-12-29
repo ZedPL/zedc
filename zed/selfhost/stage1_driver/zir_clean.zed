@@ -1,0 +1,422 @@
+//! Pure-Zed `zedc clean [--build-dir <dir>] [--dry-run] [--json]` incremental artifact cleaner
+//! (`PortCaps = []`, zero libc).
+//!
+//! Removes ONLY Zed-owned entries (`zir/`, `zfc/`, `s1_fn_cache/`, `obj/`, `bin/`, `.zed_build_tag`) inside
+//! `<build_dir>`, preserving all non-Zed files and directories untouched, never following symlinks, and
+//! rejecting unsafe paths fail-closed.
+
+PortCaps = [];
+
+import span.source_file.{utf8_byte_slice};
+import span.types.{span_int_to_dec};
+import stage1_driver.manifest_roots.{path_is_c_safe};
+import stage1_driver.s1_incr_cache_io as cio;
+import stage1_driver.zir_disk_store.{zir_getcwd};
+
+local type Str = Utf8String;
+
+@foreign("c", "s1_fs_lstat_raw")
+local c_s1_fs_lstat_raw: (path: Str) -> i64 | #lost;
+
+@foreign("c", "s1_fs_meta_field")
+local c_s1_fs_meta_field: (meta_ptr: i64, idx: i64) -> i64 | #lost;
+
+@foreign("c", "s1_rc_drop")
+local c_s1_rc_drop: (p: i64) -> () | #lost;
+
+@foreign("c", "s1_readdir")
+local c_s1_readdir: (path: Str) -> i64 | #lost;
+
+@foreign("c", "s1_arr_concat")
+local c_s1_take_str_arr: (raw: i64, empty: [Str]) -> [Str] | #lost;
+
+@foreign("c", "s1_unlink")
+local c_s1_unlink: (path: Str) -> i64 | #lost;
+
+@foreign("c", "s1_rmdir")
+local c_s1_rmdir: (path: Str) -> i64 | #lost;
+
+/// Parsed CLI options for `zedc clean`.
+struct ZirCleanOpts { build_dir: Utf8String, dry_run: bool, json: bool, show_help: bool }
+
+/// Structured outcome of a `zedc clean` execution.
+struct ZirCleanResult {
+    ok: bool,
+    dry_run: bool,
+    build_dir: Str,
+    removed_files: int,
+    removed_dirs: int,
+    preserved_entries: int,
+    err_msg: Str,
+}
+
+local META_IDX_KIND = 3;
+
+local KIND_DIR = 2;
+
+local MAX_CLEAN_DEPTH = 32;
+
+local B_SLASH = 47;
+
+local B_BSLASH = 92;
+
+local B_QUOTE = 34;
+
+local B_TAB = 9;
+
+local B_LF = 10;
+
+local B_CR = 13;
+
+local HEX_CHARS = "0123456789abcdef";
+
+local USAGE_EXIT: int[0..=255] = 2;
+
+local ERR_EXIT: int[0..=255] = 1;
+
+local OK_EXIT: int[0..=255] = 0;
+
+local zc_drop_nz(p: i64) -> () {
+    if p != 0 {
+        _ = c_s1_rc_drop(p) else #lost -> @sentinel (());
+    };
+    ()
+}
+
+local zc_lstat_kind(path: Str) -> int = if path == "" || !path_is_c_safe(path) { -1 } else {
+    mp = c_s1_fs_lstat_raw(path) else #lost -> @sentinel 0;
+    if mp == 0 { -1 } else {
+        kd = c_s1_fs_meta_field(mp, META_IDX_KIND) else #lost -> @sentinel -1;
+        _ = zc_drop_nz(mp);
+        kd
+    }
+};
+
+local zc_empty_strs() -> [Str] = [];
+
+local zc_str_at(xs: [Str], idx: int) -> Str = xs[idx] else #outOfBounds -> @sentinel "";
+
+local zc_readdir(dir: Str) -> [Str] {
+    raw = c_s1_readdir(dir) else #lost -> @sentinel 0;
+    if raw == 0 { zc_empty_strs() } else {
+        out = c_s1_take_str_arr(raw, zc_empty_strs()) else #lost -> @sentinel zc_empty_strs();
+        _ = zc_drop_nz(raw);
+        out
+    }
+}
+
+local zc_unlink(path: Str) -> bool = (c_s1_unlink(path) else #lost -> @sentinel -1) == 0;
+
+local zc_rmdir(path: Str) -> bool = (c_s1_rmdir(path) else #lost -> @sentinel -1) == 0;
+
+local zc_mk_res(
+    ok: bool,
+    dry_run: bool,
+    build_dir: Str,
+    removed_files: int,
+    removed_dirs: int,
+    preserved_entries: int,
+    err_msg: Str,
+) -> ZirCleanResult = ZirCleanResult(
+    ok:,
+    dry_run:,
+    build_dir:,
+    removed_files:,
+    removed_dirs:,
+    preserved_entries:,
+    err_msg:,
+);
+
+/// Strips trailing `/` or `\` separators from [p] (preserving single `"/"`).
+local strip_trailing_seps(p: Str) -> Str {
+    n = p.byte_len;
+    end_i = loop {
+        initial .k = n;
+        while k > 1
+            && {
+                c = p.byte_at(k - 1) else #outOfBounds -> @sentinel 0;
+                c == B_SLASH || c == B_BSLASH
+            };
+        k' = k - 1;
+    }.k;
+    if end_i == n { p } else { utf8_byte_slice(p, 0, end_i) else #none -> @sentinel "" }
+}
+
+local has_nul_byte(s: Str) -> bool = loop i {
+    initial .hit = false;
+    while i < s.byte_len && !hit;
+    if (s.byte_at(i) else #outOfBounds -> @sentinel -1) == 0 {
+        hit' = true;
+    };
+}.hit;
+
+local has_dotdot_segment(p: Str) -> bool {
+    n = p.byte_len;
+    st = loop i {
+        initial .start = 0;
+        initial .bad = false;
+        while i < n && !bad;
+        c = p.byte_at(i) else #outOfBounds -> @sentinel 0;
+        if c == B_SLASH || c == B_BSLASH {
+            if i - start == 2 && (utf8_byte_slice(p, start, i) else #none -> @sentinel "") == ".." {
+                bad' = true;
+            }
+            start' = i + 1;
+        };
+    };
+    st.bad || n - st.start == 2 && (utf8_byte_slice(p, st.start, n) else #none -> @sentinel "") == ".."
+}
+
+/// Parses `clean [--build-dir <dir> | --build-dir=<dir>] [--dry-run] [--json] [-h|--help]`.
+parse_zir_clean_args(raw_argv: [Utf8String]) -> ZirCleanOpts | #usageErr(Utf8String) {
+    start_i = if raw_argv.len > 1 && zc_str_at(raw_argv, 1) == "clean" { 2 } else if raw_argv.len > 0
+        && zc_str_at(raw_argv, 0) == "clean" { 1 } else { 1 };
+    st = loop {
+        initial .i = start_i;
+        initial .bdir = "";
+        initial .dry = false;
+        initial .js = false;
+        initial .hlp = false;
+        initial .err = "";
+        while i < raw_argv.len && err == "";
+        tok = zc_str_at(raw_argv, i);
+        if tok == "--dry-run" {
+            dry' = true;
+            i' = i + 1;
+        } else if tok == "--json" {
+            js' = true;
+            i' = i + 1;
+        } else if tok == "-h" || tok == "--help" {
+            hlp' = true;
+            i' = i + 1;
+        } else if tok == "--build-dir" {
+            next_v = zc_str_at(raw_argv, i + 1);
+            if i + 1 >= raw_argv.len || next_v == "" {
+                err' = "error: missing value after '--build-dir'";
+            } else {
+                bdir' = next_v;
+                i' = i + 2;
+            };
+        } else if tok.starts_with("--build-dir=") {
+            v = utf8_byte_slice(tok, 12, tok.byte_len) else #none -> @sentinel "";
+            if v == "" {
+                err' = "error: missing value after '--build-dir'";
+            } else {
+                bdir' = v;
+                i' = i + 1;
+            };
+        } else if tok.starts_with("-") {
+            err' = "error: unrecognized option '" ++ tok ++ "' for 'clean'";
+        } else {
+            err' = "error: unexpected argument '" ++ tok ++ "' for 'clean'";
+        };
+    };
+    if st.err != "" { #usageErr(st.err) } else {
+        ZirCleanOpts(build_dir: st.bdir, dry_run: st.dry, json: st.js, show_help: st.hlp)
+    }
+}
+
+/// Resolves the build directory with precedence `--build-dir` > `ZED_BUILD_DIR` > `<cwd>/build`.
+zir_clean_resolve_dir_from(explicit_dir: Str, env_build_dir: Str, cwd: Str) -> Str = if explicit_dir != "" {
+    strip_trailing_seps(explicit_dir)
+} else if env_build_dir != "" { strip_trailing_seps(env_build_dir) } else if cwd != "" {
+    c = strip_trailing_seps(cwd);
+    if c == "/" { "/build" } else { c ++ "/build" }
+} else { "" };
+
+/// Returns `true` iff [dir] is safe to clean (rejects empty, `/`, `.`, `..`, `$HOME`, `..` segments, NUL).
+zir_clean_dir_is_safe(dir: Str, env_home: Str) -> bool = if dir == ""
+    || has_nul_byte(dir)
+    || !path_is_c_safe(dir)
+    || has_dotdot_segment(dir) { false } else {
+    norm = strip_trailing_seps(dir);
+    home_norm = if env_home != "" then strip_trailing_seps(env_home) else "";
+    norm != "" && norm != "/" && norm != "." && norm != ".." && (home_norm == "" || norm != home_norm)
+};
+
+local is_allowed_zed_dir(name: Str) -> bool = name == "zir"
+    || name == "zfc"
+    || name == "s1_fn_cache"
+    || name == "obj"
+    || name == "bin";
+
+local is_allowed_zed_file(name: Str) -> bool = name == ".zed_build_tag";
+
+/// Recursively removes directory [dir_path] and its descendants without following symlinks.
+local clean_dir_recursive(dir_path: Str, depth: int, dry_run: bool) -> (int, int, Str) = if depth
+    > MAX_CLEAN_DEPTH { (0, 0, "error: max directory depth exceeded at " ++ dir_path) } else {
+    entries = zc_readdir(dir_path);
+    st = loop i {
+        initial .rf = 0;
+        initial .rd = 0;
+        initial .err = "";
+        while i < entries.len && err == "";
+        nm = entries[i];
+        if nm != "" && nm != "." && nm != ".." {
+            child = dir_path ++ "/" ++ nm;
+            kd = zc_lstat_kind(child);
+            if kd == KIND_DIR {
+                (cf, cd, ce) = clean_dir_recursive(child, depth + 1, dry_run);
+                rf' = rf + cf;
+                rd' = rd + cd;
+                if ce != "" {
+                    err' = ce;
+                };
+            } else if kd >= 0 {
+                if dry_run || zc_unlink(child) {
+                    rf' = rf + 1;
+                };
+            };
+        };
+    };
+    if st.err != "" { (st.rf, st.rd, st.err) } else if dry_run || zc_rmdir(dir_path) {
+        (st.rf, st.rd + 1, "")
+    } else { (st.rf, st.rd, "") }
+};
+
+/// Scans top-level entries of [dir], removing only allowlisted Zed entries and counting preserved items.
+local clean_build_dir_entries(dir: Str, dry_run: bool) -> ZirCleanResult {
+    entries = zc_readdir(dir);
+    st = loop i {
+        initial .rf = 0;
+        initial .rd = 0;
+        initial .pres = 0;
+        initial .err = "";
+        while i < entries.len && err == "";
+        nm = entries[i];
+        if nm != "" && nm != "." && nm != ".." {
+            ep = dir ++ "/" ++ nm;
+            if is_allowed_zed_dir(nm) {
+                kd = zc_lstat_kind(ep);
+                if kd == KIND_DIR {
+                    (cf, cd, ce) = clean_dir_recursive(ep, 1, dry_run);
+                    rf' = rf + cf;
+                    rd' = rd + cd;
+                    if ce != "" {
+                        err' = ce;
+                    };
+                } else if kd >= 0 && (dry_run || zc_unlink(ep)) {
+                    rf' = rf + 1;
+                };
+            } else if is_allowed_zed_file(nm) {
+                kd = zc_lstat_kind(ep);
+                if kd >= 0 && kd != KIND_DIR && (dry_run || zc_unlink(ep)) {
+                    rf' = rf + 1;
+                };
+            } else {
+                pres' = pres + 1;
+            };
+        };
+    };
+    if st.err != "" { zc_mk_res(false, dry_run, dir, st.rf, st.rd, st.pres, st.err) } else {
+        rm_root = if st.pres == 0 {
+            if dry_run { 1 } else if zc_readdir(dir).len == 0 && zc_rmdir(dir) { 1 } else { 0 }
+        } else { 0 };
+        zc_mk_res(true, dry_run, dir, st.rf, st.rd + rm_root, st.pres, "")
+    }
+}
+
+/// Executes `zedc clean` against the resolved build directory, deleting ONLY Zed-owned entries.
+run_zir_clean_live(opts: ZirCleanOpts) -> ZirCleanResult {
+    dir = zir_clean_resolve_dir_from(opts.build_dir, cio.cache_getenv("ZED_BUILD_DIR"), zir_getcwd());
+    if !zir_clean_dir_is_safe(dir, cio.cache_getenv("HOME")) {
+        zc_mk_res(
+            false,
+            opts.dry_run,
+            dir,
+            0,
+            0,
+            0,
+            "error: refusing to clean unsafe build directory: " ++ dir,
+        )
+    } else {
+        root_kind = zc_lstat_kind(dir);
+        if root_kind < 0 { zc_mk_res(true, opts.dry_run, dir, 0, 0, 0, "") } else if root_kind != KIND_DIR {
+            zc_mk_res(
+                false,
+                opts.dry_run,
+                dir,
+                0,
+                0,
+                0,
+                "error: build directory path is not a directory: " ++ dir,
+            )
+        } else { clean_build_dir_entries(dir, opts.dry_run) }
+    }
+}
+
+local json_esc_ctrl(b: int) -> Str = if b == B_QUOTE { "\\\"" } else if b == B_BSLASH { "\\\\" } else if b
+    == B_LF { "\\n" } else if b == B_CR { "\\r" } else if b == B_TAB { "\\t" } else {
+    hi = shr(b, 4);
+    lo = bitAnd(b, 15);
+    h0 = utf8_byte_slice(HEX_CHARS, hi, hi + 1) else #none -> @sentinel "0";
+    h1 = utf8_byte_slice(HEX_CHARS, lo, lo + 1) else #none -> @sentinel "0";
+    "\\u00" ++ h0 ++ h1
+};
+
+local json_esc_str(s: Str) -> Str {
+    n = s.byte_len;
+    st = loop i {
+        initial .start = 0;
+        initial .out = "";
+        while i < n;
+        b = s.byte_at(i) else #outOfBounds -> @sentinel 32;
+        if b == B_QUOTE || b == B_BSLASH || b < 32 {
+            seg = if i > start { utf8_byte_slice(s, start, i) else #none -> @sentinel "" } else { "" };
+            out' = out ++ seg ++ json_esc_ctrl(b);
+            start' = i + 1;
+        };
+    };
+    if st.start == 0 { s } else if st.start < n {
+        st.out ++ (utf8_byte_slice(s, st.start, n) else #none -> @sentinel "")
+    } else { st.out }
+}
+
+/// Renders [res] as plain human text or RFC-8259 JSON.
+render_zir_clean_output(res: ZirCleanResult, json: bool) -> Str = if json {
+    err_field = if !res.ok { ",\"error\":\"" ++ json_esc_str(res.err_msg) ++ "\"" } else { "" };
+    "{\"ok\":"
+        ++ (if res.ok then "true" else "false")
+        ++ ",\"dry_run\":"
+        ++ (if res.dry_run then "true" else "false")
+        ++ ",\"build_dir\":\""
+        ++ json_esc_str(res.build_dir)
+        ++ "\",\"removed_files\":"
+        ++ span_int_to_dec(res.removed_files)
+        ++ ",\"removed_dirs\":"
+        ++ span_int_to_dec(res.removed_dirs)
+        ++ ",\"preserved_entries\":"
+        ++ span_int_to_dec(res.preserved_entries)
+        ++ err_field
+        ++ "}\n"
+} else if !res.ok { res.err_msg ++ "\n" } else {
+    prefix = if res.dry_run then "ok: [dry-run] would clean " else "ok: cleaned ";
+    prefix
+        ++ res.build_dir
+        ++ " ("
+        ++ span_int_to_dec(res.removed_files)
+        ++ " files, "
+        ++ span_int_to_dec(res.removed_dirs)
+        ++ " dirs removed, "
+        ++ span_int_to_dec(res.preserved_entries)
+        ++ " non-zed entries preserved)\n"
+};
+
+local zir_clean_help_text() -> Str = "usage: zedc clean [--build-dir <dir>] [--dry-run] [--json]\n"
+    ++ "Remove Zed-owned incremental build artifacts (zir, zfc, s1_fn_cache, obj, bin, .zed_build_tag).\n";
+
+/// Entrypoint returning `(exit_code, stdout, stderr)` for direct wiring into CLI drivers.
+run_zir_clean_cli(raw_argv: [Str]) -> (int[0..=255], Str, Str) = match parse_zir_clean_args(raw_argv) {
+    #usageErr(msg) -> (USAGE_EXIT, "", msg ++ "\n"),
+    opts -> if opts.show_help { (OK_EXIT, zir_clean_help_text(), "") } else {
+        dir = zir_clean_resolve_dir_from(opts.build_dir, cio.cache_getenv("ZED_BUILD_DIR"), zir_getcwd());
+        if !zir_clean_dir_is_safe(dir, cio.cache_getenv("HOME")) {
+            (USAGE_EXIT, "", "error: refusing to clean unsafe build directory: " ++ dir ++ "\n")
+        } else {
+            res = run_zir_clean_live(opts with { build_dir = dir });
+            if res.ok { (OK_EXIT, render_zir_clean_output(res, opts.json), "") } else {
+                (ERR_EXIT, "", res.err_msg ++ "\n")
+            }
+        }
+    },
+};
