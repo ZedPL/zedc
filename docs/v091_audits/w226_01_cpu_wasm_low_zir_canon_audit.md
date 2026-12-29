@@ -1,6 +1,6 @@
-# Wave 226 Audit (w226_01): CPU + Wasm Lowering Backends vs. Low-ZIR Push-Up Architecture
+# Wave 226 Audit (w226_01): CPU + Wasm Lowering Backends vs. Shared Low-ZIR Canonicalization Architecture
 
-- **Task ID**: `w226_01_cpu_wasm_low_zir_pushup_audit`
+- **Task ID**: `w226_01_cpu_wasm_low_zir_canon_audit`
 - **Repository Baseline (`ZedPL/zedc`)**: `origin/main` (`a24afd5891e6c06c882574b8bd670762c19ec104`)
 - **Compiler Probed**: `s1_v25` (`zed-stage1 0.9.0`, pure-Zed `x86_64-linux-elf64`, live `emit-obj`, `emit-arm64`, `emit-riscv64`, `emit-wasm`)
 - **Scope**: All CPU + WebAssembly lowering backends (`zed/backend/x64_full/`, `zed/backend/arm64_full/`, `zed/backend/riscv64_full/`, `zed/backend/wasm_full/`, `zed/backend/lowzir_common.zed`, `zed/backend/abi/`, `zed/backend/zabi_v1/`, `zed/backend/os_plugins/`) and `zed/selfhost/stage1_driver/` shared lowering, bridges, and IR optimization passes.
@@ -18,7 +18,7 @@ Auditing all four CPU/Wasm backends against Zed's flat-arena Low-ZIR (`zed/backe
 | SIMD Vector Ops (`f32x4`, `f64x2`, `i32x4`, `u8x16`) | 18 | 8,040 | `x64_full/ir.zed` has zero vector types or vector opcodes; all 4 backends re-implement loop pattern matching, FMA/non-contracting gates, and horizontal reductions independently. |
 | Atomics, M:N Park/Yield, TCO, `sret`, ZABI/OS Boundaries | 15 | 6,297 | No memory-order/fence ops, no `park_safepoint`, no `sret`/`multi_ret` ABI op, and duplicated ZABI v1 constants (`ZABI_PERCEUS_LAYOUT_HASH` has drifted between `os_linux_plugin.zed:16` and `os_wasi_plugin.zed:15`). |
 
-Pushing 14 structured, architecture-neutral primitives up into a unified Low-ZIR eliminates **~18,500–22,000 LOC** of duplicated backend analysis and lowering logic, turns `x64_full`, `arm64_full`, `riscv64_full`, and `wasm_full` into thin, auditable instruction selectors, and unlocks Low-ZIR CSE, LICM, GVN, RC-pair cancellation, bounds-check elimination, and SLP/loop vectorization across all four targets simultaneously.
+Lifting 14 structured, architecture-neutral primitives into a unified Low-ZIR eliminates **~18,500–22,000 LOC** of duplicated backend analysis and lowering logic, turns `x64_full`, `arm64_full`, `riscv64_full`, and `wasm_full` into thin, auditable instruction selectors, and unlocks Low-ZIR CSE, LICM, GVN, RC-pair cancellation, bounds-check elimination, and SLP/loop vectorization across all four targets simultaneously.
 
 ---
 

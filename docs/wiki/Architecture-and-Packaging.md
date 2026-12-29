@@ -1,6 +1,6 @@
 # Architecture and Packaging (`ZedPL`)
 
-This wiki guide summarizes the `ZedPL` 100% pure-Zed (`0` `.py` files) compiler architecture, Low-ZIR push-up primitives & final peephole passes (Waves L1–L3), Zero-C-Shim pure-RT runtime, opt-in `--valgrind-slab` Memcheck mode (0% default overhead), four-binary split, `12` orthogonal `ZABI v1` plugins, 3-tier `libzed` distribution + `.zed_meta` zero-source LSP/MCP vs `ZedPL/libzed-framework` split, lazy user dylib loading, macOS Hardened Runtime JIT support, WASI `wasmtime` parity, and direct Kintex-7 FPGA OpenXC7 flow. For deep technical internals, see [`COMPILER_ZABI_PACKAGING_AND_WASI.md`](../v091_features/COMPILER_ZABI_PACKAGING_AND_WASI.md) and [`LIBZED_DISTRIBUTION_AND_METADATA.md`](../v091_features/LIBZED_DISTRIBUTION_AND_METADATA.md).
+This wiki guide summarizes the `ZedPL` 100% pure-Zed (`0` `.py` files) compiler architecture, Low-ZIR canonicalization, target instruction selection & final peephole passes (Waves L1–L3), Zero-C-Shim pure-RT runtime, opt-in `--valgrind-slab` Memcheck mode (0% default overhead), four-binary split, `12` orthogonal `ZABI v1` plugins, 3-tier `libzed` distribution + `.zed_meta` zero-source LSP/MCP vs `ZedPL/libzed-framework` split, lazy user dylib loading, macOS Hardened Runtime JIT support, WASI `wasmtime` parity, and direct Kintex-7 FPGA OpenXC7 flow. For deep technical internals, see [`COMPILER_ZABI_PACKAGING_AND_WASI.md`](../v091_features/COMPILER_ZABI_PACKAGING_AND_WASI.md) and [`LIBZED_DISTRIBUTION_AND_METADATA.md`](../v091_features/LIBZED_DISTRIBUTION_AND_METADATA.md).
 
 ## Four-Binary Toolchain Split & Zero-Python Tooling
 
@@ -24,13 +24,13 @@ flowchart LR
     SRC --> CROSS --> PLUG --> OUT
 ```
 
-## Low-ZIR Push-Up Primitives & Final Peephole Passes (Waves L1–L3)
+## Low-ZIR Canonicalization, Target Instruction Selection & Final Peephole Passes (Waves L1–L3)
 
 Before ISA emission, the pure-Zed Low-ZIR optimizer runs three synergistic waves (all `@cryptosafe`-preserving and fail-closed on `ir_validate`):
 
 - **Wave L1 (`zed/selfhost/stage1_driver/low_zir_peephole_final.zed`, step `41`):** Bounded 4-round fixpoint combining algebraic/bitwise identities, pow2 strength reduction, redundant narrow-mask elision, intra-block load-after-store forwarding & DSE, compare/branch/trampoline/diamond `IR[#select]` cleanup, local Perceus RC pair cancellation & immortal elision, and cascading pure DCE (plus `ZABI_PERCEUS_LAYOUT_HASH` and `-20..-23` pseudo-symbol isolation).
-- **Wave L2 (`zed/selfhost/stage1_driver/ir_opt_wave_l2_pushup.zed`):** Dominated bounds-check & niche/tag-discriminant elimination (`bounds_niche_elim.zed`), `[base + idx*scale + disp]` SIB address-mode folding + overflow-safe constant-divisor magic-multiplier strength reduction (`addrmode_constdiv.zed`), and cold failure-path/bounds-trap outlining + identical stub tail-merging (`cold_trap_outline.zed`).
-- **Wave L3 (`zed/selfhost/opt/lowzir_{prims,pushup,peep}/`):** Cross-ISA Low-ZIR primitives (bitops/saturating, dense bitpack, RC reuse, SIMD `f32x4`, structured CFG), target selection push-up rules (`x64`, `arm64`, `rv64`, `wasm`, `gpu_ptx_spirv`, `mcu_fpga` narrow legalization), and peepholes (`local_cse_gvn`, `licm_hoist_pure`, `copy_dse_lse`, `cfg_select_thread`, `epilogue_tailmerge`, `iv_strength_red`, `rc_loop_hoist`, `fat_slice_sroa`, `tagged_union_niche`, `const_div_bitmask`, `slab_bump_fastpath`).
+- **Wave L2 (`zed/selfhost/stage1_driver/ir_opt_lowzir_canon.zed`):** Dominated bounds-check & niche/tag-discriminant elimination (`bounds_niche_elim.zed`), `[base + idx*scale + disp]` SIB address-mode folding + overflow-safe constant-divisor magic-multiplier strength reduction (`addrmode_constdiv.zed`), and cold failure-path/bounds-trap outlining + identical stub tail-merging (`cold_trap_outline.zed`).
+- **Wave L3 (`zed/selfhost/opt/lowzir_{prims,select,peep}/`):** Cross-ISA shared Low-ZIR abstractions (bitops/saturating, dense bitpack, RC reuse, SIMD `f32x4`, structured CFG), target instruction-selection rules (`x64`, `arm64`, `rv64`, `wasm`, `gpu_ptx_spirv`, `mcu_fpga` narrow legalization), and peepholes (`local_cse_gvn`, `licm_hoist_pure`, `copy_dse_lse`, `cfg_select_thread`, `epilogue_tailmerge`, `iv_strength_red`, `rc_loop_hoist`, `fat_slice_sroa`, `tagged_union_niche`, `const_div_bitmask`, `slab_bump_fastpath`).
 
 ## 3-Tier `libzed` Platform Core, Binary `.zed_meta` Zero-Source LSP/MCP, & `libzed-framework` Split
 

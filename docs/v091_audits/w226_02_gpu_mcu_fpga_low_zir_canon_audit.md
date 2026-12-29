@@ -1,6 +1,6 @@
-# Wave 226.02 Audit: GPU, MCU, FPGA/HDL, MLIR & ZABI Low-ZIR Push-Up
+# Wave 226.02 Audit: GPU, MCU, FPGA/HDL, MLIR & ZABI Low-ZIR Canonicalization
 
-- **Audit ID:** `w226_02_gpu_mcu_fpga_low_zir_pushup_audit`
+- **Audit ID:** `w226_02_gpu_mcu_fpga_low_zir_canon_audit`
 - **Repository:** `ZedPL/zedc`
 - **Base Commit:** `a24afd5891e6c06c882574b8bd670762c19ec104`
 - **Scope:** Specialized lowering backends (`ptx`/CUDA, `spirv`/Vulkan, `mcu` Cortex-M/RV32/AVR8, `kintex7`/FPGA/HDL, `mlir`, plus shared ZABI v1 / target-capability dispatch) audited against Zed's Low-ZIR representation.
@@ -15,7 +15,7 @@ Zed's specialized hardware and accelerator backends (`gpu_full`: 52 files / 20,4
 2. `IR = { 0..=69 }` (`zed/backend/x64_full/ir.zed:15-86`) flattens structured control flow into unstructured basic blocks while mixing host-only runtime ops (`#rt_syscall6 <-> 60`, `#rt_pause <-> 66`, `#rt_rdtsc <-> 67`, `#rt_tls_base <-> 68`, `#rt_stack_alloca <-> 69` at lines 76-85) into the core instruction enum.
 3. Because Low-ZIR drops structured regions, bit-width intervals, address spaces, `@dense` bit-pack layout, and algebraic/math semantics too early, downstream backends either **reverse-engineer** high-level structure from flat IR (dominators/post-dominators, SPIR-V merge blocks, Hurwitz box-alloc pattern matching), **fork their own mini-IR** (`MCU_OP`, `ZirOpKind`, `ZirModule`/`SyncCell`, `ZirFunc`/`ZIR_OP`, `MlirBuilder`), **duplicate massive lowering passes** (13 backend `@dense` word lowerers totaling 5,282 LOC; 6 `magic_divmod64` lowerers totaling 2,958 LOC), or **fail closed** (`emit_hdl_from_zir` and `emit_mcu_from_zir` in `zed/selfhost/zedc_full/target_emit_hw.zed:264-299` both return `TargetBlocker`).
 
-Pushing six orthogonal, target-aware structured primitives up into Low-ZIR—paired with six shared, target-capability-driven legalization passes (`legalize_structured_cfg`, `legalize_addrspace_and_sync`, `legalize_bitpack`, `legalize_narrow_int`, `legalize_rc_to_noalloc_or_slab`, and `legalize_hurwitz_and_math`)—eliminates ~12,000+ LOC of duplicated/fragile backend code and unblocks real end-to-end lowering for PTX, SPIR-V, Cortex-M/RV32/AVR8, Kintex-7/HDL, and MLIR.
+Lifting six orthogonal, target-aware structured primitives into Low-ZIR—paired with six shared, target-capability-driven legalization passes (`legalize_structured_cfg`, `legalize_addrspace_and_sync`, `legalize_bitpack`, `legalize_narrow_int`, `legalize_rc_to_noalloc_or_slab`, and `legalize_hurwitz_and_math`)—eliminates ~12,000+ LOC of duplicated/fragile backend code and unblocks real end-to-end lowering for PTX, SPIR-V, Cortex-M/RV32/AVR8, Kintex-7/HDL, and MLIR.
 
 ---
 
@@ -168,7 +168,7 @@ LzTy :=
   | #void;
 ```
 
-### 2.2 The Six Structured Primitive Families Pushed Up into Low-ZIR
+### 2.2 The Six Shared Structured Primitive Families in Low-ZIR
 
 ```zed
 // 1. Structured CFG (optional region tree attached to basic blocks)

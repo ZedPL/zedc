@@ -593,10 +593,10 @@ In `zed/selfhost/stage1_driver/compiler.zed:292`, the current pipeline runs:
 
 ### Recommended Insertion Point & Sub-Pass Ordering
 
-Insert a single linear-time **`optimize_final_peephole_fn`** pass at the **very end of `v4_cleanup_dirty_ws` (after all inlining, SROA, loop unrolling, and pushed-up `w226_01`/`w226_02` Low-ZIR primitive lowerings have settled)** and **immediately before `ir_opt_cold_layout`** (step `27`), running in this exact internal order so each sub-rule feeds the next in at most 2 bounded iterations:
+Insert a single linear-time **`optimize_final_peephole_fn`** pass at the **very end of `v4_cleanup_dirty_ws` (after all inlining, SROA, loop unrolling, and shared `w226_01`/`w226_02` Low-ZIR primitive lowerings have settled)** and **immediately before `ir_opt_cold_layout`** (step `27`), running in this exact internal order so each sub-rule feeds the next in at most 2 bounded iterations:
 
-1. **Pre-condition (Interaction with `w226_01` & `w226_02` Pushed-Up Low-ZIR Primitives)**:
-   - Any high-level collection/string/numeric primitives pushed up into explicit Low-ZIR (`w226_01`/`w226_02`, e.g., inline array/slice/string/checked-int/tag operations) expose fresh `IR_CMP`, `IR_AND`, `IR_SHL`, `IR_LOAD_I64`, `IR_INT_CHECKED`, and `IR_RC_*` instructions *after* early high-level passes. Running `optimize_final_peephole_fn` **after** `w226_01`/`w226_02` lowering and `v4_batch_inline_workspace` guarantees every pushed-up primitive gets full range, known-bits, constant-CSE, RC, and flag-fusion cleanup in one pass!
+1. **Pre-condition (Interaction with `w226_01` & `w226_02` Shared Low-ZIR Primitives)**:
+   - Any high-level collection/string/numeric primitives lowered into canonical Low-ZIR abstractions (`w226_01`/`w226_02`, e.g., inline array/slice/string/checked-int/tag operations) expose fresh `IR_CMP`, `IR_AND`, `IR_SHL`, `IR_LOAD_I64`, `IR_INT_CHECKED`, and `IR_RC_*` instructions *after* early high-level passes. Running `optimize_final_peephole_fn` **after** `w226_01`/`w226_02` lowering and `v4_batch_inline_workspace` guarantees every canonicalized primitive gets full range, known-bits, constant-CSE, RC, and flag-fusion cleanup in one pass!
 2. **Phase A — Value & Range Simplification (`P7 -> P1 -> P10 -> P6 -> P11 -> P3`)**:
    - `P7` (exact `IR_CONST_F64` folding + `2.0*x -> x+x`) runs first so newly folded constants feed interval analysis.
    - `P1` (interval-driven `IR_INT_CHECKED` & `ZEDBI` elision) + `P10` (fresh-alloc non-null/unique) clear BigInt flags and dead guards, unlocking `P6` (known-bits mask elision), `P11` (unchecked int strength reduction), and `P3` (scalar `s1_int_dup`/`s1_int_drop` & loop-invariant RC elision).
