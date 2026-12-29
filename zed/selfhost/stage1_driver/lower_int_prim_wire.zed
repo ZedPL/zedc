@@ -1,0 +1,408 @@
+//! End-to-end primitive integer lowering (`i8..i128`, `u8..u128`) for binary ops, comparisons, bitwise
+//! builtins, casts, and formatting (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import ir.{
+    IR_ADD,
+    IR_AND,
+    IR_CONST_I64,
+    IR_DIV,
+    IR_MOD,
+    IR_MUL,
+    IR_OR,
+    IR_SAR,
+    IR_SHL,
+    IR_SHR,
+    IR_SUB,
+    IR_XOR,
+    TY_I64,
+};
+import syntax.ast.expr_ops.{BinOp};
+import stage1_driver.ir_build.{IrBuilder, irb_const_i64, irb_emit};
+import stage1_driver.lower_box_ext.{lbe_is_non_bi_imm};
+import stage1_driver.lower_frames.{Emit, LowerVal};
+import stage1_driver.lower_int_prim.{
+    emit_int_to_prim,
+    emit_prim64_add_wide_128,
+    emit_prim64_arith_same,
+    emit_prim64_bitop,
+    emit_prim64_cmp,
+    emit_prim64_mul_wide_128,
+    emit_prim64_sub_wide_128,
+    emit_prim_narrow_mask,
+    emit_prim_to_dec,
+    emit_prim_to_f64,
+    emit_prim_to_int,
+};
+import stage1_driver.lower_int_prim_128.{
+    emit_i128_add,
+    emit_i128_bitnot,
+    emit_i128_bitop,
+    emit_i128_cmp,
+    emit_i128_div_mod,
+    emit_i128_extend_from_64,
+    emit_i128_mul_wrap,
+    emit_i128_shl,
+    emit_i128_shr,
+    emit_i128_sub,
+};
+import stage1_driver.s1_int_carrier.{
+    CARRIER_UNBOUNDED,
+    IntCarrier,
+    i128_from_i64,
+    intw_common_super,
+    named_int_carrier,
+    select_binop_int_carrier,
+    select_smallest_int_carrier,
+};
+import stage1_driver.s1_types.{S1Type, s1_union_members_env};
+import stage1_driver.types.{CompileErr, err_check};
+
+local type Str = Utf8String;
+
+/// Returns `true` iff [lv] is a primitive fixed-width integer (`#intW` or `#int128`).
+lv_is_prim_int(lv: LowerVal) -> bool = match lv {
+    #val(_, #intW(_, _)) -> true,
+    #int128(_, _, _) -> true,
+    _ -> false,
+};
+
+/// Returns `true` iff either [l] or [r] is a primitive fixed-width integer.
+has_prim_int_pair(l: LowerVal, r: LowerVal) -> bool = lv_is_prim_int(l) || lv_is_prim_int(r);
+
+/// Returns `true` iff [lv] is a statically known positive `u128`/`i128` constant.
+is_pos_const_int128(b: IrBuilder, lv: LowerVal) -> bool = match lv {
+    #int128(lo, hi, s) -> gi(b.ops, lo, -1) == IR_CONST_I64
+        && gi(b.ops, hi, -1) == IR_CONST_I64
+        && {
+            (lv_c, hv_c) = (gi(b.imm, lo, 0), gi(b.imm, hi, 0));
+            if s then hv_c > 0 || hv_c == 0 && lv_c != 0 else hv_c != 0 || lv_c != 0
+        },
+    _ -> false,
+};
+
+local is_const_pow2_64(b: IrBuilder, lv: LowerVal) -> bool = match lv {
+    #int128(lo, hi, _) -> gi(b.ops, lo, -1) == IR_CONST_I64
+        && gi(b.ops, hi, -1) == IR_CONST_I64
+        && gi(b.imm, lo, -1) == 0
+        && gi(b.imm, hi, -1) == 1,
+    _ -> false,
+};
+
+local lv_const_or_prim_carrier(b: IrBuilder, lv: LowerVal) -> IntCarrier = match lv {
+    #val(_, #intW(bits, signed)) -> IntCarrier(bits:, signed:),
+    #int128(_, _, signed) -> IntCarrier(bits: 128, signed:),
+    #val(v, #int) -> if gi(b.ops, v, -1) == IR_CONST_I64 && lbe_is_non_bi_imm(gi(b.imm, v, 0)) {
+        cv = i128_from_i64(gi(b.imm, v, 0));
+        select_smallest_int_carrier(cv, cv)
+    } else { CARRIER_UNBOUNDED },
+    _ -> CARRIER_UNBOUNDED,
+};
+
+local promote_lv_to_int(fc: int, em: Emit, lv: LowerVal) -> (Emit, LowerVal) = match lv {
+    #val(v, #intW(b, s)) -> match emit_prim_to_int(fc, em, v, 0, b, s) { (e1, iv) -> (e1, #val(iv, #int)) },
+    #int128(lo, hi, s) -> match emit_prim_to_int(fc, em, lo, hi, 128, s) { (e1, iv) -> (e1, #val(iv, #int)) },
+    _ -> (em, lv),
+};
+
+local fallback_pair_int(fc: int, em: Emit, l: LowerVal, r: LowerVal) -> #fallbackInt(
+    Emit,
+    LowerVal,
+    LowerVal,
+) {
+    (e1, l1) = promote_lv_to_int(fc, em, l);
+    (e2, r1) = promote_lv_to_int(fc, e1, r);
+    #fallbackInt(e2, l1, r1)
+}
+
+local lv_to_words_128(b: IrBuilder, lv: LowerVal, c: IntCarrier) -> (IrBuilder, int, int) = match lv {
+    #int128(lo, hi, _) -> (b, lo, hi),
+    #val(v, _) -> emit_i128_extend_from_64(b, v, c.signed),
+    _ -> (b, 0, 0),
+};
+
+local lv_word_64(lv: LowerVal) -> int = match lv { #val(v, _) -> v, #int128(lo, _, _) -> lo, _ -> 0 };
+
+local binop_to_ir(op: BinOp) -> int = match op {
+    #add -> IR_ADD,
+    #sub -> IR_SUB,
+    #mul -> IR_MUL,
+    (#intDiv | #div) -> IR_DIV,
+    #mod -> IR_MOD,
+    _ -> -1,
+};
+
+/// Lowers primitive integer binary arithmetic (`+`, `-`, `*`, `div`, `mod`), promoting to `#int` ONLY when
+/// the exact mathematical result domain exceeds `i128`/`u128` or an operand is unbounded `#int`.
+emit_prim_int_bin_arith(fc: int, em: Emit, op: BinOp, l: LowerVal, r: LowerVal) -> (Emit, LowerVal)
+    | #fallbackInt(Emit, LowerVal, LowerVal)
+    | CompileErr {
+    if op is #mod && is_const_pow2_64(em.b, r) {
+        match l {
+            #int128(alo, _, false) -> {
+                return (em, #val(alo, #intW(64, false)));
+            },
+            #val(v, #intW(b, false)) -> if b <= 64 {
+                return (em, #val(v, #intW(b, false)));
+            },
+            _ -> {},
+        };
+    }
+    c1 = lv_const_or_prim_carrier(em.b, l);
+    c2 = lv_const_or_prim_carrier(em.b, r);
+    res_c = select_binop_int_carrier(op, c1, c2);
+    if res_c.bits == 0 { fallback_pair_int(fc, em, l, r) } else if res_c.bits <= 64
+        && c1.bits <= 64
+        && c2.bits <= 64 {
+        ir_op = binop_to_ir(op);
+        if ir_op < 0 { fallback_pair_int(fc, em, l, r) } else {
+            (e1, out) = emit_prim64_arith_same(
+                fc,
+                em,
+                ir_op,
+                res_c.bits,
+                res_c.signed,
+                lv_word_64(l),
+                lv_word_64(r),
+            );
+            (e1, #val(out, #intW(res_c.bits, res_c.signed)))
+        }
+    } else if c1.bits <= 64 && c2.bits <= 64 && (op is #add || op is #sub || op is #mul) {
+        (vl, vr) = (lv_word_64(l), lv_word_64(r));
+        (b1, lo, hi, _) = match op {
+            #add -> emit_prim64_add_wide_128(em.b, vl, c1.signed, vr, c2.signed),
+            #sub -> emit_prim64_sub_wide_128(em.b, vl, c1.signed, vr, c2.signed),
+            _ -> emit_prim64_mul_wide_128(em.b, vl, c1.signed, vr, c2.signed),
+        };
+        (Emit(b: b1, exts: em.exts), #int128(lo, hi, res_c.signed))
+    } else {
+        (b1, alo, ahi) = lv_to_words_128(em.b, l, c1);
+        (b2, blo, bhi) = lv_to_words_128(b1, r, c2);
+        em1 = Emit(b: b2, exts: em.exts);
+        (em2, rlo, rhi) = match op {
+            #add -> match emit_i128_add(em1.b, alo, ahi, blo, bhi) {
+                (b3, lo, hi) -> (Emit(b: b3, exts: em1.exts), lo, hi),
+            },
+            #sub -> match emit_i128_sub(em1.b, alo, ahi, blo, bhi) {
+                (b3, lo, hi) -> (Emit(b: b3, exts: em1.exts), lo, hi),
+            },
+            #mul -> match emit_i128_mul_wrap(em1.b, alo, ahi, blo, bhi) {
+                (b3, lo, hi) -> (Emit(b: b3, exts: em1.exts), lo, hi),
+            },
+            (#intDiv | #div | #mod) -> emit_i128_div_mod(
+                fc,
+                em1,
+                op is #mod,
+                res_c.signed,
+                alo,
+                ahi,
+                blo,
+                bhi,
+            ),
+            _ -> (em1, 0, 0),
+        };
+        if res_c.bits <= 64 { (em2, #val(rlo, #intW(res_c.bits, res_c.signed))) } else {
+            (em2, #int128(rlo, rhi, res_c.signed))
+        }
+    }
+}
+
+/// Lowers primitive integer comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) with signed/unsigned precision.
+emit_prim_int_cmp(fc: int, em: Emit, cc: int, l: LowerVal, r: LowerVal) -> (Emit, LowerVal)
+    | #fallbackInt(Emit, LowerVal, LowerVal) {
+    c1 = lv_const_or_prim_carrier(em.b, l);
+    c2 = lv_const_or_prim_carrier(em.b, r);
+    c = intw_common_super(c1, c2);
+    if c.bits == 0 { fallback_pair_int(fc, em, l, r) } else if c.bits <= 64 {
+        (b1, out) = emit_prim64_cmp(em.b, cc, c.signed, lv_word_64(l), lv_word_64(r));
+        (Emit(b: b1, exts: em.exts), #val(out, #bool))
+    } else {
+        (b1, alo, ahi) = lv_to_words_128(em.b, l, c1);
+        (b2, blo, bhi) = lv_to_words_128(b1, r, c2);
+        (b3, out) = emit_i128_cmp(b2, cc, c.signed, alo, ahi, blo, bhi);
+        (Emit(b: b3, exts: em.exts), #val(out, #bool))
+    }
+}
+
+/// Lowers unary `-x` on a primitive integer operand via `0 - x`.
+emit_prim_int_neg(fc: int, em: Emit, lv: LowerVal) -> (Emit, LowerVal)
+    | #fallbackInt(Emit, LowerVal)
+    | CompileErr {
+    (b0, zv) = irb_const_i64(em.b, 0);
+    em0 = Emit(b: b0, exts: em.exts);
+    match emit_prim_int_bin_arith(fc, em0, #sub, #val(zv, #intW(8, false)), lv) {
+        #err(e) -> #err(e),
+        #fallbackInt(e1, _, r1) -> #fallbackInt(e1, r1),
+        (e1, res) -> (e1, res),
+    }
+}
+
+local coerce_shift_amt(fc: int, em: Emit, kv: LowerVal) -> (Emit, int) | CompileErr = match kv {
+    #val(v, #intW(b, _)) -> if b <= 64 then (em, v) else err_check("shift amount must be integer"),
+    #val(v, #int) -> match emit_int_to_prim(fc, em, v, 64, false) { (e1, lo, _) -> (e1, lo) },
+    #int128(lo, _, _) -> (em, lo),
+    _ -> err_check("shift amount must be integer"),
+};
+
+local emit_prim_bitnot(em: Emit, lv: LowerVal) -> (Emit, LowerVal) | #notPrim = match lv {
+    #int128(lo, hi, s) -> match emit_i128_bitnot(em.b, lo, hi) {
+        (b1, rlo, rhi) -> (Emit(b: b1, exts: em.exts), #int128(rlo, rhi, s)),
+    },
+    #val(v, #intW(bits, s)) -> {
+        (b1, m1) = irb_const_i64(em.b, -1);
+        (b2, nv) = irb_emit(b1, IR_XOR, TY_I64, v, m1, 0, 0, 0);
+        (b3, mv) = if bits < 64 then emit_prim_narrow_mask(b2, nv, bits, s) else (b2, nv);
+        (Emit(b: b3, exts: em.exts), #val(mv, #intW(bits, s)))
+    },
+    _ -> #notPrim,
+};
+
+local emit_prim_shift(fc: int, em: Emit, is_shl: bool, av: LowerVal, kv: LowerVal) -> (Emit, LowerVal)
+    | CompileErr {
+    match coerce_shift_amt(fc, em, kv) {
+        #err(e) -> #err(e),
+        (e1, sv) -> match av {
+            #int128(lo, hi, s) -> {
+                (b1, rlo, rhi) = if is_shl then emit_i128_shl(e1.b, lo, hi, sv) else emit_i128_shr(
+                    e1.b,
+                    lo,
+                    hi,
+                    sv,
+                    s,
+                );
+                (Emit(b: b1, exts: e1.exts), #int128(rlo, rhi, s))
+            },
+            #val(v, #intW(bits, s)) -> {
+                op = if is_shl then IR_SHL else if s then IR_SAR else IR_SHR;
+                (b1, rv) = emit_prim64_bitop(e1.b, op, s, v, sv);
+                (b2, mv) = if is_shl && bits < 64 then emit_prim_narrow_mask(b1, rv, bits, s) else (b1, rv);
+                (Emit(b: b2, exts: e1.exts), #val(mv, #intW(bits, s)))
+            },
+            _ -> err_check("shift expects primitive integer"),
+        },
+    }
+}
+
+/// Lowers `bitAnd`, `bitOr`, `bitXor`, `shl`, `shr`, and `bitNot` when any operand is `#intW`/`#int128`.
+emit_prim_int_bitwise(fc: int, em: Emit, cname: Str, avs: [LowerVal]) -> (Emit, LowerVal)
+    | #notPrim
+    | CompileErr = if cname == "bitNot" && avs.len == 1 { emit_prim_bitnot(em, avs[0]) } else if avs.len
+    != 2 { #notPrim } else {
+    (a, b) = (avs[0], avs[1]);
+    if !has_prim_int_pair(a, b) { #notPrim } else if cname == "shl" || cname == "shr" {
+        if lv_is_prim_int(a) then emit_prim_shift(fc, em, cname == "shl", a, b) else #notPrim
+    } else {
+        ir_op = if cname == "bitAnd" { IR_AND } else if cname == "bitOr" { IR_OR } else if cname == "bitXor" {
+            IR_XOR
+        } else { -1 };
+        if ir_op < 0 { #notPrim } else {
+            (c1, c2) = (lv_const_or_prim_carrier(em.b, a), lv_const_or_prim_carrier(em.b, b));
+            if c1.bits == 128 || c2.bits == 128 {
+                res_s = if c1.bits == 128 then c1.signed else c2.signed;
+                (e1, alo, ahi) = match a {
+                    #int128(lo, hi, _) -> (em, lo, hi),
+                    #val(v, #intW(_, s)) -> match emit_i128_extend_from_64(em.b, v, s) {
+                        (b1, lo, hi) -> (Emit(b: b1, exts: em.exts), lo, hi),
+                    },
+                    #val(v, #int) -> emit_int_to_prim(fc, em, v, 128, res_s),
+                    _ -> (em, 0, 0),
+                };
+                (e2, blo, bhi) = match b {
+                    #int128(lo, hi, _) -> (e1, lo, hi),
+                    #val(v, #intW(_, s)) -> match emit_i128_extend_from_64(e1.b, v, s) {
+                        (b1, lo, hi) -> (Emit(b: b1, exts: e1.exts), lo, hi),
+                    },
+                    #val(v, #int) -> emit_int_to_prim(fc, e1, v, 128, res_s),
+                    _ -> (e1, 0, 0),
+                };
+                (b3, rlo, rhi) = emit_i128_bitop(e2.b, ir_op, alo, ahi, blo, bhi);
+                (Emit(b: b3, exts: e2.exts), #int128(rlo, rhi, res_s))
+            } else {
+                rb = if c1.bits >= c2.bits then c1.bits else c2.bits;
+                rb2 = if rb == 0 then 64 else rb;
+                rs = if c1.bits > 0 then c1.signed else c2.signed;
+                (e1, va) = match a {
+                    #val(v, #intW(_, _)) -> (em, v),
+                    #val(v, #int) -> match emit_int_to_prim(fc, em, v, rb2, rs) { (ea, lo, _) -> (ea, lo) },
+                    _ -> (em, 0),
+                };
+                (e2, vb) = match b {
+                    #val(v, #intW(_, _)) -> (e1, v),
+                    #val(v, #int) -> match emit_int_to_prim(fc, e1, v, rb2, rs) { (eb, lo, _) -> (eb, lo) },
+                    _ -> (e1, 0),
+                };
+                (b3, rv) = emit_prim64_bitop(e2.b, ir_op, rs, va, vb);
+                (b4, mv) = if rb2 < 64 then emit_prim_narrow_mask(b3, rv, rb2, rs) else (b3, rv);
+                (Emit(b: b4, exts: e2.exts), #val(mv, #intW(rb2, rs)))
+            }
+        }
+    }
+};
+
+/// Lowers explicit integer casts (`u8..u128`, `i8..i128`, `usize`, `isize`, `byte`, `char`) as well as
+/// `f64(prim_int)` and `int(prim_int)`.
+try_lower_prim_int_cast(fc: int, em: Emit, cname: Str, avs: [LowerVal]) -> (Emit, LowerVal)
+    | #notPrimCast
+    | CompileErr = if avs.len != 1 { #notPrimCast } else {
+    av = avs[0];
+    if cname == "f64" && lv_is_prim_int(av) {
+        res_f: (Emit, LowerVal) | #notPrimCast = match av {
+            #val(v, #intW(b, s)) -> match emit_prim_to_f64(fc, em, v, 0, b, s) {
+                (e1, fv) -> (e1, #val(fv, #f64)),
+            },
+            #int128(lo, hi, s) -> match emit_prim_to_f64(fc, em, lo, hi, 128, s) {
+                (e1, fv) -> (e1, #val(fv, #f64)),
+            },
+            _ -> #notPrimCast,
+        };
+        return res_f;
+    }
+    if cname == "int" && lv_is_prim_int(av) {
+        return promote_lv_to_int(fc, em, av);
+    }
+    match named_int_carrier(cname) {
+        #notInt -> #notPrimCast,
+        c -> if c.bits == 0 { #notPrimCast } else {
+            match av {
+                #val(v, #int) -> match emit_int_to_prim(fc, em, v, c.bits, c.signed) {
+                    (e1, lo, hi) -> if c.bits == 128 then (e1, #int128(lo, hi, c.signed)) else (
+                        e1,
+                        #val(lo, #intW(c.bits, c.signed)),
+                    ),
+                },
+                #val(v, #intW(gb, gs)) -> if c.bits == 128 {
+                    (b1, lo, hi) = emit_i128_extend_from_64(em.b, v, gs);
+                    (Emit(b: b1, exts: em.exts), #int128(lo, hi, c.signed))
+                } else if c.bits < gb || gs != c.signed && c.bits < 64 {
+                    (b1, nv) = emit_prim_narrow_mask(em.b, v, c.bits, c.signed);
+                    (Emit(b: b1, exts: em.exts), #val(nv, #intW(c.bits, c.signed)))
+                } else { (em, #val(v, #intW(c.bits, c.signed))) },
+                #int128(lo, hi, _) -> if c.bits == 128 { (em, #int128(lo, hi, c.signed)) } else if c.bits
+                    < 64 {
+                    (b1, nv) = emit_prim_narrow_mask(em.b, lo, c.bits, c.signed);
+                    (Emit(b: b1, exts: em.exts), #val(nv, #intW(c.bits, c.signed)))
+                } else { (em, #val(lo, #intW(c.bits, c.signed))) },
+                _ -> err_check("`" ++ cname ++ "` cast expects integer argument"),
+            }
+        },
+    }
+};
+
+/// Formats any primitive integer `#val(_, #intW)` or `#int128` to decimal `Utf8String`.
+emit_prim_int_to_dec_lv(fc: int, em: Emit, lv: LowerVal) -> (Emit, int) | #notPrim = match lv {
+    #val(v, #intW(b, s)) -> emit_prim_to_dec(fc, em, v, 0, b, s),
+    #int128(lo, hi, s) -> emit_prim_to_dec(fc, em, lo, hi, 128, s),
+    _ -> #notPrim,
+};
+
+ty_all_atoms_env_wire(al: Map(Utf8String, S1Type), ty: S1Type) -> bool {
+    ms = s1_union_members_env(al, ty);
+    ms.len > 0
+        && loop k {
+            initial .ok = true;
+            while k < ms.len && ok;
+            ok' = ms[k] is #atom(_) || ms[k] is #atomVal(_, _);
+        }.ok
+}
