@@ -2365,6 +2365,61 @@ function stripZedComments(src, stripStrings) {
   return out.join("");
 }
 
+function redefineDefinedElf64Syms(objPath, pairs) {
+  if (pairs.length === 0) return true;
+  const orig = fs.readFileSync(objPath);
+  if (orig.length < 64 || orig[0] !== 0x7f || orig[1] !== 0x45 || orig[2] !== 0x4c || orig[3] !== 0x46) {
+    return false;
+  }
+  const shoff = Number(orig.readBigUInt64LE(40));
+  const shentsize = orig.readUInt16LE(58);
+  const shnum = orig.readUInt16LE(60);
+  let symIdx = -1;
+  for (let i = 0; i < shnum; i++) {
+    if (orig.readUInt32LE(shoff + i * shentsize + 4) === 2) { symIdx = i; break; }
+  }
+  if (symIdx < 0) return true;
+  const symOff = Number(orig.readBigUInt64LE(shoff + symIdx * shentsize + 24));
+  const symSz = Number(orig.readBigUInt64LE(shoff + symIdx * shentsize + 32));
+  const strIdx = orig.readUInt32LE(shoff + symIdx * shentsize + 40);
+  const strHdr = shoff + strIdx * shentsize;
+  const strOff = Number(orig.readBigUInt64LE(strHdr + 24));
+  const strSz = Number(orig.readBigUInt64LE(strHdr + 32));
+  const renameMap = new Map(pairs);
+  const strChunks = [orig.subarray(strOff, strOff + strSz)];
+  let curStrLen = strSz;
+  const newOffs = new Map();
+  const out = Buffer.from(orig);
+  let changed = false;
+  for (let off = symOff; off + 24 <= symOff + symSz; off += 24) {
+    const stShndx = out.readUInt16LE(off + 6);
+    if (stShndx === 0) continue;
+    const stName = out.readUInt32LE(off);
+    let end = strOff + stName;
+    while (end < strOff + strSz && orig[end] !== 0) end++;
+    const nm = orig.toString("utf8", strOff + stName, end);
+    const dst = renameMap.get(nm);
+    if (!dst) continue;
+    let dstOff = newOffs.get(dst);
+    if (dstOff === undefined) {
+      dstOff = curStrLen;
+      const b = Buffer.from(dst + "\0", "utf8");
+      strChunks.push(b);
+      curStrLen += b.length;
+      newOffs.set(dst, dstOff);
+    }
+    out.writeUInt32LE(dstOff, off);
+    changed = true;
+  }
+  if (!changed) return true;
+  const newStr = Buffer.concat(strChunks);
+  const newStrOff = out.length;
+  out.writeBigUInt64LE(BigInt(newStrOff), strHdr + 24);
+  out.writeBigUInt64LE(BigInt(newStr.length), strHdr + 32);
+  fs.writeFileSync(objPath, Buffer.concat([out, newStr]));
+  return true;
+}
+
 function discoverOptionalRuntimeUnits(dirPath) {
   if (!fs.existsSync(dirPath) || !fs.statSync(dirPath).isDirectory()) return [];
   const entries = fs.readdirSync(dirPath).filter((f) => f.endsWith(".zed")).sort();
@@ -2531,6 +2586,15 @@ async function mapPool(items, concurrency, fn) {
         postEntryDefs.delete(sym);
         postEntryDefs.add(target);
       }
+    } else {
+      const cleaned = stripZedComments(srcTxt, false);
+      for (const m of cleaned.matchAll(EXPORT_C_FN_RE)) {
+        const expName = `${pfx}${m[1]}`;
+        const fnName = `${pfx}${m[2]}`;
+        if (expName !== fnName && defs.has(fnName) && !defs.has(expName) && !redefMap.has(fnName)) {
+          redefMap.set(fnName, redefMap.get(expName) || expName);
+        }
+      }
     }
 
     const toLoc = new Set();
@@ -2559,11 +2623,24 @@ async function mapPool(items, concurrency, fn) {
       await run([objcopyBin, `--localize-symbols=${lf}`, outO]);
     }
     const bareRedefs = [...redefMap.entries()].filter(([oldS]) => postEntryDefs.has(oldS) && !toLoc.has(oldS));
-    if (bareRedefs.length > 0) {
+    if (bareRedefs.length > 0 && !redefineDefinedElf64Syms(outO, bareRedefs)) {
       const oc = [objcopyBin];
       for (const [oldS, newS] of bareRedefs) oc.push("--redefine-sym", `${oldS}=${newS}`);
       oc.push(outO);
       await run(oc);
+    }
+    if (
+      (oname === "z13_slab_rc.o" ||
+        oname === "z20a_bigint_abi.o" ||
+        oname === "z20a_bigint_bit_abi.o" ||
+        oname === "z20d_gap_s1_gap_par_pool.o") &&
+      (await nmDefined(primsO)).has(`${pfx}g_s1_bigint_zero`)
+    ) {
+      const uOut = await run([nmBin, "-u", outO]);
+      const biAct = `${pfx}g_s1_bigint_active`;
+      if (uOut.split(/\r?\n/).some((ln) => ln.trim().split(/\s+/).pop() === biAct)) {
+        await run([objcopyBin, "--redefine-sym", `${biAct}=${pfx}g_s1_bigint_zero`, outO]);
+      }
     }
     return oname;
   }
@@ -2865,6 +2942,61 @@ function stripZedComments(src, stripStrings) {
   return out.join("");
 }
 
+function redefineDefinedElf64Syms(objPath, pairs) {
+  if (pairs.length === 0) return true;
+  const orig = fs.readFileSync(objPath);
+  if (orig.length < 64 || orig[0] !== 0x7f || orig[1] !== 0x45 || orig[2] !== 0x4c || orig[3] !== 0x46) {
+    return false;
+  }
+  const shoff = Number(orig.readBigUInt64LE(40));
+  const shentsize = orig.readUInt16LE(58);
+  const shnum = orig.readUInt16LE(60);
+  let symIdx = -1;
+  for (let i = 0; i < shnum; i++) {
+    if (orig.readUInt32LE(shoff + i * shentsize + 4) === 2) { symIdx = i; break; }
+  }
+  if (symIdx < 0) return true;
+  const symOff = Number(orig.readBigUInt64LE(shoff + symIdx * shentsize + 24));
+  const symSz = Number(orig.readBigUInt64LE(shoff + symIdx * shentsize + 32));
+  const strIdx = orig.readUInt32LE(shoff + symIdx * shentsize + 40);
+  const strHdr = shoff + strIdx * shentsize;
+  const strOff = Number(orig.readBigUInt64LE(strHdr + 24));
+  const strSz = Number(orig.readBigUInt64LE(strHdr + 32));
+  const renameMap = new Map(pairs);
+  const strChunks = [orig.subarray(strOff, strOff + strSz)];
+  let curStrLen = strSz;
+  const newOffs = new Map();
+  const out = Buffer.from(orig);
+  let changed = false;
+  for (let off = symOff; off + 24 <= symOff + symSz; off += 24) {
+    const stShndx = out.readUInt16LE(off + 6);
+    if (stShndx === 0) continue;
+    const stName = out.readUInt32LE(off);
+    let end = strOff + stName;
+    while (end < strOff + strSz && orig[end] !== 0) end++;
+    const nm = orig.toString("utf8", strOff + stName, end);
+    const dst = renameMap.get(nm);
+    if (!dst) continue;
+    let dstOff = newOffs.get(dst);
+    if (dstOff === undefined) {
+      dstOff = curStrLen;
+      const b = Buffer.from(dst + "\0", "utf8");
+      strChunks.push(b);
+      curStrLen += b.length;
+      newOffs.set(dst, dstOff);
+    }
+    out.writeUInt32LE(dstOff, off);
+    changed = true;
+  }
+  if (!changed) return true;
+  const newStr = Buffer.concat(strChunks);
+  const newStrOff = out.length;
+  out.writeBigUInt64LE(BigInt(newStrOff), strHdr + 24);
+  out.writeBigUInt64LE(BigInt(newStr.length), strHdr + 32);
+  fs.writeFileSync(objPath, Buffer.concat([out, newStr]));
+  return true;
+}
+
 function discoverOptionalRuntimeUnits(dirPath) {
   if (!fs.existsSync(dirPath) || !fs.statSync(dirPath).isDirectory()) return [];
   const entries = fs.readdirSync(dirPath).filter((f) => f.endsWith(".zed")).sort();
@@ -3006,6 +3138,15 @@ async function runPool(tasks, concurrency) {
         postEntryDefs.delete(sym);
         postEntryDefs.add(target);
       }
+    } else {
+      const cleaned = stripZedComments(zedSrc, false);
+      for (const m of cleaned.matchAll(EXPORT_C_FN_RE)) {
+        const expName = m[1];
+        const fnName = m[2];
+        if (expName !== fnName && defs.has(fnName) && !defs.has(expName) && !redefMap.has(fnName)) {
+          redefMap.set(fnName, redefMap.get(expName) || expName);
+        }
+      }
     }
 
     const toLoc = new Set();
@@ -3035,10 +3176,18 @@ async function runPool(tasks, concurrency) {
     }
     const bareRedefs = [...redefMap.entries()].filter(([oldS]) => postEntryDefs.has(oldS) && !toLoc.has(oldS));
     if (bareRedefs.length > 0) {
-      const oc = ["objcopy"];
-      for (const [oldS, newS] of bareRedefs) oc.push("--redefine-sym", `${oldS}=${newS}`);
-      oc.push(outO);
-      await run(oc);
+      redefineDefinedElf64Syms(outO, bareRedefs);
+    }
+    if (
+      oname === "z13_slab_rc.o" ||
+      oname === "z20a_bigint_abi.o" ||
+      oname === "z20a_bigint_bit_abi.o" ||
+      oname === "z20d_gap_s1_gap_par_pool.o"
+    ) {
+      const uOut = await run(["nm", "-u", outO]);
+      if (uOut.split(/\r?\n/).some((ln) => ln.trim().split(/\s+/).pop() === "g_s1_bigint_active")) {
+        await run(["objcopy", "--redefine-sym", "g_s1_bigint_active=g_s1_bigint_zero", outO]);
+      }
     }
     return oname;
   }
