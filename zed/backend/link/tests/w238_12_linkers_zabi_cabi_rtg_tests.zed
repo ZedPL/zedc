@@ -1,0 +1,243 @@
+//! Wave B1 RED->GREEN audit & optimization test suite for `w238_12_linkers_zabi_and_os_plugins`.
+//!
+//! Covers:
+//! 1. AArch64 `B.AL` (`14`) / `B.NV` (`15`) long-branch relaxation (`icf_relax.zed`).
+//! 2. ELF64 out-of-range `e_shstrndx` fail-closed hardening (`ctor_audit_elf.zed`).
+//! 3. PE/COFF priority-suffixed `.ctors.*` / `.dtors.*` detection (`ctor_audit.zed`).
+//! 4. C11 array parameter `[N]` emission & BLAKE3 ABI hash parity (`c11_header_emit.zed`).
+//! 5. Shift-based byte/LEB128 codec exactness (`link_bytes.zed`).
+//! 6. Cross-cutting relocation rounding (`ADRP`, RV64 `+0x800`), Safe ICF pinning, and 12 ZABI v1 objects.
+
+PortCaps = [];
+
+import c_abi.c11_header_emit.{
+    AbiFieldSpec,
+    AbiFnExport,
+    abi_field_array,
+    abi_field_scalar,
+    compute_c11_abi_hash,
+    emit_c11_functions_section,
+    str_contains,
+};
+import link.ctor_audit.{audit_binary_ctors};
+import link.elf64_rv64_reloc.{rv64_split_hi_lo};
+import link.elf_consts.{ELF_IDENT, ELF_SH, ELF_SIZE};
+import link.icf.{ui_safe_icf};
+import link.icf_relax.{
+    A64_BR_OPC,
+    a64_buf_bcond,
+    a64_buf_label,
+    a64_buf_new,
+    a64_buf_nops,
+    a64_buf_relax,
+    a64_buf_verify,
+};
+import link.link_bytes.{
+    append,
+    gb,
+    patch_sleb5,
+    patch_u32,
+    patch_u64,
+    patch_uleb5,
+    push_fixed_str,
+    push_sleb,
+    push_str,
+    push_u16,
+    push_u32,
+    push_u64,
+    push_u64_be,
+    push_uleb,
+    push_zeros,
+    read_u32,
+    read_u64_end,
+};
+import link.pe_consts.{PE_HDR};
+import link.reloc_apply.{reloc_patch};
+import link.unit_image.{UI_RELOC, UI_SEC, UI_TGT, ui_add_atom, ui_add_reloc, ui_set_entry, unit_image_new};
+import zabi_v1.zabi_v1_elf64_emit.{emit_all_12_zabi_v1_manifest_prims};
+
+/// Test 1: AArch64 `B.AL` (14) and `B.NV` (15) long-branch relaxation must emit `NOP; B target` (never
+/// `B.NV +8` / `B.AL +8` which would skip `B target`), while `B.EQ` (0) still emits `B.NE +8`.
+local test_a64_relax_al_nv() -> bool {
+    far_nops = 262148;
+    b_al = a64_buf_new(1).a64_buf_bcond(14, 0).a64_buf_nops(far_nops).a64_buf_label(0);
+    b_nv = a64_buf_new(1).a64_buf_bcond(15, 0).a64_buf_nops(far_nops).a64_buf_label(0);
+    b_eq = a64_buf_new(1).a64_buf_bcond(0, 0).a64_buf_nops(far_nops).a64_buf_label(0);
+    ok_al = match a64_buf_relax(b_al) {
+        #invalidBranch -> false,
+        r -> r.long_count == 1 && read_u32(r.bytes, 0) == A64_BR_OPC[#nopWord] && a64_buf_verify(b_al, r),
+    };
+    ok_nv = match a64_buf_relax(b_nv) {
+        #invalidBranch -> false,
+        r -> r.long_count == 1 && read_u32(r.bytes, 0) == A64_BR_OPC[#nopWord] && a64_buf_verify(b_nv, r),
+    };
+    ok_eq = match a64_buf_relax(b_eq) {
+        #invalidBranch -> false,
+        r -> r.long_count == 1 && read_u32(r.bytes, 0) == 0x54000041 && a64_buf_verify(b_eq, r),
+    };
+    ok_al && ok_nv && ok_eq
+}
+
+/// Builds a synthetic ELF64 with one `.ctors` (`SHT_PROGBITS`) section and caller-chosen [shstrndx].
+local mk_elf64_ctors(shstrndx: int) -> [int] {
+    strtab = [0].push_str(".ctors").push(0).push_str(".shstrtab").push(0);
+    shoff = ELF_SIZE[#ehdr] + 8 + strtab.len;
+    ehdr = [
+        ELF_IDENT[#mag0],
+        ELF_IDENT[#mag1],
+        ELF_IDENT[#mag2],
+        ELF_IDENT[#mag3],
+        ELF_IDENT[#class64],
+        ELF_IDENT[#data2Lsb],
+        ELF_IDENT[#evCurrent],
+        ELF_IDENT[#osabiSysv],
+    ]
+        .push_zeros(32)
+        .push_u64(shoff)
+        .push_zeros(10)
+        .push_u16(ELF_SIZE[#shdr])
+        .push_u16(3)
+        .push_u16(shstrndx);
+    ehdr
+        .push_zeros(8)
+        .append(strtab)
+        .push_zeros(ELF_SIZE[#shdr])
+        .push_u32(1)
+        .push_u32(ELF_SH[#shtProgbits])
+        .push_zeros(16)
+        .push_u64(ELF_SIZE[#ehdr])
+        .push_u64(8)
+        .push_zeros(24)
+        .push_u32(8)
+        .push_u32(ELF_SH[#shtStrtab])
+        .push_zeros(16)
+        .push_u64(ELF_SIZE[#ehdr] + 8)
+        .push_u64(strtab.len)
+        .push_zeros(24)
+}
+
+/// Test 2: ELF64 ctor auditor must fail-closed on out-of-range `e_shstrndx >= e_shnum`.
+local test_elf64_ctor_shstrndx_fail_closed() -> bool {
+    bad_strndx = mk_elf64_ctors(99);
+    valid_ctors = mk_elf64_ctors(2);
+    audit_binary_ctors(bad_strndx, false, false) is #malformed(_)
+        && audit_binary_ctors(valid_ctors, false, false) is #rejected(_)
+}
+
+/// Builds a minimal synthetic COFF object with one section [name] of size [sz].
+local mk_coff_sec(name: Utf8String, sz: int) -> [int] = []
+    .push_u16(PE_HDR[#machineAmd64])
+    .push_u16(1)
+    .push_zeros(16)
+    .push_fixed_str(name, PE_HDR[#shdrNameLen])
+    .push_u32(sz)
+    .push_zeros(4)
+    .push_u32(sz)
+    .push_zeros(20);
+
+/// Test 3: PE/COFF priority-suffixed `.ctors.*` and `.dtors.*` detection + clean negative control.
+local test_coff_priority_ctor_audit() -> bool {
+    c_ctor1 = mk_coff_sec(".ctors.1", 8);
+    c_dtor1 = mk_coff_sec(".dtors.1", 8);
+    c_ok = mk_coff_sec(".text", 8);
+    audit_binary_ctors(c_ctor1, false, false) is #rejected(_)
+        && audit_binary_ctors(c_dtor1, false, false) is #rejected(_)
+        && audit_binary_ctors(c_ok, false, false) is #clean
+}
+
+/// Test 4: C11 function prototype array parameter `[N]` emission and BLAKE3 ABI hash parity.
+local test_c11_array_param_parity() -> bool {
+    fn_arr = AbiFnExport(
+        c_symbol: "z_hash_block",
+        params: [abi_field_scalar("len", "uint32_t", 4, 4), abi_field_array("digest", "uint8_t", 1, 1, 32)],
+        ret_c_type: "int32_t",
+        failure_atoms: ["bad_len"],
+        touches_secret: false,
+    );
+    sec = emit_c11_functions_section("z", [fn_arr]);
+    emit_ok = str_contains(sec, "uint8_t digest[32]")
+        && str_contains(sec, "uint32_t len, uint8_t digest[32]")
+        && !str_contains(sec, "uint32_t len[");
+    p_arr4 = AbiFieldSpec(name: "buf", c_type: "uint8_t", size: 4, align: 1, array_len: 4);
+    p_arr0 = AbiFieldSpec(name: "buf", c_type: "uint8_t", size: 4, align: 1, array_len: 0);
+    f0 = AbiFnExport(
+        c_symbol: "z_f",
+        params: [p_arr4],
+        ret_c_type: "void",
+        failure_atoms: [],
+        touches_secret: false,
+    );
+    f1 = f0 with { params = [p_arr0] };
+    h0 = compute_c11_abi_hash(#sysvAmd64, "z", "1.0.0", 4096, 512, [], [], [f0]);
+    h1 = compute_c11_abi_hash(#sysvAmd64, "z", "1.0.0", 4096, 512, [], [], [f1]);
+    emit_ok && h0 != h1
+}
+
+/// Test 5: Shift-based byte/LEB128 codecs exactness on positive, negative, and 64-bit values.
+local test_link_bytes_shift_codecs() -> bool {
+    v64 = 0x123456789ABCDEF0;
+    neg64 = -0x0102030405060708;
+    neg64_u = 0xFEFDFCFBFAF9F8F8;
+    b_le = push_u64([], v64);
+    b_neg = push_u64([], neg64);
+    b_be = push_u64_be([], v64);
+    p_buf = patch_u64(push_zeros([], 8), 0, neg64);
+    u_leb = push_uleb([], 300);
+    s_leb = push_sleb([], -129);
+    u5 = patch_uleb5(push_zeros([], 5), 0, 0x12345);
+    s5 = patch_sleb5(push_zeros([], 5), 0, -1);
+    ok_64 = read_u64_end(b_le, 0, true) == v64
+        && read_u64_end(b_neg, 0, true) == neg64_u
+        && read_u64_end(b_be, 0, false) == v64
+        && read_u64_end(p_buf, 0, true) == neg64_u
+        && read_u32(patch_u32(push_zeros([], 4), 0, 0xDEADBEEF), 0) == 0xDEADBEEF;
+    ok_leb = u_leb.len == 2
+        && gb(u_leb, 0) == 172
+        && gb(u_leb, 1) == 2
+        && s_leb.len == 2
+        && gb(s_leb, 0) == 255
+        && gb(s_leb, 1) == 126
+        && gb(u5, 0) == 197
+        && gb(u5, 1) == 198
+        && gb(u5, 2) == 132
+        && gb(u5, 3) == 128
+        && gb(u5, 4) == 0
+        && gb(s5, 0) == 255
+        && gb(s5, 4) == 127;
+    ok_64 && ok_leb && push_u16([], -1).len == 2 && gb(push_u16([], -1), 1) == 255
+}
+
+/// Test 6: Relocation rounding (`ADRP`, RV64 `+0x800`), Safe ICF address pinning, and 12 ZABI v1 objects.
+local test_reloc_icf_zabi_invariants() -> bool {
+    adrp_ok = match reloc_patch([0x00, 0x00, 0x00, 0x90], 0, 0x401FFC, UI_RELOC[#a64Page21], 0x402004, 0) {
+        #relocOverflow -> false,
+        bs -> read_u32(bs, 0) == 0xB0000000,
+    };
+    rv_ok = match rv64_split_hi_lo(0x800) { #relocOverflow -> false, (h, l) -> h == 1 && l == 0x800 }
+        && rv64_split_hi_lo(0x7FFFF800) is #relocOverflow;
+    img = unit_image_new(#x86_64)
+        .ui_add_atom("entry", UI_SEC[#text], [0xE8, 0, 0, 0, 0, 0xC3], 16, 0)
+        .ui_add_atom("f1", UI_SEC[#text], [0x31, 0xC0, 0xC3], 16, 0)
+        .ui_add_atom("f2", UI_SEC[#text], [0x31, 0xC0, 0xC3], 16, 0)
+        .ui_add_reloc(0, 1, UI_RELOC[#x64Pc32], 1, UI_TGT[#atom], -4)
+        .ui_set_entry(0);
+    icf_pinned = ui_safe_icf(img, [1, 2]);
+    icf_free = ui_safe_icf(img, []);
+    zabi_objs = emit_all_12_zabi_v1_manifest_prims();
+    adrp_ok && rv_ok && icf_pinned.folded_count == 0 && icf_free.folded_count == 1 && zabi_objs.len == 12
+}
+
+main() -> int {
+    r1 = test_a64_relax_al_nv();
+    r2 = test_elf64_ctor_shstrndx_fail_closed();
+    r3 = test_coff_priority_ctor_audit();
+    r4 = test_c11_array_param_parity();
+    r5 = test_link_bytes_shift_codecs();
+    r6 = test_reloc_icf_zabi_invariants();
+    (if r1 then 0 else 1)
+        + (if r2 then 0 else 2)
+        + (if r3 then 0 else 4)
+        + (if r4 then 0 else 8)
+        + (if r5 then 0 else 16)
+        + (if r6 then 0 else 32)
+}
