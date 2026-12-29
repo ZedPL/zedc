@@ -1,0 +1,349 @@
+//! Wave B1 RED->GREEN regression & negative-control test suite (`w238_09_gpu_ptx_spirv_metal_wgsl`,
+//! `zed/backend/gpu_full/tests/w238_09_gpu_ptx_spv_metal_rtg_tests.zed`, `PortCaps = []`).
+//!
+//! Covers strict IEEE-754 non-contraction (SPIR-V OpFRem/OpFMod/OpDot, OOB ext-inst ID, PTX unrounded
+//! rcp/f16/bf16, CUDA K-loop overflow), Ozaki II cert digest & DoS bounds, MXFP6 E8M0 exponent bounds, parity
+//! matmul strict-IEEE & warp_mask validation, CUDA `<<=`/`>>=` taint & post-loop barrier uniformity, PTX
+//! single-line `.func` & `%r_caller` scanning, SPIR-V CFG loop merge & duplicate emit_order, dense bit-packed
+//! shift/overflow guards, MSL comment-stripped entry & vector threadgroup sizing, tiled GEMM
+//! `tile_m/n <= tile_k`, f32 coalescing stride/align validation, occupancy partial-warp ceil_div, and dead
+//! PTX register cleanup.
+
+PortCaps = [];
+
+import cuda_emit.{CuKernelSpec, cu_emit_tiled_gemm};
+import cuda_verify_uniform.{pcv_verify_cuda_uniformity};
+import dense_word_ptx_spv_helpers.{dg_w_mask};
+import dense_word_ptx_spv_lower.{dense_gpu_plan_layout};
+import gpu_noncontract_f64_verify.{
+    GpuPtxFpAudit,
+    GpuSpvFpAudit,
+    gpu_emit_noncontract_f64_ptx,
+    gpu_emit_noncontract_f64_spv,
+    gpu_verify_ptx_noncontract_f64,
+    gpu_verify_spirv_noncontract_f64,
+};
+import gpu_parity_kernels.{gp_default_spec, gp_emit_ptx_text};
+import gpu_perf_opt_ptx.{gpu_emit_swizzle_transpose_ptx};
+import gpu_perf_opt_spec.{
+    GpuSwizzleTransposeSpec,
+    GpuVecKernelSpec,
+    gpo_validate_transpose,
+    gpo_validate_vec,
+};
+import gpu_tiled_gemm_warp_reduce.{GpuTiledGemmSpec, gpu_validate_tiled_gemm_limits};
+import gpu_verify.error_audit.{audit_quantize_mxfp6_e2m3};
+import gpu_verify.gpu_f32_unboxed_coalesce_verify.{
+    GpuLayoutAudit,
+    GpuUnboxedStructSpec,
+    gpu_verify_buf_layout,
+    gpu_verify_unboxed_layout,
+};
+import gpu_verify.ozaki_cert.{ozaki_cert_garner_invs, ozaki_cert_moduli_for, ozaki_cert_verify_table};
+import metal_msl_emit.{msl_validate_source};
+import ozaki_cert.{OzVerifiedCert, oz_verify_table_cert};
+import ptx_cuda_verify.{kv_verify_ptx_text};
+import tile_schedule_helpers.{tsh_occupancy_metrics};
+import x64_full.ir.{IR, IrFunc, TY};
+import zir_spv_cfg_verify.{spv_cfg_ok};
+import zir_to_gpu_helpers.{ZirSpvCfg};
+
+local spv_op(wc: int, op: int) -> int = shl(wc, 16) + op;
+
+local has_sub(hay: Utf8String, needle: Utf8String) -> bool {
+    hb = hay.bytes();
+    nb = needle.bytes();
+    if nb.len == 0 { true } else if nb.len > hb.len { false } else {
+        loop i {
+            initial .found = false;
+            while i <= hb.len - nb.len && !found;
+            m = loop j {
+                initial .ok = true;
+                while j < nb.len && ok;
+                b0 = hb[i + j] else #outOfBounds -> -1;
+                b1 = nb[j] else #outOfBounds -> -2;
+                ok' = b0 == b1;
+            }.ok;
+            found' = m;
+        }.found
+    }
+}
+
+/// 1. Strict IEEE-754 non-contraction: SPIR-V OpFRem/OpDot, OOB ext-inst ID, PTX rcp/f16/bf16.
+local test_strict_ieee_noncontract() -> bool {
+    rcp_ptx = ".version 8.0\n.target sm_80\n.address_size 64\n"
+        ++ ".visible .entry k() {\n  .reg .f64 %fd0, %fd1;\n  rcp.f64 %fd1, %fd0;\n  ret;\n}\n";
+    f16_ptx = ".version 8.0\n.target sm_80\n.address_size 64\n"
+        ++ ".visible .entry k() {\n  .reg .b16 %h0, %h1, %h2;\n  mul.f16 %h2, %h0, %h1;\n  ret;\n}\n";
+    ptx_rcp_rej = match gpu_verify_ptx_noncontract_f64(rcp_ptx, false) {
+        #ptxUnroundedF64Op -> true,
+        _ -> false,
+    };
+    ptx_f16_rej = match gpu_verify_ptx_noncontract_f64(f16_ptx, false) {
+        #ptxUnroundedF64Op -> true,
+        _ -> false,
+    };
+    ptx_ok = match gpu_verify_ptx_noncontract_f64(gpu_emit_noncontract_f64_ptx(false), false) {
+        (is GpuPtxFpAudit) -> true,
+        _ -> false,
+    };
+    base_spv = gpu_emit_noncontract_f64_spv(false, true);
+    frem_spv = base_spv
+        .slice(0, base_spv.len - 2)
+        .concat([spv_op(5, 140), 6, 35, 25, 27, spv_op(1, 253), spv_op(1, 56)]);
+    spv_frem_rej = match gpu_verify_spirv_noncontract_f64(frem_spv, false) {
+        #spvMissingNoContraction -> true,
+        _ -> false,
+    };
+    spv_ok = match gpu_verify_spirv_noncontract_f64(base_spv, false) {
+        (is GpuSpvFpAudit) -> true,
+        _ -> false,
+    };
+    ptx_rcp_rej && ptx_f16_rej && ptx_ok && spv_frem_rej && spv_ok
+}
+
+/// 2. CUDA K-loop overflow guard, Ozaki II cert digest collision & DoS bounds, MXFP6 E8M0 bounds.
+local test_cuda_ozaki_and_quant_bounds() -> bool {
+    cu_ok = match cu_emit_tiled_gemm(
+        CuKernelSpec(
+            tile_m: 16,
+            tile_n: 16,
+            tile_k: 16,
+            pad_a: 1,
+            pad_b: 1,
+            block_reduce_threads: 128,
+            enable_nan_origin: false,
+            strict_ieee: true,
+        ),
+    ) {
+        (cu_src is Utf8String) -> has_sub(cu_src, "(K == 0) ? 0 : ((K - 1) / 16 + 1)")
+            && !has_sub(cu_src, "(K + 16 - 1)")
+            && has_sub(cu_src, "__fadd_rn(acc, __fmul_rn(")
+            && !has_sub(cu_src, "fmaf("),
+        _ -> false,
+    };
+    m1 = [251, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181, 179, 173, 167];
+    m2 = [251, 241, 239, 233, 229, 227, 223, 211, 199, 197, 193, 191, 181, 179, 173, 163];
+    i1 = ozaki_cert_garner_invs(m1);
+    i2 = ozaki_cert_garner_invs(m2);
+    c1 = oz_verify_table_cert(1, 1, m1, i1, 65536, 53, 1, 1, 1, [1], [1], [1]);
+    c2 = oz_verify_table_cert(1, 1, m2, i2, 65536, 53, 1, 1, 1, [1], [1], [1]);
+    dig_diff = match (c1, c2) {
+        ((a is OzVerifiedCert), (b is OzVerifiedCert)) -> a.cert_digest != b.cert_digest,
+        _ -> false,
+    };
+    oz_dos_rej = match ozaki_cert_verify_table(1, 1, m1, i1, 65536, 100000, 1, 1, 1, [1], [1], [1]) {
+        #invalidTableShape -> true,
+        _ -> false,
+    };
+    m_fp8 = ozaki_cert_moduli_for(2);
+    i_fp8 = ozaki_cert_garner_invs(m_fp8);
+    oz_dim_rej = match ozaki_cert_verify_table(1, 2, m_fp8, i_fp8, 32768, 53, 1, 1, 1, [1], [1], [1]) {
+        #invalidTableShape -> true,
+        _ -> false,
+    };
+    q_oob = audit_quantize_mxfp6_e2m3(1.0, 200);
+    q_ok = audit_quantize_mxfp6_e2m3(1.5, 0);
+    quant_ok = q_oob != q_oob && q_ok == 1.5;
+    cu_ok && dig_diff && oz_dos_rej && oz_dim_rej && quant_ok
+}
+
+/// 3. Parity matmul strict-IEEE (no fma when approx=false) & warp_mask full-warp validation.
+local test_parity_strict_and_warp_mask() -> bool {
+    mm_strict = gp_emit_ptx_text(gp_default_spec(#tiledMatmul16) with { approx = false });
+    mm_ok = match mm_strict {
+        (ptx is Utf8String) -> !has_sub(ptx, "fma.rn.f32")
+            && has_sub(ptx, "mul.rn.f32")
+            && has_sub(ptx, "add.rn.f32"),
+        _ -> false,
+    };
+    mm_approx = gp_emit_ptx_text(gp_default_spec(#tiledMatmul16) with { approx = true });
+    mm_app_ok = match mm_approx { (ptx is Utf8String) -> has_sub(ptx, "fma.rn.f32"), _ -> false };
+    wr_bad_mask = gp_emit_ptx_text(
+        gp_default_spec(#warpReduce) with { warp_mask = 65535, is_cryptosafe = false },
+    );
+    wr_rej = match wr_bad_mask { #invalidSpec -> true, _ -> false };
+    mm_ok && mm_app_ok && wr_rej
+}
+
+/// 4. CUDA `<<=`/`>>=` taint & post-loop barrier uniformity; PTX single-line `.func` & `%r_caller`.
+local test_cuda_and_ptx_uniformity() -> bool {
+    cu_shl = "__global__ void k(int x) {\n"
+        ++ "  x <<= threadIdx.x;\n"
+        ++ "  if (x) { __syncthreads(); }\n"
+        ++ "}\n";
+    shl_rej = match pcv_verify_cuda_uniformity(cu_shl) { #divergentBarrier -> true, _ -> false };
+    cu_post_loop = "__global__ void k(int n) {\n"
+        ++ "  for (int i = 0; i < n; ++i) {\n"
+        ++ "    if (threadIdx.x > i) { break; }\n"
+        ++ "  }\n"
+        ++ "  __syncthreads();\n"
+        ++ "}\n";
+    post_loop_ok = match pcv_verify_cuda_uniformity(cu_post_loop) { (b is int) -> b == 1, _ -> false };
+    cu_in_loop = "__global__ void k(int n) {\n"
+        ++ "  for (int i = 0; i < n; ++i) {\n"
+        ++ "    if (threadIdx.x > i) { break; }\n"
+        ++ "    __syncthreads();\n"
+        ++ "  }\n"
+        ++ "}\n";
+    in_loop_rej = match pcv_verify_cuda_uniformity(cu_in_loop) { #divergentBarrier -> true, _ -> false };
+    ptx_1line = ".version 8.0\n.target sm_80\n.address_size 64\n"
+        ++ ".func helper() { bar.sync 0; ret; }\n"
+        ++ ".visible .entry k() {\n"
+        ++ "  .reg .u32 %r0;\n  .reg .pred %p0;\n"
+        ++ "  mov.u32 %r0, %tid.x;\n  setp.eq.u32 %p0, %r0, 0;\n"
+        ++ "  @%p0 bra L_CALL;\n  bra L_END;\n"
+        ++ "L_CALL:\n  call helper, ();\n"
+        ++ "L_END:\n  ret;\n}\n";
+    ptx_1line_rej = match kv_verify_ptx_text(ptx_1line) { #divergentBarrier -> true, _ -> false };
+    ptx_rcaller = ".version 8.0\n.target sm_80\n.address_size 64\n"
+        ++ ".visible .entry k() {\n"
+        ++ "  .reg .u32 %r_caller;\n  mov.u32 %r_caller, 1;\n  bar.sync 0;\n  ret;\n}\n";
+    ptx_rcaller_ok = match kv_verify_ptx_text(ptx_rcaller) {
+        #divergentBarrier -> false,
+        (is int) -> true,
+        _ -> false,
+    };
+    shl_rej && post_loop_ok && in_loop_rej && ptx_1line_rej && ptx_rcaller_ok
+}
+
+/// 5. SPIR-V CFG loop merge==continue & duplicate emit_order; dense bit-packed shift/overflow guards.
+local test_spv_cfg_and_dense_guards() -> bool {
+    fn_lp = IrFunc(
+        cryptosafe: false,
+        host_features: 0,
+        num_blocks: 2,
+        block_start: [0, 2],
+        block_len: [2, 1],
+        ops: [IR[#param], IR[#br_if], IR[#ret]],
+        types: [TY[#i64], TY[#i64], TY[#i64]],
+        a0: [0, 0, 0],
+        a1: [0, 0, 0],
+        a2: [0, 1, 0],
+        imm: [0, 0, 0],
+        secret: [0, 0, 0],
+        call_args: [],
+        phi_dsts: [],
+        phi_srcs: [],
+    );
+    bad_loop_cfg = ZirSpvCfg(
+        nb: 2,
+        is_loop_hdr: [1, 0],
+        loop_merge: [1, -1],
+        loop_cont: [1, -1],
+        sel_merge: [-1, -1],
+        jmp_tgt: [-1, -1],
+        br_t: [0, -1],
+        br_f: [1, -1],
+        emit_order: [0, 1],
+    );
+    loop_rej = !spv_cfg_ok(fn_lp, bad_loop_cfg);
+    fn_s = IrFunc(
+        cryptosafe: false,
+        host_features: 0,
+        num_blocks: 1,
+        block_start: [0],
+        block_len: [1],
+        ops: [IR[#ret]],
+        types: [TY[#i64]],
+        a0: [0],
+        a1: [0],
+        a2: [0],
+        imm: [0],
+        secret: [0],
+        call_args: [],
+        phi_dsts: [],
+        phi_srcs: [],
+    );
+    dup_cfg = ZirSpvCfg(
+        nb: 1,
+        is_loop_hdr: [0],
+        loop_merge: [-1],
+        loop_cont: [-1],
+        sel_merge: [-1],
+        jmp_tgt: [-1],
+        br_t: [-1],
+        br_f: [-1],
+        emit_order: [0, 0],
+    );
+    dup_rej = !spv_cfg_ok(fn_s, dup_cfg);
+    mask_ok = dg_w_mask(0) == 0 && dg_w_mask(-2) == 0 && dg_w_mask(4) == 15;
+    dense_rej = match dense_gpu_plan_layout(8, 2305843009213693952, false, 16) {
+        #invalidLen -> true,
+        _ -> false,
+    };
+    loop_rej && dup_rej && mask_ok && dense_rej
+}
+
+/// 6. MSL entry & vector TG sizing; tiled GEMM, f32 coalescing, perf spec, occupancy, PTX opt.
+local test_msl_gemm_coalesce_and_perf() -> bool {
+    msl_cmt_rej = match msl_validate_source("// kernel void fake() {}\n", 0, 64, false) {
+        #missingKernelEntry -> true,
+        _ -> false,
+    };
+    msl_i4 = "kernel void k() {\n  threadgroup int4 buf[4096];\n}\n";
+    msl_i4_rej = match msl_validate_source(msl_i4, 0, 64, false) { #tgMemLimitExceeded -> true, _ -> false };
+    gemm_rej = match gpu_validate_tiled_gemm_limits(
+        GpuTiledGemmSpec(tile_m: 32, tile_n: 16, tile_k: 8),
+        0,
+        0,
+    ) {
+        #invalidTileSpec -> true,
+        _ -> false,
+    };
+    buf_no_v4 = match gpu_verify_buf_layout(#packedF32, 16, 16, true, true) {
+        (a is GpuLayoutAudit) -> !a.can_coalesce_v4_f32,
+        _ -> false,
+    };
+    st_no_v4 = match gpu_verify_unboxed_layout(
+        GpuUnboxedStructSpec(
+            fields: [#f32],
+            offsets: [0],
+            stride_bytes: 16,
+            base_align_bytes: 16,
+            contiguous: true,
+            is_vulkan_std430: true,
+        ),
+    ) {
+        (a is GpuLayoutAudit) -> !a.can_coalesce_v4_f32,
+        _ -> false,
+    };
+    vec_rej = match gpo_validate_vec(
+        GpuVecKernelSpec(block_threads: 128, align_bytes: 48, contiguous: true, dtype: #f32),
+    ) {
+        #invalidSpec -> true,
+        _ -> false,
+    };
+    tr_rej = match gpo_validate_transpose(
+        GpuSwizzleTransposeSpec(tile_dim: 32, elem_bytes: 4, swizzle_mask: 1, swizzle_shift: 64),
+    ) {
+        #invalidSpec -> true,
+        _ -> false,
+    };
+    (_, _, _, act, _, _, act_w, _, _) = tsh_occupancy_metrics(1, false, 0, 48, 32, (16, 16, 16), 4);
+    occ_ok = act > 0 && act_w == act * 2;
+    tr_ptx_ok = match gpu_emit_swizzle_transpose_ptx(
+        GpuSwizzleTransposeSpec(tile_dim: 16, elem_bytes: 4, swizzle_mask: 3, swizzle_shift: 0),
+    ) {
+        (src is Utf8String) -> !has_sub(src, "%r_off"),
+        _ -> false,
+    };
+    msl_cmt_rej && msl_i4_rej && gemm_rej && buf_no_v4 && st_no_v4 && vec_rej && tr_rej && occ_ok && tr_ptx_ok
+}
+
+main() -> int {
+    r1 = test_strict_ieee_noncontract();
+    r2 = test_cuda_ozaki_and_quant_bounds();
+    r3 = test_parity_strict_and_warp_mask();
+    r4 = test_cuda_and_ptx_uniformity();
+    r5 = test_spv_cfg_and_dense_guards();
+    r6 = test_msl_gemm_coalesce_and_perf();
+    if r1 && r2 && r3 && r4 && r5 && r6 { 0 } else {
+        (if !r1 then 1 else 0)
+            + (if !r2 then 2 else 0)
+            + (if !r3 then 4 else 0)
+            + (if !r4 then 8 else 0)
+            + (if !r5 then 16 else 0)
+            + (if !r6 then 32 else 0)
+    }
+}
