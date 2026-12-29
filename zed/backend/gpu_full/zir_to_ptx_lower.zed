@@ -1,25 +1,18 @@
 //! General pure-Zed Low-ZIR (`x64_full.ir.IrFunc`) -> CUDA PTX 8.0 (`sm_80`, 64-bit) compute kernel lowerer
-//! (`zed/backend/gpu_full/zir_to_ptx_lower.zed`, `PortCaps = []`).
-//!
-//! Lowers arbitrary scalar, loop, branch, and global-memory Low-ZIR compute kernels into executable PTX 8.0
-//! text with real `ld.param.u64`, `mad.lo.s32` thread indexing, `setp.ge.u32` bounds guards, SSA virtual
-//! registers, cycle-free parallel phi copies, `fma.rn.f64`, `ld.global.*`/`st.global.*`, and fail-closed
-//! rejection of host-only calls and symbols.
+//! delegating GPU address-space, legalization, and strict/`@cryptosafe` FMA lowering to
+//! `opt.lowzir_select.gpu_ptx_spirv_rules` (`PortCaps = []`).
 
 PortCaps = [];
 
 import gpu_noncontract_f64_verify.{GpuPtxFpAudit, gpu_verify_ptx_noncontract_f64};
+import opt.lowzir_select.gpu_ptx_spirv_rules as gr;
+import opt.lowzir_select.gpu_ptx_spirv_rules.{GPU_SPACE};
 import x64_full.bytes_util.{gi};
 import x64_full.inst.{CC};
 import x64_full.ir.{IR, IrFunc, TY};
-import zir_to_gpu_helpers.{ZirGpuError, ZirGpuPlan, zir_gpu_analyze};
+import zir_to_gpu_helpers.{ZirGpuError, ZirGpuPlan, zir_gpu_analyze, zir_has_fma, zir_legalize_with_rules};
 
-/// Numeric formatting constants for PTX emission.
-local PTX_K = { #dec_base -> 10, #ascii_0 -> 48, #ascii_a -> 65, #hex_nibs -> 16, #imm32_max -> 2147483647 };
-
-local ptx_uint_str(n: int) -> Utf8String = if n < PTX_K[#dec_base] {
-    from_codepoint(PTX_K[#ascii_0] + n mod PTX_K[#dec_base])
-} else { ptx_uint_str(n div PTX_K[#dec_base]) ++ from_codepoint(PTX_K[#ascii_0] + n mod PTX_K[#dec_base]) };
+local PTX_K = { #ascii_0 -> 48, #ascii_a -> 65, #hex_nibs -> 16, #imm32_max -> 2147483647 };
 
 local ptx_hex64(v: int) -> Utf8String = loop k {
     initial .s = "";
@@ -28,17 +21,19 @@ local ptx_hex64(v: int) -> Utf8String = loop k {
     s' = s ++ from_codepoint(if d < 10 then PTX_K[#ascii_0] + d else PTX_K[#ascii_a] + (d - 10));
 }.s;
 
-local ptx_r(v: int) -> Utf8String = "%rd" ++ ptx_uint_str(v);
+local ptx_r(v: int) -> Utf8String = "%rd" ++ gr.gpu_uint_str(v);
 
-local ptx_f(v: int) -> Utf8String = "%fd" ++ ptx_uint_str(v);
+local ptx_f(v: int) -> Utf8String = "%fd" ++ gr.gpu_uint_str(v);
 
-local ptx_mem_op(base_v: int, imm: int) -> Utf8String = if imm == 0 {
-    "[" ++ ptx_r(base_v) ++ "]"
-} else if imm > 0 { "[" ++ ptx_r(base_v) ++ " + " ++ ptx_uint_str(imm) ++ "]" } else {
-    "[" ++ ptx_r(base_v) ++ "+-" ++ ptx_uint_str(-imm) ++ "]"
+local ptx_gq() -> Utf8String = match gr.ptx_addrspace_qual(GPU_SPACE[#global]) {
+    (q is Utf8String) -> q,
+    _ -> ".global",
 };
 
-/// Maps Low-ZIR integer comparison condition code [cc] to PTX `setp.<cmp>.<s64|u64>` suffix.
+local ptx_mem_op(bv: int, im: int) -> Utf8String = if im == 0 { "[" ++ ptx_r(bv) ++ "]" } else if im > 0 {
+    "[" ++ ptx_r(bv) ++ " + " ++ gr.gpu_uint_str(im) ++ "]"
+} else { "[" ++ ptx_r(bv) ++ "+-" ++ gr.gpu_uint_str(-im) ++ "]" };
+
 local ptx_int_cc(cc: int) -> Utf8String = if cc == CC[#e] { "eq.s64" } else if cc == CC[#ne] {
     "ne.s64"
 } else if cc == CC[#l] { "lt.s64" } else if cc == CC[#le] { "le.s64" } else if cc == CC[#g] {
@@ -47,7 +42,6 @@ local ptx_int_cc(cc: int) -> Utf8String = if cc == CC[#e] { "eq.s64" } else if c
     "le.u64"
 } else if cc == CC[#a] { "gt.u64" } else { "ge.u64" };
 
-/// Maps Low-ZIR NaN-safe floating-point comparison [cc] to PTX `setp.<cmp>.f64` suffix.
 local ptx_fp_cc(cc: int) -> Utf8String = if cc == CC[#e] { "eq.f64" } else if cc == CC[#ne] {
     "neu.f64"
 } else if cc == CC[#l] || cc == CC[#b] { "lt.f64" } else if cc == CC[#le] || cc == CC[#be] {
@@ -56,102 +50,71 @@ local ptx_fp_cc(cc: int) -> Utf8String = if cc == CC[#e] { "eq.f64" } else if cc
     "ge.f64"
 } else if cc == CC[#p] { "nan.f64" } else { "num.f64" };
 
-/// Emits PTX 8.0 module header, entry signature, register declarations, and `tid`/`n` bounds prologue.
 local ptx_emit_prologue(fn: IrFunc, plan: ZirGpuPlan, entry_name: Utf8String) -> Utf8String {
-    n_vregs = ptx_uint_str(fn.ops.len);
-    fp_decl = if plan.has_f64 then "  .reg .f64 %fd<" ++ n_vregs ++ ">;\n  .reg .f64 %fd_t0;\n" else "";
-    phi_decl = if plan.max_phi_arity > 0 {
-        mp = ptx_uint_str(plan.max_phi_arity);
+    nv = gr.gpu_uint_str(fn.ops.len);
+    fp_d = if plan.has_f64 then "  .reg .f64 %fd<" ++ nv ++ ">;\n  .reg .f64 %fd_t0;\n" else "";
+    phi_d = if plan.max_phi_arity > 0 {
+        mp = gr.gpu_uint_str(plan.max_phi_arity);
         "  .reg .b64 %rp<"
             ++ mp
             ++ ">;\n"
             ++ (if plan.has_f64 then "  .reg .f64 %fp<" ++ mp ++ ">;\n" else "")
     } else { "" };
-    ".version 8.0\n.target sm_80\n.address_size 64\n\n"
-        ++ ".visible .entry "
-        ++ entry_name
-        ++ "(.param .u64 p_in, .param .u64 p_out, .param .u32 p_n) {\n"
-        ++ "  .reg .b32 %r_n, %r_tid, %r_ctaid, %r_ntid, %r_gid, %r_sh, %r_pc;\n"
-        ++ "  .reg .b64 %rd_in, %rd_out, %rd_gid, %rd_n, %rd_off, %rd_addr, %rd_t0, %rd_t1;\n"
-        ++ "  .reg .b64 %rd<"
-        ++ n_vregs
-        ++ ">;\n"
-        ++ fp_decl
-        ++ phi_decl
-        ++ "  .reg .pred %p_oob, %p_c, %p_c2;\n"
-        ++ "  ld.param.u64 %rd_in, [p_in];\n"
-        ++ "  ld.param.u64 %rd_out, [p_out];\n"
-        ++ "  ld.param.u32 %r_n, [p_n];\n"
-        ++ "  mov.u32 %r_tid, %tid.x;\n"
-        ++ "  mov.u32 %r_ctaid, %ctaid.x;\n"
-        ++ "  mov.u32 %r_ntid, %ntid.x;\n"
-        ++ "  mad.lo.s32 %r_gid, %r_ctaid, %r_ntid, %r_tid;\n"
-        ++ "  setp.ge.u32 %p_oob, %r_gid, %r_n;\n"
-        ++ "  @%p_oob bra BB_EXIT;\n"
-        ++ "  cvt.u64.u32 %rd_gid, %r_gid;\n"
-        ++ "  cvt.u64.u32 %rd_n, %r_n;\n"
-        ++ "  shl.b64 %rd_off, %rd_gid, 3;\n"
+    h0 = ".version 8.0\n.target sm_80\n.address_size 64\n\n.visible .entry " ++ entry_name;
+    h1 = "(.param .u64 p_in, .param .u64 p_out, .param .u32 p_n) {\n";
+    h2 = "  .reg .b32 %r_n, %r_tid, %r_ctaid, %r_ntid, %r_gid, %r_sh, %r_pc;\n";
+    h3 = "  .reg .b64 %rd_in, %rd_out, %rd_gid, %rd_n, %rd_off, %rd_addr, %rd_t0, %rd_t1;\n";
+    h4 = "  .reg .b64 %rd<" ++ nv ++ ">;\n" ++ fp_d ++ phi_d ++ "  .reg .pred %p_oob, %p_c, %p_c2;\n";
+    h5 = "  ld.param.u64 %rd_in, [p_in];\n  ld.param.u64 %rd_out, [p_out];\n  ld.param.u32 %r_n, [p_n];\n";
+    h6 = "  mov.u32 %r_tid, %tid.x;\n  mov.u32 %r_ctaid, %ctaid.x;\n  mov.u32 %r_ntid, %ntid.x;\n";
+    h7 = "  mad.lo.s32 %r_gid, %r_ctaid, %r_ntid, %r_tid;\n  setp.ge.u32 %p_oob, %r_gid, %r_n;\n";
+    h8 = "  @%p_oob bra BB_EXIT;\n  cvt.u64.u32 %rd_gid, %r_gid;\n  cvt.u64.u32 %rd_n, %r_n;\n";
+    h0 ++ h1 ++ h2 ++ h3 ++ h4 ++ h5 ++ h6 ++ h7 ++ h8 ++ "  shl.b64 %rd_off, %rd_gid, 3;\n"
 }
 
-/// Emits PTX code for one `IR_PARAM` instruction in Mode A (auto-load) or Mode B (explicit buffer ptr).
 local ptx_emit_param(fn: IrFunc, plan: ZirGpuPlan, i: int) -> Utf8String {
     pk = gi(plan.param_kind, i, -1);
     if plan.is_ptr_mode {
-        src = if pk == 0 { "%rd_in" } else if pk == 1 { "%rd_out" } else if pk == 2 { "%rd_gid" } else {
-            "%rd_n"
-        };
+        src = if pk == 0 then "%rd_in" else if pk == 1 then "%rd_out" else if pk
+            == 2 then "%rd_gid" else "%rd_n";
         "  mov.b64 " ++ ptx_r(i) ++ ", " ++ src ++ ";\n"
     } else if pk == 0 {
+        q = ptx_gq();
         if gi(fn.types, i, TY[#i64]) == TY[#f64] {
-            "  add.s64 %rd_addr, %rd_in, %rd_off;\n  ld.global.f64 " ++ ptx_f(i) ++ ", [%rd_addr];\n"
-        } else { "  add.s64 %rd_addr, %rd_in, %rd_off;\n  ld.global.s64 " ++ ptx_r(i) ++ ", [%rd_addr];\n" }
+            "  add.s64 %rd_addr, %rd_in, %rd_off;\n  ld" ++ q ++ ".f64 " ++ ptx_f(i) ++ ", [%rd_addr];\n"
+        } else {
+            "  add.s64 %rd_addr, %rd_in, %rd_off;\n  ld" ++ q ++ ".s64 " ++ ptx_r(i) ++ ", [%rd_addr];\n"
+        }
     } else { "  mov.b64 " ++ ptx_r(i) ++ ", " ++ (if pk == 2 then "%rd_gid" else "%rd_n") ++ ";\n" }
 }
 
-/// Emits branchless UB-free PTX signed `div`/`rem` (`x/0 -> 0`, `INT64_MIN/-1 -> INT64_MIN` or `0`).
 local ptx_emit_safe_divmod(d: Utf8String, s0: Utf8String, s1: Utf8String, is_div: bool) -> Utf8String {
-    pre = "  setp.eq.s64 %p_c, "
-        ++ s1
-        ++ ", 0;\n  setp.eq.s64 %p_c2, "
-        ++ s0
-        ++ ", 0x8000000000000000;\n  setp.eq.and.s64 %p_c2, "
-        ++ s1
-        ++ ", -1, %p_c2;\n  or.pred %p_c2, %p_c, %p_c2;\n  selp.s64 %rd_t0, 1, "
-        ++ s1
-        ++ ", %p_c2;\n";
+    p0 = "  setp.eq.s64 %p_c, " ++ s1 ++ ", 0;\n  setp.eq.s64 %p_c2, " ++ s0 ++ ", 0x8000000000000000;\n";
+    p1 = "  setp.eq.and.s64 %p_c2, " ++ s1 ++ ", -1, %p_c2;\n  or.pred %p_c2, %p_c, %p_c2;\n";
+    pre = p0 ++ p1 ++ "  selp.s64 %rd_t0, 1, " ++ s1 ++ ", %p_c2;\n";
     if is_div {
         pre ++ "  div.s64 %rd_t1, " ++ s0 ++ ", %rd_t0;\n  selp.s64 " ++ d ++ ", 0, %rd_t1, %p_c;\n"
     } else { pre ++ "  rem.s64 " ++ d ++ ", " ++ s0 ++ ", %rd_t0;\n" }
 }
 
-/// Emits branchless UB-free saturating PTX `f2i` (`NaN -> 0`, `<-2^63 -> INT64_MIN`, `>=2^63 -> INT64_MAX`).
-local ptx_emit_safe_f2i(d: Utf8String, f0: Utf8String) -> Utf8String = "  setp.lt.f64 %p_c, "
-    ++ f0
-    ++ ", 0dc3e0000000000000;\n  setp.ge.f64 %p_c2, "
-    ++ f0
-    ++ ", 0d43e0000000000000;\n  or.pred %p_c, %p_c, %p_c2;\n  setp.nan.f64 %p_c2, "
-    ++ f0
-    ++ ", "
-    ++ f0
-    ++ ";\n  or.pred %p_c, %p_c, %p_c2;\n  selp.f64 %fd_t0, 0d0000000000000000, "
-    ++ f0
-    ++ ", %p_c;\n  cvt.rzi.s64.f64 "
-    ++ d
-    ++ ", %fd_t0;\n  setp.lt.f64 %p_c, "
-    ++ f0
-    ++ ", 0dc3e0000000000000;\n  selp.s64 "
-    ++ d
-    ++ ", 0x8000000000000000, "
-    ++ d
-    ++ ", %p_c;\n  setp.ge.f64 %p_c, "
-    ++ f0
-    ++ ", 0d43e0000000000000;\n  selp.s64 "
-    ++ d
-    ++ ", 0x7fffffffffffffff, "
-    ++ d
-    ++ ", %p_c;\n";
+local ptx_emit_safe_f2i(d: Utf8String, f0: Utf8String) -> Utf8String {
+    s0 = "  setp.lt.f64 %p_c, " ++ f0 ++ ", 0dc3e0000000000000;\n";
+    s1 = "  setp.ge.f64 %p_c2, " ++ f0 ++ ", 0d43e0000000000000;\n  or.pred %p_c, %p_c, %p_c2;\n";
+    s2 = "  setp.nan.f64 %p_c2, " ++ f0 ++ ", " ++ f0 ++ ";\n  or.pred %p_c, %p_c, %p_c2;\n";
+    s3 = "  selp.f64 %fd_t0, 0d0000000000000000, "
+        ++ f0
+        ++ ", %p_c;\n  cvt.rzi.s64.f64 "
+        ++ d
+        ++ ", %fd_t0;\n";
+    s4 = "  setp.lt.f64 %p_c, "
+        ++ f0
+        ++ ", 0dc3e0000000000000;\n  selp.s64 "
+        ++ d
+        ++ ", 0x8000000000000000, ";
+    s5 = d ++ ", %p_c;\n  setp.ge.f64 %p_c, " ++ f0 ++ ", 0d43e0000000000000;\n";
+    s0 ++ s1 ++ s2 ++ s3 ++ s4 ++ s5 ++ "  selp.s64 " ++ d ++ ", 0x7fffffffffffffff, " ++ d ++ ", %p_c;\n"
+}
 
-/// Emits PTX integer ALU, shifts, comparisons, `select`, and `popcnt` instructions.
 local ptx_emit_int_op(i: int, op: int, u0: int, u1: int, u2: int) -> Utf8String {
     (d, s0, s1) = (ptx_r(i), ptx_r(u0), ptx_r(u1));
     if op == IR[#add] { "  add.s64 " ++ d ++ ", " ++ s0 ++ ", " ++ s1 ++ ";\n" } else if op == IR[#sub] {
@@ -197,38 +160,29 @@ local ptx_emit_int_op(i: int, op: int, u0: int, u1: int, u2: int) -> Utf8String 
     } else { "  popc.b64 %r_pc, " ++ s0 ++ ";\n  cvt.u64.u32 " ++ d ++ ", %r_pc;\n" }
 }
 
-/// Emits PTX scalar `f64` ALU, `fsqrt`, `fma.rn.f64`, `fcmp`, conversions, and bitcasts.
-local ptx_emit_fp_op(i: int, op: int, u0: int, u1: int, u2: int) -> Utf8String {
+local ptx_emit_fp_op(is_cs: bool, i: int, op: int, u0: int, u1: int, u2: int) -> Utf8String {
     (fd, f0, f1) = (ptx_f(i), ptx_f(u0), ptx_f(u1));
     if op == IR[#fadd] { "  add.rn.f64 " ++ fd ++ ", " ++ f0 ++ ", " ++ f1 ++ ";\n" } else if op
         == IR[#fsub] { "  sub.rn.f64 " ++ fd ++ ", " ++ f0 ++ ", " ++ f1 ++ ";\n" } else if op == IR[#fmul] {
         "  mul.rn.f64 " ++ fd ++ ", " ++ f0 ++ ", " ++ f1 ++ ";\n"
     } else if op == IR[#fdiv] { "  div.rn.f64 " ++ fd ++ ", " ++ f0 ++ ", " ++ f1 ++ ";\n" } else if op
         == IR[#fsqrt] { "  sqrt.rn.f64 " ++ fd ++ ", " ++ f0 ++ ";\n" } else if op == IR[#fma] {
-        "  fma.rn.f64 " ++ fd ++ ", " ++ f0 ++ ", " ++ f1 ++ ", " ++ ptx_f(u2) ++ ";\n"
+        gr.ptx_emit_fma_regs(true, gr.ptx_sm80_caps(true), is_cs, [fd, f0, f1, ptx_f(u2), "%fd_t0"])
     } else if op == IR[#fcmp] {
-        "  setp."
-            ++ ptx_fp_cc(u2)
-            ++ " %p_c, "
-            ++ f0
-            ++ ", "
-            ++ f1
-            ++ ";\n  selp.s64 "
-            ++ ptx_r(i)
-            ++ ", 1, 0, %p_c;\n"
+        p = "  setp." ++ ptx_fp_cc(u2) ++ " %p_c, " ++ f0 ++ ", " ++ f1 ++ ";\n";
+        p ++ "  selp.s64 " ++ ptx_r(i) ++ ", 1, 0, %p_c;\n"
     } else if op == IR[#i2f] { "  cvt.rn.f64.s64 " ++ fd ++ ", " ++ ptx_r(u0) ++ ";\n" } else if op
         == IR[#f2i] { ptx_emit_safe_f2i(ptx_r(i), f0) } else if op == IR[#f64_to_bits] {
         "  mov.b64 " ++ ptx_r(i) ++ ", " ++ f0 ++ ";\n"
     } else { "  mov.b64 " ++ fd ++ ", " ++ ptx_r(u0) ++ ";\n" }
 }
 
-/// Emits cycle-free 2-phase parallel phi copies for an `IR_JMP` edge slice `[start .. start + len)`.
 local ptx_emit_phi_copies(fn: IrFunc, start: int, len: int) -> Utf8String {
     p1 = loop k {
         initial .s = "";
         while k < len;
         (dv, sv) = (gi(fn.phi_dsts, start + k, 0), gi(fn.phi_srcs, start + k, 0));
-        ks = ptx_uint_str(k);
+        ks = gr.gpu_uint_str(k);
         ln = if gi(fn.types, dv, TY[#i64]) == TY[#f64] {
             "  mov.f64 %fp" ++ ks ++ ", " ++ ptx_f(sv) ++ ";\n"
         } else { "  mov.b64 %rp" ++ ks ++ ", " ++ ptx_r(sv) ++ ";\n" };
@@ -237,8 +191,7 @@ local ptx_emit_phi_copies(fn: IrFunc, start: int, len: int) -> Utf8String {
     loop k {
         initial .s = p1;
         while k < len;
-        dv = gi(fn.phi_dsts, start + k, 0);
-        ks = ptx_uint_str(k);
+        (dv, ks) = (gi(fn.phi_dsts, start + k, 0), gr.gpu_uint_str(k));
         ln = if gi(fn.types, dv, TY[#i64]) == TY[#f64] {
             "  mov.f64 " ++ ptx_f(dv) ++ ", %fp" ++ ks ++ ";\n"
         } else { "  mov.b64 " ++ ptx_r(dv) ++ ", %rp" ++ ks ++ ";\n" };
@@ -246,47 +199,35 @@ local ptx_emit_phi_copies(fn: IrFunc, start: int, len: int) -> Utf8String {
     }.s
 }
 
-/// Emits PTX global address materialization `(pre, addr_operand)` safe across full 64-bit offsets.
 local ptx_addr_parts(u0: int, im: int) -> (Utf8String, Utf8String) = if im >= -PTX_K[#imm32_max]
     && im <= PTX_K[#imm32_max] { ("", ptx_mem_op(u0, im)) } else {
     ("  add.s64 %rd_addr, " ++ ptx_r(u0) ++ ", 0x" ++ ptx_hex64(im) ++ ";\n", "[%rd_addr]")
 };
 
-/// Emits PTX global load/store (scalar or coalesced 16B-aligned `v2.f64`).
 local ptx_emit_mem(fn: IrFunc, plan: ZirGpuPlan, op: int, i: int, u0: int, u1: int, im: int) -> Utf8String {
-    pw = gi(plan.vec.pair_with, i, -1);
+    (pw, q) = (gi(plan.vec.pair_with, i, -1), ptx_gq());
     if pw == -2 || pw == -3 { "" } else if op == IR[#load_f64] && pw >= 0 {
         (pre, addr) = ptx_addr_parts(u0, im);
-        pre ++ "  ld.global.v2.f64 {" ++ ptx_f(i) ++ ", " ++ ptx_f(pw) ++ "}, " ++ addr ++ ";\n"
+        pre ++ "  ld" ++ q ++ ".v2.f64 {" ++ ptx_f(i) ++ ", " ++ ptx_f(pw) ++ "}, " ++ addr ++ ";\n"
     } else if op == IR[#store_f64] && pw >= 0 {
         (pre, addr) = ptx_addr_parts(gi(fn.a0, pw, 0), gi(fn.imm, pw, 0));
-        pre
-            ++ "  st.global.v2.f64 "
-            ++ addr
-            ++ ", {"
-            ++ ptx_f(gi(fn.a1, pw, 0))
-            ++ ", "
-            ++ ptx_f(u1)
-            ++ "};\n"
+        v0 = ptx_f(gi(fn.a1, pw, 0));
+        pre ++ "  st" ++ q ++ ".v2.f64 " ++ addr ++ ", {" ++ v0 ++ ", " ++ ptx_f(u1) ++ "};\n"
     } else {
         (pre, addr) = ptx_addr_parts(u0, im);
-        if op == IR[#load_i64] { pre ++ "  ld.global.s64 " ++ ptx_r(i) ++ ", " ++ addr ++ ";\n" } else if op
-            == IR[#store_i64] { pre ++ "  st.global.s64 " ++ addr ++ ", " ++ ptx_r(u1) ++ ";\n" } else if op
-            == IR[#load_f64] { pre ++ "  ld.global.f64 " ++ ptx_f(i) ++ ", " ++ addr ++ ";\n" } else {
-            pre ++ "  st.global.f64 " ++ addr ++ ", " ++ ptx_f(u1) ++ ";\n"
-        }
+        if op == IR[#load_i64] {
+            pre ++ "  ld" ++ q ++ ".s64 " ++ ptx_r(i) ++ ", " ++ addr ++ ";\n"
+        } else if op == IR[#store_i64] {
+            pre ++ "  st" ++ q ++ ".s64 " ++ addr ++ ", " ++ ptx_r(u1) ++ ";\n"
+        } else if op == IR[#load_f64] {
+            pre ++ "  ld" ++ q ++ ".f64 " ++ ptx_f(i) ++ ", " ++ addr ++ ";\n"
+        } else { pre ++ "  st" ++ q ++ ".f64 " ++ addr ++ ", " ++ ptx_f(u1) ++ ";\n" }
     }
 }
 
-/// Emits PTX code for one Low-ZIR instruction [i].
 local ptx_emit_inst(fn: IrFunc, plan: ZirGpuPlan, i: int) -> Utf8String {
-    (op, u0, u1, u2, im) = (
-        gi(fn.ops, i, -1),
-        gi(fn.a0, i, 0),
-        gi(fn.a1, i, 0),
-        gi(fn.a2, i, 0),
-        gi(fn.imm, i, 0),
-    );
+    (op, u0, u1) = (gi(fn.ops, i, -1), gi(fn.a0, i, 0), gi(fn.a1, i, 0));
+    (u2, im) = (gi(fn.a2, i, 0), gi(fn.imm, i, 0));
     if op == IR[#const_i64] { "  mov.b64 " ++ ptx_r(i) ++ ", 0x" ++ ptx_hex64(im) ++ ";\n" } else if op
         == IR[#const_f64] { "  mov.f64 " ++ ptx_f(i) ++ ", 0d" ++ ptx_hex64(im) ++ ";\n" } else if op
         == IR[#param] { ptx_emit_param(fn, plan, i) } else if op == IR[#block_param] { "" } else if op
@@ -294,54 +235,52 @@ local ptx_emit_inst(fn: IrFunc, plan: ZirGpuPlan, i: int) -> Utf8String {
         && op <= IR[#select]
         || op == IR[#popcnt] { ptx_emit_int_op(i, op, u0, u1, u2) } else if op >= IR[#fadd] && op <= IR[#fma]
         || op == IR[#f64_to_bits]
-        || op == IR[#f64_from_bits] { ptx_emit_fp_op(i, op, u0, u1, u2) } else if op == IR[#load_i64]
+        || op == IR[#f64_from_bits] { ptx_emit_fp_op(fn.cryptosafe, i, op, u0, u1, u2) } else if op
+        == IR[#load_i64]
         || op == IR[#store_i64]
         || op == IR[#load_f64]
         || op == IR[#store_f64] { ptx_emit_mem(fn, plan, op, i, u0, u1, im) } else if op == IR[#jmp] {
-        ptx_emit_phi_copies(fn, u1, u2) ++ "  bra BB_" ++ ptx_uint_str(u0) ++ ";\n"
+        ptx_emit_phi_copies(fn, u1, u2) ++ "  bra BB_" ++ gr.gpu_uint_str(u0) ++ ";\n"
     } else if op == IR[#br_if] {
-        "  setp.ne.s64 %p_c, "
-            ++ ptx_r(u0)
-            ++ ", 0;\n  @%p_c bra BB_"
-            ++ ptx_uint_str(u1)
-            ++ ";\n  bra BB_"
-            ++ ptx_uint_str(u2)
-            ++ ";\n"
+        t = "  setp.ne.s64 %p_c, " ++ ptx_r(u0) ++ ", 0;\n  @%p_c bra BB_" ++ gr.gpu_uint_str(u1) ++ ";\n";
+        t ++ "  bra BB_" ++ gr.gpu_uint_str(u2) ++ ";\n"
     } else {
+        q = ptx_gq();
         st = if plan.is_ptr_mode { "" } else if plan.out_ty == TY[#f64] {
-            "  add.s64 %rd_addr, %rd_out, %rd_off;\n  st.global.f64 [%rd_addr], " ++ ptx_f(u0) ++ ";\n"
+            "  add.s64 %rd_addr, %rd_out, %rd_off;\n  st" ++ q ++ ".f64 [%rd_addr], " ++ ptx_f(u0) ++ ";\n"
         } else {
-            "  add.s64 %rd_addr, %rd_out, %rd_off;\n  st.global.s64 [%rd_addr], " ++ ptx_r(u0) ++ ";\n"
+            "  add.s64 %rd_addr, %rd_out, %rd_off;\n  st" ++ q ++ ".s64 [%rd_addr], " ++ ptx_r(u0) ++ ";\n"
         };
         st ++ "  bra BB_EXIT;\n"
     }
 }
 
 /// Lowers Low-ZIR [fn] into post-emit-verified CUDA PTX 8.0 (`sm_80`) text with `.visible .entry`
-/// [entry_name] (G11).
+/// [entry_name] (G11), delegating legalization to `opt.lowzir_select.gpu_ptx_spirv_rules`.
 zir_lower_to_ptx_named(fn: IrFunc, entry_name: Utf8String) -> Utf8String
     | ZirGpuError = match zir_gpu_analyze(fn) {
     (plan is ZirGpuPlan) -> {
-        body = loop b {
-            initial .s = ptx_emit_prologue(fn, plan, entry_name);
-            while b < fn.num_blocks;
-            (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
-            blk_s = loop k {
-                initial .bs_txt = "BB_" ++ ptx_uint_str(b) ++ ":\n";
-                while k < bl;
-                bs_txt' = bs_txt ++ ptx_emit_inst(fn, plan, bs + k);
-            }.bs_txt;
-            s' = s ++ blk_s;
-        }.s;
-        ptx = body ++ "BB_EXIT:\n  ret;\n}\n";
-        has_fma = loop i {
-            initial .f = false;
-            while i < fn.ops.len && !f;
-            f' = gi(fn.ops, i, -1) == IR[#fma];
-        }.f;
-        match gpu_verify_ptx_noncontract_f64(ptx, has_fma) {
-            (is GpuPtxFpAudit) -> ptx,
-            _ -> #postEmitVerifyFailed,
+        allow_fma = zir_has_fma(fn) && !fn.cryptosafe;
+        match zir_legalize_with_rules(fn, gr.ptx_sm80_caps(allow_fma)) {
+            (is gr.GpuLegalizeSummary) -> {
+                body = loop b {
+                    initial .s = ptx_emit_prologue(fn, plan, entry_name);
+                    while b < fn.num_blocks;
+                    (bs, bl) = (gi(fn.block_start, b, 0), gi(fn.block_len, b, 0));
+                    blk_s = loop k {
+                        initial .bs_txt = "BB_" ++ gr.gpu_uint_str(b) ++ ":\n";
+                        while k < bl;
+                        bs_txt' = bs_txt ++ ptx_emit_inst(fn, plan, bs + k);
+                    }.bs_txt;
+                    s' = s ++ blk_s;
+                }.s;
+                ptx = body ++ "BB_EXIT:\n  ret;\n}\n";
+                match gpu_verify_ptx_noncontract_f64(ptx, allow_fma) {
+                    (is GpuPtxFpAudit) -> ptx,
+                    _ -> #postEmitVerifyFailed,
+                }
+            },
+            err -> err,
         }
     },
     err -> err,

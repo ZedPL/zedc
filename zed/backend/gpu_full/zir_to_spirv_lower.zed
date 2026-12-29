@@ -1,48 +1,31 @@
 //! General pure-Zed Low-ZIR (`x64_full.ir.IrFunc`) -> binary Vulkan SPIR-V 1.6 compute kernel lowerer
-//! (`zed/backend/gpu_full/zir_to_spirv_lower.zed`, `PortCaps = []`).
-//!
-//! Lowers arbitrary scalar, loop, branch, and global-memory Low-ZIR compute kernels directly into 32-bit
-//! SPIR-V 1.6 binary words (`OpCapability Shader`/`Int64`/`Float64`, `OpMemoryModel Logical GLSL450`,
-//! `OpEntryPoint GLCompute %main "main"`, `LocalSize 64 1 1`, StorageBuffer SSBOs at Set 0 Binding 0/1,
-//! `GlobalInvocationId`, structured `OpLoopMerge`/`OpSelectionMerge`, `OpPhi`, `OpLoad`/`OpStore`).
+//! delegating legalization, reconvergent merge emission, and `GLSL.std.450`/strict math lowering to
+//! `opt.lowzir_select.gpu_ptx_spirv_rules` (`PortCaps = []`).
 
 PortCaps = [];
 
 import gpu_noncontract_f64_verify.{GpuSpvFpAudit, gpu_verify_spirv_noncontract_f64};
 import kernel_verify.{KvSpirvAudit, kv_verify_spirv_words_opts};
 import kernel_verify_pdom.{SPV_OP};
+import opt.lowzir_select.gpu_ptx_spirv_rules as gr;
+import opt.lowzir_select.gpu_ptx_spirv_rules.{GPU_MATH};
 import x64_full.bytes_util.{append_ints, fill_ints, gi, si};
 import x64_full.inst.{CC};
 import x64_full.ir.{IR, IrFunc, TY};
 import zir_spv_cfg_check.{spv_fp_cmp_op, spv_fp_nocontract_decs, spv_int_cmp_op};
 import zir_spv_cfg_verify.{spv_cfg_ok};
-import zir_spv_emit_meta.{
-    SPV_CONST,
-    SPV_GLSL,
-    SPV_REG,
-    SPV_SSBO,
-    SPV_TY,
-    SPV_VAR,
-    hi32,
-    lo32,
-    node_lbl,
-    op_w,
-    spv_emit_decls,
-    spv_emit_safe_divmod_w,
-    spv_emit_safe_f2i_w,
-    spv_emit_scalar_mem_w,
-    spv_emit_zir_mem_w,
-    spv_unify_returns,
-    w1,
-    w2,
-    w3,
-    w4,
-    w5,
-    w6,
+import zir_spv_emit_meta as sm;
+import zir_spv_emit_meta.{SPV_CONST, SPV_GLSL, SPV_REG, SPV_TY, SPV_VAR};
+import zir_to_gpu_helpers.{
+    ZirGpuError,
+    ZirGpuPlan,
+    ZirSpvCfg,
+    zir_build_spv_cfg,
+    zir_gpu_analyze,
+    zir_has_fma,
+    zir_legalize_with_rules,
 };
-import zir_to_gpu_helpers.{ZirGpuError, ZirGpuPlan, ZirSpvCfg, zir_build_spv_cfg, zir_gpu_analyze};
 
-/// Preallocated SPIR-V SSA IDs, constant pool words, and incoming `OpPhi` edge tables.
 local struct SpvIds {
     val_id: [int],
     disp_cid: [int],
@@ -56,13 +39,20 @@ local struct SpvIds {
     scratch_start: int,
 }
 
-/// Accumulating SPIR-V instruction word buffer and next-available SSA ID allocator.
 local struct SpvOut { w: [int], nxt: int, err: bool = false }
 
-/// Allocates the next fresh SPIR-V SSA ID from [o].
 local s_alloc(o: SpvOut) -> (SpvOut, int) = (o with { nxt = o.nxt + 1 }, o.nxt);
 
-/// Collects incoming `OpPhi` edges from real `IR_JMP` blocks and synthetic trampoline/continue nodes.
+local s_merge(o: SpvOut, is_l: bool, hdr: int, cont: int, m: int) -> SpvOut = match gr.spv_emit_merge_pair(
+    is_l,
+    hdr,
+    cont,
+    m,
+) {
+    (mw is [int]) -> o with { w = append_ints(o.w, mw) },
+    _ -> o with { err = true },
+};
+
 local spv_collect_edges(fn: IrFunc, cfg: ZirSpvCfg, vids: [int], bpc: [int], syn_b: [int]) -> (
     [int],
     [int],
@@ -108,7 +98,6 @@ local spv_collect_edges(fn: IrFunc, cfg: ZirSpvCfg, vids: [int], bpc: [int], syn
     (e2.ed, e2.es, e2.eo, e2.ev)
 }
 
-/// Pre-allocates block labels, instruction SSA IDs, global constants, and incoming `OpPhi` edge tables.
 local spv_prealloc(fn: IrFunc, plan: ZirGpuPlan, cfg: ZirSpvCfg) -> SpvIds {
     (n, nb, nsyn) = (fn.ops.len, cfg.nb, cfg.syn_next.len);
     base_v = SPV_REG[#lbase] + nb + nsyn;
@@ -118,7 +107,7 @@ local spv_prealloc(fn: IrFunc, plan: ZirGpuPlan, cfg: ZirSpvCfg) -> SpvIds {
         (op, pk) = (gi(fn.ops, i, -1), gi(plan.param_kind, i, -1));
         id = if op == IR[#param] {
             if plan.is_ptr_mode {
-                if pk <= 1 { SPV_CONST[#i0] } else if pk == 2 { SPV_REG[#g64] } else { SPV_REG[#n64] }
+                if pk <= 1 then SPV_CONST[#i0] else if pk == 2 then SPV_REG[#g64] else SPV_REG[#n64]
             } else if pk == 0 { base_v + i } else if pk == 2 { SPV_REG[#g64] } else { SPV_REG[#n64] }
         } else { base_v + i };
         vs' = si(vs, i, id);
@@ -152,10 +141,12 @@ local spv_prealloc(fn: IrFunc, plan: ZirGpuPlan, cfg: ZirSpvCfg) -> SpvIds {
         (op, im) = (gi(fn.ops, i, -1), gi(fn.imm, i, 0));
         if op == IR[#const_i64] || op == IR[#const_f64] {
             ty = if op == IR[#const_f64] then SPV_TY[#f64] else SPV_TY[#i64];
-            cw' = w5(cw, SPV_OP[#OpConstant], ty, gi(vids, i, 0), lo32(im), hi32(im));
+            cw' = sm.w5(cw, SPV_OP[#OpConstant], ty, gi(vids, i, 0), sm.lo32(im), sm.hi32(im));
         } else if (op == IR[#load_i64] || op == IR[#load_f64] || op == IR[#store_i64] || op == IR[#store_f64])
             && im != 0 {
-            cw' = w5(cw, SPV_OP[#OpConstant], SPV_TY[#i64], nid, lo32(im), hi32(im));
+            cw' = sm.w5(cw, SPV_OP[#OpConstant], SPV_TY[#i64], nid, sm.lo32(im), sm.hi32(im));
+            (dc', nid') = (si(dc, i, nid), nid + 1);
+        } else if op == IR[#fma] && fn.cryptosafe {
             (dc', nid') = (si(dc, i, nid), nid + 1);
         };
     };
@@ -174,68 +165,44 @@ local spv_prealloc(fn: IrFunc, plan: ZirGpuPlan, cfg: ZirSpvCfg) -> SpvIds {
     )
 }
 
-/// Emits binary comparison [sop] + `OpSelect` returning `i64` `1`/`0`, or marks [o.err] on unknown CC.
 local spv_cmp_sel(o: SpvOut, sop: int | #unsupportedGpuOp, rid: int, s0: int, s1: int) -> SpvOut = match sop {
     (op is int) -> {
         (o1, b) = s_alloc(o);
-        w1_ = w5(o1.w, op, SPV_TY[#bool], b, s0, s1);
-        o1 with { w = w6(w1_, SPV_OP[#OpSelect], SPV_TY[#i64], rid, b, SPV_CONST[#i1], SPV_CONST[#i0]) }
+        w0 = sm.w5(o1.w, op, SPV_TY[#bool], b, s0, s1);
+        o1 with { w = sm.w6(w0, SPV_OP[#OpSelect], SPV_TY[#i64], rid, b, SPV_CONST[#i1], SPV_CONST[#i0]) }
     },
     #unsupportedGpuOp -> o with { err = true },
 };
 
-/// Emits Vulkan-1.3-compliant SPIR-V `fcmp` (`OpIsNan`+`OpLogicalOr` for `#p`, ordered `OpFOrdEqual`+`And`
-/// for `#np`, or binary float compare), returning `i64` `1`/`0` via `OpSelect`.
 local spv_emit_fcmp(o: SpvOut, rid: int, s0: int, s1: int, cc: int) -> SpvOut {
-    (bt, i64, os) = (SPV_TY[#bool], SPV_TY[#i64], SPV_OP[#OpSelect]);
+    (bt, i64, os, c1, c0) = (SPV_TY[#bool], SPV_TY[#i64], SPV_OP[#OpSelect], SPV_CONST[#i1], SPV_CONST[#i0]);
     if cc == CC[#p] {
         (b, on) = (o.nxt, SPV_OP[#OpIsNan]);
-        w0 = w5(w4(w4(o.w, on, bt, b, s0), on, bt, b + 1, s1), SPV_OP[#OpLogicalOr], bt, b + 2, b, b + 1);
-        o with { w = w6(w0, os, i64, rid, b + 2, SPV_CONST[#i1], SPV_CONST[#i0]), nxt = b + 3 }
+        w0 = sm.w4(sm.w4(o.w, on, bt, b, s0), on, bt, b + 1, s1);
+        w1 = sm.w5(w0, SPV_OP[#OpLogicalOr], bt, b + 2, b, b + 1);
+        o with { w = sm.w6(w1, os, i64, rid, b + 2, c1, c0), nxt = b + 3 }
     } else if cc == CC[#np] {
         (b, oe) = (o.nxt, SPV_OP[#OpFOrdEqual]);
-        w0 = w5(
-            w5(w5(o.w, oe, bt, b, s0, s0), oe, bt, b + 1, s1, s1),
-            SPV_OP[#OpLogicalAnd],
-            bt,
-            b + 2,
-            b,
-            b + 1,
-        );
-        o with { w = w6(w0, os, i64, rid, b + 2, SPV_CONST[#i1], SPV_CONST[#i0]), nxt = b + 3 }
+        w0 = sm.w5(sm.w5(o.w, oe, bt, b, s0, s0), oe, bt, b + 1, s1, s1);
+        w1 = sm.w5(w0, SPV_OP[#OpLogicalAnd], bt, b + 2, b, b + 1);
+        o with { w = sm.w6(w1, os, i64, rid, b + 2, c1, c0), nxt = b + 3 }
     } else { spv_cmp_sel(o, spv_fp_cmp_op(cc), rid, s0, s1) }
 }
 
-/// Emits SPIR-V `OpAccessChain` + `OpLoad` or `OpStore` (with optional `OpBitcast` for mixed-type SSBO).
-local spv_emit_mem(
-    o: SpvOut,
-    buf_id: int,
-    buf_f: bool,
-    op_f: bool,
-    is_st: bool,
-    idx: int,
-    dv: int,
-) -> SpvOut {
-    (nw, nn) = spv_emit_scalar_mem_w(o.w, o.nxt, buf_id, buf_f, op_f, is_st, idx, dv);
-    o with { w = nw, nxt = nn }
-}
-
-/// Emits Vulkan-1.3-compliant 64-bit `popcnt` by splitting into two 32-bit `OpBitCount` ops.
 local spv_emit_popcnt64(o: SpvOut, rid: int, s0: int) -> SpvOut {
     (i64, u32, b, uc, bc) = (SPV_TY[#i64], SPV_TY[#u32], o.nxt, SPV_OP[#OpUConvert], SPV_OP[#OpBitCount]);
-    a0 = w4(o.w, uc, u32, b, s0);
-    a1 = w5(a0, SPV_OP[#OpShiftRightLogical], i64, b + 1, s0, SPV_CONST[#i32]);
-    a2 = w4(a1, uc, u32, b + 2, b + 1);
-    a3 = w4(w4(a2, bc, u32, b + 3, b), bc, u32, b + 4, b + 2);
-    a4 = w4(w5(a3, SPV_OP[#OpIAdd], u32, b + 5, b + 3, b + 4), uc, i64, rid, b + 5);
-    o with { w = a4, nxt = b + 6 }
+    a1 = sm.w5(sm.w4(o.w, uc, u32, b, s0), SPV_OP[#OpShiftRightLogical], i64, b + 1, s0, SPV_CONST[#i32]);
+    a3 = sm.w4(sm.w4(sm.w4(a1, uc, u32, b + 2, b + 1), bc, u32, b + 3, b), bc, u32, b + 4, b + 2);
+    o with {
+        w = sm.w4(sm.w5(a3, SPV_OP[#OpIAdd], u32, b + 5, b + 3, b + 4), uc, i64, rid, b + 5),
+        nxt = b + 6,
+    }
 }
 
-/// Emits SPIR-V integer ALU, shifts, comparisons, `select`, and `popcnt`.
 local spv_emit_int(o: SpvOut, rid: int, op: int, s0: int, s1: int, s2: int, cc: int) -> SpvOut {
     i64 = SPV_TY[#i64];
     if op == IR[#div] || op == IR[#mod] {
-        (nw, nn) = spv_emit_safe_divmod_w(o.w, o.nxt, op == IR[#mod], rid, s0, s1);
+        (nw, nn) = sm.spv_emit_safe_divmod_w(o.w, o.nxt, op == IR[#mod], rid, s0, s1);
         o with { w = nw, nxt = nn }
     } else if op == IR[#add]
         || op == IR[#sub]
@@ -243,53 +210,59 @@ local spv_emit_int(o: SpvOut, rid: int, op: int, s0: int, s1: int, s2: int, cc: 
         || op == IR[#and]
         || op == IR[#or]
         || op == IR[#xor] {
-        sop = if op == IR[#add] { SPV_OP[#OpIAdd] } else if op == IR[#sub] { SPV_OP[#OpISub] } else if op
-            == IR[#mul] { SPV_OP[#OpIMul] } else if op == IR[#and] { SPV_OP[#OpBitwiseAnd] } else if op
-            == IR[#or] { SPV_OP[#OpBitwiseOr] } else { SPV_OP[#OpBitwiseXor] };
-        o with { w = w5(o.w, sop, i64, rid, s0, s1) }
-    } else if op == IR[#neg] { o with { w = w4(o.w, SPV_OP[#OpSNegate], i64, rid, s0) } } else if op
+        sop = if op == IR[#add] then SPV_OP[#OpIAdd] else if op == IR[#sub] then SPV_OP[#OpISub] else if op
+            == IR[#mul] then SPV_OP[#OpIMul] else if op == IR[#and] then SPV_OP[#OpBitwiseAnd] else if op
+            == IR[#or] then SPV_OP[#OpBitwiseOr] else SPV_OP[#OpBitwiseXor];
+        o with { w = sm.w5(o.w, sop, i64, rid, s0, s1) }
+    } else if op == IR[#neg] { o with { w = sm.w4(o.w, SPV_OP[#OpSNegate], i64, rid, s0) } } else if op
         == IR[#shl]
         || op == IR[#sar]
         || op == IR[#shr] {
         (o1, m) = s_alloc(o);
         sop = if op == IR[#shl] then SPV_OP[#OpShiftLeftLogical] else if op
             == IR[#sar] then SPV_OP[#OpShiftRightArithmetic] else SPV_OP[#OpShiftRightLogical];
-        w_m = w5(o1.w, SPV_OP[#OpBitwiseAnd], i64, m, s1, SPV_CONST[#i63]);
-        o1 with { w = w5(w_m, sop, i64, rid, s0, m) }
+        w0 = sm.w5(o1.w, SPV_OP[#OpBitwiseAnd], i64, m, s1, SPV_CONST[#i63]);
+        o1 with { w = sm.w5(w0, sop, i64, rid, s0, m) }
     } else if op == IR[#cmp] { spv_cmp_sel(o, spv_int_cmp_op(cc), rid, s0, s1) } else if op == IR[#select] {
         (o1, b) = s_alloc(o);
-        w_c = w5(o1.w, SPV_OP[#OpINotEqual], SPV_TY[#bool], b, s0, SPV_CONST[#i0]);
-        o1 with { w = w6(w_c, SPV_OP[#OpSelect], i64, rid, b, s1, s2) }
+        w0 = sm.w5(o1.w, SPV_OP[#OpINotEqual], SPV_TY[#bool], b, s0, SPV_CONST[#i0]);
+        o1 with { w = sm.w6(w0, SPV_OP[#OpSelect], i64, rid, b, s1, s2) }
     } else { spv_emit_popcnt64(o, rid, s0) }
 }
 
-/// Emits SPIR-V scalar `f64` ALU, `GLSL.std.450` `Sqrt`/`Fma`, `fcmp`, conversions, and bitcasts.
-local spv_emit_fp(o: SpvOut, rid: int, op: int, s0: int, s1: int, s2: int, cc: int) -> SpvOut {
+local spv_emit_fp(
+    is_cs: bool,
+    o: SpvOut,
+    rid: int,
+    tmp: int,
+    op: int,
+    s0: int,
+    s1: int,
+    s2: int,
+    cc: int,
+) -> SpvOut {
     (f64, i64) = (SPV_TY[#f64], SPV_TY[#i64]);
     if op == IR[#fadd] || op == IR[#fsub] || op == IR[#fmul] || op == IR[#fdiv] {
         sop = if op == IR[#fadd] then SPV_OP[#OpFAdd] else if op == IR[#fsub] then SPV_OP[#OpFSub] else if op
             == IR[#fmul] then SPV_OP[#OpFMul] else SPV_OP[#OpFDiv];
-        o with { w = w5(o.w, sop, f64, rid, s0, s1) }
-    } else if op == IR[#fsqrt] {
-        o with { w = w6(o.w, SPV_OP[#OpExtInst], f64, rid, SPV_GLSL[#id], SPV_GLSL[#sqrt], s0) }
-    } else if op == IR[#fma] {
-        o with {
-            w = append_ints(
-                o.w,
-                [op_w(8, SPV_OP[#OpExtInst]), f64, rid, SPV_GLSL[#id], SPV_GLSL[#fma], s0, s1, s2],
-            ),
+        o with { w = sm.w5(o.w, sop, f64, rid, s0, s1) }
+    } else if op == IR[#fsqrt] || op == IR[#fma] {
+        mc = if op == IR[#fma] then GPU_MATH[#fma] else GPU_MATH[#sqrt];
+        m = gr.SpvMathIds(ty: f64, res: rid, tmp:, glsl: SPV_GLSL[#id], a: s0, b: s1, c: s2, one: 0);
+        match gr.spv_emit_math_words(mc, true, gr.spirv_vk13_caps(true, !is_cs), is_cs, m) {
+            (mw is [int]) -> o with { w = append_ints(o.w, mw) },
+            _ -> o with { err = true },
         }
     } else if op == IR[#fcmp] { spv_emit_fcmp(o, rid, s0, s1, cc) } else if op == IR[#i2f] {
-        o with { w = w4(o.w, SPV_OP[#OpConvertSToF], f64, rid, s0) }
+        o with { w = sm.w4(o.w, SPV_OP[#OpConvertSToF], f64, rid, s0) }
     } else if op == IR[#f2i] {
-        (nw, nn) = spv_emit_safe_f2i_w(o.w, o.nxt, rid, s0);
+        (nw, nn) = sm.spv_emit_safe_f2i_w(o.w, o.nxt, rid, s0);
         o with { w = nw, nxt = nn }
-    } else if op == IR[#f64_to_bits] { o with { w = w4(o.w, SPV_OP[#OpBitcast], i64, rid, s0) } } else {
-        o with { w = w4(o.w, SPV_OP[#OpBitcast], f64, rid, s0) }
+    } else if op == IR[#f64_to_bits] { o with { w = sm.w4(o.w, SPV_OP[#OpBitcast], i64, rid, s0) } } else {
+        o with { w = sm.w4(o.w, SPV_OP[#OpBitcast], f64, rid, s0) }
     }
 }
 
-/// Emits SPIR-V `OpPhi` instructions for node [node_id] owning [pblk]'s `IR_BLOCK_PARAM`s.
 local spv_emit_phis(o: SpvOut, fn: IrFunc, ids: SpvIds, node_id: int, pblk: int, dst_base: int) -> SpvOut {
     cnt = if pblk >= 0 then gi(ids.bp_cnt, pblk, 0) else 0;
     if cnt <= 0 { o } else {
@@ -304,89 +277,76 @@ local spv_emit_phis(o: SpvOut, fn: IrFunc, ids: SpvIds, node_id: int, pblk: int,
                 while e < ids.edge_dst.len;
                 if gi(ids.edge_dst, e, -1) == node_id {
                     v = gi(ids.edge_vals, gi(ids.edge_off, e, 0) + j, 0);
-                    ps' = ps.push(v).push(node_lbl(gi(ids.edge_src, e, 0)));
+                    ps' = ps.push(v).push(sm.node_lbl(gi(ids.edge_src, e, 0)));
                 };
             }.ps;
             if pairs.len > 0 {
-                ph = cur.w.push(op_w(3 + pairs.len, SPV_OP[#OpPhi])).push(ty).push(did);
+                ph = cur.w.push(gr.spv_pack_word(3 + pairs.len, SPV_OP[#OpPhi])).push(ty).push(did);
                 cur' = cur with { w = append_ints(ph, pairs) };
             };
         }.cur
     }
 }
 
-/// Emits one non-terminator Low-ZIR instruction [i] inside a real basic block.
 local spv_emit_inst(o: SpvOut, fn: IrFunc, plan: ZirGpuPlan, ids: SpvIds, i: int) -> SpvOut {
     (op, u0, u1, u2) = (gi(fn.ops, i, -1), gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0));
     rid = gi(ids.val_id, i, 0);
     (s0, s1, s2) = (gi(ids.val_id, u0, 0), gi(ids.val_id, u1, 0), gi(ids.val_id, u2, 0));
     if op == IR[#const_i64] || op == IR[#const_f64] || op == IR[#block_param] { o } else if op == IR[#param] {
         if !plan.is_ptr_mode && gi(plan.param_kind, i, -1) == 0 {
-            is_f = gi(fn.types, i, TY[#i64]) == TY[#f64];
-            spv_emit_mem(o, 0, plan.in_ty == TY[#f64], is_f, false, SPV_VAR[#g32], rid)
+            in_f = plan.in_ty == TY[#f64];
+            vf = gi(fn.types, i, TY[#i64]) == TY[#f64];
+            (nw, nn) = sm.spv_emit_scalar_mem_w(o.w, o.nxt, 0, in_f, vf, false, SPV_VAR[#g32], rid);
+            o with { w = nw, nxt = nn }
         } else { o }
     } else if op >= IR[#add] && op <= IR[#select] || op == IR[#popcnt] {
         spv_emit_int(o, rid, op, s0, s1, s2, u2)
     } else if op >= IR[#fadd] && op <= IR[#fma] || op == IR[#f64_to_bits] || op == IR[#f64_from_bits] {
-        spv_emit_fp(o, rid, op, s0, s1, s2, u2)
+        spv_emit_fp(fn.cryptosafe, o, rid, gi(ids.disp_cid, i, 0), op, s0, s1, s2, u2)
     } else {
-        (nw, nn) = spv_emit_zir_mem_w(o.w, o.nxt, fn, plan, ids.val_id, ids.disp_cid, i);
+        (nw, nn) = sm.spv_emit_zir_mem_w(o.w, o.nxt, fn, plan, ids.val_id, ids.disp_cid, i);
         o with { w = nw, nxt = nn }
     }
 }
 
-/// Emits terminator (`OpLoopMerge`/`OpSelectionMerge`, `OpBranch*`, or Mode-A store + `OpReturn`) for [b].
 local spv_emit_term(o: SpvOut, fn: IrFunc, plan: ZirGpuPlan, cfg: ZirSpvCfg, ids: SpvIds, b: int) -> SpvOut {
     ti = gi(fn.block_start, b, 0) + gi(fn.block_len, b, 1) - 1;
     (op, u0) = (gi(fn.ops, ti, -1), gi(fn.a0, ti, 0));
     (oc, bid) = if op == IR[#br_if] {
         (oa, b_id) = s_alloc(o);
-        (
-            oa with {
-                w = w5(
-                    oa.w,
-                    SPV_OP[#OpINotEqual],
-                    SPV_TY[#bool],
-                    b_id,
-                    gi(ids.val_id, u0, 0),
-                    SPV_CONST[#i0],
-                ),
-            },
-            b_id,
-        )
+        w0 = sm.w5(oa.w, SPV_OP[#OpINotEqual], SPV_TY[#bool], b_id, gi(ids.val_id, u0, 0), SPV_CONST[#i0]);
+        (oa with { w = w0 }, b_id)
     } else { (o, 0) };
-    sm = gi(cfg.sel_merge, b, -1);
+    sm_b = gi(cfg.sel_merge, b, -1);
     o0 = if gi(cfg.is_loop_hdr, b, 0) != 0 {
-        lm = node_lbl(gi(cfg.loop_merge, b, 0));
-        lc = node_lbl(gi(cfg.loop_cont, b, 0));
-        ol = oc with { w = w4(oc.w, SPV_OP[#OpLoopMerge], lm, lc, 0) };
-        if op == IR[#br_if] && sm >= 0 {
+        (lc, lm) = (sm.node_lbl(gi(cfg.loop_cont, b, 0)), sm.node_lbl(gi(cfg.loop_merge, b, 0)));
+        ol = s_merge(oc, true, sm.node_lbl(b), lc, lm);
+        if op == IR[#br_if] && sm_b >= 0 {
             (os, hl) = s_alloc(ol);
-            w_hl = w2(w2(os.w, SPV_OP[#OpBranch], hl), SPV_OP[#OpLabel], hl);
-            os with { w = w3(w_hl, SPV_OP[#OpSelectionMerge], node_lbl(sm), 0) }
+            w0 = sm.w2(sm.w2(os.w, SPV_OP[#OpBranch], hl), SPV_OP[#OpLabel], hl);
+            s_merge(os with { w = w0 }, false, hl, -1, sm.node_lbl(sm_b))
         } else { ol }
     } else if op == IR[#br_if] {
-        if sm < 0 then oc with { err = true } else oc with {
-            w = w3(oc.w, SPV_OP[#OpSelectionMerge], node_lbl(sm), 0),
-        }
+        if sm_b < 0 then oc with { err = true } else s_merge(oc, false, sm.node_lbl(b), -1, sm.node_lbl(sm_b))
     } else { oc };
     if op == IR[#jmp] {
-        o0 with { w = w2(o0.w, SPV_OP[#OpBranch], node_lbl(gi(cfg.jmp_tgt, b, 0))) }
+        o0 with { w = sm.w2(o0.w, SPV_OP[#OpBranch], sm.node_lbl(gi(cfg.jmp_tgt, b, 0))) }
     } else if op == IR[#br_if] {
-        (bt, bf) = (node_lbl(gi(cfg.br_t, b, 0)), node_lbl(gi(cfg.br_f, b, 0)));
-        o0 with { w = w4(o0.w, SPV_OP[#OpBranchConditional], bid, bt, bf) }
+        (bt, bf) = (sm.node_lbl(gi(cfg.br_t, b, 0)), sm.node_lbl(gi(cfg.br_f, b, 0)));
+        o0 with { w = sm.w4(o0.w, SPV_OP[#OpBranchConditional], bid, bt, bf) }
     } else {
         o1 = if plan.is_ptr_mode { o0 } else {
             out_f = plan.out_ty == TY[#f64];
-            spv_emit_mem(o0, 1, out_f, out_f, true, SPV_VAR[#g32], gi(ids.val_id, u0, 0))
+            v0 = gi(ids.val_id, u0, 0);
+            (nw, nn) = sm.spv_emit_scalar_mem_w(o0.w, o0.nxt, 1, out_f, out_f, true, SPV_VAR[#g32], v0);
+            o0 with { w = nw, nxt = nn }
         };
-        o1 with { w = w1(o1.w, SPV_OP[#OpReturn]) }
+        o1 with { w = sm.w1(o1.w, SPV_OP[#OpReturn]) }
     }
 }
 
-/// Emits one real or synthetic block node [u] in dominance-respecting `emit_order`.
 local spv_emit_node(o: SpvOut, fn: IrFunc, plan: ZirGpuPlan, cfg: ZirSpvCfg, ids: SpvIds, u: int) -> SpvOut {
-    o0 = o with { w = w2(o.w, SPV_OP[#OpLabel], node_lbl(u)) };
+    o0 = o with { w = sm.w2(o.w, SPV_OP[#OpLabel], sm.node_lbl(u)) };
     if u < cfg.nb {
         o1 = spv_emit_phis(o0, fn, ids, u, u, -1);
         (bs, bl) = (gi(fn.block_start, u, 0), gi(fn.block_len, u, 0));
@@ -399,80 +359,82 @@ local spv_emit_node(o: SpvOut, fn: IrFunc, plan: ZirGpuPlan, cfg: ZirSpvCfg, ids
     } else {
         k = u - cfg.nb;
         nxt = gi(cfg.syn_next, k, -1);
-        if nxt < 0 { o0 with { w = w1(o0.w, SPV_OP[#OpUnreachable]) } } else {
+        if nxt < 0 { o0 with { w = sm.w1(o0.w, SPV_OP[#OpUnreachable]) } } else {
             o1 = spv_emit_phis(o0, fn, ids, u, gi(cfg.syn_phi_blk, k, -1), gi(ids.syn_phi_base, k, -1));
-            o1 with { w = w2(o1.w, SPV_OP[#OpBranch], node_lbl(nxt)) }
+            o1 with { w = sm.w2(o1.w, SPV_OP[#OpBranch], sm.node_lbl(nxt)) }
         }
     }
 }
 
-/// Emits verified SPIR-V 1.6 binary words for already-analyzed Low-ZIR [fn] and [plan].
+local spv_cs_fma_decs(fn: IrFunc, ids: SpvIds) -> [int] = if !fn.cryptosafe { [] } else {
+    d0 = gr.spv_pack_word(3, SPV_OP[#OpDecorate]);
+    loop i {
+        initial .dw: [int] = [];
+        while i < fn.ops.len;
+        dw' = if gi(fn.ops, i, -1) == IR[#fma] {
+            dw.push(d0).push(gi(ids.val_id, i, 0)).push(42).push(d0).push(gi(ids.disp_cid, i, 0)).push(42)
+        } else { dw };
+    }.dw
+};
+
+local spv_emit_entry(fn: IrFunc, plan: ZirGpuPlan, ids: SpvIds) -> SpvOut {
+    (uc, lb) = (SPV_OP[#OpUConvert], SPV_OP[#OpLabel]);
+    nc = append_ints(spv_fp_nocontract_decs(fn, ids.val_id), spv_cs_fma_decs(fn, ids));
+    w0 = sm.spv_emit_decls(plan, ids.const_words, nc);
+    w1_ = sm.w2(
+        sm.w5(w0, SPV_OP[#OpFunction], SPV_TY[#void], SPV_VAR[#main], 0, SPV_TY[#fn]),
+        lb,
+        SPV_VAR[#ent],
+    );
+    w2a = sm.w5(w1_, SPV_OP[#OpAccessChain], SPV_TY[#pu], SPV_VAR[#gp], SPV_VAR[#gid], SPV_CONST[#u0]);
+    w2_ = sm.w4(w2a, SPV_OP[#OpLoad], SPV_TY[#u32], SPV_VAR[#g32], SPV_VAR[#gp]);
+    w3_ = sm.w5(w2_, SPV_OP[#OpArrayLength], SPV_TY[#u32], SPV_REG[#n32], SPV_VAR[#out], 0);
+    w4_ = sm.w5(w3_, SPV_OP[#OpULessThan], SPV_TY[#bool], SPV_REG[#bnd], SPV_VAR[#g32], SPV_REG[#n32]);
+    w5a = sm.w4(w4_, uc, SPV_TY[#i64], SPV_REG[#g64], SPV_VAR[#g32]);
+    w5_ = sm.w4(w5a, uc, SPV_TY[#i64], SPV_REG[#n64], SPV_REG[#n32]);
+    om = s_merge(SpvOut(w: w5_, nxt: ids.scratch_start), false, SPV_VAR[#ent], -1, SPV_VAR[#ex]);
+    om with { w = sm.w4(om.w, SPV_OP[#OpBranchConditional], SPV_REG[#bnd], sm.node_lbl(0), SPV_VAR[#ex]) }
+}
+
 local spv_lower_analyzed(fn: IrFunc, plan: ZirGpuPlan) -> [int] | ZirGpuError = match zir_build_spv_cfg(
     fn,
     plan.dom,
 ) {
     (cfg is ZirSpvCfg) -> if !spv_cfg_ok(fn, cfg) { #irreducibleOrUnsupportedCfg } else {
-        (uc, lb) = (SPV_OP[#OpUConvert], SPV_OP[#OpLabel]);
-        ids = spv_prealloc(fn, plan, cfg);
-        w0 = spv_emit_decls(plan, ids.const_words, spv_fp_nocontract_decs(fn, ids.val_id));
-        w1_ = w2(
-            w5(w0, SPV_OP[#OpFunction], SPV_TY[#void], SPV_VAR[#main], 0, SPV_TY[#fn]),
-            lb,
-            SPV_VAR[#ent],
-        );
-        w2_ = w4(
-            w5(w1_, SPV_OP[#OpAccessChain], SPV_TY[#pu], SPV_VAR[#gp], SPV_VAR[#gid], SPV_CONST[#u0]),
-            SPV_OP[#OpLoad],
-            SPV_TY[#u32],
-            SPV_VAR[#g32],
-            SPV_VAR[#gp],
-        );
-        w3_ = w5(w2_, SPV_OP[#OpArrayLength], SPV_TY[#u32], SPV_REG[#n32], SPV_VAR[#out], 0);
-        w4_ = w5(w3_, SPV_OP[#OpULessThan], SPV_TY[#bool], SPV_REG[#bnd], SPV_VAR[#g32], SPV_REG[#n32]);
-        w5_ = w4(
-            w4(w4_, uc, SPV_TY[#i64], SPV_REG[#g64], SPV_VAR[#g32]),
-            uc,
-            SPV_TY[#i64],
-            SPV_REG[#n64],
-            SPV_REG[#n32],
-        );
-        w6_ = w4(
-            w3(w5_, SPV_OP[#OpSelectionMerge], SPV_VAR[#ex], 0),
-            SPV_OP[#OpBranchConditional],
-            SPV_REG[#bnd],
-            node_lbl(0),
-            SPV_VAR[#ex],
-        );
-        o1 = loop k {
-            initial .cur = SpvOut(w: w6_, nxt: ids.scratch_start);
-            while k < cfg.emit_order.len;
-            cur' = spv_emit_node(cur, fn, plan, cfg, ids, gi(cfg.emit_order, k, 0));
-        }.cur;
-        if o1.err { #unsupportedGpuOp } else {
-            w_end = w1(w1(w2(o1.w, lb, SPV_VAR[#ex]), SPV_OP[#OpReturn]), SPV_OP[#OpFunctionEnd]);
-            out = si(w_end, 3, o1.nxt);
-            has_fma = loop i {
-                initial .f = false;
-                while i < fn.ops.len && !f;
-                f' = gi(fn.ops, i, -1) == IR[#fma];
-            }.f;
-            match kv_verify_spirv_words_opts(out, fn.cryptosafe) {
-                (is KvSpirvAudit) -> match gpu_verify_spirv_noncontract_f64(out, has_fma) {
-                    (is GpuSpvFpAudit) -> out,
-                    _ -> #postEmitVerifyFailed,
-                },
-                _ -> #postEmitVerifyFailed,
-            }
+        allow_fma = zir_has_fma(fn) && !fn.cryptosafe;
+        match zir_legalize_with_rules(fn, gr.spirv_vk13_caps(true, allow_fma)) {
+            (is gr.GpuLegalizeSummary) -> {
+                ids = spv_prealloc(fn, plan, cfg);
+                o1 = loop k {
+                    initial .cur = spv_emit_entry(fn, plan, ids);
+                    while k < cfg.emit_order.len;
+                    cur' = spv_emit_node(cur, fn, plan, cfg, ids, gi(cfg.emit_order, k, 0));
+                }.cur;
+                if o1.err { #unsupportedGpuOp } else {
+                    w_end = sm.w1(
+                        sm.w1(sm.w2(o1.w, SPV_OP[#OpLabel], SPV_VAR[#ex]), SPV_OP[#OpReturn]),
+                        SPV_OP[#OpFunctionEnd],
+                    );
+                    out = si(w_end, 3, o1.nxt);
+                    match kv_verify_spirv_words_opts(out, fn.cryptosafe) {
+                        (is KvSpirvAudit) -> match gpu_verify_spirv_noncontract_f64(out, allow_fma) {
+                            (is GpuSpvFpAudit) -> out,
+                            _ -> #postEmitVerifyFailed,
+                        },
+                        _ -> #postEmitVerifyFailed,
+                    }
+                }
+            },
+            err -> err,
         }
     },
     err -> err,
 };
 
-/// Lowers Low-ZIR [fn] into verified binary Vulkan SPIR-V 1.6 32-bit words (`[int]`) (G9/G10/G11). Unifies
-/// multiple `IR[#ret]` blocks into one final exit block before CFG structuring (G10).
+/// Lowers Low-ZIR [fn] into verified binary Vulkan SPIR-V 1.6 32-bit words (`[int]`) (G9/G10/G11).
 zir_lower_to_spirv_words(fn: IrFunc) -> [int] | ZirGpuError = match zir_gpu_analyze(fn) {
     (plan is ZirGpuPlan) -> {
-        fn_u = spv_unify_returns(fn, plan);
+        fn_u = sm.spv_unify_returns(fn, plan);
         res_u = if fn_u.num_blocks > fn.num_blocks {
             match zir_gpu_analyze(fn_u) {
                 (plan_u is ZirGpuPlan) -> spv_lower_analyzed(fn_u, plan_u),
