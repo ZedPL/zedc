@@ -7341,8 +7341,11 @@ NODE
   boot_audit_readelf_rc_relocs "$s2_ar" "${work_dir}/s3_rt_relocs.json"
   boot_compute_rc_reloc_delta "${work_dir}/s1_rt_relocs.json" "${work_dir}/s3_rt_relocs.json" \
     "stage0:libzed_rt_pure.a" "s2:libzed_rt_pure.a" "${work_dir}/rt_rc_delta.json"
+  link_stage_binary_zero_c_shim "$ld_bin" "x86_64-linux" "$s2_start" "$s2_ar" "$s2_o" "$s2_exe" 0
+  boot_audit_static_zero_shim_elf "stage3/s2_rt_s2" "$s2_exe" 0 "${work_dir}/s2_rt_s2_elf_audit.json"
+  s2_ver="$(ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 boot_run_with_timeout "$cmd_timeout" "$s2_exe" --version)"
   sec_s3=$(( $(date +%s) - t3_start ))
-  _bf_log "[Stage 3/6] PASS: RT_s2 default + valgrind rebuilt & staged into ${rt_dir} [${sec_s3}s]"
+  _bf_log "[Stage 3/6] PASS: RT_s2 default + valgrind rebuilt, s2 relinked with RT_s2 & staged into ${rt_dir} [${sec_s3}s]"
 
   # Stage 4: Fixpoint s3 (via s2) & s4 (via s3) from stage1_driver/main.zed -> sha256(s3.o)==sha256(s4.o) & sha256(s3)==sha256(s4)
   t4_start="$(date +%s)"
