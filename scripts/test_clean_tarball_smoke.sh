@@ -558,6 +558,18 @@ stage_bundle_from_dir() {
     cp -R "$src_dir/$backends_rel" "$dst_bundle/$backends_rel"
   fi
 
+  local lz_rel=""
+  for lz_cand in lib/libzed lib64/libzed; do
+    if [ -d "$src_dir/$lz_cand" ] && [ ! -L "$src_dir/$lz_cand" ]; then
+      lz_rel="$lz_cand"
+      break
+    fi
+  done
+  if [ -n "$lz_rel" ]; then
+    mkdir -p "$(dirname "$dst_bundle/$lz_rel")"
+    cp -a "$src_dir/$lz_rel" "$dst_bundle/$lz_rel" 2>/dev/null || cp -Rp "$src_dir/$lz_rel" "$dst_bundle/$lz_rel"
+  fi
+
   cp "$pure_ar_src" "$dst_bundle/lib/zed/rt/libzed_rt_pure.a"
   cp "$pure_start_src" "$dst_bundle/lib/zed/rt/zed_start.o"
   chmod 0644 "$dst_bundle/lib/zed/rt/libzed_rt_pure.a" "$dst_bundle/lib/zed/rt/zed_start.o"
@@ -1068,6 +1080,57 @@ ZED
     die "one.bin (strict ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1) printed '${strict_out}', expected 'hello'"
   fi
   info "PASS: one.bin is a real executable (NOT ET_REL), printed 'hello' in clean env & strict zero-leak"
+
+  # Default libzed package-path clean-machine smoke (ZERO ZED_LIBZED_DIR, ZERO zed.manifest!)
+  local bundled_libzed=""
+  for lz_cand in "$clean_bundle/lib/libzed" "$clean_bundle/lib64/libzed"; do
+    if [ -d "$lz_cand/src" ] && [ -f "$lz_cand/src/core/hash.zed" ]; then
+      bundled_libzed="$lz_cand"
+      break
+    fi
+  done
+  if [ -n "$bundled_libzed" ]; then
+    info "Testing default installed libzed package path (${bundled_libzed}, ZERO ZED_LIBZED_DIR, ZERO zed.manifest)..."
+    cat > "$clean_work/use_libzed.zed" <<'ZEDEOF'
+import libzed.core.hash.{fnv1a_64_mix_int};
+
+main(m: MainArgs) -> int {
+    h = fnv1a_64_mix_int(1469598103934665603, 42);
+    if h != 0 {
+        m.stdout <- "libzed-ok\n";
+        0
+    } else { 1 }
+}
+ZEDEOF
+    run_clean_env "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" \
+      "$zedc_bin" check use_libzed.zed >/dev/null
+    run_clean_env "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" \
+      "$zedc_bin" build use_libzed.zed -o use_libzed.bin
+    verify_artifact_header "native-exec" "$clean_work/use_libzed.bin"
+    local lz_out
+    lz_out="$(run_clean_env "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" ./use_libzed.bin | tr -d '\r\n')"
+    [ "$lz_out" = "libzed-ok" ] || die "use_libzed.bin printed '${lz_out}', expected 'libzed-ok'"
+    info "PASS: default libzed package path resolved cleanly via zedc check/build/run (ZERO ZED_LIBZED_DIR, ZERO zed.manifest)"
+    if [ -x "$clean_bundle/bin/zedi" ] || [ -x "$clean_bundle/bin/zedsh" ]; then
+      cat > "$clean_work/use_libzed_val.zed" <<'ZEDEOF'
+import libzed.core.hash.{fnv1a_64_mix_int};
+
+main() -> int = if fnv1a_64_mix_int(1469598103934665603, 42) != 0 then 42 else 1;
+ZEDEOF
+      if [ -x "$clean_bundle/bin/zedi" ]; then
+        local zedi_lz
+        zedi_lz="$(run_clean_env "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" zedi use_libzed_val.zed | tr -d '\r\n')"
+        [ "$zedi_lz" = "42" ] || die "clean-sandbox zedi use_libzed_val.zed printed '${zedi_lz}', expected '42'"
+        info "PASS: clean-sandbox zedi resolved default installed libzed (42)"
+      fi
+      if [ -x "$clean_bundle/bin/zedsh" ]; then
+        local zedsh_lz
+        zedsh_lz="$(run_clean_env "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" zedsh use_libzed_val.zed | tr -d '\r\n')"
+        [ "$zedsh_lz" = "42" ] || die "clean-sandbox zedsh use_libzed_val.zed printed '${zedsh_lz}', expected '42'"
+        info "PASS: clean-sandbox zedsh resolved default installed libzed (42)"
+      fi
+    fi
+  fi
 
   # Also test bare `zedc` invocation resolved through PATH
   local bare_log="$SMOKE_ROOT/bare_path_build.log"
