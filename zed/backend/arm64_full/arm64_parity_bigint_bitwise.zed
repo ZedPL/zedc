@@ -1,24 +1,22 @@
 //! Overflow-checked 64-bit `int` BigInt bitwise & shift lowering (`and`, `or`, `xor`, `shl`, `sar`) for
 //! `zed/backend/arm64_full/` (`PortCaps = []`).
 //!
-//! Closes Audit #16 P0 checked-BigInt bitwise/shift parity gap with `zed/backend/x64_full/lower_bigint.zed`:
-//! - Fast path checks `g_s1_bigint_active == 0` via relocated `ADRP+ADD+LDR+CBNZ`.
-//! - Checked `and`/`or`/`xor` execute native `AND`/`ORR`/`EOR` on the unboxed fast path and fall back to
-//!   `BL s1_int_bit{and,or,xor}` when `g_s1_bigint_active != 0`.
-//! - Checked `sar` validates `0 <= b < 63` via single unsigned `CMP x17, #63; B.CS slow`, then `ASRV`,
-//!   falling back to `BL s1_int_shr`.
-//! - Checked `shl` validates `0 <= b < 63` AND exact signed round-trip `(a << b) >> b == a` via
-//!   `LSLV x8, x16, x17; ASRV x0, x8, x17; CMP x0, x16; B.NE slow` (using `x0` outside `regalloc`'s pool so
-//!   there is zero `x9`/`x10` caller-saved clobber hazard), falling back to `BL s1_int_shl`.
+//! - Fast path checks `g_s1_bigint_active == 0` via relocated `ADRP+ADD+LDR+CBNZ`, computes the candidate
+//!   result in `x8`, and checks the reserved `0x5A45444249` BigInt tag prefix before storing.
+//! - Checked `sar` validates `0 <= b < 63` via `CMP x17, #63; B.CS slow`, then `ASRV x8, x16, x17`.
+//! - Checked `shl` validates `0 <= b < 63` AND exact `(a << b) >> b == a` using ONLY scratch regs
+//!   (`LSLV x8, x16, x17; ASRV x17, x8, x17; CMP x17, x16; B.NE slow` — zero `x0` clobber!).
+//! - Slow path saves/restores live caller-saved GPR/FP regs into fixed-frame slots (`Meets`-compliant),
+//!   marshals `(u0, u1) -> (x0, x1)` via cycle-free parallel moves, and calls `BL s1_int_*`.
 
 PortCaps = [];
 
 import arm64_full.consts.{A64_COND, A64_ENC, A64_OP, A64_REG};
 import encode.{ArmInst, encode_inst, mk_inst};
 import ir_consts.{IR_LIMIT, IR_OP};
-import isa_tiers.{append_i, gi};
-import lower_bigint.{RT_SYM_BI};
-import lower_ops.{emit_load_vreg, emit_store_vreg};
+import isa_tiers.{append_i, gi, set_i};
+import lower_bigint.{RT_SYM_BI, bi_ra_caller_masks, emit_bi_tag_chk, emit_mask_mem};
+import lower_ops.{emit_load_vreg, emit_par_moves, emit_store_vreg, vreg_loc};
 import lower_step.{RelocBuf, reloc_call26, reloc_page21, reloc_pageoff12};
 import regalloc.{RegAllocResult};
 
@@ -39,18 +37,8 @@ RT_SYM_BI_EXT = {
 /// Local table indices (`0..=4`) for the 5 checked BigInt bitwise/shift symbols (bijective).
 local BI_EXT_IDX = { #bitand <-> 0, #bitor <-> 1, #bitxor <-> 2, #shl <-> 3, #sar <-> 4 };
 
-/// Shift-count limit (`0 <= b < 63`), ASCII underscore, and exact branch-skip word counts.
-local BI_EXT_K = {
-    #shift_lim -> 63,
-    #underscore -> 95,
-    #bitop_fast_skip -> 3,
-    #sar_fast_skip -> 5,
-    #sar_rng_skip -> 3,
-    #shl_fast_skip -> 9,
-    #shl_rng_skip -> 7,
-    #shl_ovf_skip -> 3,
-    #slow_done_skip -> 5,
-};
+/// Shift-count limit (`0 <= b < 63`), ASCII underscore, and caller-save register limits.
+local BI_EXT_K = { #shift_lim -> 63, #underscore -> 95, #gpr_caller_lim -> 16, #fp_reg_lim -> 32 };
 
 /// Grouped map from bitwise IR opcodes to native AArch64 register opcodes.
 local BI_BIT_A64_OP = {
@@ -86,24 +74,12 @@ has_bigint_bitwise_reloc(reloc_syms: [int]) -> bool = loop i {
 /// Appends null-terminated ASCII name for extended BigInt symbol index [k] (`0..=4`) onto [buf].
 local push_bi_ext_sym_name(buf: [int], k: int, underscore: bool) -> [int] {
     b0 = if underscore then buf.push(BI_EXT_K[#underscore]) else buf;
-    // Prefix "s1_int_"
     b1 = append_i(b0, [115, 49, 95, 105, 110, 116, 95]);
-    tail = if k == BI_EXT_IDX[#bitand] {
-        // "bitand\0"
-        [98, 105, 116, 97, 110, 100, 0]
-    } else if k == BI_EXT_IDX[#bitor] {
-        // "bitor\0"
+    tail = if k == BI_EXT_IDX[#bitand] { [98, 105, 116, 97, 110, 100, 0] } else if k == BI_EXT_IDX[#bitor] {
         [98, 105, 116, 111, 114, 0]
-    } else if k == BI_EXT_IDX[#bitxor] {
-        // "bitxor\0"
-        [98, 105, 116, 120, 111, 114, 0]
-    } else if k == BI_EXT_IDX[#shl] {
-        // "shl\0"
+    } else if k == BI_EXT_IDX[#bitxor] { [98, 105, 116, 120, 111, 114, 0] } else if k == BI_EXT_IDX[#shl] {
         [115, 104, 108, 0]
-    } else {
-        // "shr\0"
-        [115, 104, 114, 0]
-    };
+    } else { [115, 104, 114, 0] };
     append_i(b1, tail)
 }
 
@@ -135,8 +111,8 @@ local push_reloc(rb: RelocBuf, off: int, knd: int, sym: int, add: int) -> RelocB
     add = rb.add.push(add),
 };
 
-/// Emits 4 words checking `g_s1_bigint_active != 0` and branching forward by [skip_words] to slow path.
-local emit_check_active(ws: [int], rb: RelocBuf, skip_words: int) -> ([int], RelocBuf) {
+/// Emits 4 words checking `g_s1_bigint_active != 0` and returning `(ws, rb, cbnz_word_idx)`.
+local emit_check_active(ws: [int], rb: RelocBuf) -> ([int], RelocBuf, int) {
     adrp_off = ws.len * A64_ENC[#insn_bytes];
     w0 = ew(ws, mk_inst(A64_OP[#adrp], A64_REG[#x8], 0, 0, 0, 0, 0, 0));
     rb0 = push_reloc(rb, adrp_off, reloc_page21(), RT_SYM_BI[#active], 0);
@@ -144,22 +120,71 @@ local emit_check_active(ws: [int], rb: RelocBuf, skip_words: int) -> ([int], Rel
     w1 = ew(w0, mk_inst(A64_OP[#add_imm], A64_REG[#x8], A64_REG[#x8], 0, 0, 0, 0, 0));
     rb1 = push_reloc(rb0, add_off, reloc_pageoff12(), RT_SYM_BI[#active], 0);
     w2 = ew(w1, mk_inst(A64_OP[#ldr_uoff], A64_REG[#x8], A64_REG[#x8], 0, 0, 0, 0, 0));
-    w3 = ew(w2, mk_inst(A64_OP[#cbnz], A64_REG[#x8], 0, 0, 0, skip_words * A64_ENC[#insn_bytes], 0, 0));
-    (w3, rb1)
+    br0 = w2.len;
+    w3 = ew(w2, mk_inst(A64_OP[#cbnz], A64_REG[#x8], 0, 0, 0, 0, 0, 0));
+    (w3, rb1, br0)
 }
 
-/// Emits the 4-word binary AAPCS64 slow-path call `BL <sym>` (`x0 = x16`, `x1 = x17` -> `x16 = x0`).
-local emit_bin_slow_call(ws: [int], rb: RelocBuf, sym: int) -> ([int], RelocBuf) {
-    w0 = ew(ws, mk_inst(A64_OP[#orr_reg], A64_REG[#x0], A64_REG[#zr], A64_REG[#x16], 0, 0, 0, 0));
-    w1 = ew(w0, mk_inst(A64_OP[#orr_reg], A64_REG[#x1], A64_REG[#zr], A64_REG[#x17], 0, 0, 0, 0));
-    bl_off = w1.len * A64_ENC[#insn_bytes];
-    w2 = ew(w1, mk_inst(A64_OP[#bl], 0, 0, 0, 0, 0, 0, 0));
+/// Patches a branch at [site] to jump to [tgt] (`kind`: 0=`cbnz x8`, 1=`b.cond`, 2=`cbz x17`, 3=`b`).
+local patch_br(ws: [int], site: int, tgt: int, kind: int, cc: int) -> [int] = if site < 0 { ws } else {
+    disp = (tgt - site) * A64_ENC[#insn_bytes];
+    inst = if kind == 0 { mk_inst(A64_OP[#cbnz], A64_REG[#x8], 0, 0, 0, disp, 0, 0) } else if kind == 1 {
+        mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, disp, cc, 0)
+    } else if kind == 2 { mk_inst(A64_OP[#cbz], A64_REG[#x17], 0, 0, 0, disp, 0, 0) } else {
+        mk_inst(A64_OP[#b], 0, 0, 0, 0, disp, 0, 0)
+    };
+    set_i(ws, site, encode_inst(inst))
+};
+
+/// Emits caller-preserving binary slow-path `BL <sym>` with cycle-free `(u0, u1) -> (x0, x1)` moves.
+local emit_bin_slow_safe(ws: [int], rb: RelocBuf, ra: RegAllocResult, i: int, u0: int, u1: int, sym: int) -> (
+    [int],
+    RelocBuf,
+) {
+    cold_base = ra.spill_base_off + ra.spill_slots * A64_ENC[#word_bytes];
+    (gm, fm, live_cnt) = bi_ra_caller_masks(ra, i);
+    (w1, g_sl) = emit_mask_mem(ws, gm, BI_EXT_K[#gpr_caller_lim], cold_base, 0, A64_OP[#str_uoff]);
+    (w2, _) = emit_mask_mem(w1, fm, BI_EXT_K[#fp_reg_lim], cold_base, g_sl, A64_OP[#str_d_uoff]);
+    w3 = emit_par_moves(w2, ra, [A64_REG[#x0], A64_REG[#x1]], [vreg_loc(ra, u0), vreg_loc(ra, u1)], false);
+    bl_off = w3.len * A64_ENC[#insn_bytes];
+    w4 = ew(w3, mk_inst(A64_OP[#bl], 0, 0, 0, 0, 0, 0, 0));
     rb1 = push_reloc(rb, bl_off, reloc_call26(), sym, 0);
-    w3 = ew(w2, mk_inst(A64_OP[#orr_reg], A64_REG[#x16], A64_REG[#zr], A64_REG[#x0], 0, 0, 0, 0));
-    (w3, rb1)
+    w5 = if live_cnt == 0 { emit_store_vreg(w4, ra, i, A64_REG[#x0]) } else {
+        wm = ew(w4, mk_inst(A64_OP[#orr_reg], A64_REG[#x16], A64_REG[#zr], A64_REG[#x0], 0, 0, 0, 0));
+        (wr1, rg_sl) = emit_mask_mem(wm, gm, BI_EXT_K[#gpr_caller_lim], cold_base, 0, A64_OP[#ldr_uoff]);
+        (wr2, _) = emit_mask_mem(wr1, fm, BI_EXT_K[#fp_reg_lim], cold_base, rg_sl, A64_OP[#ldr_d_uoff]);
+        emit_store_vreg(wr2, ra, i, A64_REG[#x16])
+    };
+    (w5, rb1)
 }
 
-/// Lowers checked `IR_OP[#and]`, `IR_OP[#or]`, or `IR_OP[#xor]` with unboxed fast path and BigInt fallback.
+/// Finishes fast-path tag check (`0x5A45444249`), result store, jump over slow path, and slow-path emission.
+local finish_checked_bi_fast(
+    w_res: [int],
+    rb: RelocBuf,
+    ra: RegAllocResult,
+    i: int,
+    u0: int,
+    u1: int,
+    sym: int,
+    br0: int,
+    br_rng: int,
+    br_ovf: int,
+) -> ([int], RelocBuf) {
+    (w_tag, br_tag) = emit_bi_tag_chk(w_res, A64_REG[#x8], A64_REG[#x17]);
+    w_st = emit_store_vreg(w_tag, ra, i, A64_REG[#x8]);
+    skip_w = w_st.len;
+    w_sk = ew(w_st, mk_inst(A64_OP[#b], 0, 0, 0, 0, 0, 0, 0));
+    slow_w = w_sk.len;
+    p0 = patch_br(w_sk, br0, slow_w, 0, 0);
+    p1 = patch_br(p0, br_rng, slow_w, 1, A64_COND[#cs]);
+    p2 = patch_br(p1, br_ovf, slow_w, 1, A64_COND[#ne]);
+    p3 = patch_br(p2, br_tag, slow_w, 2, 0);
+    (w_end, rb2) = emit_bin_slow_safe(p3, rb, ra, i, u0, u1, sym);
+    (patch_br(w_end, skip_w, w_end.len, 3, 0), rb2)
+}
+
+/// Lowers checked `IR_OP[#and]`, `IR_OP[#or]`, or `IR_OP[#xor]` with tag check & caller-preserving slow path.
 lower_checked_bigint_bitop(
     ws: [int],
     rb: RelocBuf,
@@ -170,84 +195,44 @@ lower_checked_bigint_bitop(
     u1: int,
 ) -> ([int], RelocBuf) {
     w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG[#x16]), ra, u1, A64_REG[#x17]);
-    (w1, rb1) = emit_check_active(w0, rb, BI_EXT_K[#bitop_fast_skip]);
+    (w1, rb1, br0) = emit_check_active(w0, rb);
     a64_op = if BI_BIT_A64_OP.contains(op) then BI_BIT_A64_OP[op] else A64_OP[#eor_reg];
     sym = if BI_BIT_SYM.contains(op) then BI_BIT_SYM[op] else RT_SYM_BI_EXT[#bitxor];
-    w2 = ew(w1, mk_inst(a64_op, A64_REG[#x16], A64_REG[#x16], A64_REG[#x17], 0, 0, 0, 0));
-    w3 = ew(w2, mk_inst(A64_OP[#b], 0, 0, 0, 0, BI_EXT_K[#slow_done_skip] * A64_ENC[#insn_bytes], 0, 0));
-    (w4, rb2) = emit_bin_slow_call(w3, rb1, sym);
-    (emit_store_vreg(w4, ra, i, A64_REG[#x16]), rb2)
+    w2 = ew(w1, mk_inst(a64_op, A64_REG[#x8], A64_REG[#x16], A64_REG[#x17], 0, 0, 0, 0));
+    finish_checked_bi_fast(w2, rb1, ra, i, u0, u1, sym, br0, -1, -1)
 }
 
-/// Lowers checked `IR_OP[#sar]` with `0 <= b < 63` range guard, native `ASRV`, and `s1_int_shr` fallback.
+/// Lowers checked `IR_OP[#sar]` with `0 <= b < 63` range guard, tag check, and `s1_int_shr` slow path.
 lower_checked_bigint_sar(ws: [int], rb: RelocBuf, ra: RegAllocResult, i: int, u0: int, u1: int) -> (
     [int],
     RelocBuf,
 ) {
     w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG[#x16]), ra, u1, A64_REG[#x17]);
-    (w1, rb1) = emit_check_active(w0, rb, BI_EXT_K[#sar_fast_skip]);
+    (w1, rb1, br0) = emit_check_active(w0, rb);
     w2 = ew(w1, mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], A64_REG[#x17], 0, 0, BI_EXT_K[#shift_lim], 0, 0));
-    w3 = ew(
-        w2,
-        mk_inst(
-            A64_OP[#b_cond],
-            0,
-            0,
-            0,
-            0,
-            BI_EXT_K[#sar_rng_skip] * A64_ENC[#insn_bytes],
-            A64_COND[#cs],
-            0,
-        ),
-    );
-    w4 = ew(w3, mk_inst(A64_OP[#asrv], A64_REG[#x16], A64_REG[#x16], A64_REG[#x17], 0, 0, 0, 0));
-    w5 = ew(w4, mk_inst(A64_OP[#b], 0, 0, 0, 0, BI_EXT_K[#slow_done_skip] * A64_ENC[#insn_bytes], 0, 0));
-    (w6, rb2) = emit_bin_slow_call(w5, rb1, RT_SYM_BI_EXT[#sar]);
-    (emit_store_vreg(w6, ra, i, A64_REG[#x16]), rb2)
+    br_rng = w2.len;
+    w3 = ew(w2, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, 0, A64_COND[#cs], 0));
+    w4 = ew(w3, mk_inst(A64_OP[#asrv], A64_REG[#x8], A64_REG[#x16], A64_REG[#x17], 0, 0, 0, 0));
+    finish_checked_bi_fast(w4, rb1, ra, i, u0, u1, RT_SYM_BI_EXT[#sar], br0, br_rng, -1)
 }
 
-/// Lowers checked `IR_OP[#shl]` with `0 <= b < 63` guard, exact `(a << b) >> b == a` overflow check, and
-/// `s1_int_shl` BigInt promotion fallback.
+/// Lowers checked `IR_OP[#shl]` with `0 <= b < 63` guard, scratch-only `(a << b) >> b == a` check (zero `x0`
+/// clobber), `0x5A45444249` tag check, and caller-preserving `s1_int_shl` slow path.
 lower_checked_bigint_shl(ws: [int], rb: RelocBuf, ra: RegAllocResult, i: int, u0: int, u1: int) -> (
     [int],
     RelocBuf,
 ) {
     w0 = emit_load_vreg(emit_load_vreg(ws, ra, u0, A64_REG[#x16]), ra, u1, A64_REG[#x17]);
-    (w1, rb1) = emit_check_active(w0, rb, BI_EXT_K[#shl_fast_skip]);
+    (w1, rb1, br0) = emit_check_active(w0, rb);
     w2 = ew(w1, mk_inst(A64_OP[#cmp_imm], A64_REG[#zr], A64_REG[#x17], 0, 0, BI_EXT_K[#shift_lim], 0, 0));
-    w3 = ew(
-        w2,
-        mk_inst(
-            A64_OP[#b_cond],
-            0,
-            0,
-            0,
-            0,
-            BI_EXT_K[#shl_rng_skip] * A64_ENC[#insn_bytes],
-            A64_COND[#cs],
-            0,
-        ),
-    );
+    br_rng = w2.len;
+    w3 = ew(w2, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, 0, A64_COND[#cs], 0));
     w4 = ew(w3, mk_inst(A64_OP[#lslv], A64_REG[#x8], A64_REG[#x16], A64_REG[#x17], 0, 0, 0, 0));
-    w5 = ew(w4, mk_inst(A64_OP[#asrv], A64_REG[#x0], A64_REG[#x8], A64_REG[#x17], 0, 0, 0, 0));
-    w6 = ew(w5, mk_inst(A64_OP[#cmp_reg], A64_REG[#zr], A64_REG[#x0], A64_REG[#x16], 0, 0, 0, 0));
-    w7 = ew(
-        w6,
-        mk_inst(
-            A64_OP[#b_cond],
-            0,
-            0,
-            0,
-            0,
-            BI_EXT_K[#shl_ovf_skip] * A64_ENC[#insn_bytes],
-            A64_COND[#ne],
-            0,
-        ),
-    );
-    w8 = ew(w7, mk_inst(A64_OP[#orr_reg], A64_REG[#x16], A64_REG[#zr], A64_REG[#x8], 0, 0, 0, 0));
-    w9 = ew(w8, mk_inst(A64_OP[#b], 0, 0, 0, 0, BI_EXT_K[#slow_done_skip] * A64_ENC[#insn_bytes], 0, 0));
-    (w10, rb2) = emit_bin_slow_call(w9, rb1, RT_SYM_BI_EXT[#shl]);
-    (emit_store_vreg(w10, ra, i, A64_REG[#x16]), rb2)
+    w5 = ew(w4, mk_inst(A64_OP[#asrv], A64_REG[#x17], A64_REG[#x8], A64_REG[#x17], 0, 0, 0, 0));
+    w6 = ew(w5, mk_inst(A64_OP[#cmp_reg], A64_REG[#zr], A64_REG[#x17], A64_REG[#x16], 0, 0, 0, 0));
+    br_ovf = w6.len;
+    w7 = ew(w6, mk_inst(A64_OP[#b_cond], 0, 0, 0, 0, 0, A64_COND[#ne], 0));
+    finish_checked_bi_fast(w7, rb1, ra, i, u0, u1, RT_SYM_BI_EXT[#shl], br0, br_rng, br_ovf)
 }
 
 /// Unified dispatcher for all 5 checked BigInt bitwise/shift ops (`and`, `or`, `xor`, `shl`, `sar`).
