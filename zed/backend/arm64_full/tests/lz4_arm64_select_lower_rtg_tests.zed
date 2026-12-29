@@ -1,0 +1,334 @@
+//! End-to-end RED->GREEN RTG suite for `w236_LZ4_arm64_lower` (`PortCaps = []`).
+//!
+//! Proves bit-exact AArch64 instruction emission & decode equivalence between `zed/backend/arm64_full/`
+//! lowering and `opt.lowzir_select.arm64_select_rules` across all 5 shared lowering domains:
+//! 1. `@dense` `UBFX`/`SBFX`/`BFI`/`EXTR` word-aligned bitfields
+//! 2. Branchless `CSEL` lowering & `encode_cc`
+//! 3. Bit-ops `RBIT`/`CLZ`/`REV`/`CTZ`/`ROTR`/`ROTL`
+//! 4. Guarded `MADD`/`MSUB` & shifted-register `[Xn, Xm, lsl #s]`
+//! 5. NEON `f32x4` lowering (strict IEEE-754 & `@cryptosafe` negative controls).
+
+PortCaps = [];
+
+import arm64_bitops_and_sret_lower.{
+    Arm64BitopEmit,
+    Arm64BitopSretErr,
+    arm64_lower_ctz64,
+    arm64_lower_popcnt64_neon,
+    enc_clz_x,
+    enc_rbit_x,
+    enc_rol_imm_x,
+    enc_ror_imm_x,
+};
+import arm64_dense_word_lower.{
+    Arm64DenseErr,
+    arm64_dense_cfg_aligned,
+    arm64_dense_cfg_unaligned,
+    arm64_dense_default_regs,
+    arm64_dense_lower_get_const,
+    arm64_dense_lower_get_dyn,
+    arm64_dense_lower_set_const,
+    arm64_encode_bfi,
+    arm64_encode_ldr_byte_idx,
+};
+import arm64_neon_f32x4.{
+    NeonF32Err,
+    dec_f32x4_word,
+    enc_dup_4s_lane,
+    enc_dup_s_lane,
+    enc_eor_16b,
+    enc_fadd_4s,
+    enc_faddp_4s,
+    enc_fdiv_4s,
+    enc_fmla_4s,
+    enc_fmul_4s,
+    enc_fsub_4s,
+    enc_ldr_q,
+    enc_str_q,
+};
+import arm64_neon_f32x4_loop_vec.{emit_neon_f32x4_loop};
+import arm64_opt_addr_index_helpers.{AddrIdxReject, enc_a64_reg_lsl3};
+import arm64_opt_madd_fmadd.{MADD_KIND, MaddEncErr, enc_madd_x, enc_msub_x, encode_madd_checked};
+import arm64_perf_fuse.{perf_enc_lsl3};
+import ir_consts.{IR_INTRIN_ID, IR_OP};
+import isa_tiers.{feat_fp, gi};
+import lower_alu as LA;
+import lower_alu.{
+    arm64_encode_f64_ldr_lsl3,
+    arm64_encode_f64_str_lsl3,
+    cmp_ir_to_a64_cond,
+    emit_int_alu_regs,
+    emit_intrin_regs,
+};
+import opt.lowzir_select.arm64_select_rules.{
+    Arm64DecodedOp,
+    SelectPolicy,
+    SelectResult,
+    decode_arm64_select_word,
+    default_select_policy,
+    encode_cc,
+    select_bitop,
+    select_csel,
+    select_dense_bfi,
+    select_dense_sbfx,
+    select_dense_ubfx,
+    select_extr,
+    select_madd_msub,
+    select_neon_dup_lane,
+    select_neon_f32x4_op,
+    select_neon_hadd_f32x4,
+    select_neon_q_mem,
+    select_neon_q_mem_sp,
+    select_shifted_mem,
+    select_shifted_mem_sp,
+};
+import superopt.{arm64_encode_extr_ror, arm64_encode_sbfx, arm64_encode_ubfx, arm64_lower_dit_range_select};
+
+local pol_approx() -> SelectPolicy = SelectPolicy(
+    checked_int: false,
+    approx: true,
+    force_contract_off: false,
+    cryptosafe: false,
+    has_side_effect: false,
+);
+
+local pol_crypto() -> SelectPolicy = SelectPolicy(
+    checked_int: false,
+    approx: true,
+    force_contract_off: false,
+    cryptosafe: true,
+    has_side_effect: false,
+);
+
+local pol_checked() -> SelectPolicy = SelectPolicy(
+    checked_int: true,
+    approx: false,
+    force_contract_off: true,
+    cryptosafe: false,
+    has_side_effect: false,
+);
+
+local pol_side_eff() -> SelectPolicy = SelectPolicy(
+    checked_int: false,
+    approx: false,
+    force_contract_off: true,
+    cryptosafe: false,
+    has_side_effect: true,
+);
+
+local eq_sel(w: int, r: SelectResult, dec: Arm64DecodedOp) -> bool = r.ok
+    && r.words.len == 1
+    && gi(r.words, 0, -1) == w
+    && decode_arm64_select_word(w) == dec;
+
+local dense_w(r: int | Arm64DenseErr) -> int = match r { (w is int) -> w, _ -> -1 };
+
+local dense_ws(r: [int] | Arm64DenseErr) -> [int] = match r { (ws is [int]) -> ws, _ -> [] };
+
+local bit_w(r: int | Arm64BitopSretErr) -> int = match r { (w is int) -> w, _ -> -1 };
+
+local madd_w(r: int | MaddEncErr) -> int = match r { (w is int) -> w, _ -> -1 };
+
+local addr_w(r: int | AddrIdxReject) -> int = match r { (w is int) -> w, _ -> -1 };
+
+local neon_w(r: int | NeonF32Err) -> int = match r { (w is int) -> w, _ -> -1 };
+
+/// Domain 1: `@dense` `UBFX`/`SBFX`/`BFI`/`EXTR` equivalence + negative controls.
+local test_domain1_dense() -> int {
+    r = arm64_dense_default_regs();
+    bfi_d = dense_w(arm64_encode_bfi(5, 6, 16, 8));
+    bfi_a = LA.arm64_encode_bfi(5, 6, 16, 8);
+    ldr_u = dense_w(arm64_encode_ldr_byte_idx(2, 0, 9));
+    gc_u = dense_ws(arm64_dense_lower_get_const(12, 8, 1, #unsigned, arm64_dense_cfg_aligned(), r));
+    gc_s = dense_ws(arm64_dense_lower_get_const(12, 8, 5, #signed, arm64_dense_cfg_aligned(), r));
+    sc_s = dense_ws(arm64_dense_lower_set_const(12, 8, 5, r));
+    gd_p = dense_ws(arm64_dense_lower_get_dyn(8, #unsigned, arm64_dense_cfg_aligned(), r));
+    neg_bf = match arm64_encode_bfi(0, 1, 60, 5) { #badField -> true, _ -> false };
+    neg_rg = match arm64_encode_bfi(31, 1, 0, 8) { #badReg -> true, _ -> false };
+    if !eq_sel(bfi_d, select_dense_bfi(5, 6, 16, 8), #decBfi) || bfi_a != bfi_d { 10 } else if !eq_sel(
+        ldr_u,
+        select_shifted_mem(false, #mwU64, 2, 0, 9, 0),
+        #decLdrReg,
+    ) { 11 } else if gc_u.len != 2
+        || !eq_sel(gi(gc_u, 1, -1), select_dense_ubfx(r.val, r.val, 12, 12), #decUbfx) { 12 } else if gc_s.len
+        != 3
+        || !eq_sel(gi(gc_s, 1, -1), select_extr(r.val, r.t1, r.t0, 60), #decExtr)
+        || !eq_sel(gi(gc_s, 2, -1), select_dense_sbfx(r.val, r.val, 0, 12), #decSbfx) { 13 } else if sc_s.len
+        != 5
+        || !eq_sel(gi(sc_s, 1, -1), select_dense_bfi(r.t0, r.val, 60, 4), #decBfi)
+        || !eq_sel(gi(sc_s, 2, -1), select_dense_ubfx(r.t2, r.val, 4, 8), #decUbfx)
+        || !eq_sel(gi(sc_s, 3, -1), select_dense_bfi(r.t1, r.t2, 0, 8), #decBfi) { 14 } else if gd_p.len < 4
+        || !eq_sel(gi(gd_p, 1, -1), select_dense_ubfx(r.t1, r.t0, 6, 58), #decUbfx)
+        || !eq_sel(gi(gd_p, 3, -1), select_shifted_mem(false, #mwU64, r.val, r.base, r.t1, 3), #decLdrReg) {
+        15
+    } else if !eq_sel(arm64_encode_ubfx(3, 4, 5, 12), select_dense_ubfx(3, 4, 5, 12), #decUbfx)
+        || !eq_sel(arm64_encode_sbfx(1, 2, 8, 16), select_dense_sbfx(1, 2, 8, 16), #decSbfx)
+        || !eq_sel(arm64_encode_extr_ror(7, 8, 13), select_extr(7, 8, 8, 13), #decExtr) { 16 } else if !neg_bf
+        || !neg_rg
+        || arm64_encode_ubfx(0, 1, 60, 5) != -1
+        || arm64_encode_extr_ror(0, 1, 64) != -1 { 17 } else { 0 }
+}
+
+/// Domain 2: Branchless `CSEL` lowering & `encode_cc` + negative controls.
+local test_domain2_csel() -> int {
+    pol = default_select_policy();
+    cc_ok = cmp_ir_to_a64_cond(IR_OP[#cmp_eq]) == encode_cc(#eq)
+        && cmp_ir_to_a64_cond(IR_OP[#cmp_ne]) == encode_cc(#ne)
+        && cmp_ir_to_a64_cond(IR_OP[#cmp_lt]) == encode_cc(#lt)
+        && cmp_ir_to_a64_cond(IR_OP[#cmp_le]) == encode_cc(#le)
+        && cmp_ir_to_a64_cond(IR_OP[#cmp_gt]) == encode_cc(#gt)
+        && cmp_ir_to_a64_cond(IR_OP[#cmp_ge]) == encode_cc(#ge)
+        && cmp_ir_to_a64_cond(IR_OP[#add]) == -1;
+    alu_sel = emit_int_alu_regs([], IR_OP[#select], 3, 4, 5, 6);
+    dit_sel = arm64_lower_dit_range_select(0, 1, 2, 3, 4, 5);
+    if !cc_ok { 20 } else if alu_sel.len != 2
+        || !eq_sel(gi(alu_sel, 1, -1), select_csel(3, 5, 6, #ne, pol), #decCsel) { 21 } else if dit_sel.len
+        != 3
+        || !eq_sel(gi(dit_sel, 2, -1), select_csel(0, 4, 5, #ule, pol), #decCsel) { 22 } else if select_csel(
+        0,
+        1,
+        2,
+        #eq,
+        pol_side_eff(),
+    ).ok { 23 } else if select_csel(31, 1, 2, #lt, pol).ok { 24 } else { 0 }
+}
+
+/// Domain 3: Bit-ops `RBIT`/`CLZ`/`REV`/`CTZ`/`ROTR`/`ROTL` + negative controls.
+local test_domain3_bitops() -> int {
+    ctz_res = select_bitop(#boCtz, 8, 9, 0);
+    ctz_low = match arm64_lower_ctz64(8, 9, true) { (em is Arm64BitopEmit) -> em.words, _ -> [] };
+    alu_clz = emit_intrin_regs([], IR_INTRIN_ID[#clz], 4, 5, 0);
+    alu_ctz = emit_intrin_regs([], IR_INTRIN_ID[#ctz], 8, 9, 0);
+    alu_rev = emit_intrin_regs([], IR_INTRIN_ID[#bswap], 6, 7, 0);
+    neg_cs = match arm64_lower_popcnt64_neon(0, 1, 2, true) { #cryptosafeForbidden -> true, _ -> false };
+    neg_sh = match enc_ror_imm_x(1, 2, 64) { #invalidShift -> true, _ -> false };
+    neg_rg = match enc_clz_x(31, 2) { #invalidReg -> true, _ -> false };
+    if !eq_sel(bit_w(enc_rbit_x(2, 3)), select_bitop(#boRbit, 2, 3, 0), #decRbit) { 30 } else if !eq_sel(
+        bit_w(enc_clz_x(4, 5)),
+        select_bitop(#boClz, 4, 5, 0),
+        #decClz,
+    ) { 31 } else if !eq_sel(bit_w(enc_ror_imm_x(1, 2, 7)), select_bitop(#boRotr, 1, 2, 7), #decExtr)
+        || !eq_sel(bit_w(enc_rol_imm_x(1, 2, 7)), select_bitop(#boRotl, 1, 2, 7), #decExtr)
+        || !eq_sel(bit_w(enc_ror_imm_x(1, 2, 0)), select_extr(1, 2, 2, 0), #decExtr) {
+        32
+    } else if ctz_low.len != 2
+        || gi(ctz_low, 0, -1) != gi(ctz_res.words, 0, -2)
+        || gi(ctz_low, 1, -1) != gi(ctz_res.words, 1, -2) { 33 } else if alu_clz.len != 1
+        || !eq_sel(gi(alu_clz, 0, -1), select_bitop(#boClz, 4, 5, 0), #decClz)
+        || alu_ctz.len != 2
+        || gi(alu_ctz, 0, -1) != gi(ctz_res.words, 0, -2)
+        || gi(alu_ctz, 1, -1) != gi(ctz_res.words, 1, -2)
+        || alu_rev.len != 1
+        || !eq_sel(gi(alu_rev, 0, -1), select_bitop(#boRev, 6, 7, 0), #decRev) { 34 } else if !neg_cs
+        || !neg_sh
+        || !neg_rg
+        || select_bitop(#boRotr, 1, 2, 0).ok
+        || select_bitop(#boRotl, 1, 2, 64).ok { 35 } else { 0 }
+}
+
+/// Domain 4: Guarded `MADD`/`MSUB` & shifted-register `[Xn, Xm, lsl #s]` + negative controls.
+local test_domain4_madd_mem() -> int {
+    pol = default_select_policy();
+    wm = madd_w(enc_madd_x(0, 1, 2, 3));
+    ws = madd_w(enc_msub_x(4, 5, 6, 7));
+    f64_ld = arm64_encode_f64_ldr_lsl3(8, 31, 10);
+    f64_st = arm64_encode_f64_str_lsl3(8, 9, 10);
+    idx_ld = addr_w(enc_a64_reg_lsl3(true, false, 0, 1, 2));
+    idx_fp = addr_w(enc_a64_reg_lsl3(false, true, 8, 9, 10));
+    pf_ld = perf_enc_lsl3(true, false, 0, 1, 2);
+    pf_st = perf_enc_lsl3(false, true, 8, 9, 10);
+    neg_cs = match encode_madd_checked(MADD_KIND[#madd], 0, 1, 2, 3, feat_fp(), false, true) {
+        #cryptosafeViolation -> true,
+        _ -> false,
+    };
+    neg_xm = match enc_a64_reg_lsl3(true, false, 0, 1, 31) { #invalidReg -> true, _ -> false };
+    if !eq_sel(wm, select_madd_msub(false, 0, 1, 2, 3, pol), #decMadd)
+        || !eq_sel(ws, select_madd_msub(true, 4, 5, 6, 7, pol), #decMsub) { 40 } else if !eq_sel(
+        f64_ld,
+        select_shifted_mem_sp(false, #mwF64, 8, 31, 10, 3),
+        #decLdrReg,
+    )
+        || !eq_sel(f64_st, select_shifted_mem_sp(true, #mwF64, 8, 9, 10, 3), #decStrReg) {
+        41
+    } else if !eq_sel(idx_ld, select_shifted_mem(false, #mwU64, 0, 1, 2, 3), #decLdrReg)
+        || idx_fp != f64_st
+        || pf_ld != idx_ld
+        || pf_st != f64_st { 42 } else if !neg_cs
+        || select_madd_msub(false, 0, 1, 2, 3, pol_checked()).ok
+        || select_madd_msub(true, 0, 1, 2, 3, pol_crypto()).ok { 43 } else if !neg_xm
+        || arm64_encode_f64_ldr_lsl3(0, 1, 31) != -1
+        || perf_enc_lsl3(true, false, 0, 1, 31) >= 0
+        || select_shifted_mem(false, #mwU64, 0, 1, 2, 2).ok
+        || select_shifted_mem(false, #mwU8, 0, 1, 2, 1).ok { 44 } else { 0 }
+}
+
+/// Domain 5: NEON `f32x4` lowering, strict IEEE-754 & `@cryptosafe` negative controls.
+local test_domain5_neon_f32x4() -> int {
+    st = default_select_policy();
+    ap = pol_approx();
+    cs = pol_crypto();
+    wa = neon_w(enc_fadd_4s(0, 1, 2));
+    ws = neon_w(enc_fsub_4s(0, 1, 2));
+    wm = neon_w(enc_fmul_4s(0, 1, 2));
+    wd = neon_w(enc_fdiv_4s(0, 1, 2));
+    wf = neon_w(enc_fmla_4s(0, 1, 2, true));
+    wp = neon_w(enc_faddp_4s(0, 1, 2));
+    we = neon_w(enc_eor_16b(0, 1, 2));
+    d4 = neon_w(enc_dup_4s_lane(3, 4, 2));
+    ds = neon_w(enc_dup_s_lane(5, 6, 3));
+    lq = neon_w(enc_ldr_q(7, 31, 32));
+    sq = neon_w(enc_str_q(7, 8, 48));
+    h_ap = select_neon_hadd_f32x4(0, 1, 2, ap);
+    h_cs = select_neon_hadd_f32x4(0, 1, 2, cs);
+    neg_fma = match enc_fmla_4s(0, 1, 2, false) { #strictFpContractForbidden -> true, _ -> false };
+    neg_cs = match emit_neon_f32x4_loop(#axpyF32, true, 3, true, true) {
+        #cryptosafeSkipped -> true,
+        _ -> false,
+    };
+    neg_ln = match enc_dup_4s_lane(0, 1, 4) { #invalidLane -> true, _ -> false };
+    neg_al = match enc_ldr_q(0, 1, 8) { #unalignedOffset -> true, _ -> false };
+    neg_rg = match enc_str_q(0, 1, 65536) { #offsetOutOfRange -> true, _ -> false };
+    if !eq_sel(wa, select_neon_f32x4_op(#nvFadd, 0, 1, 2, st), #decNeonFadd4s)
+        || dec_f32x4_word(wa).kind != #fadd4s
+        || !eq_sel(ws, select_neon_f32x4_op(#nvFsub, 0, 1, 2, st), #decNeonFsub4s)
+        || !eq_sel(wm, select_neon_f32x4_op(#nvFmul, 0, 1, 2, st), #decNeonFmul4s)
+        || !eq_sel(wd, select_neon_f32x4_op(#nvFdiv, 0, 1, 2, st), #decNeonFdiv4s) { 50 } else if !eq_sel(
+        wf,
+        select_neon_f32x4_op(#nvFmla, 0, 1, 2, ap),
+        #decNeonFmla4s,
+    )
+        || !eq_sel(wp, select_neon_f32x4_op(#nvFaddp, 0, 1, 2, ap), #decNeonFaddp4s)
+        || !eq_sel(we, select_neon_f32x4_op(#nvEor16b, 0, 1, 2, cs), #decNeonEor16b) { 51 } else if !eq_sel(
+        d4,
+        select_neon_dup_lane(false, 3, 4, 2),
+        #decNeonDup4s,
+    )
+        || dec_f32x4_word(d4).imm != 2
+        || !eq_sel(ds, select_neon_dup_lane(true, 5, 6, 3), #decNeonDupS)
+        || !eq_sel(lq, select_neon_q_mem_sp(false, 7, 31, 32), #decLdrQ)
+        || !eq_sel(sq, select_neon_q_mem(true, 7, 8, 48), #decStrQ) { 52 } else if !h_ap.ok
+        || h_ap.words.len != 2
+        || !h_cs.ok
+        || h_cs.words.len != 7 { 53 } else if !neg_fma
+        || !neg_cs
+        || !neg_ln
+        || !neg_al
+        || !neg_rg
+        || select_neon_f32x4_op(#nvFmla, 0, 1, 2, st).ok
+        || select_neon_f32x4_op(#nvFmla, 0, 1, 2, cs).ok
+        || select_neon_f32x4_op(#nvFaddp, 0, 1, 2, st).ok { 54 } else { 0 }
+}
+
+main() -> int {
+    r1 = test_domain1_dense();
+    if r1 != 0 { r1 } else {
+        r2 = test_domain2_csel();
+        if r2 != 0 { r2 } else {
+            r3 = test_domain3_bitops();
+            if r3 != 0 { r3 } else {
+                r4 = test_domain4_madd_mem();
+                if r4 != 0 { r4 } else { test_domain5_neon_f32x4() }
+            }
+        }
+    }
+}
