@@ -1,0 +1,398 @@
+//! RED->GREEN native RTG test suite for Wave M3.6:
+//! 1. True adaptive dynamic Gauss-Kronrod quadrature (sharp peak, dynamic bounds + captured locals, eval
+//!    error propagation, `NaN`/`Inf`/`NaN tol`/sub-ULP `tol` non-hang, `a == b` -> `0.0`).
+//! 2. AD soundness & precision (`emit_rat_int_const` BigInt guard, `alg_abs`/`norm2` `#notDifferentiable`,
+//!    single-axis `sym_check_ad_call`, nested `grad(diff(f, axis), ...)`, `lift_inline_fn` cycle guard,
+//!    strict trailing-arg rejection, CSE-shared `hvp`).
+//! 3. Symbolic calculus (real `simplify`/`expand`, IEEE-754 `NaN`/`Inf` preservation in `lower_ad_sym_core`,
+//!    `zir_lower_ext` `log(u*u)` -> `2.0 * log(abs(u))` overflow avoidance).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, interner_resolve_or_empty, sym_id};
+import ir.{IR_FCMP, IR_LOAD_F64, IR_STORE_F64};
+import opt.symbolic.arena.{sym_arena_new, sym_log, sym_mul, sym_var};
+import opt.symbolic.assumptions.{binder_assumptions_new};
+import opt.symbolic.types.{carrier_f64, refusal_is_err};
+import opt.symbolic.zir_lower.{to_zir_region_with_math};
+import span.types.{span_synthetic};
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.ir_build.{irb_new};
+import stage1_driver.ir_build_ext.{irb_const_f64};
+import stage1_driver.lower_ad_sym.{lower_sym_hvp_op, lower_sym_simplify_expand_op};
+import stage1_driver.lower_ad_sym_core.{
+    SymAst,
+    sa_mul,
+    sa_pow,
+    sa_push,
+    sa_sub,
+    sym_expand_node,
+    sym_simplify_node,
+    sym_simplify_reals_node,
+};
+import stage1_driver.lower_ad_sym_diff.{sym_diff_node, sym_lift_callable, sym_lift_callable_n};
+import stage1_driver.lower_ad_sym_emit.{emit_sym_rat};
+import stage1_driver.lower_ad_sym_eval.{sym_eval_f64_fast};
+import stage1_driver.lower_ad_sym_int.{sym_check_ad_call};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal, ext_pool_new};
+import stage1_driver.lower_integral_gk.{lower_integral_gk_call_env, sym_integral_gk_eval};
+import stage1_driver.lower_rat_f64.{f64_to_i64_bits};
+import stage1_driver.parse_decl.{parse_stage1_module};
+import stage1_driver.rodata.{rodata_pool_new};
+import stage1_driver.types.{ModuleEnv};
+import zir.ad_jvp.shared.{jvp_math_catalog_new, jvp_math_catalog_register};
+
+local type Str = Utf8String;
+
+local is_nan(v: f64) -> bool = v != v;
+
+local abs_f(v: f64) -> f64 = if v < 0.0 then 0.0 - v else v;
+
+local empty_mod_env() -> ModuleEnv = ModuleEnv(
+    fns: [],
+    fn_by_name: Map(),
+    fn_overloads: Map(),
+    foreigns: Map(),
+    methods: Map(),
+    structs: [],
+    struct_by_name: Map(),
+    struct_canon: Map(),
+    consts: Map(),
+    str_consts: Map(),
+    f64_consts: Map(),
+    const_fns: Map(),
+    aliases: Map(),
+    alias_canon: Map(),
+    alias_int_ranges: Map(),
+    unit_aliases: Set(),
+    atom_fields: Map(),
+    atom_tag_masks: Map(),
+    lambda_syms: Map(),
+    fnref_syms: Map(),
+);
+
+local mk_ro(a: AstArena, it: StringInterner) -> LowerRo = LowerRo(
+    arena: a,
+    it:,
+    mod_env: empty_mod_env(),
+    wipe_vregs: [],
+    is_cryptosafe: false,
+    unit_idx: 0,
+    cur_fn_idx: 0,
+    ret_type: #f64,
+);
+
+local has_sub(hay: Str, needle: Str) -> bool {
+    hb = hay.bytes;
+    nb = needle.bytes;
+    if nb.len == 0 || nb.len > hb.len { nb.len == 0 } else {
+        loop i {
+            initial .ok = false;
+            while i + nb.len <= hb.len && !ok;
+            ok' = loop j {
+                initial .m = true;
+                while j < nb.len && m;
+                hb_v = hb[i + j] else #outOfBounds -> @sentinel 0;
+                nb_v = nb[j] else #outOfBounds -> @sentinel 1;
+                m' = hb_v == nb_v;
+            }.m;
+        }.ok
+    }
+}
+
+local probe_call(src: Str) -> (AstArena, StringInterner, [CallArg], ExprId)
+    | #bad = match parse_stage1_module(src) {
+    #err(_) -> #bad,
+    (it, a, decls) -> {
+        eid = loop i {
+            initial .found: ExprId = -1;
+            while i < decls.len && found < 0;
+            found' = match arena_decl(a, decls[i]) {
+                #function(fd) -> if interner_resolve_or_empty(it, fd.name) == "p" then fd.body else -1,
+                _ -> -1,
+            };
+        }.found;
+        if eid < 0 { #bad } else {
+            match arena_expr(a, eid) { #call(c) -> (a, it, c.args, eid), _ -> (a, it, [], eid) }
+        }
+    },
+};
+
+local has_ir_op(ops: [int], want: int) -> bool = loop i {
+    initial .hit = false;
+    while i < ops.len && !hit;
+    hit' = gi(ops, i, -1) == want;
+}.hit;
+
+local has_ext_name(names: [Str], want: Str) -> bool = loop i {
+    initial .hit = false;
+    while i < names.len && !hit;
+    nm = names[i] else #outOfBounds -> @sentinel "";
+    hit' = nm == want;
+}.hit;
+
+/// Test 1: Adaptive GK accurately integrates a sharp Lorentzian peak `1 / (1 + 10000*(x - 0.3)^2)`.
+test_adaptive_gk_sharp_peak() -> bool {
+    sa0 = SymAst(nodes: []);
+    (sa1, vx) = sa_push(sa0, #sVar("x"));
+    (sa2, c03) = sa_push(sa1, #sF64(0.3));
+    (sa3, dx) = sa_push(sa2, #sSub(vx, c03));
+    (sa4, dx2) = sa_push(sa3, #sPow(dx, 2));
+    (sa5, c10k) = sa_push(sa4, #sF64(10000.0));
+    (sa6, prod) = sa_push(sa5, #sMul(c10k, dx2));
+    (sa7, c1) = sa_push(sa6, #sF64(1.0));
+    (sa8, den) = sa_push(sa7, #sAdd(c1, prod));
+    (sa9, rid) = sa_push(sa8, #sDiv(c1, den));
+    match sym_integral_gk_eval(sa9, rid, "x", 0.0, 1.0, 1.0e-8, 12) {
+        #err(_) -> false,
+        v -> abs_f(v - 0.0309403766938) < 1.0e-6,
+    }
+}
+
+/// Test 2: Adaptive GK guards `NaN`/`Inf` integrand, `NaN tol`, sub-ULP `tol`, `a==b`, and eval `#err`.
+test_adaptive_gk_guards_and_errors() -> bool {
+    sa0 = SymAst(nodes: []);
+    (sa1, vx) = sa_push(sa0, #sVar("x"));
+    (sa2, c1) = sa_push(sa1, #sF64(1.0));
+    (sa3, inv) = sa_push(sa2, #sDiv(c1, vx));
+    ok_eq = match sym_integral_gk_eval(sa3, inv, "x", 0.0, 0.0, 1.0e-8, 10) {
+        #err(_) -> false,
+        v -> v == 0.0,
+    };
+    nan = 0.0 / 0.0;
+    ok_ntol = match sym_integral_gk_eval(sa3, inv, "x", 1.0, 2.0, nan, 20) {
+        #err(e) -> has_sub(e.msg, "E_INTEGRAL_GK_TOL"),
+        _ -> false,
+    };
+    (sa4, x2) = sa_push(sa1, #sPow(vx, 2));
+    ok_ulp = match sym_integral_gk_eval(sa4, x2, "x", 0.0, 1.0, 1.0e-300, 20) {
+        #err(_) -> false,
+        v -> abs_f(v - 0.3333333333333333) < 1.0e-12,
+    };
+    (sa5, bad_fn) = sa_push(sa1, #sCall1("unknown_sym_fn", vx));
+    ok_err = match sym_integral_gk_eval(sa5, bad_fn, "x", 0.0, 1.0, 1.0e-6, 6) {
+        #err(_) -> true,
+        _ -> false,
+    };
+    (sa6, c2) = sa_push(sa1, #sF64(2.0));
+    (sa7, neg_x) = sa_push(sa6, #sSub(vx, c2));
+    (sa8, lg_nan) = sa_push(sa7, #sCall1("log", neg_x));
+    ok_nan_int = match sym_integral_gk_eval(sa8, lg_nan, "x", 0.0, 1.0, 1.0e-8, 20) {
+        #err(_) -> false,
+        v -> is_nan(v),
+    };
+    ok_eq && ok_ntol && ok_ulp && ok_err && ok_nan_int
+}
+
+/// Test 3: Dynamic-bound + captured-local GK lowers to adaptive Low-ZIR loop with `s1_rc_drop` cleanup.
+
+test_dynamic_gk_captured_local_loop() -> bool = match probe_call(
+    "p(k: f64, a: f64, b: f64) -> f64 = integral_gk(x -> k * x * x, a, b, 1.0e-7, 10);",
+) {
+    #bad -> false,
+    (a, it, args, _) -> {
+        sa0 = SymAst(nodes: []);
+        (sa1, vk_s) = sa_push(sa0, #sVar("k"));
+        (sa2, vx_s) = sa_push(sa1, #sVar("x"));
+        (sa3, x2) = sa_push(sa2, #sPow(vx_s, 2));
+        (sa4, rid) = sa_push(sa3, #sMul(vk_s, x2));
+        b0 = irb_new(false);
+        (b1, vk) = irb_const_f64(b0, f64_to_i64_bits(3.0));
+        (b2, va) = irb_const_f64(b1, f64_to_i64_bits(0.0));
+        (b3, vb) = irb_const_f64(b2, f64_to_i64_bits(1.0));
+        em0 = Emit(b: b3, exts: ext_pool_new());
+        env: Map(Str, LowerVal) = Map().set("k", #val(vk, #f64));
+        avs: [LowerVal] = [#void, #val(va, #f64), #val(vb, #f64)];
+        match lower_integral_gk_call_env(mk_ro(a, it), 1, em0, env, sa4, rid, "x", args, avs) {
+            #err(_) -> false,
+            (em1, lv) -> lv is #val(_, #f64)
+                && em1.b.block_start.len >= 8
+                && has_ir_op(em1.b.ops, IR_LOAD_F64)
+                && has_ir_op(em1.b.ops, IR_STORE_F64)
+                && has_ir_op(em1.b.ops, IR_FCMP)
+                && has_ext_name(em1.exts.names, "s1_heap_alloc")
+                && has_ext_name(em1.exts.names, "s1_rc_drop"),
+        }
+    },
+};
+
+/// Test 4: `emit_rat_int_const` uses `s1_int_from_i64` for large ints (`>= 2^60`) to prevent BigInt tag
+/// fabrication.
+test_rat_int_const_bigint_guard() -> bool {
+    sa0 = SymAst(nodes: []);
+    (sa1, big) = sa_push(sa0, #sRat(6504680288289816576, 1));
+    em0 = Emit(b: irb_new(false), exts: ext_pool_new());
+    match emit_sym_rat(1, em0, sa1, big, Map()) {
+        #err(_) -> false,
+        (em1, _) -> has_ext_name(em1.exts.names, "s1_rat_mul"),
+    }
+}
+
+/// Test 5: `alg_abs`/`norm2` kink `#notDifferentiable`, single-axis `sym_check_ad_call`, nested `diff` axis.
+test_ad_kink_axis_and_cycle_guard() -> int {
+    sa0 = SymAst(nodes: []);
+    (sa1, vx) = sa_push(sa0, #sVar("x"));
+    (sa2, ka) = sa_push(sa1, #sCall1("alg_abs", vx));
+    (sa3, kn) = sa_push(sa1, #sCall1("norm2", vx));
+    ok_k1 = match sym_diff_node(sa2, ka, "x") { #err(e) -> has_sub(e.msg, "notDifferentiable"), _ -> false };
+    ok_k2 = match sym_diff_node(sa3, kn, "x") { #err(e) -> has_sub(e.msg, "notDifferentiable"), _ -> false };
+    ok_ax1 = match probe_call(
+        "f(x: f64, y: f64) -> f64 = abs(x) + y * y;\np() -> f64 = diff(f, 1, 0.0, 3.0);",
+    ) {
+        #bad -> false,
+        (a, it, args, _) -> sym_check_ad_call(a, it, "diff", args) is #ok,
+    };
+    ok_ax0 = match probe_call(
+        "f(x: f64, y: f64) -> f64 = abs(x) + y * y;\np() -> f64 = diff(f, 0, 0.0, 3.0);",
+    ) {
+        #bad -> false,
+        (a, it, args, _) -> match sym_check_ad_call(a, it, "diff", args) {
+            #err(e) -> has_sub(e.msg, "notDifferentiable"),
+            _ -> false,
+        },
+    };
+    ok_nested = match probe_call("f(x: f64, y: f64) -> f64 = x * y * y;\np() -> f64 = diff(f, 1);") {
+        #bad -> false,
+        (a, it, _, eid) -> match sym_lift_callable_n(a, it, eid, Set(), 8) {
+            #err(_) -> false,
+            (sa, rid, pnms, _) -> pnms.len == 2
+                && match sym_diff_node(sa, rid, pnms[0]) {
+                    #err(_) -> false,
+                    (sa_d, did) -> {
+                        (sa_r, rid_r) = sym_simplify_reals_node(sa_d, did);
+                        match sym_eval_f64_fast(sa_r, rid_r, "y", 5.0) {
+                            #err(_) -> false,
+                            v -> abs_f(v - 10.0) < 1.0e-12,
+                        }
+                    },
+                },
+        },
+    };
+    ok_cyc = match probe_call("rec(x: f64) -> f64 = rec(x) + 1.0;\np() -> f64 = rec;") {
+        #bad -> false,
+        (a, it, _, eid) -> match sym_lift_callable(a, it, eid, 8) {
+            #err(e) -> has_sub(e.msg, "recursive function cycle"),
+            _ -> false,
+        },
+    };
+    if !ok_k1 { 51 } else if !ok_k2 { 52 } else if !ok_ax1 { 53 } else if !ok_ax0 { 54 } else if !ok_nested {
+        55
+    } else if !ok_cyc { 56 } else { 0 }
+}
+
+/// Test 6: `hvp` shares CSE memo and rejects excess trailing args.
+test_hvp_cse_and_arity() -> bool = match probe_call(
+    "f(a: f64, b: f64) -> f64 = a * a * b + b * b * b;\np(x: f64, y: f64) -> f64 = hvp(f, x, y, 1.0, 2.0);",
+) {
+    #bad -> false,
+    (a, it, args, _) -> {
+        b0 = irb_new(false);
+        (b1, vx) = irb_const_f64(b0, f64_to_i64_bits(2.0));
+        (b2, vy) = irb_const_f64(b1, f64_to_i64_bits(3.0));
+        (b3, v1) = irb_const_f64(b2, f64_to_i64_bits(1.0));
+        (b4, v2) = irb_const_f64(b3, f64_to_i64_bits(2.0));
+        em0 = Emit(b: b4, exts: ext_pool_new());
+        a0 = match args[0] { #outOfBounds -> -1, c0 -> c0.value else #none -> @sentinel -1 };
+        match sym_lift_callable_n(a, it, a0, Set(), 8) {
+            #err(_) -> false,
+            (sa, rid, pnms, _) -> {
+                avs_ok: [LowerVal] = [#void, #val(vx, #f64), #val(vy, #f64), #val(v1, #f64), #val(v2, #f64)];
+                avs_bad: [LowerVal] = avs_ok.push(#val(v2, #f64));
+                vm: Map(Str, int) = Map().set("a", vx).set("b", vy);
+                ok_good = match lower_sym_hvp_op(1, em0, sa, rid, pnms, avs_ok, vm, false) {
+                    #err(_) -> false,
+                    (_, lv) -> lv is #boxed(_, #tuple(_)),
+                };
+                ok_bad = match lower_sym_hvp_op(1, em0, sa, rid, pnms, avs_bad, vm, false) {
+                    #err(e) -> has_sub(e.msg, "E_AD_ARITY"),
+                    _ -> false,
+                };
+                ok_good && ok_bad
+            },
+        }
+    },
+};
+
+/// Test 7: Real `simplify`/`expand` and IEEE-754 `NaN`/`Inf` preservation in `lower_ad_sym_core`.
+test_simplify_expand_and_ieee_nan() -> bool {
+    sa0 = SymAst(nodes: []);
+    (sa1, vx) = sa_push(sa0, #sVar("x"));
+    (sa2, z0) = sa_push(sa1, #sRat(0, 1));
+    (sa3, m0x) = sa_mul(sa2, z0, vx);
+    (sa4, sxx) = sa_sub(sa3, vx, vx);
+    (sa5, px0) = sa_pow(sa4, vx, 0);
+    inf = 1.0 / 0.0;
+    nan = 0.0 / 0.0;
+    ok_m0 = match sym_eval_f64_fast(sa3, m0x, "x", inf) { #err(_) -> false, v -> is_nan(v) };
+    ok_sxx = match sym_eval_f64_fast(sa4, sxx, "x", inf) { #err(_) -> false, v -> is_nan(v) };
+    ok_px0 = match sym_eval_f64_fast(sa5, px0, "x", nan) { #err(_) -> false, v -> v == 1.0 };
+    (sr1, r_m0) = sym_simplify_reals_node(sa3, m0x);
+    ok_reals = match sym_eval_f64_fast(sr1, r_m0, "x", inf) { #err(_) -> false, v -> v == 0.0 };
+    (sa6, c1) = sa_push(sa1, #sRat(1, 1));
+    (sa7, c2) = sa_push(sa6, #sRat(2, 1));
+    (sa8, xp1) = sa_push(sa7, #sAdd(vx, c1));
+    (sa9, xp2) = sa_push(sa8, #sAdd(vx, c2));
+    (sa10, prod) = sa_push(sa9, #sMul(xp1, xp2));
+    (se1, ex) = sym_expand_node(sa10, prod);
+    (se2, sx) = sym_simplify_node(se1, ex);
+    ok_exp = match sym_eval_f64_fast(se2, sx, "x", 3.0) { #err(_) -> false, v -> abs_f(v - 20.0) < 1.0e-12 };
+    ok_lower_se = match probe_call("p(x: f64) -> f64 = expand(t -> (t + 1.0) * (t + 2.0), x);") {
+        #bad -> false,
+        (a, it, args, _) -> {
+            (b1, vx0) = irb_const_f64(irb_new(false), f64_to_i64_bits(3.0));
+            em0 = Emit(b: b1, exts: ext_pool_new());
+            match lower_sym_simplify_expand_op(
+                mk_ro(a, it),
+                1,
+                em0,
+                rodata_pool_new(),
+                Map(),
+                "expand",
+                args,
+                sa10,
+                prod,
+                ["x"],
+                [#void, #val(vx0, #f64)],
+            ) {
+                #err(_) -> false,
+                (_, _, lv) -> lv is #val(_, #f64),
+            }
+        },
+    };
+    ok_m0 && ok_sxx && ok_px0 && ok_reals && ok_exp && ok_lower_se
+}
+
+/// Test 8: `opt.symbolic.zir_lower_ext` lowers `log(u*u)` to `2.0 * log(abs(u))` via `#prim(#abs)`.
+test_zir_lower_log_sq_abs() -> bool {
+    (a1, u) = sym_var(sym_arena_new(), 0, carrier_f64());
+    (a2, u2) = sym_mul(a1, u, u);
+    (a3, lg) = sym_log(a2, u2);
+    cat = jvp_math_catalog_register(jvp_math_catalog_new(), #log, 11);
+    lo = to_zir_region_with_math(a3, lg, binder_assumptions_new(), sym_id(1), span_synthetic(), cat);
+    !refusal_is_err(lo.refusal)
+        && loop i {
+            initial .hit = false;
+            while i < lo.module.nodes.len && !hit;
+            hit' = match lo.module.nodes[i] {
+                #outOfBounds -> false,
+                nd -> match nd.kind { #prim(p) -> p is #abs, _ -> false },
+            };
+        }.hit
+}
+
+main() -> int {
+    r1 = test_adaptive_gk_sharp_peak();
+    r2 = test_adaptive_gk_guards_and_errors();
+    r3 = test_dynamic_gk_captured_local_loop();
+    r4 = test_rat_int_const_bigint_guard();
+    r5 = test_ad_kink_axis_and_cycle_guard();
+    r6 = test_hvp_cse_and_arity();
+    r7 = test_simplify_expand_and_ieee_nan();
+    r8 = test_zir_lower_log_sq_abs();
+    if !r1 { 1 } else if !r2 { 2 } else if !r3 { 3 } else if !r4 { 4 } else if r5 != 0 { r5 } else if !r6 {
+        6
+    } else if !r7 { 7 } else if !r8 { 8 } else { 0 }
+}

@@ -1,22 +1,76 @@
-//! Fail-closed AD IR lowering helpers (`grad`/`jvp`/`vjp`/`hvp`/`diff`/`integral`) and `any.push` RC lowering
-//! (`PortCaps = []`) for `stage1_driver`.
+//! Fail-closed AD IR lowering helpers, symbolic `simplify`/`expand`, CSE HVP, adaptive dynamic GK Low-ZIR
+//! loop emission, and `any.push` RC lowering (`PortCaps = []`) for `stage1_driver`.
 
 PortCaps = [];
 
 import bytes_util.{gi};
-import stage1_driver.ir_build.{irb_const_i64};
-import stage1_driver.ir_build_ext.{irb_mark_rc};
+import inst.{CC_E, CC_G, CC_GE, CC_L, CC_LE};
+import intern.interner.{interner_resolve_or_empty};
+import ir.{
+    IR_ADD,
+    IR_AND,
+    IR_CMP,
+    IR_FADD,
+    IR_FCMP,
+    IR_FMUL,
+    IR_FSUB,
+    IR_LOAD_F64,
+    IR_LOAD_I64,
+    IR_OR,
+    IR_SELECT,
+    IR_SHL,
+    IR_STORE_F64,
+    IR_STORE_I64,
+    IR_SUB,
+    TY_F64,
+    TY_I64,
+};
+import syntax.ast.{arena_expr};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.ir_build_ext.{irb_block_param_ty, irb_const_f64};
+import stage1_driver.lower_ad_sym_core.{SymAst, sym_expand_node, sym_simplify_node, sym_simplify_reals_node};
+import stage1_driver.lower_ad_sym_diff.{sym_diff_node};
+import stage1_driver.lower_ad_sym_emit.{emit_sym_f64, emit_sym_f64_memo, emit_sym_rat, emit_sym_rat_memo};
+import stage1_driver.lower_ad_sym_emit_int.{emit_sym_int, sym_build_vmap, sym_lv_vreg};
 import stage1_driver.lower_box.{box_val_to_word, emit_rt_call, emit_rt_call_f64, val_type_of};
-import stage1_driver.lower_frames.{Emit, LowerVal};
-import stage1_driver.rc_meta.{RC_KIND};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
+import stage1_driver.lower_rat_f64.{f64_to_i64_bits};
+import stage1_driver.rc_lower.{emit_alloc_words_rc};
+import stage1_driver.rodata.{RodataPool};
 import stage1_driver.s1_types.{S1Type};
 import stage1_driver.types.{CompileErr, err_lower};
 
 local type Str = Utf8String;
 
-local rc1(fc: int, em: Emit, s: Str, a: [int]) -> (Emit, int) = emit_rt_call(fc, em, s, a);
+local fop_s(b: IrBuilder, op: int, x: int, y: int) -> (IrBuilder, int) = irb_emit(
+    b,
+    op,
+    TY_F64,
+    x,
+    y,
+    0,
+    0,
+    0,
+);
 
-local rf(fc: int, em: Emit, s: Str, a: [int]) -> (Emit, int) = emit_rt_call_f64(fc, em, s, a);
+local arg_eid_s(args: [CallArg], i: int) -> ExprId = match args[i] {
+    #outOfBounds -> -1,
+    ca -> ca.value else #none -> @sentinel -1,
+};
+
+local lv_at_s(avs: [LowerVal], i: int) -> LowerVal = avs[i] else #outOfBounds -> @sentinel #void;
 
 /// Boxes all lowered arguments [avs] into 64-bit runtime words.
 sym_box_args(fn_cnt: int, em: Emit, avs: [LowerVal]) -> (Emit, [int]) | CompileErr {
@@ -53,15 +107,6 @@ ad_fn_params(avs: [LowerVal]) -> [S1Type] = if avs.len > 0 {
     match val_type_of(avs[0]) { #fn(ps, _) -> ps, _ -> [] }
 } else { [] };
 
-local wrap_ret(fc: int, em: Emit, r: int, rty: S1Type) -> (Emit, LowerVal) = if rty is #f64 {
-    (em3, fv) = rf(fc, em, "s1_f64_from_bits", [r]);
-    (em3, #val(fv, #f64))
-} else if rty is #int {
-    (Emit(b: irb_mark_rc(em.b, r, RC_KIND[#int]), exts: em.exts), #val(r, #int))
-} else if ty_is_rc(rty) { (Emit(b: irb_mark_rc(em.b, r, RC_KIND[#ptr]), exts: em.exts), #val(r, rty)) } else {
-    (em, #val(r, rty))
-};
-
 /// Fails closed on dynamic opaque HVP lowering instead of falling back to finite differences.
 lower_ad_hvp_multi(_fc: int, _em: Emit, _avs: [LowerVal]) -> (Emit, LowerVal) | CompileErr = err_lower(
     "E_AD_UNSUPPORTED: exact symbolic HVP required; finite-difference fallback disabled",
@@ -77,33 +122,178 @@ lower_ad_diff_axis(_fc: int, _em: Emit, _avs: [LowerVal]) -> (Emit, LowerVal) | 
     "E_AD_UNSUPPORTED: exact symbolic diff required; finite-difference fallback disabled",
 );
 
-/// Lowers `expand`/`simplify`; fails closed with `#noClosedForm` on dynamic opaque `integral` lowering.
-lower_ad_symbolic_ext(fc: int, em: Emit, cname: Str, avs: [LowerVal]) -> (Emit, LowerVal)
+/// Fails closed on dynamic opaque `integral`/`simplify`/`expand` lowering.
+lower_ad_symbolic_ext(_fc: int, _em: Emit, cname: Str, _avs: [LowerVal]) -> (Emit, LowerVal)
     | CompileErr = if cname == "integral" {
     err_lower("E_INTEGRAL_NO_CLOSED_FORM: #noClosedForm — exact symbolic integral required")
 } else {
-    rty = if avs.len > 0 { match val_type_of(avs[0]) { #fn(_, rt) -> rt, _ -> #any } } else { #any };
-    is_laws = avs.len == 1 || avs.len == 2 && match val_type_of(avs[1]) { #atom(_) -> true, _ -> false };
-    if (cname == "expand" || cname == "simplify") && is_laws && avs.len >= 1 { (em, avs[0]) } else {
-        match sym_box_args(fc, em, avs) {
+    err_lower("E_AD_UNSUPPORTED: exact symbolic `" ++ cname ++ "` required; dynamic no-op fallback disabled")
+};
+
+/// Lowers `simplify(f, x... [, laws: #reals])` and `expand(f, x... [, laws: #reals])` symbolically.
+lower_sym_simplify_expand_op(
+    ro: LowerRo,
+    fc: int,
+    em: Emit,
+    rd: RodataPool,
+    env: Map(Str, LowerVal),
+    cname: Str,
+    args: [CallArg],
+    sa: SymAst,
+    rid: int,
+    pnms: [Str],
+    avs: [LowerVal],
+) -> (Emit, RodataPool, LowerVal) | CompileErr {
+    last_i = avs.len - 1;
+    has_laws = last_i >= 1 && match val_type_of(lv_at_s(avs, last_i)) { #atom(_) -> true, _ -> false };
+    is_reals = has_laws
+        && match arena_expr(ro.arena, arg_eid_s(args, last_i)) {
+            #atom(s) -> interner_resolve_or_empty(ro.it, s) == "reals",
+            _ -> false,
+        };
+    val_cnt = if has_laws then avs.len - 1 else avs.len;
+    if val_cnt != 1 + pnms.len {
+        err_lower("E_AD_ARITY: `" ++ cname ++ "` expects f and exact parameter count")
+    } else {
+        (s1, r1) = if cname == "expand" then sym_expand_node(sa, rid) else (sa, rid);
+        (s2, r2) = if is_reals then sym_simplify_reals_node(s1, r1) else sym_simplify_node(s1, r1);
+        ty_x = val_type_of(lv_at_s(avs, 1));
+        want: S1Type = if ty_x is #int { #int } else if ty_x is #rat { #rat } else { #f64 };
+        match sym_build_vmap(ro, em, pnms, avs, 1, want, env, s2) {
             #err(e) -> #err(e),
-            (em1, ws) -> {
-                (w0, w1, w2) = (gi(ws, 0, 0), gi(ws, 1, 0), gi(ws, 2, 0));
-                if (cname == "expand" || cname == "simplify")
-                    && avs.len == 3
-                    && !match val_type_of(avs[2]) { #atom(_) -> true, _ -> false } {
-                    (em2, r) = rc1(fc, em1, "s1_ad_eval2", [w0, w1, w2]);
-                    wrap_ret(fc, em2, r, rty)
-                } else {
-                    rcf = if avs.len >= 2 && ty_is_rc(val_type_of(avs[1])) then 1 else 0;
-                    (b1, rfv) = irb_const_i64(em1.b, rcf);
-                    (em2, r) = rc1(fc, Emit(b: b1, exts: em1.exts), "s1_ad_eval_rc", [w0, w1, rfv]);
-                    wrap_ret(fc, em2, r, rty)
+            (em_v, vm) -> if want is #int {
+                match emit_sym_int(fc, em_v, rd, s2, r2, vm) {
+                    #err(e) -> #err(e),
+                    (e1, rd1, rv) -> (e1, rd1, #val(rv, #int)),
                 }
+            } else {
+                res_e = if want is #rat { emit_sym_rat(fc, em_v, s2, r2, vm) } else {
+                    emit_sym_f64(fc, em_v, s2, r2, vm)
+                };
+                match res_e { #err(e) -> #err(e), (e1, rv) -> (e1, rd, #val(rv, want)) }
             },
         }
     }
+}
+
+local emit_val_m_s(
+    fc: int,
+    em: Emit,
+    sa: SymAst,
+    nid: int,
+    vm: Map(Str, int),
+    mm: Map(int, int),
+    is_rat: bool,
+) -> (Emit, int, Map(int, int)) | CompileErr = if is_rat { emit_sym_rat_memo(fc, em, sa, nid, vm, mm) } else {
+    emit_sym_f64_memo(fc, em, sa, nid, vm, mm)
 };
+
+local emit_mul_s(fc: int, em: Emit, a: int, b: int, is_rat: bool) -> (Emit, int) = if is_rat {
+    emit_rt_call(fc, em, "s1_rat_mul", [a, b])
+} else {
+    (b1, r) = fop_s(em.b, IR_FMUL, a, b);
+    (Emit(b: b1, exts: em.exts), r)
+};
+
+local emit_add_s(fc: int, em: Emit, a: int, b: int, is_rat: bool) -> (Emit, int) = if is_rat {
+    emit_rt_call(fc, em, "s1_rat_add", [a, b])
+} else {
+    (b1, r) = fop_s(em.b, IR_FADD, a, b);
+    (Emit(b: b1, exts: em.exts), r)
+};
+
+local pack_hvp_vals(fc: int, em: Emit, vs: [int], is_rat: bool) -> (Emit, LowerVal) {
+    st = loop i {
+        initial .cur = em;
+        initial .ws: [int] = [];
+        initial .fl: [bool] = [];
+        initial .ts: [S1Type] = [];
+        while i < vs.len;
+        (e1, w) = if is_rat { (cur, gi(vs, i, 0)) } else {
+            emit_rt_call(fc, cur, "s1_f64_to_bits", [gi(vs, i, 0)])
+        };
+        (cur', ws', fl', ts') = (e1, ws.push(w), fl.push(is_rat), ts.push(if is_rat then #rat else #f64));
+    };
+    (e2, ptr) = emit_alloc_words_rc(fc, st.cur, st.ws, st.fl);
+    (e2, #boxed(ptr, #tuple(st.ts)))
+}
+
+/// Lowers `hvp(f, x..., dx...)` with shared CSE emission memo and Hessian symmetry caching.
+lower_sym_hvp_op(
+    fc: int,
+    em: Emit,
+    sa: SymAst,
+    rid: int,
+    pnms: [Str],
+    avs: [LowerVal],
+    vm: Map(Str, int),
+    is_rat: bool,
+) -> (Emit, LowerVal) | CompileErr {
+    k = pnms.len;
+    want: S1Type = if is_rat then #rat else #f64;
+    if avs.len != 1 + 2 * k { err_lower("E_AD_ARITY: hvp expects exact f, x..., dx...") } else {
+        st = loop i {
+            initial .cur = em;
+            initial .cs = sa;
+            initial .mm: Map(int, int) = Map();
+            initial .hc: Map(int, int) = Map();
+            initial .hs: [int] = [];
+            initial .err: CompileErr | #none = #none;
+            while i < k && err is #none;
+            (cur', cs', mm', hc', hs', err') = match sym_diff_node(cs, rid, pnms[i]) {
+                #err(e) -> (cur, cs, mm, hc, hs, #err(e)),
+                (s1, d1) -> {
+                    inner = loop j {
+                        initial .ec = cur;
+                        initial .sc = s1;
+                        initial .im = mm;
+                        initial .ih = hc;
+                        initial .acc = -1;
+                        initial .er: CompileErr | #none = #none;
+                        while j < k && 1 + k + j < avs.len && er is #none;
+                        (ec', sc', im', ih', acc', er') = match sym_lv_vreg(lv_at_s(avs, 1 + k + j), want) {
+                            #err(e) -> (ec, sc, im, ih, acc, #err(e)),
+                            dxv -> {
+                                sk = if i > j then j * k + i else i * k + j;
+                                hr: (Emit, SymAst, Map(int, int), Map(int, int), int)
+                                    | CompileErr = match ih.get(sk) {
+                                    #notFound -> match sym_diff_node(sc, d1, pnms[j]) {
+                                        #err(e) -> #err(e),
+                                        (s2, d2) -> match emit_val_m_s(fc, ec, s2, d2, vm, im, is_rat) {
+                                            #err(e) -> #err(e),
+                                            (e3, hv, m2) -> (e3, s2, m2, ih.set(sk, hv), hv),
+                                        },
+                                    },
+                                    hv -> (ec, sc, im, ih, hv),
+                                };
+                                match hr {
+                                    #err(e) -> (ec, sc, im, ih, acc, #err(e)),
+                                    (e3, s2, m2, h2, hij) -> {
+                                        (e4, pr) = emit_mul_s(fc, e3, hij, dxv, is_rat);
+                                        if acc < 0 { (e4, s2, m2, h2, pr, er) } else {
+                                            (e5, sm) = emit_add_s(fc, e4, acc, pr, is_rat);
+                                            (e5, s2, m2, h2, sm, er)
+                                        }
+                                    },
+                                }
+                            },
+                        };
+                    };
+                    match inner.er {
+                        #err(e) -> (cur, inner.sc, inner.im, inner.ih, hs, #err(e)),
+                        #none -> (inner.ec, inner.sc, inner.im, inner.ih, hs.push(inner.acc), err),
+                    }
+                },
+            };
+        };
+        match st.err {
+            #err(e) -> #err(e),
+            #none -> if k == 1 { (st.cur, #val(gi(st.hs, 0, 0), want)) } else {
+                pack_hvp_vals(fc, st.cur, st.hs, is_rat)
+            },
+        }
+    }
+}
 
 /// Lowers `any.push(v)` using `s1_arr_push_rc(..., 1)` whenever `v` has a statically known RC type.
 lower_any_push_rc(fc: int, em: Emit, ptr: int, avs: [LowerVal]) -> (Emit, LowerVal)
@@ -113,7 +303,7 @@ lower_any_push_rc(fc: int, em: Emit, ptr: int, avs: [LowerVal]) -> (Emit, LowerV
         #err(e) -> #err(e),
         (em1, vw) -> {
             (b1, erc) = irb_const_i64(em1.b, 1);
-            (em2, np) = rc1(fc, Emit(b: b1, exts: em1.exts), "s1_arr_push_rc", [ptr, vw, erc]);
+            (em2, np) = emit_rt_call(fc, Emit(b: b1, exts: em1.exts), "s1_arr_push_rc", [ptr, vw, erc]);
             (em2, #arr(np, val_type_of(avs[0]), -1))
         },
     }
