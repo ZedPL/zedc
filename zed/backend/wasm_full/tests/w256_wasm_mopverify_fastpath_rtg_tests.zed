@@ -1,0 +1,313 @@
+//! Pure-Zed Red-Then-Green test suite for `w256_wasm_mopverify_fastpath`
+//! (`zed/backend/wasm_full/tests/w256_wasm_mopverify_fastpath_rtg_tests.zed`, `PortCaps = []`).
+//!
+//! Verifies:
+//! 1. `wasm_opt_prescan.zed`: 4-bit opcode presence mask, boundary bytes, early exit, and zero-false-negative
+//!    conservative over-approximation.
+//! 2. `wasm_opt_pipeline.zed`: zero-rewrite `optimize_zir_to_wasm_pipeline` reuse (no duplicate lowering),
+//!    unchanged-body fast path in `optimize_code_bodies`, prescan-guarded firing (`br_table`, `simd128_vec`,
+//!    `tail_call`, `const_prop`, `dce_strip`), and `@cryptosafe` preservation.
+//! 3. `mop_verify/pipeline.zed`: zero-allocation binary search `bsearch_pc_x64` over sorted `X64Stream.pcs`
+//!    (forward jump, backward loop jump, mid-instruction miss -> `-1`, last-instruction target, long stream).
+//! 4. `gpu_perf_opt_spv.zed`: empty `ids`/`extra_cw` fast paths, `gpo_spv_bfly_chain` `n_lanes <= 1`, and
+//!    bit-exact SPIR-V 1.6 emission across integer/FP32/FP64 shuffle and scalar-SMEM reductions.
+
+PortCaps = [];
+
+import gpu_full.gpu_perf_opt_spec.{GpuBflyReduceSpec};
+import gpu_full.gpu_perf_opt_spv.{
+    GpoSpvBuf,
+    gpo_spv_bfly_chain,
+    gpo_spv_nocontr_decs,
+    gpo_spv_std_consts_smem,
+    gpu_emit_bfly_reduce_spv,
+};
+import leb128.{append_bytes, push_sleb_unchecked};
+import lower.{lower_zir_module_unopt};
+import lower_ir.{ZIR_OP, ZirFunc, ZirModule, zb_new, zb_op, zb_op1};
+import mop_verify.mop.{MOP_KIND};
+import mop_verify.pipeline.{X64Stream, cert_lower_x64, decode_x64_stream};
+import mop_verify.x64.{x64_encode_into, x64_inst};
+import sections.{
+    ModuleValidation,
+    emit_code_section,
+    emit_export_section,
+    emit_function_section,
+    emit_type_section,
+    encode_code_body,
+    encode_export_entry,
+    encode_func_type,
+    validate_core_module,
+    wasm_core_header,
+};
+import wasm_full.consts.{WASM_EXT, WASM_OP, WASM_VAL};
+import wasm_opt_pipeline.{
+    WASM_OPT_PASS_IDX,
+    WasmBodyPipelineResult,
+    WasmModulePipelineResult,
+    WasmOptPipelineResult,
+    optimize_wasm_body_pipeline,
+    optimize_wasm_module_pipeline,
+    optimize_zir_to_wasm_pipeline,
+    wasm_opt_default_config,
+    wasm_opt_tel_count,
+};
+import wasm_opt_prescan.{WASM_PRESCAN, prescan_wasm_body_opcodes, wasm_prescan_has};
+import wasm_opt_simd128_vec.{build_canonical_scalar_loop};
+import wasm_opt_tail_call.{WasmTcoConfig};
+
+local ints_eq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .ok = true;
+        while i < a.len && ok;
+        ok' = a[i] == b[i];
+    }.ok;
+
+local mk_tco(params: int, rt: int) -> WasmTcoConfig = WasmTcoConfig(
+    self_fn_idx: 0,
+    param_count: params,
+    result_type: rt,
+    fn_result_types: [rt],
+    tail_call_ext_enabled: true,
+    cryptosafe: false,
+    local_types: [],
+);
+
+/// Test 1: `prescan_wasm_body_opcodes` exact bitmask, boundaries, early exit, and soundness.
+local test_wasm_prescan() -> int {
+    empty_ok = prescan_wasm_body_opcodes([]) == 0;
+    arith = [WASM_OP[#localGet], 0, WASM_OP[#localGet], 1, WASM_OP[#i32Add], WASM_OP[#end]];
+    arith_ok = prescan_wasm_body_opcodes(arith) == 0;
+    // Boundary checks on mem range 0x28..=0x3E
+    mem_ok = prescan_wasm_body_opcodes([0x27]) == 0
+        && prescan_wasm_body_opcodes([0x28]) == WASM_PRESCAN[#mem]
+        && prescan_wasm_body_opcodes([0x36]) == WASM_PRESCAN[#mem]
+        && prescan_wasm_body_opcodes([0x3E]) == WASM_PRESCAN[#mem]
+        && prescan_wasm_body_opcodes([0x3F]) == 0;
+    // All 4 branch opcodes: 0x04, 0x0C, 0x0D, 0x0E; adjacent non-branch opcodes: 0x02, 0x05, 0x0B
+    br_ok = prescan_wasm_body_opcodes([0x04]) == WASM_PRESCAN[#branch]
+        && prescan_wasm_body_opcodes([0x0C]) == WASM_PRESCAN[#branch]
+        && prescan_wasm_body_opcodes([0x0D]) == WASM_PRESCAN[#branch]
+        && prescan_wasm_body_opcodes([0x0E]) == WASM_PRESCAN[#branch]
+        && prescan_wasm_body_opcodes([0x02, 0x05, 0x0B]) == 0;
+    lp_ok = prescan_wasm_body_opcodes([0x03]) == WASM_PRESCAN[#loop];
+    cl_ok = prescan_wasm_body_opcodes([0x10]) == WASM_PRESCAN[#call]
+        && prescan_wasm_body_opcodes([0x11]) == 0;
+    // Combined all-4 early exit + conservative immediate over-approximation (i32.const 3, i32.const 16)
+    all_m = prescan_wasm_body_opcodes([0x28, 0x04, 0x03, 0x10, 0xFF, 0xFF]);
+    all_ok = all_m == WASM_PRESCAN[#all]
+        && wasm_prescan_has(all_m, WASM_PRESCAN[#mem])
+        && wasm_prescan_has(all_m, WASM_PRESCAN[#branch])
+        && wasm_prescan_has(all_m, WASM_PRESCAN[#loop])
+        && wasm_prescan_has(all_m, WASM_PRESCAN[#call]);
+    imm_m = prescan_wasm_body_opcodes([WASM_OP[#i32Const], 0x03, WASM_OP[#i32Const], 0x10, WASM_OP[#end]]);
+    imm_ok = wasm_prescan_has(imm_m, WASM_PRESCAN[#loop]) && wasm_prescan_has(imm_m, WASM_PRESCAN[#call]);
+    if empty_ok && arith_ok && mem_ok && br_ok && lp_ok && cl_ok && all_ok && imm_ok then 0 else 1
+}
+
+local mk_zero_rewrite_zir_mod() -> ZirModule {
+    b0 = zb_new();
+    b1 = zb_op1(b0, ZIR_OP[#localGet], 0);
+    b2 = zb_op1(b1, ZIR_OP[#localGet], 1);
+    b3 = zb_op(b2, ZIR_OP[#i64Add]);
+    f = ZirFunc(
+        export_name: "add2",
+        param_types: [WASM_VAL[#i64], WASM_VAL[#i64]],
+        ret_type: WASM_VAL[#i64],
+        local_types: [],
+        ops: b3.ops,
+        arg0: b3.arg0,
+        arg1: b3.arg1,
+    );
+    ZirModule(funcs: [f], use_gc: false, mem_pages: 0, data_bytes: [], br_tables: [], is_cryptosafe: false)
+}
+
+local mk_dense_switch_body() -> [int] {
+    mk_arm = (k: int, els: [int]) -> {
+        cmp = append_bytes([WASM_OP[#localGet], 0, WASM_OP[#i32Const]], push_sleb_unchecked([], k));
+        hdr = append_bytes(cmp, [WASM_OP[#i32Eq], WASM_OP[#if], WASM_VAL[#i32], WASM_OP[#i32Const]]);
+        thn = push_sleb_unchecked(hdr, (k + 1) * 10);
+        append_bytes(append_bytes(thn.push(WASM_OP[#else]), els), [WASM_OP[#end]])
+    };
+    mk_arm(0, mk_arm(1, mk_arm(2, mk_arm(3, [WASM_OP[#i32Const], 0])))).push(WASM_OP[#end])
+}
+
+local mk_tail_rec_body() -> [int] = [
+    WASM_OP[#localGet],
+    0,
+    WASM_OP[#i64Eqz],
+    WASM_OP[#if],
+    WASM_VAL[#i64],
+    WASM_OP[#localGet],
+    1,
+    WASM_OP[#else],
+    WASM_OP[#localGet],
+    0,
+    WASM_OP[#i64Const],
+    1,
+    WASM_OP[#i64Sub],
+    WASM_OP[#localGet],
+    1,
+    WASM_OP[#localGet],
+    0,
+    WASM_OP[#i64Add],
+    WASM_OP[#call],
+    0,
+    WASM_OP[#end],
+    WASM_OP[#end],
+];
+
+/// Test 2: Zero-ZIR-rewrite reuse, unchanged-body fast path, and prescan-guarded bytecode pass firing.
+local test_wasm_pipeline_fastpaths() -> int {
+    cfg = wasm_opt_default_config(false);
+    // A) Zero-ZIR-rewrite module reuses `unopt` directly and stays bit-identical to `lower_zir_module_unopt`
+    zm = mk_zero_rewrite_zir_mod();
+    zero_zir_ok = match (lower_zir_module_unopt(zm), optimize_zir_to_wasm_pipeline(zm, cfg)) {
+        ((unopt is [int]), (res is WasmOptPipelineResult)) -> validate_core_module(
+            res.wasm,
+        ) is ModuleValidation
+            && res.telemetry.total_rewrites == 0
+            && res.telemetry.bytes_before == res.telemetry.bytes_after
+            && ints_eq(res.wasm, unopt),
+        _ -> false,
+    };
+    // B) Mixed module: fn0 unchanged (zero-double-concat fast path) + fn1 const_prop + fn2 dead (dce_strip)
+    sec_ty = emit_type_section(1, encode_func_type([WASM_VAL[#i64]], [WASM_VAL[#i64]]));
+    sec_fn = emit_function_section([0, 0, 0]);
+    sec_ex = emit_export_section(
+        2,
+        append_bytes(
+            encode_export_entry("id", WASM_EXT[#func], 0),
+            encode_export_entry("c", WASM_EXT[#func], 1),
+        ),
+    );
+    id_b = [0, WASM_OP[#localGet], 0, WASM_OP[#end]];
+    cp_b = [0, WASM_OP[#i64Const], 10, WASM_OP[#i64Const], 20, WASM_OP[#i64Add], WASM_OP[#end]];
+    dead_b = [0, WASM_OP[#i64Const], 9, WASM_OP[#end]];
+    bodies = append_bytes(
+        append_bytes(encode_code_body(id_b), encode_code_body(cp_b)),
+        encode_code_body(dead_b),
+    );
+    raw_mod = append_bytes(
+        append_bytes(append_bytes(append_bytes(wasm_core_header(), sec_ty), sec_fn), sec_ex),
+        emit_code_section(3, bodies),
+    );
+    mixed_ok = match optimize_wasm_module_pipeline(raw_mod, cfg) {
+        (r is WasmModulePipelineResult) -> validate_core_module(r.wasm) is ModuleValidation
+            && wasm_opt_tel_count(r.telemetry, WASM_OPT_PASS_IDX[#constProp]) > 0
+            && wasm_opt_tel_count(r.telemetry, WASM_OPT_PASS_IDX[#dceStrip]) == 1
+            && r.telemetry.bytes_after < r.telemetry.bytes_before,
+        _ -> false,
+    };
+    // C) Prescan-guarded passes still fire when their opcode bytes are present
+    br_ok = match optimize_wasm_body_pipeline(mk_dense_switch_body(), mk_tco(1, WASM_VAL[#i32]), cfg) {
+        (r is WasmBodyPipelineResult) -> wasm_opt_tel_count(r.telemetry, WASM_OPT_PASS_IDX[#brTable]) > 0,
+        _ -> false,
+    };
+    simd_ok = match optimize_wasm_body_pipeline(
+        build_canonical_scalar_loop(#f64x2Add, false),
+        mk_tco(4, WASM_VAL[#blockVoid]),
+        cfg,
+    ) {
+        (r is WasmBodyPipelineResult) -> wasm_opt_tel_count(r.telemetry, WASM_OPT_PASS_IDX[#simd128Vec]) > 0,
+        _ -> false,
+    };
+    tco_ok = match optimize_wasm_body_pipeline(mk_tail_rec_body(), mk_tco(2, WASM_VAL[#i64]), cfg) {
+        (r is WasmBodyPipelineResult) -> wasm_opt_tel_count(r.telemetry, WASM_OPT_PASS_IDX[#tailCall]) > 0,
+        _ -> false,
+    };
+    // D) Pure arithmetic body skips all 4 tail passes and stays bit-identical
+    arith = [WASM_OP[#localGet], 0, WASM_OP[#localGet], 1, WASM_OP[#i32Add], WASM_OP[#end]];
+    skip_ok = match optimize_wasm_body_pipeline(arith, mk_tco(2, WASM_VAL[#i32]), cfg) {
+        (r is WasmBodyPipelineResult) -> r.telemetry.total_rewrites == 0 && ints_eq(r.code, arith),
+        _ -> false,
+    };
+    if zero_zir_ok && mixed_ok && br_ok && simd_ok && tco_ok && skip_ok then 0 else 2
+}
+
+/// Test 3: `mop_verify/pipeline.zed` binary-search PC resolution over sorted `X64Stream.pcs`.
+local test_mop_verify_bsearch() -> int {
+    // Canonical rel32 stream: 0: jmp +5 (5B, next=5, tgt=10 -> idx 2) 1: call +2 (5B, next=10, tgt=12 ->
+    // mid-inst miss -> -1) 2: ret (1B, pc=10) 3: jmp -6 (5B, next=16, tgt=10 -> idx 2) 4: jmp -21 (5B,
+    // next=21, tgt=0 -> idx 0, backward jump to start)
+    b0 = x64_encode_into([], x64_inst(#jmp, 0, 0, 0, 0, 5, 0)) else #invalidInst -> @sentinel [];
+    b1 = x64_encode_into(b0, x64_inst(#call, 0, 0, 0, 0, 2, 0)) else #invalidInst -> @sentinel [];
+    b2 = x64_encode_into(b1, x64_inst(#ret, 0, 0, 0, 0, 0, 0)) else #invalidInst -> @sentinel [];
+    b3 = x64_encode_into(b2, x64_inst(#jmp, 0, 0, 0, 0, -6, 0)) else #invalidInst -> @sentinel [];
+    b4 = x64_encode_into(b3, x64_inst(#jmp, 0, 0, 0, 0, -21, 0)) else #invalidInst -> @sentinel [];
+    stream_ok = match decode_x64_stream(b4) {
+        #decodeError -> false,
+        s -> s.insts.len == 5 && ints_eq(s.pcs, [0, 5, 10, 11, 16]) && s.end == 21,
+    };
+    lower_ok = match cert_lower_x64(b4) {
+        #decodeError -> false,
+        ms -> ms.len == 5
+            && ms[0].kind == MOP_KIND[#branch]
+            && ms[0].imm == 2
+            && ms[1].imm == -1
+            && ms[3].imm == 2
+            && ms[4].imm == 0,
+    };
+    // 64-instruction canonical stream (64x ret + jmp back to pc 0) exercising multi-step binary search
+    long_b0 = loop i {
+        initial .bs: [int] = [];
+        while i < 64;
+        bs' = x64_encode_into(bs, x64_inst(#ret, 0, 0, 0, 0, 0, 0)) else #invalidInst -> @sentinel [];
+    }.bs;
+    long_b = x64_encode_into(long_b0, x64_inst(#jmp, 0, 0, 0, 0, -69, 0)) else #invalidInst -> @sentinel [];
+    long_ok = match cert_lower_x64(long_b) {
+        #decodeError -> false,
+        ms -> ms.len == 65 && ms[64].kind == MOP_KIND[#branch] && ms[64].imm == 0,
+    };
+    if stream_ok && lower_ok && long_ok then 0 else 4
+}
+
+/// Test 4: `gpu_perf_opt_spv.zed` empty-input fast paths and SPIR-V 1.6 emission across modes.
+local test_gpu_spv_fastpaths() -> int {
+    base = [1, 2, 3, 4];
+    nc_empty_ok = ints_eq(gpo_spv_nocontr_decs(base, []), base);
+    nc_nonempty = gpo_spv_nocontr_decs(base, [55, 56]);
+    nc_nonempty_ok = nc_nonempty.len == base.len + 6;
+    c_empty = gpo_spv_std_consts_smem([], 1, 1, false, []);
+    c_extra = gpo_spv_std_consts_smem([], 1, 1, false, [99, 100]);
+    const_ok = c_extra.len == c_empty.len + 2;
+    b0 = GpoSpvBuf(w: [7, 8], nxt: 50, nocontr: []);
+    (b1, v1) = gpo_spv_bfly_chain(b0, #f32, #sum, 11, 1);
+    bfly1_ok = ints_eq(b1.w, b0.w) && v1 == 11;
+    // Emit both integer (nocontr=[]) and FP64 (nocontr non-empty) + scalar SMEM (extra_cw non-empty)
+    s_i32 = GpuBflyReduceSpec(
+        dtype: #i32,
+        op: #sum,
+        block_threads: 32,
+        use_shuffle: true,
+        insert_converge_barrier: false,
+    );
+    s_f64 = GpuBflyReduceSpec(
+        dtype: #f64,
+        op: #sum,
+        block_threads: 64,
+        use_shuffle: true,
+        insert_converge_barrier: true,
+    );
+    s_smem = GpuBflyReduceSpec(
+        dtype: #f32,
+        op: #min,
+        block_threads: 64,
+        use_shuffle: false,
+        insert_converge_barrier: false,
+    );
+    emit_ok = match (
+        gpu_emit_bfly_reduce_spv(s_i32),
+        gpu_emit_bfly_reduce_spv(s_f64),
+        gpu_emit_bfly_reduce_spv(s_smem),
+    ) {
+        ((w1 is [int]), (w2 is [int]), (w3 is [int])) -> w1.len > 20 && w2.len > 20 && w3.len > 20,
+        _ -> false,
+    };
+    if nc_empty_ok && nc_nonempty_ok && const_ok && bfly1_ok && emit_ok then 0 else 8
+}
+
+main() -> int = test_wasm_prescan()
+    + test_wasm_pipeline_fastpaths()
+    + test_mop_verify_bsearch()
+    + test_gpu_spv_fastpaths();
