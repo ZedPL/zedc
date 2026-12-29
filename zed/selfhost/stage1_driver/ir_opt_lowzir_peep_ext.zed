@@ -1,0 +1,290 @@
+//! Extended Wave L3/L4 Low-ZIR Shared Peephole Companion (`PortCaps = []`).
+//!
+//! Wires the 8 remaining shared `opt.lowzir_peep.*` passes live into `stage1_driver.ir_opt_wave_l3_peep`:
+//! 1. `fat_slice_sroa` (non-escaping tuple / small-record / fat-slice / Hurwitz SROA).
+//! 2. `licm_hoist_pure` (loop-invariant pure expression, constant, table-base & length hoisting).
+//! 3. `iv_strength_red` (induction-variable multiply/shift-to-add strength reduction).
+//! 4. `string_hash_inline` (short-string word-equality fast paths & constant-key hash precomputation).
+//! 5. `switch_jump_table` (dense enum/tag match ladders -> jump-table / packed LUT / bitset / range-guard).
+//! 6. `tagged_union_niche` (error-union & tagged-union niche discriminant narrowing).
+//! 7. `sret_multireturn_opt` (16B small-struct register-pair return, `sret` NRVO/caller copy-elision).
+//! 8. `tailcall_frame_opt` (direct/indirect TCO recognition, dead frame-slot elim, leaf frame shrinking).
+//!
+//! Uses fast `O(N)` feature-bit pre-scans, strict `@cryptosafe` verbatim skipping, and fail-closed
+//! `ir_validate` rollback on every single pass.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import opt.lowzir_peep.fat_slice_sroa.{fat_slice_sroa_total_scalarized, optimize_fat_slice_sroa_fn};
+import opt.lowzir_peep.iv_strength_red.{run_lowzir_iv_strength_red_with_stats};
+import opt.lowzir_peep.licm_hoist_pure.{run_licm_hoist_pure_with_stats};
+import opt.lowzir_peep.sret_multireturn_opt.{optimize_sret_multireturn_fn, sret_multireturn_total_rewrites};
+import opt.lowzir_peep.string_hash_inline.{RodataStrEntry, StringHashConfig, optimize_string_hash_inline_fn};
+import opt.lowzir_peep.switch_jump_table.{lower_lowzir_switch_jump_table_with_stats};
+import opt.lowzir_peep.tagged_union_niche.{run_tagged_union_niche_peep_with_stats};
+import opt.lowzir_peep.tailcall_frame_opt.{optimize_tailcall_frame_with_stats};
+
+/// Single-scan `O(N)` applicability bitset for extended Wave L3/L4 Low-ZIR peepholes.
+struct LowZirPeepExtFeat {
+    has_backedge: bool = false,
+    has_iv_cand: bool = false,
+    has_str_hash_cand: bool = false,
+    has_switch_cand: bool = false,
+    has_niche_cand: bool = false,
+}
+
+local ext_at(exts: [Utf8String], fc: int, sym: int) -> Utf8String = if sym >= fc && sym - fc < exts.len {
+    exts[sym - fc] else #outOfBounds -> @sentinel ""
+} else { "" };
+
+local is_sroa_ext(nm: Utf8String) -> bool = nm == "s1_pair_new"
+    || nm == "s1_box_pair"
+    || nm == "s1_box_pair_rc"
+    || nm == "s1_tuple_new"
+    || nm == "s1_box_alloc"
+    || nm == "s1_rec_new"
+    || nm == "zed_s1_alloc"
+    || nm == "s1_fat_slice_new"
+    || nm == "s1_slice_new"
+    || nm == "s1_slice_from_raw"
+    || nm == "s1_complex_new"
+    || nm == "s1_hurwitz_complex"
+    || nm == "s1_quat_new"
+    || nm == "s1_hurwitz_quat";
+
+local is_str_hash_ext(nm: Utf8String) -> bool = nm == "s1_str_eq"
+    || nm == "s1_str_cmp"
+    || nm == "s1_full_key_cmp"
+    || nm == "s1_key_cmp"
+    || nm == "gap_cmp_str"
+    || nm == "s1_str_hash"
+    || nm == "s1_val_hash"
+    || nm == "s1_map_get"
+    || nm == "s1_map_contains"
+    || nm == "s1_map_index_get"
+    || nm == "s1_map_get_borrowed"
+    || nm == "s1_map_index_get_borrowed";
+
+local is_slab_ext_nm(nm: Utf8String) -> bool = nm == "slab_alloc_raw"
+    || nm == "slab_alloc_raw_uninit"
+    || nm == "slab_bump_alloc"
+    || nm == "s1_box_alloc"
+    || nm == "slab_rc_drop"
+    || nm == "slab_rc_drop_raw"
+    || nm == "s1_rc_drop";
+
+/// Early-exit `O(N)` pre-scan for `fat_slice_sroa` applicability.
+local has_sroa_cand_fast(f: IrFunc, fc: int, exts: [Utf8String]) -> bool = loop i {
+    initial .hit = false;
+    while i < f.ops.len && !hit;
+    op = gi(f.ops, i, -1);
+    hit' = op == IR[#rt_stack_alloca] || op == IR[#call] && is_sroa_ext(ext_at(exts, fc, gi(f.a0, i, -1)));
+}.hit;
+
+/// Returns `true` iff [f] already contains an inlined dynamic short-string 8-byte word compare
+/// (`xor(load_i64(_, 8), load_i64(_, 8))`) so repeated pipeline runs remain idempotent.
+local has_inlined_str_word_eq(f: IrFunc) -> bool = loop i {
+    initial .hit = false;
+    while i < f.ops.len && !hit;
+    if gi(f.ops, i, -1) == IR[#xor] {
+        (u0, u1) = (gi(f.a0, i, -1), gi(f.a1, i, -1));
+        hit' = u0 >= 0
+            && u1 >= 0
+            && gi(f.ops, u0, -1) == IR[#load_i64]
+            && gi(f.ops, u1, -1) == IR[#load_i64]
+            && gi(f.imm, u0, -1) == 8
+            && gi(f.imm, u1, -1) == 8;
+    };
+}.hit;
+
+/// Single-scan `O(N)` applicability pre-check for loop, string/hash, switch-table, and niche passes.
+scan_lowzir_peep_ext_feats(f: IrFunc, fc: int, exts: [Utf8String]) -> LowZirPeepExtFeat {
+    st = loop b {
+        initial .be = false;
+        initial .bp = false;
+        initial .ivop = false;
+        initial .sh = false;
+        initial .eqc = 0;
+        initial .cc = 0;
+        initial .brc = 0;
+        initial .selc = 0;
+        while b < f.num_blocks;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        inner = loop k {
+            initial .i_be = be;
+            initial .i_bp = bp;
+            initial .i_iv = ivop;
+            initial .i_sh = sh;
+            initial .i_eq = eqc;
+            initial .i_cc = cc;
+            initial .i_br = brc;
+            initial .i_sl = selc;
+            while k < bl;
+            i = bs + k;
+            (op, ty, im) = (gi(f.ops, i, -1), gi(f.types, i, -1), gi(f.imm, i, 0));
+            is_be = op == IR[#jmp] && gi(f.a0, i, 1) <= b
+                || op == IR[#br_if] && (gi(f.a1, i, 1) <= b || gi(f.a2, i, 1) <= b);
+            is_iv = (op == IR[#mul] || op == IR[#shl]) && ty == TY[#i64];
+            is_sh = !i_sh && op == IR[#call] && is_str_hash_ext(ext_at(exts, fc, gi(f.a0, i, -1)));
+            is_eq = op == IR[#cmp] && (gi(f.a2, i, -1) == CC[#e] || gi(f.a2, i, -1) == CC[#ne]);
+            i_be' = i_be || is_be;
+            i_bp' = i_bp || op == IR[#block_param] && ty == TY[#i64];
+            i_iv' = i_iv || is_iv;
+            i_sh' = i_sh || is_sh;
+            i_eq' = i_eq + (if is_eq then 1 else 0);
+            i_cc' = i_cc + (if op == IR[#cmp] && im == 0 then 1 else 0);
+            i_br' = i_br + (if op == IR[#br_if] then 1 else 0);
+            i_sl' = i_sl + (if op == IR[#select] then 1 else 0);
+        };
+        be' = inner.i_be;
+        bp' = inner.i_bp;
+        ivop' = inner.i_iv;
+        sh' = inner.i_sh;
+        eqc' = inner.i_eq;
+        cc' = inner.i_cc;
+        brc' = inner.i_br;
+        selc' = inner.i_sl;
+    };
+    LowZirPeepExtFeat(
+        has_backedge: f.num_blocks >= 2 && st.be,
+        has_iv_cand: f.num_blocks >= 3 && st.be && st.bp && st.ivop,
+        has_str_hash_cand: st.sh,
+        has_switch_cand: f.num_blocks >= 4 && st.eqc >= 3,
+        has_niche_cand: f.num_blocks >= 2
+            && st.brc >= 1
+            && st.cc >= 1
+            && (st.cc >= 2 || st.brc + st.selc >= 2),
+    )
+}
+
+/// Fast `O(N)` applicability pre-check for `sret_multireturn_opt` and `tailcall_frame_opt`.
+local scan_abi_frame_feats(f: IrFunc, fc: int, exts: [Utf8String], valgrind_slab: bool) -> (bool, bool) {
+    st = loop b {
+        initial .al = false;
+        initial .mc = false;
+        initial .cl = false;
+        initial .tp = false;
+        initial .rc = 0;
+        initial .rwc = 0;
+        while b < f.num_blocks;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        inner = loop k {
+            initial .i_al = al;
+            initial .i_mc = mc;
+            initial .i_cl = cl;
+            initial .i_tp = tp;
+            initial .i_rc = rc;
+            initial .i_rw = rwc;
+            while k < bl;
+            i = bs + k;
+            op = gi(f.ops, i, -1);
+            is_tp = if k == bl - 1 && bl >= 2 && op == IR[#ret] {
+                pop = gi(f.ops, i - 1, -1);
+                if pop == IR[#call_indirect] { true } else if pop == IR[#call] {
+                    !(valgrind_slab && is_slab_ext_nm(ext_at(exts, fc, gi(f.a0, i - 1, -1))))
+                } else { false }
+            } else { false };
+            i_al' = i_al || op == IR[#rt_stack_alloca];
+            i_mc' = i_mc || op == IR[#rt_memcpy];
+            i_cl' = i_cl || op == IR[#call] || op == IR[#call_indirect];
+            i_tp' = i_tp || is_tp;
+            i_rc' = i_rc + (if op == IR[#ret] then 1 else 0);
+            i_rw' = i_rw + (if op == IR[#ret_word] then 1 else 0);
+        };
+        al' = inner.i_al;
+        mc' = inner.i_mc;
+        cl' = inner.i_cl;
+        tp' = inner.i_tp;
+        rc' = inner.i_rc;
+        rwc' = inner.i_rw;
+    };
+    (st.al || st.mc || st.rwc >= 3, st.al || st.tp || st.cl && st.rc >= 3)
+}
+
+/// Runs `fat_slice_sroa` with fast `O(N)` gating, `@cryptosafe` skip, and fail-closed `ir_validate`.
+run_ext_sroa_stage(f: IrFunc, fc: int, exts: [Utf8String]) -> (IrFunc, int) {
+    if f.cryptosafe || !has_sroa_cand_fast(f, fc, exts) {
+        return (f, 0);
+    };
+    (cand, st) = optimize_fat_slice_sroa_fn(f, fc, exts);
+    n = fat_slice_sroa_total_scalarized(st);
+    if n > 0 && ir_validate(cand) is [int] then (cand, n) else (f, 0)
+}
+
+/// Runs `licm_hoist_pure` and `iv_strength_red` in synergistic loop order, fail-closed per pass.
+run_ext_loop_stage(f0: IrFunc, ft: LowZirPeepExtFeat) -> (IrFunc, int, int) {
+    if f0.cryptosafe || !ft.has_backedge {
+        return (f0, 0, 0);
+    };
+    (f1, ln) = {
+        (cl, sl) = run_licm_hoist_pure_with_stats(f0);
+        n = sl.total_hoisted + sl.consts_deduped;
+        if n > 0 && ir_validate(cl) is [int] then (cl, n) else (f0, 0)
+    };
+    (f2, iv_n) = if f1.num_blocks >= 3 && ft.has_iv_cand {
+        (ci, si_) = run_lowzir_iv_strength_red_with_stats(f1);
+        if si_.iv_reduced > 0 && ir_validate(ci) is [int] then (ci, si_.iv_reduced) else (f1, 0)
+    } else { (f1, 0) };
+    (f2, ln, iv_n)
+}
+
+/// Runs `string_hash_inline`, `switch_jump_table`, and `tagged_union_niche` fail-closed per pass.
+run_ext_str_switch_niche_stage(
+    f0: IrFunc,
+    fc: int,
+    exts: [Utf8String],
+    ro: [RodataStrEntry],
+    ft: LowZirPeepExtFeat,
+) -> (IrFunc, int, int, int) {
+    if f0.cryptosafe {
+        return (f0, 0, 0, 0);
+    };
+    (f1, sh_n) = if ft.has_str_hash_cand {
+        scfg = StringHashConfig(dyn_fast: !has_inlined_str_word_eq(f0));
+        (cs, ss) = optimize_string_hash_inline_fn(f0, fc, exts, ro, scfg);
+        n = ss.folded_const + ss.word_inlined + ss.dyn_fastpath + ss.hash_folded + ss.map_prehashed;
+        if n > 0 && ir_validate(cs) is [int] then (cs, n) else (f0, 0)
+    } else { (f0, 0) };
+    (f2, sw_n) = if f1.num_blocks >= 4 && ft.has_switch_cand {
+        (csw, ssw, _) = lower_lowzir_switch_jump_table_with_stats(f1);
+        if ssw.chains_rewritten > 0 && ir_validate(csw) is [int] { (csw, ssw.chains_rewritten) } else {
+            (f1, 0)
+        }
+    } else { (f1, 0) };
+    (f3, tn_n) = if f2.num_blocks >= 2 && (ft.has_niche_cand || sh_n > 0) {
+        (cn, sn) = run_tagged_union_niche_peep_with_stats(f2);
+        n = sn.niche_checks_eliminated
+            + sn.error_union_checks_eliminated
+            + sn.branches_folded
+            + sn.selects_folded
+            + sn.switch_chains_lowered;
+        if n > 0 && ir_validate(cn) is [int] then (cn, n) else (f2, 0)
+    } else { (f2, 0) };
+    (f3, sh_n, sw_n, tn_n)
+}
+
+/// Runs `sret_multireturn_opt` and `tailcall_frame_opt` with fast `O(N)` gating and fail-closed rollback.
+run_ext_abi_frame_stage(f0: IrFunc, fc: int, exts: [Utf8String], valgrind_slab: bool) -> (IrFunc, int, int) {
+    if f0.cryptosafe {
+        return (f0, 0, 0);
+    };
+    (has_sret, has_tc) = scan_abi_frame_feats(f0, fc, exts, valgrind_slab);
+    (f1, sr_n) = if has_sret {
+        (csr, ssr) = optimize_sret_multireturn_fn(f0);
+        n = sret_multireturn_total_rewrites(ssr);
+        if n > 0 && ir_validate(csr) is [int] then (csr, n) else (f0, 0)
+    } else { (f0, 0) };
+    (f2, tc_n) = if has_tc {
+        res = optimize_tailcall_frame_with_stats(f1);
+        n = res.stats.tailcalls_direct
+            + res.stats.tailcalls_indirect
+            + res.stats.dead_slots_elided
+            + res.stats.epilogues_merged;
+        if n > 0 && ir_validate(res.func) is [int] then (res.func, n) else (f1, 0)
+    } else { (f1, 0) };
+    (f2, sr_n, tc_n)
+}
