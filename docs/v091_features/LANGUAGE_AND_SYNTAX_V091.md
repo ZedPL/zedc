@@ -207,12 +207,12 @@ render_item(line: <b>Utf8String</b> <b>with</b> <b>taint</b>(<b>#user</b>)) -&gt
 
 ---
 
-## 5. Declarative `@cli(...)` Annotations on `main(m: MainArgs)` & ISO 8601 Dates
+## 5. Declarative `@opt` / `@positional` Struct Facets, `@cli` on `main`, & ISO 8601 Dates
 
-Executable programs enter at `main(m: MainArgs) -> int`, receiving arguments explicitly via `m.args: [Utf8String]` (`design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md` §6.4). Zed provides both compile-time validated `@cli(OptsStruct, ...)` annotations and pure (`PortCaps = []`) declarative CLI schema parsers:
+Executable programs enter at `main(m: MainArgs) -> int`, receiving arguments explicitly via `m.args: [Utf8String]` (`design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md` §6.4). Zed provides both compile-time validated field-level `@opt(...)`/`@positional` + `@cli` on `main(m: MainArgs, opts: Opts)` and pure (`PortCaps = []`) declarative CLI schema parsers:
 
-1. **Compile-Time Declarative `@cli(OptsStruct, ...)` Annotations (`zed/selfhost/stage1_driver/static_cli_args.zed`, `static_cli_args_aux.zed`, `lower_cli_args.zed`, `zed/prelude/cli_args*.zed`):**
-   - Validates `@cli(OptsStruct, ...)` directives on `main` at compile time against the fields of `OptsStruct` (`short`, `long`, `desc`, `default`, `required`, `required_if`, typed scalar/enum/bool/list value kinds, and positional field binding), synthesizing `CliMainPlan` and deterministic `--help` text with zero runtime reflection.
+1. **Compile-Time Declarative `@opt` / `@positional` Struct Facets & `@cli` on `main` (`zed/selfhost/syntax/parser/decl_struct.zed`, `zed/selfhost/stage1_driver/static_cli_args.zed`, `static_cli_args_aux.zed`, `lower_cli_args.zed`, `zed/prelude/cli_args*.zed`):**
+   - Attaches `@opt(...)` / `@positional` (or postfix `with opt(...)` / `with positional(...)`) directly to fields of `struct Opts` and marks `main(m: MainArgs, opts: Opts) -> int` with `@cli(prog:, summary:)` (resolving `Opts` from `main`'s 2nd parameter, inferring `takesArg` from non-`bool` types, `default` from `= expr`, and `required` from missing defaults, validating `requiredIf: [Opts.<field>::ref]` strictly against `@opt` fields of `Opts`), synthesizing `CliMainPlan` and deterministic `--help` text with zero runtime reflection.
 2. **Shared 4-Binary Declarative `@cli` Schema Engine (`zed/selfhost/bins/cli_main_schemas.zed`, `cli_main_parsers.zed`, `cli_shell_parsers.zed`):**
    - Powers `zedc`, `zedc-cross`, `zedi`, and `zedsh` with strict zero-leak tree-shaken option isolation (`zedc_host_cli_schema`, `zedc_cross_cli_schema`, `zedi_cli_schema`, `zedsh_cli_schema`; verified by `w215_02_bins_cli_args_migration_rtg_tests.zed`).
    - Supports `--long`, `--key=val`, `--key val`, short flags and **bundled short-flag stacking** (e.g., `-vd`, `-il`, `-cstn` clusters in `step_short`, plus attached value forms `-o=out` / `-oout`), `--` positional terminator, `stop_at_first_positional`, auto-rendered `--help` (`cli_render_schema_help`), and fail-closed usage exit code `2` (`#cliErr(2, msg)`).

@@ -124,7 +124,7 @@ New to Zed? Here is a complete walkthrough from a blank file to a standalone nat
    zedc-cross build --target=kintex7 --part=xc7k70t design.zed -o design.bit
    ```
 
-5. **Explore interactively in your browser:** Try the 8-lesson visual showcase and live playground (no install required) at **[zedpl.org](https://zedpl.org/)**, or read the [Language Guide](https://github.com/ZedPL/zedc/wiki/Language-Guide) on the Wiki.
+5. **Explore interactively in your browser:** Try the 8-lesson visual showcase and live playground (no install required) at **[zedpl.org](https://zedpl.org/)**, or read [A Tour of Zed](https://github.com/ZedPL/zedc/wiki/A-Tour-of-Zed) on the Wiki.
 
 ---
 
@@ -361,7 +361,7 @@ For reproducible self-rebuilding, hermetic fixpoint verification, and Wheeler Di
 
 1. **[Home](https://github.com/ZedPL/zedc/wiki)** — Overview of Zed's core capabilities, guides, and specifications.
 2. **[Solving the Multicore Dilemma](https://github.com/ZedPL/zedc/wiki/Solving-the-Multicore-Dilemma)** — Approachable first-principles introduction to static value-dependency DAGs, automatic parallelization, and GC-free memory management.
-3. **[Language Guide](https://github.com/ZedPL/zedc/wiki/Language-Guide)** — Authoritative quick-reference for writing idiomatic, compiler-verified Zed (canonical `.field = val;` dot-assignment syntax).
+3. **[A Tour of Zed](https://github.com/ZedPL/zedc/wiki/A-Tour-of-Zed)** — A step-by-step tour of Zed from Hello World to its most useful everyday features (canonical `.field = val;` dot-assignment syntax, multi-level map remapping, `@opt`/`@cli`, and shell pipelines).
 4. **[Features](https://github.com/ZedPL/zedc/wiki/Features)** — Complete inverted-pyramid catalog of Zed's language, zero-RAM cross-function fusion, partial evaluation, numerics, units, automatic differentiation (AD), static verification, and hardware targets.
 5. **[Command-Line Options](https://github.com/ZedPL/zedc/wiki/Command-Line-Options)** — Full switch, subcommand, and environment-variable reference for `zedc`, `zedc-cross`, `zedi`, and `zedsh`.
 6. **[Partial Evaluation](https://github.com/ZedPL/zedc/wiki/Partial-Evaluation)** — Concrete before/after guide unifying static/dynamic checking, `mix` staging, Futamura projections, compile-time target specialization and runtime tree-shaking (`< 1 MB` standalone binaries), units, and ML compiler-pushdown.

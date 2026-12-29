@@ -289,7 +289,7 @@ Postfix `::ref` quotes a resolved symbol path **without eager evaluation**, bind
 3. **Exact Static Type (`typeof(sym::ref) == typeof(sym)`):** The static type of `sym::ref` is the exact static type of the resolved target `sym`:
    - **Function (`f::ref`, `mod.f::ref`):** Exact static function type `(P1, ..., Pk) -> R` of `f` (preserving parameter refinements, failure-atom unions, and effect/facet annotations).
    - **Method (`Type.method::ref`):** Exact static method function type `(Type, P1, ..., Pk) -> R` with explicit receiver type `Type` (and `Type -> R` for zero-extra-argument methods `Type.method -> R`).
-   - **Struct or interface field (`Struct.field::ref`):** Exact static field type `F` of `field` on `Struct` (yielding the typed field descriptor/projection for `Struct.field`).
+   - **Struct or interface field (`Struct.field::ref`):** Exact typed field projection `KeyPath(Struct, FieldTy)` of `field` on `Struct` (also used in field-level `@opt(..., requiredIf: [Opts.<field>::ref])` CLI contracts).
    - **Constant or local binding (`NAME::ref`):** Exact static type `T` of the resolved binding.
 4. **Scope Graph Resolution & Visibility:** `sym` resolves via the standard Scope Graph reachability law `P* (I | W)? D` ([II.2 §2.5](../02-lexical-and-syntax/02-grammar-and-surface.md#25-scope-graph-reachability--visibility-table-normative)), respecting `local` visibility across module boundaries. Unresolved targets or inaccessible cross-module `local` symbols fail closed at compile time.
 5. **Linear Resource Facet Integration (`mustConsume` & `onAbort`):** Linear resource contracts **MUST** quote every consumer and abort handler via `::ref`:

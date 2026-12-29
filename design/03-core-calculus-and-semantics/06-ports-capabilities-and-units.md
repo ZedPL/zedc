@@ -237,6 +237,7 @@ Every port I/O failure carries `#ioError(op: Utf8String, path: Utf8String, why: 
   - Invalid UTF-8 `argv`, null `argv` slot, CLI usage failure, or runtime allocation/leak error -> exit `2`;
   - Stack overflow, OOM, or exceeded `main` resource limit -> reserved exit `3`.
 - **`main` is never callable or a value:** Calls `main(...)` and value uses `g = main;` are rejected everywhere. Only `main::args` (`port(MainArgs)`) and `main::files` (`port(Files)`) are valid reads of `main` from nested functions.
+- **Declarative `@opt` / `@positional` Struct Facets & `@cli` on `main`:** An executable may attach `@opt(...)` and `@positional` (or equivalent postfix `with opt(...)` / `with positional(...)`) directly to fields of an options struct `Opts`, and annotate `main(m: MainArgs, opts: Opts) -> int` with `@cli(prog: "...", summary: "...")` (or bare `@cli`). The static validator resolves `Opts` directly from `main`'s second parameter (`opts: Opts`), infers `takesArg` from non-`bool` types, extracts defaults from field `= expr` initializers, marks non-`bool` `@opt` fields lacking defaults as required, validates `requiredIf: [Opts.<field>::ref]` strictly against `@opt` fields of `Opts` (rejecting wrong-struct refs, `#atom`s, and strings), enforces `<= 1` `@positional` `[Utf8String]` collector, reserves `-h`/`--help`, and lowers a wrapper parsing `m.args` (with bundled short-flag stacking `-cstn`, `--`, refined `int[lo..=hi]` ranges, and calendar-validated `IsoDate`) into `Opts` before calling `main(m, opts)`.
 
 ### Resource Limits on `main`
 
