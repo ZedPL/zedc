@@ -1,0 +1,189 @@
+//! Shared cross-ISA Low-ZIR selection idiom recognizers (`PortCaps = []`).
+//!
+//! Recognizes high-value target-independent idioms on validated `IrFunc` SSA while strictly preserving
+//! `@cryptosafe`, `#secret` taint, checked-integer (`imm != 0`) semantics, and IEEE-754 `-0.0`/`NaN` rules:
+//! 1. Power-of-2 unsigned/non-negative `div`/`mod` -> logical shift / bitmask (`sel_match_pow2_udiv_umod`).
+//! 2. Range-check merge `0 <= x && x < n` (with `n >= 0`) -> unsigned `u_lt(x, n)`
+//!    (`sel_match_range_check_ult`).
+//! 3. Integer `cmp + select` -> `min` / `max` / `abs` (`sel_match_cmp_select_idiom`).
+//! 4. Bitfield extract `(x >>> lo) & mask` and 64-bit rotate `(x << k) | (x >>> (64 - k))`
+//!    (`sel_match_rotate_bitfield`).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC};
+import ir.{IR, IrFunc, TY};
+
+/// Discriminator tags for matched shared Low-ZIR selection idioms.
+SHARED_SEL_K = {
+    #none -> 0,
+    #pow2Shr -> 1,
+    #pow2Mask -> 2,
+    #rangeUlt -> 3,
+    #selMin -> 4,
+    #selMax -> 5,
+    #selAbs -> 6,
+    #selRotl -> 7,
+    #selRotr -> 8,
+    #selBfeU -> 9,
+};
+
+/// Result of a shared Low-ZIR idiom recognition query.
+struct SharedSelectMatch { kind: int, lhs: int, rhs: int, imm0: int, imm1: int }
+
+/// Returns an empty (`#none`) [SharedSelectMatch].
+shared_select_none() -> SharedSelectMatch = SharedSelectMatch(
+    kind: SHARED_SEL_K[#none],
+    lhs: -1,
+    rhs: -1,
+    imm0: 0,
+    imm1: 0,
+);
+
+local is_pub_i64(f: IrFunc, v: int) -> bool = v >= 0
+    && v < f.ops.len
+    && gi(f.types, v, -1) == TY[#i64]
+    && gi(f.secret, v, 0) == 0;
+
+local const_i64_pub(f: IrFunc, v: int) -> (bool, int) = if is_pub_i64(f, v)
+    && gi(f.ops, v, -1) == IR[#const_i64] { (true, gi(f.imm, v, 0)) } else { (false, 0) };
+
+local pow2_log2(d: int) -> int = if d <= 0 || bitAnd(d, d - 1) != 0 { -1 } else {
+    loop k {
+        initial .x = d;
+        initial .r = 0;
+        while k < 63 && x > 1;
+        (x', r') = (shr(x, 1), r + 1);
+    }.r
+};
+
+local low_mask_width(m: int) -> int = if m <= 0 { -1 } else if m == -1 { 64 } else {
+    p1 = m + 1;
+    if p1 > 0 && bitAnd(p1, m) == 0 then pow2_log2(p1) else -1
+};
+
+/// Recognizes power-of-2 non-negative `div`/`mod` (`x div 2^k -> shr(x, k)`, `x mod 2^k -> and(x, 2^k - 1)`).
+/// Requires [x_nonneg] (`x >= 0`), public non-`@cryptosafe` unchecked `i64` op (`imm == 0`), and
+/// `d = 2^k >= 2`.
+sel_match_pow2_udiv_umod(f: IrFunc, i: int, x_nonneg: bool) -> SharedSelectMatch {
+    if f.cryptosafe || !x_nonneg || !is_pub_i64(f, i) || gi(f.imm, i, 0) != 0 { shared_select_none() } else {
+        (op, u0, u1) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1));
+        (ok_d, d) = const_i64_pub(f, u1);
+        k = if ok_d then pow2_log2(d) else -1;
+        if (op == IR[#div] || op == IR[#mod]) && is_pub_i64(f, u0) && k >= 1 && k <= 62 {
+            SharedSelectMatch(
+                kind: if op == IR[#div] then SHARED_SEL_K[#pow2Shr] else SHARED_SEL_K[#pow2Mask],
+                lhs: u0,
+                rhs: -1,
+                imm0: if op == IR[#div] then k else d - 1,
+                imm1: 0,
+            )
+        } else { shared_select_none() }
+    }
+}
+
+local is_nonneg_cmp(f: IrFunc, c: int, x: int) -> bool = if !is_pub_i64(f, c)
+    || gi(f.ops, c, -1) != IR[#cmp]
+    || gi(f.imm, c, 0) != 0 { false } else {
+    (a0, a1, cc) = (gi(f.a0, c, -1), gi(f.a1, c, -1), gi(f.a2, c, -1));
+    (z0, v0) = const_i64_pub(f, a0);
+    (z1, v1) = const_i64_pub(f, a1);
+    a0 == x && z1 && v1 == 0 && cc == CC[#ge] || a1 == x && z0 && v0 == 0 && cc == CC[#le]
+};
+
+local upper_lt_bound(f: IrFunc, c: int, x: int) -> int = if !is_pub_i64(f, c)
+    || gi(f.ops, c, -1) != IR[#cmp]
+    || gi(f.imm, c, 0) != 0 { -1 } else {
+    (a0, a1, cc) = (gi(f.a0, c, -1), gi(f.a1, c, -1), gi(f.a2, c, -1));
+    if a0 == x && cc == CC[#l] && is_pub_i64(f, a1) { a1 } else if a1 == x
+        && cc == CC[#g]
+        && is_pub_i64(f, a0) { a0 } else { -1 }
+};
+
+/// Recognizes `0 <= x && x < n` -> unsigned `u_lt(x, n)` when [n_nonneg] proves `n >= 0`.
+sel_match_range_check_ult(f: IrFunc, i: int, n_nonneg: bool) -> SharedSelectMatch {
+    if f.cryptosafe
+        || !n_nonneg
+        || !is_pub_i64(f, i)
+        || gi(f.ops, i, -1) != IR[#and]
+        || gi(f.imm, i, 0) != 0 { shared_select_none() } else {
+        (c0, c1) = (gi(f.a0, i, -1), gi(f.a1, i, -1));
+        x0 = if is_pub_i64(f, c0) && gi(f.ops, c0, -1) == IR[#cmp] then gi(f.a0, c0, -1) else -1;
+        x1 = if is_pub_i64(f, c1) && gi(f.ops, c1, -1) == IR[#cmp] then gi(f.a0, c1, -1) else -1;
+        n_a = if is_nonneg_cmp(f, c0, x0) then upper_lt_bound(f, c1, x0) else -1;
+        n_b = if is_nonneg_cmp(f, c1, x1) then upper_lt_bound(f, c0, x1) else -1;
+        if n_a >= 0 {
+            SharedSelectMatch(kind: SHARED_SEL_K[#rangeUlt], lhs: x0, rhs: n_a, imm0: CC[#b], imm1: 0)
+        } else if n_b >= 0 {
+            SharedSelectMatch(kind: SHARED_SEL_K[#rangeUlt], lhs: x1, rhs: n_b, imm0: CC[#b], imm1: 0)
+        } else { shared_select_none() }
+    }
+}
+
+/// Recognizes integer `cmp + select` -> `#selMin`, `#selMax`, or `#selAbs` (strictly `i64`, non-secret).
+sel_match_cmp_select_idiom(f: IrFunc, i: int) -> SharedSelectMatch {
+    if f.cryptosafe || !is_pub_i64(f, i) || gi(f.ops, i, -1) != IR[#select] || gi(f.imm, i, 0) != 0 {
+        shared_select_none()
+    } else {
+        (c, vt, vf) = (gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
+        if !is_pub_i64(f, c) || gi(f.ops, c, -1) != IR[#cmp] || gi(f.imm, c, 0) != 0 {
+            shared_select_none()
+        } else {
+            (a, b, cc) = (gi(f.a0, c, -1), gi(f.a1, c, -1), gi(f.a2, c, -1));
+            is_lt = cc == CC[#l] || cc == CC[#le];
+            is_gt = cc == CC[#g] || cc == CC[#ge];
+            if !is_pub_i64(f, a) || !is_pub_i64(f, b) { shared_select_none() } else if is_lt
+                && vt == a
+                && vf == b
+                || is_gt && vt == b && vf == a {
+                SharedSelectMatch(kind: SHARED_SEL_K[#selMin], lhs: a, rhs: b, imm0: 0, imm1: 0)
+            } else if is_gt && vt == a && vf == b || is_lt && vt == b && vf == a {
+                SharedSelectMatch(kind: SHARED_SEL_K[#selMax], lhs: a, rhs: b, imm0: 0, imm1: 0)
+            } else {
+                (zb, bv) = const_i64_pub(f, b);
+                neg_t = is_pub_i64(f, vt)
+                    && gi(f.ops, vt, -1) == IR[#neg]
+                    && gi(f.imm, vt, 0) == 0
+                    && gi(f.a0, vt, -1) == a;
+                neg_f = is_pub_i64(f, vf)
+                    && gi(f.ops, vf, -1) == IR[#neg]
+                    && gi(f.imm, vf, 0) == 0
+                    && gi(f.a0, vf, -1) == a;
+                if zb && bv == 0 && (is_lt && neg_t && vf == a || is_gt && vt == a && neg_f) {
+                    SharedSelectMatch(kind: SHARED_SEL_K[#selAbs], lhs: a, rhs: -1, imm0: 0, imm1: 0)
+                } else { shared_select_none() }
+            }
+        }
+    }
+}
+
+/// Recognizes 64-bit rotate `(x << k) | (x >>> (64 - k))` and unsigned bitfield extract `(x >>> lo) & mask`.
+sel_match_rotate_bitfield(f: IrFunc, i: int) -> SharedSelectMatch {
+    if f.cryptosafe || !is_pub_i64(f, i) || gi(f.imm, i, 0) != 0 { shared_select_none() } else {
+        (op, u0, u1) = (gi(f.ops, i, -1), gi(f.a0, i, -1), gi(f.a1, i, -1));
+        if op == IR[#or] && is_pub_i64(f, u0) && is_pub_i64(f, u1) {
+            (o0, o1) = (gi(f.ops, u0, -1), gi(f.ops, u1, -1));
+            (shl_i, shr_i) = if o0 == IR[#shl] && o1 == IR[#shr] { (u0, u1) } else if o0 == IR[#shr]
+                && o1 == IR[#shl] { (u1, u0) } else { (-1, -1) };
+            if shl_i >= 0 && gi(f.imm, shl_i, 0) == 0 && gi(f.imm, shr_i, 0) == 0 {
+                (x0, x1) = (gi(f.a0, shl_i, -1), gi(f.a0, shr_i, -1));
+                (ok0, k0) = const_i64_pub(f, gi(f.a1, shl_i, -1));
+                (ok1, k1) = const_i64_pub(f, gi(f.a1, shr_i, -1));
+                if x0 == x1 && is_pub_i64(f, x0) && ok0 && ok1 && k0 >= 1 && k0 <= 63 && k0 + k1 == 64 {
+                    SharedSelectMatch(kind: SHARED_SEL_K[#selRotl], lhs: x0, rhs: -1, imm0: k0, imm1: k1)
+                } else { shared_select_none() }
+            } else { shared_select_none() }
+        } else if op == IR[#and] && is_pub_i64(f, u0) && is_pub_i64(f, u1) {
+            (ok1, m1) = const_i64_pub(f, u1);
+            w = if ok1 then low_mask_width(m1) else -1;
+            if w >= 1 && w <= 63 && gi(f.ops, u0, -1) == IR[#shr] && gi(f.imm, u0, 0) == 0 {
+                (ok_lo, lo) = const_i64_pub(f, gi(f.a1, u0, -1));
+                x = gi(f.a0, u0, -1);
+                if ok_lo && is_pub_i64(f, x) && lo >= 0 && lo + w <= 64 {
+                    SharedSelectMatch(kind: SHARED_SEL_K[#selBfeU], lhs: x, rhs: -1, imm0: lo, imm1: w)
+                } else { shared_select_none() }
+            } else { shared_select_none() }
+        } else { shared_select_none() }
+    }
+}
