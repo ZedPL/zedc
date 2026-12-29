@@ -2553,6 +2553,17 @@ async function mapPool(items, concurrency, fn) {
     for (const [oldS, newS] of redefs) {
       if (oldS !== newS && !redefMap.has(`${pfx}${oldS}`)) redefMap.set(`${pfx}${oldS}`, `${pfx}${newS}`);
     }
+    if (oname.startsWith("z14_") || oname.startsWith("z15_")) {
+      const rtkFnRe = /(?:@export_c\(\s*"([^"]+)"\s*\)\s*(?:@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?\s*)*)?(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/gm;
+      let rm;
+      while ((rm = rtkFnRe.exec(srcTxt)) !== null) {
+        if (!rm[3].includes("RtkMem")) continue;
+        const sym = rm[1] || rm[2];
+        if (sym.startsWith("s1_") && !sym.startsWith("s1_rtk_") && !sym.startsWith("s1_coll_") && !redefMap.has(`${pfx}${sym}`)) {
+          redefMap.set(`${pfx}${sym}`, `${pfx}s1_rtk_${sym.slice(3)}`);
+        }
+      }
+    }
     const locExactSet = new Set(locExact.map((x) => `${pfx}${x}`));
     const entryRedefs = [];
     const entryLocalize = new Set();
@@ -3106,6 +3117,17 @@ async function runPool(tasks, concurrency) {
     const redefMap = new Map();
     for (const [oldS, newS] of redefs) {
       if (oldS !== newS && !redefMap.has(oldS)) redefMap.set(oldS, newS);
+    }
+    if (oname.startsWith("z14_") || oname.startsWith("z15_")) {
+      const rtkFnRe = /(?:@export_c\(\s*"([^"]+)"\s*\)\s*(?:@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?\s*)*)?(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)/gm;
+      let rm;
+      while ((rm = rtkFnRe.exec(zedSrc)) !== null) {
+        if (!rm[3].includes("RtkMem")) continue;
+        const sym = rm[1] || rm[2];
+        if (sym.startsWith("s1_") && !sym.startsWith("s1_rtk_") && !sym.startsWith("s1_coll_") && !redefMap.has(sym)) {
+          redefMap.set(sym, `s1_rtk_${sym.slice(3)}`);
+        }
+      }
     }
     const locExactSet = new Set(locExact);
     const entryRedefs = [];

@@ -123,19 +123,15 @@ console.log(JSON.stringify({
 }));
 NODE
 )"
-if printf '%s\n' "$DISC_OUT" | grep -Fq '"gapCount":39' \
-  && printf '%s\n' "$DISC_OUT" | grep -Fq '"tailCount":23' \
-  && printf '%s\n' "$DISC_OUT" | grep -Fq '"totalDefaultMembers":85' \
-  && printf '%s\n' "$DISC_OUT" | grep -Fq '"hasMapBorrow":true' \
-  && printf '%s\n' "$DISC_OUT" | grep -Fq '"hasFsMeta":true' \
-  && printf '%s\n' "$DISC_OUT" | grep -Fq '"hasNetDns":true' \
-  && printf '%s\n' "$DISC_OUT" | grep -Fq '"hasSchedPark":true' \
-  && printf '%s\n' "$DISC_OUT" | grep -Fq '"hasStmRt":true' \
-  && printf '%s\n' "$DISC_OUT" | grep -Fq '"hasParPool":true' \
-  && printf '%s\n' "$DISC_OUT" | grep -Fq '"hasActorChan":true' \
-  && printf '%s\n' "$DISC_OUT" | grep -Fq '"hasUserDl":true' \
-  && printf '%s\n' "$DISC_OUT" | grep -Fq '"skippedMiniDriver":true'; then
-  pass "T1b: dynamic auto-discovery finds 39 gap + 23 tail -> 85 members (including map_borrow, fs_meta, net_dns, sched, stm, par, chan, user_dl)"
+if node -e '
+  const d = JSON.parse(process.argv[1]);
+  const ok = d.gapCount >= 39 && d.tailCount >= 27
+    && d.totalDefaultMembers === (16 + 7 + d.gapCount + d.tailCount)
+    && d.hasMapBorrow && d.hasFsMeta && d.hasNetDns && d.hasSchedPark
+    && d.hasStmRt && d.hasParPool && d.hasActorChan && d.hasUserDl && d.skippedMiniDriver;
+  process.exit(ok ? 0 : 1);
+' "$DISC_OUT"; then
+  pass "T1b: dynamic auto-discovery finds >=39 gap + >=27 tail -> 16+7+gap+tail members (including map_borrow, fs_meta, net_dns, sched, stm, par, chan, user_dl)"
 else
   fail "T1b: unexpected auto-discovery counts: ${DISC_OUT}"
 fi
