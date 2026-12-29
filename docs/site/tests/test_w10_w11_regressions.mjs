@@ -804,4 +804,47 @@ const repoRoot = path.resolve(here, '../../..');
   console.log('PASS: W6 isFailureUnionAtom keeps #none neutral (tone-info), #ok positive (tone-ok), and marks #empty & genuine failure atoms (tone-warn)');
 }
 
+// ============================================================================
+// B4: firebase.json routes /arch/** and /omarchy/** cleanly to ZedPL/zedpl.github.io
+//     (avoiding split-brain 404s when zedpl.github.io CNAME redirects to zedpl.org,
+//      and pinning zedpl.db / zedpl.files directly to .tar.gz archives).
+// ============================================================================
+{
+  const firebaseCfg = JSON.parse(await fs.readFile(path.join(repoRoot, 'firebase.json'), 'utf8'));
+  const redirects = firebaseCfg.hosting?.redirects || [];
+  const bySource = new Map(redirects.map((r) => [r.source, r]));
+  const expectedRedirects = [
+    [
+      '/arch/:arch/zedpl.db',
+      'https://raw.githubusercontent.com/ZedPL/zedpl.github.io/main/arch/:arch/zedpl.db.tar.gz',
+    ],
+    [
+      '/arch/:arch/zedpl.files',
+      'https://raw.githubusercontent.com/ZedPL/zedpl.github.io/main/arch/:arch/zedpl.files.tar.gz',
+    ],
+    [
+      '/arch/:path*',
+      'https://raw.githubusercontent.com/ZedPL/zedpl.github.io/main/arch/:path*',
+    ],
+    [
+      '/omarchy/:path*',
+      'https://raw.githubusercontent.com/ZedPL/zedpl.github.io/main/omarchy/:path*',
+    ],
+  ];
+  for (const [src, dst] of expectedRedirects) {
+    const rule = bySource.get(src);
+    assert.ok(rule, `B4: firebase.json missing redirect rule for ${src}`);
+    assert.equal(rule.destination, dst, `B4: unexpected destination for ${src}`);
+    assert.equal(rule.type, 302, `B4: redirect ${src} must use HTTP 302`);
+  }
+  const idxDb = redirects.findIndex((r) => r.source === '/arch/:arch/zedpl.db');
+  const idxFiles = redirects.findIndex((r) => r.source === '/arch/:arch/zedpl.files');
+  const idxArchWild = redirects.findIndex((r) => r.source === '/arch/:path*');
+  assert.ok(
+    idxDb < idxArchWild && idxFiles < idxArchWild,
+    'B4: specific /arch/:arch/zedpl.{db,files} redirects must precede /arch/:path* catch-all',
+  );
+  console.log('PASS: B4 firebase.json routes /arch/** and /omarchy/** to ZedPL/zedpl.github.io');
+}
+
 console.log('W10_W11_REGRESSIONS_OK');

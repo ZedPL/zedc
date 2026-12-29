@@ -6,7 +6,6 @@
 //   `}`, `?`, `;` (HTML entities), or non-ASCII Unicode letters (e.g. `café[i]`) into links,
 //   while still linking genuine intra-doc `[symbol]` references.
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -50,60 +49,66 @@ assert.ok(
   'W60: ZED_AUTHORING_PROMPT.md must document `.pop()` returning `([T], T) | #empty`',
 );
 
-// --- W61: scripts/build_api_docs.sh `tok_re` index-expression protection ---
+// --- W61: scripts/build_api_docs.sh `tokRe` index-expression protection (Zero-Python) ---
 const buildApiPath = path.join(repoRoot, 'scripts', 'build_api_docs.sh');
 const buildApiSrc = await fs.readFile(buildApiPath, 'utf8');
-const tokMatch = buildApiSrc.match(/tok_re\s*=\s*re\.compile\(\s*(r'[\s\S]*?'),\s*re\.S,\s*\)/);
-assert.ok(tokMatch, 'W61: could not locate tok_re definition in scripts/build_api_docs.sh');
+const tokMatch = buildApiSrc.match(/const\s+tokRe\s*=\s*\/((?:\\\/|[^/\n])+)\/([a-z]+);/);
+assert.ok(tokMatch, 'W61: could not locate Node.js tokRe definition in scripts/build_api_docs.sh');
 
-const pyCheck = `
-import json, re, sys
-pat = ${tokMatch[1]}
-tok_re = re.compile(pat, re.S)
+const tokRe = new RegExp(tokMatch[1], tokMatch[2]);
+assert.ok(tokMatch[2].includes('u'), 'W61: tokRe must enable Unicode /u flag for non-ASCII identifiers');
 
-def matched_syms(text):
-    return [m.group(2) for m in tok_re.finditer(text) if m.group(2)]
-
-# Negative controls: NONE of these index expressions may be rewritten into links.
-neg_cases = [
-    '"abc"[i]',
-    "xs'[i]",
-    '{ a }[i]',
-    'café[i]',
-    'αβ[i]',
-    '&quot;abc&quot;[i]',
-    'xs&#39;[i]',
-    'm?[i]',
-    'xs[i]',
-    'xs[i][i]',
-    'f()[i]',
-    '\`[i]\`',
-]
-bad_neg = {c: matched_syms(c) for c in neg_cases if matched_syms(c)}
-
-# Positive controls: genuine intra-doc links MUST still match.
-pos_cases = {
-    'See [Foo] for details.': ['Foo'],
-    '<p>[Bar]</p>': ['Bar'],
-    'Takes ([Baz]) and [Qux].': ['Baz', 'Qux'],
-    '[mod.sym]': ['mod.sym'],
+function matchedSyms(text) {
+  const out = [];
+  for (const m of text.matchAll(tokRe)) {
+    if (m[2]) out.push(m[2]);
+  }
+  return out;
 }
-bad_pos = {c: (matched_syms(c), exp) for c, exp in pos_cases.items() if matched_syms(c) != exp}
 
-print(json.dumps({'bad_neg': bad_neg, 'bad_pos': bad_pos}))
-`;
+// Negative controls: NONE of these index expressions may be rewritten into links.
+const negCases = [
+  '"abc"[i]',
+  "xs'[i]",
+  '{ a }[i]',
+  'café[i]',
+  'αβ[i]',
+  '&quot;abc&quot;[i]',
+  'xs&#39;[i]',
+  'm?[i]',
+  'xs[i]',
+  'xs[i][i]',
+  'f()[i]',
+  '`[i]`',
+];
+const badNeg = {};
+for (const c of negCases) {
+  const hits = matchedSyms(c);
+  if (hits.length > 0) badNeg[c] = hits;
+}
 
-const pyOut = execFileSync('python3', ['-c', pyCheck], { encoding: 'utf8' });
-const res = JSON.parse(pyOut);
+// Positive controls: genuine intra-doc links MUST still match.
+const posCases = {
+  'See [Foo] for details.': ['Foo'],
+  '<p>[Bar]</p>': ['Bar'],
+  'Takes ([Baz]) and [Qux].': ['Baz', 'Qux'],
+  '[mod.sym]': ['mod.sym'],
+};
+const badPos = {};
+for (const [c, exp] of Object.entries(posCases)) {
+  const got = matchedSyms(c);
+  if (JSON.stringify(got) !== JSON.stringify(exp)) badPos[c] = [got, exp];
+}
+
 assert.deepEqual(
-  res.bad_neg,
+  badNeg,
   {},
-  `W61: tok_re falsely matched index expressions as doc links: ${JSON.stringify(res.bad_neg)}`,
+  `W61: tokRe falsely matched index expressions as doc links: ${JSON.stringify(badNeg)}`,
 );
 assert.deepEqual(
-  res.bad_pos,
+  badPos,
   {},
-  `W61: tok_re broke genuine intra-doc links: ${JSON.stringify(res.bad_pos)}`,
+  `W61: tokRe broke genuine intra-doc links: ${JSON.stringify(badPos)}`,
 );
 
 console.log('W60_W61_PROMPT_AND_API_DOCS_OK');

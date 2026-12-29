@@ -562,7 +562,7 @@ const scriptReplaceRe = /<script>((?:(?!<\/script>).)*)<\/script>/gs;
 // escaped brackets (\[), and Markdown links ([text](url)); matches intra-doc [symbol] refs
 // including dotted and :: qualified paths (matching LSP F12 / hover semantics).
 const tokRe =
-  /(<a\b[^>]*>.*?<\/a>|```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`]*`|\\\[|(?<![\w)\]\'"}?;])\[([A-Za-z_][A-Za-z0-9_.:]*)\](?!\())/gs;
+  /(<a\b[^>]*>.*?<\/a>|```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`]*`|\\\[|(?<![\p{L}\p{N}_)\]'"}?;])\[([A-Za-z_][A-Za-z0-9_.:]*)\](?!\())/gsu;
 const segRe = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const paramTypeRe = /\b([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([A-Za-z_][A-Za-z0-9_]*)/g;
 const localDeclRe =

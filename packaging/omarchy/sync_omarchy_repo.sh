@@ -92,9 +92,10 @@ if [ "$SYNC_SITE" -eq 1 ]; then
     if [ ${#OLD_PKGS[@]} -gt 0 ]; then
       rm -f "${OLD_PKGS[@]}"
     fi
+    rm -f "${SITE_DIR}/arch/${arch_sub}/zedpl.db" "${SITE_DIR}/arch/${arch_sub}/zedpl.files"
   done
-  cp -f "${ARCH_DIR}/x86_64"/* "${SITE_DIR}/arch/x86_64/"
-  cp -f "${ARCH_DIR}/aarch64"/* "${SITE_DIR}/arch/aarch64/"
+  cp -Lf "${ARCH_DIR}/x86_64"/* "${SITE_DIR}/arch/x86_64/"
+  cp -Lf "${ARCH_DIR}/aarch64"/* "${SITE_DIR}/arch/aarch64/"
   cp -f \
     "${BUNDLE_DIR}/dist-channels/omarchy/PKGBUILD" \
     "${BUNDLE_DIR}/dist-channels/omarchy/zedpl-bin.install" \
