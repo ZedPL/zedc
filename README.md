@@ -387,7 +387,7 @@ For reproducible self-rebuilding, hermetic fixpoint verification, and Wheeler Di
 ## Repository Layout
 
 - [`zed/selfhost/`](zed/selfhost/) & [`zed/backend/`](zed/backend/) — pure-Zed self-hosting compiler packages, native/Wasm/GPU emitters, direct Kintex-7 FPGA `.bit` bitstream backend (`zed/backend/fpga_kintex7/`), and zero-external-SDK linkers (`zed/backend/link/`)
-- [`zed/prelude/`](zed/prelude/) — standard Zed prelude (`core.zed`, `math.zed`, `text.zed`, `algebras.zed`, `linalg.zed`, `codec.zed`, `codec_text.zed`, `codec_bin.zed`), embedded at compile time
+- [`zed/prelude/`](zed/prelude/) — pure-Zed Zero-C-Shim runtime archives (`rt_*` -> `libzed_rt_pure.a`); user-facing standard prelude modules (`core`, `math`, `algebras`, `linalg`, `codec*`, `text`, `collections`, `sys/cli/args*`) are merged into [`ZedPL/libzed`](https://github.com/ZedPL/libzed) and auto-discovered by default across all 16 distribution channels
 - [`zed/grammar/`](zed/grammar/) — normative PEG lexical, surface syntax, and notation grammars
 - [`zed/lib/`](zed/lib/) — pure-Zed protocol, OS/ISA (`zed/lib/arch/`), networking (`zed/lib/net/`), and ML reference libraries (`zed/lib/ml/{llama,torch,jax}/`)
 - [`zed/corpus/`](zed/corpus/) — end-to-end reference Zed programs and input/output fixtures

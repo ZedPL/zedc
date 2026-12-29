@@ -6,7 +6,7 @@ Every document in this specification is synchronized with the executable artifac
 
 - **LLM & Quick-Reference Authoring Prompt (Canonical `DotAssign` Idiomatic Zed, also served verbatim via `zedc skill --full`):** [`ZED_AUTHORING_PROMPT.md`](ZED_AUTHORING_PROMPT.md)
 - **Normative PEG Grammars:** [`../zed/grammar/lexical.peg`](../zed/grammar/lexical.peg), [`../zed/grammar/syntax.peg`](../zed/grammar/syntax.peg), and [`../zed/grammar/notation.peg`](../zed/grammar/notation.peg)
-- **Standard Prelude (in Zed):** [`../zed/prelude/`](../zed/prelude/) (`core.zed`, `math.zed`, `text.zed`, `algebras.zed`, `linalg.zed`, `codec.zed`, `codec_text.zed`, `codec_bin.zed`)
+- **Pure-Zed Runtime (`zed/prelude/rt_*`) & Standard Prelude (`ZedPL/libzed`):** [`../zed/prelude/`](../zed/prelude/) builds `libzed_rt_pure.a`; user-facing standard prelude modules (`core/prelude.zed`, `math/{prelude,algebras}.zed`, `linalg/structured.zed`, `codec/{layer,bin_layers,text_layers}.zed`, `text/text.zed`, `collections/{search,bimap_dyn,btree,btree_scan,deque,interval_set}.zed`, `sys/cli/{args,args_parse}.zed`) ship in [`ZedPL/libzed`](https://github.com/ZedPL/libzed) and resolve automatically by default
 - **Reference Corpus (31 End-to-End Programs):** [`../zed/corpus/`](../zed/corpus/)
 - **Workspace Engineering & Style Standards:** [`../docs/ZED_STYLE_GUIDE.md`](../docs/ZED_STYLE_GUIDE.md)
 - **Repository Overview:** [`../README.md`](../README.md)

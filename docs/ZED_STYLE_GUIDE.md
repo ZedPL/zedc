@@ -300,7 +300,7 @@ main() -&gt; <b>int</b> | <b>#zeroDivisor</b> | <b>#userNotFound</b> {
    - Never mask real indexing bugs behind silent `else #outOfBounds -> 0` swallowers; use
      cursor-indexed loops (`initial head = 0; while head < q.len;`) for total `O(n)` BFS queues.
 3. **Use prelude bounded helpers:** Use `from_codepoint`, constant `.char_at(n)`, and
-   `zed/prelude/text.zed` (`hex_nibble`, `dec_digit`, `byte_to_hex`, `int_to_dec`).
+   `libzed.text.text` (`hex_nibble`, `dec_digit`, `byte_to_hex`, `int_to_dec`, `sanitize`).
 
 Before (avoid — unbounded `int` + silent `#outOfBounds` swallower + 16-arm hex ladder):
 
@@ -374,7 +374,7 @@ main() -&gt; <b>int</b> {
    mismatches fail at compile time with zero runtime overhead.
 3. **Shaped 2D arrays, unified `quat`/`oct`, `parse_pos_int`, & chunked-50 matrix-chain DP:**
    Use shaped multi-dimensional array syntax (`[int; n, m]` / `[f64; 2, 3]`), unified prelude
-   constructors `complex(...)` / `quat(...)` / `oct(...)` (`zed/prelude/algebras.zed`), stdlib
+   constructors `complex(...)` / `quat(...)` / `oct(...)` (`libzed.math.algebras`), stdlib
    `parse_pos_int` (`zed/lib/text/parse_num.zed`) instead of ad-hoc ASCII loops, and
    `zed/lib/linalg/matrix_chain_dp.zed` for exact $O(n^3)$ (up to 50 matrices) + $O(n)$
    chunked-50 hierarchical matrix-chain DP.

@@ -1093,10 +1093,13 @@ ZED
     info "Testing default installed libzed package path (${bundled_libzed}, ZERO ZED_LIBZED_DIR, ZERO zed.manifest)..."
     cat > "$clean_work/use_libzed.zed" <<'ZEDEOF'
 import libzed.core.hash.{fnv1a_64_mix_int};
+import libzed.text.text.{int_to_dec};
+import prelude.core.{compare};
 
 main(m: MainArgs) -> int {
     h = fnv1a_64_mix_int(1469598103934665603, 42);
-    if h != 0 {
+    ord_ok = compare(1, 2) is #lt;
+    if h != 0 && ord_ok && int_to_dec(42) == "42" {
         m.stdout <- "libzed-ok\n";
         0
     } else { 1 }

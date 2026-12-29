@@ -7311,6 +7311,20 @@ NODE
   local stage0_ver
   stage0_ver="$("$stage0" --version 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
 
+  local boot_libzed_dir=""
+  for cand in \
+    "${ZED_LIBZED_DIR:-}" \
+    "${REPO_ROOT}/../libzed" \
+    "${HOME:-}/.local/lib/libzed" \
+    "/usr/lib/libzed" \
+    "/usr/lib64/libzed"; do
+    [ -n "$cand" ] || continue
+    if [ -f "${cand}/zed.manifest" ] || [ -f "${cand}/.zed_meta" ] || [ -f "${cand}/src/sys/cli/args.zed" ]; then
+      boot_libzed_dir="$(cd "$cand" && pwd)"
+      break
+    fi
+  done
+
   # Stage 1: Build RT_stage0 (default + --valgrind-slab) with stage0 + readelf -r RC baseline
   t1_start="$(date +%s)"
   _bf_log "[Stage 1/6] Building RT_stage0 (default + --valgrind-slab) with stage0=${stage0} (jobs=${jobs})..."
@@ -7378,7 +7392,9 @@ NODE
   _bf_log "[Stage 4/6] Emitting s3.o via s2 (hermetic strict 0-leak env)..."
   (
     cd "$REPO_ROOT"
-    boot_run_with_timeout "$selfhost_timeout" env -i PATH=/nonexistent ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 \
+    boot_run_with_timeout "$selfhost_timeout" env -i PATH=/nonexistent \
+      ${boot_libzed_dir:+ZED_LIBZED_DIR="$boot_libzed_dir"} \
+      ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 \
       "$s2_exe" emit-obj "zed/selfhost/stage1_driver/main.zed" "$s3_o"
   )
   boot_audit_readelf_rc_relocs "$s3_o" "${work_dir}/s3_o_relocs.json"
@@ -7392,7 +7408,9 @@ NODE
   _bf_log "[Stage 4/6] Emitting s4.o via s3 (hermetic strict 0-leak env)..."
   (
     cd "$REPO_ROOT"
-    boot_run_with_timeout "$selfhost_timeout" env -i PATH=/nonexistent ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 \
+    boot_run_with_timeout "$selfhost_timeout" env -i PATH=/nonexistent \
+      ${boot_libzed_dir:+ZED_LIBZED_DIR="$boot_libzed_dir"} \
+      ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 \
       "$s3_exe" emit-obj "zed/selfhost/stage1_driver/main.zed" "$s4_o"
   )
   boot_audit_readelf_rc_relocs "$s4_o" "${work_dir}/s4_o_relocs.json"
@@ -7421,7 +7439,9 @@ NODE
     bobj="${boot_dir}/${bname}.o"
     (
       cd "$REPO_ROOT"
-      boot_run_with_timeout "$selfhost_timeout" env ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 \
+      boot_run_with_timeout "$selfhost_timeout" env \
+        ${boot_libzed_dir:+ZED_LIBZED_DIR="$boot_libzed_dir"} \
+        ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 \
         "$s3_exe" emit-obj "$bsrc" "$bobj"
     ) &
     emit_pids+=("$!")
