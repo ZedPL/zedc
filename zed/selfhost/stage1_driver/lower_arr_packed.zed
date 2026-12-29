@@ -1,0 +1,412 @@
+//! Single-RC flat 4-byte `[f32]` (`s1_arr_f32_new`, `elem_rc = 0`, `cap * 4` stride) and flat contiguous AoS
+//! Hurwitz (`[Complex]` 16B, `[Quat]` 32B, `[Oct]` 64B, `s1_arr_unboxed_new`, `elem_rc = 0`, inline `f64`
+//! lanes) Stage1 IR lowering (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC};
+import ir.{IR, TY};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_call_word,
+    irb_emit_jmp_placeholder,
+    irb_load_i64,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+    irb_store_i64,
+};
+import stage1_driver.ir_build_ext.{irb_mark_rc};
+import stage1_driver.lower_arr_unboxed.{emit_unboxed_arr_lit, s1_unboxed_elem_layout};
+import stage1_driver.lower_box.{coerce_and_box_word};
+import stage1_driver.lower_frames.{Emit, LowerVal, ext_pool_intern};
+import stage1_driver.rc_lower.{emit_alloc_words_rc, emit_mark_tagged_ty, emit_temp_words_buf};
+import stage1_driver.rc_meta.{RC_KIND};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_expand_alias, s1_union_merge};
+import stage1_driver.types.{CompileErr, ModuleEnv, err_check};
+
+local PK_ABI = {
+    #lenOff -> 0,
+    #capOff -> 8,
+    #dataPtrOff -> 16,
+    #wordBytes -> 8,
+    #u32Mask -> 4294967295,
+    #algF64Flag -> 16,
+};
+
+local pk_rt_call(fc: int, em: Emit, cn: Utf8String, args: [int]) -> (Emit, int) {
+    (ex2, sym) = ext_pool_intern(em.exts, fc, cn);
+    (b1, cs, cl) = irb_push_call_args(em.b, args);
+    (b2, rv) = irb_emit(b1, IR[#call], TY[#i64], sym, cs, cl, 0, 0);
+    (Emit(b: b2, exts: ex2), rv)
+}
+
+local pk_rt_call_word(fc: int, em: Emit, cn: Utf8String, args: [int]) -> (Emit, int, int) {
+    (ex2, sym) = ext_pool_intern(em.exts, fc, cn);
+    (b1, tv, pv) = irb_emit_call_word(em.b, sym, args);
+    (Emit(b: b1, exts: ex2), tv, pv)
+}
+
+/// Returns `true` iff expanded element type [ety] is packed 4-byte `f32` (`#floatW("f32")`).
+arr_elem_is_packed_f32(me: ModuleEnv, ety: S1Type) -> bool = match s1_expand_alias(me.aliases, ety) {
+    #floatW(w) -> w == "f32",
+    _ -> false,
+};
+
+/// Returns inline `f64` lane count (`2` for `[Complex]`, `4` for `[Quat]`, `8` for `[Oct]`, else `0`).
+s1_hurwitz_aos_lanes(me: ModuleEnv, ety: S1Type) -> int = match s1_expand_alias(me.aliases, ety) {
+    #struct(sn) -> if sn == "__AlgCF" { 2 } else if sn == "__AlgQF" { 4 } else if sn == "__AlgOF" { 8 } else {
+        0
+    },
+    _ -> 0,
+};
+
+/// Returns exact contiguous byte stride (`16 B`, `32 B`, or `64 B`) for Hurwitz AoS [lanes].
+s1_hurwitz_aos_elem_bytes(lanes: int) -> int = if lanes > 0 then shl(lanes, 3) else 0;
+
+/// Allocates an empty 4-byte flat `[f32]` array via `s1_arr_f32_new(cap)` (`elem_rc = 0`, `cap * 4` bytes).
+emit_packed_f32_arr_empty(fc: int, em: Emit, cap: int) -> (Emit, int) {
+    (b1, cv) = irb_const_i64(em.b, if cap < 0 then 0 else cap);
+    pk_rt_call(fc, Emit(b: b1, exts: em.exts), "s1_arr_f32_new", [cv])
+}
+
+/// Stores paired 32-bit `f32` lanes [u32s] into contiguous 4-byte buffer [data_p] via 64-bit word writes.
+local emit_store_f32_pairs(b0: IrBuilder, data_p: int, u32s: [int]) -> IrBuilder {
+    (b1, c32) = irb_const_i64(b0, 32);
+    (b2, m32) = irb_const_i64(b1, PK_ABI[#u32Mask]);
+    np = shr(u32s.len + 1, 1);
+    loop p {
+        initial .cb = b2;
+        while p < np;
+        i0 = shl(p, 1);
+        (ba, lo) = irb_emit(cb, IR[#and], TY[#i64], gi(u32s, i0, 0), m32, 0, 0, 0);
+        (bb, wv) = if i0 + 1 < u32s.len {
+            (b_hi, hi_m) = irb_emit(ba, IR[#and], TY[#i64], gi(u32s, i0 + 1, 0), m32, 0, 0, 0);
+            (b_sh, hi_s) = irb_emit(b_hi, IR[#shl], TY[#i64], hi_m, c32, 0, 0, 0);
+            irb_emit(b_sh, IR[#or], TY[#i64], lo, hi_s, 0, 0, 0)
+        } else { (ba, lo) };
+        cb' = irb_store_i64(bb, data_p, wv, shl(p, 3));
+    }.cb
+}
+
+/// Lowers a `[f32]` literal to contiguous 4-byte flat storage via `s1_arr_f32_new` (`elem_rc = 0`).
+emit_packed_f32_arr_lit(me: ModuleEnv, em0: Emit, vals: [LowerVal]) -> (Emit, LowerVal) | CompileErr {
+    fc = me.fns.len;
+    if vals.len == 0 {
+        (em1, ap) = emit_packed_f32_arr_empty(fc, em0, 0);
+        (em1, #arr(ap, #floatW("f32"), 0))
+    } else {
+        st = loop k {
+            initial .cur = em0;
+            initial .us: [int] = [];
+            initial .err: CompileErr | #none = #none;
+            while k < vals.len && err is #none;
+            match coerce_and_box_word(me, cur, vals[k], #floatW("f32")) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                (e1, f64w) -> {
+                    (e2, u32v) = pk_rt_call(fc, e1, "s1_ecs_f64_bits_to_f32_bits", [f64w]);
+                    (cur', us') = (e2, us.push(u32v));
+                },
+            };
+        };
+        match st.err {
+            #err(e) -> #err(e),
+            #none -> {
+                (em1, ap) = emit_packed_f32_arr_empty(fc, st.cur, vals.len);
+                (b1, nv) = irb_const_i64(em1.b, vals.len);
+                b2 = irb_store_i64(b1, ap, nv, PK_ABI[#lenOff]);
+                (b3, dp) = irb_load_i64(b2, ap, PK_ABI[#dataPtrOff]);
+                b4 = emit_store_f32_pairs(b3, dp, st.us);
+                (b5, z0) = irb_const_i64(b4, 0);
+                (b6, _) = irb_emit(b5, IR[#and], TY[#i64], ap, z0, 0, 0, 0);
+                (Emit(b: b6, exts: em1.exts), #arr(ap, #floatW("f32"), vals.len))
+            },
+        }
+    }
+}
+
+/// Emits an inline 4-byte `f32` load from `[ap + 16]` at element index [iv] widened to canonical `f64` bits.
+local emit_packed_f32_load_inline(fc: int, em0: Emit, ap: int, iv: int) -> (Emit, int) {
+    (b0, dp) = irb_load_i64(em0.b, ap, PK_ABI[#dataPtrOff]);
+    (b1, c1) = irb_const_i64(b0, 1);
+    (b2, c3) = irb_const_i64(b1, 3);
+    (b3, c5) = irb_const_i64(b2, 5);
+    (b4, m32) = irb_const_i64(b3, PK_ABI[#u32Mask]);
+    (b5, wi) = irb_emit(b4, IR[#shr], TY[#i64], iv, c1, 0, 0, 0);
+    (b6, bo) = irb_emit(b5, IR[#shl], TY[#i64], wi, c3, 0, 0, 0);
+    (b7, addr) = irb_emit(b6, IR[#add], TY[#i64], dp, bo, 0, 0, 0);
+    (b8, w64) = irb_load_i64(b7, addr, 0);
+    (b9, lane) = irb_emit(b8, IR[#and], TY[#i64], iv, c1, 0, 0, 0);
+    (b10, sh) = irb_emit(b9, IR[#shl], TY[#i64], lane, c5, 0, 0, 0);
+    (b11, raw) = irb_emit(b10, IR[#shr], TY[#i64], w64, sh, 0, 0, 0);
+    (b12, u32v) = irb_emit(b11, IR[#and], TY[#i64], raw, m32, 0, 0, 0);
+    (b13, z0) = irb_const_i64(b12, 0);
+    (b14, _) = irb_emit(b13, IR[#and], TY[#i64], ap, z0, 0, 0, 0);
+    pk_rt_call(fc, Emit(b: b14, exts: em0.exts), "s1_ecs_f32_bits_to_f64_bits", [u32v])
+}
+
+/// Lowers indexing `xs[i]` on a 4-byte packed `[f32]` array [ap] (`in_bounds` or inline bounds-checked).
+emit_packed_f32_arr_index(me: ModuleEnv, em0: Emit, ap: int, iv: int, in_bounds: bool) -> (Emit, LowerVal) {
+    fc = me.fns.len;
+    if in_bounds {
+        (e1, fv) = emit_packed_f32_load_inline(fc, em0, ap, iv);
+        (e1, #val(fv, #floatW("f32")))
+    } else {
+        uty = s1_union_merge(#floatW("f32"), #atom("outOfBounds"));
+        (b0, t_oob) = irb_const_i64(em0.b, atom_tag_id("outOfBounds"));
+        (b1, len_v) = irb_load_i64(b0, ap, PK_ABI[#lenOff]);
+        (b2, in_b) = irb_emit(b1, IR[#cmp], TY[#i64], iv, len_v, CC[#b], 0, 0);
+        (b3, br_i) = irb_emit_br_placeholder(b2, in_b, b2.block_start.len);
+        (b4, _hb) = irb_open_block(b3);
+        (e_ld, fv) = emit_packed_f32_load_inline(fc, Emit(b: b4, exts: em0.exts), ap, iv);
+        (b5, z_hit) = irb_const_i64(e_ld.b, 0);
+        (b6, j_hit) = irb_emit_jmp_placeholder(b5);
+        (b8, _ob) = irb_open_block(irb_patch_br_else(b6, br_i, b6.block_start.len));
+        (b9, z_oob) = irb_const_i64(b8, 0);
+        (b10, j_oob) = irb_emit_jmp_placeholder(b9);
+        (b11, mblk) = irb_open_block(b10);
+        (b12, ot) = irb_block_param(b11);
+        (b13, ov) = irb_block_param(b12);
+        b14 = emit_mark_tagged_ty(me, b13, ot, ov, uty);
+        b15 = irb_patch_jmp_phi(b14, j_hit, mblk, [ot, ov], [z_hit, fv]);
+        b16 = irb_patch_jmp_phi(b15, j_oob, mblk, [ot, ov], [t_oob, z_oob]);
+        (Emit(b: b16, exts: e_ld.exts), #tagged(ot, ov, uty))
+    }
+}
+
+/// Allocates an empty flat contiguous AoS Hurwitz array via `s1_arr_unboxed_new(lanes, cap)` (`elem_rc = 0`).
+emit_hurwitz_aos_arr_empty(fc: int, em: Emit, lanes: int, cap: int) -> (Emit, int) {
+    (b1, lw) = irb_const_i64(em.b, lanes);
+    (b2, cv) = irb_const_i64(b1, if cap < 0 then 0 else cap);
+    pk_rt_call(fc, Emit(b: b2, exts: em.exts), "s1_arr_unboxed_new", [lw, cv])
+}
+
+/// Extracts `lanes` inline `f64` lane words from a boxed/val Hurwitz algebra object `[ptr + (j + 1) * 8]`.
+local extract_hurwitz_lanes(em0: Emit, lv: LowerVal, lanes: int) -> (Emit, [int]) | CompileErr {
+    p = match lv { #val(v, _) -> v, #boxed(v, _) -> v, _ -> -1 };
+    if p < 0 { err_check("expected Hurwitz algebra value (`Complex`/`Quat`/`Oct`)") } else {
+        ld = loop j {
+            initial .cb = em0.b;
+            initial .ws: [int] = [];
+            while j < lanes;
+            (bn, wv) = irb_load_i64(cb, p, shl(j + 1, 3));
+            (cb', ws') = (bn, ws.push(wv));
+        };
+        (Emit(b: ld.cb, exts: em0.exts), ld.ws)
+    }
+}
+
+/// Computes `data_p + idx_v * (lanes * 8)` for contiguous Hurwitz AoS (`lanes in {2, 4, 8}`).
+local emit_hurwitz_elem_addr(b0: IrBuilder, data_p: int, iv: int, lanes: int) -> (IrBuilder, int) {
+    sh = if lanes == 2 { 4 } else if lanes == 4 { 5 } else { 6 };
+    (b1, sv) = irb_const_i64(b0, sh);
+    (b2, boff) = irb_emit(b1, IR[#shl], TY[#i64], iv, sv, 0, 0, 0);
+    irb_emit(b2, IR[#add], TY[#i64], data_p, boff, 0, 0, 0)
+}
+
+/// Lowers a `[Complex]`/`[Quat]`/`[Oct]` literal to flat contiguous AoS (`elem_rc = 0`, `16/32/64 B` stride).
+emit_hurwitz_aos_arr_lit(me: ModuleEnv, em0: Emit, ety: S1Type, lanes: int, vals: [LowerVal]) -> (
+    Emit,
+    LowerVal,
+)
+    | CompileErr {
+    fc = me.fns.len;
+    (em1, arr0) = emit_hurwitz_aos_arr_empty(fc, em0, lanes, vals.len);
+    (b1, ew) = irb_const_i64(em1.b, lanes);
+    st = loop k {
+        initial .cur = Emit(b: b1, exts: em1.exts);
+        initial .ap = arr0;
+        initial .err: CompileErr | #none = #none;
+        while k < vals.len && err is #none;
+        match extract_hurwitz_lanes(cur, vals[k], lanes) {
+            #err(e) -> {
+                err' = #err(e);
+            },
+            (e1, ws) -> {
+                (e2, buf) = emit_temp_words_buf(fc, e1, ws);
+                (e3, ap2) = pk_rt_call(fc, e2, "s1_arr_unboxed_push_n", [ap, ew, buf]);
+                (cur', ap') = (e3, ap2);
+            },
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> (st.cur, #arr(st.ap, ety, vals.len)) }
+}
+
+/// Loads `lanes` contiguous `f64` words from `[ap + 16]` at [iv] and builds a Hurwitz algebra value box.
+local emit_hurwitz_load_box(fc: int, em0: Emit, ap: int, iv: int, lanes: int) -> (Emit, int) {
+    (b0, dp) = irb_load_i64(em0.b, ap, PK_ABI[#dataPtrOff]);
+    (b1, ea) = emit_hurwitz_elem_addr(b0, dp, iv, lanes);
+    (b2, hdr) = irb_const_i64(b1, bitOr(PK_ABI[#algF64Flag], lanes));
+    ld = loop j {
+        initial .cb = b2;
+        initial .ws: [int] = [hdr];
+        while j < lanes;
+        (bn, wv) = irb_load_i64(cb, ea, shl(j, 3));
+        (cb', ws') = (bn, ws.push(wv));
+    };
+    (bk0, z0) = irb_const_i64(ld.cb, 0);
+    (bk1, _) = irb_emit(bk0, IR[#and], TY[#i64], ap, z0, 0, 0, 0);
+    no_rc = for _ in 0..<lanes + 1 { false };
+    emit_alloc_words_rc(fc, Emit(b: bk1, exts: em0.exts), ld.ws, no_rc)
+}
+
+/// Lowers indexing `xs[i]` on a flat contiguous AoS Hurwitz array (`16/32/64 B` stride, `elem_rc = 0`).
+emit_hurwitz_aos_arr_index(me: ModuleEnv, em0: Emit, ap: int, ety: S1Type, lanes: int, iv: int, ib: bool) -> (
+    Emit,
+    LowerVal,
+) {
+    fc = me.fns.len;
+    if ib {
+        (e1, bp) = emit_hurwitz_load_box(fc, em0, ap, iv, lanes);
+        (e1, #val(bp, ety))
+    } else {
+        uty = s1_union_merge(ety, #atom("outOfBounds"));
+        (b0, t_oob) = irb_const_i64(em0.b, atom_tag_id("outOfBounds"));
+        (b1, len_v) = irb_load_i64(b0, ap, PK_ABI[#lenOff]);
+        (b2, in_b) = irb_emit(b1, IR[#cmp], TY[#i64], iv, len_v, CC[#b], 0, 0);
+        (b3, br_i) = irb_emit_br_placeholder(b2, in_b, b2.block_start.len);
+        (b4, _hb) = irb_open_block(b3);
+        (e_bx, bp) = emit_hurwitz_load_box(fc, Emit(b: b4, exts: em0.exts), ap, iv, lanes);
+        (b5, z_hit) = irb_const_i64(e_bx.b, 0);
+        (b6, j_hit) = irb_emit_jmp_placeholder(b5);
+        (b8, _ob) = irb_open_block(irb_patch_br_else(b6, br_i, b6.block_start.len));
+        (b9, z_oob) = irb_const_i64(b8, 0);
+        (b10, j_oob) = irb_emit_jmp_placeholder(b9);
+        (b11, mblk) = irb_open_block(b10);
+        (b12, ot) = irb_block_param(b11);
+        (b13, op) = irb_block_param(b12);
+        b14 = emit_mark_tagged_ty(me, b13, ot, op, uty);
+        b15 = irb_patch_jmp_phi(b14, j_hit, mblk, [ot, op], [z_hit, bp]);
+        b16 = irb_patch_jmp_phi(b15, j_oob, mblk, [ot, op], [t_oob, z_oob]);
+        (Emit(b: b16, exts: e_bx.exts), #tagged(ot, op, uty))
+    }
+}
+
+/// Lowers `xs.push(v)` on a flat contiguous AoS Hurwitz array (`elem_rc = 0`, `s1_arr_unboxed_push_n`).
+emit_hurwitz_aos_arr_push(me: ModuleEnv, em0: Emit, ap: int, ety: S1Type, lanes: int, av: LowerVal) -> (
+    Emit,
+    LowerVal,
+)
+    | CompileErr {
+    fc = me.fns.len;
+    match extract_hurwitz_lanes(em0, av, lanes) {
+        #err(e) -> #err(e),
+        (e1, ws) -> {
+            (e2, buf) = emit_temp_words_buf(fc, e1, ws);
+            (b1, ew) = irb_const_i64(e2.b, lanes);
+            (e3, np) = pk_rt_call(fc, Emit(b: b1, exts: e2.exts), "s1_arr_unboxed_push_n", [ap, ew, buf]);
+            (Emit(b: irb_mark_rc(e3.b, np, RC_KIND[#ptr]), exts: e3.exts), #arr(np, ety, -1))
+        },
+    }
+}
+
+/// Lowers `xs.set(idx, v)` on a flat contiguous AoS Hurwitz array (`elem_rc = 0`, `s1_arr_unboxed_set_elem`).
+emit_hurwitz_aos_arr_set(
+    me: ModuleEnv,
+    em0: Emit,
+    ap: int,
+    ety: S1Type,
+    lanes: int,
+    iv: int,
+    av: LowerVal,
+) -> (Emit, LowerVal) | CompileErr {
+    fc = me.fns.len;
+    match extract_hurwitz_lanes(em0, av, lanes) {
+        #err(e) -> #err(e),
+        (e1, ws) -> {
+            (e2, buf) = emit_temp_words_buf(fc, e1, ws);
+            (b1, ew) = irb_const_i64(e2.b, lanes);
+            (b2, t_oob) = irb_const_i64(b1, atom_tag_id("outOfBounds"));
+            (e3, tv, np) = pk_rt_call_word(
+                fc,
+                Emit(b: b2, exts: e2.exts),
+                "s1_arr_unboxed_set_elem",
+                [ap, iv, ew, buf, t_oob],
+            );
+            uty = #union([#array(ety), #atom("outOfBounds")]);
+            (Emit(b: emit_mark_tagged_ty(me, e3.b, tv, np, uty), exts: e3.exts), #tagged(tv, np, uty))
+        },
+    }
+}
+
+/// Dispatches packed `[f32]` or flat AoS Hurwitz array literal lowering; returns `#notPacked` otherwise.
+try_emit_packed_arr_lit(me: ModuleEnv, em0: Emit, ety: S1Type, vals: [LowerVal]) -> (Emit, LowerVal)
+    | #notPacked
+    | CompileErr = if arr_elem_is_packed_f32(me, ety) { emit_packed_f32_arr_lit(me, em0, vals) } else {
+    ls = s1_hurwitz_aos_lanes(me, ety);
+    if ls > 0 { emit_hurwitz_aos_arr_lit(me, em0, ety, ls, vals) } else { #notPacked }
+};
+
+/// Dispatches packed `[f32]` or flat AoS Hurwitz array indexing; returns `#notPacked` otherwise.
+try_emit_packed_arr_index(me: ModuleEnv, em0: Emit, ap: int, ety: S1Type, iv: int, ib: bool) -> (
+    Emit,
+    LowerVal,
+)
+    | #notPacked = if arr_elem_is_packed_f32(me, ety) {
+    emit_packed_f32_arr_index(me, em0, ap, iv, ib)
+} else {
+    ls = s1_hurwitz_aos_lanes(me, ety);
+    if ls > 0 { emit_hurwitz_aos_arr_index(me, em0, ap, ety, ls, iv, ib) } else { #notPacked }
+};
+
+/// Dispatches packed `[f32]` or Hurwitz indexing from a raw [LowerVal] index; `#notPacked` otherwise.
+try_emit_packed_arr_index_val(me: ModuleEnv, em0: Emit, ap: int, ety: S1Type, ix0: LowerVal, ib: bool) -> (
+    Emit,
+    LowerVal,
+)
+    | #notPacked = match ix0 {
+    #val(iv, #int) -> try_emit_packed_arr_index(me, em0, ap, ety, iv, ib),
+    _ -> #notPacked,
+};
+
+/// Dispatches packed `[f32]`, flat AoS Hurwitz, or unboxed flat struct array literals; `#notPacked` else.
+try_emit_packed_or_unboxed_arr_lit(me: ModuleEnv, em0: Emit, ety: S1Type, vals: [LowerVal]) -> (
+    Emit,
+    LowerVal,
+)
+    | #notPacked
+    | CompileErr = match try_emit_packed_arr_lit(me, em0, ety, vals) {
+    #notPacked -> match s1_unboxed_elem_layout(me, ety) {
+        #none -> #notPacked,
+        u_sl -> emit_unboxed_arr_lit(me, em0, u_sl, vals),
+    },
+    res -> res,
+};
+
+/// Lowers `xs.push(v)` on a 4-byte flat `[f32]` array via `s1_arr_f32_push_f64_bits` (`elem_rc = 0`).
+emit_packed_f32_arr_push(me: ModuleEnv, em0: Emit, ap: int, av: LowerVal) -> (Emit, LowerVal) | CompileErr {
+    match coerce_and_box_word(me, em0, av, #floatW("f32")) {
+        #err(e) -> #err(e),
+        (e1, wv) -> {
+            (e2, np) = pk_rt_call(me.fns.len, e1, "s1_arr_f32_push_f64_bits", [ap, wv]);
+            (Emit(b: irb_mark_rc(e2.b, np, RC_KIND[#ptr]), exts: e2.exts), #arr(np, #floatW("f32"), -1))
+        },
+    }
+}
+
+/// Lowers `xs.set(idx, v)` on a 4-byte flat `[f32]` array via `s1_arr_f32_set_f64_bits` (`elem_rc = 0`).
+emit_packed_f32_arr_set(me: ModuleEnv, em0: Emit, ap: int, iv: int, av: LowerVal) -> (Emit, LowerVal)
+    | CompileErr {
+    match coerce_and_box_word(me, em0, av, #floatW("f32")) {
+        #err(e) -> #err(e),
+        (e1, wv) -> {
+            (b1, t_oob) = irb_const_i64(e1.b, atom_tag_id("outOfBounds"));
+            (e2, tv, np) = pk_rt_call_word(
+                me.fns.len,
+                Emit(b: b1, exts: e1.exts),
+                "s1_arr_f32_set_f64_bits",
+                [ap, iv, wv, t_oob],
+            );
+            uty = #union([#array(#floatW("f32")), #atom("outOfBounds")]);
+            (Emit(b: emit_mark_tagged_ty(me, e2.b, tv, np, uty), exts: e2.exts), #tagged(tv, np, uty))
+        },
+    }
+}
