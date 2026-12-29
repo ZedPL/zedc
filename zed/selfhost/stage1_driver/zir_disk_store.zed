@@ -1,0 +1,269 @@
+//! Pure-RT on-disk `<build>/zir/` artifact store, `mtime`+`size` freshness checks, and atomic `.zwi`
+//! workspace index persistence (`PortCaps = []`, zero libc).
+
+PortCaps = [];
+
+import span.source_file.{utf8_byte_slice};
+import stage1_driver.manifest_roots.{path_is_c_safe};
+import stage1_driver.s1_incr_cache_io as cio;
+import stage1_driver.zir_ws_index.{ZirWsIndex, decode_zir_ws_index, encode_zir_ws_index};
+
+local type Str = Utf8String;
+
+local type BArr = [int[0..=255]];
+
+@foreign("c", "s1_fs_stat_raw")
+local c_s1_fs_stat_raw: (path: Str) -> i64 | #lost;
+
+@foreign("c", "s1_fs_meta_field")
+local c_s1_fs_meta_field: (meta_ptr: i64, idx: i64) -> i64 | #lost;
+
+@foreign("c", "s1_rc_drop")
+local c_s1_rc_drop: (p: i64) -> () | #lost;
+
+@foreign("c", "s1_getcwd")
+local c_s1_getcwd: () -> i64 | #lost;
+
+@foreign("c", "s1_str_concat")
+local c_s1_take_str: (raw: i64, empty: Str) -> Str | #lost;
+
+/// Plain scalar ASCII byte and `FileMeta` word-index constants (zero heap maps).
+local B_DASH = 45;
+
+local B_DOT = 46;
+
+local B_SLASH = 47;
+
+local B_0 = 48;
+
+local B_9 = 57;
+
+local B_A_UP = 65;
+
+local B_Z_UP = 90;
+
+local B_BSLASH = 92;
+
+local B_UNDERSCORE = 95;
+
+local B_A_LO = 97;
+
+local B_Z_LO = 122;
+
+local META_IDX_SIZE = 0;
+
+local META_IDX_MTIME_NS = 1;
+
+/// Releases an owned runtime pointer [p] when non-zero.
+local zds_drop_nz(p: i64) -> () {
+    if p != 0 {
+        _ = c_s1_rc_drop(p) else #lost -> @sentinel (());
+    };
+    ()
+}
+
+/// Returns the current working directory via pure-Zed `s1_getcwd`, or `""` if unavailable.
+zir_getcwd() -> Str {
+    raw = c_s1_getcwd() else #lost -> @sentinel 0;
+    if raw == 0 { "" } else {
+        out = c_s1_take_str(raw, "") else #lost -> @sentinel "";
+        _ = zds_drop_nz(raw);
+        out
+    }
+}
+
+/// Strips trailing `/` or `\` separators from [p] (preserving root `"/"`).
+local strip_trailing_seps(p: Str) -> Str {
+    n = p.byte_len;
+    end_i = loop {
+        initial .k = n;
+        while k > 1
+            && {
+                c = p.byte_at(k - 1) else #outOfBounds -> @sentinel 0;
+                c == B_SLASH || c == B_BSLASH
+            };
+        k' = k - 1;
+    }.k;
+    if end_i == n { p } else { utf8_byte_slice(p, 0, end_i) else #none -> @sentinel "" }
+}
+
+local join_sub(base: Str, sub: Str) -> Str {
+    clean = strip_trailing_seps(base);
+    if clean == "" || !path_is_c_safe(clean) { "" } else if clean == "/" { "/" ++ sub } else {
+        clean ++ "/" ++ sub
+    }
+}
+
+/// Pure helper evaluating `ZED_NO_CACHE` string value [v].
+zir_store_disabled_val(v: Str) -> bool = v == "1" || v == "true" || v == "TRUE";
+
+/// Returns `true` iff `ZED_NO_CACHE` is set to `"1"`, `"true"`, or `"TRUE"`.
+zir_store_disabled() -> bool = zir_store_disabled_val(cio.cache_getenv("ZED_NO_CACHE"));
+
+/// Pure precedence resolver for the on-disk `.zir` build root: `--build-dir` > `ZED_BUILD_DIR` >
+/// `ZED_CACHE_DIR` > `<workspace_root>/build/zir` > `$HOME/.cache/zed/zir`.
+zir_resolve_build_root_from(
+    explicit_build_dir: Str,
+    env_build_dir: Str,
+    env_cache_dir: Str,
+    workspace_root: Str,
+    env_home: Str,
+) -> Str = if explicit_build_dir != "" { join_sub(explicit_build_dir, "zir") } else if env_build_dir != "" {
+    join_sub(env_build_dir, "zir")
+} else if env_cache_dir != "" { join_sub(env_cache_dir, "zir") } else if workspace_root != "" {
+    join_sub(workspace_root, "build/zir")
+} else if env_home != "" { join_sub(env_home, ".cache/zed/zir") } else { "" };
+
+/// Resolves the on-disk `.zir` store root using CLI [explicit_build_dir], environment variables
+/// (`ZED_BUILD_DIR`, `ZED_CACHE_DIR`, `HOME`), and [workspace_root]. Returns `""` under hermetic `env -i`
+/// when none are set.
+zir_resolve_build_root(explicit_build_dir: Str, workspace_root: Str) -> Str = zir_resolve_build_root_from(
+    explicit_build_dir,
+    cio.cache_getenv("ZED_BUILD_DIR"),
+    cio.cache_getenv("ZED_CACHE_DIR"),
+    workspace_root,
+    cio.cache_getenv("HOME"),
+);
+
+local is_safe_rel_byte(b: int) -> bool = b >= B_0 && b <= B_9
+    || b >= B_A_UP && b <= B_Z_UP
+    || b >= B_A_LO && b <= B_Z_LO
+    || b == B_UNDERSCORE
+    || b == B_DASH
+    || b == B_DOT
+    || b == B_SLASH;
+
+local str_ends_with_zed(s: Str) -> bool {
+    n = s.byte_len;
+    n > 4 && (utf8_byte_slice(s, n - 4, n) else #none -> @sentinel "") == ".zed"
+}
+
+local str_has_byte(s: Str, target: int) -> bool = loop i {
+    initial .found = false;
+    while i < s.byte_len && !found;
+    if (s.byte_at(i) else #outOfBounds -> @sentinel 0) == target {
+        found' = true;
+    };
+}.found;
+
+local split_on_byte(s: Str, sep: int) -> [Str] {
+    st = loop i {
+        initial .parts: [Str] = [];
+        initial .start = 0;
+        while i < s.byte_len;
+        if (s.byte_at(i) else #outOfBounds -> @sentinel 0) == sep {
+            seg = utf8_byte_slice(s, start, i) else #none -> @sentinel "";
+            (parts', start') = (parts.push(seg), i + 1);
+        };
+    };
+    tail = utf8_byte_slice(s, st.start, s.byte_len) else #none -> @sentinel "";
+    st.parts.push(tail)
+}
+
+local normalize_rel_source_stem(rel_source_path: Str) -> Str {
+    n = rel_source_path.byte_len;
+    all_safe = n > 0
+        && path_is_c_safe(rel_source_path)
+        && (rel_source_path.byte_at(0) else #outOfBounds -> @sentinel 0) != B_SLASH
+        && loop i {
+            initial .ok = true;
+            while i < n && ok;
+            if !is_safe_rel_byte(rel_source_path.byte_at(i) else #outOfBounds -> @sentinel 0) {
+                ok' = false;
+            };
+        }.ok;
+    if !all_safe { "" } else {
+        base = if str_ends_with_zed(rel_source_path) {
+            utf8_byte_slice(rel_source_path, 0, n - 4) else #none -> @sentinel ""
+        } else { rel_source_path };
+        if base == "" { "" } else {
+            sep = if str_has_byte(base, B_SLASH) then B_SLASH else B_DOT;
+            segs = split_on_byte(base, sep);
+            st = loop i {
+                initial .ok = segs.len > 0;
+                initial .out = "";
+                while i < segs.len && ok;
+                seg = segs[i];
+                if seg == "" || seg == "." || seg == ".." {
+                    ok' = false;
+                } else {
+                    out' = if out == "" then seg else out ++ "/" ++ seg;
+                };
+            };
+            if st.ok then st.out else ""
+        }
+    }
+}
+
+/// Maps relative source path `foo/bar/baz.zed` (or module name `foo.bar.baz`) to
+/// `<zir_root>/foo/bar/baz.zir`, rejecting traversal (`..`), leading `/`, NUL, or unsafe chars (`""`).
+zir_artifact_path(zir_root: Str, rel_source_path: Str) -> Str {
+    if zir_root == "" || !path_is_c_safe(zir_root) { "" } else {
+        stem = normalize_rel_source_stem(rel_source_path);
+        if stem == "" { "" } else { join_sub(zir_root, stem ++ ".zir") }
+    }
+}
+
+/// Queries `(mtime_ns, size)` for [path] via pure-Zed `s1_fs_stat_raw` + `s1_fs_meta_field` (zero libc),
+/// returning `#missing` when absent or inaccessible.
+zir_stat_mtime_size(path: Str) -> (int, int) | #missing = if path == "" || !path_is_c_safe(path) {
+    #missing
+} else {
+    mp = c_s1_fs_stat_raw(path) else #lost -> @sentinel 0;
+    if mp == 0 { #missing } else {
+        sz = c_s1_fs_meta_field(mp, META_IDX_SIZE) else #lost -> @sentinel -1;
+        mt = c_s1_fs_meta_field(mp, META_IDX_MTIME_NS) else #lost -> @sentinel -1;
+        _ = zds_drop_nz(mp);
+        if sz < 0 || mt < 0 then #missing else (mt, sz)
+    }
+};
+
+/// Returns `true` iff [zir_path] exists with `size > 0` and either [src_path] is absent (zero-source `.zir`
+/// mode) or `mtime_ns(zir_path) >= mtime_ns(src_path)`.
+zir_is_fresh_on_disk(src_path: Str, zir_path: Str) -> bool = match zir_stat_mtime_size(zir_path) {
+    #missing -> false,
+    (zir_mt, zir_sz) -> if zir_sz <= 0 { false } else {
+        match zir_stat_mtime_size(src_path) { #missing -> true, (src_mt, _) -> zir_mt >= src_mt }
+    },
+};
+
+/// Reads raw `.zir` bytes from [zir_path], failing closed to `#miss` if absent, empty, unreadable, or unsafe.
+zir_read_file_checked(zir_path: Str) -> BArr | #miss = match cio.cache_read_bytes(zir_path) {
+    #miss -> #miss,
+    bs -> if bs.len == 0 then #miss else bs,
+};
+
+/// Creates parent directories and atomically writes [bytes] to [zir_path] via staging +
+/// `s1_fs_write_file_atomic`
+/// + `s1_rename` (never leaves partial `.zir` files on disk).
+zir_write_file_atomic(zir_path: Str, bytes: BArr) -> bool = if zir_path == "" { false } else {
+    cio.cache_write_atomic(zir_path, bytes)
+};
+
+/// Computes `<zir_root>/.index/<ws_id_hex>.zwi`, failing closed to `""` on invalid root or non-hex key.
+zir_ws_index_path(zir_root: Str, ws_id_hex: Str) -> Str = if zir_root == ""
+    || !path_is_c_safe(zir_root)
+    || !cio.cache_key_is_valid_hex(ws_id_hex) { "" } else {
+    join_sub(zir_root, ".index/" ++ ws_id_hex ++ ".zwi")
+};
+
+/// Loads and verifies `<zir_root>/.index/<ws_id_hex>.zwi`, failing closed to `#miss` on absence, corruption,
+/// truncation, or tag/target mismatch.
+zir_ws_index_load(zir_root: Str, ws_id_hex: Str, compiler_tag: Str, target_id: Str) -> ZirWsIndex | #miss {
+    p = zir_ws_index_path(zir_root, ws_id_hex);
+    if p == "" { #miss } else {
+        match cio.cache_read_bytes(p) {
+            #miss -> #miss,
+            bs -> match decode_zir_ws_index(bs, compiler_tag, target_id) {
+                #corruptIndex -> #miss,
+                idx -> idx,
+            },
+        }
+    }
+}
+
+/// Atomically persists [idx] to `<zir_root>/.index/<ws_id_hex>.zwi`.
+zir_ws_index_save(zir_root: Str, ws_id_hex: Str, idx: ZirWsIndex) -> bool {
+    p = zir_ws_index_path(zir_root, ws_id_hex);
+    if p == "" { false } else { cio.cache_write_atomic(p, encode_zir_ws_index(idx)) }
+}
