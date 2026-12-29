@@ -1,28 +1,30 @@
-//! Wave L2 Low-ZIR Canonicalization & Code-Size/Perf Pass Driver (`PortCaps = []`).
-//!
-//! Composes three strictly sound, fail-closed Low-ZIR canonicalization passes in synergistic order:
-//! 1. Dominated bounds-check & niche/tag-discriminant redundancy elimination (`bounds_niche_elim`).
-//! 2. `[base + idx*scale + disp]` address-mode folding + overflow-safe constant-divisor magic-multiplier
-//!    strength reduction (`addrmode_constdiv`) with automatic interval seeding and cascading pure DCE.
-//! 3. Cold failure-path & bounds-trap outlining + identical closed-stub tail-merging (`cold_trap_outline`).
-//!
-//! Skips `@cryptosafe` functions verbatim and gates every sub-pass fail-closed via `ir_validate`.
+//! Live Low-ZIR Canonicalization & Code-Size/Perf Pass Driver (`PortCaps = []`). Composes all 8 shared
+//! `opt/lowzir_prims/` passes behind a single `O(N)` feature-bit pre-scan, skipping `@cryptosafe` verbatim,
+//! enforcing strict IEEE-754, and failing closed via `ir_validate`.
 
 PortCaps = [];
 
 import bytes_util.{fill_ints, gi, si};
 import ir.{IR, IrFunc, TY, ir_is_call};
 import ir_validate.{ir_validate};
-import opt.lowzir_prims.addrmode_constdiv.{AC_K, DivBound, optimize_addrmode_constdiv_fn};
-import opt.lowzir_prims.bounds_niche_elim.{
-    bounds_niche_elim_stats_zero,
-    run_lowzir_bounds_niche_elim_with_stats,
-};
+import lower_bigint.{IR_INT_CHECKED, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import opt.lowzir_prims.addrmode_constdiv as ac;
+import opt.lowzir_prims.bounds_niche_elim as bne;
 import opt.lowzir_prims.cold_trap_outline.{cold_trap_atom_tag, outline_cold_traps_fn};
+import opt.lowzir_prims.structured_cfg_prims as scfg;
+import stage1_driver.ir_cfg_preds.{build_cfg_preds, cfg_pred_count};
+import stage1_driver.ir_opt_lowzir_canon_ext as ext;
 import stage1_driver.ir_opt_mem_licm_helpers.{licm_empty_ir};
-import stage1_driver.ir_opt_sccp_eval.{ir_count_live_uses, ir_push_mapped_inst};
+import stage1_driver.ir_opt_rc_coalesce_cfg.{cfg_sym_has};
+import stage1_driver.ir_opt_sccp_eval.{ir_push_mapped_inst};
+import stage1_driver.low_zir_peephole_rules.{peep_run_pure_dce};
 
-local WL2_K = { #cold_flag -> 5, #dce_rounds -> 4, #max_shift -> 62, #bit_bits -> 64 };
+local WL2_K = { #cold -> 5, #msh -> 62, #bb -> 64, #i62 -> 4611686018427387903, #i64 -> 9223372036854775807 };
+
+local BIT_EXTS = "|s1_math_popcnt|s1_math_clz|s1_math_ctz|s1_math_bswap|"
+    ++ "s1_bit_bswap|s1_math_sat_add|s1_math_sat_sub|s1_math_sat_mul|";
+
+local ERR_NMS = ["outOfBounds", "notFound", "divByZero", "notFinite", "overflow", "underflow", "invalidArg"];
 
 /// Aggregate telemetry counters returned by [optimize_lowzir_canon_fn] and [optimize_lowzir_canon_workspace].
 struct LowZirCanonStats {
@@ -31,6 +33,14 @@ struct LowZirCanonStats {
     niche_cmps_folded: int = 0,
     branches_folded: int = 0,
     selects_folded: int = 0,
+    rc_pairs_cancelled: int = 0,
+    dense_bitpacks_canon: int = 0,
+    struct_cfg_diamonds_lifted: int = 0,
+    struct_cfg_loops_legalized: int = 0,
+    bitops_sat_canon: int = 0,
+    simd_splats_folded: int = 0,
+    simd_shuffles_folded: int = 0,
+    simd_ieee_guarded: int = 0,
     addr_disp_folded: int = 0,
     addr_sib_matched: int = 0,
     const_divs_reduced: int = 0,
@@ -42,8 +52,6 @@ struct LowZirCanonStats {
     fns_skipped_cryptosafe: int = 0,
 }
 
-local struct WaveL2Feat { has_cmp: bool, has_mem: bool, has_const_dm: bool, has_trap_cand: bool }
-
 /// Returns a zeroed [LowZirCanonStats] record.
 lowzir_canon_stats_zero() -> LowZirCanonStats = LowZirCanonStats();
 
@@ -54,6 +62,14 @@ lowzir_canon_stats_add(a: LowZirCanonStats, b: LowZirCanonStats) -> LowZirCanonS
     niche_cmps_folded: a.niche_cmps_folded + b.niche_cmps_folded,
     branches_folded: a.branches_folded + b.branches_folded,
     selects_folded: a.selects_folded + b.selects_folded,
+    rc_pairs_cancelled: a.rc_pairs_cancelled + b.rc_pairs_cancelled,
+    dense_bitpacks_canon: a.dense_bitpacks_canon + b.dense_bitpacks_canon,
+    struct_cfg_diamonds_lifted: a.struct_cfg_diamonds_lifted + b.struct_cfg_diamonds_lifted,
+    struct_cfg_loops_legalized: a.struct_cfg_loops_legalized + b.struct_cfg_loops_legalized,
+    bitops_sat_canon: a.bitops_sat_canon + b.bitops_sat_canon,
+    simd_splats_folded: a.simd_splats_folded + b.simd_splats_folded,
+    simd_shuffles_folded: a.simd_shuffles_folded + b.simd_shuffles_folded,
+    simd_ieee_guarded: a.simd_ieee_guarded + b.simd_ieee_guarded,
     addr_disp_folded: a.addr_disp_folded + b.addr_disp_folded,
     addr_sib_matched: a.addr_sib_matched + b.addr_sib_matched,
     const_divs_reduced: a.const_divs_reduced + b.const_divs_reduced,
@@ -66,15 +82,23 @@ lowzir_canon_stats_add(a: LowZirCanonStats, b: LowZirCanonStats) -> LowZirCanonS
 );
 
 /// Returns total active rewrite actions recorded in [s].
-wave_l2_total_rewrites(s: LowZirCanonStats) -> int = s.bounds_cmps_folded
-    + s.niche_cmps_folded
-    + s.branches_folded
-    + s.selects_folded
-    + s.addr_disp_folded
-    + s.const_divs_reduced
-    + s.cold_traps_outlined
-    + s.cold_stubs_merged
-    + s.dce_insts_removed;
+wave_l2_total_rewrites(s: LowZirCanonStats) -> int {
+    a = s.bounds_cmps_folded + s.niche_cmps_folded + s.branches_folded + s.selects_folded;
+    b = s.rc_pairs_cancelled + s.dense_bitpacks_canon + s.struct_cfg_diamonds_lifted;
+    c = s.struct_cfg_loops_legalized + s.bitops_sat_canon + s.simd_splats_folded + s.simd_shuffles_folded;
+    a
+        + b
+        + c
+        + s.addr_disp_folded
+        + s.const_divs_reduced
+        + s.cold_traps_outlined
+        + s.cold_stubs_merged
+        + s.dce_insts_removed
+}
+
+local is_ec(f: IrFunc, v: int, tg: [int]) -> bool = v >= 0
+    && gi(f.ops, v, -1) == IR[#const_i64]
+    && tg.contains(gi(f.imm, v, 0));
 
 local is_trap_ext(nm: Utf8String) -> bool = nm.starts_with("s1_trap")
     || nm.starts_with("s1_panic")
@@ -83,91 +107,86 @@ local is_trap_ext(nm: Utf8String) -> bool = nm.starts_with("s1_trap")
     || nm.starts_with("s1_div_zero")
     || nm.starts_with("s1_fail");
 
-local is_err_const(f: IrFunc, v: int, tags: [int]) -> bool = v >= 0
-    && v < f.ops.len
-    && gi(f.ops, v, -1) == IR[#const_i64]
-    && tags.contains(gi(f.imm, v, 0));
-
-/// Single-scan `O(n)` applicability pre-check so trivial functions skip inapplicable sub-passes in `O(1)`.
-local scan_wave_l2_feats(f: IrFunc, fc: int, exts: [Utf8String]) -> WaveL2Feat {
-    tags = if f.num_blocks >= 3 {
-        for nm in [
-            "outOfBounds",
-            "notFound",
-            "divByZero",
-            "notFinite",
-            "overflow",
-            "underflow",
-            "invalidArg",
-        ] { cold_trap_atom_tag(nm) }
-    } else { [] };
+/// Single-scan `O(N)` applicability bitmask
+/// (`1:cmp 2:mem 4:dm 8:trap 16:rc 32:dense 64:bit 128:simd 256:br`).
+local scan_wave_l2_feats(f: IrFunc, fc: int, exts: [Utf8String]) -> int {
+    tg = if f.num_blocks >= 3 { for nm in ERR_NMS { cold_trap_atom_tag(nm) } } else { [] };
     st = loop i {
-        initial .hc = false;
-        initial .hm = false;
-        initial .hd = false;
-        initial .ht = false;
+        initial .m = 0;
+        initial .rc = 0;
         while i < f.ops.len;
-        (op, im, a0) = (gi(f.ops, i, -1), gi(f.imm, i, 0), gi(f.a0, i, -1));
-        if op == IR[#cmp] && im == 0 {
-            hc' = true;
+        (op, im, ty, a0, a1) = (
+            gi(f.ops, i, -1),
+            gi(f.imm, i, 0),
+            gi(f.types, i, -1),
+            gi(f.a0, i, -1),
+            gi(f.a1, i, -1),
+        );
+        ic = (op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call]) && a0 >= fc;
+        nm = if ic { exts[a0 - fc] else #outOfBounds -> @sentinel "" } else { "" };
+        c0 = if a0 >= 0 && gi(f.ops, a0, -1) == IR[#const_i64] then gi(f.imm, a0, -1) else -1;
+        c1 = if a1 >= 0 && gi(f.ops, a1, -1) == IR[#const_i64] then gi(f.imm, a1, -1) else -1;
+        if op == IR[#call] && gi(f.a2, i, 0) == 1 {
+            dup = nm == "s1_rc_dup" || nm == "" && a0 >= fc && im == IR_RC_DUP_INLINE;
+            drp = nm == "s1_rc_drop" || nm == "" && a0 >= fc && im == IR_RC_DROP_INLINE;
+            rc' = bitOr(rc, if dup then 1 else if drp then 2 else 0);
         };
-        if op == IR[#load_i64] || op == IR[#store_i64] || op == IR[#load_f64] || op == IR[#store_f64] {
-            hm' = true;
-        };
-        if (op == IR[#div] || op == IR[#mod]) && im == 0 && gi(f.types, i, -1) == TY[#i64] {
-            rhs = gi(f.a1, i, -1);
-            if rhs >= 0 && gi(f.ops, rhs, -1) == IR[#const_i64] {
-                hd' = true;
-            };
-        };
-        if f.num_blocks >= 3 && !ht {
-            nm = exts[a0 - fc] else #outOfBounds -> @sentinel "";
-            ct = ir_is_call(op) && im == WL2_K[#cold_flag]
-                || (op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call])
-                    && a0 >= fc
-                    && is_trap_ext(nm);
-            rt = op == IR[#ret] && is_err_const(f, a0, tags)
-                || op == IR[#ret_word]
-                    && (is_err_const(f, a0, tags) || is_err_const(f, gi(f.a1, i, -1), tags));
-            if ct || rt {
-                ht' = true;
-            };
-        };
+        mem = op == IR[#load_i64] || op == IR[#store_i64] || op == IR[#load_f64] || op == IR[#store_f64];
+        dm = (op == IR[#div] || op == IR[#mod]) && im == 0 && ty == TY[#i64] && c1 >= 0;
+        er = op == IR[#ret] && is_ec(f, a0, tg)
+            || op == IR[#ret_word] && (is_ec(f, a0, tg) || is_ec(f, a1, tg));
+        tr = f.num_blocks >= 3 && (ir_is_call(op) && im == WL2_K[#cold] || nm != "" && is_trap_ext(nm) || er);
+        dn0 = op == IR[#shr] && c1 == 6
+            || op == IR[#and] && (c1 == 63 || c0 == 63)
+            || op == IR[#sub] && c0 == 64;
+        dn = im == 0 && ty == TY[#i64] && dn0;
+        r0 = a0 >= 0 && (gi(f.ops, a0, -1) == IR[#shl] || gi(f.ops, a0, -1) == IR[#shr]);
+        rot = (op == IR[#or] || op == IR[#xor]) && im == 0 && r0;
+        ck = im == IR_INT_CHECKED && (op >= IR[#add] && op <= IR[#mul] || op == IR[#neg]);
+        bt = ty == TY[#i64]
+            && (op >= IR[#popcnt] && op <= IR[#tzcnt]
+                || rot
+                || ck
+                || op == IR[#call] && cfg_sym_has(BIT_EXTS, nm));
+        b0 = (if op == IR[#cmp] && im == 0 then 1 else 0) + (if mem then 2 else 0);
+        b1 = (if dm then 4 else 0) + (if tr then 8 else 0) + (if dn then 32 else 0);
+        b2 = (if bt then 64 else 0)
+            + (if op == IR[#call] && nm.starts_with("s1_simd_f32x4_") then 128 else 0);
+        m' = bitOr(m, bitOr(b0 + b1, b2 + (if op == IR[#br_if] then 256 else 0)));
     };
-    WaveL2Feat(has_cmp: st.hc, has_mem: st.hm, has_const_dm: st.hd, has_trap_cand: st.ht)
+    if st.rc == 3 then bitOr(st.m, 16) else st.m
 }
 
-local fits_i62_val(v: int) -> bool = v >= 0 - AC_K[#i62_max] && v <= AC_K[#i62_max];
-
-local add_fits_i62(a: int, b: int) -> bool = if b > 0 { a <= AC_K[#i62_max] - b } else if b < 0 {
-    a >= 0 - AC_K[#i62_max] - b
-} else { fits_i62_val(a) };
+local add_fits_i62(a: int, b: int) -> bool = if b > 0 { a <= WL2_K[#i62] - b } else if b < 0 {
+    a >= 0 - WL2_K[#i62] - b
+} else { a >= 0 - WL2_K[#i62] && a <= WL2_K[#i62] };
 
 local infer_one_bound(f: IrFunc, ok: [int], lo: [int], hi: [int], i: int) -> (bool, int, int) {
-    (op, im, sc) = (gi(f.ops, i, -1), gi(f.imm, i, 0), gi(f.secret, i, 0));
-    (u0, u1, u2) = (gi(f.a0, i, -1), gi(f.a1, i, -1), gi(f.a2, i, -1));
-    if sc != 0 { (false, 0, 0) } else if op == IR[#const_i64] && fits_i62_val(im) {
-        (true, im, im)
-    } else if (op == IR[#cmp] || op == IR[#fcmp]) && im == 0 { (true, 0, 1) } else if op >= IR[#popcnt]
-        && op <= IR[#tzcnt] { (true, 0, WL2_K[#bit_bits]) } else if op == IR[#and] && im == 0 {
+    (op, im, u0, u1, u2) = (
+        gi(f.ops, i, -1),
+        gi(f.imm, i, 0),
+        gi(f.a0, i, -1),
+        gi(f.a1, i, -1),
+        gi(f.a2, i, -1),
+    );
+    if gi(f.secret, i, 0) != 0 { (false, 0, 0) } else if op == IR[#const_i64]
+        && im >= 0 - WL2_K[#i62]
+        && im <= WL2_K[#i62] { (true, im, im) } else if (op == IR[#cmp] || op == IR[#fcmp]) && im == 0 {
+        (true, 0, 1)
+    } else if op >= IR[#popcnt] && op <= IR[#tzcnt] { (true, 0, WL2_K[#bb]) } else if op == IR[#and]
+        && im == 0 {
         m1 = if u1 >= 0 && gi(f.ops, u1, -1) == IR[#const_i64] then gi(f.imm, u1, -1) else -1;
         m0 = if u0 >= 0 && gi(f.ops, u0, -1) == IR[#const_i64] then gi(f.imm, u0, -1) else -1;
-        if m1 >= 0 && m1 <= AC_K[#i62_max] { (true, 0, m1) } else if m0 >= 0 && m0 <= AC_K[#i62_max] {
+        if m1 >= 0 && m1 <= WL2_K[#i62] { (true, 0, m1) } else if m0 >= 0 && m0 <= WL2_K[#i62] {
             (true, 0, m0)
         } else { (false, 0, 0) }
     } else if op == IR[#shr] && im == 0 && u1 >= 0 && gi(f.ops, u1, -1) == IR[#const_i64] {
         k = gi(f.imm, u1, 0);
-        if k >= 2 && k <= WL2_K[#max_shift] then (true, 0, shr(AC_K[#i64_max], k - 1)) else (false, 0, 0)
-    } else if op == IR[#add] && im == 0 && gi(ok, u0, 0) != 0 && gi(ok, u1, 0) != 0 {
+        if k >= 2 && k <= WL2_K[#msh] { (true, 0, shr(WL2_K[#i64], k - 1)) } else { (false, 0, 0) }
+    } else if (op == IR[#add] || op == IR[#sub]) && im == 0 && gi(ok, u0, 0) != 0 && gi(ok, u1, 0) != 0 {
         (l0, h0, l1, h1) = (gi(lo, u0, 0), gi(hi, u0, 0), gi(lo, u1, 0), gi(hi, u1, 0));
-        if add_fits_i62(l0, l1) && add_fits_i62(h0, h1) then (true, l0 + l1, h0 + h1) else (false, 0, 0)
-    } else if op == IR[#sub] && im == 0 && gi(ok, u0, 0) != 0 && gi(ok, u1, 0) != 0 {
-        (l0, h0, l1, h1) = (gi(lo, u0, 0), gi(hi, u0, 0), gi(lo, u1, 0), gi(hi, u1, 0));
-        if add_fits_i62(l0, 0 - h1) && add_fits_i62(h0, 0 - l1) then (true, l0 - h1, h0 - l1) else (
-            false,
-            0,
-            0,
-        )
+        (b0, b1) = if op == IR[#add] { (l1, h1) } else { (0 - h1, 0 - l1) };
+        if add_fits_i62(l0, b0) && add_fits_i62(h0, b1) { (true, l0 + b0, h0 + b1) } else { (false, 0, 0) }
     } else if op == IR[#select] && im == 0 && gi(ok, u1, 0) != 0 && gi(ok, u2, 0) != 0 {
         (l1, h1, l2, h2) = (gi(lo, u1, 0), gi(hi, u1, 0), gi(lo, u2, 0), gi(hi, u2, 0));
         (true, if l1 < l2 then l1 else l2, if h1 > h2 then h1 else h2)
@@ -175,7 +194,7 @@ local infer_one_bound(f: IrFunc, ok: [int], lo: [int], hi: [int], i: int) -> (bo
 }
 
 /// Derives sound closed integer intervals `[lo, hi]` for LHS operands of unchecked constant `div`/`mod`.
-wave_l2_infer_div_bounds(f: IrFunc) -> [DivBound] {
+wave_l2_infer_div_bounds(f: IrFunc) -> [ac.DivBound] {
     n = f.ops.len;
     if n == 0 || f.cryptosafe { [] } else {
         st = loop i {
@@ -185,7 +204,7 @@ wave_l2_infer_div_bounds(f: IrFunc) -> [DivBound] {
             initial .want = fill_ints(n, 0);
             while i < n;
             (hit, lv, hv) = infer_one_bound(f, ok, lo, hi, i);
-            (ok', lo', hi') = if hit then (si(ok, i, 1), si(lo, i, lv), si(hi, i, hv)) else (ok, lo, hi);
+            (ok', lo', hi') = if hit { (si(ok, i, 1), si(lo, i, lv), si(hi, i, hv)) } else { (ok, lo, hi) };
             op = gi(f.ops, i, -1);
             if (op == IR[#div] || op == IR[#mod]) && gi(f.imm, i, 0) == 0 && gi(f.secret, i, 0) == 0 {
                 (u0, u1) = (gi(f.a0, i, -1), gi(f.a1, i, -1));
@@ -195,81 +214,201 @@ wave_l2_infer_div_bounds(f: IrFunc) -> [DivBound] {
             };
         };
         loop v {
-            initial .out: [DivBound] = [];
+            initial .out: [ac.DivBound] = [];
             while v < n;
             if gi(st.want, v, 0) != 0 && gi(st.ok, v, 0) != 0 {
-                out' = out.push(DivBound(vreg: v, lo: gi(st.lo, v, 0), hi: gi(st.hi, v, 0)));
+                out' = out.push(ac.DivBound(vreg: v, lo: gi(st.lo, v, 0), hi: gi(st.hi, v, 0)));
             };
         }.out
     }
 }
 
-/// Strictly pure, trap-free, non-param, non-secret, unchecked opcodes safe for zero-use DCE compaction.
-local is_wave_l2_dce_pure(op: int, im: int, sec: int) -> bool = sec == 0
-    && (op == IR[#const_i64]
-        || op == IR[#const_f64]
-        || im == 0 && (op >= IR[#add] && op <= IR[#mul] || op >= IR[#and] && op <= IR[#select])
-        || op >= IR[#fadd] && op <= IR[#tzcnt]
-        || op == IR[#f64_to_bits]
-        || op == IR[#f64_from_bits]);
+/// Compacts zero-use pure instructions (e.g. dead address chains left by displacement folding) fail-closed.
+wave_l2_pure_dce_fn(f: IrFunc) -> (IrFunc, int) = if f.cryptosafe || f.ops.len == 0 { (f, 0) } else {
+    (cand, n) = peep_run_pure_dce(f);
+    if n > 0 && ir_validate(cand) is [int] { (cand, n) } else { (f, 0) }
+};
 
-local compact_dead_insts(f: IrFunc, dead: [int]) -> IrFunc {
-    n = f.ops.len;
-    vm = loop i {
-        initial .m = fill_ints(n, -1);
-        initial .nv = 0;
-        while i < n;
-        (m', nv') = if gi(dead, i, 0) == 0 then (si(m, i, nv), nv + 1) else (m, nv);
-    }.m;
+// --- Live `structured_cfg_prims` Diamond-to-Select & Loop Legalization Pass ---
+
+local map_rng(vm: [int], v0: int, st: int, ln: int) -> ([int], int) {
+    r = loop k {
+        initial .m = vm;
+        initial .v = v0;
+        while k < ln;
+        (m', v') = (si(m, st + k, v), v + 1);
+    };
+    (r.m, r.v)
+}
+
+local emit_rng(f: IrFunc, z0: [int], vm: [int], bm: [int], acc: IrFunc, st: int, ln: int) -> IrFunc = loop k {
+    initial .a = acc;
+    while k < ln;
+    a' = ir_push_mapped_inst(f, z0, vm, bm, a, st + k);
+}.a;
+
+local pure_sel_arm(f: IrFunc, b: int, mg: int, bp: int) -> (bool, int) {
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    ti = bs + bl - 1;
+    ok0 = bl >= 1 && bl <= 3 && gi(f.ops, ti, -1) == IR[#jmp] && gi(f.a0, ti, -1) == mg;
+    ok_t = ok0 && gi(f.a2, ti, 0) == 1 && gi(f.phi_dsts, gi(f.a1, ti, 0), -1) == bp;
+    src = if ok_t then gi(f.phi_srcs, gi(f.a1, ti, 0), -1) else -1;
+    if !ok_t || src < 0 || gi(f.types, src, -1) != TY[#i64] || gi(f.secret, src, 0) != 0 {
+        (false, -1)
+    } else {
+        ok_b = loop k {
+            initial .g = true;
+            while k + 1 < bl && g;
+            (op, im) = (gi(f.ops, bs + k, -1), gi(f.imm, bs + k, 0));
+            p = op == IR[#const_i64]
+                || im == 0 && (op >= IR[#add] && op <= IR[#mul] || op >= IR[#and] && op <= IR[#select]);
+            g' = gi(f.secret, bs + k, 0) == 0 && gi(f.types, bs + k, -1) == TY[#i64] && p;
+        }.g;
+        (ok_b, if ok_b then src else -1)
+    }
+}
+
+local lift_sel_diamond(f: IrFunc, s: scfg.SelectionMerge, cd: int, tv: int, ev: int) -> IrFunc {
+    (n, nb) = (f.ops.len, f.num_blocks);
+    (hb, hl) = (gi(f.block_start, s.hdr, 0), gi(f.block_len, s.hdr, 0));
+    (ts, tl) = (gi(f.block_start, s.then_b, 0), gi(f.block_len, s.then_b, 0));
+    (es, el) = (gi(f.block_start, s.else_b, 0), gi(f.block_len, s.else_b, 0));
+    (ms, ml) = (gi(f.block_start, s.merge, 0), gi(f.block_len, s.merge, 0));
+    mp = loop b {
+        initial .bm = fill_ints(nb, -1);
+        initial .vm = fill_ints(n, -1);
+        initial .cb = 0;
+        initial .cv = 0;
+        while b < nb;
+        if b == s.hdr {
+            (bm', cb') = (si(bm, s.hdr, cb), cb + 1);
+            (m1, v1) = map_rng(vm, cv, hb, hl - 1);
+            (m2, v2) = map_rng(m1, v1, ts, tl - 1);
+            (m3, v3) = map_rng(m2, v2, es, el - 1);
+            (vm', cv') = map_rng(si(m3, ms, v3), v3 + 1, ms + 1, ml - 1);
+        } else if b != s.then_b && b != s.else_b && b != s.merge {
+            (bm', cb') = (si(bm, b, cb), cb + 1);
+            (vm', cv') = map_rng(vm, cv, gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        };
+    };
+    z0 = fill_ints(n, 0);
     loop b {
         initial .acc = licm_empty_ir(f);
-        while b < f.num_blocks;
-        (bs, bl, ns) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0), acc.ops.len);
-        a2 = loop k {
-            initial .ia = acc;
-            while k < bl;
-            idx = bs + k;
-            ia' = if gi(dead, idx, 0) == 0 then ir_push_mapped_inst(f, dead, vm, [], ia, idx) else ia;
-        }.ia;
-        acc' = a2 with {
-            num_blocks = a2.num_blocks + 1,
-            block_start = a2.block_start.push(ns),
-            block_len = a2.block_len.push(a2.ops.len - ns),
+        while b < nb;
+        if b == s.hdr || b != s.then_b && b != s.else_b && b != s.merge {
+            ns = acc.ops.len;
+            a5 = if b == s.hdr {
+                a1 = emit_rng(f, z0, mp.vm, mp.bm, acc, hb, hl - 1);
+                a2 = emit_rng(f, z0, mp.vm, mp.bm, a1, ts, tl - 1);
+                a3 = emit_rng(f, z0, mp.vm, mp.bm, a2, es, el - 1);
+                a4 = a3 with {
+                    ops = a3.ops.push(IR[#select]),
+                    types = a3.types.push(TY[#i64]),
+                    a0 = a3.a0.push(gi(mp.vm, cd, 0)),
+                    a1 = a3.a1.push(gi(mp.vm, tv, 0)),
+                    a2 = a3.a2.push(gi(mp.vm, ev, 0)),
+                    imm = a3.imm.push(0),
+                    secret = a3.secret.push(0),
+                };
+                emit_rng(f, z0, mp.vm, mp.bm, a4, ms + 1, ml - 1)
+            } else { emit_rng(f, z0, mp.vm, mp.bm, acc, gi(f.block_start, b, 0), gi(f.block_len, b, 0)) };
+            acc' = a5 with {
+                num_blocks = a5.num_blocks + 1,
+                block_start = a5.block_start.push(ns),
+                block_len = a5.block_len.push(a5.ops.len - ns),
+            };
         };
     }.acc
 }
 
-/// Compacts zero-use pure instructions (e.g. dead address chains left by displacement folding) fail-closed.
-wave_l2_pure_dce_fn(f: IrFunc) -> (IrFunc, int) {
-    if f.cryptosafe || f.ops.len == 0 { (f, 0) } else {
-        n = f.ops.len;
-        res = loop rd {
-            initial .dead = fill_ints(n, 0);
-            initial .tot = 0;
-            initial .go = true;
-            while rd < WL2_K[#dce_rounds] && go;
-            uses = ir_count_live_uses(f, dead, false);
-            st = loop i {
-                initial .d = dead;
-                initial .c = 0;
-                while i < n;
-                if gi(d, i, 0) == 0
-                    && gi(uses, i, 0) == 0
-                    && is_wave_l2_dce_pure(gi(f.ops, i, -1), gi(f.imm, i, 0), gi(f.secret, i, 0)) {
-                    (d', c') = (si(d, i, 1), c + 1);
-                };
-            };
-            (dead', tot', go') = (st.d, tot + st.c, st.c > 0);
+local pick_sel_diamond(cur: IrFunc, meta: scfg.StructuredCfgMeta) -> (scfg.SelectionMerge, int, int, int) {
+    cp = build_cfg_preds(cur);
+    pk = loop i {
+        initial .sel = scfg.SelectionMerge(hdr: -1, then_b: -1, else_b: -1, merge: -1, depth: 0);
+        initial .vals = (-1, -1, -1);
+        while i < meta.sels.len && sel.hdr < 0;
+        s = meta.sels[i];
+        (ms, ml) = if s.merge > 0 { (gi(cur.block_start, s.merge, 0), gi(cur.block_len, s.merge, 0)) } else {
+            (-1, 0)
         };
-        if res.tot == 0 { (f, 0) } else {
-            cand = compact_dead_insts(f, res.dead);
-            if ir_validate(cand) is [int] then (cand, res.tot) else (f, 0)
-        }
-    }
+        ti = gi(cur.block_start, s.hdr, 0) + gi(cur.block_len, s.hdr, 0) - 1;
+        o1 = s.hdr >= 0 && s.then_b > s.hdr && s.else_b > s.hdr && s.merge > s.hdr;
+        o2 = s.then_b != s.else_b && s.then_b != s.merge && s.else_b != s.merge;
+        o3 = cfg_pred_count(cp, s.then_b) == 1
+            && cfg_pred_count(cp, s.else_b) == 1
+            && cfg_pred_count(cp, s.merge) == 2;
+        o4 = gi(cur.ops, ti, -1) == IR[#br_if]
+            && gi(cur.secret, ti, 0) == 0
+            && gi(cur.secret, gi(cur.a0, ti, 0), 0) == 0;
+        o5 = ml >= 2
+            && gi(cur.ops, ms, -1) == IR[#block_param]
+            && gi(cur.ops, ms + 1, -1) != IR[#block_param];
+        if o1 && o2 && o3 && o4 && o5 && gi(cur.types, ms, -1) == TY[#i64] && gi(cur.secret, ms, 0) == 0 {
+            (ot, v1) = pure_sel_arm(cur, s.then_b, s.merge, ms);
+            (oe, v2) = if ot { pure_sel_arm(cur, s.else_b, s.merge, ms) } else { (false, -1) };
+            if ot && oe {
+                (sel', vals') = (s, (gi(cur.a0, ti, 0), v1, v2));
+            };
+        };
+    };
+    (pk.sel, pk.vals[0], pk.vals[1], pk.vals[2])
 }
 
-/// Runs the full Wave L2 Low-ZIR canonicalization pass (`bounds_niche_elim` -> `addrmode_constdiv` + pure DCE
-/// -> `cold_trap_outline`) on [f], preserving `@cryptosafe` verbatim and failing closed via `ir_validate`.
+local canon_structured_cfg_fn(f: IrFunc) -> (IrFunc, int, int) = if f.cryptosafe || f.num_blocks < 3 {
+    (f, 0, 0)
+} else {
+    (f_leg, lg) = if f.num_blocks >= 3 && f.num_blocks <= 64 {
+        match scfg.analyze_structured_cfg(f) {
+            (m is scfg.StructuredCfgMeta) -> {
+                ok_ex = loop j {
+                    initial .g = true;
+                    while j < m.loops.len && g;
+                    g' = m.loops[j].exits <= 1;
+                }.g;
+                ve = scfg.verify_structured_cfg(f, m, #spirv);
+                need = ve == #missingLoopPreheader || ve == #multiLatchLoop || ve == #mergeOverlap;
+                if !ok_ex || !need { (f, 0) } else {
+                    match scfg.legalize_structured_cfg(f) {
+                        (r is scfg.LegalizeResult) -> {
+                            n = if r.pre_a + r.lat_m + r.ex_m > 0 then r.pre_a + r.lat_m + r.ex_m else 1;
+                            ok = r.chg
+                                && scfg.verify_structured_cfg(r.fn, r.meta, #spirv) == #ok
+                                && ir_validate(r.fn) is [int];
+                            if ok { (r.fn, n) } else { (f, 0) }
+                        },
+                        _ -> (f, 0),
+                    }
+                }
+            },
+            _ -> (f, 0),
+        }
+    } else { (f, 0) };
+    dm = loop rd {
+        initial .cur = f_leg;
+        initial .cnt = 0;
+        initial .go = true;
+        while rd < 4 && go && cur.num_blocks >= 4;
+        (cur', cnt', go') = match scfg.analyze_structured_cfg(cur) {
+            (meta is scfg.StructuredCfgMeta) -> {
+                (s, cd, tv, ev) = pick_sel_diamond(cur, meta);
+                cand = if s.hdr >= 0 then lift_sel_diamond(cur, s, cd, tv, ev) else cur;
+                ok_sp = lg == 0
+                    || match scfg.analyze_structured_cfg(cand) {
+                        (m2 is scfg.StructuredCfgMeta) -> scfg.verify_structured_cfg(cand, m2, #spirv) == #ok,
+                        _ -> false,
+                    };
+                if s.hdr >= 0 && ok_sp && ir_validate(cand) is [int] { (cand, cnt + 1, true) } else {
+                    (cur, cnt, false)
+                }
+            },
+            _ -> (cur, cnt, false),
+        };
+    };
+    (dm.cur, dm.cnt, lg)
+};
+
+/// Runs all 8 shared `opt/lowzir_prims/` canonicalization passes on [f], preserving `@cryptosafe` verbatim,
+/// strictly honoring IEEE-754 non-contraction, and failing closed via `ir_validate` on every rewrite.
 optimize_lowzir_canon_fn(f: IrFunc, fn_cnt: int, exts: [Utf8String]) -> (IrFunc, LowZirCanonStats) {
     z = lowzir_canon_stats_zero();
     if f.cryptosafe {
@@ -279,41 +418,52 @@ optimize_lowzir_canon_fn(f: IrFunc, fn_cnt: int, exts: [Utf8String]) -> (IrFunc,
         return (f, z);
     };
     ft = scan_wave_l2_feats(f, fn_cnt, exts);
-    (f1, bs) = if f.num_blocks >= 2 && ft.has_cmp {
-        (cand1, st1) = run_lowzir_bounds_niche_elim_with_stats(f);
-        if ir_validate(cand1) is [int] then (cand1, st1) else (
-            f,
-            st1 with {
-                bounds_cmps_folded = 0,
-                niche_cmps_folded = 0,
-                branches_folded = 0,
-                selects_folded = 0,
-            },
-        )
-    } else { (f, bounds_niche_elim_stats_zero()) };
-    (f2, ac_d, ac_s, ac_div, dce_n) = if ft.has_mem || ft.has_const_dm {
-        bounds = if ft.has_const_dm then wave_l2_infer_div_bounds(f1) else [];
-        (ca, ast) = optimize_addrmode_constdiv_fn(f1, bounds);
+    (f1, bs) = if f.num_blocks >= 2 && bitAnd(ft, 1) != 0 {
+        (c1, s1) = bne.run_lowzir_bounds_niche_elim_with_stats(f);
+        if ir_validate(c1) is [int] { (c1, s1) } else { (f, bne.bounds_niche_elim_stats_zero()) }
+    } else { (f, bne.bounds_niche_elim_stats_zero()) };
+    (f2, rc_n) = if bitAnd(ft, 16) != 0 { ext.canon_rc_reuse_fn(f1, fn_cnt, exts) } else { (f1, 0) };
+    (f3, dn_n) = if bitAnd(ft, 32) != 0 { ext.canon_dense_bitpack_fn(f2) } else { (f2, 0) };
+    (f4, bt_n) = if bitAnd(ft, 64) != 0 { ext.canon_bitops_sat_fn(f3, fn_cnt, exts) } else { (f3, 0) };
+    (f5, sf_n, sh_n, sg_n) = if bitAnd(ft, 128) != 0 { ext.canon_simd_f32x4_fn(f4, fn_cnt, exts) } else {
+        (f4, 0, 0, 0)
+    };
+    (f6, ac_d, ac_s, ac_div, dce_n) = if bitAnd(ft, 6) != 0 || dn_n + bt_n + sf_n + sh_n > 0 {
+        bnds = if bitAnd(ft, 4) != 0 then wave_l2_infer_div_bounds(f5) else [];
+        (ca, ast) = if bitAnd(ft, 6) != 0 { ac.optimize_addrmode_constdiv_fn(f5, bnds) } else {
+            (f5, ac.addr_constdiv_stats_zero())
+        };
         divs = ast.div_unsigned_magic + ast.div_signed_magic + ast.div_pow2_folded + ast.div_trivial_folded;
-        if ast.addr_disp_folded + divs > 0 && ir_validate(ca) is [int] {
-            (ca2, dn) = wave_l2_pure_dce_fn(ca);
-            (ca2, ast.addr_disp_folded, ast.addr_sib_matched, divs, dn)
-        } else { (f1, 0, ast.addr_sib_matched, 0, 0) }
-    } else { (f1, 0, 0, 0, 0) };
-    (f3, ct_out, ct_mrg) = if f2.num_blocks >= 3 && ft.has_trap_cand {
-        (co, cst) = outline_cold_traps_fn(f2, fn_cnt, exts);
+        (f5b, ad, dv) = if ast.addr_disp_folded + divs > 0 && ir_validate(ca) is [int] {
+            (ca, ast.addr_disp_folded, divs)
+        } else { (f5, 0, 0) };
+        (f5c, dn) = if ad + dv + dn_n + bt_n + sf_n + sh_n > 0 { wave_l2_pure_dce_fn(f5b) } else { (f5b, 0) };
+        (f5c, ad, ast.addr_sib_matched, dv, dn)
+    } else { (f5, 0, 0, 0, 0) };
+    (f7, dm_n, lg_n) = if f6.num_blocks >= 3 && bitAnd(ft, 256) != 0 { canon_structured_cfg_fn(f6) } else {
+        (f6, 0, 0)
+    };
+    (f8, ct_out, ct_mrg) = if f7.num_blocks >= 3 && bitAnd(ft, 8) != 0 {
+        (co, cst) = outline_cold_traps_fn(f7, fn_cnt, exts);
         if cst.fns_transformed > 0 && ir_validate(co) is [int] {
             (co, cst.traps_outlined_from_loops, cst.stubs_tail_merged)
-        } else { (f2, 0, 0) }
-    } else { (f2, 0, 0) };
-    insts_saved = if f.ops.len > f3.ops.len then f.ops.len - f3.ops.len else 0;
-    blks_saved = if f.num_blocks > f3.num_blocks then f.num_blocks - f3.num_blocks else 0;
+        } else { (f7, 0, 0) }
+    } else { (f7, 0, 0) };
+    insts_saved = if f.ops.len > f8.ops.len then f.ops.len - f8.ops.len else 0;
+    blks_saved = if f.num_blocks > f8.num_blocks then f.num_blocks - f8.num_blocks else 0;
     raw = LowZirCanonStats(
-        fns_transformed: 0,
         bounds_cmps_folded: bs.bounds_cmps_folded,
         niche_cmps_folded: bs.niche_cmps_folded,
         branches_folded: bs.branches_folded,
         selects_folded: bs.selects_folded,
+        rc_pairs_cancelled: rc_n,
+        dense_bitpacks_canon: dn_n,
+        struct_cfg_diamonds_lifted: dm_n,
+        struct_cfg_loops_legalized: lg_n,
+        bitops_sat_canon: bt_n,
+        simd_splats_folded: sf_n,
+        simd_shuffles_folded: sh_n,
+        simd_ieee_guarded: sg_n,
         addr_disp_folded: ac_d,
         addr_sib_matched: ac_s,
         const_divs_reduced: ac_div,
@@ -322,10 +472,9 @@ optimize_lowzir_canon_fn(f: IrFunc, fn_cnt: int, exts: [Utf8String]) -> (IrFunc,
         dce_insts_removed: dce_n + bs.dead_insts_pruned,
         total_insts_saved: insts_saved,
         total_blocks_saved: blks_saved,
-        fns_skipped_cryptosafe: 0,
     );
     did = wave_l2_total_rewrites(raw) > 0 || insts_saved > 0 || blks_saved > 0;
-    (f3, if did then raw with { fns_transformed = 1 } else raw)
+    (f8, if did then raw with { fns_transformed = 1 } else raw)
 }
 
 /// Runs [optimize_lowzir_canon_fn] across every `IrFunc` in workspace [irs].

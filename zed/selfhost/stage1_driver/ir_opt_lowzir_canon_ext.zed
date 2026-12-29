@@ -1,0 +1,497 @@
+//! Companion live Low-ZIR primitive adapters for `ir_opt_lowzir_canon.zed` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, fits_i32, gi, si};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_is_call, ir_is_term};
+import ir_validate.{ir_validate};
+import isa_tiers.{FEAT, isa_has_features};
+import lower_bigint.{IR_INT_CHECKED, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import opt.lowzir_prims.bitops_sat_prims as bp;
+import opt.lowzir_prims.dense_bitpack_prims as db;
+import opt.lowzir_prims.rc_reuse_prims.{LowZirBlock, LowZirInst, rc_reuse_cancel_positions};
+import opt.lowzir_prims.simd_f32x4_canon as sc;
+import stage1_driver.ir_opt_mem_licm_helpers.{ir_compact};
+import stage1_driver.ir_opt_rc_coalesce_cfg.{RC_RO_SYMS, cfg_arg0, cfg_ext_name, cfg_inst_uses, cfg_sym_has};
+import stage1_driver.ir_opt_sccp_eval.{ir_count_live_uses};
+
+local K = { #m32 -> 4294967295, #s32 -> 2147483648, #i64m -> 9223372036854775807, #bi -> 387709157961 };
+
+local FRESH = "|s1_arr_empty|s1_arr_copy|s1_arr_f32_new|s1_box_alloc|"
+    ++ "s1_box_pair|s1_pair_new|s1_tuple_new|s1_rec_new|";
+
+local struct RcLift { mp: Map(int, int), nx: int = 1, pre: [LowZirInst] = [] }
+
+local struct SimdAcc { f: IrFunc, dd: [int], rp: [int], sf: int = 0, sh: int = 0, gr: int = 0 }
+
+local ci(f: IrFunc, v: int) -> bool = v >= 0 && gi(f.ops, v, -1) == IR[#const_i64];
+
+local sci(f: IrFunc, v: int) -> (bool, int) = if ci(f, v) && shr(gi(f.imm, v, 0), 24) != K[#bi] {
+    (true, gi(f.imm, v, 0))
+} else { (false, 0) };
+
+local ceq(f: IrFunc, v: int, w: int) -> bool = ci(f, v) && gi(f.imm, v, w + 1) == w;
+
+local iu(f: IrFunc, v: int, o: int) -> bool = v >= 0
+    && gi(f.ops, v, -1) == o
+    && bitOr(gi(f.imm, v, 0), gi(f.secret, v, 0)) == 0;
+
+local carg(f: IrFunc, i: int, k: int) -> int = gi(f.call_args, gi(f.a1, i, 0) + k, -1);
+
+local oth(f: IrFunc, v: int, k: int) -> int {
+    (a, b) = (gi(f.a0, v, -1), gi(f.a1, v, -1));
+    if ceq(f, b, k) then a else if ceq(f, a, k) then b else -1
+}
+
+local w64(v: int) -> bp.Word64 = bp.lzp_w64(bitAnd(shr(v, 32), K[#m32]), bitAnd(v, K[#m32]));
+
+local fw64(w: bp.Word64) -> int {
+    lo = bitAnd(w.lo, K[#m32]);
+    if w.hi >= K[#s32] { 0 - K[#i64m] - 1 + shl(w.hi - K[#s32], 32) + lo } else { bitOr(shl(w.hi, 32), lo) }
+}
+
+local set_i(f: IrFunc, i: int, op: int, a0: int, im: int) -> (IrFunc, int) = if op == IR[#const_i64]
+    && shr(im, 24) == K[#bi] { (f, 0) } else {
+    nf = f with {
+        ops = si(f.ops, i, op),
+        a0 = si(f.a0, i, a0),
+        a1 = si(f.a1, i, 0),
+        a2 = si(f.a2, i, 0),
+        imm = si(f.imm, i, im),
+    };
+    (nf, 1)
+};
+
+local rc_kind(f: IrFunc, fc: int, ex: [Utf8String], us: [int], i: int) -> int {
+    (sym, im) = (gi(f.a0, i, -1), gi(f.imm, i, 0));
+    ok = gi(f.ops, i, -1) == IR[#call] && gi(f.a2, i, 0) == 1 && bitOr(gi(f.secret, i, 0), gi(us, i, 1)) == 0;
+    nm = if ok then cfg_ext_name(ex, fc, sym) else "";
+    e0 = ok && nm == "" && sym >= fc;
+    d0 = nm == "s1_rc_dup" && (im == 0 || im == IR_RC_DUP_INLINE) || e0 && im == IR_RC_DUP_INLINE;
+    r0 = nm == "s1_rc_drop" && (im == 0 || im == IR_RC_DROP_INLINE) || e0 && im == IR_RC_DROP_INLINE;
+    if ok && d0 then 1 else if ok && r0 then 2 else 0
+}
+
+local rc_lid(f: IrFunc, fc: int, ex: [Utf8String], bs: int, s: RcLift, v: int) -> (RcLift, int) = if v < 0 {
+    (s, 0)
+} else {
+    match s.mp.get(v) {
+        #notFound -> {
+            (id, opv) = (s.nx, gi(f.ops, v, -1));
+            fr = v >= bs && opv == IR[#call] && cfg_sym_has(FRESH, cfg_ext_name(ex, fc, gi(f.a0, v, -1)));
+            ext = !fr && (v < bs || opv == IR[#param] || opv == IR[#block_param] || opv == IR[#load_i64]);
+            p2 = if ext then s.pre.push(#rcMayAliasPtr(id, 0, 0)) else s.pre;
+            (RcLift(mp: s.mp.set(v, id), nx: id + 1, pre: p2), id)
+        },
+        id -> (s, id),
+    }
+};
+
+local rc_lift(f: IrFunc, c: int, e: [Utf8String], b: int, s: RcLift, i: int, k: int) -> (RcLift, LowZirInst) {
+    (op, im) = (gi(f.ops, i, -1), gi(f.imm, i, 0));
+    (s1, ld) = rc_lid(f, c, e, b, s, i);
+    (ic, ld0) = (op == IR[#call], op == IR[#load_i64] || op == IR[#load_f64]);
+    (st0, al0) = (
+        op == IR[#store_i64] || op == IR[#store_f64],
+        op == IR[#select] || op >= IR[#add] && op <= IR[#xor],
+    );
+    u0 = if k > 0 || ic && gi(f.a2, i, 0) >= 1 { cfg_arg0(f, i) } else if op == IR[#select] {
+        gi(f.a1, i, -1)
+    } else if ld0 || st0 || al0 || op == IR[#ret] { gi(f.a0, i, -1) } else { -1 };
+    u1 = if op == IR[#select] { gi(f.a2, i, -1) } else if st0 || al0 { gi(f.a1, i, -1) } else { -1 };
+    (s2, l0) = rc_lid(f, c, e, b, s1, u0);
+    (s3, l1) = rc_lid(f, c, e, b, s2, u1);
+    nm = if ic then cfg_ext_name(e, c, gi(f.a0, i, -1)) else "";
+    opq = gi(f.secret, i, 0) != 0 || op == IR[#wipe] || op >= IR[#rt_load_u8] || ir_is_call(op) && !ic;
+    ro = ic && gi(f.a0, i, -1) >= c && cfg_sym_has(RC_RO_SYMS, nm);
+    ins = if opq { #rcCallOpaque(ld, 0) } else if k > 0 {
+        if k == 1 then #rcRetain(l0) else #rcRelease(l0)
+    } else if ld0 { if im < 0 then #rcIsUnique(ld, l0) else #rcReadField(ld, l0, i) } else if st0 {
+        if im < 0 then #rcCallOpaque(ld, l0) else #rcWriteField(l0, i, l1)
+    } else if al0 { #rcMayAliasPtr(ld, l0, l1) } else if ic {
+        if nm == "s1_rc_is_unique" { #rcIsUnique(ld, l0) } else if ro { #rcCallBorrowed(ld, l0) } else {
+            #rcCallOpaque(ld, 0)
+        }
+    } else if op == IR[#ret] { #rcEscape(l0) } else if ir_is_term(op) { #rcBranchBarrier(i) } else {
+        #rcPureOp(ld, 0, 0)
+    };
+    (s3, ins)
+}
+
+/// Runs `opt.lowzir_prims.rc_reuse_prims` live on each basic block of [f], fail-closed via `ir_validate`.
+canon_rc_reuse_fn(f: IrFunc, fc: int, exts: [Utf8String]) -> (IrFunc, int) {
+    if f.cryptosafe || f.ops.len < 2 { (f, 0) } else {
+        us = ir_count_live_uses(f, fill_ints(f.ops.len, 0), false);
+        st = loop b {
+            initial .dd = fill_ints(f.ops.len, 0);
+            initial .tot = 0;
+            while b < f.num_blocks;
+            (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+            if bl >= 2 && bl <= 128 {
+                lt = loop k {
+                    initial .ls = RcLift(mp: Map());
+                    initial .bd: [LowZirInst] = [];
+                    initial .m0 = 0;
+                    while k < bl;
+                    rk = rc_kind(f, fc, exts, us, bs + k);
+                    (ls', ins) = rc_lift(f, fc, exts, bs, ls, bs + k, rk);
+                    (bd', m0') = (bd.push(ins), bitOr(m0, rk));
+                };
+                (del, nc) = if lt.m0 == 3 {
+                    rc_reuse_cancel_positions(LowZirBlock(insts: lt.ls.pre.concat(lt.bd)))
+                } else { ([], 0) };
+                if nc > 0 {
+                    dd' = loop j {
+                        initial .d = dd;
+                        while j < del.len;
+                        p = gi(del, j, -1) - lt.ls.pre.len;
+                        d' = if p >= 0 && p < bl then si(d, bs + p, 1) else d;
+                    }.d;
+                    tot' = tot + nc;
+                };
+            };
+        };
+        cand = if st.tot > 0 then ir_compact(f, st.dd, []) else f;
+        if st.tot > 0 && ir_validate(cand) is [int] { (cand, st.tot) } else { (f, 0) }
+    }
+}
+
+local dense_bp(f: IrFunc, v: int) -> (int, int) = if ci(f, v) {
+    bv = gi(f.imm, v, 0);
+    if bv >= 0 && bv <= 1073741824 then (bv, 1) else (0, 0)
+} else if (iu(f, v, IR[#mul]) || iu(f, v, IR[#shl])) && ci(f, gi(f.a0, v, -1)) && ci(f, gi(f.a1, v, -1)) {
+    (a, b) = (gi(f.imm, gi(f.a0, v, 0), 0), gi(f.imm, gi(f.a1, v, 0), 0));
+    (nv, bw) = if gi(f.ops, v, -1) == IR[#shl] {
+        if b >= 1 && b <= 6 then (a, shl(1, b)) else (-1, 0)
+    } else if b >= 1 && b <= 64 { (a, b) } else if a >= 1 && a <= 64 { (b, a) } else { (-1, 0) };
+    if nv >= 0 && nv <= 1073741824 && bw >= 1 then (nv, bw) else (0, 0)
+} else { (0, 0) };
+
+local dense_hdr(f: IrFunc, us: [int], wsh: int, wby: int, i: int) -> (IrFunc, int) {
+    (u0, u1) = (gi(f.a0, i, -1), gi(f.a1, i, -1));
+    cb = if iu(f, u1, IR[#shl]) then u1 else if iu(f, u0, IR[#shl]) then u0 else -1;
+    wh = if cb >= 0 && gi(us, cb, 0) == 1 && ceq(f, gi(f.a1, cb, -1), wsh - 3) then gi(f.a0, cb, -1) else -1;
+    (h0, h1) = if iu(f, wh, IR[#add]) then (gi(f.a0, wh, -1), gi(f.a1, wh, -1)) else (-1, -1);
+    (m0, m1) = (gi(f.imm, h0, 0), gi(f.imm, h1, 0));
+    (wi, hw) = if ci(f, h1) then (h0, m1) else if ci(f, h0) then (h1, m0) else (-1, 0);
+    if !iu(f, wi, IR[#shr]) || !ceq(f, gi(f.a1, wi, -1), wsh) || hw < 1 || hw > 65535 { (f, 0) } else {
+        hb = hw * wby;
+        mu = loop k {
+            initial .g = true;
+            initial .im2 = f.imm;
+            initial .mc = 0;
+            while k < f.ops.len && g;
+            op = gi(f.ops, k, -1);
+            if (op == IR[#load_i64] || op == IR[#store_i64]) && gi(f.a0, k, -1) == i {
+                im = gi(f.imm, k, 0);
+                o0 = gi(f.secret, k, 0) == 0 && (op != IR[#store_i64] || gi(f.a1, k, -1) != i);
+                ok = o0 && bitAnd(im, wby - 1) == 0 && fits_i32(im + hb);
+                (g', im2', mc') = (ok, if ok then si(im2, k, im + hb) else im2, mc + 1);
+            } else {
+                g' = !cfg_inst_uses(f, k, i);
+            };
+        };
+        if mu.g && mu.mc > 0 { (f with { a0 = si(f.a0, cb, wi), imm = mu.im2 }, 1) } else { (f, 0) }
+    }
+}
+
+local dense_read(f: IrFunc, wb: int, i: int) -> (IrFunc, int) {
+    (u0, u1) = (gi(f.a0, i, -1), gi(f.a1, i, -1));
+    (v0, v1) = (gi(f.imm, u0, 0), gi(f.imm, u1, 0));
+    (cb, mv, is0) = if ci(f, u1) then (u0, v1, true) else if ci(f, u0) then (u1, v0, false) else (
+        -1,
+        0,
+        true,
+    );
+    pm = mv > 0 && (mv == K[#i64m] || bitAnd(mv, mv + 1) == 0);
+    bw = if pm then bp.lzp_popcnt(#bw64, w64(mv)) else 0;
+    if bw <= 0 || !iu(f, cb, IR[#or]) { (f, 0) } else {
+        (c0, c1) = (gi(f.a0, cb, -1), gi(f.a1, cb, -1));
+        (lp, hp) = if iu(f, c0, IR[#shr]) { (c0, c1) } else if iu(f, c1, IR[#shr]) { (c1, c0) } else {
+            (-1, -1)
+        };
+        bo = if lp >= 0 then gi(f.a1, lp, -1) else -1;
+        (nv, w2) = if iu(f, bo, IR[#and]) then dense_bp(f, oth(f, bo, wb - 1)) else (0, 0);
+        im = gi(f.imm, bo, -1);
+        (hbo, bv, ix) = if ci(f, bo) { (im >= 0 && im < wb, im, -1) } else if w2 > 0 {
+            (true, bitAnd(nv * w2, wb - 1), if w2 == bw then nv else -1)
+        } else { (false, 0, -1) };
+        ok_ix = if ix >= 0 {
+            match db.dense_compute_backing_spec(#x86_64, bw, ix + 1, 0) {
+                (sp is db.DenseBackingSpec) -> db.dense_check_access_bounds(sp, ix, true) is (_, _, 1),
+                _ -> false,
+            }
+        } else { db.dense_read_span_words(wb, bw) == 1 || bv + bw <= wb };
+        okh = iu(f, hp, IR[#select]) && ceq(f, gi(f.a2, hp, -1), 0);
+        (cd, hs) = if okh then (gi(f.a0, hp, -1), gi(f.a1, hp, -1)) else (-1, -1);
+        sa = if iu(f, hs, IR[#shl]) then gi(f.a1, hs, -1) else -1;
+        rm = if iu(f, sa, IR[#select]) && gi(f.a0, sa, -1) == cd then gi(f.a1, sa, -1) else sa;
+        rok = iu(f, rm, IR[#sub]) && ceq(f, gi(f.a0, rm, -1), wb) && gi(f.a1, rm, -1) == bo;
+        cne = gi(f.a2, cd, -1) == CC[#ne] && oth(f, cd, 0) == bo;
+        clt = gi(f.a2, cd, -1) == CC[#b] && gi(f.a0, cd, -1) == rm && ceq(f, gi(f.a1, cd, -1), wb);
+        cok = iu(f, cd, IR[#cmp]) && (cne || clt);
+        if hbo && ok_ix && rok && (bv > 0 || cok) {
+            nw = if bv == 0 then gi(f.a0, lp, lp) else lp;
+            (if is0 then f with { a0 = si(f.a0, i, nw) } else f with { a1 = si(f.a1, i, nw) }, 1)
+        } else { (f, 0) }
+    }
+}
+
+/// Runs `opt.lowzir_prims.dense_bitpack_prims` live on [f], fail-closed via `ir_validate` + alignment audit.
+canon_dense_bitpack_fn(f: IrFunc) -> (IrFunc, int) {
+    if f.cryptosafe || f.ops.len < 3 { (f, 0) } else {
+        wsh = db.dense_target_word_shift(#x86_64);
+        (wb, wby) = (db.dense_target_word_bits(#x86_64), db.dense_target_word_bytes(#x86_64));
+        was_al = db.audit_lowzir_dense_ir(f, #x86_64) is #ok;
+        us = ir_count_live_uses(f, fill_ints(f.ops.len, 0), false);
+        st = loop i {
+            initial .cur = f;
+            initial .hits = 0;
+            while i < f.ops.len;
+            op = gi(cur.ops, i, -1);
+            if bitOr(gi(cur.imm, i, 0), gi(cur.secret, i, 0)) == 0 && gi(cur.types, i, -1) == TY[#i64] {
+                is_sz = op == IR[#shr] && ceq(cur, gi(cur.a1, i, -1), wsh);
+                (cur', d) = if op == IR[#add] { dense_hdr(cur, us, wsh, wby, i) } else if is_sz {
+                    u0 = gi(cur.a0, i, -1);
+                    (nv, bw) = dense_bp(cur, if iu(cur, u0, IR[#add]) then oth(cur, u0, wb - 1) else -1);
+                    dw = if bw > 0 {
+                        match db.dense_compute_backing_spec(#x86_64, bw, nv, 0) {
+                            (sp is db.DenseBackingSpec) -> sp.data_words,
+                            _ -> -1,
+                        }
+                    } else { -1 };
+                    if dw >= 0 then set_i(cur, i, IR[#const_i64], 0, dw) else (cur, 0)
+                } else if op == IR[#and] { dense_read(cur, wb, i) } else { (cur, 0) };
+                hits' = hits + d;
+            };
+        };
+        al_ok = !was_al || db.audit_lowzir_dense_ir(st.cur, #x86_64) is #ok;
+        if st.hits > 0 && al_ok && ir_validate(st.cur) is [int] { (st.cur, st.hits) } else { (f, 0) }
+    }
+}
+
+local bplan(pr: bp.LowZirPrimOp, ft: bp.ArchFeatures, cs: bool) -> int {
+    pl = bp.lzp_legalize_prim(pr, #archX64, ft, cs);
+    ok = bp.lzp_verify_plan(pr, #archX64, ft, cs, pl) is #errNone && pl.ok;
+    if !ok then 0 else if pl.strategy is #stratNative then 2 else 1
+}
+
+local eval_bc(k: bp.BitOpKind, c: int, rk: int) -> int {
+    (id, w) = (bp.lzp_simplify_bitop_ident(k, #bw64, c == 0, rk), w64(c));
+    match id {
+        #idConst(v) -> v,
+        #idSelf -> c,
+        #idNone -> if k == #opPopcnt { bp.lzp_popcnt(#bw64, w) } else if k == #opClz {
+            bp.lzp_clz(#bw64, w)
+        } else if k == #opCtz { bp.lzp_ctz(#bw64, w) } else if k == #opBswap {
+            fw64(bp.lzp_bswap(#bw64, w))
+        } else if k == #opRotl { fw64(bp.lzp_rotl(#bw64, w, rk)) } else { fw64(bp.lzp_rotr(#bw64, w, rk)) },
+    }
+}
+
+local bit_call(f: IrFunc, fc: int, ex: [Utf8String], ft: bp.ArchFeatures, i: int) -> (IrFunc, int) {
+    (nm, a2, x, y) = (cfg_ext_name(ex, fc, gi(f.a0, i, -1)), gi(f.a2, i, 0), carg(f, i, 0), carg(f, i, 1));
+    if a2 == 1 {
+        (hit, bk, nop) = if nm == "s1_math_popcnt" { (true, #opPopcnt, IR[#popcnt]) } else if nm
+            == "s1_math_clz" { (true, #opClz, IR[#lzcnt]) } else if nm == "s1_math_ctz" {
+            (true, #opCtz, IR[#tzcnt])
+        } else if nm == "s1_math_bswap" || nm == "s1_bit_bswap" { (true, #opBswap, -1) } else {
+            (false, #opPopcnt, -1)
+        };
+        p = if hit && x >= 0 then bplan(#bitOp(kind: bk, width: #bw64), ft, f.cryptosafe) else 0;
+        (okx, vx) = sci(f, x);
+        if p > 0 && okx then set_i(f, i, IR[#const_i64], 0, eval_bc(bk, vx, 0)) else if p == 2
+            && nop >= 0 then set_i(f, i, nop, x, 0) else (f, 0)
+    } else if a2 == 2 {
+        (hit, ak) = if nm == "s1_math_sat_add" then (true, #opSatAdd) else if nm == "s1_math_sat_sub" then (
+            true,
+            #opSatSub,
+        ) else if nm == "s1_math_sat_mul" then (true, #opSatMul) else (false, #opSatAdd);
+        (okx, vx) = sci(f, x);
+        (oky, vy) = sci(f, y);
+        if hit && okx && oky && bplan(#arithOp(kind: ak, width: #bw64, sign: #signed), ft, f.cryptosafe) > 0 {
+            set_i(f, i, IR[#const_i64], 0, fw64(bp.lzp_eval_sat(ak, #bw64, #signed, w64(vx), w64(vy))))
+        } else { (f, 0) }
+    } else { (f, 0) }
+}
+
+local bit_op(f: IrFunc, ft: bp.ArchFeatures, i: int) -> (IrFunc, int) {
+    (op, im, u0, u1) = (gi(f.ops, i, -1), gi(f.imm, i, 0), gi(f.a0, i, -1), gi(f.a1, i, -1));
+    if op >= IR[#popcnt] && op <= IR[#tzcnt] {
+        (ok0, v0) = sci(f, u0);
+        bk = if op == IR[#popcnt] then #opPopcnt else if op == IR[#lzcnt] then #opClz else #opCtz;
+        if ok0 { set_i(f, i, IR[#const_i64], 0, eval_bc(bk, v0, 0)) } else { (f, 0) }
+    } else if im == IR_INT_CHECKED && (op >= IR[#add] && op <= IR[#mul] || op == IR[#neg]) {
+        un = op == IR[#neg];
+        ak = if op == IR[#add] then #opCheckedAdd else if op == IR[#sub] then #opCheckedSub else if op
+            == IR[#mul] then #opCheckedMul else #opCheckedNeg;
+        (ok0, v0) = sci(f, u0);
+        (ok1, v1) = sci(f, u1);
+        pr = #arithOp(kind: ak, width: #bw64, sign: #signed);
+        if ok0 && (un || ok1) && bplan(pr, ft, f.cryptosafe) > 0 {
+            c = bp.lzp_eval_checked(ak, #bw64, #signed, w64(v0), w64(if un then 0 else v1));
+            if c.ok { set_i(f, i, IR[#const_i64], 0, fw64(c.val)) } else { (f, 0) }
+        } else { (f, 0) }
+    } else if (op == IR[#or] || op == IR[#xor]) && im == 0 && u0 >= 0 && u1 >= 0 {
+        (o0, o1, x0) = (gi(f.ops, u0, -1), gi(f.ops, u1, -1), gi(f.a0, u0, -1));
+        (k0v, k1v) = (gi(f.a1, u0, -1), gi(f.a1, u1, -1));
+        kv0 = bitOr(gi(f.imm, u0, 0), gi(f.imm, u1, 0)) == 0 && x0 >= 0 && x0 == gi(f.a0, u1, -1);
+        kv = kv0 && ci(f, k0v) && ci(f, k1v);
+        (k0, k1) = if kv { (gi(f.imm, k0v, -1), gi(f.imm, k1v, -1)) } else { (-1, -1) };
+        bad = !kv || k0 < 0 || k1 < 0 || k0 + k1 != 64 || op == IR[#xor] && (k0 == 0 || k0 == 64);
+        rk = if bad then 0 else if o0 == IR[#shl] && o1 == IR[#shr] then 1 else if o0 == IR[#shr]
+            && o1 == IR[#shl] then 2 else 0;
+        bk = if rk == 1 then #opRotl else #opRotr;
+        if rk > 0 && bplan(#bitOp(kind: bk, width: #bw64), ft, f.cryptosafe) > 0 {
+            (okx, vx) = sci(f, x0);
+            match bp.lzp_simplify_bitop_ident(bk, #bw64, ceq(f, x0, 0), k0) {
+                #idSelf -> (f, x0 + 2),
+                #idConst(v) -> set_i(f, i, IR[#const_i64], 0, v),
+                #idNone -> if okx then set_i(f, i, IR[#const_i64], 0, eval_bc(bk, vx, k0)) else (f, 0),
+            }
+        } else { (f, 0) }
+    } else { (f, 0) }
+}
+
+/// Runs `opt.lowzir_prims.bitops_sat_prims` live on [f], fail-closed via `lzp_verify_plan` & `ir_validate`.
+canon_bitops_sat_fn(f: IrFunc, fc: int, exts: [Utf8String]) -> (IrFunc, int) {
+    if f.cryptosafe || f.ops.len == 0 { (f, 0) } else {
+        ft = bp.ArchFeatures(
+            has_popcnt: isa_has_features(f.host_features, FEAT[#popcnt]),
+            has_bmi1: isa_has_features(f.host_features, FEAT[#bmi1]),
+            has_lzcnt: isa_has_features(f.host_features, FEAT[#lzcnt]),
+        );
+        st = loop i {
+            initial .cur = f;
+            initial .dd = fill_ints(f.ops.len, 0);
+            initial .rp = fill_ints(f.ops.len, -1);
+            initial .hits = 0;
+            while i < f.ops.len;
+            if gi(cur.secret, i, 0) == 0 && gi(cur.types, i, -1) == TY[#i64] {
+                ic = gi(cur.ops, i, -1) == IR[#call] && gi(cur.imm, i, 0) == 0 && gi(cur.a0, i, -1) >= fc;
+                (cur', r) = if ic { bit_call(cur, fc, exts, ft, i) } else { bit_op(cur, ft, i) };
+                dd' = if r >= 2 then si(dd, i, 1) else dd;
+                rp' = if r >= 2 then si(rp, i, r - 2) else rp;
+                hits' = hits + (if r > 0 then 1 else 0);
+            };
+        };
+        cand = if st.hits > 0 then ir_compact(st.cur, st.dd, st.rp) else f;
+        if st.hits > 0 && ir_validate(cand) is [int] { (cand, st.hits) } else { (f, 0) }
+    }
+}
+
+local lok(f: IrFunc, v: int, h: int) -> bool = ci(f, v) && gi(f.imm, v, -1) >= 0 && gi(f.imm, v, h + 1) <= h;
+
+local simd_tag(f: IrFunc, fc: int, ex: [Utf8String], i: int) -> int {
+    nm = if iu(f, i, IR[#call]) then cfg_ext_name(ex, fc, gi(f.a0, i, -1)) else "";
+    if !nm.starts_with("s1_simd_f32x4_") { 0 } else {
+        (s, a) = (nm.slice(14, nm.byte_len), gi(f.a2, i, 0));
+        sh = a == 6 && lok(f, carg(f, i, 2), 7) && lok(f, carg(f, i, 3), 7);
+        sh2 = sh && lok(f, carg(f, i, 4), 7) && lok(f, carg(f, i, 5), 7);
+        ex2 = s == "extract" && lok(f, carg(f, i, 1), 3);
+        if a == 1 { if s == "splat" then 1 else if s == "hadd" then 8 else 0 } else if a == 2 {
+            if s == "add" then 4 else if s == "sub" then 5 else if s == "mul" then 6 else if ex2 then 9 else 0
+        } else if a == 4 && (s == "build4" || s == "const") { 2 } else if a == 3 && s == "fma" {
+            7
+        } else if sh2 && s == "shuffle" { 3 } else { 0 }
+    }
+}
+
+local simd_lift(f: IrFunc, m: Map(int, int), tg: int, i: int, d: int) -> sc.SimdF32x4Inst {
+    (s0, s1, s2, s3) = (carg(f, i, 0), carg(f, i, 1), carg(f, i, 2), carg(f, i, 3));
+    (i0, i1) = (m.get(s0) else #notFound -> @sentinel 0, m.get(s1) else #notFound -> @sentinel 0);
+    (i2, i3) = (m.get(s2) else #notFound -> @sentinel 0, m.get(s3) else #notFound -> @sentinel 0);
+    (k0, k1, k2, k3) = (gi(f.imm, s0, 0), gi(f.imm, s1, 0), gi(f.imm, s2, 0), gi(f.imm, s3, 0));
+    allc = ci(f, s0) && ci(f, s1) && ci(f, s2) && ci(f, s3);
+    if tg == 1 { if ci(f, s0) then #vSplatConst(d, k0) else #vSplatScalar(d, i0) } else if tg == 2 {
+        if allc then #vConst(d, k0, k1, k2, k3) else #vBuild4(d, i0, i1, i2, i3)
+    } else if tg == 3 {
+        #vShuffle(d, i0, i1, k2, k3, gi(f.imm, carg(f, i, 4), 0), gi(f.imm, carg(f, i, 5), 0))
+    } else if tg == 4 { #vAdd(d, i0, i1) } else if tg == 5 { #vSub(d, i0, i1) } else if tg == 6 {
+        #vMul(d, i0, i1)
+    } else if tg == 7 { #vFma(d, i0, i1, i2) } else if tg == 8 { #vHAddStrict(d, i0) } else {
+        #vExtract(d, i0, k1)
+    }
+}
+
+local simd_blk(a: SimdAcc, fc: int, ex: [Utf8String], sp: int, bs: int, bl: int) -> SimdAcc {
+    f = a.f;
+    c1 = loop k {
+        initial .m: Map(int, int) = Map();
+        initial .r: [int] = [];
+        initial .df: Map(int, int) = Map();
+        while k < bl;
+        idx = bs + k;
+        tg = simd_tag(f, fc, ex, idx);
+        if tg > 0 {
+            df' = df.set(idx, tg);
+            im = loop j {
+                initial .m1 = m;
+                initial .r1 = r;
+                while j < gi(f.a2, idx, 0);
+                av = carg(f, idx, j);
+                add = av >= 0 && !(df.get(av) is int) && !(m1.get(av) is int);
+                (m1', r1') = if add then (m1.set(av, r1.len), r1.push(av)) else (m1, r1);
+            };
+            (m', r') = (im.m1, im.r1);
+        };
+    };
+    if c1.df.keys().len == 0 { a } else {
+        st = loop k {
+            initial .m = c1.m;
+            initial .r = c1.r;
+            initial .ins: [sc.SimdF32x4Inst] = [];
+            while k < bl;
+            (idx, op) = (bs + k, gi(f.ops, bs + k, -1));
+            tg = c1.df.get(idx) else #notFound -> @sentinel 0;
+            br = ir_is_call(op) || op == IR[#store_i64] || op == IR[#store_f64] || op >= IR[#rt_store_u8];
+            ni = if tg > 0 then simd_lift(f, m, tg, idx, r.len) else #vBarrier(idx);
+            ins' = if tg > 0 || br then ins.push(ni) else ins;
+            (m', r') = if tg > 0 then (m.set(idx, r.len), r.push(idx)) else (m, r);
+        };
+        blk = sc.SimdF32x4Block(insts: st.ins, num_inputs: c1.r.len, force_contract_off: true);
+        res = sc.canonicalize_simd_f32x4(blk);
+        a0 = a with { gr = a.gr + res.stats.rejected_contract_off + res.stats.rejected_hred_strict };
+        if sc.fma_contraction_allowed(blk) || !(sc.verify_simd_f32x4_block(res.block) is #ok) { a0 } else {
+            loop i {
+                initial .c = a0;
+                while i < res.block.insts.len;
+                c' = match res.block.insts[i] else #outOfBounds -> #vBarrier(0) {
+                    #vCopy(d, src) -> {
+                        (ov, sv) = (gi(st.r, d, -1), gi(st.r, src, -1));
+                        ok = ov >= 0 && sv >= 0 && sv < ov && gi(c.f.types, ov, -1) == gi(c.f.types, sv, -2);
+                        c2 = c with { dd = si(c.dd, ov, 1), rp = si(c.rp, ov, sv), sh = c.sh + 1 };
+                        if ok then c2 else c
+                    },
+                    (#vSplatScalar(d, _) | #vSplatConst(d, _)) -> {
+                        ov = gi(st.r, d, -1);
+                        f2 = c.f with { a0 = si(c.f.a0, ov, sp), a2 = si(c.f.a2, ov, 1) };
+                        c2 = c with { f = f2, sf = c.sf + 1 };
+                        if sp >= 0 && ov >= 0 && gi(c.f.a2, ov, 0) == 4 then c2 else c
+                    },
+                    _ -> c,
+                };
+            }.c
+        }
+    }
+}
+
+/// Runs `opt.lowzir_prims.simd_f32x4_canon` live on [f] under strict IEEE-754 (`-ffp-contract=off`).
+canon_simd_f32x4_fn(f: IrFunc, fc: int, exts: [Utf8String]) -> (IrFunc, int, int, int) {
+    if f.cryptosafe || f.ops.len == 0 { (f, 0, 0, 0) } else {
+        sp = loop i {
+            initial .h = -1;
+            while i < exts.len && h < 0;
+            h' = if exts[i] == "s1_simd_f32x4_splat" then fc + i else -1;
+        }.h;
+        st = loop b {
+            initial .a = SimdAcc(f:, dd: fill_ints(f.ops.len, 0), rp: fill_ints(f.ops.len, -1));
+            while b < f.num_blocks;
+            a' = simd_blk(a, fc, exts, sp, gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        }.a;
+        cand = if st.sf + st.sh > 0 then ir_compact(st.f, st.dd, st.rp) else f;
+        ok = st.sf + st.sh > 0 && ir_validate(cand) is [int];
+        if ok { (cand, st.sf, st.sh, st.gr) } else { (f, 0, 0, st.gr) }
+    }
+}
