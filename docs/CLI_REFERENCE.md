@@ -135,6 +135,7 @@ zedc build <FILE> [OPTIONS]
 | `--no-threads` | flag | Forbid OS threads (`SerialCooperative`). |
 | `--freestanding` | flag | Freestanding target specialization (implies `--no-threads`). |
 | `--zero-c-shim` / `--rt-mode=pure-zed` | default | Link against the pure-Zed Zero-C-Shim runtime archive (`lib/zed/rt/libzed_rt_pure.a` + CRT-free `zed_start.o`) with zero C shims and zero `libc` dependency (fail-closed, zero silent C fallback). |
+| `--valgrind-slab` | opt-in flag (off by default) | Strictly opt-in Valgrind Memcheck slab memory auditor (`libzed_rt_pure_valgrind.a` via `s1_vg_slab_enabled.zed` + pure-Zed ELF64 emitter `s1_vg_client_req_elf.zed`): injects Memcheck client requests (`MALLOCLIKE_BLOCK`, `FREELIKE_BLOCK`, `MAKE_MEM_NOACCESS`/`UNDEFINED`/`DEFINED`) and 16-byte leading/trailing `NOACCESS` redzones for full UAF, OOB, recycled-uninit, and leak auditing of Zed's slab allocator. Default production builds (`libzed_rt_pure_full.a`) contain **zero** Valgrind client-request NOPs, **zero** Valgrind symbols, and `0%` overhead. |
 | `--json` | flag | Emit deterministic JSON build summary. |
 | `--dot-assign` | flag | Explicit `SyntaxMode::DotAssign` marker. |
 
@@ -776,7 +777,7 @@ zedc doc <FILE> [OPTIONS]
 
 ### 7.2 `zedc mcp`
 
-Run the stdio Model Context Protocol (`2024-11-05`) server exposing **20** compiler/LSP tools (including `lsp_ast_match`), MCP resources (`zed://prompt/authoring`, `zed://docs/style-guide`, `zed://docs/cli-reference`, `zed://docs/tooling-sync`, `zed://grammar/full`, `zed://grammar/{syntax,lexical,notation}`, `zed://skills/index`, `zed://skills/<topic>`), and MCP prompts (`zed-authoring`, `zed-style-guide`, `zed-engineering`, `zed-cli`, `zed-grammar`, `zed-skill`), or auto-configure installed AI agent harnesses via `zedc mcp install`.
+Run the stdio Model Context Protocol (`2024-11-05`) server exposing **20** compiler/LSP tools (including `lsp_ast_match` plus zero-source `.zed_meta` library introspection `lib_meta_inspect`, `lib_meta_complete`, `lib_meta_signature`, `lib_meta_definition`), MCP resources (`zed://prompt/authoring`, `zed://docs/style-guide`, `zed://docs/cli-reference`, `zed://docs/tooling-sync`, `zed://grammar/full`, `zed://grammar/{syntax,lexical,notation}`, `zed://skills/index`, `zed://skills/<topic>`), and MCP prompts (`zed-authoring`, `zed-style-guide`, `zed-engineering`, `zed-cli`, `zed-grammar`, `zed-skill`), or auto-configure installed AI agent harnesses via `zedc mcp install`.
 
 ```text
 zedc mcp [--once] [--root <DIR>]
@@ -795,7 +796,7 @@ zedc mcp install [--dry-run] [--uninstall] [--root <DIR>] [--binary <PATH>] [--j
 
 ### 7.3 `zedc lsp`
 
-Run the stdio Language Server Protocol server with incremental reverse-propagation dependency-graph (RP-DAG) file watching (partitioning static inputs, unchanged dynamic inputs reused in `O(1)`, and changed dynamic inputs seeding minimal reverse-dependency dirty-cone recomputation with `.zedi` early cutoff), diagnostics, hover, goto-definition, intra-doc `[symbol]` link hover/definition/`textDocument/documentLink` (`zed/selfhost/lsp/doc_links_*.zed`), references, symbols, trigger-aware completions (`.`, `?`, `:`, `@`, `#`), inlay hints, code actions (`@sentinel`, disjoint domain-atom rewrite, `.where(`), `zed/astSearch`, rename, formatting, semantic tokens, and live comment reflow.
+Run the stdio Language Server Protocol server with incremental reverse-propagation dependency-graph (RP-DAG) file watching (partitioning static inputs, unchanged dynamic inputs reused in `O(1)`, and changed dynamic inputs seeding minimal reverse-dependency dirty-cone recomputation with `.zedi` early cutoff), diagnostics, hover, goto-definition, intra-doc `[symbol]` link hover/definition/`textDocument/documentLink` (`zed/selfhost/lsp/doc_links_*.zed`), references, symbols, trigger-aware completions (`.`, `?`, `:`, `@`, `#`), inlay hints, inferred `blocking` / `may_block` / `#nonBlocking` status badges (`host_lsp_blocking.zed`), zero-source `.zed_meta` library hover/completions/signature help (`lib_meta_provider.zed`, upgrading to `src/` go-to-definition when installed), code actions (`@sentinel`, disjoint domain-atom rewrite, `.where(`), `zed/astSearch`, rename, formatting, semantic tokens, and live comment reflow.
 
 ```text
 zedc lsp [--max-width <N>] [--dot-assign] [--once] [--live-patch]
@@ -856,7 +857,8 @@ zedc repl [--batch] [--json] [--dot-assign] [--stack-limit <N>]
 | `ZED_THREADS` / `ZED_RT_WORKERS` | `zed-rt` | Override worker thread count (`1` skips pool spawn and runs serial fast path). |
 | `ZED_CACHE_DIR` | `zed-driver` | Root directory for the global bounded-LRU content-addressed `.zedi` build cache (defaults to `$XDG_CACHE_HOME/zed`). |
 | `ZED_VERDICT_CACHE_DIR` | `zedc test`, `zedc doc` | Default directory for cached pure test/doc verdicts (overridden by `--cache-dir`). |
-| `ZED_LIBZED_DIR` | `zed-driver` | Explicit path override for resolving `import libzed.*` packages. |
+| `ZED_LIBZED_DIR` | `zed-driver`, `lib_tier_resolver.zed` | Explicit path override for the 3-tier `libzed` hierarchy `<prefix>/lib[64]/libzed/{src/,zir/,libzed.{so,dylib,dll,wasm},.zed_meta}` (`T0(src) < T1(zir) < T2(lib, .zed_meta)`; link priority Tier-3 native -> Tier-2 `.zir` -> Tier-1 `.zed` source; NEVER `bin/lib`). |
+| `ZED_DNS_HOSTS_FILE` / `ZED_DNS_RESOLV_CONF` / `ZED_DNS_PORT` / `ZED_DNS_TIMEOUT_MS` | `rt_os.os_net_dns` | Hermetic test overrides for pure-Zed RFC 1035 DNS resolution (zero `libc` `getaddrinfo`; `/etc/hosts`, `/etc/resolv.conf`, UDP/TCP port, and timeout ms). |
 | `ZED_WORKSPACE_ROOT` | `zed-codegen` | Explicit workspace root override used during native AOT linking and runtime archive resolution. |
 | `ZED_RT_ARCHIVE` | `zed-codegen` | Explicit path to a prebuilt `libzed_aot_rt.a` static runtime archive. |
 | `ZED_AOT_RT_CACHE_DIR` | `zed-codegen` | Directory for cached AOT runtime archives (`libzed_aot_rt.a`). |
@@ -920,7 +922,19 @@ zedc opt-audit --max-fallbacks 0 --strict --json
 
 ---
 
-## 10. All 16 Package Distribution Channels & Cross-Compilation Platforms
+## 10. All 16 Package Distribution Channels, 3-Tier `libzed`, Declarative `@cli`, & Cross-Compilation Platforms
+
+### 3-Tier `libzed` Distribution & `libzed` vs. `libzed-framework` Architecture
+
+Every release channel installs the Tier-1 platform standard library **`libzed`** alongside the 4 binaries as a strictly monotonic 3-tier tree (`<prefix>/lib/libzed/`, or `<prefix>/lib64/libzed/` on RPM; **NEVER** `bin/lib`):
+
+- **Layout & Monotonic Timestamps (`scripts/package_libzed_3tier.sh {stage|stamp|verify}`):** `src/` (Tier-1 `.zed` sources, `T0`), `zir/` (Tier-2 pre-compiled `.zir` IR, `T1`), `libzed.{so,dylib,dll,wasm}` (Tier-3 pre-compiled native/WASI library, `T2`), and `.zed_meta` (`libzed.meta/v1` manifest & receipt, `T2`), enforcing `T0(src) < T1(zir) < T2(lib, .zed_meta)`.
+- **Link Resolution Priority (`lib_tier_resolver.zed`):** Tier-3 native library (`libzed.*`) -> Tier-2 `.zir` -> Tier-1 `.zed` source.
+- **Zero-Source `.zed_meta` Metadata (`ZMET`):** Embedded binary `.zed_meta` sections carry full type signatures, taint labels, 3-state blocking effects, units/facets, `mustConsume`/`onAbort` refs, and docstrings — enabling zero-source compiler, linker, LSP, and MCP operation, while automatically upgrading to source-level go-to-definition when `src/` is installed.
+- **Platform Core vs. Domain Frameworks:** **`libzed`** (`ZedPL/libzed`, shipped with the compiler) provides the lean platform core (including live multi-OS sockets `PortCaps = [#net]` across Linux/macOS/Windows/WASI Preview 2 and pure-Zed RFC 1035 DNS `os_net_dns`, colorless implicit blocking / `may_block` M:N parking, and Perceus single-RC elision + cross-function producer-consumer fusion); **`libzed-framework`** (`ZedPL/libzed-framework`, `0` upward edges) provides domain frameworks such as `zedqlite` (`with store(zedqlite(...))`, linear `mustConsume`/`onAbort`, SQLi `taint(#clean)`/`@sanitizer`), ML, `dataframe`, `tensor`, and dataviz (`charting`).
+- **Declarative `@cli(...)` `main` Annotations:** Executable programs can annotate `main(m: MainArgs) -> int` with `@cli(OptsStruct, ...)` binding short (`-n`), long (`--name`), and stacked short (`-cstn`, at most one arg-taking switch at the end) switches directly to struct field refs (`Struct.field::ref` / `#field`) with typed parsing (`int`, `int[lo..=hi]`, `f64`, `bool`, `char`, `Utf8String`, ISO 8601 `IsoDate`), `default:`, `required:`, `requiredIf:`, reserved `-h`/`--help`, and at most one unclaimed-args `positional:` `[Utf8String]` collector field.
+
+### Distribution Channels & Cross-Compilation Targets
 
 The **`zedpl`** release ships **four genuinely separate standalone `main` binaries** — host-only static **`zedc`** (`host_main.zed`, plus `zedc.wasm` compiling unconditionally to WASM32 with only a `wasi` mode flag), **`zedc-cross`** (`cross_main.zed` + portable **`zedc-cross.wasm`** + `libzed_{be,os}_*.wasm`, loading **`12` orthogonal `ZABI v1` plugins** — `8` `libzed_be_{x64,arm64,riscv64,wasm,kintex7,ptx,spirv,mcu}` × `4` `libzed_os_{linux,macos,windows,wasi}` — from `<prefix>/lib[64]/zed/backends/`, NEVER `bin/lib`, zero `LD_LIBRARY_PATH`), standalone REPL/interpreter **`zedi`** (`zedi_main.zed`), and standalone shell **`zedsh`** (`zedsh_main.zed`), all bundling the **Zero-C-Shim pure-Zed runtime** (`lib/zed/rt/libzed_rt_pure.a` + CRT-free `lib/zed/rt/zed_start.o`, zero C shims, zero `libc`) — shipping signed binaries across **7 distribution targets** (`x86_64-linux`, `aarch64-linux`, `x86_64-macos`, `aarch64-macos`, `x86_64-windows`, `aarch64-windows`, `wasm32-wasi`) — plus out-of-the-box cross-compilation to `riscv64-linux`, `wasm32-standalone`, CUDA/SPIR-V GPUs, embedded MCUs, and Xilinx Kintex-7 FPGAs (`--target=kintex7 --part=xc7k70t --emit=bit|fasm|sv`) — across all **16 automated distribution channels** (see [`INSTALL.md`](../INSTALL.md) and [`docs/RELEASE_DISTRIBUTION_SETUP.md`](./RELEASE_DISTRIBUTION_SETUP.md)):
 
