@@ -1,0 +1,427 @@
+//! RED->GREEN regression suite (`PortCaps = []`) for:
+//! 1. Wave-0 `__rt_*` external call -> inline `IR[#rt_*]` lowering (`ir_opt_rt_intrinsic_lower`) with full
+//!    x86-64 `decode`/`mop_verify` certification (`compile_and_verify_fn`) and target-gated cross-target
+//!    safety (`lower_rt_ops = false`).
+//! 2. Raw pure-RT pointer/index BigInt-check elimination (`ir_opt_bigint_elim_rt_facts` / `mod64` / `range`),
+//!    stripping ALL `g_s1_bigint_active` relocs from `s1_arr_get_checked` while preserving 100% soundness on
+//!    `__rt_load_u64_bi`, stored `val` operands, `__rt_zedbi_is_tag` branches, and ordinary user 128-bit
+//!    BigInt arithmetic.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC};
+import ir.{IR, IrFunc, TY, ir_is_rt_op};
+import ir_validate.{ir_validate};
+import lower_bigint.{BI_RELOC, IR_INT_CHECKED, is_checked_int_op};
+import pipeline.{CertifiedUnit, compile_and_verify_fn};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_close_block,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_finish,
+    irb_new,
+    irb_open_block,
+    irb_param,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+};
+import stage1_driver.ir_opt_pipeline.{
+    optimize_workspace_full,
+    optimize_workspace_full_for_target,
+    optimize_workspace_full_verified,
+};
+import stage1_driver.lower_frames.{ExtPool, ext_pool_intern, ext_pool_new};
+import stage1_driver.types.{FnSig, empty_fn_sig};
+import x64_abi_consts.{ABI};
+
+local ext_nm(ex: ExtPool, fc: int, sym: int) -> Utf8String = ex.names[sym - fc]
+    else #outOfBounds -> @sentinel "";
+
+local fn_at(xs: [IrFunc], i: int, def: IrFunc) -> IrFunc = xs[i] else #outOfBounds -> def;
+
+local cnt_checked(f: IrFunc) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    op = gi(f.ops, i, -1);
+    c' = c
+        + (if (is_checked_int_op(op) || op == IR[#shl]) && gi(f.imm, i, 0) == IR_INT_CHECKED then 1 else 0);
+}.c;
+
+local cnt_call(f: IrFunc, ex: ExtPool, fc: int, target: Utf8String) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    op = gi(f.ops, i, -1);
+    hit = (op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call])
+        && ext_nm(ex, fc, gi(f.a0, i, -1)) == target;
+    c' = c + (if hit then 1 else 0);
+}.c;
+
+local cnt_op(f: IrFunc, target_op: int) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    c' = c + (if gi(f.ops, i, -1) == target_op then 1 else 0);
+}.c;
+
+local cnt_any_rt_op(f: IrFunc) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    c' = c + (if ir_is_rt_op(gi(f.ops, i, -1)) then 1 else 0);
+}.c;
+
+local verify_bi_relocs(f: IrFunc) -> (bool, int, int) = match compile_and_verify_fn(
+    f,
+    ABI[#ra_max_callee_gprs],
+    ABI[#ra_max_caller_gprs],
+    ABI[#ra_max_xmms],
+    0,
+    0,
+) {
+    (c is CertifiedUnit) -> {
+        rs = c.unit.reloc_syms;
+        r = loop k {
+            initial .bi = 0;
+            initial .ext = 0;
+            while k < rs.len;
+            s = gi(rs, k, 0);
+            bi' = bi + (if s == BI_RELOC[#sym_active] then 1 else 0);
+            ext' = ext + (if s >= 0 then 1 else 0);
+        };
+        (true, r.bi, r.ext)
+    },
+    _ -> (false, -1, -1),
+};
+
+local mk_exp_sig(name: Utf8String) -> FnSig = empty_fn_sig() with {
+    name = name,
+    export_name = name,
+    is_export_c = true,
+};
+
+local emit_c(b0: IrBuilder, sym: int, args: [int]) -> (IrBuilder, int) {
+    (b1, cs, cl) = irb_push_call_args(b0, args);
+    irb_emit(b1, IR[#call], TY[#i64], sym, cs, cl, 0, 0)
+}
+
+local emit_tc(b0: IrBuilder, sym: int, args: [int]) -> (IrBuilder, int) {
+    (b1, cs, cl) = irb_push_call_args(b0, args);
+    irb_emit(b1, IR[#tail_call], TY[#i64], sym, cs, cl, 0, 0)
+}
+
+local intern_list(fc: int, nms: [Utf8String]) -> (ExtPool, [int]) {
+    r = loop i {
+        initial .ex = ext_pool_new();
+        initial .ids: [int] = [];
+        while i < nms.len;
+        nm = nms[i] else #outOfBounds -> "";
+        (ex1, sym) = ext_pool_intern(ex, fc, nm);
+        (ex', ids') = (ex1, ids.push(sym));
+    };
+    (r.ex, r.ids)
+}
+
+/// Builds an `s1_arr_get_checked(a_ptr, idx, oob_tag)`-shaped CFG with checked ptr/index ops,
+/// `__rt_load_u64`, `__rt_load_u64_bi`, and `__rt_state_base`.
+local build_s1_arr_get_checked_ir(
+    s_ld64: int,
+    s_ld64_bi: int,
+    s_state: int,
+    s_rc_dup: int,
+    s_bi_dup: int,
+) -> IrFunc {
+    (b0, a_ptr) = irb_param(irb_new(false), 0, 0);
+    (b1, idx) = irb_param(b0, 1, 0);
+    (b2, oob) = irb_param(b1, 2, 0);
+    (b3, z0) = irb_const_i64(b2, 0);
+    // Block 0: a_ptr == 0 -> Block 8 (OOB), else Block 1 (canonical RPO order)
+    (b4, c_a0) = irb_emit(b3, IR[#cmp], TY[#i64], a_ptr, z0, CC[#e], IR_INT_CHECKED, 0);
+    (b5, br0) = irb_emit_br_placeholder(b4, c_a0, 8);
+    // Block 1: idx < 0 -> Block 8 (OOB), else Block 2
+    (b10, _) = irb_open_block(irb_patch_br_else(b5, br0, 1));
+    (b11, c_i0) = irb_emit(b10, IR[#cmp], TY[#i64], idx, z0, CC[#l], IR_INT_CHECKED, 0);
+    (b12, br1) = irb_emit_br_placeholder(b11, c_i0, 8);
+    // Block 2: idx >= __rt_load_u64(a_ptr) -> Block 8 (OOB), else Block 3
+    (b14, _) = irb_open_block(irb_patch_br_else(b12, br1, 2));
+    (b15, ln) = emit_c(b14, s_ld64, [a_ptr]);
+    (b16, c_ge) = irb_emit(b15, IR[#cmp], TY[#i64], idx, ln, CC[#ge], IR_INT_CHECKED, 0);
+    (b17, br2) = irb_emit_br_placeholder(b16, c_ge, 8);
+    // Block 3: meta = ld64(a_ptr - 8); addr = ld64(a_ptr + 16) + shl(idx, 3); if bitAnd(meta, 8) != 0
+    (b19, _) = irb_open_block(irb_patch_br_else(b17, br2, 3));
+    (b20, c8) = irb_const_i64(b19, 8);
+    (b21, c16) = irb_const_i64(b20, 16);
+    (b22, c3) = irb_const_i64(b21, 3);
+    (b23, p_m8) = irb_emit(b22, IR[#sub], TY[#i64], a_ptr, c8, 0, IR_INT_CHECKED, 0);
+    (b24, meta) = emit_c(b23, s_ld64, [p_m8]);
+    (b25, p_p16) = irb_emit(b24, IR[#add], TY[#i64], a_ptr, c16, 0, IR_INT_CHECKED, 0);
+    (b26, data) = emit_c(b25, s_ld64, [p_p16]);
+    (b27, off) = irb_emit(b26, IR[#shl], TY[#i64], idx, c3, 0, IR_INT_CHECKED, 0);
+    (b28, addr) = irb_emit(b27, IR[#add], TY[#i64], data, off, 0, IR_INT_CHECKED, 0);
+    (b29, m8) = irb_emit(b28, IR[#and], TY[#i64], meta, c8, 0, IR_INT_CHECKED, 0);
+    (b30, c_rc) = irb_emit(b29, IR[#cmp], TY[#i64], m8, z0, CC[#ne], IR_INT_CHECKED, 0);
+    (b31, br3) = irb_emit_br_placeholder(b30, c_rc, 4);
+    // Block 4: RC elem branch
+    (b33, _) = irb_open_block(b31);
+    (b34, w_rc) = emit_c(b33, s_ld64, [addr]);
+    (b35, _) = emit_c(b34, s_rc_dup, [w_rc]);
+    (b36, _) = irb_emit(b35, IR[#ret], TY[#i64], w_rc, 0, 0, 0, 0);
+    b37 = irb_close_block(b36);
+    // Block 5: check bi_on = ld64(state_base() + 2624) != 0
+    (b38, _) = irb_open_block(irb_patch_br_else(b37, br3, 5));
+    (b39, st) = emit_c(b38, s_state, []);
+    (b40, c2624) = irb_const_i64(b39, 2624);
+    (b41, bi_a) = irb_emit(b40, IR[#add], TY[#i64], st, c2624, 0, IR_INT_CHECKED, 0);
+    (b42, bi_v) = emit_c(b41, s_ld64, [bi_a]);
+    (b43, c_bi) = irb_emit(b42, IR[#cmp], TY[#i64], bi_v, z0, CC[#ne], IR_INT_CHECKED, 0);
+    (b44, br4) = irb_emit_br_placeholder(b43, c_bi, 6);
+    // Block 6: BigInt active branch (__rt_load_u64_bi MUST stay!)
+    (b46, _) = irb_open_block(b44);
+    (b47, w_bi) = emit_c(b46, s_ld64_bi, [addr]);
+    (b48, d_bi) = emit_c(b47, s_bi_dup, [w_bi]);
+    (b49, _) = irb_emit(b48, IR[#ret], TY[#i64], d_bi, 0, 0, 0, 0);
+    b50 = irb_close_block(b49);
+    // Block 7: fast scalar load
+    (b51, _) = irb_open_block(irb_patch_br_else(b50, br4, 7));
+    (b52, w_s) = emit_c(b51, s_ld64, [addr]);
+    (b53, _) = irb_emit(b52, IR[#ret], TY[#i64], w_s, 0, 0, 0, 0);
+    b54 = irb_close_block(b53);
+    // Block 8: OOB return
+    (b55, _) = irb_open_block(b54);
+    (b56, _) = irb_emit(b55, IR[#ret], TY[#i64], oob, 0, 0, 0, 0);
+    irb_finish(irb_close_block(b56))
+}
+
+/// Test 1: Positive control on `s1_arr_get_checked` + cross-target (`lower_rt_ops = false`) parity.
+local test_arr_get_checked_positive() -> bool {
+    (ex, ids) = intern_list(
+        1,
+        ["__rt_load_u64", "__rt_load_u64_bi", "__rt_state_base", "bis_rc_dup_void", "bis_bi_dup_val"],
+    );
+    raw = build_s1_arr_get_checked_ir(
+        gi(ids, 0, 0),
+        gi(ids, 1, 0),
+        gi(ids, 2, 0),
+        gi(ids, 3, 0),
+        gi(ids, 4, 0),
+    );
+    red_ok = ir_validate(raw) is [int]
+        && cnt_call(raw, ex, 1, "__rt_load_u64") == 6
+        && cnt_op(raw, IR[#rt_load_u64]) == 0
+        && cnt_checked(raw) == 11;
+    fns = [mk_exp_sig("s1_arr_get_checked")];
+    (opt_ws, st) = optimize_workspace_full_verified(fns, [raw], ex);
+    opt = fn_at(opt_ws, 0, raw);
+    (v_ok, bi_rels, _) = verify_bi_relocs(opt);
+    green_ok = st.gate_mismatches == 0
+        && ir_validate(opt) is [int]
+        && cnt_call(opt, ex, 1, "__rt_load_u64") == 0
+        && cnt_op(opt, IR[#rt_load_u64]) >= 5
+        && cnt_call(opt, ex, 1, "__rt_load_u64_bi") == 1
+        && cnt_checked(opt) == 0
+        && v_ok
+        && bi_rels == 0;
+    // Cross-target gate (`lower_rt_ops = false`): 0 IR[#rt_*] ops, yet BigInt checks still stripped!
+    xt_opt = fn_at(optimize_workspace_full_for_target(fns, [raw], ex, false), 0, raw);
+    xt_ok = ir_validate(xt_opt) is [int]
+        && cnt_any_rt_op(xt_opt) == 0
+        && cnt_call(xt_opt, ex, 1, "__rt_load_u64") == 6
+        && cnt_checked(xt_opt) == 0;
+    red_ok && green_ok && xt_ok
+}
+
+/// Test 2: All supported Wave-0 `__rt_*` intrinsics (loads/stores u8..u64 with consumed store return,
+/// atomics, pause, rdtsc, and tail-call `__rt_load_u64`) lower cleanly and pass `mop_verify`.
+local test_all_wave0_rt_intrinsics() -> bool {
+    nms = [
+        "__rt_load_u8",
+        "__rt_load_u16",
+        "__rt_load_u32",
+        "__rt_load_u64",
+        "__rt_store_u8",
+        "__rt_store_u16",
+        "__rt_store_u32",
+        "__rt_store_u64",
+        "__rt_atomic_add_u64",
+        "__rt_atomic_fetch_add",
+        "__rt_pause",
+        "__rt_rdtsc",
+    ];
+    (ex, ids) = intern_list(2, nms);
+    (b0, ptr) = irb_param(irb_new(false), 0, 0);
+    (b1, val) = irb_param(b0, 1, 0);
+    (b2, l8) = emit_c(b1, gi(ids, 0, 0), [ptr]);
+    (b3, l16) = emit_c(b2, gi(ids, 1, 0), [ptr]);
+    (b4, l32) = emit_c(b3, gi(ids, 2, 0), [ptr]);
+    (b5, l64) = emit_c(b4, gi(ids, 3, 0), [ptr]);
+    (b6, s8) = emit_c(b5, gi(ids, 4, 0), [ptr, l8]);
+    (b7, s16) = emit_c(b6, gi(ids, 5, 0), [ptr, l16]);
+    (b8, s32) = emit_c(b7, gi(ids, 6, 0), [ptr, l32]);
+    (b9, s64) = emit_c(b8, gi(ids, 7, 0), [ptr, val]);
+    (b10, a1) = emit_c(b9, gi(ids, 8, 0), [ptr, l8]);
+    (b11, a2) = emit_c(b10, gi(ids, 9, 0), [ptr, l16]);
+    (b12, pz) = emit_c(b11, gi(ids, 10, 0), []);
+    (b13, ts) = emit_c(b12, gi(ids, 11, 0), []);
+    // Actively consume store/pause return values (`0`) exactly like `s1_abi_arr_str_math.zed`.
+    (b14, u0) = irb_emit(b13, IR[#add], TY[#i64], l8, s8, 0, 0, 0);
+    (b15, u1) = irb_emit(b14, IR[#add], TY[#i64], u0, s16, 0, 0, 0);
+    (b16, u2) = irb_emit(b15, IR[#add], TY[#i64], u1, s32, 0, 0, 0);
+    (b17, u3) = irb_emit(b16, IR[#add], TY[#i64], u2, s64, 0, 0, 0);
+    (b18, u4) = irb_emit(b17, IR[#add], TY[#i64], u3, a1, 0, 0, 0);
+    (b19, u5) = irb_emit(b18, IR[#add], TY[#i64], u4, a2, 0, 0, 0);
+    (b20, u6) = irb_emit(b19, IR[#add], TY[#i64], u5, pz, 0, 0, 0);
+    (b21, u7) = irb_emit(b20, IR[#add], TY[#i64], u6, ts, 0, 0, 0);
+    (b22, u8) = irb_emit(b21, IR[#add], TY[#i64], u7, l64, 0, 0, 0);
+    (b23, _) = irb_emit(b22, IR[#ret], TY[#i64], u8, 0, 0, 0, 0);
+    f_all = irb_finish(irb_close_block(b23));
+    (t0, tp) = irb_param(irb_new(false), 0, 0);
+    (t1, _) = emit_tc(t0, gi(ids, 3, 0), [tp]);
+    f_tc = irb_finish(irb_close_block(t1));
+    fns = [mk_exp_sig("rt_all_ops"), mk_exp_sig("rt_tail_ld64")];
+    (opt, st) = optimize_workspace_full_verified(fns, [f_all, f_tc], ex);
+    (o0, o1) = (fn_at(opt, 0, f_all), fn_at(opt, 1, f_tc));
+    rem = loop k {
+        initial .c = 0;
+        while k < nms.len;
+        nm = nms[k] else #outOfBounds -> "";
+        c' = c + cnt_call(o0, ex, 2, nm) + cnt_call(o1, ex, 2, nm);
+    }.c;
+    (v0, _, _) = verify_bi_relocs(o0);
+    (v1, _, _) = verify_bi_relocs(o1);
+    st.gate_mismatches == 0
+        && rem == 0
+        && cnt_op(o0, IR[#rt_load_u8]) == 1
+        && cnt_op(o0, IR[#rt_load_u16]) == 1
+        && cnt_op(o0, IR[#rt_load_u32]) == 1
+        && cnt_op(o0, IR[#rt_load_u64]) == 1
+        && cnt_op(o0, IR[#rt_store_u8]) == 1
+        && cnt_op(o0, IR[#rt_store_u16]) == 1
+        && cnt_op(o0, IR[#rt_store_u32]) == 1
+        && cnt_op(o0, IR[#rt_store_u64]) == 1
+        && cnt_op(o0, IR[#rt_atomic_fetch_add]) == 2
+        && cnt_op(o0, IR[#rt_pause]) == 1
+        && cnt_op(o0, IR[#rt_rdtsc]) == 1
+        && cnt_op(o1, IR[#rt_load_u64]) == 1
+        && v0
+        && v1
+}
+
+/// Test 3 & 4: Negative controls (`__rt_load_u64_bi` retained & may_be_bigint; stored `val` retained &
+/// may_be_bigint; ordinary user `int` arithmetic in same workspace retains `IR_INT_CHECKED` and
+/// `g_s1_bigint_active`).
+local test_negative_controls_soundness() -> bool {
+    (ex, ids) = intern_list(3, ["__rt_load_u64", "__rt_load_u64_bi", "__rt_store_u64"]);
+    // Fn 0: __rt_load_u64_bi(addr) + 1 -> MUST NOT rewrite load_u64_bi and MUST keep checked add!
+    (a0, p0) = irb_param(irb_new(false), 0, 0);
+    (a1, x_bi) = emit_c(a0, gi(ids, 1, 0), [p0]);
+    (a2, one0) = irb_const_i64(a1, 1);
+    (a3, s_bi) = irb_emit(a2, IR[#add], TY[#i64], x_bi, one0, 0, IR_INT_CHECKED, 0);
+    (a4, _) = irb_emit(a3, IR[#ret], TY[#i64], s_bi, 0, 0, 0, 0);
+    f_bi = irb_finish(irb_close_block(a4));
+    // Fn 1: ordinary user int arithmetic WITHOUT __rt_* ops in same workspace!
+    (u0, ua) = irb_param(irb_new(false), 0, 0);
+    (u1, ub) = irb_param(u0, 1, 0);
+    (u2, us) = irb_emit(u1, IR[#add], TY[#i64], ua, ub, 0, IR_INT_CHECKED, 0);
+    (u3, _) = irb_emit(u2, IR[#ret], TY[#i64], us, 0, 0, 0, 0);
+    f_usr = irb_finish(irb_close_block(u3));
+    // Fn 2: store_u64(ptr + shl(idx, 3), val) + (val + 1): ptr/idx/shl/add stripped, val+1 KEPT!
+    (s0, sp) = irb_param(irb_new(false), 0, 0);
+    (s1, si) = irb_param(s0, 1, 0);
+    (s2, sv) = irb_param(s1, 2, 0);
+    (s3, c3) = irb_const_i64(s2, 3);
+    (s4, one2) = irb_const_i64(s3, 1);
+    (s5, off) = irb_emit(s4, IR[#shl], TY[#i64], si, c3, 0, IR_INT_CHECKED, 0);
+    (s6, dst) = irb_emit(s5, IR[#add], TY[#i64], sp, off, 0, IR_INT_CHECKED, 0);
+    (s7, _) = emit_c(s6, gi(ids, 2, 0), [dst, sv]);
+    (s8, vp1) = irb_emit(s7, IR[#add], TY[#i64], sv, one2, 0, IR_INT_CHECKED, 0);
+    (s9, _) = irb_emit(s8, IR[#ret], TY[#i64], vp1, 0, 0, 0, 0);
+    f_st = irb_finish(irb_close_block(s9));
+    fns = [mk_exp_sig("neg_load_bi"), mk_exp_sig("neg_user_add"), mk_exp_sig("neg_store_val")];
+    opt = optimize_workspace_full(fns, [f_bi, f_usr, f_st], ex);
+    (ob, ou, os) = (fn_at(opt, 0, f_bi), fn_at(opt, 1, f_usr), fn_at(opt, 2, f_st));
+    (vb, bi_b, _) = verify_bi_relocs(ob);
+    (vu, bi_u, _) = verify_bi_relocs(ou);
+    (vs, bi_s, _) = verify_bi_relocs(os);
+    // Fn 0: __rt_load_u64_bi preserved, 0 rt_load_u64, checked add kept, g_s1_bigint_active kept.
+    ok0 = cnt_call(ob, ex, 3, "__rt_load_u64_bi") == 1
+        && cnt_op(ob, IR[#rt_load_u64]) == 0
+        && cnt_checked(ob) == 1
+        && vb
+        && bi_b >= 1;
+    // Fn 1: user_add keeps IR_INT_CHECKED and g_s1_bigint_active reloc.
+    ok1 = cnt_checked(ou) == 1 && vu && bi_u >= 1;
+    // Fn 2: store_u64 lowered, shl+add stripped, ONLY val+1 keeps IR_INT_CHECKED (count == 1).
+    ok2 = cnt_call(os, ex, 3, "__rt_store_u64") == 0
+        && cnt_op(os, IR[#rt_store_u64]) == 1
+        && cnt_checked(os) == 1
+        && vs
+        && bi_s >= 1;
+    ok0 && ok1 && ok2
+}
+
+/// Test 5: `s1_rc_dup`-shaped `__rt_zedbi_is_tag(p)` guard strips `p - 16` ONLY on the non-tag branch while
+/// preserving `may_be_bigint` in the tag branch.
+local test_zedbi_is_tag_guard_rc_dup() -> bool {
+    (ex, ids) = intern_list(1, ["__rt_load_u64", "__rt_zedbi_is_tag"]);
+    (b0, p) = irb_param(irb_new(false), 0, 0);
+    (b1, z0) = irb_const_i64(b0, 0);
+    (b2, tg) = emit_c(b1, gi(ids, 1, 0), [p]);
+    (b3, c_tg) = irb_emit(b2, IR[#cmp], TY[#i64], tg, z0, CC[#ne], IR_INT_CHECKED, 0);
+    (b4, br0) = irb_emit_br_placeholder(b3, c_tg, 1);
+    // Block 1 (tag branch): p + 1 MUST retain IR_INT_CHECKED (p could be BigInt!).
+    (b6, _) = irb_open_block(b4);
+    (b7, one) = irb_const_i64(b6, 1);
+    (b8, tp1) = irb_emit(b7, IR[#add], TY[#i64], p, one, 0, IR_INT_CHECKED, 0);
+    (b9, j1) = irb_emit_jmp_placeholder(b8);
+    // Block 2 (non-tag branch): rc = __rt_load_u64(p - 16) -> p - 16 MUST be stripped!
+    (b11, _) = irb_open_block(irb_patch_br_else(b9, br0, 2));
+    (b12, c16) = irb_const_i64(b11, 16);
+    (b13, pm16) = irb_emit(b12, IR[#sub], TY[#i64], p, c16, 0, IR_INT_CHECKED, 0);
+    (b14, rc) = emit_c(b13, gi(ids, 0, 0), [pm16]);
+    (b15, j2) = irb_emit_jmp_placeholder(b14);
+    // Block 3: merge
+    (b17, _) = irb_open_block(b15);
+    (b18, res) = irb_block_param(b17);
+    (b19, _) = irb_emit(b18, IR[#ret], TY[#i64], res, 0, 0, 0, 0);
+    b20 = irb_patch_jmp_phi(irb_patch_jmp_phi(irb_close_block(b19), j1, 3, [res], [tp1]), j2, 3, [res], [rc]);
+    raw = irb_finish(b20);
+    opt = fn_at(optimize_workspace_full([mk_exp_sig("s1_rc_dup_like")], [raw], ex), 0, raw);
+    (v_ok, _, _) = verify_bi_relocs(opt);
+    // Only tag-branch `p + 1` keeps IR_INT_CHECKED (`sub(p, 16)` and `cmp(tg, 0)` both stripped!).
+    ir_validate(opt) is [int]
+        && cnt_call(opt, ex, 1, "__rt_load_u64") == 0
+        && cnt_op(opt, IR[#rt_load_u64]) == 1
+        && cnt_checked(opt) == 1
+        && v_ok
+}
+
+/// Test 6: Live native 128-bit BigInt arithmetic + array storage/retrieval with zero leaks.
+local test_live_128bit_bigint() -> bool {
+    imax = 9223372036854775807;
+    a = imax + 1;
+    b = 1000000000000000000 * 1000000000000000000;
+    c = b + 12345;
+    xs: [int] = [a, b, c, -c];
+    v0 = xs[0] else #outOfBounds -> 0;
+    v2 = xs[2] else #outOfBounds -> 0;
+    v3 = xs[3] else #outOfBounds -> 0;
+    v0 == 9223372036854775808 && v2 + v3 == 0 && c - b == 12345
+}
+
+main() -> int {
+    t1 = test_arr_get_checked_positive();
+    t2 = test_all_wave0_rt_intrinsics();
+    t34 = test_negative_controls_soundness();
+    t5 = test_zedbi_is_tag_guard_rc_dup();
+    t6 = test_live_128bit_bigint();
+    if t1 && t2 && t34 && t5 && t6 { 0 } else {
+        (if !t1 then 1 else 0)
+            + (if !t2 then 2 else 0)
+            + (if !t34 then 4 else 0)
+            + (if !t5 then 8 else 0)
+            + (if !t6 then 16 else 0)
+    }
+}
