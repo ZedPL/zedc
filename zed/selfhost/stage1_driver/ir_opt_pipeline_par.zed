@@ -1,0 +1,165 @@
+//! Multi-core LPT-sharded per-function IR optimization dispatcher (`PortCaps = []`) for
+//! `zed/selfhost/stage1_driver/ir_opt_pipeline.zed`.
+//!
+//! Dispatches per-function optimization passes across `1..64` real Linux OS threads via `s1_par_for_range_rc`
+//! when `jobs > 1 && st.irs.len >= 32`, falling back to the exact sequential fast path for small compiles
+//! (`jobs <= 1` or `< 32` functions). Each worker produces a disjoint `OptShardDelta` with zero shared
+//! mutable state; the main thread merges deltas deterministically and commits via `leaf_apply_deltas`,
+//! guaranteeing 100% bit-for-bit identical `IrFunc`s and `GateStats` across any `ZED_JOBS = 1..64`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import ir.{IrFunc};
+import stage1_driver.ir_opt_leaf_fastskip as lf;
+import stage1_driver.ir_opt_summary.{GateState, IrFuncSummary};
+import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.s1_incr_cache_io as cio;
+import stage1_driver.s1_par_codegen.{par_resolve_jobs};
+import stage1_driver.s1_par_codegen_worker.{LptShardPlan, lpt_plan_ir_funcs};
+
+/// Minimum function count before spawning OS threads for per-function IR optimization passes.
+local OPT_PAR_MIN_FNS = 32;
+
+/// Per-function pass callback type matching `ir_opt_pipeline.run_one_fn`.
+type OptOneFn = (int, IrFunc, int, ExtPool, int) -> IrFunc;
+
+/// Disjoint per-worker delta output for one LPT shard of a per-function IR optimization pass.
+local struct OptShardDelta { ci: [int], cf: [IrFunc], cs: [IrFuncSummary], c_rs: int, c_lm: int, c_uc: int }
+
+@foreign("c", "s1_par_default_workers")
+local opt_default_workers_rt: () -> int | #lost;
+
+@foreign("c", "s1_par_for_range_rc")
+local opt_par_shards_rt: (
+    lo: int,
+    hi: int,
+    f: int -> OptShardDelta,
+    workers: int,
+    out_rc: int,
+) -> [OptShardDelta];
+
+/// Resolves worker count for parallel IR optimization from `ZED_JOBS` (defaulting to online CPU cores).
+opt_resolve_jobs() -> int = par_resolve_jobs(
+    cio.cache_getenv("ZED_JOBS"),
+    opt_default_workers_rt() else #lost -> @sentinel 1,
+);
+
+/// Sequential fast path for a single per-function optimization pass [pid].
+local run_fn_step_seq(
+    st: GateState,
+    pid: int,
+    ra: int,
+    ry: int,
+    exts: ExtPool,
+    step_one: OptOneFn,
+) -> GateState {
+    r = loop i {
+        initial .ci: [int] = [];
+        initial .cf: [IrFunc] = [];
+        initial .cs: [IrFuncSummary] = [];
+        initial .c_rs = 0;
+        initial .c_lm = 0;
+        initial .c_uc = 0;
+        while i < st.irs.len && i < st.sums.len;
+        (f0, s0) = (st.irs[i], st.sums[i]);
+        gc = if st.use_gates then lf.leaf_gate_code(pid, s0, f0, ra, ry) else 1;
+        if gc != 1 && !st.verify_gates {
+            (c_rs', c_lm', c_uc') = (c_rs + lf.CNT_HI, c_lm + (if gc == 2 then 1 else 0), c_uc + 1);
+        } else {
+            cand = step_one(pid, f0, i, exts, st.fn_cnt);
+            (chg, s1, drs, dlm, duc) = lf.leaf_eval_commit(f0, s0, cand, gc, st.fn_cnt, st.ext_flags);
+            (c_rs', c_lm', c_uc') = (c_rs + drs, c_lm + dlm, c_uc + duc);
+            if chg {
+                (ci', cf', cs') = (ci.push(i), cf.push(cand), cs.push(s1));
+            };
+        };
+    };
+    lf.leaf_apply_deltas(st, r.ci, r.cf, r.cs, r.c_rs, r.c_lm, r.c_uc)
+}
+
+/// Executes one disjoint LPT shard [w] of per-function pass [pid] with zero shared mutable state.
+local run_opt_shard(
+    st: GateState,
+    pid: int,
+    ra: int,
+    ry: int,
+    plan: LptShardPlan,
+    w: int,
+    exts: ExtPool,
+    step_one: OptOneFn,
+) -> OptShardDelta {
+    lo = gi(plan.shard_offs, w, 0);
+    hi = gi(plan.shard_offs, w + 1, lo);
+    r = loop k {
+        initial .ci: [int] = [];
+        initial .cf: [IrFunc] = [];
+        initial .cs: [IrFuncSummary] = [];
+        initial .c_rs = 0;
+        initial .c_lm = 0;
+        initial .c_uc = 0;
+        while k < hi - lo;
+        i = gi(plan.shard_indices, lo + k, -1);
+        if i >= 0 && i < st.irs.len && i < st.sums.len {
+            (f0, s0) = (st.irs[i], st.sums[i]);
+            gc = if st.use_gates then lf.leaf_gate_code(pid, s0, f0, ra, ry) else 1;
+            if gc != 1 && !st.verify_gates {
+                (c_rs', c_lm', c_uc') = (c_rs + lf.CNT_HI, c_lm + (if gc == 2 then 1 else 0), c_uc + 1);
+            } else {
+                cand = step_one(pid, f0, i, exts, st.fn_cnt);
+                (chg, s1, drs, dlm, duc) = lf.leaf_eval_commit(f0, s0, cand, gc, st.fn_cnt, st.ext_flags);
+                (c_rs', c_lm', c_uc') = (c_rs + drs, c_lm + dlm, c_uc + duc);
+                if chg {
+                    (ci', cf', cs') = (ci.push(i), cf.push(cand), cs.push(s1));
+                };
+            };
+        };
+    };
+    OptShardDelta(ci: r.ci, cf: r.cf, cs: r.cs, c_rs: r.c_rs, c_lm: r.c_lm, c_uc: r.c_uc)
+}
+
+/// Deterministically merges disjoint [shards] deltas and applies them onto [st].
+local merge_opt_shards(st: GateState, shards: [OptShardDelta]) -> GateState {
+    m = loop w {
+        initial .ci: [int] = [];
+        initial .cf: [IrFunc] = [];
+        initial .cs: [IrFuncSummary] = [];
+        initial .c_rs = 0;
+        initial .c_lm = 0;
+        initial .c_uc = 0;
+        while w < shards.len;
+        sh = shards[w];
+        (c_rs', c_lm', c_uc') = (c_rs + sh.c_rs, c_lm + sh.c_lm, c_uc + sh.c_uc);
+        app = loop k {
+            initial .ai = ci;
+            initial .af = cf;
+            initial .asum = cs;
+            while k < sh.ci.len && k < sh.cf.len && k < sh.cs.len;
+            (ai', af', asum') = (ai.push(sh.ci[k]), af.push(sh.cf[k]), asum.push(sh.cs[k]));
+        };
+        (ci', cf', cs') = (app.ai, app.af, app.asum);
+    };
+    lf.leaf_apply_deltas(st, m.ci, m.cf, m.cs, m.c_rs, m.c_lm, m.c_uc)
+}
+
+/// Executes per-function optimization pass [pid] across up to [jobs] OS threads via LPT sharding, producing
+/// bit-for-bit identical `GateState` (`irs`, `sums`, `stats`) for any `jobs` in `1..64`.
+run_fn_step_parallel(st: GateState, pid: int, exts: ExtPool, jobs: int, step_one: OptOneFn) -> GateState {
+    r_hi = if pid == 37 then 262160 else if pid == 38 then 98336 else if pid == 41 then 516 else 36;
+    (ra, ry) = if pid > 36 then (r_hi, 0) else lf.leaf_pass_gate_req(pid);
+    if jobs <= 1 || st.irs.len < OPT_PAR_MIN_FNS || st.sums.len < st.irs.len {
+        run_fn_step_seq(st, pid, ra, ry, exts, step_one)
+    } else {
+        plan = lpt_plan_ir_funcs(st.irs, jobs);
+        if plan.jobs <= 1 { run_fn_step_seq(st, pid, ra, ry, exts, step_one) } else {
+            shards = opt_par_shards_rt(
+                0,
+                plan.jobs,
+                (w: int) -> run_opt_shard(st, pid, ra, ry, plan, w, exts, step_one),
+                plan.jobs,
+                1,
+            );
+            merge_opt_shards(st, shards)
+        }
+    }
+}

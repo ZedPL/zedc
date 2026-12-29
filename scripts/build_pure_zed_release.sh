@@ -3070,7 +3070,7 @@ async function runPool(tasks, concurrency) {
     const abiDir = path.join(repoRoot, "zed/prelude/rt_exports_s1_abi");
     const vgStage = path.join(workDir, "vg_slab_stage");
     fs.mkdirSync(vgStage, { recursive: true });
-    for (const fname of ["zed.manifest", "s1_abi_slab_rc.zed", "s1_abi_slab_aux.zed", "s1_abi_slab_pool.zed"]) {
+    for (const fname of ["zed.manifest", "s1_abi_slab_rc.zed", "s1_abi_slab_aux.zed", "s1_abi_slab_pool.zed", "s1_abi_graph_pin.zed"]) {
       fs.copyFileSync(path.join(abiDir, fname), path.join(vgStage, fname));
     }
     fs.copyFileSync(path.join(abiDir, "s1_vg_slab_enabled.zed"), path.join(vgStage, "s1_abi_slab_hooks.zed"));
@@ -3339,10 +3339,11 @@ emit_boot_obj() {
       ;;
   esac
 
+  local boot_jobs="${ZED_JOBS:-${jobs:-8}}"
   if [ "$hermetic" = "1" ]; then
-    env -i PATH=/nonexistent ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$compiler_bin" "${emit_args[@]}"
+    env -i PATH=/nonexistent ZED_JOBS="$boot_jobs" ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$compiler_bin" "${emit_args[@]}"
   else
-    ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$compiler_bin" "${emit_args[@]}"
+    ZED_JOBS="$boot_jobs" ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$compiler_bin" "${emit_args[@]}"
   fi
 }
 
@@ -7351,7 +7352,7 @@ NODE
     _bf_log "[Stage 2/6] Emitting zed/selfhost/stage1_driver/main.zed -> s2.o via stage0..."
     (
       cd "$REPO_ROOT"
-      boot_run_with_timeout "$selfhost_timeout" env -u ZED_S1_VERIFY_LIVE_ZERO "$stage0" emit-obj "zed/selfhost/stage1_driver/main.zed" "$s2_o"
+      boot_run_with_timeout "$selfhost_timeout" env -u ZED_S1_VERIFY_LIVE_ZERO ZED_JOBS="${jobs:-8}" "$stage0" emit-obj "zed/selfhost/stage1_driver/main.zed" "$s2_o"
     )
   fi
   boot_audit_readelf_rc_relocs "$s2_o" "${work_dir}/s2_o_relocs.json"
@@ -7393,6 +7394,7 @@ NODE
   (
     cd "$REPO_ROOT"
     boot_run_with_timeout "$selfhost_timeout" env -i PATH=/nonexistent \
+      ZED_JOBS="${jobs:-8}" \
       ${boot_libzed_dir:+ZED_LIBZED_DIR="$boot_libzed_dir"} \
       ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 \
       "$s2_exe" emit-obj "zed/selfhost/stage1_driver/main.zed" "$s3_o"
@@ -7409,6 +7411,7 @@ NODE
   (
     cd "$REPO_ROOT"
     boot_run_with_timeout "$selfhost_timeout" env -i PATH=/nonexistent \
+      ZED_JOBS="${jobs:-8}" \
       ${boot_libzed_dir:+ZED_LIBZED_DIR="$boot_libzed_dir"} \
       ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 \
       "$s3_exe" emit-obj "zed/selfhost/stage1_driver/main.zed" "$s4_o"
@@ -7440,6 +7443,7 @@ NODE
     (
       cd "$REPO_ROOT"
       boot_run_with_timeout "$selfhost_timeout" env \
+        ZED_JOBS="${jobs:-8}" \
         ${boot_libzed_dir:+ZED_LIBZED_DIR="$boot_libzed_dir"} \
         ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 \
         "$s3_exe" emit-obj "$bsrc" "$bobj"

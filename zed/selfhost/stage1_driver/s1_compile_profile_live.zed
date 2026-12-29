@@ -10,12 +10,15 @@
 
 PortCaps = [];
 
-import bytes_util.{fill_ints, gi, si};
+import bytes_util.{gi};
 import ir.{IrFunc};
 import lower.{UnitImage};
 import stage1_driver.check_infer_v4_ext.{v4_optimize_workspace};
 import stage1_driver.compiler_static_gate.{run_workspace_static_checks};
-import stage1_driver.ir_opt_pipeline.{optimize_workspace_full_for_target};
+import stage1_driver.ir_opt_pipeline.{
+    optimize_workspace_full_for_target,
+    optimize_workspace_full_for_target_jobs,
+};
 import stage1_driver.ir_opt_lowzir_canon.{optimize_lowzir_canon_workspace};
 import stage1_driver.ir_opt_wave_l3_peep.{optimize_wave_l3_peep_workspace};
 import stage1_driver.lower_frames.{ExtPool};
@@ -26,9 +29,8 @@ import stage1_driver.s1_compile_profile.{CompileProfile, FnHotspot};
 import stage1_driver.s1_incr_cache as ic;
 import stage1_driver.s1_incr_cache.{CachedUnitsOut, IncrCacheStats};
 import stage1_driver.s1_incr_cache_io as cio;
-import stage1_driver.s1_par_codegen.{CompileFnOut, par_plan_ir_funcs};
-import stage1_driver.s1_par_codegen_worker.{LptShardPlan};
-import stage1_driver.types.{CompileErr, FnSig, err_backend};
+import stage1_driver.s1_par_codegen.{compile_missed_units_timed_parallel};
+import stage1_driver.types.{CompileErr, FnSig};
 
 /// Monotonic nanosecond clock provided by `rt_shim.c` (`CLOCK_MONOTONIC` / QPC / WASI).
 @foreign("c", "s1_clock_now")
@@ -63,14 +65,6 @@ struct X64ProfileCapture {
 
 /// Front-end phase timestamps and item counts captured before x64 optimization and codegen.
 local struct FrontTimings { t0: int, parse_ns: int, parse_n: int, check_ns: int, check_n: int, lower_ns: int }
-
-/// Mutable shard execution state for timed LPT miss compilation.
-local struct TimedShardState {
-    done: Map(int, UnitImage),
-    fn_ns: [int],
-    e_idx: int,
-    e_val: CompileErr | #none,
-}
 
 /// Reads the live `ZED_PROFILE_COMPILE` environment variable (`""` when unset).
 profile_live_env() -> Utf8String = cio.cache_getenv("ZED_PROFILE_COMPILE");
@@ -140,6 +134,20 @@ opt_workspace_o3_for_target(
     exts.names,
 )[0];
 
+/// Runs full stage1 IR optimization with explicit parallel worker count [jobs].
+local opt_workspace_o3_jobs(
+    fns: [FnSig],
+    irs: [IrFunc],
+    exts: ExtPool,
+    jobs: int,
+) -> [IrFunc] = optimize_wave_l3_peep_workspace(
+    optimize_lowzir_canon_workspace(
+        v4_optimize_workspace(fns, optimize_workspace_full_for_target_jobs(fns, irs, exts, true, jobs), exts),
+        exts.names,
+    )[0],
+    exts.names,
+)[0];
+
 /// Runs full stage1 IR optimization (`optimize_workspace_full`, `v4_optimize_workspace`, Low-ZIR
 /// canonicalization, and Wave L3/L4 safe Low-ZIR peephole & code-size/perf passes).
 opt_workspace_o3(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> [IrFunc] = opt_workspace_o3_for_target(
@@ -148,108 +156,6 @@ opt_workspace_o3(fns: [FnSig], irs: [IrFunc], exts: ExtPool) -> [IrFunc] = opt_w
     exts,
     true,
 );
-
-/// Executes one LPT shard `[lo..hi)` of missed functions while timing each function with `s1_clock_now`.
-local run_timed_miss_shard(
-    irs: [IrFunc],
-    m_orig: [int],
-    plan: LptShardPlan,
-    lo: int,
-    hi: int,
-    st0: TimedShardState,
-    compile_fn: (IrFunc, int) -> CompileFnOut,
-) -> TimedShardState {
-    st = loop k {
-        initial .done = st0.done;
-        initial .fn_ns = st0.fn_ns;
-        initial .e_idx = st0.e_idx;
-        initial .e_val = st0.e_val;
-        while k < hi - lo;
-        oidx = gi(m_orig, gi(plan.shard_indices, lo + k, -1), -1);
-        match irs[oidx] {
-            #outOfBounds -> if e_idx < 0 || oidx < e_idx {
-                (e_idx', e_val') = (oidx, err_backend("profiled shard function index out of bounds"));
-            },
-            irf -> {
-                t0 = profile_clock_now_ns();
-                res = compile_fn(irf, oidx);
-                t1 = profile_clock_now_ns();
-                match res {
-                    #err(e) -> if e_idx < 0 || oidx < e_idx {
-                        (e_idx', e_val') = (oidx, #err(e));
-                    },
-                    unit -> {
-                        done*.set(oidx, unit);
-                        fn_ns' = si(fn_ns, oidx, profile_elapsed_ns(t0, t1));
-                    },
-                };
-            },
-        };
-    };
-    TimedShardState(done: st.done, fn_ns: st.fn_ns, e_idx: st.e_idx, e_val: st.e_val)
-}
-
-/// Reassembles hits from [cached] and freshly compiled misses from [done] in exact `0..<cached.len` order.
-local reassemble_timed_units(cached: [UnitImage | #miss], done: Map(int, UnitImage)) -> [UnitImage]
-    | CompileErr {
-    st = loop i {
-        initial .out: [UnitImage] = [];
-        initial .err: CompileErr | #none = #none;
-        while i < cached.len && err is #none;
-        (out', err') = match cached[i] {
-            #miss -> match done.get(i) {
-                #notFound -> (out, err_backend("missing compiled function unit in profiled reassembly")),
-                u -> (out.push(u), err),
-            },
-            u -> (out.push(u), err),
-        };
-    };
-    match st.err { #none -> st.out, e -> e }
-}
-
-/// Compiles only `#miss` slots in [cached] across LPT shards while recording exact per-function `codegen_ns`.
-local compile_missed_units_timed(
-    irs: [IrFunc],
-    cached: [UnitImage | #miss],
-    jobs: int,
-    compile_fn: (IrFunc, int) -> CompileFnOut,
-) -> ([UnitImage], [int], int) | CompileErr {
-    misses = loop i {
-        initial .m_irs: [IrFunc] = [];
-        initial .m_orig: [int] = [];
-        while i < cached.len && i < irs.len;
-        if cached[i] is #miss {
-            (m_irs', m_orig') = (m_irs.push(irs[i]), m_orig.push(i));
-        };
-    };
-    if misses.m_irs.len == 0 {
-        match reassemble_timed_units(cached, Map()) {
-            #err(e) -> #err(e),
-            us -> (us, fill_ints(irs.len, 0), 0),
-        }
-    } else {
-        plan = par_plan_ir_funcs(misses.m_irs, jobs);
-        fin = loop w {
-            initial .cur = TimedShardState(
-                done: Map(),
-                fn_ns: fill_ints(irs.len, 0),
-                e_idx: -1,
-                e_val: #none,
-            );
-            while w < plan.jobs;
-            lo = gi(plan.shard_offs, w, 0);
-            hi = gi(plan.shard_offs, w + 1, lo);
-            cur' = run_timed_miss_shard(irs, misses.m_orig, plan, lo, hi, cur, compile_fn);
-        }.cur;
-        match fin.e_val {
-            #err(e) -> #err(e),
-            #none -> match reassemble_timed_units(cached, fin.done) {
-                #err(e) -> #err(e),
-                us -> (us, fin.fn_ns, misses.m_orig.len),
-            },
-        }
-    }
-}
 
 /// Compiles optimized functions [opt] with `.zfc` caching, LPT sharding, and per-function timing telemetry.
 local compile_opt_units_profiled(
@@ -270,7 +176,7 @@ local compile_opt_units_profiled(
         scan -> {
             keys = scan.keys;
             t_cg0 = profile_clock_now_ns();
-            cg_res = compile_missed_units_timed(
+            cg_res = compile_missed_units_timed_parallel(
                 opt,
                 scan.cached,
                 jobs,
@@ -283,6 +189,7 @@ local compile_opt_units_profiled(
                     keys,
                     use_cache,
                 ),
+                () -> profile_clock_now_ns(),
             );
             cg_ns = profile_elapsed_ns(t_cg0, profile_clock_now_ns());
             match cg_res {
@@ -319,7 +226,7 @@ local compile_x64_units_profiled(fns: [FnSig], irs: [IrFunc], exts: ExtPool, no_
     match ws_hit {
         #miss -> {
             t_opt0 = profile_clock_now_ns();
-            opt = opt_workspace_o3(fns, irs, exts);
+            opt = opt_workspace_o3_jobs(fns, irs, exts, jobs);
             opt_ns = profile_elapsed_ns(t_opt0, profile_clock_now_ns());
             compile_opt_units_profiled(fns, opt, exts, root, ws_key, use_cache, jobs, opt_ns)
         },
@@ -368,7 +275,7 @@ profile_emit_live_stderr(p: CompileProfile, env_val: Utf8String) -> Utf8String {
     if rendered != "" {
         out = if cp.profile_env_is_json(env_val) then rendered ++ "\n" else rendered;
         _ = profile_write_stderr(out);
-    };
+    }
     rendered
 }
 

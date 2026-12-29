@@ -1,9 +1,10 @@
 //! Deterministic multi-core LPT-sharded per-function codegen pool (`PortCaps = []`) for `stage1_driver`.
 //!
 //! Shards `[IrFunc]` across `1..64` deterministic LPT (Longest-Processing-Time-first) work buckets by
-//! instruction count so large functions never tail-stall, falls back to direct sequential execution when
-//! `jobs <= 1` or `irs.len < 4`, and reassembles compiled `[UnitImage]` results in EXACT input index order so
-//! emitted ELF64 `.o` bytes are 100% bit-for-bit identical for any `jobs` in `1..64`.
+//! instruction count so large functions never tail-stall, executes shards across real OS threads via
+//! `s1_par_for_range_rc`, falls back to direct sequential execution when `jobs <= 1` or `irs.len < 4`, and
+//! reassembles compiled `[UnitImage]` results in EXACT input index order so emitted ELF64 `.o` bytes are 100%
+//! bit-for-bit identical for any `jobs` in `1..64`.
 //!
 //! Also provides:
 //! - `par_map_ordered_lpt`: deterministic chunked LPT parallel map preserving exact input order.
@@ -34,8 +35,44 @@ import stage1_driver.verify_unit.{compile_one_verified_unit};
 /// Result of compiling one `IrFunc` via a deterministic per-function codegen callback.
 type CompileFnOut = UnitImage | CompileErr;
 
-/// Deterministic chunked parallel map over `0..<weights.len` using LPT sharding, returning results in exact
-/// input index order regardless of [jobs].
+/// Disjoint per-worker shard output for multi-core per-function codegen.
+local struct ShardOut { indices: [int], units: [UnitImage], err_idx: int, err: CompileErr | #none }
+
+@foreign("c", "s1_par_for_range_rc")
+local par_for_range_ints_rt: (lo: int, hi: int, f: int -> [int], workers: int, out_rc: int) -> [[int]];
+
+@foreign("c", "s1_par_for_range_rc")
+local par_for_range_shards_rt: (lo: int, hi: int, f: int -> ShardOut, w: int, rc: int) -> [ShardOut];
+
+/// Executes one disjoint LPT shard [w] for `par_map_ordered_lpt` into a local result array.
+local run_map_shard(plan: LptShardPlan, w: int, worker_fn: int -> int) -> [int] {
+    lo = gi(plan.shard_offs, w, 0);
+    hi = gi(plan.shard_offs, w + 1, lo);
+    loop k {
+        initial .vals: [int] = [];
+        while k < hi - lo;
+        idx = gi(plan.shard_indices, lo + k, 0);
+        vals' = vals.push(worker_fn(idx));
+    }.vals
+}
+
+/// Merges disjoint per-worker map [shards] into exact `0..<n` input index order.
+local merge_map_shards(shards: [[int]], plan: LptShardPlan, n: int) -> [int] = loop w {
+    initial .out = fill_ints(n, 0);
+    while w < plan.jobs && w < shards.len;
+    lo = gi(plan.shard_offs, w, 0);
+    hi = gi(plan.shard_offs, w + 1, lo);
+    vals = shards[w];
+    out' = loop k {
+        initial .acc = out;
+        while k < hi - lo && k < vals.len;
+        idx = gi(plan.shard_indices, lo + k, 0);
+        acc' = si(acc, idx, gi(vals, k, 0));
+    }.acc;
+}.out;
+
+/// Deterministic chunked parallel map over `0..<weights.len` using LPT sharding across OS threads, returning
+/// results in exact input index order regardless of [jobs].
 par_map_ordered_lpt(weights: [int], jobs: int, worker_fn: int -> int) -> [int] {
     n = weights.len;
     if n == 0 { [] } else {
@@ -47,18 +84,14 @@ par_map_ordered_lpt(weights: [int], jobs: int, worker_fn: int -> int) -> [int] {
                 out' = out.push(worker_fn(i));
             }.out
         } else {
-            loop w {
-                initial .out = fill_ints(n, 0);
-                while w < plan.jobs;
-                lo = gi(plan.shard_offs, w, 0);
-                hi = gi(plan.shard_offs, w + 1, lo);
-                out' = loop k {
-                    initial .acc = out;
-                    while k < hi - lo;
-                    idx = gi(plan.shard_indices, lo + k, 0);
-                    acc' = si(acc, idx, worker_fn(idx));
-                }.acc;
-            }.out
+            shards = par_for_range_ints_rt(
+                0,
+                plan.jobs,
+                (w: int) -> run_map_shard(plan, w, worker_fn),
+                plan.jobs,
+                1,
+            );
+            merge_map_shards(shards, plan, n)
         }
     }
 }
@@ -82,21 +115,20 @@ local compile_ir_funcs_seq(irs: [IrFunc], compile_fn: (IrFunc, int) -> CompileFn
     match st.err { #none -> st.out, e -> e }
 }
 
-/// Executes one deterministic LPT shard `[lo..hi)` into [done0], tracking the smallest failing index.
+/// Executes one disjoint deterministic LPT shard [w] into a local `ShardOut`, tracking smallest `err_idx`.
 local run_codegen_shard(
     irs: [IrFunc],
     plan: LptShardPlan,
-    lo: int,
-    hi: int,
-    done0: Map(int, UnitImage),
-    err_idx0: int,
-    err0: CompileErr | #none,
+    w: int,
     compile_fn: (IrFunc, int) -> CompileFnOut,
-) -> (Map(int, UnitImage), int, CompileErr | #none) {
+) -> ShardOut {
+    lo = gi(plan.shard_offs, w, 0);
+    hi = gi(plan.shard_offs, w + 1, lo);
     st = loop k {
-        initial .done = done0;
-        initial .e_idx = err_idx0;
-        initial .e_val = err0;
+        initial .indices: [int] = [];
+        initial .units: [UnitImage] = [];
+        initial .e_idx = -1;
+        initial .e_val: CompileErr | #none = #none;
         while k < hi - lo;
         idx = gi(plan.shard_indices, lo + k, -1);
         match irs[idx] {
@@ -110,12 +142,13 @@ local run_codegen_shard(
                     e_val' = #err(e);
                 },
                 unit -> {
-                    done*.set(idx, unit);
+                    indices' = indices.push(idx);
+                    units' = units.push(unit);
                 },
             },
         };
     };
-    (st.done, st.e_idx, st.e_val)
+    ShardOut(indices: st.indices, units: st.units, err_idx: st.e_idx, err: st.e_val)
 }
 
 /// Reassembles compiled `UnitImage` map [done] into exact input index order `0..<n`.
@@ -136,25 +169,43 @@ local collect_ordered_units(done: Map(int, UnitImage), n: int) -> [UnitImage] | 
     match st.err { #none -> st.out, e -> e }
 }
 
-/// Compiles [irs] across `effective_jobs(irs.len, jobs)` deterministic LPT shards using [compile_fn],
+/// Merges per-worker [shards] deterministically, picking the smallest failing `err_idx` on any error.
+local merge_codegen_shards(shards: [ShardOut], expected_jobs: int, n: int) -> [UnitImage] | CompileErr {
+    if shards.len != expected_jobs { err_backend("parallel codegen shard count mismatch") } else {
+        st = loop w {
+            initial .done: Map(int, UnitImage) = Map();
+            initial .e_idx = -1;
+            initial .e_val: CompileErr | #none = #none;
+            while w < shards.len;
+            sh = shards[w];
+            if !(sh.err is #none) && (e_idx < 0 || sh.err_idx < e_idx) {
+                e_idx' = sh.err_idx;
+                e_val' = sh.err;
+            }
+            done' = loop k {
+                initial .d = done;
+                while k < sh.indices.len && k < sh.units.len;
+                d*.set(gi(sh.indices, k, -1), sh.units[k]);
+            }.d;
+        };
+        match st.e_val { #none -> collect_ordered_units(st.done, n), e -> e }
+    }
+}
+
+/// Compiles [irs] across `effective_jobs(irs.len, jobs)` real OS threads via LPT shards using [compile_fn],
 /// reassembling `[UnitImage]` in exact input index order (`0..<irs.len`).
 compile_ir_funcs_parallel(irs: [IrFunc], jobs: int, compile_fn: (IrFunc, int) -> CompileFnOut) -> [UnitImage]
     | CompileErr {
     plan = lpt_plan_ir_funcs(irs, jobs);
     if plan.jobs <= 1 { compile_ir_funcs_seq(irs, compile_fn) } else {
-        st = loop w {
-            initial .done: Map(int, UnitImage) = Map();
-            initial .e_idx = -1;
-            initial .e_val: CompileErr | #none = #none;
-            while w < plan.jobs;
-            lo = gi(plan.shard_offs, w, 0);
-            hi = gi(plan.shard_offs, w + 1, lo);
-            (d1, ei1, ev1) = run_codegen_shard(irs, plan, lo, hi, done, e_idx, e_val, compile_fn);
-            done' = d1;
-            e_idx' = ei1;
-            e_val' = ev1;
-        };
-        match st.e_val { #none -> collect_ordered_units(st.done, irs.len), e -> e }
+        shards = par_for_range_shards_rt(
+            0,
+            plan.jobs,
+            (w: int) -> run_codegen_shard(irs, plan, w, compile_fn),
+            plan.jobs,
+            1,
+        );
+        merge_codegen_shards(shards, plan.jobs, irs.len)
     }
 }
 
@@ -235,7 +286,7 @@ compile_missed_units_parallel(
                         #miss -> {
                             if m_pos >= 0 && m_pos < compiled_misses.len {
                                 out' = out.push(compiled_misses[m_pos]);
-                            };
+                            }
                             m_pos' = m_pos + 1;
                         },
                         u -> {
@@ -297,3 +348,148 @@ par_balance_ratio_bps(plan: LptShardPlan) -> int = lpt_balance_ratio_bps(plan);
 par_encode_fn_artifact(fn_idx: int, unit: UnitImage) -> [int] = encode_fn_artifact(fn_idx, unit);
 
 par_decode_fn_artifact(raw: [int]) -> DecodedFnArtifact | #corruptArtifact = decode_fn_artifact(raw);
+
+/// Disjoint per-worker shard output for timed multi-core per-function miss codegen.
+local struct ShardTimedOut {
+    indices: [int],
+    units: [UnitImage],
+    times_ns: [int],
+    err_idx: int,
+    err: CompileErr | #none,
+}
+
+@foreign("c", "s1_par_for_range_rc")
+local par_for_range_timed_rt: (lo: int, hi: int, f: int -> ShardTimedOut, w: int, rc: int) -> [ShardTimedOut];
+
+/// Executes one disjoint LPT shard [w] of missed functions while timing each with [clock_now].
+local run_timed_miss_shard(
+    irs: [IrFunc],
+    m_orig: [int],
+    plan: LptShardPlan,
+    w: int,
+    compile_fn: (IrFunc, int) -> CompileFnOut,
+    clock_now: () -> int,
+) -> ShardTimedOut {
+    lo = gi(plan.shard_offs, w, 0);
+    hi = gi(plan.shard_offs, w + 1, lo);
+    st = loop k {
+        initial .idxs: [int] = [];
+        initial .us: [UnitImage] = [];
+        initial .ts: [int] = [];
+        initial .e_idx = -1;
+        initial .e_val: CompileErr | #none = #none;
+        while k < hi - lo;
+        oidx = gi(m_orig, gi(plan.shard_indices, lo + k, -1), -1);
+        match irs[oidx] {
+            #outOfBounds -> if e_idx < 0 || oidx < e_idx {
+                (e_idx', e_val') = (oidx, err_backend("profiled shard function index out of bounds"));
+            },
+            irf -> {
+                t0 = clock_now();
+                res = compile_fn(irf, oidx);
+                t1 = clock_now();
+                dt = if t1 > t0 then t1 - t0 else 0;
+                match res {
+                    #err(e) -> if e_idx < 0 || oidx < e_idx {
+                        (e_idx', e_val') = (oidx, #err(e));
+                    },
+                    unit -> {
+                        (idxs', us', ts') = (idxs.push(oidx), us.push(unit), ts.push(dt));
+                    },
+                };
+            },
+        };
+    };
+    ShardTimedOut(indices: st.idxs, units: st.us, times_ns: st.ts, err_idx: st.e_idx, err: st.e_val)
+}
+
+/// Merges disjoint timed [shards] deterministically and reassembles `[UnitImage]` + per-fn `fn_ns`.
+local merge_timed_shards(shards: [ShardTimedOut], cached: [UnitImage | #miss], n: int, n_miss: int) -> (
+    [UnitImage],
+    [int],
+    int,
+)
+    | CompileErr {
+    fin = loop w {
+        initial .done: Map(int, UnitImage) = Map();
+        initial .fn_ns = fill_ints(n, 0);
+        initial .e_idx = -1;
+        initial .e_val: CompileErr | #none = #none;
+        while w < shards.len;
+        sh = shards[w];
+        if !(sh.err is #none) && (e_idx < 0 || sh.err_idx < e_idx) {
+            (e_idx', e_val') = (sh.err_idx, sh.err);
+        }
+        m = loop k {
+            initial .d = done;
+            initial .ns = fn_ns;
+            while k < sh.indices.len && k < sh.units.len && k < sh.times_ns.len;
+            oidx = gi(sh.indices, k, -1);
+            d*.set(oidx, sh.units[k]);
+            ns' = si(ns, oidx, gi(sh.times_ns, k, 0));
+        };
+        (done', fn_ns') = (m.d, m.ns);
+    };
+    match fin.e_val {
+        #err(e) -> #err(e),
+        #none -> {
+            all = loop i {
+                initial .d = fin.done;
+                while i < cached.len;
+                match cached[i] {
+                    #miss -> {},
+                    u -> {
+                        d*.set(i, u);
+                    },
+                };
+            }.d;
+            match collect_ordered_units(all, cached.len) { #err(e) -> #err(e), us -> (us, fin.fn_ns, n_miss) }
+        },
+    }
+}
+
+/// Compiles only `#miss` slots in [cached] across real OS threads via LPT shards, recording `codegen_ns`.
+compile_missed_units_timed_parallel(
+    irs: [IrFunc],
+    cached: [UnitImage | #miss],
+    jobs: int,
+    compile_fn: (IrFunc, int) -> CompileFnOut,
+    clock_now: () -> int,
+) -> ([UnitImage], [int], int) | CompileErr {
+    misses = loop i {
+        initial .m_irs: [IrFunc] = [];
+        initial .m_orig: [int] = [];
+        while i < cached.len && i < irs.len;
+        if cached[i] is #miss {
+            (m_irs', m_orig') = (m_irs.push(irs[i]), m_orig.push(i));
+        };
+    };
+    if misses.m_irs.len == 0 {
+        out = loop i {
+            initial .us: [UnitImage] = [];
+            while i < cached.len;
+            match cached[i] {
+                #miss -> {},
+                u -> {
+                    us' = us.push(u);
+                },
+            };
+        }.us;
+        (out, fill_ints(irs.len, 0), 0)
+    } else {
+        plan = lpt_plan_ir_funcs(misses.m_irs, jobs);
+        if plan.jobs <= 1 {
+            s0 = run_timed_miss_shard(irs, misses.m_orig, plan, 0, compile_fn, clock_now);
+            merge_timed_shards([s0], cached, irs.len, misses.m_orig.len)
+        } else {
+            shards = par_for_range_timed_rt(
+                0,
+                plan.jobs,
+                (w: int) -> run_timed_miss_shard(irs, misses.m_orig, plan, w, compile_fn, clock_now),
+                plan.jobs,
+                1,
+            );
+            merge_timed_shards(shards, cached, irs.len, misses.m_orig.len)
+        }
+    }
+}
