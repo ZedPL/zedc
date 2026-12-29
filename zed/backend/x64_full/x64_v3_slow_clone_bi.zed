@@ -1,0 +1,217 @@
+//! Inline per-operand BigInt tag-check and out-of-line `ColdStub` emitters for `x64_full` `bm==2` slow clones
+//! (`PortCaps = []`).
+//!
+//! When `g_s1_bigint_active != 0` (e.g. an unrelated BigInt is live elsewhere), `bm==2` checks each non-const
+//! operand's upper 40-bit prefix `((x ^ 0x5A45444249000000) >>> 24) == 0` inline using free clone scratch
+//! registers (`rax`, `rcx`, `r10`, `r11`), branching to a deferred `ColdStub` ONLY if an operand actually
+//! carries a BigInt handle or hardware overflow/output-tag triggers.
+
+PortCaps = [];
+
+import bytes_util.{gi, patch_i32};
+import inst.{CC, OP, REG, inst_rr, mk_inst};
+import ir.{IR, IrFunc, RegAllocPlan};
+import lower_bigint.{BI_RELOC, lower_checked_alu_no_bi, lower_checked_cmp_no_bi, lower_checked_div_mod_no_bi};
+import lower_ops_direct.{emit_check_bi_tag, emit_movabs_bi_tag, gpr_or_remat, marshal_bi_args};
+import par_copy.{emit1, store_gpr};
+import superopt_peephole_core.{X64SuperoptAna};
+import x64_abi_consts.{ABI};
+import x64_cold_stubs.{ColdStub, LowerSt, add_opt_fixups};
+import x64_enc_consts.{WIDTH};
+import x64_fast_lower.{FAST_K, fast_emit_cmp_flags, fast_emit_jcc_pair};
+
+local SC_K = { #none -> -1, #bi_shift -> 24, #bi_tag_hi -> 387709157961, #plt32 -> 4 };
+
+/// Returns `true` iff vreg [v] is a compile-time `i64` constant outside the BigInt tag window.
+local is_non_bi_const(cok: [int], cv: [int], v: int) -> bool = gi(cok, v, 0) != 0
+    && shr(gi(cv, v, 0), SC_K[#bi_shift]) != SC_K[#bi_tag_hi];
+
+local patch_rel_opt(b: [int], off: int, tgt: int) -> [int] = if off >= 0 {
+    patch_i32(b, off, tgt - (off + WIDTH[#imm32_bytes]))
+} else { b };
+
+/// Emits inline per-operand BigInt handle tag checks for `u0` (and `u1` when [binary] is `true`), sharing a
+/// single `movabs r10, 0x5A45444249000000` when both operands require runtime checks. Preserves all allocated
+/// registers (`rax`, `rcx`, `r10`, `r11` scratch only) and returns `(buf, fix_in0, fix_in1)`.
+x64_emit_check_bi_inputs(
+    buf: [int],
+    ra: RegAllocPlan,
+    cok: [int],
+    cv: [int],
+    u0: int,
+    u1: int,
+    binary: bool,
+) -> ([int], int, int) {
+    need0 = !is_non_bi_const(cok, cv, u0);
+    need1 = binary && u1 != u0 && !is_non_bi_const(cok, cv, u1);
+    if !need0 && !need1 { (buf, SC_K[#none], SC_K[#none]) } else if need0 && !need1 {
+        (b0, s0) = gpr_or_remat(buf, ra, cok, cv, u0, REG[#rax]);
+        (b1, f0) = emit_check_bi_tag(b0, s0);
+        (b1, f0, SC_K[#none])
+    } else if !need0 && need1 {
+        (b0, s1) = gpr_or_remat(buf, ra, cok, cv, u1, REG[#rax]);
+        (b1, f1) = emit_check_bi_tag(b0, s1);
+        (b1, f1, SC_K[#none])
+    } else {
+        (b0, s0) = gpr_or_remat(buf, ra, cok, cv, u0, REG[#rax]);
+        (b1, s1) = gpr_or_remat(b0, ra, cok, cv, u1, REG[#rcx]);
+        b2 = emit_movabs_bi_tag(b1, REG[#r10]);
+        b3 = emit1(
+            emit1(b2, inst_rr(OP[#mov_rr], REG[#r11], REG[#r10])),
+            inst_rr(OP[#xor_rr], REG[#r11], s0),
+        );
+        b4 = emit1(
+            emit1(b3, mk_inst(OP[#shr_ri], REG[#r11], 0, 0, 0, 0, 0, SC_K[#bi_shift])),
+            mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], 0, 0),
+        );
+        f0 = b4.len - WIDTH[#imm32_bytes];
+        b5 = emit1(
+            emit1(b4, inst_rr(OP[#xor_rr], REG[#r10], s1)),
+            mk_inst(OP[#shr_ri], REG[#r10], 0, 0, 0, 0, 0, SC_K[#bi_shift]),
+        );
+        b6 = emit1(b5, mk_inst(OP[#jcc_rel32], 0, 0, 0, 0, CC[#e], 0, 0));
+        (b6, f0, b6.len - WIDTH[#imm32_bytes])
+    }
+}
+
+/// Lowers `IR_INT_RC_GUARD` (`is_rc == true`) or checked ALU/`cmp` (`is_rc == false`) in `bm==2` with inline
+/// per-operand tag guards + native hardware execution, deferring BigInt/overflow fallbacks to `ColdStub`.
+x64_v3_slow_chk_alu_or_rc(
+    buf: [int],
+    st: LowerSt,
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    ana: X64SuperoptAna,
+    i: int,
+    is_rc: bool,
+) -> ([int], LowerSt) {
+    if is_rc {
+        arg_v = gi(fn.call_args, gi(fn.a1, i, 0), 0);
+        (b1, fi0, _) = x64_emit_check_bi_inputs(buf, ra, ana.const_ok, ana.const_val, arg_v, 0, false);
+        if fi0 < 0 { (b1, st) } else {
+            done_idx = st.lbl_offs.len;
+            stub_enc = -(FAST_K[#stub_tgt_base] + st.cold.len);
+            stub = ColdStub(
+                kind: FAST_K[#stub_call1],
+                inst_idx: i,
+                resume_lbl: done_idx,
+                dst_v: SC_K[#none],
+                u0: arg_v,
+                u1: 0,
+                arity: 1,
+                cc: 0,
+                sym: gi(fn.a0, i, 0),
+                true_blk: 0,
+                false_blk: 0,
+            );
+            (b1, st.add_lbl(b1.len).add_fixup(fi0, stub_enc).add_cold(stub))
+        }
+    } else {
+        (op, u0, u1, u2) = (gi(fn.ops, i, 0), gi(fn.a0, i, 0), gi(fn.a1, i, 0), gi(fn.a2, i, 0));
+        (b1, fi0, fi1) = x64_emit_check_bi_inputs(
+            buf,
+            ra,
+            ana.const_ok,
+            ana.const_val,
+            u0,
+            u1,
+            op != IR[#neg],
+        );
+        (b2, fa, fb, arity, sym) = if op == IR[#cmp] {
+            (
+                lower_checked_cmp_no_bi(b1, ra, ana.const_ok, ana.const_val, i, u0, u1, u2),
+                SC_K[#none],
+                SC_K[#none],
+                BI_RELOC[#arity_ternary],
+                BI_RELOC[#sym_cmp],
+            )
+        } else { lower_checked_alu_no_bi(b1, ra, ana.const_ok, ana.const_val, i, op, u0, u1) };
+        if fi0 < 0 && fi1 < 0 && fa < 0 && fb < 0 { (b2, st) } else {
+            done_idx = st.lbl_offs.len;
+            stub_enc = -(FAST_K[#stub_tgt_base] + st.cold.len);
+            stub = ColdStub(
+                kind: if op == IR[#cmp] then FAST_K[#stub_checked_cmp] else FAST_K[#stub_checked_alu],
+                inst_idx: i,
+                resume_lbl: done_idx,
+                dst_v: i,
+                u0:,
+                u1:,
+                arity:,
+                cc: if op == IR[#cmp] then u2 else 0,
+                sym:,
+                true_blk: 0,
+                false_blk: 0,
+            );
+            st1 = add_opt_fixups(
+                add_opt_fixups(st.add_lbl(b2.len), fi0, stub_enc, fi1, stub_enc),
+                fa,
+                stub_enc,
+                fb,
+                stub_enc,
+            );
+            (b2, st1.add_cold(stub))
+        }
+    }
+}
+
+/// Lowers fused checked `IR_CMP` + `IR_BR_IF` in `bm==2` with inline per-operand tag checks branching to a
+/// deferred `ColdStub(#stub_checked_cmp_br)` targeting slow-clone blocks, else native `cmp` + `jcc`.
+x64_v3_slow_chk_cmp_br(
+    buf: [int],
+    st: LowerSt,
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    ana: X64SuperoptAna,
+    i: int,
+    cv: int,
+    u1: int,
+    u2: int,
+    nxt: int,
+) -> ([int], LowerSt) {
+    (ca, cb, cc) = (gi(fn.a0, cv, 0), gi(fn.a1, cv, 0), gi(fn.a2, cv, 0));
+    (b_g, fi0, fi1) = x64_emit_check_bi_inputs(buf, ra, ana.const_ok, ana.const_val, ca, cb, true);
+    st_g = if fi0 >= 0 || fi1 >= 0 {
+        stub_enc = -(FAST_K[#stub_tgt_base] + st.cold.len);
+        stub = ColdStub(
+            kind: FAST_K[#stub_checked_cmp_br],
+            inst_idx: i,
+            resume_lbl: 0,
+            dst_v: SC_K[#none],
+            u0: ca,
+            u1: cb,
+            arity: BI_RELOC[#arity_ternary],
+            cc:,
+            sym: BI_RELOC[#sym_cmp],
+            true_blk: u1,
+            false_blk: u2,
+        );
+        add_opt_fixups(st, fi0, stub_enc, fi1, stub_enc).add_cold(stub)
+    } else { st };
+    (b_c, ecc) = fast_emit_cmp_flags(b_g, ra, ana, ca, cb, cc);
+    (b_j, fa, ta, fb, tb) = fast_emit_jcc_pair(b_c, ecc, u1, u2, nxt);
+    (b_j, add_opt_fixups(st_g, fa, ta, fb, tb))
+}
+
+/// Lowers checked `IR_DIV` / `IR_MOD` in `bm==2` with inline per-operand tag checks + native hardware `idiv`,
+/// branching to `s1_int_{div,mod}_slow` only on BigInt operands or `-1` / `i64::MIN` edge cases.
+x64_v3_slow_chk_div_mod(
+    buf: [int],
+    st: LowerSt,
+    fn: IrFunc,
+    ra: RegAllocPlan,
+    ana: X64SuperoptAna,
+    i: int,
+) -> ([int], LowerSt) {
+    (op, u0, u1) = (gi(fn.ops, i, 0), gi(fn.a0, i, 0), gi(fn.a1, i, 0));
+    (b1, fi0, fi1) = x64_emit_check_bi_inputs(buf, ra, ana.const_ok, ana.const_val, u0, u1, true);
+    (b2, j_min) = lower_checked_div_mod_no_bi(b1, ra, i, op, u0, u1);
+    b3 = emit1(b2, mk_inst(OP[#jmp_rel32], 0, 0, 0, 0, 0, 0, 0));
+    j_done = b3.len - WIDTH[#imm32_bytes];
+    slow_off = b3.len;
+    b4 = patch_rel_opt(patch_rel_opt(patch_rel_opt(b3, fi0, slow_off), fi1, slow_off), j_min, slow_off);
+    b5 = emit1(marshal_bi_args(b4, ra, u0, u1, 2, 0), mk_inst(OP[#call_rel32], 0, 0, 0, 0, 0, 0, 0));
+    sym = if op == IR[#div] then BI_RELOC[#sym_div] else BI_RELOC[#sym_mod];
+    st1 = st.add_reloc(b5.len - WIDTH[#imm32_bytes], SC_K[#plt32], sym, ABI[#reloc_pc32_addend]);
+    b6 = store_gpr(b5, ra, i, REG[#rax]);
+    (patch_rel_opt(b6, j_done, b6.len), st1)
+}

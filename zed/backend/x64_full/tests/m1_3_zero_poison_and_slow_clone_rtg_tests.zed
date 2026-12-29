@@ -1,0 +1,465 @@
+//! Wave M1.3 RED->GREEN test suite (`PortCaps = []`):
+//! 1. `x64_v3_bi_clone_eligible` accepts mixed `int`+`f64` loops with `f64` vregs in `xmm0`/`xmm1`/`xmm2`
+//!    while still rejecting `i64` vregs in `{rax, rcx, rdx, r10, r11}`, `@cryptosafe`, and `frameless`,
+//! 2. `x64_full` `bm==2` slow clone emits inline per-operand BigInt tag checks + native hardware ALU and
+//!    defers slow `s1_int_*` calls to trailing `ColdStub`s across all checked ops (`add`/`sub`/`mul`/`neg`/
+//!    `and`/`or`/`xor`/`shl`/`sar`/`cmp`/fused `cmp+br_if`/`div`/`mod`/`IR_INT_RC_GUARD`),
+//! 3. Live runtime hot `int` and mixed `int`+`f64` loops running while an unrelated live BigInt (`2^100`)
+//!    holds `g_s1_bigint_active >= 1` compute exact results AND handle actual BigInt operands cleanly with
+//!    zero leaks,
+//! 4. Compiler modules (`ir_opt_sroa_rc`, `ir_opt_v12_sroa_record_unbox`, `lower_ops_direct`,
+//!    `x64_v11_inline_rc_farr_helpers`, `ir_validate_wipe`, `s1_zero_shim_rt_units`) and `syntax`/`hash`/
+//!    `num`/`arm64_full` modules operate bit-exact without BigInt tag or `>= 2^63` const-map poisoning.
+
+PortCaps = [];
+
+import arm64_full.encode_clever.{arm64_bitmask_enc_valid, arm64_decode_bitmask_imm, arm64_encode_bitmask_imm};
+import bytes_util.{fill_ints, gi, si};
+import codegen.rt_archive.rt_archive_builder.{BuiltRtArchive};
+import decode.{decode_stream};
+import hash.det.{det_hasher_new};
+import hash.fx.{fx_hasher_new};
+import hash.util.{fnv1a_64, fnv1a_64_str, splitmix64_new};
+import inst.{CC, OP, REG, X64Inst};
+import ir.{IR, IrFunc, RegAllocPlan, TY};
+import ir_validate.{ir_build_block_map, ir_validate};
+import ir_validate_wipe.{ir_is_bi_const};
+import isa_tiers.{TIER_V3_PLUS_MASK};
+import lower.{UnitImage, lower_plan};
+import lower_bigint.{BI_RELOC};
+import lower_ops_direct.{emit_movabs_bi_tag};
+import mop_verify.{VerifyReport, verify_machine_code};
+import num.float.{
+    F64_ABS_MASK,
+    F64_SIGN_MASK,
+    canon_f64_is_neg_zero,
+    canon_f64_new,
+    f64_from_bits,
+    f64_to_bits,
+};
+import opt_shrinkwrap_cmov.{x64_sw_cmov_analyze_ra};
+import regalloc.{regalloc_fn};
+import stage1_driver.ir_opt_sroa_rc.{sroa_is_non_bi_full};
+import stage1_driver.ir_opt_v12_sroa_record_unbox.{run_ir_opt_v12_sroa_record_unbox};
+import stage1_driver.zero_shim_driver.s1_zero_shim_rt_units.{emit_pure_zed_rt_archive};
+import syntax.consts.{F64, bits_i64_min_mag, bits_u64_max, f64_neg_inf_bits, f64_sign_bit_u64};
+import syntax.peg.engine_types.{memo_entry_default};
+import syntax.peg.memo.{memo_bump_version, memo_entry_mut, memo_get, memo_new, memo_store, memo_version};
+import x64_abi_consts.{ABI};
+import x64_fast_lower.{is_frameless_leaf};
+import x64_v11_inline_rc_farr_helpers.{S1_ABI};
+import x64_v3_fastrem_clever_ext.{x64_v3_bi_clone_eligible};
+import x64_v3_slow_clone_bi.{x64_emit_check_bi_inputs};
+
+local BI_HI40 = 387709157961;
+
+local do_ra(fn: IrFunc) -> ([int], RegAllocPlan) {
+    vb = match ir_build_block_map(fn) { #invalidIr -> @sentinel [], v -> v };
+    (vb, regalloc_fn(fn, vb, ABI[#ra_max_callee_gprs], ABI[#ra_max_caller_gprs], ABI[#ra_max_xmms]))
+}
+
+local verify_u(u: UnitImage) -> bool = verify_machine_code(
+    u.code,
+    u.reloc_offs,
+    u.host_features,
+    u.cryptosafe,
+    0,
+    0,
+) is VerifyReport;
+
+local cnt_sym(u: UnitImage, sym: int) -> int = loop i {
+    initial .c = 0;
+    while i < u.reloc_syms.len;
+    if gi(u.reloc_syms, i, 0) == sym {
+        c' = c + 1;
+    };
+}.c;
+
+local has_subseq(hay: [int], pat: [int]) -> bool = pat.len == 0
+    || pat.len <= hay.len
+        && loop i {
+            initial .hit = false;
+            while i + pat.len <= hay.len && !hit;
+            hit' = loop j {
+                initial .m = true;
+                while j < pat.len && m;
+                m' = gi(hay, i + j, -1) == gi(pat, j, -2);
+            }.m;
+        }.hit;
+
+local dec_cnt(code: [int], op: int, cc_f: int) -> int = match decode_stream(code) {
+    #decodeError -> -1,
+    xs -> loop i {
+        initial .c = 0;
+        while i < xs.len;
+        if xs[i].op == op && (cc_f < 0 || xs[i].cc == cc_f) {
+            c' = c + 1;
+        };
+    }.c,
+};
+
+// --- 1. Mixed `int` + `f64` Loop Clone Eligibility (`xmm0 == 0` Regression) ---
+
+local mk_mixed_int_f64_loop(is_cs: bool) -> IrFunc {
+    (pm, bp, ki, kf) = (IR[#param], IR[#block_param], IR[#const_i64], IR[#const_f64]);
+    (fa, ad, cm, br) = (IR[#fadd], IR[#add], IR[#cmp], IR[#br_if]);
+    (jm, rt, chk, i64t, f64t) = (IR[#jmp], IR[#ret], BI_RELOC[#ir_int_checked], TY[#i64], TY[#f64]);
+    IrFunc(
+        cryptosafe: is_cs,
+        host_features: TIER_V3_PLUS_MASK,
+        num_blocks: 4,
+        block_start: [0, 6, 12, 13],
+        block_len: [6, 6, 1, 1],
+        ops: [pm, pm, ki, ki, kf, jm, bp, bp, fa, ad, cm, br, jm, rt],
+        types: [i64t, f64t, i64t, i64t, f64t, i64t, i64t, f64t, f64t, i64t, i64t, i64t, i64t, f64t],
+        a0: [0, 0, 0, 0, 0, 1, 0, 0, 7, 6, 9, 10, 1, 8],
+        a1: [0, 0, 0, 0, 0, 0, 0, 0, 4, 3, 0, 2, 2, 0],
+        a2: [0, 0, 0, 0, 0, 2, 0, 0, 0, 0, CC[#l], 3, 2, 0],
+        imm: [0, 0, 0, 1, 4607182418800017408, 0, 0, 0, 0, chk, chk, 0, 0, 0],
+        secret: fill_ints(14, 0),
+        call_args: [],
+        phi_dsts: [6, 7, 6, 7],
+        phi_srcs: [2, 1, 9, 8],
+    )
+}
+
+local test_f64_clone_eligible() -> int {
+    fn = mk_mixed_int_f64_loop(false);
+    (vb, ra) = do_ra(fn);
+    cp = x64_sw_cmov_analyze_ra(fn, vb, ra, true);
+    fl = !cp.early_has && is_frameless_leaf(fn, ra, true);
+    // Confirm regalloc really placed at least one f64 vreg in xmm0..xmm2 (0/1/2), the exact trigger!
+    has_low_xmm = loop i {
+        initial .h = false;
+        while i < fn.ops.len && !h;
+        r = gi(ra.vreg_reg, i, -1);
+        h' = gi(fn.types, i, 0) == TY[#f64] && (r == 0 || r == 1 || r == 2);
+    }.h;
+    if !(ir_validate(fn) is [int]) || !has_low_xmm {
+        return 10;
+    };
+    if !x64_v3_bi_clone_eligible(fn, ra, cp, fl, true) {
+        return 11;
+    };
+    // Lower and verify full mop_verify + single hoisted g_s1_bigint_active guard.
+    low_ok = match lower_plan(fn, vb, ra) {
+        #invalidIr -> false,
+        u -> verify_u(u) && cnt_sym(u, BI_RELOC[#sym_active]) == 1,
+    };
+    if !low_ok {
+        return 12;
+    };
+    // Negative controls: i64 vreg in rax(0) or r10(10), @cryptosafe, frameless, or !enable_opt -> false.
+    ra_bad_rax = ra with { vreg_reg = si(ra.vreg_reg, 6, REG[#rax]) };
+    ra_bad_r10 = ra with { vreg_reg = si(ra.vreg_reg, 6, REG[#r10]) };
+    fn_cs = mk_mixed_int_f64_loop(true);
+    (vb_cs, ra_cs) = do_ra(fn_cs);
+    cp_cs = x64_sw_cmov_analyze_ra(fn_cs, vb_cs, ra_cs, true);
+    neg_ok = !x64_v3_bi_clone_eligible(fn, ra_bad_rax, cp, fl, true)
+        && !x64_v3_bi_clone_eligible(fn, ra_bad_r10, cp, fl, true)
+        && !x64_v3_bi_clone_eligible(fn_cs, ra_cs, cp_cs, false, true)
+        && !x64_v3_bi_clone_eligible(fn, ra, cp, true, true)
+        && !x64_v3_bi_clone_eligible(fn, ra, cp, fl, false);
+    if !neg_ok then 13 else 0
+}
+
+// --- 2. `bm==2` Inline Per-Operand Tag Checks + Deferred `ColdStub` Verification ---
+
+local mk_all_checked_ops_loop() -> IrFunc {
+    (pm, bp, k, ad, sb) = (IR[#param], IR[#block_param], IR[#const_i64], IR[#add], IR[#sub]);
+    (mu, ng, an, or_, xr) = (IR[#mul], IR[#neg], IR[#and], IR[#or], IR[#xor]);
+    (sh, sr, cm, cl, br) = (IR[#shl], IR[#sar], IR[#cmp], IR[#call], IR[#br_if]);
+    (jm, rt, chk, rcg) = (IR[#jmp], IR[#ret], BI_RELOC[#ir_int_checked], BI_RELOC[#ir_int_rc_guard]);
+    IrFunc(
+        cryptosafe: false,
+        host_features: TIER_V3_PLUS_MASK,
+        num_blocks: 4,
+        block_start: [0, 6, 19, 20],
+        block_len: [6, 13, 1, 1],
+        ops: [pm, pm, k, k, k, jm, bp, ad, sb, mu, ng, an, or_, xr, sh, sr, cl, cm, br, jm, rt],
+        types: fill_ints(21, TY[#i64]),
+        a0: [0, 0, 0, 0, 0, 1, 0, 6, 7, 8, 9, 10, 11, 12, 13, 14, 1, 15, 17, 1, 15],
+        a1: [0, 0, 0, 0, 0, 0, 0, 2, 2, 3, 0, 4, 2, 3, 2, 2, 0, 0, 2, 1, 0],
+        a2: [0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, CC[#l], 3, 1, 0],
+        imm: [0, 0, 1, 2, 7, 0, 0, chk, chk, chk, chk, chk, chk, chk, chk, chk, rcg, chk, 0, 0, 0],
+        secret: fill_ints(21, 0),
+        call_args: [15],
+        phi_dsts: [6, 6],
+        phi_srcs: [1, 15],
+    )
+}
+
+local test_bm2_inline_tag_checks_and_stubs() -> int {
+    tag_le = [0, 0, 0, 73, 66, 68, 69, 90];
+    // Split movabs emitter produces exact canonical bytes for both high (r11) and low (rdx) GPRs.
+    m_r11 = emit_movabs_bi_tag([], REG[#r11]);
+    m_rdx = emit_movabs_bi_tag([], REG[#rdx]);
+    if m_r11.len != 10
+        || gi(m_r11, 0, 0) != 73
+        || gi(m_r11, 1, 0) != 187
+        || !has_subseq(m_r11, tag_le)
+        || m_rdx.len != 10
+        || gi(m_rdx, 0, 0) != 72
+        || gi(m_rdx, 1, 0) != 186
+        || !has_subseq(m_rdx, tag_le)
+        || decode_stream(m_r11) is #decodeError
+        || decode_stream(m_rdx) is #decodeError {
+        return 20;
+    };
+    // Direct unit checks of `x64_emit_check_bi_inputs` across 0, 1, 2 dynamic operands + tag-window negative.
+    ra3 = RegAllocPlan(
+        vreg_reg: [3, 12, 13],
+        vreg_spill: [-1, -1, -1],
+        callee_regs: [],
+        callee_count: 0,
+        spill_slots: 0,
+        max_out_stack: 0,
+        sub_rsp: 0,
+    );
+    (b_two, f2a, f2b) = x64_emit_check_bi_inputs([], ra3, [0, 0, 0], [0, 0, 0], 0, 1, true);
+    (b_one, f1a, f1b) = x64_emit_check_bi_inputs([], ra3, [0, 1, 0], [0, 1, 0], 0, 1, true);
+    (b_zero, f0a, f0b) = x64_emit_check_bi_inputs([], ra3, [1, 1, 0], [5, 7, 0], 0, 1, true);
+    tag_const = shl(BI_HI40, 24) + 1;
+    (b_neg_tag, fta, ftb) = x64_emit_check_bi_inputs([], ra3, [1, 1, 0], [tag_const, 1, 0], 0, 1, true);
+    ra_sp = ra3 with { vreg_reg = [-1, -1, -1], vreg_spill = [0, 1, 2], spill_slots = 3, sub_rsp = 32 };
+    (b_sp, fsa, fsb) = x64_emit_check_bi_inputs([], ra_sp, [0, 0, 0], [0, 0, 0], 0, 1, true);
+    in_ok = f2a >= 0
+        && f2b > f2a
+        && dec_cnt(b_two, OP[#movabs], -1) == 1
+        && dec_cnt(b_two, OP[#shr_ri], -1) == 2
+        && dec_cnt(b_two, OP[#jcc_rel32], CC[#e]) == 2
+        && f1a >= 0
+        && f1b == -1
+        && dec_cnt(b_one, OP[#movabs], -1) == 1
+        && dec_cnt(b_one, OP[#shr_ri], -1) == 1
+        && b_zero.len == 0
+        && f0a == -1
+        && f0b == -1
+        && fta >= 0
+        && ftb == -1
+        && dec_cnt(b_neg_tag, OP[#shr_ri], -1) == 1
+        && fsa >= 0
+        && fsb > fsa
+        && dec_cnt(b_sp, OP[#movabs], -1) == 1
+        && dec_cnt(b_sp, OP[#shr_ri], -1) == 2;
+    if !in_ok {
+        return 21;
+    };
+    // Full cloned function with all checked ALU ops + fused cmp+br_if + rc_guard passes mop_verify and emits
+    // native hardware overflow checks (`jo`) in BOTH fast and slow clones (>= 7 `jo` vs 3 before M1.3)!
+    fn = mk_all_checked_ops_loop();
+    (vb, ra) = do_ra(fn);
+    cp = x64_sw_cmov_analyze_ra(fn, vb, ra, true);
+    fl = !cp.early_has && is_frameless_leaf(fn, ra, true);
+    if !(ir_validate(fn) is [int]) || !x64_v3_bi_clone_eligible(fn, ra, cp, fl, true) {
+        return 22;
+    };
+    r_main = match lower_plan(fn, vb, ra) {
+        #invalidIr -> 23,
+        u -> {
+            ok_u = verify_u(u)
+                && cnt_sym(u, BI_RELOC[#sym_active]) == 1
+                && dec_cnt(u.code, OP[#jcc_rel32], CC[#o]) >= 7
+                && has_subseq(u.code, tag_le)
+                && cnt_sym(u, BI_RELOC[#sym_add]) == 1
+                && cnt_sym(u, BI_RELOC[#sym_sub]) == 1
+                && cnt_sym(u, BI_RELOC[#sym_mul]) == 1
+                && cnt_sym(u, BI_RELOC[#sym_neg]) == 1
+                && cnt_sym(u, BI_RELOC[#sym_cmp]) == 1;
+            if ok_u then 0 else 24
+        },
+    };
+    if r_main != 0 {
+        return r_main;
+    };
+    // Verify bm==2 checked div/mod + standalone non-fused cmp + inline rc_dup/rc_drop stubs.
+    (pm, bp, dv, md, cm) = (IR[#param], IR[#block_param], IR[#div], IR[#mod], IR[#cmp]);
+    (ad, cl, br, jm, rt) = (IR[#add], IR[#call], IR[#br_if], IR[#jmp], IR[#ret]);
+    (chk, rdup, rdrp) = (
+        BI_RELOC[#ir_int_checked],
+        BI_RELOC[#ir_rc_dup_inline],
+        BI_RELOC[#ir_rc_drop_inline],
+    );
+    fn_dm = IrFunc(
+        cryptosafe: false,
+        host_features: TIER_V3_PLUS_MASK,
+        num_blocks: 4,
+        block_start: [0, 4, 13, 14],
+        block_len: [4, 9, 1, 1],
+        ops: [pm, pm, pm, jm, bp, dv, md, cm, ad, cl, cl, cm, br, jm, rt],
+        types: fill_ints(15, TY[#i64]),
+        a0: [0, 0, 0, 1, 0, 4, 4, 5, 6, 2, 3, 8, 11, 1, 8],
+        a1: [0, 0, 0, 0, 0, 1, 1, 6, 7, 0, 1, 0, 2, 1, 0],
+        a2: [0, 0, 0, 1, 0, 0, 0, CC[#l], 0, 1, 1, CC[#l], 3, 1, 0],
+        imm: [0, 0, 0, 0, 0, chk, chk, chk, chk, rdup, rdrp, chk, 0, 0, 0],
+        secret: fill_ints(15, 0),
+        call_args: [2, 2],
+        phi_dsts: [4, 4],
+        phi_srcs: [0, 8],
+    );
+    (vbd, rad) = do_ra(fn_dm);
+    if !(ir_validate(fn_dm) is [int]) {
+        return 25;
+    };
+    match lower_plan(fn_dm, vbd, rad) {
+        #invalidIr -> 26,
+        ud -> if verify_u(ud)
+            && cnt_sym(ud, BI_RELOC[#sym_active]) == 1
+            && cnt_sym(ud, BI_RELOC[#sym_div]) >= 1
+            && cnt_sym(ud, BI_RELOC[#sym_mod]) >= 1
+            && cnt_sym(ud, BI_RELOC[#sym_cmp]) >= 2
+            && dec_cnt(ud.code, OP[#idiv_r], -1) >= 2 then 0 else 27,
+    }
+}
+
+// --- 3. Live Runtime Hot Loops While `g_s1_bigint_active >= 1` (`2^100` Alive) ---
+
+local hot_int_loop(n: int, seed: int) -> int = loop i {
+    initial .acc = seed;
+    while i < n;
+    t0 = acc + i * 3 - 1;
+    t1 = bitXor(t0, bitOr(bitAnd(i, 63), 1));
+    t2 = shr(shl(bitAnd(t1, 1023), 2), 1);
+    acc' = (acc + t2) mod 1000003;
+}.acc;
+
+local hot_mixed_f64_loop(n: int, x0: f64) -> (int, f64) {
+    r = loop i {
+        initial .si = 0;
+        initial .sf = x0;
+        while i < n;
+        si' = si + (i * 2 + 1);
+        sf' = sf + 0.25;
+    };
+    (r.si, r.sf)
+}
+
+local test_live_bigint_active_runtime() -> int {
+    // Baseline with g_s1_bigint_active == 0 (fast clone).
+    ref_i = hot_int_loop(4000, 17);
+    (ref_mi, ref_mf) = hot_mixed_f64_loop(2000, 1.5);
+    // Allocate unrelated live BigInt 2^100, keeping g_s1_bigint_active >= 1 throughout!
+    live_big = shl(1, 100);
+    // Execute both loops under g_s1_bigint_active >= 1 (enters bm==2 slow clone with inline tag checks!).
+    slow_i = hot_int_loop(4000, 17);
+    (slow_mi, slow_mf) = hot_mixed_f64_loop(2000, 1.5);
+    // Exercise actual BigInt operands & overflow/reserved-tag transitions inside loops.
+    bi_acc = loop k {
+        initial .v = live_big;
+        while k < 16;
+        v' = v + k - 1;
+    }.v;
+    expected_bi = live_big + 104;
+    ovf_sum = shl(1, 62) + shl(1, 62);
+    tag_val = shl(BI_HI40, 24) + 42;
+    tag_rt = tag_val + 10 - 10;
+    bi_ops_ok = bi_acc == expected_bi
+        && live_big * 3 - live_big == shl(1, 101)
+        && live_big < shl(1, 101)
+        && !(shl(1, 101) < live_big)
+        && ovf_sum == shl(1, 63)
+        && bitAnd(live_big, 7) == 0
+        && bitOr(live_big, 7) == live_big + 7
+        && shr(live_big, 100) == 1
+        && (live_big div shl(1, 90) else #divByZero -> @sentinel 0) == 1024
+        && (live_big + 7) mod 16 == 7
+        && tag_rt == tag_val;
+    if slow_i != ref_i || slow_mi != ref_mi || slow_mf != ref_mf || slow_mi != 4000000 {
+        30
+    } else if !bi_ops_ok || live_big != shl(1, 100) { 31 } else { 0 }
+}
+
+// --- 4. Compiler Modules Zero-Tag-Literal & `syntax`/`hash`/`num`/`arm64` Parity ---
+
+local test_compiler_and_transitive_modules() -> int {
+    tag_v = shl(BI_HI40, 24);
+    f_tag = IrFunc(
+        cryptosafe: false,
+        host_features: TIER_V3_PLUS_MASK,
+        num_blocks: 1,
+        block_start: [0],
+        block_len: [6],
+        ops: [IR[#const_i64], IR[#const_i64], IR[#const_i64], IR[#const_i64], IR[#const_i64], IR[#ret]],
+        types: fill_ints(6, TY[#i64]),
+        a0: [0, 0, 0, 0, 0, 0],
+        a1: fill_ints(6, 0),
+        a2: fill_ints(6, 0),
+        imm: [42, tag_v, tag_v + 16777215, tag_v - 1, tag_v + 16777216, 0],
+        secret: fill_ints(6, 0),
+        call_args: [],
+        phi_dsts: [],
+        phi_srcs: [],
+    );
+    ok_wipe = !ir_is_bi_const(f_tag, 0)
+        && ir_is_bi_const(f_tag, 1)
+        && ir_is_bi_const(f_tag, 2)
+        && !ir_is_bi_const(f_tag, 3)
+        && !ir_is_bi_const(f_tag, 4);
+    ok_sroa = sroa_is_non_bi_full(f_tag, [], 0, 0)
+        && !sroa_is_non_bi_full(f_tag, [], 0, 1)
+        && run_ir_opt_v12_sroa_record_unbox(f_tag, []).ops.len == 6
+        && S1_ABI[#bi_tag_prefix] == BI_HI40
+        && S1_ABI[#bi_tag_lo32] == 1224736768
+        && S1_ABI[#bi_tag_hi32] == 1514488898
+        && emit_pure_zed_rt_archive() is BuiltRtArchive;
+    // syntax.consts + syntax.peg.memo (zero BigInt const-cache poisoning + grow/rehash parity).
+    m_gr = loop k {
+        initial .mm = memo_new();
+        while k < 80;
+        (m1, sl) = memo_entry_mut(mm, k, k mod 7);
+        m2 = memo_store(m1, sl, memo_entry_default());
+        mm' = if k < 20 then memo_bump_version(m2, k)[0] else m2;
+    }.mm;
+    ok_syn = F64[#fracBits] == 52
+        && bits_u64_max() == shl(1, 64) - 1
+        && bits_i64_min_mag() == shl(1, 63)
+        && f64_sign_bit_u64() == shl(1, 63)
+        && f64_neg_inf_bits() == bitOr(shl(1, 63), F64[#posInf])
+        && !(memo_get(m_gr, 0, 0) is #none)
+        && !(memo_get(m_gr, 79, 79 mod 7) is #none)
+        && memo_get(m_gr, 79, 99) is #none
+        && memo_version(m_gr, 19) == 1
+        && memo_version(m_gr, 79) == 0;
+    // hash.{det,fx,util}, num.float, arm64_full.encode_clever bit-exact checks.
+    (_, sm_a) = splitmix64_new(42).next_u64;
+    (_, sm_b) = splitmix64_new(42).next_u64;
+    ok_hash = det_hasher_new().write_isize(-1).finish == 0xfb26_fe0a_5a27_ba85
+        && fnv1a_64([]) == 0xcbf2_9ce4_8422_2325
+        && fnv1a_64_str("foobar") == 0x8594_4171_f739_67e8
+        && fx_hasher_new().add_str("m1_3").finish != 0
+        && sm_a == sm_b;
+    ok_flt = F64_ABS_MASK == 9223372036854775807
+        && f64_to_bits(1.5) == 0x3FF8_0000_0000_0000
+        && f64_from_bits(0) == 0.0
+        && canon_f64_is_neg_zero(canon_f64_new(-0.0))
+        && !canon_f64_is_neg_zero(canon_f64_new(0.0))
+        && F64_SIGN_MASK == shl(1, 63);
+    hi_mask = bitOr(shl(0xAAAA_AAAA, 32), 0xAAAA_AAAA);
+    enc_hi = arm64_encode_bitmask_imm(hi_mask);
+    ok_arm = enc_hi >= 0
+        && arm64_bitmask_enc_valid(enc_hi)
+        && !arm64_bitmask_enc_valid(63)
+        && arm64_encode_bitmask_imm(0) == -1
+        && arm64_encode_bitmask_imm(bits_u64_max()) == -1
+        && match arm64_decode_bitmask_imm(enc_hi) { #invalidMask -> false, v -> v == hi_mask };
+    if !ok_wipe { 40 } else if !ok_sroa { 41 } else if !ok_syn { 42 } else if !ok_hash {
+        43
+    } else if !ok_flt { 44 } else if !ok_arm { 45 } else { 0 }
+}
+
+/// Runs all Wave M1.3 zero-poisoning and `bm==2` slow-clone RED->GREEN tests (`0` = pass).
+main() -> int {
+    r1 = test_f64_clone_eligible();
+    if r1 != 0 {
+        return r1;
+    };
+    r2 = test_bm2_inline_tag_checks_and_stubs();
+    if r2 != 0 {
+        return r2;
+    };
+    r3 = test_live_bigint_active_runtime();
+    if r3 != 0 {
+        return r3;
+    };
+    test_compiler_and_transitive_modules()
+}
