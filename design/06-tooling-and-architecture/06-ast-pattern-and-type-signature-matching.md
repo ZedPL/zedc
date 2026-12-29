@@ -6,7 +6,7 @@
 **Surfaces:** LSP custom request `zed/astSearch`, MCP tool `lsp_ast_match`, CLI `zedc query --ast-match` / `--sig-match`.
 **Shared Engine:** `zed/selfhost/driver/ast_match/`.
 
-This chapter specifies how Zed compiles surface AST search patterns containing metavariable slots (`$` / `${...}`) into typed AST pattern fragments across **every production of [`zed/grammar/syntax.peg`](../../zed/grammar/syntax.peg)** (plus the planned spread and shell grammar extensions in [Part III Ch. 3](../03-core-calculus-and-semantics/03-collections-and-remapping-part2.md) and [Part VI Ch. 5](05-zed-executor-zedsh-and-shell-semantics.md)), enforces **strict uniqueness of introduced `$` symbols**, evaluates **type-signature and semantic constraints** lazily through the incremental LSP session in $`O(N \log N)`$ workspace time, and returns each match as a **JSON map from `$symbol` to a rich location-and-semantics record**.
+This chapter specifies how Zed compiles surface AST search patterns containing metavariable slots (`$` / `${...}`) into typed AST pattern fragments across **every production of [`zed/grammar/syntax.peg`](../../zed/grammar/syntax.peg)** (plus the planned spread and shell grammar extensions in [Part III Ch. 3](../03-core-calculus-and-semantics/03-collections-and-remapping.md) and [Part VI Ch. 5](05-zed-executor-zedsh-and-shell-semantics.md)), enforces **strict uniqueness of introduced `$` symbols**, evaluates **type-signature and semantic constraints** lazily through the incremental LSP session in $`O(N \log N)`$ workspace time, and returns each match as a **JSON map from `$symbol` to a rich location-and-semantics record**.
 
 ---
 

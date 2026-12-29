@@ -2,7 +2,7 @@
 
 > **Status:** Authoritative Executable Architecture Specification
 > **Normative References:**
-> - `design/05-compilation-and-runtime/04-codegen-and-targets-part2.md` (§7.7 Two-Axis `S0` Compiler Specialization)
+> - `design/05-compilation-and-runtime/04-codegen-and-targets.md` (§7.7 Two-Axis `S0` Compiler Specialization)
 > - [`docs/BOOTSTRAPPING.md`](./BOOTSTRAPPING.md) (Release Matrix & Zero-SDK Cross-Compilation)
 > **Scope:** Pure-Zed self-hosted `zedc` (`zed/selfhost/zedc/**`, `zed/backend/**`, `zed/selfhost/stage/**`, `zed/lib/arch/**`) and pure-Zed codegen/driver verification modules (`zed/selfhost/codegen/tree_shake_cg.zed`, `zed/selfhost/codegen/obj_emit.zed`, `zed/selfhost/codegen/strategy/target_spec.zed`, `zed/selfhost/driver/pure_zed_be/{cross,audit,fixpoint}.zed`).
 

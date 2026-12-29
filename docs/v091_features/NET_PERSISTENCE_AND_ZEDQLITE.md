@@ -5,7 +5,7 @@ This document specifies Zed's live multi-OS TCP/UDP/Unix socket stack (`PortCaps
 - **Website & Docs:** <https://zedpl.org/>
 - **Wiki Quick-Start:** [Networking and Persistence](../wiki/Networking-and-Persistence.md)
 - **Related Guides:** [Language & Syntax](./LANGUAGE_AND_SYNTAX_V091.md) | [Concurrency, Blocking, and Reactive Systems](./CONCURRENCY_BLOCKING_AND_REACTIVE.md)
-- **Normative Specs:** [`design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md`](../../design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md) | [`design/03-core-calculus-and-semantics/06-ports-capabilities-and-units-part2.md`](../../design/03-core-calculus-and-semantics/06-ports-capabilities-and-units-part2.md) | [`design/04-type-system-and-verification/06-contracts-and-proofs.md`](../../design/04-type-system-and-verification/06-contracts-and-proofs.md)
+- **Normative Specs:** [`design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md`](../../design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md) | [`design/04-type-system-and-verification/06-contracts-and-proofs.md`](../../design/04-type-system-and-verification/06-contracts-and-proofs.md)
 
 ## 1. Live Multi-OS Sockets (`PortCaps = [#net]`) & `libzed::net` Protocol Stack
 
@@ -156,7 +156,7 @@ Zed enforces resource and transaction finalization workspace-wide at compile tim
 
 ### 3.2 DB-Backed Collections (`with store(...)` & `s1_gap_store`)
 
-Attaching `with store(...)` elaborates a collection into a capability port backed by the pure-RT `s1_gap_store` engine (`zed/prelude/rt_exports_s1_gap/s1_gap_store.zed`, `s1_gap_store_aux.zed`, `zed/selfhost/check/persist_store_wire.zed`, `design/03-core-calculus-and-semantics/06-ports-capabilities-and-units-part2.md` §6.8):
+Attaching `with store(...)` elaborates a collection into a capability port backed by the pure-RT `s1_gap_store` engine (`zed/prelude/rt_exports_s1_gap/s1_gap_store.zed`, `s1_gap_store_aux.zed`, `zed/selfhost/check/persist_store_wire.zed`, `design/03-core-calculus-and-semantics/06-ports-capabilities-and-units.md` §6.8):
 
 - **Compile-time pinned schema:** Reads require `StoreRow <: ProgramRow` (width subtyping for column projection); writes require `ProgramRow <: StoreRequiredCols` (covering every `NOT NULL` column without a default).
 - **Demand-driven index pushdown & pure-RT hooks:** Fusion and erasure stop at the store boundary so `Map` operations lower directly to `s1_store_open`, `s1_store_map_get`, `s1_store_map_set`, `s1_store_map_remove`, `s1_store_map_contains`, `s1_store_map_len`, `s1_store_begin`, `s1_store_commit`, `s1_store_commit_if_dirty`, `s1_store_rollback`, `s1_store_gen`, `s1_store_close`, and `s1_store_map_{keys,vals}` (supporting memory, atomic durable KV/file, and pluggable `zedqlite` SQLite hooks; Valgrind `0` leaks), preserving `#notFound` for missing rows vs `#none` for SQL `NULL`.
@@ -202,7 +202,7 @@ update_user_role(user_id: <b>Utf8String</b>, role: <b>Utf8String</b>) -&gt; <b>U
 
 ### 3.4 SQLi Taint Noninterference (`taint(#clean)`) & `@sanitizer` at Network / SQL Sinks
 
-Zed enforces compile-time taint noninterference across string concatenation (`++`), string interpolation (`"${x}"`), closures, records, and higher-order calls (`zed/selfhost/stage1_driver/static_taint_pure_ext.zed`, `zed/selfhost/check/taint/`, `zed/corpus/20-taint.zed`, verified end-to-end by `w229_10_rtg_zedqlite_taint_txn_mapstore.zed`, `design/04-type-system-and-verification/04-facets-units-and-security-part2.md` §6.1):
+Zed enforces compile-time taint noninterference across string concatenation (`++`), string interpolation (`"${x}"`), closures, records, and higher-order calls (`zed/selfhost/stage1_driver/static_taint_pure_ext.zed`, `zed/selfhost/check/taint/`, `zed/corpus/20-taint.zed`, verified end-to-end by `w229_10_rtg_zedqlite_taint_txn_mapstore.zed`, `design/04-type-system-and-verification/04-facets-units-and-security.md` §6.1):
 
 - **Untrusted ingress & SQLi sink discipline:** `m.args`, `m.env`, `m.stdin`, and network inputs carry untrusted taint (`with taint(#user)` / `with taint(#untrusted)`; secrets use `with taint(#secret)`). SQL query sinks (`zedqlite_exec(q: Utf8String with taint(#clean))`), HTML templates, compiled regexes, and child-process paths require `Utf8String with taint(#clean)` — passing raw `m.args`, `m.env`, `m.stdin`, or concatenated untrusted text fails closed at compile time with `E_TAINT_PARAM_VIOLATION` / `E_TAINT_RETURN_VIOLATION`, whereas bound SQL parameters (`zedqlite_bind_value`) accept arbitrary taint safely without interpolation.
 - **Auditable `@sanitizer` trust points:** Only a function explicitly annotated **`@sanitizer`** may lower taint from `#user` / `#untrusted` to `#clean`. Every `@sanitizer` is indexed and counted in the compiler's security obligations report; inside `@cryptosafe`, timing analysis continues treating secret inputs as `#secret` even if a sanitizer lowers the return taint for callers.
@@ -233,7 +233,7 @@ render_banner(msg: <b>Utf8String</b> <b>with</b> <b>taint</b>(<b>#user</b>)) -&g
 
 ### 4.2 BiMaps, `KeyPath` Provenance, and `#remap` (`as`/`into`)
 
-- **Bijective Maps (`K <-> V`):** Literal `{ k <-> v }` and spread `{ ...a, ...b }` preserve bijectivity left-to-right, evicting conflicting prior keys or values (`design/03-core-calculus-and-semantics/03-collections-and-remapping-part2.md`).
+- **Bijective Maps (`K <-> V`):** Literal `{ k <-> v }` and spread `{ ...a, ...b }` preserve bijectivity left-to-right, evicting conflicting prior keys or values (`design/03-core-calculus-and-semantics/03-collections-and-remapping.md`).
 - **`KeyPath` provenance (`zed/selfhost/check/elab/lower_expr_keypath.zed`):** Runtime provenance queries (`::keypath`, `::origin`, `origin.show`, `origin.keypath`, `::keypaths`, `::names`) lower to `KeypathQuery` with zero overhead when unused.
 - **Remapping (`as`/`into` -> `#reindex`, `zed/selfhost/check/elab/lower_expr_remap.zed`):** Declarative collection re-indexing and `><` reductions elaborate to validated, RC-balanced `#reindex` operations preserving the Remap Conservation Law.
 

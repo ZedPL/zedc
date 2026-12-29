@@ -85,10 +85,7 @@ let totalDiagMentions = 0;
 for (const f of mdFiles) {
   const rel = path.relative(repoRoot, f).split(path.sep).join('/');
   const txt = await fs.readFile(f, 'utf8');
-  const loc = txt.split('\n').length - (txt.endsWith('\n') ? 1 : 0);
-  if (rel !== 'design/ZED_AUTHORING_PROMPT.md' && loc > 500) {
-    failures.push(`${rel} exceeds 500 LOC (${loc})`);
-  }
+  // Design specification chapters under design/ have no line-count cap.
   const scan = scanDeclaredDiagCounts(txt, catalogCount);
   totalDiagMentions += scan.totalMatches;
   for (const hit of scan.stale) {

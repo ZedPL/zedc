@@ -168,7 +168,7 @@ Every SIMD pass skips `@cryptosafe` functions verbatim (`#cryptosafeSkipped`) an
 
 ### 4.1 BiMaps (`K <-> V`), `KeyPath` Provenance, & `#remap` (`as`/`into`)
 
-- **Bijective Maps (`K <-> V`):** Literal `{ k <-> v }` and spread `{ ...a, ...b }` enforce strict 1-to-1 key/value bijectivity left-to-right, evicting conflicting prior keys or values (`design/03-core-calculus-and-semantics/03-collections-and-remapping-part2.md`).
+- **Bijective Maps (`K <-> V`):** Literal `{ k <-> v }` and spread `{ ...a, ...b }` enforce strict 1-to-1 key/value bijectivity left-to-right, evicting conflicting prior keys or values (`design/03-core-calculus-and-semantics/03-collections-and-remapping.md`).
 - **`KeyPath` provenance (`zed/selfhost/check/elab/lower_expr_keypath.zed`):** Runtime provenance queries (`::keypath`, `::origin`, `origin.show`, `origin.keypath`, `::keypaths`, `::names`) lower to `KeypathQuery` with zero overhead when unused.
 - **Declarative `#remap` (`as`/`into` -> `#reindex`, `zed/selfhost/check/elab/lower_expr_remap.zed`):** Re-indexing clauses `xs as (k -> v) into (...)` and `><` parallel reductions elaborate to validated, RC-balanced `#reindex` operations with `ZirInjectivityCert` proofs preserving the Remap Conservation Law.
 
