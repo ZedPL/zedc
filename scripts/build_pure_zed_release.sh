@@ -3957,9 +3957,42 @@ synthesize_libzed_zir_tree() {
   local zir_dir="$2"
   local target_id="$3"
   local expected_ver="$4"
+  local compiler_bin="${5:-${ZED_EMIT_ZIR_BIN:-}}"
   rm -rf "$zir_dir"
   mkdir -p "$zir_dir"
-  if command -v node >/dev/null 2>&1; then
+  if [ -n "$compiler_bin" ] && [ -x "$compiler_bin" ] && "$compiler_bin" emit-zir --help >/dev/null 2>&1; then
+    local f rel zir_rel out_f mod_name emitted_cnt=0
+    local -a zed_files=()
+    local -a non_test_files=()
+    while IFS= read -r f; do
+      [ -n "$f" ] || continue
+      zed_files+=("$f")
+      rel="${f#"${src_dir%/}/"}"
+      case "$rel" in
+        tests/*|*/tests/*|*_test.zed|*_tests.zed) ;;
+        *) non_test_files+=("$f") ;;
+      esac
+    done < <(find "$src_dir" -type f -name '*.zed' | LC_ALL=C sort)
+    local -a chosen_files=()
+    if [ "${#non_test_files[@]}" -gt 0 ]; then
+      chosen_files=("${non_test_files[@]}")
+    else
+      chosen_files=("${zed_files[@]}")
+    fi
+    [ "${#chosen_files[@]}" -gt 0 ] || die "synthesize_libzed_zir_tree: no .zed files in ${src_dir}"
+    for f in "${chosen_files[@]}"; do
+      rel="${f#"${src_dir%/}/"}"
+      zir_rel="${rel%.zed}.zir"
+      out_f="${zir_dir}/${zir_rel}"
+      mkdir -p "$(dirname "$out_f")"
+      mod_name="$(printf '%s' "${rel%.zed}" | tr '/' '.')"
+      "$compiler_bin" emit-zir --module "$mod_name" "$f" "$out_f" >/dev/null \
+        || die "synthesize_libzed_zir_tree: emit-zir failed for ${f}"
+      chmod 0644 "$out_f"
+      emitted_cnt=$((emitted_cnt + 1))
+    done
+    [ "$emitted_cnt" -gt 0 ] || die "synthesize_libzed_zir_tree: emitted 0 .zir files"
+  elif command -v node >/dev/null 2>&1; then
     node - "$src_dir" "$zir_dir" "$target_id" "$expected_ver" <<'NODE'
 const crypto = require("node:crypto");
 const fs = require("node:fs");
@@ -4265,6 +4298,7 @@ stage_libzed_3tier_bundle() {
   local explicit_lib="${8:-}"
   local lib_subdir="${9:-lib}"
   local ld_override="${10:-}"
+  local compiler_bin="${11:-${ZED_EMIT_ZIR_BIN:-}}"
 
   [ -f "$PACKAGE_LIBZED_3TIER_SCRIPT" ] || die "missing 3-tier libzed helper: ${PACKAGE_LIBZED_3TIER_SCRIPT}"
   local norm_stage_dir="$stage_dir"
@@ -4292,7 +4326,7 @@ stage_libzed_3tier_bundle() {
     resolved_zir="${ZED_LIBZED_DIR}/zir"
   else
     resolved_zir="${build_dir}/libzed_zir_${target_id}"
-    synthesize_libzed_zir_tree "$resolved_src" "$resolved_zir" "$target_id" "$expected_ver"
+    synthesize_libzed_zir_tree "$resolved_src" "$resolved_zir" "$target_id" "$expected_ver" "$compiler_bin"
   fi
 
   if [ -n "$explicit_lib" ]; then
@@ -4929,10 +4963,10 @@ cmd_build_native() {
   if [ "$skip_libzed" -eq 0 ]; then
     if [ "$require_libzed" -eq 1 ]; then
       stage_libzed_3tier_bundle "$stage_dir" "$target_id" "$tag_name" "$build_dir" \
-        "$libzed_dir" "$libzed_src_dir" "$libzed_zir_dir" "$libzed_lib_file" "lib" "$ld_bin"
+        "$libzed_dir" "$libzed_src_dir" "$libzed_zir_dir" "$libzed_lib_file" "lib" "$ld_bin" "$final_bin"
     elif [ -f "$PACKAGE_LIBZED_3TIER_SCRIPT" ] && resolve_libzed_src_dir "$libzed_src_dir" "$libzed_dir" >/dev/null 2>&1; then
       stage_libzed_3tier_bundle "$stage_dir" "$target_id" "$tag_name" "$build_dir" \
-        "$libzed_dir" "$libzed_src_dir" "$libzed_zir_dir" "$libzed_lib_file" "lib" "$ld_bin"
+        "$libzed_dir" "$libzed_src_dir" "$libzed_zir_dir" "$libzed_lib_file" "lib" "$ld_bin" "$final_bin"
     fi
   fi
   local staged_archive_ver
