@@ -31,6 +31,8 @@ SELFHOST_MODS=(
   "$SCRIPT_DIR/zedc_wasm_emit.zed"
   "$SCRIPT_DIR/zedc_wasm_ops.zed"
   "$SCRIPT_DIR/zedc_wasm_expr.zed"
+  "$SCRIPT_DIR/zedc_wasm_parse_helpers.zed"
+  "$SCRIPT_DIR/zedc_wasm_parse_ext.zed"
   "$SCRIPT_DIR/zedc_wasm_parse.zed"
   "$SCRIPT_DIR/zedc_wasm_target.zed"
   "$SCRIPT_DIR/zedc_wasm_host.zed"
@@ -388,6 +390,8 @@ concat_bundle "$SRC_STAGE/zedc_host_bundle.zed" \
   "$SCRIPT_DIR/zedc_wasm_emit.zed" \
   "$SCRIPT_DIR/zedc_wasm_ops.zed" \
   "$SCRIPT_DIR/zedc_wasm_expr.zed" \
+  "$SCRIPT_DIR/zedc_wasm_parse_helpers.zed" \
+  "$SCRIPT_DIR/zedc_wasm_parse_ext.zed" \
   "$SCRIPT_DIR/zedc_wasm_parse.zed" \
   "$SCRIPT_DIR/zedc_wasm_host.zed"
 emit_zed_to_wasm bundle standalone "$SRC_STAGE/zedc_host_bundle.zed" "$BUNDLE_STAGE/bin/zedc.wasm"
@@ -398,6 +402,8 @@ concat_bundle "$SRC_STAGE/zedc_cross_bundle.zed" \
   "$SCRIPT_DIR/zedc_wasm_emit.zed" \
   "$SCRIPT_DIR/zedc_wasm_ops.zed" \
   "$SCRIPT_DIR/zedc_wasm_expr.zed" \
+  "$SCRIPT_DIR/zedc_wasm_parse_helpers.zed" \
+  "$SCRIPT_DIR/zedc_wasm_parse_ext.zed" \
   "$SCRIPT_DIR/zedc_wasm_parse.zed" \
   "$SCRIPT_DIR/zedc_wasm_target.zed" \
   "$SCRIPT_DIR/zedc_wasm_cross.zed"
@@ -409,6 +415,8 @@ concat_bundle "$SRC_STAGE/be_wasm_bundle.zed" \
   "$SCRIPT_DIR/zedc_wasm_emit.zed" \
   "$SCRIPT_DIR/zedc_wasm_ops.zed" \
   "$SCRIPT_DIR/zedc_wasm_expr.zed" \
+  "$SCRIPT_DIR/zedc_wasm_parse_helpers.zed" \
+  "$SCRIPT_DIR/zedc_wasm_parse_ext.zed" \
   "$SCRIPT_DIR/zedc_wasm_parse.zed" \
   "$SCRIPT_DIR/zedc_wasm_be_wasm.zed"
 emit_zed_to_wasm bundle standalone "$SRC_STAGE/be_wasm_bundle.zed" \
@@ -423,7 +431,7 @@ if [ "$WASM_ONLY" -eq 0 ]; then
     fi
     "$ZEDC" fmt --check "$real_src"
     "$ZEDC" check "$real_src"
-    concat_bundle "$SRC_STAGE/be_${isa}_bundle.zed"       "$SCRIPT_DIR/zedc_wasm_lex.zed"       "$SCRIPT_DIR/zedc_wasm_emit.zed"       "$SCRIPT_DIR/zedc_wasm_ops.zed"       "$SCRIPT_DIR/zedc_wasm_expr.zed"       "$SCRIPT_DIR/zedc_wasm_parse.zed"       "$real_src"
+    concat_bundle "$SRC_STAGE/be_${isa}_bundle.zed"       "$SCRIPT_DIR/zedc_wasm_lex.zed"       "$SCRIPT_DIR/zedc_wasm_emit.zed"       "$SCRIPT_DIR/zedc_wasm_ops.zed"       "$SCRIPT_DIR/zedc_wasm_expr.zed"       "$SCRIPT_DIR/zedc_wasm_parse_helpers.zed"       "$SCRIPT_DIR/zedc_wasm_parse_ext.zed"       "$SCRIPT_DIR/zedc_wasm_parse.zed"       "$real_src"
     emit_zed_to_wasm bundle standalone "$SRC_STAGE/be_${isa}_bundle.zed"       "$BUNDLE_STAGE/lib/zed/backends/libzed_be_${isa}.wasm"
   done
 
@@ -435,7 +443,7 @@ if [ "$WASM_ONLY" -eq 0 ]; then
     fi
     "$ZEDC" fmt --check "$real_src"
     "$ZEDC" check "$real_src"
-    concat_bundle "$SRC_STAGE/os_${os_nm}_bundle.zed"       "$SCRIPT_DIR/zedc_wasm_lex.zed"       "$SCRIPT_DIR/zedc_wasm_emit.zed"       "$SCRIPT_DIR/zedc_wasm_ops.zed"       "$SCRIPT_DIR/zedc_wasm_expr.zed"       "$SCRIPT_DIR/zedc_wasm_parse.zed"       "$real_src"
+    concat_bundle "$SRC_STAGE/os_${os_nm}_bundle.zed"       "$SCRIPT_DIR/zedc_wasm_lex.zed"       "$SCRIPT_DIR/zedc_wasm_emit.zed"       "$SCRIPT_DIR/zedc_wasm_ops.zed"       "$SCRIPT_DIR/zedc_wasm_expr.zed"       "$SCRIPT_DIR/zedc_wasm_parse_helpers.zed"       "$SCRIPT_DIR/zedc_wasm_parse_ext.zed"       "$SCRIPT_DIR/zedc_wasm_parse.zed"       "$real_src"
     emit_zed_to_wasm bundle standalone "$SRC_STAGE/os_${os_nm}_bundle.zed"       "$BUNDLE_STAGE/lib/zed/backends/libzed_os_${os_nm}.wasm"
   done
 else

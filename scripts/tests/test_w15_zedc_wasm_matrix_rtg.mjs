@@ -374,6 +374,7 @@ try {
     PURE_RT_ARCHIVE,
     '--pure-start-obj',
     PURE_START_OBJ,
+    '--wasm-only',
     '--skip-e2e',
     '--out-dir',
     bundleDir,

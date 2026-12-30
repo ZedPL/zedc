@@ -355,7 +355,6 @@ P44_OUT_B="${TMP_DIR}/p44_out_b"
 if PATH="$NO_NM_BIN" MOCK_ZEDC_LOG="$MOCK_LOG" bash "${REPO_ROOT}/scripts/build_v091_4bins_and_zabi_plugins.sh" \
     --out-dir "$P44_OUT_B" \
     --mode bins \
-    --allow-c-plugins \
     --skip-plugin-verify \
     --compiler "$MOCK_ZEDC" \
     --pure-rt-archive "$MOCK_PURE_AR" \

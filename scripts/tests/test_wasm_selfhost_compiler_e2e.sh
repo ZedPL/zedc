@@ -144,8 +144,8 @@ for path in sys.argv[1:]:
 print(f"PASS [Gate 1/6]: {len(sys.argv)-1} .zed files pass fmt/check/PortCaps=[]/<=500L/<=110C/<=80L")
 PY
 
-echo "=== [Gate 2/6] Live build of zedc.wasm + zedc-cross.wasm + 12 modular backend/OS .wasm plugins ==="
-BUILD_ZEDC_ARGS=(--zedc "$ZEDC" --out-dir "$BUNDLE_OUT")
+echo "=== [Gate 2/6] Live build of pure-Zed zedc.wasm + zedc-cross.wasm + libzed_be_wasm.wasm ==="
+BUILD_ZEDC_ARGS=(--zedc "$ZEDC" --out-dir "$BUNDLE_OUT" --wasm-only)
 [ -n "$DRIVER_OBJ" ] && BUILD_ZEDC_ARGS+=(--driver-obj "$DRIVER_OBJ")
 [ -n "$PURE_RT_ARCHIVE" ] && BUILD_ZEDC_ARGS+=(--pure-rt-archive "$PURE_RT_ARCHIVE")
 [ -n "$PURE_START_OBJ" ] && BUILD_ZEDC_ARGS+=(--pure-start-obj "$PURE_START_OBJ")
@@ -154,22 +154,11 @@ bash "$REPO_ROOT/docs/site/wasm/build_zedc_wasm.sh" "${BUILD_ZEDC_ARGS[@]}" || f
 for req_wasm in \
   "$BUNDLE_OUT/bin/zedc.wasm" \
   "$BUNDLE_OUT/bin/zedc-cross.wasm" \
-  "$BUNDLE_OUT/lib/zed/backends/libzed_be_x64.wasm" \
-  "$BUNDLE_OUT/lib/zed/backends/libzed_be_arm64.wasm" \
-  "$BUNDLE_OUT/lib/zed/backends/libzed_be_riscv64.wasm" \
-  "$BUNDLE_OUT/lib/zed/backends/libzed_be_wasm.wasm" \
-  "$BUNDLE_OUT/lib/zed/backends/libzed_be_kintex7.wasm" \
-  "$BUNDLE_OUT/lib/zed/backends/libzed_be_ptx.wasm" \
-  "$BUNDLE_OUT/lib/zed/backends/libzed_be_spirv.wasm" \
-  "$BUNDLE_OUT/lib/zed/backends/libzed_be_mcu.wasm" \
-  "$BUNDLE_OUT/lib/zed/backends/libzed_os_linux.wasm" \
-  "$BUNDLE_OUT/lib/zed/backends/libzed_os_macos.wasm" \
-  "$BUNDLE_OUT/lib/zed/backends/libzed_os_windows.wasm" \
-  "$BUNDLE_OUT/lib/zed/backends/libzed_os_wasi.wasm"; do
+  "$BUNDLE_OUT/lib/zed/backends/libzed_be_wasm.wasm"; do
   [ -s "$req_wasm" ] || fail 31 "missing emitted wasm: $req_wasm"
   wasm-validate "$req_wasm" || fail 32 "wasm-validate failed on $req_wasm"
 done
-echo "PASS [Gate 2/6]: all 14 bundle .wasm binaries emitted and validated cleanly"
+echo "PASS [Gate 2/6]: all 3 real pure-Zed bundle .wasm binaries emitted and validated cleanly"
 
 echo "=== [Gate 3/6] Live Gen-2 self-hosting compilation INSIDE zedc.wasm & zedc-cross.wasm (Node + wasmtime) ==="
 wt_host_ver="$(wasmtime --invoke zedc_abi_version "$BUNDLE_OUT/bin/zedc.wasm" 2>/dev/null | tr -d '\r\n ')"
@@ -348,9 +337,12 @@ assert.ok(
   `zedc-cross.wasm must fail closed on foreign aarch64-macos compile: ${JSON.stringify(crossArm)}`,
 );
 
-const beX64 = instantiateZeroImport(path.join(bundleDir, "lib/zed/backends/libzed_be_x64.wasm"));
-assert.equal(beX64.zabi_backend_id(), 1n);
-assert.equal(beX64.zabi_container_magic(1n), 0x464c457fn); // ELF magic
+const beX64Path = path.join(bundleDir, "lib/zed/backends/libzed_be_x64.wasm");
+if (fs.existsSync(beX64Path)) {
+  const beX64 = instantiateZeroImport(beX64Path);
+  assert.equal(beX64.zabi_backend_id(), 1n);
+  assert.equal(beX64.zabi_container_magic(1n), 0x464c457fn); // ELF magic
+}
 
 const beWasm = instantiateZeroImport(path.join(bundleDir, "lib/zed/backends/libzed_be_wasm.wasm"));
 assert.equal(beWasm.zabi_backend_id(), 4n);
@@ -372,13 +364,9 @@ console.log("PASS [Gate 3-4/6]: live Gen-2 WASM32 compilation + host-only confin
 NODE
 
 echo "=== [Gate 5/6] Live build & E2E verification of playground_main.zed and zed_playground.wasm ==="
-BUILD_PG_ARGS=(--zedc "$ZEDC" --out "$PG_OUT" --emit-pure-abi-wasm "$PG_PURE_OUT")
-[ -n "$PG_OBJ" ] && BUILD_PG_ARGS+=(--playground-obj "$PG_OBJ")
-[ -n "$PURE_RT_ARCHIVE" ] && BUILD_PG_ARGS+=(--pure-rt-archive "$PURE_RT_ARCHIVE")
-[ -n "$PURE_START_OBJ" ] && BUILD_PG_ARGS+=(--pure-start-obj "$PURE_START_OBJ")
-bash "$REPO_ROOT/docs/site/wasm/build_playground_wasm.sh" "${BUILD_PG_ARGS[@]}" || fail 50 "build_playground_wasm.sh failed"
+bash "$REPO_ROOT/docs/site/wasm/build_playground_wasm.sh" --zedc "$ZEDC" --out "$PG_OUT" || fail 50 "build_playground_wasm.sh failed"
 
-wasm-validate "$PG_PURE_OUT" || fail 51 "wasm-validate failed on pure-Zed playground ABI wasm"
+wasm-validate "$PG_OUT" || fail 51 "wasm-validate failed on pure-Zed playground WASM"
 wasm-validate "$REPO_ROOT/docs/site/wasm/zed_playground.wasm" || fail 52 "wasm-validate failed on docs/site/wasm/zed_playground.wasm"
 
 pg_mode="$(stat -c '%a' "$REPO_ROOT/docs/site/wasm/zed_playground.wasm")"

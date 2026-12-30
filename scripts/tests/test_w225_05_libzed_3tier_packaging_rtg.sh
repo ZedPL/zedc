@@ -279,8 +279,46 @@ pass "negative control: rejected missing zir/ tier"
 # ---------------------------------------------------------------------------
 ZS_STAGE="${TMP_DIR}/stage_zero_source"
 mkdir -p "${ZS_STAGE}/bin"
-printf 'LIBZED_SO_WITH_ZMET_HEADER\n' >"${TMP_DIR}/libzed_embedded.so"
-mv "${TMP_DIR}/libzed_embedded.so" "${TMP_DIR}/libzed.so"
+node - "${TMP_DIR}/libzed.so" <<'NODE'
+const fs = require("fs");
+const u16 = (v) => { const b = Buffer.alloc(2); b.writeUInt16LE(v & 0xffff, 0); return b; };
+const u32 = (v) => { const b = Buffer.alloc(4); b.writeUInt32LE(v >>> 0, 0); return b; };
+const u64 = (v) => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(v), 0); return b; };
+const encStr = (s) => { const b = Buffer.from(s, "utf8"); return Buffer.concat([u32(b.length), b]); };
+const encStrs = (xs) => Buffer.concat([u32(xs.length), ...xs.map(encStr)]);
+const encUnit = () => Buffer.concat([encStr(""), Buffer.from([5, 0]), encStrs([])]);
+const encRes = () => Buffer.concat([Buffer.from([0]), encStr(""), encStr("")]);
+const encSpan = () => Buffer.from([0]);
+const parts = [encStr("libzed"), u32(1), u64(0x5a45445052433031n), encStr("libzed"), encStrs([]), encStrs([]), u32(250)];
+for (let i = 0; i < 250; i += 1) {
+  parts.push(encStr(`fn_${i}`), encStr(`zed_fn_${i}`), Buffer.from([0]), u64(0n), encStrs([]), u32(0), encStr("int"), encUnit(), encStrs([]), encStrs([]), Buffer.from([0]), encStrs([]), encStrs([]), encRes(), Buffer.from([1]), encStr("doc"), encSpan());
+}
+parts.push(u32(200));
+for (let i = 0; i < 200; i += 1) parts.push(encStr(`T_${i}`), encStrs([]), encStr("int"), encUnit(), encRes(), encStr("doc"), encSpan());
+parts.push(u32(300));
+for (let i = 0; i < 300; i += 1) parts.push(encStr(`S_${i}`), encStrs([]), u32(0), encRes(), encStr("doc"), encSpan());
+parts.push(u32(0), u32(0));
+const payload = Buffer.concat(parts);
+const hdr12 = Buffer.concat([Buffer.from([0x5a, 0x4d, 0x45, 0x54, 0x00, 0x01]), u16(0), u32(payload.length)]);
+let lo = 2166136261n, hi = 1469598103n;
+for (const seg of [hdr12, payload]) {
+  for (let i = 0; i < seg.length; i += 1) {
+    const b = BigInt(seg[i]);
+    lo = (lo * 16777619n + b + 1n) & 0xffffffffn;
+    hi = (hi * 16777651n + b * 3n + 7n) & 0xffffffffn;
+  }
+}
+const secPayload = Buffer.concat([hdr12, u32(Number(lo)), u32(Number(hi)), payload]);
+const shstrtab = Buffer.from("\0.zed_meta\0.shstrtab\0", "ascii");
+const secOff = 64, strOff = secOff + secPayload.length, shOff = (strOff + shstrtab.length + 7) & ~7;
+const ehdr = Buffer.alloc(64);
+Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0]).copy(ehdr, 0);
+ehdr.writeUInt16LE(3, 16); ehdr.writeUInt16LE(62, 18); ehdr.writeUInt32LE(1, 20);
+ehdr.writeBigUInt64LE(BigInt(shOff), 40); ehdr.writeUInt16LE(64, 52); ehdr.writeUInt16LE(64, 58);
+ehdr.writeUInt16LE(3, 60); ehdr.writeUInt16LE(2, 62);
+const shdr = (n, t, o, s) => { const b = Buffer.alloc(64); b.writeUInt32LE(n, 0); b.writeUInt32LE(t, 4); b.writeBigUInt64LE(BigInt(o), 24); b.writeBigUInt64LE(BigInt(s), 32); return b; };
+fs.writeFileSync(process.argv[2], Buffer.concat([ehdr, secPayload, shstrtab, Buffer.alloc(shOff - (strOff + shstrtab.length)), shdr(0,0,0,0), shdr(1,1,secOff,secPayload.length), shdr(11,3,strOff,shstrtab.length)]));
+NODE
 "$HELPER" stage \
   --zero-source \
   --stage-root "$ZS_STAGE" \

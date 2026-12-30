@@ -2901,7 +2901,7 @@ async function emitPackedElf64(zedRel, fnName, exactLen, runnerZed, outObj) {
   const src = fs.readFileSync(path.join(repoRoot, zedRel), "utf8");
   fs.writeFileSync(runnerZed, `${src}\nmain() -> int = ${fnName}();\n`, "utf8");
   const out = (await run([compiler, "run", runnerZed], repoRoot, compEnv)).trim();
-  const mRes = out.match(/ok:\s*(?:main\(\)\s*=>\s*|run\s+result=)(-?\d+)/);
+  const mRes = out.match(/(?:ok:\s*(?:main\(\)\s*=>\s*|run\s+result=)|^)(-?\d+)$/m);
   if (!mRes) throw new Error(`unexpected pure-Zed emitter output for ${zedRel}: ${JSON.stringify(out)}`);
   const packedVal = BigInt(mRes[1]);
   const raw = bigIntToLittleEndianBytes(packedVal);
@@ -3070,7 +3070,7 @@ async function runPool(tasks, concurrency) {
     const abiDir = path.join(repoRoot, "zed/prelude/rt_exports_s1_abi");
     const vgStage = path.join(workDir, "vg_slab_stage");
     fs.mkdirSync(vgStage, { recursive: true });
-    for (const fname of ["zed.manifest", "s1_abi_slab_rc.zed", "s1_abi_slab_aux.zed", "s1_abi_slab_pool.zed", "s1_abi_graph_pin.zed", "s1_abi_heap_probe.zed"]) {
+    for (const fname of ["zed.manifest", "s1_abi_slab_rc.zed", "s1_abi_slab_aux.zed", "s1_abi_slab_pool.zed", "s1_abi_slab_tls.zed", "s1_abi_graph_pin.zed", "s1_abi_heap_probe.zed"]) {
       fs.copyFileSync(path.join(abiDir, fname), path.join(vgStage, fname));
     }
     fs.copyFileSync(path.join(abiDir, "s1_vg_slab_enabled.zed"), path.join(vgStage, "s1_abi_slab_hooks.zed"));

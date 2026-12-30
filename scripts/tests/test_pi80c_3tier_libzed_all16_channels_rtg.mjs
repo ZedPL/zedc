@@ -86,16 +86,17 @@ async function createSampleLibzedSrc(rootDir) {
   await fsp.mkdir(path.join(srcDir, "math"), { recursive: true });
   await fsp.writeFile(
     path.join(srcDir, "core/identity.zed"),
-    "/// Returns the input value unchanged.\npub fn identity(x: i64) -> i64 { return x; }\n",
+    "PortCaps = [];\n\n/// Returns the input value unchanged.\nidentity(x: int) -> int = x;\n",
   );
   await fsp.writeFile(
     path.join(srcDir, "math/add.zed"),
-    "/// Adds two 64-bit signed integers.\npub fn add(a: i64, b: i64) -> i64 { return a + b; }\n",
+    "PortCaps = [];\n\n/// Adds two 64-bit signed integers.\nadd(a: int, b: int) -> int = a + b;\n",
   );
   return srcDir;
 }
 
 async function stageLibzedViaReleaseScript(stageRoot, target, sampleSrcDir, sde = SDE) {
+  const zirBin = process.env.ZED_EMIT_ZIR_BIN || process.env.ZED_STAGE2_COMPILER || "/tmp/stage2_latest";
   const res = await runCmd("bash", [
     BUILD_SH,
     "stage-libzed-3tier",
@@ -104,7 +105,7 @@ async function stageLibzedViaReleaseScript(stageRoot, target, sampleSrcDir, sde 
     "--stage-dir", stageRoot,
     "--libzed-src-dir", sampleSrcDir,
   ], {
-    env: { ...process.env, SOURCE_DATE_EPOCH: String(sde) },
+    env: { ...process.env, SOURCE_DATE_EPOCH: String(sde), ZED_EMIT_ZIR_BIN: zirBin },
   });
   assert.equal(res.status, 0, `stage-libzed-3tier failed for ${target}: ${res.stderr}`);
 }
