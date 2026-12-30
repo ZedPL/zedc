@@ -1,5 +1,6 @@
 "use strict";
 
+const fs = require("fs");
 const path = require("path");
 const {
   DEFAULT_MAX_WIDTH, KNOWN_ZED_NOTIFICATIONS, MANIFEST_FILE, MAX_MANIFEST_ASCENT,
@@ -95,14 +96,44 @@ let activeDagMargin = null;
 let activeNotebook = null;
 let activeDiagnostics = null;
 let activeWatcher = null;
+let activeExtensionPath = null;
 const timersByUri = new Map();
+
+function resolveBundledZedcPath(extensionPath, platform) {
+  if (typeof extensionPath !== "string" || extensionPath.length === 0) { return null; }
+  const plat = platform || process.platform;
+  const binName = plat === "win32" ? "zedc.exe" : "zedc";
+  const candidate = path.join(extensionPath, "bin", binName);
+  try {
+    const st = fs.statSync(candidate);
+    if (!st.isFile()) { return null; }
+    if (plat !== "win32" && (st.mode & 0o111) === 0) {
+      try { fs.chmodSync(candidate, 0o755); } catch (_) { /* read-only install dir */ }
+    }
+    return candidate;
+  } catch (_) {
+    return null;
+  }
+}
+
+function resolveZedcBinaryPath(configuredPath, extensionPath, platform) {
+  const raw = typeof configuredPath === "string" ? configuredPath.trim() : "";
+  if (raw.length > 0 && raw !== "zedc" && raw !== "zedc.exe") {
+    return raw;
+  }
+  const bundled = resolveBundledZedcPath(
+    extensionPath || activeExtensionPath || path.resolve(__dirname, ".."),
+    platform
+  );
+  return bundled || "zedc";
+}
 
 function readConfig(vs) {
   if (!vs || !vs.workspace || !vs.workspace.getConfiguration) {
     return {
       enable: true,
       maxWidth: DEFAULT_MAX_WIDTH,
-      lspPath: "zedc",
+      lspPath: resolveZedcBinaryPath("zedc"),
       livePatch: false,
       watchRpDag: true,
     };
@@ -111,7 +142,7 @@ function readConfig(vs) {
   return {
     enable: cfg.get("commentReflow.enable", true),
     maxWidth: cfg.get("commentReflow.maxWidth", DEFAULT_MAX_WIDTH),
-    lspPath: cfg.get("lsp.path", "zedc"),
+    lspPath: resolveZedcBinaryPath(cfg.get("lsp.path", "zedc")),
     livePatch: cfg.get("lsp.livePatch", false),
     watchRpDag: cfg.get("rpDag.watchFiles", true),
   };
@@ -164,7 +195,7 @@ function getClient(vs, docHint) {
       onSpawnError: (_err, bin) => {
         if (vs && vs.window && typeof vs.window.showWarningMessage === "function") {
           vs.window.showWarningMessage(
-            `Zed LSP server "${bin}" could not be started (not found on PATH). Set "zed.lsp.path" in settings.`
+            `Zed LSP server "${bin}" could not be started. Install via "npm i -g @zedpl/cli" or set "zed.lsp.path" in settings.`
           );
         }
       },
@@ -304,6 +335,9 @@ async function promoteWatchProbeCommand(vs, editor, dagMargin) {
 function activate(context, vscodeOverride) {
   const vs = vscodeOverride || vscode;
   if (!vs || !context || !Array.isArray(context.subscriptions)) { return null; }
+  activeExtensionPath = (typeof context.extensionPath === "string" && context.extensionPath)
+    || (context.extensionUri && context.extensionUri.fsPath)
+    || path.resolve(__dirname, "..");
   const cfg = readConfig(vs);
   const state = { applyingReflow: false };
   activeDagMargin = new DagMarginManager(vs);
@@ -452,6 +486,7 @@ function activate(context, vscodeOverride) {
 }
 
 function deactivate() {
+  activeExtensionPath = null;
   for (const timer of timersByUri.values()) { clearTimeout(timer); }
   timersByUri.clear();
   if (activeWatcher) { activeWatcher.dispose(); activeWatcher = null; }
@@ -482,7 +517,8 @@ module.exports = {
   formatFileWithZedc, formatWatchProbeInlay, frameMessage, fsPathToFileUri, inspectCacheWithZedc,
   isCommentLineText, lspPosToIndex, parseFrames, parseJsonLines, parseWatchProbes,
   promoteWatchProbeCommand, promoteWatchProbeToTest, queryAstMatchWithZedc, registerRpDagFileWatcher,
-  resolveWorkspaceFolders, runAstSearchCommand, runCacheInspectCommand, runOptAuditCommand,
+  resolveBundledZedcPath, resolveWorkspaceFolders, resolveZedcBinaryPath, runAstSearchCommand,
+  runCacheInspectCommand, runOptAuditCommand,
   runProofAuditCommand, runZedcCli, selectDependencyCone, shouldTriggerReflow, syncLiveDocument,
   topoSortCells,
 };
