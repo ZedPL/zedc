@@ -3932,7 +3932,7 @@ resolve_libzed_src_dir() {
   local explicit_root="${2:-}"
   if [ -n "$explicit_src" ]; then
     dir_has_files_with_ext "$explicit_src" ".zed" || die "--libzed-src-dir contains no .zed files: ${explicit_src}"
-    printf '%s\n' "$explicit_src"
+    (cd "$explicit_src" && pwd -P)
     return 0
   fi
   local cand
@@ -3945,7 +3945,7 @@ resolve_libzed_src_dir() {
     "${REPO_ROOT}/zed/lib"; do
     [ -n "$cand" ] || continue
     if dir_has_files_with_ext "$cand" ".zed"; then
-      printf '%s\n' "$cand"
+      (cd "$cand" && pwd -P)
       return 0
     fi
   done
