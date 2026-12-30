@@ -16,7 +16,7 @@ LABEL org.opencontainers.image.title="ZedPL Toolchain" \
       org.opencontainers.image.licenses="MIT"
 
 RUN test -n "${ZED_VERSION}" || { echo "ERROR: ZED_VERSION build-arg must be set" >&2; exit 1; } \
-    && apt-get update && apt-get install -y --no-install-recommends ca-certificates gcc libc6-dev lld && rm -rf /var/lib/apt/lists/*
+    && apt-get update && apt-get install -y --no-install-recommends ca-certificates lld && rm -rf /var/lib/apt/lists/*
 
 COPY dist/oci/${TARGETARCH}/zedc /usr/local/bin/zedc
 COPY dist/oci/${TARGETARCH}/zedc-cross /usr/local/bin/zedc-cross

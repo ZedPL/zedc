@@ -1,0 +1,494 @@
+//! Pure-Zed (`PortCaps = []`) cross-target relocatable object-to-executable linker bridge for `zedc-cross`.
+//!
+//! Parses ELF64 `ET_REL` (Linux x64/arm64/rv64), Mach-O 64 `MH_OBJECT` (macOS x64/arm64), and COFF64 `.obj`
+//! (Windows x64/arm64) objects, merges sections and resolves cross-object symbol references fail-closed into
+//! a validated `UnitImage` / `Rv64Image`, and dispatches directly to the built-in pure-Zed linkers
+//! (`elf64_link`, `dispatch.link_riscv64_linux`, `macho64_link`, `pe_coff_link`) with zero external linker.
+
+PortCaps = [];
+
+import bins.zedc_cross.cross_link_exe_ext.{parse_coff64_obj, parse_macho64_obj};
+import bins.zedc_cross.cross_link_exe_helpers.{
+    ParsedObj,
+    classify_macos_import,
+    classify_windows_import,
+    find_existing_import,
+    ints_to_u8s,
+    parse_elf64_rel_obj,
+    strip_leading_us,
+};
+import link.abi_spec.{IsaKind};
+import link.dispatch.{link_riscv64_linux};
+import link.elf64_link.{elf64_link};
+import link.elf64_rv64_reloc.{Rv64Image, rv64_add_atom, rv64_add_reloc, rv64_image_new, rv64_set_entry};
+import link.link_bytes.{append_range, fill, gb};
+import link.macho64_link.{macho64_link};
+import link.pe_coff_link.{pe_coff_link};
+import link.unit_image.{
+    UI_SEC,
+    UI_TGT,
+    UnitImage,
+    ui_add_atom,
+    ui_add_import,
+    ui_add_reloc,
+    ui_add_unwind,
+    ui_set_entry,
+    unit_image_new,
+};
+import stage1_driver.types.{CompileErr, err_backend};
+
+/// Supported native executable cross-link targets.
+type CrossLinkTarget = #x64Linux | #a64Linux | #rv64Linux | #x64Macos | #a64Macos | #x64Win | #a64Win;
+
+/// Parses a canonical target triple (or short alias) into a [CrossLinkTarget], failing closed on unknown.
+local parse_link_target(triple: Utf8String) -> CrossLinkTarget | CompileErr = if triple == "x86_64-linux"
+    || triple == "x64-linux" { #x64Linux } else if triple == "aarch64-linux" || triple == "arm64-linux" {
+    #a64Linux
+} else if triple == "riscv64-linux" { #rv64Linux } else if triple == "x86_64-macos" || triple == "x64-macos" {
+    #x64Macos
+} else if triple == "aarch64-macos" || triple == "arm64-macos" { #a64Macos } else if triple
+    == "x86_64-windows"
+    || triple == "x64-windows" { #x64Win } else if triple == "aarch64-windows" || triple == "arm64-windows" {
+    #a64Win
+} else { err_backend("cross_link_exe: unsupported target triple `" ++ triple ++ "`") };
+
+/// Parses one relocatable object byte slice according to [tgt].
+local parse_one_obj(tgt: CrossLinkTarget, raw: [int[0..=255]]) -> ParsedObj | CompileErr = match tgt {
+    #x64Linux -> parse_elf64_rel_obj(raw, 62),
+    #a64Linux -> parse_elf64_rel_obj(raw, 183),
+    #rv64Linux -> parse_elf64_rel_obj(raw, 243),
+    #x64Macos -> parse_macho64_obj(raw, 0x01000007, false),
+    #a64Macos -> parse_macho64_obj(raw, 0x0100000C, true),
+    #x64Win -> parse_coff64_obj(raw, 0x8664, false),
+    #a64Win -> parse_coff64_obj(raw, 0xAA64, true),
+};
+
+/// Parses [user_obj] followed by every object in [rt_objs].
+local parse_all_objs(tgt: CrossLinkTarget, user_obj: [int[0..=255]], rt_objs: [[int[0..=255]]]) -> [ParsedObj]
+    | CompileErr = match parse_one_obj(tgt, user_obj) {
+    (e is CompileErr) -> e,
+    u0 -> {
+        st = loop i {
+            initial .out: [ParsedObj] = [u0];
+            initial .err: CompileErr | #none = #none;
+            while i < rt_objs.len && err is #none;
+            match parse_one_obj(tgt, rt_objs[i]) {
+                (e is CompileErr) -> {
+                    err' = e;
+                },
+                po -> {
+                    out' = out.push(po);
+                },
+            };
+        };
+        match st.err { (e is CompileErr) -> e, #none -> st.out }
+    },
+};
+
+/// Merged global symbol directory across all input objects.
+local struct MergedGlobals { g_name: [Utf8String], g_atom: [int], g_off: [int], entry_atom: int }
+
+/// Searches [mg] for [name] (exact match, plus Darwin `_` normalization when [is_macos] is true).
+local find_global_sym(mg: MergedGlobals, name: Utf8String, is_macos: bool) -> int {
+    norm = if is_macos then strip_leading_us(name) else name;
+    loop i {
+        initial .hit = -1;
+        while i < mg.g_name.len && hit < 0;
+        gn = mg.g_name[i] else #outOfBounds -> @sentinel "";
+        if gn == name || is_macos && strip_leading_us(gn) == norm {
+            hit' = i;
+        };
+    }.hit
+}
+
+/// Collects global defined symbols and picks the entry `.text` atom across [objs].
+local collect_globals(
+    objs: [ParsedObj],
+    obj_sec_base: [int],
+    sec_atom: [int],
+    atom_sect: [int],
+    is_linux: bool,
+    is_macos: bool,
+) -> MergedGlobals {
+    r = loop oi {
+        initial .gn: [Utf8String] = [];
+        initial .ga: [int] = [];
+        initial .go: [int] = [];
+        initial .ent_start = -1;
+        initial .ent_main = -1;
+        while oi < objs.len;
+        o = objs[oi];
+        base = gb(obj_sec_base, oi);
+        inn = loop si {
+            initial .n = gn;
+            initial .a = ga;
+            initial .f = go;
+            initial .es = ent_start;
+            initial .em = ent_main;
+            while si < o.sym_name.len;
+            s_sec = gb(o.sym_sec, si);
+            if gb(o.sym_global, si) == 1 && gb(o.sym_undef, si) == 0 && s_sec >= 0 {
+                at = gb(sec_atom, base + s_sec);
+                nm = o.sym_name[si] else #outOfBounds -> @sentinel "";
+                if at >= 0 && nm != "" {
+                    n' = n.push(nm);
+                    a' = a.push(at);
+                    f' = f.push(gb(o.sym_off, si));
+                    if gb(atom_sect, at) == UI_SEC[#text] {
+                        un = if is_macos then strip_leading_us(nm) else nm;
+                        if nm == "_start" || un == "_start" {
+                            es' = at;
+                        } else if nm == "main" || un == "main" {
+                            em' = at;
+                        };
+                    };
+                };
+            };
+        };
+        gn' = inn.n;
+        ga' = inn.a;
+        go' = inn.f;
+        ent_start' = inn.es;
+        ent_main' = inn.em;
+    };
+    first_text = loop a {
+        initial .hit = -1;
+        while a < atom_sect.len && hit < 0;
+        if gb(atom_sect, a) == UI_SEC[#text] {
+            hit' = a;
+        };
+    }.hit;
+    entry = if is_linux {
+        if r.ent_start >= 0 then r.ent_start else if r.ent_main >= 0 then r.ent_main else first_text
+    } else { if r.ent_main >= 0 then r.ent_main else if r.ent_start >= 0 then r.ent_start else first_text };
+    MergedGlobals(g_name: r.gn, g_atom: r.ga, g_off: r.go, entry_atom: entry)
+}
+
+/// Verifies no unreferenced undefined external symbol remains unresolved across [objs].
+local check_undef_syms(
+    objs: [ParsedObj],
+    mg: MergedGlobals,
+    is_macos: bool,
+    is_win: bool,
+    triple: Utf8String,
+) -> Utf8String = loop oi {
+    initial .err = "";
+    while oi < objs.len && err == "";
+    o = objs[oi];
+    err' = loop si {
+        initial .e = "";
+        while si < o.sym_name.len && e == "";
+        if gb(o.sym_undef, si) == 1 {
+            nm = o.sym_name[si] else #outOfBounds -> @sentinel "";
+            if nm != "" && find_global_sym(mg, nm, is_macos) < 0 {
+                ok_imp = is_macos && classify_macos_import(nm) >= 0
+                    || is_win && classify_windows_import(nm) >= 0;
+                if !ok_imp {
+                    e' = "cross_link_exe: undefined symbol `" ++ nm ++ "` for target " ++ triple;
+                };
+            };
+        };
+    }.e;
+}.err;
+
+/// Resolves one external symbol relocation against [mg] or known OS imports, failing closed if missing.
+local resolve_one_ext_reloc(
+    cur: UnitImage,
+    nm: Utf8String,
+    src_a: int,
+    r_off: int,
+    r_k: int,
+    r_add: int,
+    mg: MergedGlobals,
+    is_macos: bool,
+    is_win: bool,
+    triple: Utf8String,
+) -> UnitImage | CompileErr {
+    gi = find_global_sym(mg, nm, is_macos);
+    if gi >= 0 {
+        ui_add_reloc(cur, src_a, r_off, r_k, gb(mg.g_atom, gi), UI_TGT[#atom], r_add + gb(mg.g_off, gi))
+    } else {
+        lib = if is_macos { classify_macos_import(nm) } else if is_win { classify_windows_import(nm) } else {
+            -1
+        };
+        if lib < 0 {
+            err_backend("cross_link_exe: undefined symbol `" ++ nm ++ "` for target " ++ triple)
+        } else {
+            inm = if is_macos then strip_leading_us(nm) else nm;
+            ex = find_existing_import(cur, lib, inm);
+            imp_id = if ex >= 0 then ex else cur.imp_lib.len;
+            c1 = if ex >= 0 then cur else ui_add_import(cur, lib, inm, 0);
+            ui_add_reloc(c1, src_a, r_off, r_k, imp_id, UI_TGT[#import], r_add)
+        }
+    }
+}
+
+/// Resolves all relocations from [objs] into [img0], failing closed on any undefined symbol.
+local resolve_unit_relocs(
+    img0: UnitImage,
+    objs: [ParsedObj],
+    obj_sec_base: [int],
+    sec_atom: [int],
+    mg: MergedGlobals,
+    is_macos: bool,
+    is_win: bool,
+    triple: Utf8String,
+) -> UnitImage | CompileErr {
+    st = loop oi {
+        initial .im = img0;
+        initial .err: CompileErr | #none = #none;
+        while oi < objs.len && err is #none;
+        o = objs[oi];
+        base = gb(obj_sec_base, oi);
+        inn = loop ri {
+            initial .cur = im;
+            initial .e: CompileErr | #none = #none;
+            while ri < o.rel_kind.len && e is #none;
+            s_sec = gb(o.rel_sec, ri);
+            src_a = if s_sec >= 0 then gb(sec_atom, base + s_sec) else -1;
+            sym_i = gb(o.rel_sym, ri);
+            if src_a < 0 || sym_i < 0 || sym_i >= o.sym_name.len {
+                e' = err_backend("cross_link_exe: invalid relocation section or symbol index");
+            } else {
+                r_off = gb(o.rel_off, ri);
+                r_k = gb(o.rel_kind, ri);
+                r_add = gb(o.rel_add, ri);
+                t_sec = gb(o.sym_sec, sym_i);
+                if gb(o.sym_undef, sym_i) == 0 && t_sec >= 0 {
+                    tgt_a = gb(sec_atom, base + t_sec);
+                    if tgt_a < 0 {
+                        e' = err_backend("cross_link_exe: relocation targets non-allocatable section");
+                    } else {
+                        cur' = ui_add_reloc(
+                            cur,
+                            src_a,
+                            r_off,
+                            r_k,
+                            tgt_a,
+                            UI_TGT[#atom],
+                            r_add + gb(o.sym_off, sym_i),
+                        );
+                    };
+                } else {
+                    nm = o.sym_name[sym_i] else #outOfBounds -> @sentinel "";
+                    match resolve_one_ext_reloc(
+                        cur,
+                        nm,
+                        src_a,
+                        r_off,
+                        r_k,
+                        r_add,
+                        mg,
+                        is_macos,
+                        is_win,
+                        triple,
+                    ) {
+                        (ce is CompileErr) -> {
+                            e' = ce;
+                        },
+                        nx -> {
+                            cur' = nx;
+                        },
+                    };
+                };
+            };
+        };
+        im' = inn.cur;
+        err' = inn.e;
+    };
+    match st.err { (e is CompileErr) -> e, #none -> st.im }
+}
+
+/// Merges [objs] into a validated `UnitImage` for x86-64 or AArch64 targets.
+local build_unit_image(tgt: CrossLinkTarget, objs: [ParsedObj], triple: Utf8String) -> UnitImage
+    | CompileErr {
+    isa: IsaKind = match tgt { (#a64Linux | #a64Macos | #a64Win) -> #aarch64, _ -> #x86_64 };
+    is_linux = tgt is #x64Linux || tgt is #a64Linux;
+    is_macos = tgt is #x64Macos || tgt is #a64Macos;
+    is_win = tgt is #x64Win || tgt is #a64Win;
+    added = loop oi {
+        initial .im = unit_image_new(isa);
+        initial .bases: [int] = [];
+        initial .sa: [int] = [];
+        while oi < objs.len;
+        o = objs[oi];
+        bases*.push(sa.len);
+        inn = loop s {
+            initial .cur = im;
+            initial .map = sa;
+            while s < o.sec_class.len;
+            sc = gb(o.sec_class, s);
+            sz = gb(o.sec_size, s);
+            if sc >= UI_SEC[#text] && sc <= UI_SEC[#bss] && sz > 0 {
+                aid = cur.atom_sect.len;
+                body = if sc == UI_SEC[#bss] { fill(sz, 0) } else {
+                    append_range([], o.sec_bytes, gb(o.sec_start, s), sz)
+                };
+                cur' = ui_add_atom(cur, "s", sc, body, gb(o.sec_align, s), 0);
+                map*.push(aid);
+            } else {
+                map*.push(-1);
+            };
+        };
+        im' = inn.cur;
+        sa' = inn.map;
+    };
+    mg = collect_globals(objs, added.bases, added.sa, added.im.atom_sect, is_linux, is_macos);
+    if mg.entry_atom < 0 {
+        err_backend("cross_link_exe: no executable .text section found for target " ++ triple)
+    } else {
+        u_err = check_undef_syms(objs, mg, is_macos, is_win, triple);
+        if u_err != "" { err_backend(u_err) } else {
+            match resolve_unit_relocs(added.im, objs, added.bases, added.sa, mg, is_macos, is_win, triple) {
+                (e is CompileErr) -> e,
+                im1 -> {
+                    im2 = ui_set_entry(im1, mg.entry_atom);
+                    if is_win then ui_add_unwind(im2, mg.entry_atom, 0, 0, 0) else im2
+                },
+            }
+        }
+    }
+}
+
+/// Resolves all relocations from [objs] into [img0] for `riscv64-linux`.
+local resolve_rv64_relocs(
+    img0: Rv64Image,
+    objs: [ParsedObj],
+    bases: [int],
+    sa: [int],
+    mg: MergedGlobals,
+    triple: Utf8String,
+) -> Rv64Image | CompileErr {
+    st = loop oi {
+        initial .cur = img0;
+        initial .err = "";
+        while oi < objs.len && err == "";
+        o = objs[oi];
+        base = gb(bases, oi);
+        inn = loop ri {
+            initial .c = cur;
+            initial .e = "";
+            while ri < o.rel_kind.len && e == "";
+            src_a = gb(sa, base + gb(o.rel_sec, ri));
+            sym_i = gb(o.rel_sym, ri);
+            if src_a < 0 || sym_i < 0 || sym_i >= o.sym_name.len {
+                e' = "cross_link_exe: invalid RV64 relocation section or symbol index";
+            } else {
+                t_sec = gb(o.sym_sec, sym_i);
+                r_off = gb(o.rel_off, ri);
+                r_k = gb(o.rel_kind, ri);
+                r_add = gb(o.rel_add, ri);
+                if gb(o.sym_undef, sym_i) == 0 && t_sec >= 0 {
+                    tgt_a = gb(sa, base + t_sec);
+                    if tgt_a < 0 {
+                        e' = "cross_link_exe: RV64 relocation targets non-allocatable section";
+                    } else {
+                        c' = rv64_add_reloc(c, src_a, r_off, r_k, tgt_a, r_add + gb(o.sym_off, sym_i));
+                    };
+                } else {
+                    nm = o.sym_name[sym_i] else #outOfBounds -> @sentinel "";
+                    gi = find_global_sym(mg, nm, false);
+                    if gi < 0 {
+                        e' = "cross_link_exe: undefined symbol `" ++ nm ++ "` for target " ++ triple;
+                    } else {
+                        c' = rv64_add_reloc(
+                            c,
+                            src_a,
+                            r_off,
+                            r_k,
+                            gb(mg.g_atom, gi),
+                            r_add + gb(mg.g_off, gi),
+                        );
+                    };
+                };
+            };
+        };
+        cur' = inn.c;
+        err' = inn.e;
+    };
+    if st.err != "" then err_backend(st.err) else st.cur
+}
+
+/// Merges [objs] into a validated `Rv64Image` for `riscv64-linux`.
+local build_rv64_image(objs: [ParsedObj], triple: Utf8String) -> Rv64Image | CompileErr {
+    added = loop oi {
+        initial .im = rv64_image_new();
+        initial .bases: [int] = [];
+        initial .sa: [int] = [];
+        while oi < objs.len;
+        o = objs[oi];
+        bases*.push(sa.len);
+        inn = loop s {
+            initial .cur = im;
+            initial .map = sa;
+            while s < o.sec_class.len;
+            sc = gb(o.sec_class, s);
+            sz = gb(o.sec_size, s);
+            if sc >= 0 && sc <= 3 && sz > 0 {
+                aid = cur.atom_sect.len;
+                body = if sc == 3 { fill(sz, 0) } else {
+                    append_range([], o.sec_bytes, gb(o.sec_start, s), sz)
+                };
+                cur' = rv64_add_atom(cur, "s", sc, body, gb(o.sec_align, s));
+                map*.push(aid);
+            } else {
+                map*.push(-1);
+            };
+        };
+        im' = inn.cur;
+        sa' = inn.map;
+    };
+    mg = collect_globals(objs, added.bases, added.sa, added.im.atom_sect, true, false);
+    if mg.entry_atom < 0 {
+        err_backend("cross_link_exe: no executable .text section found for target " ++ triple)
+    } else {
+        u_err = check_undef_syms(objs, mg, false, false, triple);
+        if u_err != "" { err_backend(u_err) } else {
+            match resolve_rv64_relocs(added.im, objs, added.bases, added.sa, mg, triple) {
+                (e is CompileErr) -> e,
+                im1 -> rv64_set_entry(im1, mg.entry_atom),
+            }
+        }
+    }
+}
+
+/// Links relocatable object bytes ([user_obj] + [rt_objs]) into a standalone native executable for
+/// [target_triple] using the built-in pure-Zed linkers (`elf64_link`, `link_riscv64_linux`, `macho64_link`,
+/// `pe_coff_link`) with zero external linker or SDK dependency.
+link_obj_bytes_to_executable(
+    target_triple: Utf8String,
+    user_obj: [int[0..=255]],
+    rt_objs: [[int[0..=255]]],
+    bundle_ident: Utf8String,
+) -> [int[0..=255]] | CompileErr = match parse_link_target(target_triple) {
+    (e is CompileErr) -> e,
+    tgt -> match parse_all_objs(tgt, user_obj, rt_objs) {
+        (e is CompileErr) -> e,
+        objs -> match tgt {
+            #rv64Linux -> match build_rv64_image(objs, target_triple) {
+                (e is CompileErr) -> e,
+                rv_img -> match link_riscv64_linux(rv_img) {
+                    #linkError -> err_backend("cross_link_exe: elf64_rv64_link failed for " ++ target_triple),
+                    bs -> ints_to_u8s(bs, "riscv64-linux ELF64"),
+                },
+            },
+            _ -> match build_unit_image(tgt, objs, target_triple) {
+                (e is CompileErr) -> e,
+                img -> {
+                    ident = if bundle_ident == "" then "org.zedpl.app" else bundle_ident;
+                    linked = match tgt {
+                        (#x64Linux | #a64Linux) -> elf64_link(img),
+                        (#x64Macos | #a64Macos) -> macho64_link(img, ident),
+                        (#x64Win | #a64Win) -> pe_coff_link(img),
+                    };
+                    match linked {
+                        #linkError -> err_backend(
+                            "cross_link_exe: pure-Zed linker failed for " ++ target_triple,
+                        ),
+                        bs -> ints_to_u8s(bs, target_triple),
+                    }
+                },
+            },
+        },
+    },
+};

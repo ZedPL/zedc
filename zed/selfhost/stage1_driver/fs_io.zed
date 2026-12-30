@@ -1,19 +1,19 @@
 //! Operating-system file I/O boundary for `zed/selfhost/stage1_driver/`: UTF-8 source reading via `port(Fs)`,
-//! iterative multi-module package closure loading with per-package `zed.manifest` (`S215`/`S216`), `zed.pins`
-//! verification (`S206`), dependency capability grants (`S207`), `zed/prelude` root discovery, and binary
-//! emit.
-//!
-//! Isolated impure boundary (`grants`: `fs, foreign(c)`). Uses pure-Zed `s1_*` runtime ABI (zero direct
-//! libc/POSIX calls).
+//! iterative multi-module package closure loading with 3-tier resolution (`dylib -> .zir -> .zed`), subtree
+//! `zed.manifest` (`artifact = "dylib"`) build triggers, per-package `zed.manifest` (`S215`/`S216`),
+//! `zed.pins` verification (`S206`), dependency capability grants (`S207`), `zed/prelude` root discovery, and
+//! binary emit. Isolated impure boundary (`grants`: `fs, foreign(c)`), pure-Zed `s1_*` ABI.
 
 import stage1_driver.caps_grants.{ParsedManifest, parse_manifest_checked};
-import stage1_driver.import_scan.{scan_import_mods_with_lines_checked};
-import stage1_driver.manifest_roots.{
-    join_and_norm_path,
-    normalize_fs_path,
-    path_is_c_safe,
-    reverse_join_mod_segs,
+import stage1_driver.fs_io_tier_helpers.{
+    find_ancestor_root_with,
+    find_workspace_root_with,
+    resolve_dep_tier_with,
+    strip_artifact_manifest_keys,
 };
+import stage1_driver.import_scan.{scan_import_mods_with_lines_checked};
+import stage1_driver.lib_tier_resolver.{HostOs};
+import stage1_driver.manifest_roots.{join_and_norm_path, normalize_fs_path, path_is_c_safe};
 import stage1_driver.mod_topo.{join_dir_rel, split_path_dir_stem};
 import stage1_driver.pin_verify.{
     DiskRoots,
@@ -55,6 +55,9 @@ c_s1_argv_get: (idx: i64) -> i64 | #lost;
 @foreign("c", "s1_os_path_exists")
 c_s1_path_exists: (path: Str) -> i64 | #lost;
 
+@foreign("c", "s1_stat_mtime")
+c_s1_stat_mtime: (path: Str) -> i64 | #lost;
+
 @foreign("c", "s1_io_read_file")
 c_s1_read_file: (path: Str) -> i64 | #lost;
 
@@ -79,40 +82,43 @@ c_s1_take_bytes_arr: (raw: i64, empty: [int[0..=255]]) -> [int[0..=255]] | #lost
 @foreign("c", "s1_rc_drop")
 c_s1_rc_drop: (p: i64) -> () | #lost;
 
-local MODE_0755 = 493;
+/// Resolved Tier-3 dynlib or Tier-2 `.zir` artifact recorded for an imported module.
+struct ResolvedDylibMod {
+    mod_name: Str,
+    dylib_path: Str,
+    tier: Str,  // "dylib" | "zir" | "src"
+    meta_bytes: [int[0..=255]],
+}
 
-local MAX_BIN_READ = 16777216;
-
-local ASCII_SLASH = 47;
-
-local ERR_EPERM = 1;
-
-local ERR_EACCES = 13;
-
-local ERR_EILSEQ_WIN = 42;
-
-local ERR_EILSEQ_LINUX = 84;
-
-local ERR_EILSEQ_MAC = 92;
+/// On-demand dynlib build request triggered by an enclosing subtree `zed.manifest` (`artifact = "dylib"`).
+struct PendingDylibBuild { subtree_dir: Str, lib_stem: Str, out_dylib_path: Str, entry_mods: [Str] }
 
 /// Loaded multi-module source closure from disk ready for pure `mod_graph` compilation.
-struct DiskWorkspace { sources: Map(Str, Str), entry_name: Str }
+struct DiskWorkspace {
+    sources: Map(Str, Str),
+    entry_name: Str,
+    mod_paths: Map(Str, Str) = Map(),
+    dylib_imports: Map(Str, ResolvedDylibMod) = Map(),
+    pending_dylib_builds: [PendingDylibBuild] = [],
+}
 
 local struct DiskLoadSt {
     q: [LoadItem],
     srcs: Map(Str, Str),
+    mpaths: Map(Str, Str),
+    dmods: Map(Str, ResolvedDylibMod),
+    pbuilds: [PendingDylibBuild],
     pm_c: Map(Str, ParsedManifest),
     dep_fs: Map(Str, Map(Str, Str)),
+    os: HostOs,
     io_err: Str,
     cerr: CompileErr | #none,
 }
 
-local drop_raw_nz(p: i64) -> () {
-    if p != 0 {
-        _ = c_s1_rc_drop(p) else #lost -> @sentinel (());
-    };
+local drop_raw_nz(p: i64) -> () = if p != 0 {
+    _ = c_s1_rc_drop(p) else #lost -> @sentinel (());
     ()
-}
+} else { () };
 
 local take_owned_str(raw: i64) -> Str = if raw == 0 { "" } else {
     out = c_s1_take_str(raw, "") else #lost -> @sentinel "";
@@ -120,15 +126,13 @@ local take_owned_str(raw: i64) -> Str = if raw == 0 { "" } else {
     out
 };
 
-local empty_u8_arr() -> [int[0..=255]] = [];
-
-local take_owned_bytes_arr(raw: i64) -> [int[0..=255]] = if raw == 0 { empty_u8_arr() } else {
-    out = c_s1_take_bytes_arr(raw, empty_u8_arr()) else #lost -> @sentinel empty_u8_arr();
+local take_owned_bytes_arr(raw: i64) -> [int[0..=255]] = if raw == 0 { [] } else {
+    out = c_s1_take_bytes_arr(raw, []) else #lost -> @sentinel [];
     _ = drop_raw_nz(raw);
-    if out is [int[0..=255]] then out else empty_u8_arr()
+    if out is [int[0..=255]] then out else []
 };
 
-/// Reads a UTF-8 `.zed` source file at [path] via capability-gated `port(Fs)` (`readFile`).
+/// Reads a UTF-8 `.zed` source file at [path] via capability-checked `port(Fs)` (`readFile`).
 read_source_file(path: Str) -> Str | #ioErr(Str) = match readFile(path) {
     #notFound -> #ioErr("file not found: " ++ path),
     #permissionDenied -> #ioErr("permission denied reading: " ++ path),
@@ -144,7 +148,13 @@ os_getcwd() -> Str {
     if out == "" then "." else out
 }
 
-local canonicalize_dir(dir: Str) -> Str = if dir.byte_len > 0 && dir.byte_at(0) == ASCII_SLASH {
+/// Returns file modification timestamp in nanoseconds via `s1_stat_mtime`, or `0` if missing.
+os_file_mtime_ns(path: Str) -> int = if !path_is_c_safe(path) { 0 } else {
+    sec = int(c_s1_stat_mtime(path) else #lost -> @sentinel -1);
+    if sec <= 0 then 0 else sec * 1000000000
+};
+
+local canonicalize_dir(dir: Str) -> Str = if dir.byte_len > 0 && dir.byte_at(0) == 47 {
     normalize_fs_path(dir)
 } else {
     cwd = os_getcwd();
@@ -158,33 +168,32 @@ local os_getenv_s1(name: Str) -> Str = if !path_is_c_safe(name) { "" } else {
     take_owned_str(c_s1_getenv(name) else #lost -> @sentinel 0)
 };
 
-local os_self_exe_s1() -> Str {
-    cptr = c_s1_self_exe_path() else #lost -> @sentinel 0;
-    if cptr == 0 { "" } else { take_owned_str(c_s1_cstr_to_utf8(cptr) else #lost -> @sentinel 0) }
-}
+local detect_host_os() -> HostOs = if os_getenv_s1("OS") == "Windows_NT"
+    || os_getenv_s1("APPDATA") != ""
+    || os_getenv_s1("LOCALAPPDATA") != "" { #osWindows } else if file_exists_c("/System/Library") {
+    #osMacos
+} else { #osLinux };
 
-local os_argv0_s1() -> Str = take_owned_str(c_s1_argv_get(0) else #lost -> @sentinel 0);
-
-/// Resolves the default `libzed` package root directory in canonical precedence order:
-/// 1. `$ZED_LIBZED_DIR` env override,
-/// 2. ancestor sibling `libzed/zed.manifest` (in-repo developer checkout),
-/// 3. installed `<exe_dir>/../lib{,64}/libzed`, `~/.local/lib/libzed`, and OS/channel standard paths.
+/// Resolves the default `libzed` package root directory in canonical precedence order.
 resolve_default_libzed_root(base_dir: Str) -> Str {
-    appdata = os_getenv_s1("APPDATA");
-    local_app = os_getenv_s1("LOCALAPPDATA");
+    (appdata, local_app) = (os_getenv_s1("APPDATA"), os_getenv_s1("LOCALAPPDATA"));
     is_win = os_getenv_s1("OS") == "Windows_NT" || appdata != "" || local_app != "";
-    env_dirs = libzed_split_env_dirs(os_getenv_s1("ZED_LIBZED_DIR"), is_win);
-    env_hit = libzed_first_valid_root(env_dirs, is_win, file_exists_c);
+    env_hit = libzed_first_valid_root(
+        libzed_split_env_dirs(os_getenv_s1("ZED_LIBZED_DIR"), is_win),
+        is_win,
+        file_exists_c,
+    );
     if env_hit != "" { env_hit } else {
-        sib_hit = find_ancestor_root_by_probe(base_dir, ["libzed"], "zed.manifest");
+        sib_hit = find_ancestor_root_with(base_dir, ["libzed"], "zed.manifest", file_exists_c);
         if sib_hit != "" { sib_hit } else {
-            is_macos = !is_win && file_exists_c("/System/Library");
-            home0 = os_getenv_s1("HOME");
-            uprof = os_getenv_s1("USERPROFILE");
+            (home0, uprof) = (os_getenv_s1("HOME"), os_getenv_s1("USERPROFILE"));
             home_dir = if is_win && uprof != "" then uprof else if home0 != "" then home0 else uprof;
-            exe_p = os_self_exe_s1();
+            cptr = c_s1_self_exe_path() else #lost -> @sentinel 0;
+            exe_p = if cptr == 0 { "" } else {
+                take_owned_str(c_s1_cstr_to_utf8(cptr) else #lost -> @sentinel 0)
+            };
             argv0_p = libzed_resolve_argv0_exe_path(
-                os_argv0_s1(),
+                take_owned_str(c_s1_argv_get(0) else #lost -> @sentinel 0),
                 os_getenv_s1("PATH"),
                 is_win,
                 file_exists_c,
@@ -195,37 +204,13 @@ resolve_default_libzed_root(base_dir: Str) -> Str {
                 home_dir,
                 local_app,
                 os_getenv_s1("ProgramFiles"),
-                is_macos,
+                !is_win && file_exists_c("/System/Library"),
                 is_win,
                 false,
             );
             libzed_first_valid_root(inst_dirs, is_win, file_exists_c)
         }
     }
-}
-
-local find_workspace_root_and_mod(start_dir: Str, stem: Str) -> (Str, Str) {
-    st = loop {
-        initial .cur_dir = start_dir;
-        initial .rev_segs: [Str] = [stem];
-        initial .found = false;
-        initial done = false;
-        while !done && !found;
-        manifest = join_dir_rel(cur_dir, "zed.manifest");
-        (par_dir, leaf_dir) = split_path_dir_stem(cur_dir);
-        parent_selfhost = leaf_dir != ""
-            && par_dir != cur_dir
-            && file_exists_c(join_dir_rel(par_dir, "zed.manifest"))
-            && file_exists_c(join_dir_rel(par_dir, "span/types.zed"));
-        if file_exists_c(manifest) && !parent_selfhost {
-            found' = true;
-        } else if cur_dir == "" || cur_dir == "/" || leaf_dir == "" || par_dir == cur_dir {
-            done' = true;
-        } else {
-            (cur_dir', rev_segs') = (par_dir, rev_segs.push(leaf_dir));
-        };
-    };
-    if !st.found then (start_dir, stem) else (st.cur_dir, reverse_join_mod_segs(st.rev_segs))
 }
 
 local read_file_c_utf8(path: Str) -> Str | #ioErr(Str) = if !path_is_c_safe(path) {
@@ -235,41 +220,13 @@ local read_file_c_utf8(path: Str) -> Str | #ioErr(Str) = if !path_is_c_safe(path
     err = c_s1_last_io_errno() else #lost -> @sentinel -1;
     if err == 0 && raw != 0 { take_owned_str(raw) } else {
         _ = drop_raw_nz(raw);
-        if err == ERR_EILSEQ_LINUX || err == ERR_EILSEQ_MAC || err == ERR_EILSEQ_WIN {
+        if err == 84 || err == 92 || err == 42 {
             #ioErr("invalid UTF-8 in source file: " ++ path)
-        } else if err == ERR_EACCES || err == ERR_EPERM {
-            #ioErr("permission denied reading: " ++ path)
-        } else { #ioErr("file not found: " ++ path) }
+        } else if err == 13 || err == 1 { #ioErr("permission denied reading: " ++ path) } else {
+            #ioErr("file not found: " ++ path)
+        }
     }
 };
-
-local find_ancestor_root_by_probe(start_dir: Str, rel_dirs: [Str], probe: Str) -> Str = loop {
-    initial .cur_dir = start_dir;
-    initial .found = "";
-    initial done = false;
-    while !done && found == "";
-    hit = loop k {
-        initial .h = "";
-        while k < rel_dirs.len && h == "";
-        rd = rel_dirs[k];
-        cand = if rd == "" then cur_dir else join_dir_rel(cur_dir, rd);
-        if file_exists_c(join_dir_rel(cand, probe)) {
-            h' = cand;
-        };
-    }.h;
-    if hit != "" {
-        found' = hit;
-    } else if cur_dir == "" || cur_dir == "/" {
-        done' = true;
-    } else {
-        (par_dir, leaf_dir) = split_path_dir_stem(cur_dir);
-        if leaf_dir == "" || par_dir == cur_dir {
-            done' = true;
-        } else {
-            cur_dir' = par_dir;
-        };
-    };
-}.found;
 
 local first_existing_item(cands: [LoadItem], fallback: LoadItem) -> LoadItem = loop k {
     initial .hit = fallback;
@@ -279,6 +236,42 @@ local first_existing_item(cands: [LoadItem], fallback: LoadItem) -> LoadItem = l
         (hit', found') = (cands[k], true);
     };
 }.hit;
+
+local record_pending_build(
+    pbuilds: [PendingDylibBuild],
+    sub_dir: Str,
+    stem: Str,
+    out_p: Str,
+    dep_mod: Str,
+) -> [PendingDylibBuild] = if sub_dir == "" { pbuilds } else {
+    st = loop i {
+        initial .out: [PendingDylibBuild] = [];
+        initial .merged = false;
+        while i < pbuilds.len;
+        b = pbuilds[i];
+        if b.subtree_dir == sub_dir {
+            has_m = loop j {
+                initial .f = false;
+                while j < b.entry_mods.len && !f;
+                f' = b.entry_mods[j] == dep_mod;
+            }.f;
+            em2 = if has_m then b.entry_mods else b.entry_mods.push(dep_mod);
+            (out', merged') = (out.push(b with { entry_mods = em2 }), true);
+        } else {
+            out' = out.push(b);
+        };
+    };
+    if st.merged { st.out } else {
+        st.out.push(
+            PendingDylibBuild(
+                subtree_dir: sub_dir,
+                lib_stem: stem,
+                out_dylib_path: out_p,
+                entry_mods: [dep_mod],
+            ),
+        )
+    }
+};
 
 /// Reads and strictly validates `<dir>/zed.manifest` when present, caching by normalized directory.
 local load_pkg_manifest(dir: Str, cache: Map(Str, ParsedManifest)) -> (
@@ -291,7 +284,7 @@ local load_pkg_manifest(dir: Str, cache: Map(Str, ParsedManifest)) -> (
         if !file_exists_c(mp) { (empty_parsed_manifest(), cache.set(dir, empty_parsed_manifest())) } else {
             match read_file_c_utf8(mp) {
                 #ioErr(msg) -> err_check("unreadable zed.manifest: " ++ msg),
-                mtext -> match parse_manifest_checked(dir, mtext) {
+                mtext -> match parse_manifest_checked(dir, strip_artifact_manifest_keys(mtext)) {
                     #manifestErr(msg) -> err_check(msg),
                     pm -> (pm, cache.set(dir, pm)),
                 },
@@ -300,6 +293,44 @@ local load_pkg_manifest(dir: Str, cache: Map(Str, ParsedManifest)) -> (
     },
     pm -> (pm, cache),
 };
+
+local apply_dep_tier_step(
+    os: HostOs,
+    roots: DiskRoots,
+    ni: LoadItem,
+    dep_mod: Str,
+    dm: Map(Str, ResolvedDylibMod),
+    pb: [PendingDylibBuild],
+) -> (Map(Str, ResolvedDylibMod), [PendingDylibBuild], bool) {
+    out = resolve_dep_tier_with(
+        os,
+        ni.pkg_dir,
+        canonicalize_dir(roots.base),
+        roots.libzed,
+        canonicalize_dir(ni.fpath),
+        dep_mod,
+        file_exists_c,
+        os_file_mtime_ns,
+        read_file_c_utf8,
+        read_binary_file,
+    );
+    dm2 = if out.tier == "dylib" || out.tier == "zir" {
+        dm.set(
+            dep_mod,
+            ResolvedDylibMod(
+                mod_name: dep_mod,
+                dylib_path: out.artifact_path,
+                tier: out.tier,
+                meta_bytes: out.meta_bytes,
+            ),
+        )
+    } else { dm };
+    (
+        dm2,
+        record_pending_build(pb, out.pending_sub_dir, out.pending_stem, out.pending_out_path, dep_mod),
+        out.enqueue_src,
+    )
+}
 
 local step_load_disk_item(
     st: DiskLoadSt,
@@ -316,14 +347,22 @@ local step_load_disk_item(
                 #err(e) -> st with { cerr = #err(e) },
                 (cur_pm, pm_c2) -> {
                     srcs2 = st.srcs.set(item.mname, text);
+                    mpaths2 = st.mpaths.set(item.mname, canonicalize_dir(item.fpath));
                     dep_fs2 = record_dep_source(st.dep_fs, item, text);
                     (fdir0, _) = split_path_dir_stem(item.fpath);
                     fdir = if is_first then start_dir else fdir0;
                     match scan_import_mods_with_lines_checked(item.mname, text) {
-                        #scanErr(msg) -> st with { srcs = srcs2, pm_c = pm_c2, cerr = err_parse(msg) },
+                        #scanErr(msg) -> st with {
+                            srcs = srcs2,
+                            mpaths = mpaths2,
+                            pm_c = pm_c2,
+                            cerr = err_parse(msg),
+                        },
                         deps -> {
-                            q2 = loop k {
+                            lp = loop k {
                                 initial .qq = st.q;
+                                initial .dm = st.dmods;
+                                initial .pb = st.pbuilds;
                                 while k < deps.len;
                                 (dep_mod, dep_line) = deps[k];
                                 (cs, fb) = plan_import_candidates(item, fdir, cur_pm, roots, dep_mod);
@@ -331,11 +370,22 @@ local step_load_disk_item(
                                     imp_from = item.fpath,
                                     imp_line = dep_line,
                                 };
-                                if !srcs2.contains(ni.mname) {
-                                    qq' = qq.push(ni);
+                                if !srcs2.contains(ni.mname) && !dm.contains(ni.mname) {
+                                    (dm', pb', enq) = apply_dep_tier_step(st.os, roots, ni, dep_mod, dm, pb);
+                                    if enq {
+                                        qq' = qq.push(ni);
+                                    };
                                 };
-                            }.qq;
-                            st with { q = q2, srcs = srcs2, pm_c = pm_c2, dep_fs = dep_fs2 }
+                            };
+                            st with {
+                                q = lp.qq,
+                                srcs = srcs2,
+                                mpaths = mpaths2,
+                                dmods = lp.dm,
+                                pbuilds = lp.pb,
+                                pm_c = pm_c2,
+                                dep_fs = dep_fs2,
+                            }
                         },
                     }
                 },
@@ -350,13 +400,20 @@ local finish_disk_workspace(base_dir: Str, entry_mod: Str, st: DiskLoadSt) -> Di
     match st.cerr {
         #err(e) -> #err(e),
         #none -> {
+            ws = DiskWorkspace(
+                sources: st.srcs,
+                entry_name: entry_mod,
+                mod_paths: st.mpaths,
+                dylib_imports: st.dmods,
+                pending_dylib_builds: st.pbuilds,
+            );
             pins_p = join_dir_rel(base_dir, "zed.pins");
-            if !file_exists_c(pins_p) { DiskWorkspace(sources: st.srcs, entry_name: entry_mod) } else {
+            if !file_exists_c(pins_p) { ws } else {
                 match read_file_c_utf8(pins_p) {
                     #ioErr(msg) -> #ioErr(msg),
                     ptxt -> match verify_workspace_pins_on_load(ptxt, st.dep_fs, st.srcs) {
                         #pinErr(msg) -> err_check(msg),
-                        #ok -> DiskWorkspace(sources: st.srcs, entry_name: entry_mod),
+                        #ok -> ws,
                     },
                 }
             }
@@ -364,40 +421,46 @@ local finish_disk_workspace(base_dir: Str, entry_mod: Str, st: DiskLoadSt) -> Di
     }
 };
 
-/// Reads [entry_path] and iteratively loads all transitively imported `.zed` files across the workspace root,
-/// per-package `zed.manifest` `[dependencies]` (`S215`/`S216`), `zed.pins` (`S206`), capability grants
-/// (`S207`), `zed/prelude`, and sibling `libzed` / `selfhost` roots.
+/// Reads [entry_path] and iteratively loads all transitively imported modules across the 3-tier resolution
+/// rule (`dylib -> .zir -> .zed`), subtree `zed.manifest` (`artifact = "dylib"`), `zed.pins`, and `libzed`.
 load_workspace_from_disk(entry_path: Str) -> DiskWorkspace | #ioErr(Str) | CompileErr {
     (raw_dir, raw_stem) = split_path_dir_stem(entry_path);
     start_dir = canonicalize_dir(raw_dir);
-    (base_dir, entry_mod) = find_workspace_root_and_mod(start_dir, raw_stem);
+    (base_dir, entry_mod) = find_workspace_root_with(start_dir, raw_stem, file_exists_c);
     match load_pkg_manifest(base_dir, Map()) {
         #err(e) -> #err(e),
         (root_pm, pm_cache0) -> {
-            libzed_root = if root_pm.deps.contains("libzed") { root_pm.deps.get("libzed") } else {
+            lz = if root_pm.deps.contains("libzed") { root_pm.deps.get("libzed") } else {
                 resolve_default_libzed_root(base_dir)
             };
-            selfhost_root = find_ancestor_root_by_probe(
+            sh = find_ancestor_root_with(
                 base_dir,
                 ["", "selfhost", "zed/selfhost"],
                 "span/types.zed",
+                file_exists_c,
             );
-            prelude_rt = find_ancestor_root_by_probe(
+            pr0 = find_ancestor_root_with(
                 base_dir,
                 ["", "prelude", "zed/prelude"],
                 "rt_core/abi_layout.zed",
+                file_exists_c,
             );
-            prelude_root = if prelude_rt != "" { prelude_rt } else {
-                find_ancestor_root_by_probe(base_dir, ["", "prelude", "zed/prelude"], "core.zed")
+            pr = if pr0 != "" { pr0 } else {
+                find_ancestor_root_with(base_dir, ["", "prelude", "zed/prelude"], "core.zed", file_exists_c)
             };
-            roots = DiskRoots(
-                base: base_dir,
-                libzed: libzed_root,
-                selfhost: selfhost_root,
-                prelude: prelude_root,
+            roots = DiskRoots(base: base_dir, libzed: lz, selfhost: sh, prelude: pr);
+            st0 = DiskLoadSt(
+                q: [make_fb_load_item(entry_mod, entry_path, base_dir)],
+                srcs: Map(),
+                mpaths: Map(),
+                dmods: Map(),
+                pbuilds: [],
+                pm_c: pm_cache0,
+                dep_fs: Map(),
+                os: detect_host_os(),
+                io_err: "",
+                cerr: #none,
             );
-            ent0 = make_fb_load_item(entry_mod, entry_path, base_dir);
-            st0 = DiskLoadSt(q: [ent0], srcs: Map(), pm_c: pm_cache0, dep_fs: Map(), io_err: "", cerr: #none);
             fin = loop {
                 initial .cur = st0;
                 initial .head = 0;
@@ -418,7 +481,7 @@ write_binary_file(path: Str, bytes: [int[0..=255]]) -> #ok | #ioErr(Str) = if !p
     rc = c_s1_write_atomic(path, bytes) else #lost -> @sentinel -1;
     if rc != 0 { #ioErr("failed writing output file: " ++ path) } else {
         if output_bin_is_exec(bytes) {
-            _ = c_s1_chmod(path, MODE_0755) else #lost -> @sentinel -1;
+            _ = c_s1_chmod(path, 493) else #lost -> @sentinel -1;
         }
         #ok
     }
@@ -431,6 +494,6 @@ read_binary_file(path: Str) -> [int[0..=255]] | #ioErr(Str) = if !path_is_c_safe
     raw = c_s1_read_bytes(path) else #lost -> @sentinel 0;
     if raw == 0 { #ioErr("cannot open binary file: " ++ path) } else {
         bs = take_owned_bytes_arr(raw);
-        if bs.len > MAX_BIN_READ then #ioErr("binary exceeds 16 MiB inspection limit: " ++ path) else bs
+        if bs.len > 16777216 then #ioErr("binary exceeds 16 MiB inspection limit: " ++ path) else bs
     }
 };

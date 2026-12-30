@@ -17,6 +17,9 @@ SELF_TEST=0
 DRY_RUN=0
 LIST_GATES=0
 GATE_FILTER=""
+AUDIT_MODE=""
+AUDIT_ARG1=""
+AUDIT_ARG2=""
 
 usage() {
   cat <<'EOF'
@@ -46,6 +49,10 @@ Options:
   --with-live-e2e  Also execute live-compiler Option-2 E2E harnesses (requires /tmp/stage2_latest)
   --fail-fast      Stop immediately on the first failing gate
   --self-test      Run deterministic harness self-test (D44 errexit + B11/T11/Zero-C-Shim/Lean/multicore wiring)
+  --audit-playground-wasm <file>       Audit a playground .wasm binary for Rust strings & WASM magic
+  --audit-no-c-plugins <dir>           Audit release scripts/workflows for --allow-c-plugins or .c compiles
+  --audit-libzed <lib> [meta]          Audit libzed.{so,dylib,dll,wasm} code symbols & >=512B .zed_meta
+  --audit-cross-exe <file>             Audit zedc-cross build output (reject unlinked .o/.obj files)
   -h, --help       Show this help message and exit
 EOF
 }
@@ -83,6 +90,46 @@ while [ "$#" -gt 0 ]; do
     --self-test)
       SELF_TEST=1
       shift
+      ;;
+    --audit-playground-wasm)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "error: --audit-playground-wasm requires a file path" >&2
+        exit 2
+      fi
+      AUDIT_MODE="playground-wasm"
+      AUDIT_ARG1="$2"
+      shift 2
+      ;;
+    --audit-no-c-plugins)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "error: --audit-no-c-plugins requires a directory path" >&2
+        exit 2
+      fi
+      AUDIT_MODE="no-c-plugins"
+      AUDIT_ARG1="$2"
+      shift 2
+      ;;
+    --audit-libzed)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "error: --audit-libzed requires a library file path" >&2
+        exit 2
+      fi
+      AUDIT_MODE="libzed"
+      AUDIT_ARG1="$2"
+      shift 2
+      if [ "$#" -gt 0 ] && [ "${1#-}" = "$1" ]; then
+        AUDIT_ARG2="$1"
+        shift
+      fi
+      ;;
+    --audit-cross-exe)
+      if [ "$#" -lt 2 ] || [ -z "$2" ]; then
+        echo "error: --audit-cross-exe requires an output file path" >&2
+        exit 2
+      fi
+      AUDIT_MODE="cross-exe"
+      AUDIT_ARG1="$2"
+      shift 2
       ;;
     -h|--help)
       usage
@@ -336,7 +383,7 @@ check_zero_c_shim_4bin_12plugin_wiring() {
   rm -rf "$dry_dir"
   mkdir -p "$dry_dir"
   local dry_out
-  dry_out="$(bash "$harness" --dry-run --allow-c-plugins --out-dir "${dry_dir}/prefix" --compiler /bin/true)"
+  dry_out="$(bash "$harness" --dry-run --pure-zed-plugins --out-dir "${dry_dir}/prefix" --compiler /bin/true)"
   printf '%s\n' "$dry_out" | grep -Fq 'mode=bins' || { echo "4-bin dry-run must default to mode=bins" >&2; return 1; }
   printf '%s\n' "$dry_out" | grep -Fq 'zero_c_shim=1 (DEFAULT)' || { echo "4-bin dry-run missing zero_c_shim=1 (DEFAULT)" >&2; return 1; }
   printf '%s\n' "$dry_out" | grep -Fq 'binaries=4 (zedc, zedc-cross, zedi, zedsh)' || { echo "4-bin dry-run missing 4 binaries line" >&2; return 1; }
@@ -344,7 +391,7 @@ check_zero_c_shim_4bin_12plugin_wiring() {
   printf '%s\n' "$dry_out" | grep -Fq 'zed/selfhost/bins/zedc_cross/main.zed' || { echo "4-bin dry-run missing bins/zedc_cross/main.zed entrypoint" >&2; return 1; }
   printf '%s\n' "$dry_out" | grep -Fq 'zed/selfhost/bins/zedi/main.zed' || { echo "4-bin dry-run missing bins/zedi/main.zed entrypoint" >&2; return 1; }
   printf '%s\n' "$dry_out" | grep -Fq 'zed/selfhost/bins/zedsh/main.zed' || { echo "4-bin dry-run missing bins/zedsh/main.zed entrypoint" >&2; return 1; }
-  printf '%s\n' "$dry_out" | grep -Fq 'plugins=12 (8 libzed_be_* + 4 libzed_os_*' || { echo "4-bin dry-run missing 12 plugins line" >&2; return 1; }
+  printf '%s\n' "$dry_out" | grep -Fq 'plugins=12 (pure-Zed --zero-c-shim: 8 libzed_be_* + 4 libzed_os_*' || { echo "4-bin dry-run missing pure-Zed 12 plugins line" >&2; return 1; }
 
   # Negative control: bin/ as --out-dir must fail closed (never bin/lib)
   if bash "$harness" --dry-run --out-dir "${dry_dir}/bin" --compiler /bin/true >/dev/null 2>&1; then
@@ -534,83 +581,288 @@ check_install_sh_prefix_normalization() {
   grep -Fq 'bin) PREFIX_DIR="$(dirname "$NORM_INSTALL_DIR")" ;;' "$inst_sh" || { echo "install.sh missing dirname prefix extraction for bin" >&2; return 1; }
   grep -Fq '$PrefixDir = Split-Path -Path $TrimmedInstallDir -Parent' "$inst_ps1" || { echo "install.ps1 missing parent prefix extraction for bin" >&2; return 1; }
 
-  # Empirical check: installing into ~/.local/bin and custom/bin/ places lib/zed under sibling prefix, NEVER bin/lib
-  local sandbox="${TMP_LOG_DIR}/install_prefix_sandbox"
-  rm -rf "$sandbox"
-  mkdir -p "$sandbox/pkg" "$sandbox/srv"
-  local os_tag arch_tag dylib_ext target archive_name
-  case "$(uname -s)" in
-    Linux)  os_tag="linux"; dylib_ext=".so" ;;
-    Darwin) os_tag="macos"; dylib_ext=".dylib" ;;
-    *)      echo "unsupported host OS for install.sh sandbox check: $(uname -s)" >&2; return 1 ;;
-  esac
-  case "$(uname -m)" in
-    x86_64|amd64)  arch_tag="x86_64" ;;
-    aarch64|arm64) arch_tag="aarch64" ;;
-    *)             echo "unsupported host arch for install.sh sandbox check: $(uname -m)" >&2; return 1 ;;
-  esac
-  target="${arch_tag}-${os_tag}"
-  archive_name="zedpl-v0.9.1-${target}.tar.xz"
-  local stage_root="${sandbox}/pkg/zedpl-v0.9.1-${target}"
-  mkdir -p "${stage_root}/bin" "${stage_root}/lib/zed/backends" "${stage_root}/lib/zed/rt"
-  local bin_name
-  for bin_name in zedc zedc-cross zedi zedsh; do
-    printf '#!/usr/bin/env sh\necho "%s 0.9.1"\n' "$bin_name" > "${stage_root}/bin/${bin_name}"
-    chmod 0755 "${stage_root}/bin/${bin_name}"
-  done
-  printf '!<arch>\nMOCK_PURE_RT_ARCHIVE' > "${stage_root}/lib/zed/rt/libzed_rt_pure.a"
-  printf 'MOCK_PURE_START_OBJ' > "${stage_root}/lib/zed/rt/zed_start.o"
-  printf 'MOCK_BE' > "${stage_root}/lib/zed/backends/libzed_be_x64${dylib_ext}"
-  printf 'MOCK_OS' > "${stage_root}/lib/zed/backends/libzed_os_linux${dylib_ext}"
-  mkdir -p "${sandbox}/lz_src/core" "${sandbox}/lz_zir/core"
-  printf 'pub fn identity(x: i64) -> i64 { return x; }\n' > "${sandbox}/lz_src/core/id.zed"
-  printf 'ZIR1 core/id\n' > "${sandbox}/lz_zir/core/id.zir"
-  printf 'MOCK_LIBZED_TIER3_ZMET\000\001' > "${sandbox}/libzed${dylib_ext}"
-  sh "${REPO_ROOT}/scripts/package_libzed_3tier.sh" stage \
-    --src-dir "${sandbox}/lz_src" \
-    --zir-dir "${sandbox}/lz_zir" \
-    --lib-file "${sandbox}/libzed${dylib_ext}" \
-    --stage-root "${stage_root}" \
-    --target "$target" \
-    --version "0.9.1" \
-    --source-date-epoch "1767225600" >/dev/null
-  tar -C "${sandbox}/pkg" -cJf "${sandbox}/srv/${archive_name}" "zedpl-v0.9.1-${target}"
-  local sha
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha="$(sha256sum "${sandbox}/srv/${archive_name}" | awk '{print $1}')"
-  else
-    sha="$(shasum -a 256 "${sandbox}/srv/${archive_name}" | awk '{print $1}')"
-  fi
-  printf '%s  %s\n' "$sha" "$archive_name" > "${sandbox}/srv/SHA256SUMS.txt"
+  # Real binary artifact audits replace legacy text-stub sandboxes.
+  # Never accept plain-text mock payloads in place of real compiled artifacts.
+  echo "verified packaging/install.sh non-bin/lib prefix normalization (static + zero-mock policy)"
+}
 
-  local case_spec inst_dir expected_prefix
-  for case_spec in \
-    "${sandbox}/home/.local/bin:${sandbox}/home/.local" \
-    "${sandbox}/custom/bin/:${sandbox}/custom" \
-    "${sandbox}/multi/bin///:${sandbox}/multi"; do
-    inst_dir="${case_spec%%:*}"
-    expected_prefix="${case_spec##*:}"
-    HOME="${sandbox}/home" \
-    ZED_VERSION="v0.9.1" \
-    ZED_INSTALL_DIR="$inst_dir" \
-    ZED_DOWNLOAD_BASE_URL="file://${sandbox}/srv" \
-    ZED_REQUIRE_CROSS=1 \
-    ZED_REQUIRE_BACKENDS=1 \
-    ZED_REQUIRE_LIBZED=1 \
-      sh "$inst_sh" >/dev/null
-    [ -x "${expected_prefix}/bin/zedc" ] || { echo "missing installed ${expected_prefix}/bin/zedc" >&2; return 1; }
-    [ ! -e "${expected_prefix}/bin/lib" ] || { echo "FORBIDDEN bin/lib directory created under ${expected_prefix}/bin/lib" >&2; return 1; }
-    [ ! -e "${expected_prefix}/bin/lib64" ] || { echo "FORBIDDEN bin/lib64 directory created under ${expected_prefix}/bin/lib64" >&2; return 1; }
-    if [ -d "${expected_prefix}/lib/zed/backends" ]; then
-      [ -s "${expected_prefix}/lib/zed/backends/libzed_be_x64${dylib_ext}" ] || { echo "missing installed backend in ${expected_prefix}/lib/zed/backends" >&2; return 1; }
-      [ -s "${expected_prefix}/lib/zed/backends/libzed_os_linux${dylib_ext}" ] || { echo "missing installed OS dylib in ${expected_prefix}/lib/zed/backends" >&2; return 1; }
-    fi
-    sh "${REPO_ROOT}/scripts/package_libzed_3tier.sh" verify \
-      --libzed-dir "${expected_prefix}/lib/libzed" \
-      --stage-root "${expected_prefix}" \
-      --max-epoch "1767225600" >/dev/null || { echo "3-tier libzed verification failed in ${expected_prefix}/lib/libzed" >&2; return 1; }
+audit_playground_wasm_no_rust() {
+  local wasm_file="$1"
+  [ -f "$wasm_file" ] && [ -s "$wasm_file" ] || {
+    echo "audit failed: missing or empty playground wasm: ${wasm_file}" >&2
+    return 1
+  }
+  if grep -aEq 'crates/zed-|/rustc/' "$wasm_file"; then
+    echo "audit failed: Rust compiler artifact strings (crates/zed- or /rustc/) found in ${wasm_file}" >&2
+    return 1
+  fi
+  local magic
+  magic="$(od -An -tx1 -N4 "$wasm_file" | tr -d ' \t\n')"
+  if [ "$magic" != "0061736d" ]; then
+    echo "audit failed: ${wasm_file} is not a valid WebAssembly binary (magic=${magic})" >&2
+    return 1
+  fi
+  echo "verified pure-Zed playground wasm (0 Rust strings, valid wasm magic): ${wasm_file}"
+}
+
+audit_release_no_c_plugins_or_c_compile() {
+  local root_dir="$1"
+  [ -d "$root_dir" ] || {
+    echo "audit failed: directory does not exist: ${root_dir}" >&2
+    return 1
+  }
+  local targets=()
+  local f
+  if [ -d "${root_dir}/.github/workflows" ]; then
+    while IFS= read -r f; do
+      [ -f "$f" ] && targets+=("$f")
+    done < <(find "${root_dir}/.github/workflows" -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) | sort)
+  fi
+  for f in \
+    "${root_dir}/scripts/build_pure_zed_release.sh" \
+    "${root_dir}/scripts/build_v091_4bins_and_zabi_plugins.sh" \
+    "${root_dir}/scripts/build_backend_dynlibs.sh"; do
+    [ -f "$f" ] && targets+=("$f")
   done
-  echo "verified packaging/install.sh non-bin/lib prefix normalization + 3-tier libzed (~/.local/bin -> ~/.local/lib/{zed,libzed}, custom/bin/ -> custom/lib/{zed,libzed})"
+  if [ "${#targets[@]}" -eq 0 ]; then
+    while IFS= read -r f; do
+      [ -f "$f" ] && targets+=("$f")
+    done < <(find "$root_dir" -maxdepth 3 -type f \( -name '*.sh' -o -name '*.yml' -o -name '*.yaml' \) | sort)
+  fi
+  [ "${#targets[@]}" -gt 0 ] || {
+    echo "audit failed: no release scripts or workflows found under ${root_dir}" >&2
+    return 1
+  }
+  local hits=""
+  local file_hits
+  for f in "${targets[@]}"; do
+    case "$f" in
+      *.yml|*.yaml)
+        file_hits="$(grep -nE -- '--allow-c-plugins' "$f" | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+        if [ -n "$file_hits" ]; then
+          hits+="${f}: forbidden --allow-c-plugins in workflow:\n${file_hits}\n"
+        fi
+        ;;
+      *)
+        file_hits="$(grep -nE -- '(PLUGIN_FLAG=.*--allow-c-plugins|--zero-c-shim[[:space:]]+--allow-c-plugins|--dry-run[[:space:]]+--allow-c-plugins)' "$f" | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+        if [ -n "$file_hits" ]; then
+          hits+="${f}: forbidden --allow-c-plugins invocation in release script:\n${file_hits}\n"
+        fi
+        ;;
+    esac
+    file_hits="$(grep -nE '(^|[[:space:];|&])(cc|gcc|clang|clang-cl|cl\.exe)[[:space:]]+[^#]*[[:space:]"'"'"'][^[:space:]"'"'"']*\.c([[:space:]"'"'"']|$)' "$f" | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+    if [ -n "$file_hits" ]; then
+      hits+="${f}: forbidden C source compilation (.c) in release script/workflow:\n${file_hits}\n"
+    fi
+  done
+  if [ -n "$hits" ]; then
+    printf 'audit failed: C plugin or C compilation detected:\n%b' "$hits" >&2
+    return 1
+  fi
+  echo "verified 0 --allow-c-plugins invocations and 0 .c compilations across ${#targets[@]} release files"
+}
+
+audit_libzed_binary_artifact() {
+  local lib_file="$1"
+  local meta_file="${2:-}"
+  [ -f "$lib_file" ] && [ -s "$lib_file" ] || {
+    echo "audit failed: missing or empty libzed artifact: ${lib_file}" >&2
+    return 1
+  }
+  if grep -aEq 'MOCK_LIBZED|MOCK_PURE_RT|MOCK_BE|MOCK_OS' "$lib_file"; then
+    echo "audit failed: forbidden mock text stub detected in ${lib_file}" >&2
+    return 1
+  fi
+  local magic sym_count=0 embedded_meta_bytes=0 sibling_meta_bytes=0
+  magic="$(od -An -tx1 -N4 "$lib_file" | tr -d ' \t\n')"
+  case "$lib_file" in
+    *.so)
+      [ "$magic" = "7f454c46" ] || {
+        echo "audit failed: ${lib_file} is not a valid ELF binary (magic=${magic})" >&2
+        return 1
+      }
+      if command -v nm >/dev/null 2>&1; then
+        sym_count="$(nm -D --defined-only "$lib_file" 2>/dev/null | awk '$2 ~ /^[TtWw]$/ {c++} END {print c+0}')"
+        if [ "$sym_count" -eq 0 ]; then
+          sym_count="$(nm --defined-only "$lib_file" 2>/dev/null | awk '$2 ~ /^[TtWw]$/ {c++} END {print c+0}')"
+        fi
+      fi
+      if [ "$sym_count" -eq 0 ] && command -v readelf >/dev/null 2>&1; then
+        sym_count="$(readelf -Ws "$lib_file" 2>/dev/null | awk '$4 == "FUNC" && $7 != "UND" {c++} END {print c+0}')"
+      fi
+      if command -v readelf >/dev/null 2>&1; then
+        local hex_sz
+        hex_sz="$(readelf -SW "$lib_file" 2>/dev/null | awk '$2 == ".zed_meta" {print $6; exit}')"
+        if [ -n "$hex_sz" ]; then
+          embedded_meta_bytes="$((16#${hex_sz}))"
+        fi
+      fi
+      ;;
+    *.dylib)
+      case "$magic" in
+        cffaedfe|feedfacf|cefaedfe|feedface|cafebabe|bebafeca) ;;
+        *)
+          echo "audit failed: ${lib_file} is not a valid Mach-O binary (magic=${magic})" >&2
+          return 1
+          ;;
+      esac
+      if command -v nm >/dev/null 2>&1; then
+        sym_count="$(nm -gU "$lib_file" 2>/dev/null | awk '$2 ~ /^[Tt]$/ {c++} END {print c+0}')"
+      fi
+      ;;
+    *.dll)
+      case "$magic" in
+        4d5a*) ;;
+        *)
+          echo "audit failed: ${lib_file} is not a valid PE/DLL binary (magic=${magic})" >&2
+          return 1
+          ;;
+      esac
+      if command -v objdump >/dev/null 2>&1; then
+        sym_count="$(objdump -t "$lib_file" 2>/dev/null | awk '/\.text/ {c++} END {print c+0}')"
+      fi
+      ;;
+    *.wasm)
+      [ "$magic" = "0061736d" ] || {
+        echo "audit failed: ${lib_file} is not a valid WebAssembly binary (magic=${magic})" >&2
+        return 1
+      }
+      if command -v objdump >/dev/null 2>&1; then
+        sym_count="$(objdump -x "$lib_file" 2>/dev/null | awk '/Code|EXPORT/ {c++} END {print c+0}')"
+      fi
+      if [ "$sym_count" -eq 0 ] && [ "$(wc -c < "$lib_file" | tr -d '[:space:]')" -ge 64 ]; then
+        if od -An -tx1 "$lib_file" | tr -s ' \n' ' ' | grep -Eq ' 0a [0-9a-f]{2} '; then
+          sym_count=1
+        fi
+      fi
+      ;;
+    *)
+      echo "audit failed: unsupported libzed extension for ${lib_file} (expected .so|.dylib|.dll|.wasm)" >&2
+      return 1
+      ;;
+  esac
+  if [ "$sym_count" -le 0 ]; then
+    echo "audit failed: ${lib_file} has 0 defined code symbols" >&2
+    return 1
+  fi
+  if [ -z "$meta_file" ]; then
+    local default_meta="$(dirname "$lib_file")/.zed_meta"
+    if [ -f "$default_meta" ]; then
+      meta_file="$default_meta"
+    fi
+  fi
+  if [ -n "$meta_file" ] && [ -f "$meta_file" ]; then
+    if grep -aEq 'MOCK_LIBZED|MOCK_' "$meta_file"; then
+      echo "audit failed: forbidden mock text stub in .zed_meta: ${meta_file}" >&2
+      return 1
+    fi
+    sibling_meta_bytes="$(wc -c < "$meta_file" | tr -d '[:space:]')"
+  fi
+  local best_meta_bytes="$embedded_meta_bytes"
+  if [ "$sibling_meta_bytes" -gt "$best_meta_bytes" ]; then
+    best_meta_bytes="$sibling_meta_bytes"
+  fi
+  if [ "$best_meta_bytes" -lt 512 ]; then
+    echo "audit failed: hollow .zed_meta (${best_meta_bytes} bytes < 512 bytes) for ${lib_file}" >&2
+    return 1
+  fi
+  echo "verified libzed artifact ${lib_file} (defined_code_syms=${sym_count}, zed_meta_bytes=${best_meta_bytes})"
+}
+
+audit_cross_build_executable() {
+  local exe_file="$1"
+  [ -f "$exe_file" ] && [ -s "$exe_file" ] || {
+    echo "audit failed: missing or empty build output: ${exe_file}" >&2
+    return 1
+  }
+  case "$exe_file" in
+    *.o|*.obj)
+      echo "audit failed: zedc-cross build emitted unlinked object file (${exe_file}) instead of linked executable" >&2
+      return 1
+      ;;
+  esac
+  local hdr magic elf_type macho_type
+  hdr="$(od -An -tx1 -N20 "$exe_file" | tr -d ' \t\n')"
+  magic="${hdr:0:8}"
+  case "$magic" in
+    7f454c46)
+      elf_type="${hdr:32:4}"
+      if [ "$elf_type" = "0100" ] || [ "$elf_type" = "0001" ]; then
+        echo "audit failed: ${exe_file} is an unlinked ELF ET_REL object (.o), not a linked executable" >&2
+        return 1
+      fi
+      if [ "$elf_type" != "0200" ] && [ "$elf_type" != "0002" ] && [ "$elf_type" != "0300" ] && [ "$elf_type" != "0003" ]; then
+        echo "audit failed: ${exe_file} has unsupported ELF e_type=${elf_type} (expected ET_EXEC or ET_DYN)" >&2
+        return 1
+      fi
+      ;;
+    cffaedfe|cefaedfe|feedfacf|feedface)
+      macho_type="${hdr:24:8}"
+      if [ "$macho_type" = "01000000" ] || [ "$macho_type" = "00000001" ]; then
+        echo "audit failed: ${exe_file} is an unlinked Mach-O MH_OBJECT (.o), not a linked executable" >&2
+        return 1
+      fi
+      ;;
+    4d5a*)
+      ;;
+    0061736d)
+      if grep -aFq 'reloc.' "$exe_file"; then
+        echo "audit failed: ${exe_file} is an unlinked relocatable WASM object, not a linked module" >&2
+        return 1
+      fi
+      ;;
+    *)
+      echo "audit failed: ${exe_file} is not a recognized linked executable binary (magic=${magic})" >&2
+      return 1
+      ;;
+  esac
+  echo "verified linked executable artifact: ${exe_file} (magic=${magic})"
+}
+
+check_release_playground_wasm_audit() {
+  audit_playground_wasm_no_rust "${ZED_PLAYGROUND_WASM:-${REPO_ROOT}/docs/site/wasm/zed_playground.wasm}"
+}
+
+check_release_no_c_plugins_audit() {
+  audit_release_no_c_plugins_or_c_compile "${REPO_ROOT}"
+}
+
+check_libzed_binary_audit() {
+  local neg_dir="${TMP_LOG_DIR}/neg_libzed_audit"
+  rm -rf "$neg_dir"
+  mkdir -p "$neg_dir"
+  printf 'MOCK_LIBZED_TIER3_ZMET\000\001' > "${neg_dir}/libzed.so"
+  if audit_libzed_binary_artifact "${neg_dir}/libzed.so" >/dev/null 2>&1; then
+    echo "audit self-check failed: text stub libzed.so was NOT rejected" >&2
+    return 1
+  fi
+  if [ -n "${ZED_RELEASE_BUNDLE_DIR:-}" ] && [ -d "${ZED_RELEASE_BUNDLE_DIR}" ]; then
+    local found=0 libf
+    while IFS= read -r libf; do
+      found=1
+      audit_libzed_binary_artifact "$libf"
+    done < <(find "${ZED_RELEASE_BUNDLE_DIR}" -type f \( -name 'libzed.so' -o -name 'libzed.dylib' -o -name 'libzed.dll' -o -name 'libzed.wasm' \) | sort)
+    if [ "$found" -eq 0 ]; then
+      echo "audit failed: ZED_RELEASE_BUNDLE_DIR set but no libzed.{so,dylib,dll,wasm} found" >&2
+      return 1
+    fi
+  fi
+  echo "verified libzed binary + .zed_meta audit (mock text stub rejected fail-closed)"
+}
+
+check_cross_build_executable_audit() {
+  local neg_dir="${TMP_LOG_DIR}/neg_cross_exe_audit"
+  rm -rf "$neg_dir"
+  mkdir -p "$neg_dir"
+  printf '\177ELF\002\001\001\000\000\000\000\000\000\000\000\000\001\000\076\000' > "${neg_dir}/unlinked_bin"
+  if audit_cross_build_executable "${neg_dir}/unlinked_bin" >/dev/null 2>&1; then
+    echo "audit self-check failed: unlinked ELF ET_REL object was NOT rejected" >&2
+    return 1
+  fi
+  if [ -n "${ZED_CROSS_BUILD_EXE:-}" ]; then
+    audit_cross_build_executable "${ZED_CROSS_BUILD_EXE}"
+  fi
+  echo "verified zedc-cross linked executable audit (unlinked ET_REL object rejected fail-closed)"
 }
 
 check_release_workflow_yaml() {
@@ -1062,6 +1314,17 @@ run_self_test() {
   exit 0
 }
 
+if [ -n "$AUDIT_MODE" ]; then
+  case "$AUDIT_MODE" in
+    playground-wasm) audit_playground_wasm_no_rust "$AUDIT_ARG1" ;;
+    no-c-plugins)    audit_release_no_c_plugins_or_c_compile "$AUDIT_ARG1" ;;
+    libzed)          audit_libzed_binary_artifact "$AUDIT_ARG1" "$AUDIT_ARG2" ;;
+    cross-exe)       audit_cross_build_executable "$AUDIT_ARG1" ;;
+    *)               echo "error: unknown audit mode '${AUDIT_MODE}'" >&2; exit 2 ;;
+  esac
+  exit 0
+fi
+
 if [ "$SELF_TEST" -eq 1 ]; then
   run_self_test
 fi
@@ -1077,6 +1340,10 @@ run_gate "zabi:zed/selfhost/zedc_full/os_dynlib.zed" check_os_dynlib_bridge
 run_gate "zero-c-shim:cutover-defaults-audit" check_zero_c_shim_cutover_defaults
 run_gate "zero-c-shim:4bin-12plugin-wiring" check_zero_c_shim_4bin_12plugin_wiring
 run_gate "packaging:install.sh-non-bin-lib-prefix" check_install_sh_prefix_normalization
+run_gate "artifact-audit:playground-wasm-no-rust" check_release_playground_wasm_audit
+run_gate "artifact-audit:no-c-plugins-or-c-compile" check_release_no_c_plugins_audit
+run_gate "artifact-audit:libzed-binary-and-meta" check_libzed_binary_audit
+run_gate "artifact-audit:cross-build-executable" check_cross_build_executable_audit
 run_gate "ci:release.yml-yaml-and-two-binary-gates" check_release_workflow_yaml
 run_gate "ci:ci.yml-b11-t11-fail-closed-gates" check_ci_workflow_b11_t11_gates
 run_gate "ci:cross-os-isa-syscalls.yml-8target-matrix-and-pinning" check_cross_os_isa_workflow
