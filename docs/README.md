@@ -49,6 +49,7 @@ Long-form conceptual guides and walkthroughs live in the canonical **[`ZedPL/zed
 | [GitHub Releases](https://github.com/ZedPL/zedc/releases) | Release announcements, multi-platform binaries, and changelogs (`docs/RELEASE_NOTES_*.md`). |
 | [`TWO_AXIS_COMPILER_SPECIALIZATION.md`](TWO_AXIS_COMPILER_SPECIALIZATION.md) | Normative specification for `CompilerBuild = HostSpec × CompilerTargetProfile` compile-time (stage 0, `S0`) specialization. |
 | [`ZERO_ALIAS_BEYOND_PERCEUS_SPEC.md`](ZERO_ALIAS_BEYOND_PERCEUS_SPEC.md) | Normative specification for zero-aliasing Perceus extensions, static invariants, and Lean 4 soundness obligations. |
+| [`POST_091_PHYSICAL_LAYOUT_PLAN.md`](POST_091_PHYSICAL_LAYOUT_PLAN.md) | Scheduled post-`v0.9.1` plan for compiler-chosen physical memory layouts (axis permutation, AoS↔SoA/AoSoA, wavefront DP & rolling ring buffers, bit-packing) and prelude un-hardwiring. |
 | [`site/`](site/) | Interactive browser playground, API docs, and 8-lesson showcase site deployed to [zedpl.org](https://zedpl.org/). |
 | [`assets/`](assets/) | Repository banner and logo ([`assets/banner.svg`](assets/banner.svg), [`assets/logo.png`](assets/logo.png)). |
 
