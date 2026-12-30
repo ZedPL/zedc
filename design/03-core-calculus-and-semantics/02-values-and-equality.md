@@ -196,19 +196,33 @@ is identically `!(a == b)`):
 
 ### Natural Total Order vs Value Equality
 
-**Normative.** Keys, sorting (`.sort`, `.orderedValues`), and ordered maps
-require a strict total order (`surface_order`), whereas numeric comparison
+**Normative.** Keys, sorting (`.sort`, `.sortBy`, `.orderedValues`), and ordered maps/sets
+obey **one single unified canonical natural total order (`surface_order`)** across every
+type and every nesting depth, shared identically between AOT binaries (`s1_nat_key_cmp` /
+`s1_arr_sort_dir`) and the `zedi` interpreter (`ws_val_cmp`), whereas numeric comparison
 operators (`<`, `<=`, `>`, `>=`, `==`) obey IEEE 754 value semantics.
 
 | Carrier | Value Equality (`==`) | Key / Sort Total Order (`surface_order`) |
 |---|---|---|
-| `Int`, `Rat` | Mathematical `=` | Mathematical `<` |
+| `()` (Unit) | `() == ()` | Always equal (`0`) |
 | `Bool` | `false == false`, `true == true` | `false < true` |
-| `f64`, `f32`, `f16`, `bf16` | `-0.0 == +0.0`; `NaN != NaN` | IEEE `totalOrder`: `-Inf < finite < -0.0 < +0.0 < finite < +Inf < canonical NaN` |
-| `Utf8String` / `Utf16String` / `Utf32String` | Exact code-point equality | Lexicographic Unicode scalar value order (identical to UTF-8 unsigned byte order) |
-| `U8String` / `Bytes` | Byte-for-byte equality | Lexicographic unsigned byte order |
-| Tuples / Records | Componentwise `==` | Lexicographic by index (tuple) or declared/canonical field order (record) |
-| Atoms / Unions | Tag + payload `==` | Tag order (lexicographic or declared `order(#declared)`), then payload lexicographically |
+| `Int` (`i64`/BigInt), `i128`, `u64`, `u128` | Mathematical `=` | Exact mathematical `<` (unsigned order crossing `2^63` for `u64` and `2^127` for `u128`) |
+| `Rat` | Reduced rational `=` | Exact mathematical `<` (`a.num * b.den < b.num * a.den`, arbitrary-precision safe) |
+| `f64`, `f32`, `f16`, `bf16`, `f128` | `-0.0 == +0.0`; `NaN != NaN` | IEEE `totalOrder`: `-Inf < finite < -0.0 < +0.0 < finite < +Inf < NaN` (all `NaN`s compare equal `0` for sort stability; float keys remain rejected in `Map`/`Set` via `E_INVALID_KEY_TYPE`) |
+| `Utf8String` / `Utf16String` / `Utf32String` | Exact code-point equality | Lexicographic Unicode scalar value order (identical to UTF-8 unsigned byte order; prefix `<` longer) |
+| `U8String` / `Bytes` | Byte-for-byte equality | Lexicographic unsigned byte order (prefix `<` longer) |
+| Tuples `(T0, T1, ...)` | Componentwise `==` | Lexicographic by index `0..<n` using each element type's `surface_order` |
+| Lists / Arrays `[T]` | Elementwise `==` | Lexicographic by index `0..<min(la, lb)` using `T`'s `surface_order`, then shorter length `<` longer |
+| Named `struct S { f0, f1, ... }` | Fieldwise `==` | Lexicographic in **exact source declaration field order** (`f0`, `f1`, ...; matching compiled `S1Box` layout) |
+| Anonymous records `{ a: T, b: U }` | Fieldwise `==` | Lexicographic in **canonical sorted field-name order** (matching structural record equivalence) |
+| `Map(K, V)` | Domain & value `==` | **AVL-shape-independent semantic order:** lexicographic over canonical in-order `(k, v)` pairs sorted by `K`'s `surface_order`, then map length |
+| `Set(K)` | Element membership `==` | **AVL-shape-independent semantic order:** lexicographic over canonical in-order elements sorted by `K`'s `surface_order`, then set length |
+| Atoms / Tagged Unions | Tag + payload `==` | Variant tag order (or declared `order(#declared)`), then payload lexicographically using each payload type's `surface_order` |
+
+Because `surface_order` recurses structurally across arbitrary combinations (e.g.,
+`[(u64, [StructKey])]`, `Map(Map(int, int), rat)`, `[Job]` where `Job` contains `f64`
+fields), two semantically equal maps built via different insertion orders ALWAYS compare
+equal (`0`) and produce identical sort results and `Map(Map(K, V), W)` lookups.
 
 **Important Distinction (`-0.0` vs `+0.0`).** Under `==`, `-0.0 == +0.0` is
 `true`. Under key and sort ordering (`surface_order`), `-0.0 < +0.0` ensures a

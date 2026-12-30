@@ -143,24 +143,52 @@ spec-versioned catalog of syntactic and algebraic witnesses (in addition to
 
 ---
 
-## 3.3 Ranking, Sort Stability, and `.orderedValues`
+## 3.3 Ranking, Sort Stability, Custom Comparators, and Sort-Once Index Reuse
 
 **Normative.** Sorting and dense ranking convert an arbitrary ordered level into
-a dense rank family `int[0..<n] -> V`:
+a dense rank family `int[0..<n] -> V` using Zed's unified canonical natural
+order ([Section 2.3](./02-values-and-equality.md#natural-total-order-vs-value-equality))
+or an explicit comparator:
 
 - **`m.orderedValues`:** Bijectively reindexes `m : K ->? V` onto `0..<m::len`
-  in `m`'s key order.
-- **`m.sort(asc k1, desc k2, ...)`:** Reindexes `m` onto `0..<m::len` ordered
-  lexicographically by the specified key projections (`asc` / `desc`).
+  in `m`'s canonical key order.
+- **`xs.sort` / `xs.sort()` / `xs.sort(#asc | #desc)`:** Stable-sorts `[T]` in
+  ascending or descending canonical natural order across **any** type `T`
+  (primitives including `u64`/`i128`/`u128`/`rat`/`f64`, strings/`Bytes`,
+  tuples, nested lists, declaration-order `struct`s, sorted-field-name anonymous
+  records, AVL-shape-independent `Map`/`Set`, and tagged unions).
+- **`xs.sortBy(k)` / `xs.sortBy(k, #asc | #desc)` / `m.sort(asc k1, desc k2, ...)`:**
+  Stable-sorts by projected keys using each key type's canonical natural order.
+- **Custom comparators (`xs.sort(cmp)` / `xs.sortWith(cmp)` / `xs.sort_with(cmp)`):**
+  Accepts a total comparator `(T, T) -> int` returning `< 0`, `0`, or `> 0`.
+  Unannotated comparator lambdas infer parameter types `(T, T) -> int` from the
+  receiver element type (`xs.sort((a, b) -> b - a)`).
 
 ### Sort Stability Theorem
 
 **Normative.** Whenever two entries `k_a ↦ v_a` and `k_b ↦ v_b` compare equal
-on every sort criterion in `m.sort(...)`, their relative order is broken
-**strictly by `m`'s source key order (`k_a < k_b`)**. Because `m`'s keys are
-distinct and totally ordered (otherwise `sort` requires an explicit tie-breaker
-completing the order), every sort defines a **unique deterministic bijection**,
-independent of sorting algorithm or parallel partitioning.
+(`cmp == 0`) on every sort criterion in `m.sort(...)`, `xs.sortBy(...)`, or
+`xs.sortWith(cmp)`, their relative order is broken **strictly by source key/index
+order (`k_a < k_b`)**. Because source keys are distinct and totally ordered,
+every sort defines a **unique deterministic bijection**, independent of sorting
+algorithm or parallel partitioning, and bit-identical between `zedc` and `zedi`.
+
+### Sort-Once Guarantee and Derived-Map Sorted-Key Index Inheritance
+
+**Normative.** To eliminate redundant `O(n log n)` re-sorting across pipelines:
+
+1. **Sort-once reuse:** Arrays and `Map` key arrays retain certified sort-order
+   metadata (exact comparator/direction fingerprint). A subsequent `.sort(#asc)`
+   on an already-ascending array reuses the array in `O(1)`; requesting the
+   opposite direction (`.sort(#desc)` on an ascending array, or `.sort(#asc)` on
+   a descending array) runs an `O(n)` **stable run-preserving block-reverse**
+   (reversing blocks while keeping equal-key runs in original source order,
+   preserving exact tie stability without re-sorting). Any mutation (`.set`,
+   `.push`, `.pop`) soundly invalidates the sort metadata.
+2. **Derived-map sorted-key index inheritance:** When a map `m2` is derived from
+   `m1` with an identical key domain (`m1.map(f)`, `m1.set(existing_k, v)`), the
+   runtime copies `m1`'s cached sorted-key index onto `m2` so downstream
+   `m2.keys()` and `.sort` reuse the existing sorted order in `O(1)`/`O(n)`.
 
 ---
 
