@@ -1,0 +1,188 @@
+//! Pure-Zed (`PortCaps = []`) `.zed_got` (`Zed-RELRO`) dynamic library call-plan builder and Low-ZIR call
+//! lowering (`zed/selfhost/stage1_driver/lower_dylib_call.zed`).
+//!
+//! Lowers Zed-to-Zed dynamic library calls to a fast `.zed_got` slot load guarded by a `call_once` check
+//! (`s1_zabi_user_dl_lazy_bind_zed` on cold path) followed by a direct `IR_CALL_INDIRECT` preserving Perceus
+//! RC ownership in registers — zero C trampolines, zero `ZedRtContextV1` marshaling.
+
+PortCaps = [];
+
+import inst.{CC_NE};
+import ir.{IR_CALL, IR_CMP, IR_RODATA_ADDR, TY_F64, TY_I64};
+import stage1_driver.ir_build.{
+    irb_append,
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_load_i64,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi1,
+    irb_push_call_args,
+};
+import stage1_driver.ir_build_ext.{irb_emit_call_indirect, irb_mark_rc, irb_sym_addr_pc32};
+import stage1_driver.lower_frames.{Emit, ExtPool, ext_pool_intern};
+import stage1_driver.rodata.{RodataPool, rodata_intern_str};
+import stage1_driver.s1_types.{S1Type};
+
+/// Target descriptor for a Zed-native dynamic library call lowered through a `.zed_got` slot.
+struct DylibCallTarget {
+    dylib_path: Utf8String,
+    zed_name: Utf8String,
+    sig_hash_lo: int,
+    sig_hash_hi: int,
+    slot_idx: int,
+    arity: int,
+    ret_ty: S1Type,
+}
+
+/// Deterministic `.zed_got` slot assignment plan across imported Zed dynamic libraries.
+struct DylibGotPlan {
+    dylib_paths: [Utf8String],
+    targets: Map(Utf8String, DylibCallTarget),
+    eager_relro: bool,
+}
+
+local ZED_GOT_PAGE_OFF = 4096;
+
+local ZED_GOT_TABLE_SYM = "__zed_got_table";
+
+local ZED_LAZY_BIND_SYM = "s1_zabi_user_dl_lazy_bind_zed";
+
+local str_lt(a: Utf8String, b: Utf8String) -> bool {
+    ab = a.bytes();
+    bb = b.bytes();
+    n = if ab.len < bb.len { ab.len } else { bb.len };
+    st = loop i {
+        initial .cmp = 0;
+        while i < n && cmp == 0;
+        ca = ab[i] else #outOfBounds -> @sentinel 0;
+        cb = bb[i] else #outOfBounds -> @sentinel 0;
+        if ca < cb {
+            cmp' = -1;
+        } else if ca > cb {
+            cmp' = 1;
+        };
+    }.cmp;
+    if st != 0 { st < 0 } else { ab.len < bb.len }
+}
+
+local insert_str_sorted(xs: [Utf8String], s: Utf8String) -> [Utf8String] {
+    pos = loop i {
+        initial .idx = xs.len;
+        while i < xs.len && idx == xs.len;
+        cur = xs[i] else #outOfBounds -> @sentinel "";
+        if str_lt(s, cur) {
+            idx' = i;
+        };
+    }.idx;
+    loop i {
+        initial .out: [Utf8String] = [];
+        while i <= xs.len;
+        elem = if i < pos { xs[i] else #outOfBounds -> @sentinel "" } else if i == pos { s } else {
+            xs[i - 1] else #outOfBounds -> @sentinel ""
+        };
+        out*.push(elem);
+    }.out
+}
+
+local sort_paths(ks: [Utf8String]) -> [Utf8String] = loop i {
+    initial .out: [Utf8String] = [];
+    while i < ks.len;
+    out' = insert_str_sorted(out, ks[i] else #outOfBounds -> @sentinel "");
+}.out;
+
+local ret_rc_kind(ty: S1Type) -> int = match ty {
+    #int -> 2,
+    #str -> 1,
+    #bytes -> 1,
+    #struct(_) -> 1,
+    #record(_, _) -> 1,
+    #tuple(_) -> 1,
+    #array(_) -> 1,
+    #dense(_, _, _) -> 1,
+    #map(_, _) -> 1,
+    #set(_) -> 1,
+    #iset -> 1,
+    #zset -> 1,
+    #fn(_, _) -> 1,
+    _ -> 0,
+};
+
+/// Builds a deterministic [DylibGotPlan] assigning contiguous `.zed_got` slots (`0..N-1`) across all imported
+/// Zed-native targets in [dylib_imports].
+build_dylib_got_plan(dylib_imports: Map(Utf8String, [DylibCallTarget]), eager_relro: bool) -> DylibGotPlan {
+    paths = sort_paths(dylib_imports.keys());
+    st = loop pi {
+        initial .next_slot = 0;
+        initial .tgts: Map(Utf8String, DylibCallTarget) = Map();
+        while pi < paths.len;
+        p = paths[pi] else #outOfBounds -> @sentinel "";
+        xs = dylib_imports.get(p) else #notFound -> [];
+        inner = loop ti {
+            initial .sl = next_slot;
+            initial .m = tgts;
+            while ti < xs.len;
+            t0 = xs[ti]
+                else #outOfBounds -> @sentinel DylibCallTarget(
+                    dylib_path: p,
+                    zed_name: "",
+                    sig_hash_lo: 0,
+                    sig_hash_hi: 0,
+                    slot_idx: sl,
+                    arity: 0,
+                    ret_ty: #int,
+                );
+            t1 = t0 with { dylib_path = p, slot_idx = sl };
+            m' = m.set(t1.zed_name, t1);
+            sl' = sl + 1;
+        };
+        next_slot' = inner.sl;
+        tgts' = inner.m;
+    };
+    DylibGotPlan(dylib_paths: paths, targets: st.tgts, eager_relro:)
+}
+
+/// Emits Low-ZIR for a `.zed_got` dynamic library call to [tgt] with argument vregs [arg_vregs]: loads
+/// `.zed_got[slot_idx]`, guards cold lazy binding via `s1_zabi_user_dl_lazy_bind_zed`, and invokes the
+/// resolved function pointer directly with `IR_CALL_INDIRECT` preserving Perceus RC ownership in registers.
+emit_dylib_got_call_ir(em: Emit, tgt: DylibCallTarget, arg_vregs: [int], exts: ExtPool, rd: RodataPool) -> (
+    Emit,
+    int,
+    ExtPool,
+    RodataPool,
+) {
+    (exts1, sym_tbl) = ext_pool_intern(exts, 0, ZED_GOT_TABLE_SYM);
+    (b0, tbl_ptr) = irb_sym_addr_pc32(em.b, sym_tbl);
+    (b1, slot_fn) = irb_load_i64(b0, tbl_ptr, ZED_GOT_PAGE_OFF + tgt.slot_idx * 8);
+    (b2, zero_v) = irb_const_i64(b1, 0);
+    (b3, is_bound) = irb_emit(b2, IR_CMP, TY_I64, slot_fn, zero_v, CC_NE, 0, 0);
+    then_blk = b3.block_start.len;
+    (b4, br_idx) = irb_emit_br_placeholder(b3, is_bound, then_blk);
+    (b5, _fast_blk) = irb_open_block(b4);
+    (b6, jmp_fast) = irb_emit_jmp_placeholder(b5);
+    (b7, slow_blk) = irb_open_block(b6);
+    b8 = irb_patch_br_else(b7, br_idx, slow_blk);
+    (rd1, path_off) = rodata_intern_str(rd, tgt.dylib_path);
+    (b9, path_v) = irb_append(b8, IR_RODATA_ADDR, TY_I64, 0, 0, 0, path_off, 0);
+    (rd2, name_off) = rodata_intern_str(rd1, tgt.zed_name);
+    (b10, name_v) = irb_append(b9, IR_RODATA_ADDR, TY_I64, 0, 0, 0, name_off, 0);
+    (b11, slot_v) = irb_const_i64(b10, tgt.slot_idx);
+    (b12, lo_v) = irb_const_i64(b11, tgt.sig_hash_lo);
+    (b13, hi_v) = irb_const_i64(b12, tgt.sig_hash_hi);
+    (exts2, sym_bind) = ext_pool_intern(exts1, 0, ZED_LAZY_BIND_SYM);
+    (b14, astart, alen) = irb_push_call_args(b13, [tbl_ptr, slot_v, path_v, name_v, lo_v, hi_v]);
+    (b15, bound_fn) = irb_emit(b14, IR_CALL, TY_I64, sym_bind, astart, alen, 0, 0);
+    (b16, jmp_slow) = irb_emit_jmp_placeholder(b15);
+    (b17, join_blk) = irb_open_block(b16);
+    (b18, fn_ptr) = irb_block_param(b17);
+    b19 = irb_patch_jmp_phi1(b18, jmp_fast, join_blk, fn_ptr, slot_fn);
+    b20 = irb_patch_jmp_phi1(b19, jmp_slow, join_blk, fn_ptr, bound_fn);
+    ir_ret_ty = if tgt.ret_ty is #f64 { TY_F64 } else { TY_I64 };
+    (b21, ret_vreg) = irb_emit_call_indirect(b20, fn_ptr, arg_vregs, ir_ret_ty);
+    rk = ret_rc_kind(tgt.ret_ty);
+    b22 = if rk != 0 { irb_mark_rc(b21, ret_vreg, rk) } else { b21 };
+    (Emit(b: b22, exts: exts2), ret_vreg, exts2, rd2)
+}
