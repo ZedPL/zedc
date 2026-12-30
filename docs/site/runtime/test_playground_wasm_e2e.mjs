@@ -263,7 +263,7 @@ async function main() {
     'loop i {',
     '  initial .acc = 0;',
     '  while i < 5;',
-    "  acc' = acc + i;",
+    "  .acc' = .acc + i;",
     '}.acc',
   ].join('\n');
   const evalLoopDotAcc = invokeRawAbi(exports, 'eval_zed', loopDotAccSrc).parsed;

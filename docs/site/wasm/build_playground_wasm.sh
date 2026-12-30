@@ -108,7 +108,7 @@ assert.equal(r1.ok, true, `smoke[1] struct failed: ${JSON.stringify(r1)}`);
 assert.equal(r1.value, '42', `smoke[1] expected 42, got ${r1.value}`);
 
 // 2. Loop + accumulator
-const r2 = callAbi('eval_zed', "main() -> int = loop i { initial .acc = 0; while i < 10; acc' = acc + i; }.acc;");
+const r2 = callAbi('eval_zed', "main() -> int = loop i { initial .acc = 0; while i < 10; .acc' = .acc + i; }.acc;");
 assert.equal(r2.ok, true, `smoke[2] loop failed: ${JSON.stringify(r2)}`);
 assert.equal(r2.value, '45', `smoke[2] expected 45, got ${r2.value}`);
 
