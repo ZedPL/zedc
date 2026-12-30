@@ -3829,16 +3829,10 @@ stage_backend_dynlibs_bundle() {
   local ld_bin="${10:-}"
   local dylib_ext norm_stage_dir backends_dir stub_dir stem
   if [ "$zero_c_shim" -eq 1 ] && ! is_wasi_target "$target_id"; then
-    if [ "$pure_zed_plugins" -eq 1 ]; then
-      if [ "$target_id" != "x86_64-linux" ]; then
-        die "--pure-zed-plugins currently supports x86_64-linux and wasm32-wasi (got: ${target_id})"
-      fi
-      echo "==> Building 12 pure-Zed ZABI v1 backend/OS plugins (${target_id}, 0 C compiler invocations) via scripts/build_backend_dynlibs.sh --zero-c-shim..." >&2
-    elif [ "$allow_c_plugins" -ne 1 ]; then
-      die "--zero-c-shim refuses C-template backend plugin compilation via scripts/build_backend_dynlibs.sh (12 native ZABI v1 plugins still require a C compiler; omit plugins with --skip-plugins or opt in explicitly with --allow-c-plugins)"
-    else
-      echo "==> NOTE (--zero-c-shim --allow-c-plugins): compiling 12 ZABI v1 backend plugins from C template via scripts/build_backend_dynlibs.sh (C compiler still required for plugins)" >&2
+    if [ "$allow_c_plugins" -eq 1 ]; then
+      die "C-template backend plugin compilation has been removed; all 12 backend/OS plugins compile directly from pure-Zed sources via --pure-zed-plugins"
     fi
+    echo "==> Building 12 pure-Zed ZABI v1 backend/OS plugins (${target_id}, 0 C compiler invocations) via scripts/build_backend_dynlibs.sh --zero-c-shim..." >&2
   fi
   norm_stage_dir="$stage_dir"
   while [ "$norm_stage_dir" != "/" ] && [ "${norm_stage_dir%/}" != "$norm_stage_dir" ]; do
@@ -3992,61 +3986,8 @@ synthesize_libzed_zir_tree() {
       emitted_cnt=$((emitted_cnt + 1))
     done
     [ "$emitted_cnt" -gt 0 ] || die "synthesize_libzed_zir_tree: emitted 0 .zir files"
-  elif command -v node >/dev/null 2>&1; then
-    node - "$src_dir" "$zir_dir" "$target_id" "$expected_ver" <<'NODE'
-const crypto = require("node:crypto");
-const fs = require("node:fs");
-const path = require("node:path");
-
-const [srcDir, zirDir, targetId, ver] = process.argv.slice(2);
-
-function walk(dir, acc) {
-  for (const ent of fs.readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
-    const full = path.join(dir, ent.name);
-    if (ent.isSymbolicLink()) continue;
-    if (ent.isDirectory()) walk(full, acc);
-    else if (ent.isFile() && ent.name.endsWith(".zed")) acc.push(full);
-  }
-}
-
-const allZed = [];
-walk(srcDir, allZed);
-const nonTest = allZed.filter((f) => {
-  const rel = path.relative(srcDir, f).split(path.sep).join("/");
-  return !rel.includes("/tests/") && !rel.startsWith("tests/") && !rel.endsWith("_test.zed") && !rel.endsWith("_tests.zed");
-});
-const chosen = nonTest.length > 0 ? nonTest : allZed;
-if (chosen.length === 0) {
-  console.error(`synthesize_libzed_zir_tree: no .zed files in ${srcDir}`);
-  process.exit(1);
-}
-
-for (const full of chosen) {
-  const rel = path.relative(srcDir, full).split(path.sep).join("/");
-  const zirRel = rel.replace(/\.zed$/, ".zir");
-  const outPath = path.join(zirDir, zirRel);
-  fs.mkdirSync(path.dirname(outPath), { recursive: true });
-  const raw = fs.readFileSync(full);
-  const sha = crypto.createHash("sha256").update(raw).digest("hex");
-  const mod = rel.replace(/\.zed$/, "").replaceAll("/", ".");
-  const payload = `ZIR\x00v1\nmodule=${mod}\nsource=${rel}\ntarget=${targetId}\nversion=${ver}\nsrc_sha256=${sha}\n`;
-  fs.writeFileSync(outPath, payload, { mode: 0o644 });
-}
-NODE
   else
-    local f rel zir_rel out_f mod_name src_sha
-    while IFS= read -r f; do
-      [ -n "$f" ] || continue
-      rel="${f#"${src_dir%/}/"}"
-      zir_rel="${rel%.zed}.zir"
-      out_f="${zir_dir}/${zir_rel}"
-      mkdir -p "$(dirname "$out_f")"
-      mod_name="$(printf '%s' "${rel%.zed}" | tr '/' '.')"
-      src_sha="$(sha256_file "$f")"
-      printf 'ZIR\0v1\nmodule=%s\nsource=%s\ntarget=%s\nversion=%s\nsrc_sha256=%s\n' \
-        "$mod_name" "$rel" "$target_id" "$expected_ver" "$src_sha" > "$out_f"
-      chmod 0644 "$out_f"
-    done < <(find "$src_dir" -type f -name '*.zed' | LC_ALL=C sort)
+    die "synthesize_libzed_zir_tree: real compiler binary with emit-zir is required (synthetic ZIR\0v1 fallback removed; pass compiler_bin or set ZED_EMIT_ZIR_BIN)"
   fi
   dir_has_files_with_ext "$zir_dir" ".zir" || die "failed to synthesize Tier 2 zir/ tree in ${zir_dir}"
 }
@@ -4057,232 +3998,40 @@ emit_libzed_tier3_artifact() {
   local build_dir="$3"
   local out_lib="$4"
   local ld_override="${5:-}"
-  local meta_payload="ZMET\x00\x01schema_version=libzed.meta/v1;package=libzed;abi=zabi-v1;version=${expected_ver};target=${target_id}"
+  local src_dir="${6:-}"
+  local compiler_bin="${7:-${ZED_EMIT_ZIR_BIN:-}}"
   mkdir -p "$(dirname "$out_lib")"
 
+  local entry_zed=""
+  if [ -n "$src_dir" ] && [ -f "${src_dir}/lib.zed" ]; then
+    entry_zed="${src_dir}/lib.zed"
+  elif [ -n "$src_dir" ]; then
+    entry_zed="$(find "$src_dir" -type f -name '*.zed' ! -path '*/tests/*' ! -name '*_test.zed' ! -name '*_tests.zed' | LC_ALL=C sort | head -n 1)"
+  fi
+  [ -n "$entry_zed" ] && [ -f "$entry_zed" ] \
+    || die "emit_libzed_tier3_artifact: missing libzed .zed entry under '${src_dir}' (Node/C99 stubs removed)"
+
+  local dylib_builder="$compiler_bin"
+  if [ -n "$compiler_bin" ]; then
+    local sib_cross
+    sib_cross="$(dirname "$compiler_bin")/zedc-cross"
+    if [ -x "$sib_cross" ]; then
+      dylib_builder="$sib_cross"
+    fi
+  fi
+  [ -n "$dylib_builder" ] && [ -x "$dylib_builder" ] \
+    || die "emit_libzed_tier3_artifact: real pure-Zed compiler binary required to compile Tier 3 libzed for ${target_id} (Node/C99 stubs removed)"
+
+  if [ -n "$ld_override" ]; then
+    ZED_LD="$ld_override" "$dylib_builder" build --emit=dylib --target "$target_id" "$entry_zed" -o "$out_lib" \
+      || die "emit_libzed_tier3_artifact: pure-Zed build --emit=dylib failed for ${target_id}"
+  else
+    "$dylib_builder" build --emit=dylib --target "$target_id" "$entry_zed" -o "$out_lib" \
+      || die "emit_libzed_tier3_artifact: pure-Zed build --emit=dylib failed for ${target_id}"
+  fi
   case "$target_id" in
-    wasm32-wasi|wasm32-wasip1|wasm32)
-      command -v node >/dev/null 2>&1 || die "node required to emit Tier 3 libzed.wasm for ${target_id}"
-      node - "$out_lib" "$expected_ver" "$target_id" <<'NODE'
-const fs = require("node:fs");
-const [outPath, ver, tgt] = process.argv.slice(2);
-function uleb(v) {
-  let x = BigInt(v);
-  const out = [];
-  while (true) {
-    const b = Number(x & 0x7fn);
-    x >>= 7n;
-    if (x !== 0n) out.push(b | 0x80);
-    else { out.push(b); return Buffer.from(out); }
-  }
-}
-function section(id, payload) {
-  return Buffer.concat([Buffer.from([id]), uleb(payload.length), payload]);
-}
-function vec(items) {
-  return Buffer.concat([uleb(items.length), ...items]);
-}
-function name(s) {
-  const b = Buffer.from(s, "utf8");
-  return Buffer.concat([uleb(b.length), b]);
-}
-const typeSec = section(1, vec([Buffer.from([0x60, 0x00, 0x01, 0x7e])]));
-const funcSec = section(3, vec([uleb(0)]));
-const memSec = section(5, vec([Buffer.concat([Buffer.from([0x00]), uleb(1)])]));
-const expSec = section(
-  7,
-  vec([
-    Buffer.concat([name("memory"), Buffer.from([0x02]), uleb(0)]),
-    Buffer.concat([name("__zed_libzed_abi_v1"), Buffer.from([0x00]), uleb(0)]),
-  ]),
-);
-const body0 = Buffer.from([0x00, 0x42, 0x01, 0x0b]); // 0 locals; i64.const 1; end
-const codeSec = section(10, vec([Buffer.concat([uleb(body0.length), body0])]));
-const zmet = Buffer.concat([
-  Buffer.from([0x5a, 0x4d, 0x45, 0x54, 0x00, 0x01]),
-  Buffer.from(`schema_version=libzed.meta/v1;package=libzed;abi=zabi-v1;version=${ver};target=${tgt}\n`, "utf8"),
-]);
-const customSec = section(0, Buffer.concat([name("zed_meta"), zmet]));
-const wasm = Buffer.concat([
-  Buffer.from([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00]),
-  typeSec,
-  funcSec,
-  memSec,
-  expSec,
-  codeSec,
-  customSec,
-]);
-fs.writeFileSync(outPath, wasm, { mode: 0o644 });
-NODE
-      chmod 0644 "$out_lib"
-      ;;
-    *-linux)
-      # Pure Zero-C-Shim ELF64 ET_DYN shared library with embedded .zed_meta section (0 glibc deps, 0 C compiler).
-      command -v node >/dev/null 2>&1 || die "node required to emit Tier 3 ELF64 object for ${target_id}"
-      local obj_path="${build_dir}/libzed_tier3_${target_id}.o"
-      local e_machine=62
-      case "$target_id" in
-        x86_64-linux)  e_machine=62 ;;
-        aarch64-linux) e_machine=183 ;;
-        riscv64-linux) e_machine=243 ;;
-        *) die "unsupported Linux target for Tier 3 libzed.so: ${target_id}" ;;
-      esac
-      node - "$obj_path" "$e_machine" "$expected_ver" "$target_id" <<'NODE'
-const fs = require("node:fs");
-const [outObj, emachStr, ver, tgt] = process.argv.slice(2);
-const eMachine = Number(emachStr);
-const eFlags = eMachine === 243 ? 0x00000004 : 0; // EF_RISCV_FLOAT_ABI_DOUBLE for riscv64
-const meta = Buffer.concat([
-  Buffer.from([0x5a, 0x4d, 0x45, 0x54, 0x00, 0x01]),
-  Buffer.from(`schema_version=libzed.meta/v1;package=libzed;abi=zabi-v1;version=${ver};target=${tgt}\0`, "utf8"),
-]);
-const shstrtab = Buffer.from("\0.zed_meta\0.symtab\0.strtab\0.shstrtab\0.note.GNU-stack\0", "ascii");
-const strtab = Buffer.from("\0__zed_libzed_meta_v1\0", "ascii");
-// 2 symbols: STN_UNDEF (0) + STB_GLOBAL STT_OBJECT __zed_libzed_meta_v1 in section 1 (.zed_meta)
-const symtab = Buffer.alloc(48, 0);
-symtab.writeUInt32LE(1, 24);         // st_name = "__zed_libzed_meta_v1"
-symtab[28] = (1 << 4) | 1;           // STB_GLOBAL | STT_OBJECT
-symtab[29] = 0;                      // STV_DEFAULT
-symtab.writeUInt16LE(1, 30);         // st_shndx = 1 (.zed_meta)
-symtab.writeBigUInt64LE(0n, 32);     // st_value = 0
-symtab.writeBigUInt64LE(BigInt(meta.length), 40);
-
-function alignUp(n, a) { return (n + a - 1) & ~(a - 1); }
-let off = 64;
-const metaOff = alignUp(off, 8); off = metaOff + meta.length;
-const symOff = alignUp(off, 8); off = symOff + symtab.length;
-const strOff = off; off = strOff + strtab.length;
-const shstrOff = off; off = shstrOff + shstrtab.length;
-const shOff = alignUp(off, 8);
-const total = shOff + 6 * 64;
-
-const buf = Buffer.alloc(total, 0);
-// ELF64 header
-buf[0] = 0x7f; buf[1] = 0x45; buf[2] = 0x4c; buf[3] = 0x46;
-buf[4] = 2; buf[5] = 1; buf[6] = 1; // ELFCLASS64, ELFDATA2LSB, EV_CURRENT
-buf.writeUInt16LE(1, 16);           // ET_REL
-buf.writeUInt16LE(eMachine, 18);
-buf.writeUInt32LE(1, 20);           // EV_CURRENT
-buf.writeBigUInt64LE(BigInt(shOff), 40);
-buf.writeUInt32LE(eFlags, 48);
-buf.writeUInt16LE(64, 52);          // e_ehsize
-buf.writeUInt16LE(64, 58);          // e_shentsize
-buf.writeUInt16LE(6, 60);           // e_shnum
-buf.writeUInt16LE(4, 62);           // e_shstrndx = 4 (.shstrtab)
-
-meta.copy(buf, metaOff);
-symtab.copy(buf, symOff);
-strtab.copy(buf, strOff);
-shstrtab.copy(buf, shstrOff);
-
-function writeShdr(idx, nameOff, type, flags, offset, size, link, info, align, entsize) {
-  const p = shOff + idx * 64;
-  buf.writeUInt32LE(nameOff, p);
-  buf.writeUInt32LE(type, p + 4);
-  buf.writeBigUInt64LE(BigInt(flags), p + 8);
-  buf.writeBigUInt64LE(0n, p + 16);
-  buf.writeBigUInt64LE(BigInt(offset), p + 24);
-  buf.writeBigUInt64LE(BigInt(size), p + 32);
-  buf.writeUInt32LE(link, p + 40);
-  buf.writeUInt32LE(info, p + 44);
-  buf.writeBigUInt64LE(BigInt(align), p + 48);
-  buf.writeBigUInt64LE(BigInt(entsize), p + 56);
-}
-
-writeShdr(0, 0, 0, 0, 0, 0, 0, 0, 0, 0);
-writeShdr(1, 1, 1, 2, metaOff, meta.length, 0, 0, 8, 0); // .zed_meta: SHT_PROGBITS, SHF_ALLOC
-writeShdr(2, 11, 2, 0, symOff, symtab.length, 3, 1, 8, 24); // .symtab
-writeShdr(3, 19, 3, 0, strOff, strtab.length, 0, 0, 1, 0); // .strtab
-writeShdr(4, 27, 3, 0, shstrOff, shstrtab.length, 0, 0, 1, 0); // .shstrtab
-writeShdr(5, 37, 1, 0, shstrOff + shstrtab.length, 0, 0, 0, 1, 0); // .note.GNU-stack
-
-fs.writeFileSync(outObj, buf);
-NODE
-      local elf_ld=""
-      if [ -n "$ld_override" ] && command -v "$ld_override" >/dev/null 2>&1; then
-        elf_ld="$ld_override"
-      elif command -v ld.lld >/dev/null 2>&1; then
-        elf_ld="ld.lld"
-      elif [ "$target_id" = "riscv64-linux" ] && command -v riscv64-linux-gnu-ld >/dev/null 2>&1; then
-        elf_ld="riscv64-linux-gnu-ld"
-      elif [ "$target_id" = "aarch64-linux" ] && command -v aarch64-linux-gnu-ld >/dev/null 2>&1; then
-        elf_ld="aarch64-linux-gnu-ld"
-      elif command -v ld >/dev/null 2>&1; then
-        elf_ld="ld"
-      else
-        die "no ELF linker (ld.lld or ld) found to link Tier 3 libzed.so for ${target_id}"
-      fi
-      "$elf_ld" -shared -nostdlib --build-id=none \
-        -soname libzed.so \
-        -z relro -z now -z noexecstack \
-        "$obj_path" -o "$out_lib"
-      chmod 0755 "$out_lib"
-      ;;
-    *-macos)
-      local c_src="${build_dir}/libzed_tier3_${target_id}.c"
-      local obj_path="${build_dir}/libzed_tier3_${target_id}.o"
-      local macho_arch="" macho_triple=""
-      case "$target_id" in
-        x86_64-macos)  macho_arch="x86_64"; macho_triple="x86_64-apple-darwin" ;;
-        aarch64-macos) macho_arch="arm64";  macho_triple="arm64-apple-darwin" ;;
-        *) die "unsupported macOS target for Tier 3 libzed.dylib: ${target_id}" ;;
-      esac
-      cat > "$c_src" <<EOF
-__attribute__((visibility("default"), used, section("__ZED,__zed_meta")))
-const unsigned char __zed_libzed_meta_v1[] = "${meta_payload}";
-__attribute__((visibility("default")))
-long long __zed_libzed_abi_v1(void) { return 1LL; }
-EOF
-      if [ "$(uname -s 2>/dev/null || echo Linux)" = "Darwin" ]; then
-        clang -arch "$macho_arch" -std=c99 -O2 -g0 -fPIC -fvisibility=hidden \
-          -ffreestanding -fno-builtin -fno-stack-protector \
-          -dynamiclib -nostdlib \
-          -Wl,-install_name,@rpath/libzed.dylib \
-          "$c_src" -o "$out_lib"
-      else
-        command -v clang >/dev/null 2>&1 || die "clang required to cross-build Tier 3 libzed.dylib for ${target_id}"
-        command -v ld64.lld >/dev/null 2>&1 || die "ld64.lld required to cross-build Tier 3 libzed.dylib for ${target_id}"
-        clang --target="$macho_triple" -std=c99 -O2 -g0 -fPIC -fvisibility=hidden \
-          -ffreestanding -fno-builtin -fno-stack-protector -c "$c_src" -o "$obj_path"
-        ld64.lld -arch "$macho_arch" -platform_version macos 12.0 12.0 -dylib \
-          -install_name "@rpath/libzed.dylib" "$obj_path" -o "$out_lib"
-      fi
-      chmod 0755 "$out_lib"
-      ;;
-    *-windows)
-      local c_src="${build_dir}/libzed_tier3_${target_id}.c"
-      local obj_path="${build_dir}/libzed_tier3_${target_id}.o"
-      local pe_triple="" pe_machine=""
-      case "$target_id" in
-        x86_64-windows)  pe_triple="x86_64-pc-windows-msvc";  pe_machine="x64" ;;
-        aarch64-windows) pe_triple="aarch64-pc-windows-msvc"; pe_machine="arm64" ;;
-        *) die "unsupported Windows target for Tier 3 libzed.dll: ${target_id}" ;;
-      esac
-      cat > "$c_src" <<EOF
-__declspec(dllexport) __attribute__((used, section(".zedmeta")))
-const unsigned char __zed_libzed_meta_v1[] = "${meta_payload}";
-__declspec(dllexport)
-long long __zed_libzed_abi_v1(void) { return 1LL; }
-EOF
-      if command -v clang >/dev/null 2>&1 && command -v lld-link >/dev/null 2>&1; then
-        clang --target="$pe_triple" -std=c99 -O2 -g0 -fvisibility=hidden \
-          -ffreestanding -fno-builtin -fno-stack-protector -c "$c_src" -o "$obj_path"
-        lld-link /nologo /dll /noentry "/machine:${pe_machine}" "/out:${out_lib}" "$obj_path" >/dev/null
-        rm -f "${out_lib%.dll}.lib" "${out_lib%.dll}.exp"
-      elif [ "$target_id" = "x86_64-windows" ] && command -v x86_64-w64-mingw32-gcc >/dev/null 2>&1; then
-        x86_64-w64-mingw32-gcc -std=c99 -O2 -g0 -ffreestanding -fno-builtin -fno-stack-protector \
-          -shared -nostdlib "$c_src" -o "$out_lib"
-      elif [ "$target_id" = "aarch64-windows" ] && command -v aarch64-w64-mingw32-gcc >/dev/null 2>&1; then
-        aarch64-w64-mingw32-gcc -std=c99 -O2 -g0 -ffreestanding -fno-builtin -fno-stack-protector \
-          -shared -nostdlib "$c_src" -o "$out_lib"
-      else
-        die "clang+lld-link (or mingw-w64) required to build Tier 3 libzed.dll for ${target_id}"
-      fi
-      chmod 0755 "$out_lib"
-      ;;
-    *)
-      die "unsupported target for Tier 3 libzed artifact: ${target_id}"
-      ;;
+    wasm32*) chmod 0644 "$out_lib" ;;
+    *)       chmod 0755 "$out_lib" ;;
   esac
   [ -s "$out_lib" ] || die "failed to produce Tier 3 libzed artifact: ${out_lib}"
 }
@@ -4346,7 +4095,7 @@ stage_libzed_3tier_bundle() {
     resolved_lib="${ZED_LIBZED_DIR}/${lib_name}"
   else
     resolved_lib="${build_dir}/libzed_tier3_${target_id}/${lib_name}"
-    emit_libzed_tier3_artifact "$target_id" "$expected_ver" "$build_dir" "$resolved_lib" "$ld_override"
+    emit_libzed_tier3_artifact "$target_id" "$expected_ver" "$build_dir" "$resolved_lib" "$ld_override" "$resolved_src" "$compiler_bin"
   fi
 
   echo "==> Staging 3-tier libzed (${target_id}, SOURCE_DATE_EPOCH=${sde}, T0<T1<T2<=SDE) into ${norm_stage_dir}/${lib_subdir}/libzed..." >&2
@@ -6724,31 +6473,25 @@ const SPECS = {
       "cross_live_loader", "cross_dynlib_dispatch", "cross_main",
       "zedi_main", "zedsh_main", "repl_tty",
     ],
-    allowedMeta: new Set([
-      "zedc_full_target_types__target_emit_options_kintex7",
-      "zedc__full_target__types$target_emit_options_kintex7",
-      "target__types$target_emit_options_kintex7",
-    ]),
   },
   "zedc-cross": {
     forbidden: ["zedi_main", "zedsh_main", "repl_tty", "dispatch_zedi_repl", "dispatch_zedsh_shell"],
-    allowedMeta: new Set(),
   },
   zedi: {
     forbidden: [
       "kintex7", "ptx", "spirv", "be_mcu", "libzed_be_", "os_dynlib",
-      "cross_live_loader", "stage1_driver", "compiler_cli_core",
+      "cross_live_loader", "stage1_driver$compiler", "lower_expr", "ir_opt_",
+      "x64_full", "elf64_emit", "arm64_", "riscv64_", "wasm_", "compiler_cli_core",
       "zedsh_main", "dispatch_zedsh_shell",
     ],
-    allowedMeta: new Set(),
   },
   zedsh: {
     forbidden: [
       "kintex7", "ptx", "spirv", "be_mcu", "libzed_be_", "os_dynlib",
-      "cross_live_loader", "stage1_driver", "compiler_cli_core",
+      "cross_live_loader", "stage1_driver$compiler", "lower_expr", "ir_opt_",
+      "x64_full", "elf64_emit", "arm64_", "riscv64_", "wasm_", "compiler_cli_core",
       "zedi_main", "dispatch_zedi_repl",
     ],
-    allowedMeta: new Set(),
   },
 };
 
@@ -6771,11 +6514,7 @@ const hits = [];
 const metaNotes = [];
 for (const sym of [...syms].sort()) {
   const low = sym.toLowerCase();
-  if (spec.allowedMeta.has(sym) || low.includes("target_emit_options_kintex7")) {
-    metaNotes.push(sym);
-    continue;
-  }
-  if (spec.forbidden.some((tok) => low.includes(tok)) || (binName === "zedc" && low.includes("kintex7"))) {
+  if (spec.forbidden.some((tok) => low.includes(tok))) {
     hits.push(sym);
   }
 }

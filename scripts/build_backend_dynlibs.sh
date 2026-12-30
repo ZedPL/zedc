@@ -412,8 +412,15 @@ build_one_plugin() {
 
   rm -f "$out_file"
 
+  local builder_bin="$ZEDC_BIN"
+  local sibling_cross
+  sibling_cross="$(dirname "$ZEDC_BIN")/zedc-cross"
+  if [ -x "$sibling_cross" ]; then
+    builder_bin="$sibling_cross"
+  fi
+
   local -a build_cmd=(
-    "$ZEDC_BIN" build
+    "$builder_bin" build
     --emit=dylib
     --target "$TARGET_TRIPLE"
     "$zed_abs"

@@ -1,0 +1,280 @@
+//! Strictly tree-shaken host-only x86-64 ELF64 `.so` dynamic library emitter for standalone `zedc`
+//! (`zed/selfhost/bins/zedc_host/host_x64_dylib_emit.zed`, `PortCaps = []`).
+//!
+//! Compiles checked workspace sources into real x86-64 PIC machine code + `.zed_abi` + full AST `.zed_meta`
+//! (`ZMET\x00\x01`) via `zedc_full.target_emit_dylib` with ZERO cross-ISA (`arm64`/`riscv64`/`wasm`/`gpu`/
+//! `mcu`/`fpga`) imports.
+
+PortCaps = [];
+
+import bins.zedc_host.host_x64_emit.{lower_host_workspace_fns};
+import dynlib.zabi_visibility_export as vis;
+import elf64.{compose_units};
+import ir.{IrFunc};
+import lower.{UnitImage};
+import span.source_file.{utf8_byte_slice};
+import stage1_driver.compiler_static_gate.{run_workspace_static_checks};
+import stage1_driver.ir_opt_pipeline.{optimize_workspace_full_for_target};
+import stage1_driver.mod_graph.{ParsedUnit, WorkspaceEnv, build_workspace_env};
+import stage1_driver.overload.{
+    decl_export_c_sym,
+    decl_export_zed_sym,
+    decl_has_export_c,
+    decl_has_export_zed,
+};
+import stage1_driver.s1_types.{S1Type, s1_type_describe};
+import stage1_driver.types.{CompileErr, FnSig, err_backend, err_check};
+import stage1_driver.verify_unit.{compile_one_verified_unit};
+import stage1_driver.zabi_zed_meta_codec.{zabi_encode_zed_meta};
+import stage1_driver.zabi_zed_meta_extract.{extract_workspace_zed_meta_with_sources};
+import syntax.ast.{AstArena, arena_decl};
+import syntax.ast.ids.{DeclId};
+import zedc_full.target_emit_dylib as dy;
+
+local type Str = Utf8String;
+
+local ASCII_SLASH = 47;
+
+local ASCII_DOT = 46;
+
+local to_u8(v: int) -> int[0..=255] = if v < 0 { 0 } else if v > 255 { 255 } else { v };
+
+local ty_c_safe(ty: S1Type) -> bool = match ty {
+    (#int | #intW(_, _) | #f64 | #floatW(_) | #bool | #unit | #void) -> true,
+    _ -> false,
+};
+
+local sig_c_safe(sig: FnSig) -> bool = ty_c_safe(sig.ret_type)
+    && loop i {
+        initial .ok = true;
+        while i < sig.param_types.len && ok;
+        ok' = ty_c_safe(sig.param_types[i]);
+    }.ok;
+
+local fmt_sig(sig: FnSig) -> Str {
+    ps = loop i {
+        initial .out = "";
+        while i < sig.param_types.len;
+        part = s1_type_describe(sig.param_types[i]);
+        out' = if i == 0 then part else out ++ ", " ++ part;
+    }.out;
+    "(" ++ ps ++ ") -> " ++ s1_type_describe(sig.ret_type)
+}
+
+local unwrap_decl(a: AstArena, raw_id: DeclId) -> DeclId = loop {
+    initial .cur = raw_id;
+    while arena_decl(a, cur) is #annotated(_);
+    cur' = match arena_decl(a, cur) { #annotated(an) -> an.decl, _ -> cur };
+}.cur;
+
+local raw_decl_map(u: ParsedUnit) -> Map(int, DeclId) = loop i {
+    initial .m: Map(int, DeclId) = Map();
+    while i < u.top_decls.len;
+    raw = u.top_decls[i];
+    m' = m.set(unwrap_decl(u.arena, raw), raw);
+}.m;
+
+/// Extracts a clean library stem from an output or entry path (stripping directory and extension).
+host_dylib_stem_from_path(path: Str) -> Str {
+    n = path.byte_len;
+    sl = loop {
+        initial .k = n - 1;
+        initial .hit = -1;
+        while k >= 0 && k < n && hit < 0;
+        if (path.byte_at(k) else #outOfBounds -> @sentinel 0) == ASCII_SLASH {
+            hit' = k;
+        } else {
+            k' = k - 1;
+        };
+    }.hit;
+    base = if sl >= 0 { utf8_byte_slice(path, sl + 1, n) else #none -> @sentinel path } else { path };
+    bn = base.byte_len;
+    dt = loop {
+        initial .k = bn - 1;
+        initial .hit = -1;
+        while k >= 0 && k < bn && hit < 0;
+        if (base.byte_at(k) else #outOfBounds -> @sentinel 0) == ASCII_DOT {
+            hit' = k;
+        } else {
+            k' = k - 1;
+        };
+    }.hit;
+    if dt > 0 { utf8_byte_slice(base, 0, dt) else #none -> @sentinel base } else { base }
+}
+
+local build_sym_spec(u: ParsedUnit, raw_id: DeclId, sig: FnSig) -> vis.DylibSymbolSpec | CompileErr {
+    has_ec = raw_id >= 0 && decl_has_export_c(u.arena, u.it, raw_id);
+    has_ez = raw_id >= 0 && decl_has_export_zed(u.arena, u.it, raw_id);
+    tsig = fmt_sig(sig);
+    if has_ec && has_ez {
+        err_check("function `" ++ sig.name ++ "` cannot carry both `@export_c` and `@export_zed`")
+    } else if has_ec {
+        ec_a = decl_export_c_sym(u.arena, u.it, raw_id);
+        c_nm = if ec_a != "" then ec_a else sig.name;
+        vis.DylibSymbolSpec(
+            zed_name: if u.name != "" then u.name ++ "::" ++ sig.name else sig.name,
+            export_kind: #exportC,
+            c_export_name: c_nm,
+            type_sig: tsig,
+            abi_tag: "c_abi_v1",
+            is_generic: false,
+            is_c_abi_safe: sig_c_safe(sig),
+            is_runtime_sym: false,
+        )
+    } else if has_ez || !sig.is_local {
+        ez_a = if raw_id >= 0 then decl_export_zed_sym(u.arena, u.it, raw_id) else "";
+        z_nm = if ez_a != "" { ez_a } else if u.name != "" { u.name ++ "::" ++ sig.name } else { sig.name };
+        vis.DylibSymbolSpec(
+            zed_name: z_nm,
+            export_kind: #zedNative,
+            c_export_name: "",
+            type_sig: tsig,
+            abi_tag: "zabi_v1",
+            is_generic: false,
+            is_c_abi_safe: false,
+            is_runtime_sym: false,
+        )
+    } else {
+        vis.DylibSymbolSpec(
+            zed_name: if sig.export_name != "" then sig.export_name else sig.name,
+            export_kind: #internal,
+            c_export_name: "",
+            type_sig: tsig,
+            abi_tag: "internal",
+            is_generic: false,
+            is_c_abi_safe: false,
+            is_runtime_sym: false,
+        )
+    }
+}
+
+local collect_syms(ws: WorkspaceEnv) -> [vis.DylibSymbolSpec] | CompileErr {
+    rmaps = for i in 0..<ws.units.len { raw_decl_map(ws.units[i]) };
+    st = loop i {
+        initial .out: [vis.DylibSymbolSpec] = [];
+        initial .err: CompileErr | #none = #none;
+        while i < ws.fns.len && err is #none;
+        sig = ws.fns[i];
+        if !sig.is_foreign && sig.unit_idx >= 0 && sig.unit_idx < ws.units.len && sig.unit_idx < rmaps.len {
+            u = ws.units[sig.unit_idx];
+            rid = match rmaps[sig.unit_idx].get(sig.decl_id) { #notFound -> -1, r -> r };
+            match build_sym_spec(u, rid, sig) {
+                #err(d) -> {
+                    err' = #err(d);
+                },
+                sp -> {
+                    out' = out.push(sp);
+                },
+            };
+        };
+    };
+    match st.err { #err(d) -> #err(d), #none -> st.out }
+}
+
+local compile_x64_pic(fns: [FnSig], irs: [IrFunc]) -> ([int], [int]) | CompileErr {
+    st = loop i {
+        initial .units: [UnitImage] = [];
+        initial .err: CompileErr | #none = #none;
+        while i < irs.len && i < fns.len && err is #none;
+        match compile_one_verified_unit(irs[i], fns[i], 5, 4, 13) {
+            #err(e) -> {
+                err' = #err(e);
+            },
+            u -> {
+                units' = units.push(u);
+            },
+        };
+    };
+    match st.err {
+        #err(e) -> #err(e),
+        #none -> {
+            comp = compose_units(st.units);
+            (comp.code, comp.fn_offs)
+        },
+    }
+}
+
+local build_sym_offs(ws: WorkspaceEnv, syms: [vis.DylibSymbolSpec], fn_offs: [int]) -> Map(
+    Str,
+    int,
+) = loop i {
+    initial .m: Map(Str, int) = Map();
+    initial .k = 0;
+    while i < ws.fns.len;
+    if !ws.fns[i].is_foreign && k < syms.len {
+        sp = syms[k];
+        off = if i < fn_offs.len then fn_offs[i] else 0;
+        k' = k + 1;
+        if sp.export_kind == #exportC && sp.c_export_name != "" {
+            m' = m.set(sp.c_export_name, off);
+        } else if sp.export_kind == #zedNative && sp.zed_name != "" {
+            m' = m.set(sp.zed_name, off);
+        };
+    };
+}.m;
+
+/// Compiles host x86-64 workspace [sources] into a real ELF64 `.so` ZABI v1 dynlib with full `.zed_meta`.
+compile_host_x64_dylib_bytes(sources: Map(Str, Str), entry_name: Str, lib_stem: Str) -> [int[0..=255]]
+    | CompileErr = match build_workspace_env(sources, entry_name) {
+    #err(e) -> #err(e),
+    ws -> match run_workspace_static_checks(ws) {
+        #err(e) -> #err(e),
+        #ok -> match collect_syms(ws) {
+            #err(e) -> #err(e),
+            syms -> {
+                stem = if lib_stem.byte_len > 0 then lib_stem else host_dylib_stem_from_path(entry_name);
+                mm = extract_workspace_zed_meta_with_sources(
+                    ws,
+                    sources,
+                    stem,
+                    "0.9.1",
+                    "x86_64-linux",
+                    #elf,
+                );
+                m_u8 = zabi_encode_zed_meta(mm);
+                meta_bytes = for i in 0..<m_u8.len { m_u8[i] };
+                if ws.fns.len == 0 {
+                    sp = dy.DylibEmitSpec(
+                        lib_stem: stem,
+                        arch: #x86_64,
+                        format: #linuxSo,
+                        abi_version: 1,
+                        symbols: syms,
+                        zed_meta_bytes: meta_bytes,
+                    );
+                    match dy.emit_dylib(sp) {
+                        #err(_) -> err_backend("host x64 dylib emit failed"),
+                        #ok(art) -> for i in 0..<art.bytes.len { to_u8(art.bytes[i]) },
+                    }
+                } else {
+                    match lower_host_workspace_fns(ws) {
+                        #err(e) -> #err(e),
+                        (all_fns, irs, exts, rd) -> {
+                            opt = optimize_workspace_full_for_target(all_fns, irs, exts, true);
+                            match compile_x64_pic(all_fns, opt) {
+                                #err(e) -> #err(e),
+                                (code, foffs) -> {
+                                    sp = dy.DylibEmitSpec(
+                                        lib_stem: stem,
+                                        arch: #x86_64,
+                                        format: #linuxSo,
+                                        abi_version: 1,
+                                        symbols: syms,
+                                        code_bytes: code,
+                                        data_bytes: rd.bytes,
+                                        sym_offsets: build_sym_offs(ws, syms, foffs),
+                                        zed_meta_bytes: meta_bytes,
+                                    );
+                                    match dy.emit_dylib(sp) {
+                                        #err(_) -> err_backend("host x64 dylib emit failed"),
+                                        #ok(art) -> for i in 0..<art.bytes.len { to_u8(art.bytes[i]) },
+                                    }
+                                },
+                            }
+                        },
+                    }
+                }
+            },
+        },
+    },
+};
