@@ -1,0 +1,492 @@
+//! Backend-free pure AST static checker (`PortCaps = []`) shared by `stage1_driver.compiler_static_gate` and
+//! `zedc_full.ws_eval_run` (standalone `zedi` / `zedsh` source execution).
+//!
+//! Decouples all AST-level static checks (unknown types, duplicate bindings, taint/purity/`PortCaps`/ranges/
+//! units, unhandled `div`/`mod`, array lengths, const cycles, holes/theories, `@cli`, CALM monotonicity,
+//! cost/FIP/error-bounds, `@nonblocking`, borrowed FFI, `mustConsume`, contracts, and dead-branch primitive
+//! expression types) from IR lowering (`IrFunc`, `lower_expr`, `fuel_plan`) and codegen backends.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_ty};
+import syntax.ast.expr_ops.{BinOp, CallArg};
+import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
+import stage1_driver.fuel_callgraph.{check_workspace_const_cycles};
+import stage1_driver.lower_borrowed_ffi.{check_unit_borrowed_ffi};
+import stage1_driver.mod_graph.{WorkspaceEnv, build_workspace_env};
+import stage1_driver.s5_div_check.{check_workspace_unhandled_div_mod};
+import stage1_driver.static_arr_len_check.{check_workspace_arr_lens};
+import stage1_driver.static_blocking_prop.{solve_blocking_fixpoint};
+import stage1_driver.static_blocking_prop_scan.{
+    DirectFnBlocking,
+    annots_has_nonblocking,
+    collect_module_nb_ports,
+    scan_decl_direct_blocking,
+};
+import stage1_driver.static_calm_wire.{CalmUnitInput, check_units_calm_monotonicity};
+import stage1_driver.static_cli_args.{check_cli_unit_view};
+import stage1_driver.static_cli_args_aux.{CliUnitView};
+import stage1_driver.static_contracts_wire.{check_workspace_contracts};
+import stage1_driver.static_cost_fip_err_wire.{check_unit_cost_fip_err};
+import stage1_driver.static_dup_bind.{check_workspace_dup_bindings};
+import stage1_driver.static_holes_theories_wire.{check_unit_holes_and_theories};
+import stage1_driver.static_must_consume.{check_workspace_must_consume};
+import stage1_driver.static_taint_pure_ws.{run_workspace_static_checks_ws};
+import stage1_driver.static_ws_ranges.{run_workspace_imported_range_checks};
+import stage1_driver.types.{CompileErr, err_check};
+import zedc_full.boot_type_check.{check_workspace_unknown_types};
+
+local type PrimTy = #ptNum | #ptBool | #ptStr | #ptArr | #ptUnknown;
+
+local type PrimEnv = Map(Utf8String, PrimTy);
+
+/// Runs `check/typed_holes.zed` and `check/theories_wire.zed` fail-closed checks on all units in [ws].
+local check_workspace_holes_and_theories(ws: WorkspaceEnv) -> #ok | CompileErr = loop i {
+    initial .res: #ok | CompileErr = #ok;
+    while i < ws.units.len && res is #ok;
+    u = ws.units[i];
+    res' = check_unit_holes_and_theories(u.name, u.it, u.arena, u.top_decls);
+}.res;
+
+/// Validates all `@cli(...)` annotations across every unit in [ws].
+local check_workspace_cli_args(ws: WorkspaceEnv) -> #ok | CompileErr {
+    st = loop u {
+        initial .err: CompileErr | #none = #none;
+        while u < ws.units.len && err is #none;
+        unit = ws.units[u];
+        uv = CliUnitView(
+            name: unit.name,
+            arena: unit.arena,
+            it: unit.it,
+            top_decls: unit.top_decls,
+            scope: unit.scope,
+        );
+        match check_cli_unit_view(uv) {
+            #err(e) -> {
+                err' = #err(e);
+            },
+            #ok -> {},
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> #ok }
+}
+
+/// Runs CALM monotonicity verification across all units in [ws].
+local check_workspace_calm(ws: WorkspaceEnv) -> #ok | CompileErr = check_units_calm_monotonicity(
+    loop ui {
+        initial .out: [CalmUnitInput] = [];
+        while ui < ws.units.len;
+        u = ws.units[ui];
+        out' = out.push(CalmUnitInput(name: u.name, it: u.it, arena: u.arena, top_decls: u.top_decls));
+    }.out,
+);
+
+/// Runs complexity, FP error-bound, and `@fip`/`@inPlace` static checks across all parsed units in [ws].
+local check_workspace_cost_fip_err(ws: WorkspaceEnv) -> #ok | CompileErr = loop i {
+    initial .res: #ok | CompileErr = #ok;
+    while i < ws.units.len && res is #ok;
+    u = ws.units[i];
+    res' = check_unit_cost_fip_err(u.name, u.arena, u.top_decls, u.it);
+}.res;
+
+/// Fail-closed workspace check: validates all `@nonblocking` functions across [ws].
+local check_workspace_blocking(ws: WorkspaceEnv) -> #ok | CompileErr {
+    has_nb = loop ui {
+        initial .found = false;
+        while ui < ws.units.len && !found;
+        u = ws.units[ui];
+        found' = loop di {
+            initial .f = false;
+            while di < u.top_decls.len && !f;
+            match arena_decl(u.arena, u.top_decls[di]) {
+                #annotated(an) -> {
+                    f' = annots_has_nonblocking(u.it, an.annots);
+                },
+                _ -> {},
+            };
+        }.f;
+    }.found;
+    if !has_nb { #ok } else {
+        directs = loop ui {
+            initial .acc: [DirectFnBlocking] = [];
+            while ui < ws.units.len;
+            u = ws.units[ui];
+            nb_ports = collect_module_nb_ports(u.arena, u.it, u.top_decls);
+            acc' = loop di {
+                initial .a = acc;
+                while di < u.top_decls.len;
+                match scan_decl_direct_blocking(u.arena, u.it, u.top_decls[di], nb_ports) {
+                    #none -> {},
+                    d -> {
+                        a' = a.push(d);
+                    },
+                };
+            }.a;
+        }.acc;
+        res = solve_blocking_fixpoint(directs);
+        if res.errors.len == 0 { #ok } else { err_check(res.errors[0]) }
+    }
+}
+
+/// Fail-closed workspace check: validates borrowed-buffer/pointer FFI contracts across [ws].
+local check_workspace_borrowed_ffi(ws: WorkspaceEnv) -> #ok | CompileErr = loop i {
+    initial .err: CompileErr | #none = #none;
+    while i < ws.units.len && err is #none;
+    u = ws.units[i];
+    err' = match check_unit_borrowed_ffi(u.arena, u.it, u.top_decls) {
+        #ok -> err,
+        #err(e) -> #err(e with { msg = "[" ++ u.name ++ "] " ++ e.msg }),
+    };
+}.err
+    else #none -> #ok;
+
+/// Classifies an AST type annotation [tid] into a coarse primitive domain (or `#ptUnknown`).
+local prim_ty_of_ast(a: AstArena, it: StringInterner, tid: TypeId) -> PrimTy = match arena_ty(a, tid) {
+    #name(segs) -> if segs.len != 1 { #ptUnknown } else {
+        nm = interner_resolve_or_empty(it, segs[0]);
+        if nm == "int"
+            || nm == "i8"
+            || nm == "i16"
+            || nm == "i32"
+            || nm == "i64"
+            || nm == "u8"
+            || nm == "u16"
+            || nm == "u32"
+            || nm == "u64"
+            || nm == "f32"
+            || nm == "f64"
+            || nm == "rat" { #ptNum } else if nm == "bool" { #ptBool } else if nm == "Utf8String"
+            || nm == "Str" { #ptStr } else { #ptUnknown }
+    },
+    #array(_) -> #ptArr,
+    #range(_) -> #ptNum,
+    _ -> #ptUnknown,
+};
+
+local prim_mismatch(want: PrimTy, got: PrimTy) -> bool = match (want, got) {
+    (#ptUnknown, _) -> false,
+    (_, #ptUnknown) -> false,
+    (#ptNum, #ptNum) -> false,
+    (#ptBool, #ptBool) -> false,
+    (#ptStr, #ptStr) -> false,
+    (#ptArr, #ptArr) -> false,
+    _ -> true,
+};
+
+local check_prim_binop(op: BinOp, lt: PrimTy, rt: PrimTy) -> PrimTy | CompileErr = match op {
+    (#add | #sub | #mul | #div | #intDiv | #mod | #pow) -> if lt is #ptStr
+        || lt is #ptBool
+        || lt is #ptArr
+        || rt is #ptStr
+        || rt is #ptBool
+        || rt is #ptArr {
+        err_check("E_TYPE_MISMATCH: invalid operand type for arithmetic operator")
+    } else if lt is #ptNum || rt is #ptNum { #ptNum } else { #ptUnknown },
+    (#and | #or) -> if lt is #ptNum
+        || lt is #ptStr
+        || lt is #ptArr
+        || rt is #ptNum
+        || rt is #ptStr
+        || rt is #ptArr { err_check("E_TYPE_MISMATCH: logical operator requires `bool` operands") } else {
+        #ptBool
+    },
+    #concat -> if lt is #ptNum || lt is #ptBool || rt is #ptNum || rt is #ptBool {
+        err_check("E_TYPE_MISMATCH: `++` requires string or array operands")
+    } else if lt is #ptStr && rt is #ptArr || lt is #ptArr && rt is #ptStr {
+        err_check("E_TYPE_MISMATCH: cannot concatenate string with array")
+    } else if lt is #ptStr || rt is #ptStr { #ptStr } else if lt is #ptArr || rt is #ptArr { #ptArr } else {
+        #ptUnknown
+    },
+    (#eq | #ne | #lt | #le | #gt | #ge | #in | #notIn) -> #ptBool,
+    #reduce -> #ptUnknown,
+};
+
+local check_prim_list(a: AstArena, it: StringInterner, env: PrimEnv, eids: [ExprId]) -> #ok
+    | CompileErr = loop i {
+    initial .res: #ok | CompileErr = #ok;
+    while i < eids.len && res is #ok;
+    res' = match check_prim_expr(a, it, env, gi(eids, i, -1)) { #err(e) -> #err(e), _ -> #ok };
+}.res;
+
+local check_prim_args(a: AstArena, it: StringInterner, env: PrimEnv, args: [CallArg]) -> #ok
+    | CompileErr = loop i {
+    initial .res: #ok | CompileErr = #ok;
+    while i < args.len && res is #ok;
+    res' = match args[i].value {
+        #none -> #ok,
+        ve -> match check_prim_expr(a, it, env, ve) { #err(e) -> #err(e), _ -> #ok },
+    };
+}.res;
+
+local check_prim_block(
+    a: AstArena,
+    it: StringInterner,
+    env0: PrimEnv,
+    stmts: [StmtId],
+    tail: ExprId | #none,
+) -> PrimTy | CompileErr {
+    st = loop i {
+        initial .env = env0;
+        initial .err: CompileErr | #none = #none;
+        while i < stmts.len && err is #none;
+        match arena_stmt(a, gi(stmts, i, -1)) {
+            #bind(sb) -> match check_prim_expr(a, it, env, sb.value) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                vt -> {
+                    dt = match sb.ty { #none -> #ptUnknown, tid -> prim_ty_of_ast(a, it, tid) };
+                    if prim_mismatch(dt, vt) {
+                        err' = err_check("E_TYPE_MISMATCH: binding initializer type mismatch");
+                    } else if sb.targets.len == 1 {
+                        et = if dt is #ptUnknown then vt else dt;
+                        match sb.targets[0] {
+                            #name(sym) -> {
+                                env' = env.set(interner_resolve_or_empty(it, sym), et);
+                            },
+                            _ -> {},
+                        };
+                    };
+                },
+            },
+            #initial(si) -> match check_prim_expr(a, it, env, si.value) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                _ -> {},
+            },
+            (#while(c) | #until(c)) -> match check_prim_expr(a, it, env, c) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                ct -> if ct is #ptNum || ct is #ptStr || ct is #ptArr {
+                    err' = err_check("E_TYPE_MISMATCH: loop condition must be `bool`");
+                },
+            },
+            #return(es) -> match check_prim_list(a, it, env, es) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                #ok -> {},
+            },
+            #expr(e) -> match check_prim_expr(a, it, env, e) {
+                #err(er) -> {
+                    err' = #err(er);
+                },
+                _ -> {},
+            },
+            (#push(sp) | #emit(sp)) -> match check_prim_expr(a, it, env, sp.value) {
+                #err(er) -> {
+                    err' = #err(er);
+                },
+                _ -> {},
+            },
+            _ -> {},
+        };
+    };
+    match st.err {
+        #err(e) -> #err(e),
+        #none -> match tail { #none -> #ptUnknown, te -> check_prim_expr(a, it, st.env, te) },
+    }
+}
+
+/// Checks `if cond then tb else eb` across BOTH branches (even when `cond` is a constant `false`/`true`).
+local check_prim_if(
+    a: AstArena,
+    it: StringInterner,
+    env: PrimEnv,
+    cond: ExprId,
+    tb: ExprId,
+    eb_o: ExprId | #none,
+) -> PrimTy | CompileErr = match check_prim_expr(a, it, env, cond) {
+    #err(e) -> #err(e),
+    ct -> if ct is #ptNum || ct is #ptStr || ct is #ptArr {
+        err_check("E_TYPE_MISMATCH: `if` condition must be `bool`")
+    } else {
+        match check_prim_expr(a, it, env, tb) {
+            #err(e) -> #err(e),
+            tt -> match eb_o {
+                #none -> #ptUnknown,
+                eb -> match check_prim_expr(a, it, env, eb) {
+                    #err(e) -> #err(e),
+                    et -> if !prim_mismatch(tt, et) then tt else #ptUnknown,
+                },
+            },
+        }
+    },
+};
+
+/// Checks unambiguous primitive expression type mismatches across ALL branches (including dead branches).
+local check_prim_expr(a: AstArena, it: StringInterner, env: PrimEnv, eid: ExprId) -> PrimTy
+    | CompileErr = match arena_expr(a, eid) {
+    (#int(_) | #rat(_) | #float(_)) -> #ptNum,
+    (#string(_) | #stringInterp(_)) -> #ptStr,
+    #bool(_) -> #ptBool,
+    #name(sym) -> env.get(interner_resolve_or_empty(it, sym)) else #notFound -> #ptUnknown,
+    #array(es) -> match check_prim_list(a, it, env, es) { #err(e) -> #err(e), #ok -> #ptArr },
+    #tuple(es) -> match check_prim_list(a, it, env, es) { #err(e) -> #err(e), #ok -> #ptUnknown },
+    #unary(u) -> match check_prim_expr(a, it, env, u.operand) {
+        #err(e) -> #err(e),
+        ot -> match u.op {
+            #not -> if ot is #ptNum || ot is #ptStr || ot is #ptArr {
+                err_check("E_TYPE_MISMATCH: `!` requires `bool` operand")
+            } else { #ptBool },
+            #neg -> if ot is #ptStr || ot is #ptBool || ot is #ptArr {
+                err_check("E_TYPE_MISMATCH: unary `-` requires numeric operand")
+            } else { ot },
+        },
+    },
+    #binary(b) -> match check_prim_expr(a, it, env, b.lhs) {
+        #err(e) -> #err(e),
+        lt -> match check_prim_expr(a, it, env, b.rhs) {
+            #err(e) -> #err(e),
+            rt -> check_prim_binop(b.op, lt, rt),
+        },
+    },
+    #if(ief) -> check_prim_if(a, it, env, ief.cond, ief.then_branch, ief.else_branch),
+    #block(blk) -> check_prim_block(a, it, env, blk.stmts, blk.tail),
+    #call(c) -> match check_prim_expr(a, it, env, c.callee) {
+        #err(e) -> #err(e),
+        _ -> match check_prim_args(a, it, env, c.args) { #err(e) -> #err(e), #ok -> #ptUnknown },
+    },
+    (#methodCall(mc) | #mutMethodCall(mc)) -> match check_prim_expr(a, it, env, mc.receiver) {
+        #err(e) -> #err(e),
+        _ -> match check_prim_args(a, it, env, mc.args) { #err(e) -> #err(e), #ok -> #ptUnknown },
+    },
+    #match(m) -> match check_prim_expr(a, it, env, m.scrutinee) {
+        #err(e) -> #err(e),
+        _ -> match check_prim_list(a, it, env, for k in 0..<m.arms.len { m.arms[k].body }) {
+            #err(e) -> #err(e),
+            #ok -> #ptUnknown,
+        },
+    },
+    #else(ee) -> match check_prim_expr(a, it, env, ee.expr) {
+        #err(e) -> #err(e),
+        _ -> match check_prim_list(a, it, env, for k in 0..<ee.arms.len { ee.arms[k].body }) {
+            #err(e) -> #err(e),
+            #ok -> #ptUnknown,
+        },
+    },
+    (#lambda(x) | #loop(x) | #for(x)) -> match check_prim_expr(a, it, env, x.body) {
+        #err(e) -> #err(e),
+        _ -> #ptUnknown,
+    },
+    (#field(x) | #safeField(x)) -> match check_prim_expr(a, it, env, x.receiver) {
+        #err(e) -> #err(e),
+        _ -> #ptUnknown,
+    },
+    #annotated(an) -> check_prim_expr(a, it, env, an.expr),
+    (#withFacet(x) | #without(x)) -> check_prim_expr(a, it, env, x.base),
+    #is(ei) -> match check_prim_expr(a, it, env, ei.expr) { #err(e) -> #err(e), _ -> #ptBool },
+    #index(ix) -> match check_prim_expr(a, it, env, ix.receiver) {
+        #err(e) -> #err(e),
+        _ -> match check_prim_expr(a, it, env, ix.index) { #err(e) -> #err(e), _ -> #ptUnknown },
+    },
+    _ -> #ptUnknown,
+};
+
+local unwrap_decl_inner(a: AstArena, raw: DeclId) -> DeclId = loop {
+    initial .cur = raw;
+    initial .done = false;
+    while !done;
+    match arena_decl(a, cur) {
+        #annotated(an) -> {
+            cur' = an.decl;
+        },
+        _ -> {
+            done' = true;
+        },
+    };
+}.cur;
+
+/// Runs dead-branch-safe primitive expression type checks across all units of [ws].
+local check_workspace_ast_expr_types(ws: WorkspaceEnv) -> #ok | CompileErr = loop ui {
+    initial .res: #ok | CompileErr = #ok;
+    while ui < ws.units.len && res is #ok;
+    u = ws.units[ui];
+    res' = loop di {
+        initial .dres: #ok | CompileErr = #ok;
+        while di < u.top_decls.len && dres is #ok;
+        inn = unwrap_decl_inner(u.arena, gi(u.top_decls, di, -1));
+        dres' = match arena_decl(u.arena, inn) {
+            #function(f) -> {
+                pe = loop pi {
+                    initial .e: PrimEnv = Map();
+                    while pi < f.params.len;
+                    p = f.params[pi];
+                    pt = match p.ty { #none -> #ptUnknown, tid -> prim_ty_of_ast(u.arena, u.it, tid) };
+                    e' = e.set(interner_resolve_or_empty(u.it, p.name), pt);
+                }.e;
+                match check_prim_expr(u.arena, u.it, pe, f.body) { #err(e) -> #err(e), _ -> #ok }
+            },
+            #method(dm) -> match check_prim_expr(u.arena, u.it, Map(), dm.body) {
+                #err(e) -> #err(e),
+                _ -> #ok,
+            },
+            #bind(b) -> match check_prim_expr(u.arena, u.it, Map(), b.value) { #err(e) -> #err(e), _ -> #ok },
+            _ -> #ok,
+        };
+    }.dres;
+}.res;
+
+/// Runs duplicate-binding, facet, range, taint, unit, capability, unhandled `div`/`mod`, array-length,
+/// const-cycle (`S539`), typed-hole/theory, `@cli(...)`, CALM, cost/error-bounds/`@fip`, `@nonblocking`,
+/// borrowed-FFI, `mustConsume`/`onAbort`, and contract static checks on [ws].
+run_workspace_static_checks(ws: WorkspaceEnv) -> #ok | CompileErr = match check_workspace_dup_bindings(ws) {
+    #err(e) -> #err(e),
+    #ok -> match run_workspace_static_checks_ws(ws) {
+        #err(e) -> #err(e),
+        #ok -> match run_workspace_imported_range_checks(ws) {
+            #err(e) -> #err(e),
+            #ok -> match check_workspace_unhandled_div_mod(ws) {
+                #err(e) -> #err(e),
+                #ok -> match check_workspace_arr_lens(ws) {
+                    #err(e) -> #err(e),
+                    #ok -> match check_workspace_const_cycles(ws) {
+                        #err(e) -> #err(e),
+                        #ok -> match check_workspace_holes_and_theories(ws) {
+                            #err(e) -> #err(e),
+                            #ok -> match check_workspace_cli_args(ws) {
+                                #err(e) -> #err(e),
+                                #ok -> match check_workspace_calm(ws) {
+                                    #err(e) -> #err(e),
+                                    #ok -> match check_workspace_cost_fip_err(ws) {
+                                        #err(e) -> #err(e),
+                                        #ok -> match check_workspace_blocking(ws) {
+                                            #err(e) -> #err(e),
+                                            #ok -> match check_workspace_borrowed_ffi(ws) {
+                                                #err(e) -> #err(e),
+                                                #ok -> match check_workspace_must_consume(ws) {
+                                                    #err(e) -> #err(e),
+                                                    #ok -> check_workspace_contracts(ws),
+                                                },
+                                            },
+                                        },
+                                    },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    },
+};
+
+/// High-level backend-free static checker entry for `zedi` and `zedsh` source evaluation (`PortCaps = []`).
+///
+/// Runs `check_workspace_unknown_types`, `build_workspace_env`, `run_workspace_static_checks`, and
+/// dead-branch-safe primitive expression type checks fail-closed before any AST node is interpreted.
+check_sources_static_for_eval(sources: Map(Utf8String, Utf8String), entry_name: Utf8String) -> #ok
+    | #err(Utf8String) = match check_workspace_unknown_types(sources, entry_name) {
+    #err(msg) -> #err(msg),
+    #ok -> match build_workspace_env(sources, entry_name) {
+        #err(e) -> #err(e.msg),
+        ws -> match run_workspace_static_checks(ws) {
+            #err(e) -> #err(e.msg),
+            #ok -> match check_workspace_ast_expr_types(ws) { #err(e) -> #err(e.msg), #ok -> #ok },
+        },
+    },
+};
