@@ -1,0 +1,499 @@
+//! Strictly iterative (`O(1)` stack, zero recursion) purity, non-blocking, and cost-model analyzer plus
+//! runtime-threshold auto-parallelization dispatchers (`PortCaps = []`) for `for` comprehensions, `.map`, and
+//! associative/commutative `><` reductions (`w251_auto_par`).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import ir.{IR, TY};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt};
+import syntax.ast.expr.{ExprFor};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+import stage1_driver.closure_fv.{FreeTask, fv_step_children};
+import stage1_driver.const_eval.{unwrap_decl_annots};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_load_i64,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.ir_build_ext.{irb_mark_rc};
+import stage1_driver.lower_arr_unboxed.{s1_env_has_unboxed_struct};
+import stage1_driver.lower_box.{emit_rt_call, emit_rt_call_word};
+import stage1_driver.lower_frames.{Emit, LowerRo};
+import stage1_driver.rc_meta.{RC_KIND, s1_type_word_is_rc};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_expand_alias};
+import stage1_driver.types.{ModuleEnv, parse_int_lit_signed};
+
+/// Cost-model and runtime-dispatch thresholds for automatic parallelization.
+AUTO_PAR_K = {
+    #minBodyCost -> 6,
+    #forMinHeavy -> 64,
+    #forMinLight -> 1024,
+    #mapMin -> 256,
+    #reduceMin -> 256,
+    #forKeyBias -> 2000000,
+    #pureCloBias -> 4000000,
+    #maxAstSteps -> 512,
+    #f64OneBits -> 4607182418800017408,
+};
+
+struct AutoParScan { ok: bool, cost: int, has_loop_or_call: bool }
+
+auto_par_for_clo_key(body: ExprId) -> int = -(body + AUTO_PAR_K[#forKeyBias]);
+
+auto_par_pure_clo_key(sidx: int) -> int = -(sidx + AUTO_PAR_K[#pureCloBias]);
+
+local IMPURE_EXACT = "|print|println|eprint|eprintln|writeStdout|writeStderr|readLine|exit|sleep|spawn|"
+    ++ "join|send|recv|lock|unlock|panic|abort|assert|readFile|writeFile|open|close|withLock|atomic|";
+
+local IMPURE_PFX_CSV = "io_,fs_,net_,proc_,sys_,env_,atomic_,chan_,task_,actor_,port_,s1_io_,s1_net_,"
+    ++ "s1_fs_,s1_proc_,s1_exit,s1_sleep,s1_chan_,s1_task_,s1_actor_,s1_port_,s1_print,s1_write,s1_read";
+
+local PURE_F64_CALLS = "|sin|cos|tan|asin|acos|atan|atan2|exp|exp2|log|log2|log10|sqrt|cbrt|hypot|pow|"
+    ++ "fmod|sinh|cosh|tanh|f64|";
+
+local PURE_INT_CALLS = "|abs|min|max|clamp|isqrt|gcd|lcm|popcnt|popcount|clz|ctz|bitAnd|bitOr|bitXor|"
+    ++ "bitNot|shl|shr|int|";
+
+local is_impure_call_name(nm: Utf8String) -> bool = IMPURE_EXACT.contains("|" ++ nm ++ "|")
+    || nm.starts_with("__rt_")
+    || IMPURE_PFX_CSV.split(",").any(p -> nm.starts_with(p));
+
+local push_eids_d(es: [ExprId], s: [(ExprId, int)], d: int) -> [(ExprId, int)] = s ++ es.map(e -> (e, d));
+
+local push_args_d(xs: [CallArg], s: [(ExprId, int)], d: int) -> [(ExprId, int)] = s
+    ++ xs.where(a -> !(a.value is #none)).map(a -> (match a.value { #none -> -1, v -> v }, d));
+
+local callee_is_pure(
+    arena: AstArena,
+    it: StringInterner,
+    callee: ExprId,
+    scope: ModuleEnv | #none,
+    impure: Set(Utf8String),
+) -> bool = match arena_expr(arena, callee) {
+    #name(sym) -> {
+        nm = interner_resolve_or_empty(it, sym);
+        !is_impure_call_name(nm)
+            && !impure.contains(nm)
+            && match scope {
+                #none -> true,
+                me -> !me.foreigns.contains(nm)
+                    && {
+                        fi = me.fn_by_name.get(nm) else #notFound -> -1;
+                        fi < 0 || fi >= me.fns.len || !me.fns[fi].is_foreign
+                    },
+            }
+    },
+    #field(ef) -> {
+        fnm = interner_resolve_or_empty(it, ef.field);
+        !is_impure_call_name(fnm)
+            && !impure.contains(fnm)
+            && match arena_expr(arena, ef.receiver) {
+                #name(ms) -> {
+                    qnm = interner_resolve_or_empty(it, ms) ++ "." ++ fnm;
+                    match scope { #none -> true, me -> !me.foreigns.contains(qnm) && !impure.contains(qnm) }
+                },
+                _ -> false,
+            }
+    },
+    _ -> false,
+};
+
+local step_scan_block(
+    arena: AstArena,
+    it: StringInterner,
+    stmts: [StmtId],
+    tail: ExprId | #none,
+    d: int,
+    rest: [(ExprId, int)],
+) -> ([(ExprId, int)], bool) {
+    st = loop k {
+        initial .o = rest;
+        initial .sok = true;
+        while k < stmts.len && sok;
+        (o', sok') = match arena_stmt(arena, gi(stmts, k, -1)) {
+            #bind(bd) -> {
+                has_p = d == 0
+                    && bd.targets.any(
+                        t -> match t {
+                            #name(s) -> interner_resolve_or_empty(it, s).ends_with("'"),
+                            _ -> false,
+                        },
+                    );
+                if has_p then (o, false) else (o.push((bd.value, d)), true)
+            },
+            #initial(ini) -> if d > 0 then (o.push((ini.value, d)), true) else (o, false),
+            (#while(e) | #until(e)) -> if d > 0 then (o.push((e, d)), true) else (o, false),
+            #break -> (o, d > 0),
+            #expr(e) -> (o.push((e, d)), true),
+            _ -> (o, false),
+        };
+    };
+    (match tail { #none -> st.o, te -> st.o.push((te, d)) }, st.sok)
+}
+
+local step_scan_expr(
+    arena: AstArena,
+    it: StringInterner,
+    scope: ModuleEnv | #none,
+    impure: Set(Utf8String),
+    eid: ExprId,
+    d: int,
+    rest: [(ExprId, int)],
+) -> ([(ExprId, int)], bool, int, bool) = match arena_expr(arena, eid) {
+    (#int(_) | #float(_) | #bool(_) | #string(_) | #name(_) | #this) -> (rest, true, 1, false),
+    #atom(sym) -> (rest, interner_resolve_or_empty(it, sym) != "__where_match_skip", 1, false),
+    #unary(u) -> (rest.push((u.operand, d)), true, 1, false),
+    #is(ei) -> (rest.push((ei.expr, d)), true, 1, false),
+    #field(f) -> (rest.push((f.receiver, d)), true, 1, false),
+    #index(ix) -> (rest.push((ix.receiver, d)).push((ix.index, d)), true, 1, false),
+    #binary(bn) -> (
+        rest.push((bn.lhs, d)).push((bn.rhs, d)),
+        true,
+        match bn.op { (#div | #intDiv | #mod | #pow) -> 3, #reduce -> 6, _ -> 1 },
+        false,
+    ),
+    (#tuple(xs) | #array(xs)) -> (push_eids_d(xs, rest, d), true, 1, false),
+    #if(ife) -> {
+        s1 = rest.push((ife.cond, d)).push((ife.then_branch, d));
+        (match ife.else_branch { #none -> s1, eb -> s1.push((eb, d)) }, true, 1, false)
+    },
+    #else(ee) -> (push_eids_d(ee.arms.map(a -> a.body), rest.push((ee.expr, d)), d), true, 1, false),
+    #match(em) -> (push_eids_d(em.arms.map(a -> a.body), rest.push((em.scrutinee, d)), d), true, 2, false),
+    #block(blk) -> match step_scan_block(arena, it, blk.stmts, blk.tail, d, rest) {
+        (o, ok) -> (o, ok, 1, false),
+    },
+    #loop(lp) -> (rest.push((lp.body, d + 1)), true, 8, true),
+    #for(ef2) -> {
+        s1 = push_eids_d(ef2.gens.map(g -> g.iter), rest, d);
+        (match ef2.guard { #none -> s1, ge -> s1.push((ge, d)) }.push((ef2.body, d)), true, 8, true)
+    },
+    #call(c) -> if callee_is_pure(arena, it, c.callee, scope, impure) {
+        (push_args_d(c.args, rest, d), true, 6, true)
+    } else { (rest, false, 0, false) },
+    #methodCall(mc) -> {
+        mnm = interner_resolve_or_empty(it, mc.method);
+        if is_impure_call_name(mnm) || mnm == "write" || mnm == "read" { (rest, false, 0, false) } else {
+            (push_args_d(mc.args, rest.push((mc.receiver, d)), d), true, 3, true)
+        }
+    },
+    #with(ew) -> (push_eids_d(ew.updates.map(u -> u.value), rest.push((ew.base, d)), d), true, 2, false),
+    #parBool(pb) -> (push_eids_d(pb.operands, rest, d), true, 2, false),
+    _ -> (rest, false, 0, false),
+};
+
+/// Strictly iterative (`O(1)` stack) AST purity and cost scanner for [root].
+scan_expr_pure_and_cost(
+    arena: AstArena,
+    it: StringInterner,
+    root: ExprId,
+    scope: ModuleEnv | #none,
+    impure: Set(Utf8String),
+) -> AutoParScan {
+    res = loop {
+        initial .stk: [(ExprId, int)] = [(root, 0)];
+        initial .ok = true;
+        initial .cost = 0;
+        initial .hlc = false;
+        initial .steps = 0;
+        while stk.len > 0 && ok && steps < AUTO_PAR_K[#maxAstSteps];
+        (rem, item) = stk.pop() else #empty -> @sentinel (([], (-1, 0)));
+        (s2, ok2, dc, hc) = step_scan_expr(arena, it, scope, impure, item[0], item[1], rem);
+        (stk', ok', cost', hlc', steps') = (s2, ok2, cost + dc, hlc || hc, steps + 1);
+    };
+    AutoParScan(ok: res.ok && res.stk.len == 0, cost: res.cost, has_loop_or_call: res.hlc)
+}
+
+local eval_static_int(arena: AstArena, it: StringInterner, eid: ExprId) -> int | #none = match arena_expr(
+    arena,
+    eid,
+) {
+    #int(s) -> parse_int_lit_signed(interner_resolve_or_empty(it, s), false) else #badInt -> #none,
+    #unary(u) -> match if u.op is #neg then arena_expr(arena, u.operand) else #error {
+        #int(s) -> parse_int_lit_signed(interner_resolve_or_empty(it, s), true) else #badInt -> #none,
+        _ -> #none,
+    },
+    _ -> #none,
+};
+
+local auto_par_for_elig_core(
+    arena: AstArena,
+    it: StringInterner,
+    scope: ModuleEnv | #none,
+    impure: Set(Utf8String),
+    ef: ExprFor,
+) -> bool = ef.gens.len == 1
+    && ef.guard is #none
+    && ef.gens[0].binders.len == 1
+    && ef.gens[0].binders[0] is #name(_)
+    && match arena_expr(arena, ef.gens[0].iter) {
+        #range(er) -> match er.end {
+            #none -> false,
+            end_e -> {
+                sc = scan_expr_pure_and_cost(arena, it, ef.body, scope, impure);
+                min_t = if sc.has_loop_or_call then AUTO_PAR_K[#forMinHeavy] else AUTO_PAR_K[#forMinLight];
+                small = match (eval_static_int(arena, it, er.start), eval_static_int(arena, it, end_e)) {
+                    (#none, _) -> false,
+                    (_, #none) -> false,
+                    (lo, hi) -> (if er.kind is #through then hi - lo + 1 else hi - lo) < min_t,
+                };
+                sc.ok && sc.cost >= AUTO_PAR_K[#minBodyCost] && !small
+            },
+        },
+        _ -> false,
+    };
+
+auto_par_for_eligible(a: AstArena, it: StringInterner, ef: ExprFor) -> bool = auto_par_for_elig_core(
+    a,
+    it,
+    #none,
+    Set(),
+    ef,
+);
+
+auto_par_for_min_trips(a: AstArena, it: StringInterner, b: ExprId) -> int = if scan_expr_pure_and_cost(
+    a,
+    it,
+    b,
+    #none,
+    Set(),
+).has_loop_or_call then AUTO_PAR_K[#forMinHeavy] else AUTO_PAR_K[#forMinLight];
+
+local is_f64_atom(a: AstArena, it: StringInterner, e: ExprId) -> bool = match arena_expr(a, e) {
+    #float(_) -> true,
+    #call(c) -> match arena_expr(a, c.callee) {
+        #name(s) -> PURE_F64_CALLS.contains("|" ++ interner_resolve_or_empty(it, s) ++ "|"),
+        _ -> false,
+    },
+    _ -> false,
+};
+
+auto_par_for_static_ret(a: AstArena, it: StringInterner, sc: ModuleEnv, body: ExprId) -> S1Type | #none {
+    e0 = match arena_expr(a, body) { #block(b) -> match b.tail { #none -> -1, t -> t }, _ -> body };
+    cur = if e0 < 0 { -1 } else {
+        match arena_expr(a, e0) { #else(ee) -> ee.expr, #if(i) -> i.then_branch, _ -> e0 }
+    };
+    if cur < 0 { #none } else {
+        match arena_expr(a, cur) {
+            #int(_) -> #int,
+            #float(_) -> #f64,
+            #bool(_) -> #bool,
+            #string(_) -> #str,
+            #unary(u) -> if u.op is #not then #bool else if is_f64_atom(a, it, u.operand) then #f64 else #int,
+            #binary(bn) -> match bn.op {
+                (#eq | #ne | #lt | #le | #gt | #ge | #and | #or | #in | #notIn) -> #bool,
+                #concat -> #str,
+                _ -> if is_f64_atom(a, it, bn.lhs) || is_f64_atom(a, it, bn.rhs) then #f64 else #int,
+            },
+            #call(c) -> match arena_expr(a, c.callee) {
+                #name(sym) -> {
+                    nm = interner_resolve_or_empty(it, sym);
+                    if PURE_F64_CALLS.contains("|" ++ nm ++ "|") { #f64 } else if PURE_INT_CALLS.contains(
+                        "|" ++ nm ++ "|",
+                    ) { #int } else if nm == "Utf8String" { #str } else {
+                        fi = sc.fn_by_name.get(nm) else #notFound -> -1;
+                        if fi >= 0 && fi < sc.fns.len {
+                            rt = s1_expand_alias(sc.aliases, sc.fns[fi].ret_type);
+                            match rt { (#int | #f64 | #bool | #str) -> rt, _ -> #none }
+                        } else { #none }
+                    }
+                },
+                _ -> #none,
+            },
+            _ -> #none,
+        }
+    }
+}
+
+collect_unit_impure_fns(arena: AstArena, it: StringInterner, top_decls: [DeclId], scope: ModuleEnv) -> Set(
+    Utf8String,
+) = loop round {
+    initial .s: Set(Utf8String) = Set();
+    while round < 2;
+    s' = loop i {
+        initial .cur = s;
+        while i < top_decls.len;
+        (inner, _) = unwrap_decl_annots(arena, it, gi(top_decls, i, -1));
+        cur' = match arena_decl(arena, inner) {
+            #function(f) -> {
+                nm = interner_resolve_or_empty(it, f.name);
+                if !cur.contains(nm)
+                    && (scope.foreigns.contains(nm)
+                        || !scan_expr_pure_and_cost(arena, it, f.body, scope, cur).ok) then cur.insert(
+                    nm,
+                ) else cur
+            },
+            _ -> cur,
+        };
+    }.cur;
+}.s;
+
+collect_unit_auto_par_fors(
+    arena: AstArena,
+    it: StringInterner,
+    top_decls: [DeclId],
+    scope: ModuleEnv,
+    impure: Set(Utf8String),
+) -> Set(int) = if s1_env_has_unboxed_struct(scope) { Set() } else {
+    roots = loop i {
+        initial .rs: [FreeTask] = [];
+        while i < top_decls.len;
+        (inner, is_cs) = unwrap_decl_annots(arena, it, gi(top_decls, i, -1));
+        rs' = if is_cs { rs } else {
+            match arena_decl(arena, inner) {
+                #function(f) -> rs.push(FreeTask(eid: f.body, bound: Set())),
+                #method(m) -> rs.push(FreeTask(eid: m.body, bound: Set())),
+                _ -> rs,
+            }
+        };
+    }.rs;
+    loop {
+        initial .stk = roots;
+        initial .out: Set(int) = Set();
+        while stk.len > 0;
+        (rem, task) = stk.pop() else #empty -> @sentinel (([], FreeTask(eid: -1, bound: Set())));
+        eid = task.eid;
+        (stk', out') = match arena_expr(arena, eid) {
+            #for(ef) -> if auto_par_for_elig_core(arena, it, scope, impure, ef)
+                && !(auto_par_for_static_ret(arena, it, scope, ef.body) is #none) {
+                (rem, out.insert(eid))
+            } else { (fv_step_children(arena, it, rem, task.bound, eid), out) },
+            (#lambda(_) | #annotated(_) | #remap(_)) -> (rem, out),
+            _ -> (fv_step_children(arena, it, rem, task.bound, eid), out),
+        };
+    }.out
+};
+
+auto_par_lambda_is_pure(
+    arena: AstArena,
+    it: StringInterner,
+    scope: ModuleEnv,
+    impure: Set(Utf8String),
+    eid: int,
+) -> bool = match arena_expr(arena, eid) {
+    #lambda(lam) -> lam.params.len == 1 && scan_expr_pure_and_cost(arena, it, lam.body, scope, impure).ok,
+    _ -> false,
+};
+
+auto_par_fnref_is_pure(sc: ModuleEnv, imp: Set(Utf8String), u: int, fi: int) -> bool = fi >= 0
+    && fi < sc.fns.len
+    && sc.fns[fi].unit_idx == u
+    && !sc.fns[fi].is_foreign
+    && !sc.fns[fi].is_cryptosafe
+    && sc.fns[fi].arity == 1
+    && !imp.contains(sc.fns[fi].name);
+
+local ir_ext_call_name(fc: int, em: Emit, v: int) -> Utf8String = if v < 0
+    || v >= em.b.ops.len
+    || gi(em.b.ops, v, -1) != IR[#call] { "" } else {
+    idx = gi(em.b.a0, v, -1) - fc;
+    if idx >= 0 && idx < em.exts.names.len then em.exts.names[idx] else ""
+};
+
+local ir_call_imm_arg(em: Emit, v: int, k: int, op: int) -> int {
+    a = gi(em.b.call_args, gi(em.b.a1, v, 0) + k, -1);
+    if a >= 0 && a < em.b.ops.len && gi(em.b.ops, a, -1) == op then gi(em.b.imm, a, -1) else -1
+}
+
+local emit_len_ge_br(b0: IrBuilder, ptr: int, min_len: int) -> (IrBuilder, int) {
+    (b1, lv) = irb_load_i64(b0, ptr, 0);
+    (b2, mv) = irb_const_i64(b1, min_len);
+    (b3, up) = irb_emit(b2, IR[#cmp], TY[#i64], lv, mv, CC[#ge], 0, 0);
+    (b4, br) = irb_emit_br_placeholder(b3, up, b3.block_start.len);
+    (irb_open_block(b4)[0], br)
+}
+
+emit_auto_par_map_dispatch(mod_env: ModuleEnv, fc: int, em: Emit, ptr: int, cw: int, rty: S1Type) -> (
+    Emit,
+    int,
+) {
+    (b1, out_rc) = irb_const_i64(em.b, if s1_type_word_is_rc(mod_env, rty) then 1 else 0);
+    em1 = Emit(b: b1, exts: em.exts);
+    (pnm, cnm) = (ir_ext_call_name(fc, em1, ptr), ir_ext_call_name(fc, em1, cw));
+    slen = if pnm == "s1_arr_empty" { 0 } else if (pnm == "s1_arr_from_words_rc"
+        || pnm == "s1_arr_from_words")
+        && gi(em1.b.a2, ptr, 0) >= 2 { ir_call_imm_arg(em1, ptr, 1, IR[#const_i64]) } else { -1 };
+    sidx = if (cnm == "s1_box_pair" || cnm == "s1_box_pair_rc") && gi(em1.b.a2, cw, 0) >= 1 {
+        ir_call_imm_arg(em1, cw, 0, IR[#sym_addr_pc32])
+    } else { -1 };
+    can_par = !em1.b.cryptosafe
+        && !em1.b.secret_arr_vregs.contains(ptr)
+        && (slen < 0 || slen >= AUTO_PAR_K[#mapMin])
+        && sidx >= 0
+        && mod_env.lambda_syms.contains(auto_par_pure_clo_key(sidx));
+    if !can_par { emit_rt_call(fc, em1, "s1_arr_map_rc", [ptr, cw, out_rc]) } else {
+        (b2, br_i) = emit_len_ge_br(em1.b, ptr, AUTO_PAR_K[#mapMin]);
+        (em_w, wv) = emit_rt_call(fc, Emit(b: b2, exts: em1.exts), "s1_par_default_workers", []);
+        (em_p, np_p) = emit_rt_call(fc, em_w, "s1_par_map_rc", [ptr, cw, wv, out_rc]);
+        (b3, j_p) = irb_emit_jmp_placeholder(em_p.b);
+        (b4, _eb) = irb_open_block(irb_patch_br_else(b3, br_i, b3.block_start.len));
+        (em_s, np_s) = emit_rt_call(fc, Emit(b: b4, exts: em_p.exts), "s1_arr_map_rc", [ptr, cw, out_rc]);
+        (b5, j_s) = irb_emit_jmp_placeholder(em_s.b);
+        (b6, mblk) = irb_open_block(b5);
+        (b7, out_p) = irb_block_param(b6);
+        b8 = irb_patch_jmp_phi(irb_mark_rc(b7, out_p, RC_KIND[#ptr]), j_p, mblk, [out_p], [np_p]);
+        (Emit(b: irb_patch_jmp_phi(b8, j_s, mblk, [out_p], [np_s]), exts: em_s.exts), out_p)
+    }
+}
+
+emit_auto_par_reduce_dispatch(ro: LowerRo, em: Emit, ptr: int, ety: S1Type, slen: int, cw: int) -> (
+    Emit,
+    int,
+    int,
+)
+    | #seqOnly {
+    (fc, t) = (ro.mod_env.fns.len, s1_expand_alias(ro.mod_env.aliases, ety));
+    code = if ir_ext_call_name(fc, em, cw) == "s1_op_closure" && gi(em.b.a2, cw, 0) == 1 {
+        ir_call_imm_arg(em, cw, 0, IR[#const_i64])
+    } else { -1 };
+    id_w: int | #none = if ro.is_cryptosafe
+        || ro.is_closure
+        || em.b.secret_arr_vregs.contains(ptr)
+        || slen >= 0 && slen < AUTO_PAR_K[#reduceMin]
+        || code < 0 { #none } else {
+        match t {
+            #int -> match code { 0 -> 0, 2 -> 1, 8 -> -1, 9 -> 0, 14 -> 0, _ -> #none },
+            #f64 -> match code { 10 -> 0, 12 -> AUTO_PAR_K[#f64OneBits], _ -> #none },
+            _ -> #none,
+        }
+    };
+    match id_w {
+        #none -> #seqOnly,
+        id_c -> {
+            (b1, br_i) = emit_len_ge_br(em.b, ptr, AUTO_PAR_K[#reduceMin]);
+            (b2, id_v) = irb_const_i64(b1, id_c);
+            (em_w, wv) = emit_rt_call(fc, Emit(b: b2, exts: em.exts), "s1_par_default_workers", []);
+            (em_p, pv_p) = emit_rt_call(fc, em_w, "s1_par_fold", [ptr, id_v, cw, wv]);
+            (b3, tv_p) = irb_const_i64(em_p.b, 0);
+            (b4, j_p) = irb_emit_jmp_placeholder(b3);
+            (b5, _eb) = irb_open_block(irb_patch_br_else(b4, br_i, b4.block_start.len));
+            (b6, t_none) = irb_const_i64(b5, atom_tag_id("empty"));
+            (em_s, tv_s, pv_s) = emit_rt_call_word(
+                fc,
+                Emit(b: b6, exts: em_p.exts),
+                "s1_arr_reduce",
+                [ptr, cw, t_none],
+            );
+            (b7, j_s) = irb_emit_jmp_placeholder(em_s.b);
+            (b8, mblk) = irb_open_block(b7);
+            (b9, p_tv) = irb_block_param(b8);
+            (b10, p_pv) = irb_block_param(b9);
+            b11 = irb_patch_jmp_phi(b10, j_p, mblk, [p_tv, p_pv], [tv_p, pv_p]);
+            (
+                Emit(b: irb_patch_jmp_phi(b11, j_s, mblk, [p_tv, p_pv], [tv_s, pv_s]), exts: em_s.exts),
+                p_tv,
+                p_pv,
+            )
+        },
+    }
+}
