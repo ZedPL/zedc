@@ -1,11 +1,14 @@
-//! Native Stage-1 lowering for `BiMap` (`K <-> V`) and `KeyPath` (`Struct.field::ref`) dispatch
-//! (`PortCaps = []`, `w213_24`).
+//! Native Stage-1 lowering for O(1) dual-index `BiMap` (`K <-> V`), relational `Map` join dispatch, and
+//! `KeyPath` (`Struct.field::ref`) (`PortCaps = []`).
 //!
-//! Pure module (`PortCaps = []`, zero C shims, zero recursion). Lowers `BiMap` construction, forward/inverse
-//! lookups, bijective upserts/removals, and delegates `KeyPath` field get/set/compose to `lower_keypath`.
+//! Pure module (`PortCaps = []`, zero C shims, zero recursion). Maintains a dual-index
+//! `(fwd: Map(K, V), rev: Map(V, K))` representation so all forward and inverse lookups, bijective upserts,
+//! removals, and inversions run in O(1) amortized time without `s1_map_invert` rebuilds, and dispatches
+//! relational `Map` joins to `lower_map_joins` and `KeyPath` ops to `lower_keypath`.
 
 PortCaps = [];
 
+import bytes_util.{gi};
 import inst.{CC_E};
 import ir.{IR_CMP, TY_I64};
 import stage1_driver.ir_build.{
@@ -15,6 +18,7 @@ import stage1_driver.ir_build.{
     irb_emit,
     irb_emit_br_placeholder,
     irb_emit_jmp_placeholder,
+    irb_load_i64,
     irb_open_block,
     irb_patch_br_else,
     irb_patch_jmp_phi,
@@ -27,12 +31,17 @@ import stage1_driver.lower_box.{
     s1_map_key_kind,
     val_type_of,
 };
-import stage1_driver.lower_builtins_coll_ctor.{lower_coll_ctor_env};
 import stage1_driver.lower_frames.{Emit, LowerVal};
 import stage1_driver.lower_keypath.{lower_keypath_compose, lower_keypath_get, lower_keypath_set};
-import stage1_driver.rc_lower.{emit_mark_tagged_ty};
-import stage1_driver.rc_meta.{RC_KIND, s1_type_word_is_rc};
-import stage1_driver.s1_types.{S1Type, atom_tag_id};
+import stage1_driver.lower_map_joins.{try_lower_map_join_method};
+import stage1_driver.rc_lower.{
+    emit_alloc_words_rc,
+    emit_load_typed_word,
+    emit_mark_tagged_ty,
+    unwrap_tagged_container_hit,
+};
+import stage1_driver.rc_meta.{RC_KIND, RC_LAYOUT, s1_type_word_is_rc};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_type_is_tagged};
 import stage1_driver.types.{CompileErr, ModuleEnv, err_check};
 
 /// Computes persistent map `(k_rc | (v_rc << 1))` flags for key/value types [kty] and [vty].
@@ -41,6 +50,9 @@ local bm_kv_rc(me: ModuleEnv, kty: S1Type, vty: S1Type) -> int = (if s1_type_wor
     kty,
 ) then 1 else 0)
     + (if s1_type_word_is_rc(me, vty) then 2 else 0);
+
+/// Returns the dual-index `BiMap` tuple type `(Map(kty, vty), Map(vty, kty))`.
+local bm_dual_ty(kty: S1Type, vty: S1Type) -> S1Type = #tuple([#map(kty, vty), #map(vty, kty)]);
 
 /// Emits a 2-arm RC pointer merge block joining `(j_a, v_a)` and `(j_b, v_b)`.
 local emit_merge_rc_ptr(b: IrBuilder, j_a: int, v_a: int, j_b: int, v_b: int) -> (IrBuilder, int) {
@@ -51,7 +63,283 @@ local emit_merge_rc_ptr(b: IrBuilder, j_a: int, v_a: int, j_b: int, v_b: int) ->
     (irb_patch_jmp_phi(b3, j_b, mblk, [mp], [v_b]), mp)
 }
 
-/// Emits `s1_map_invert` producing the inverse `BiMap(vty, kty)` with exact RC metadata.
+/// Loads `(pair_ptr, fwd_ptr, rev_ptr, kty, vty)` from a dual-index `BiMap` value.
+local extract_bimap_dual(me: ModuleEnv, em: Emit, lv: LowerVal, fnm: Utf8String) -> (
+    Emit,
+    int,
+    int,
+    int,
+    S1Type,
+    S1Type,
+)
+    | CompileErr = match lv {
+    #boxed(p, #tuple(ts)) -> if ts.len == 2 {
+        match (ts[0], ts[1]) {
+            (#map(kt, vt), #map(_, _)) -> {
+                (b1, fwd) = irb_load_i64(em.b, p, 0);
+                b2 = irb_mark_rc(b1, fwd, RC_KIND[#ptr]);
+                (b3, rev) = irb_load_i64(b2, p, RC_LAYOUT[#wordBytes]);
+                b4 = irb_mark_rc(b3, rev, RC_KIND[#ptr]);
+                (Emit(b: b4, exts: em.exts), p, fwd, rev, kt, vt)
+            },
+            _ -> err_check("`" ++ fnm ++ "` expects a dual-index `BiMap` as its first argument"),
+        }
+    } else { err_check("`" ++ fnm ++ "` expects a dual-index `BiMap` as its first argument") },
+    #agg(ag) -> match ag.ty {
+        #tuple(ts) -> if ts.len == 2 && ag.slots.len == 2 {
+            match (ts[0], ts[1]) {
+                (#map(kt, vt), #map(_, _)) -> {
+                    (fwd, rev) = (gi(ag.slots, 0, 0), gi(ag.slots, 1, 0));
+                    (em1, p) = emit_alloc_words_rc(me.fns.len, em, [fwd, rev], [true, true]);
+                    (em1, p, fwd, rev, kt, vt)
+                },
+                _ -> err_check("`" ++ fnm ++ "` expects a dual-index `BiMap` as its first argument"),
+            }
+        } else { err_check("`" ++ fnm ++ "` expects a dual-index `BiMap` as its first argument") },
+        _ -> err_check("`" ++ fnm ++ "` expects a dual-index `BiMap` as its first argument"),
+    },
+    _ -> err_check("`" ++ fnm ++ "` expects a dual-index `BiMap` as its first argument"),
+};
+
+/// Emits O(1) lookup on either `fwd` or `rev` map returning `out_ty | #notFound`.
+local emit_bimap_lookup(
+    me: ModuleEnv,
+    em: Emit,
+    map_ptr: int,
+    key_lv: LowerVal,
+    in_ty: S1Type,
+    out_ty: S1Type,
+) -> (Emit, LowerVal) | CompileErr {
+    keff = if in_ty is #any then val_type_of(key_lv) else in_ty;
+    match coerce_and_box_word(me, em, key_lv, keff) {
+        #err(e) -> #err(e),
+        (em0, kw) -> {
+            (b1, kk) = irb_const_i64(em0.b, s1_map_key_kind(keff));
+            (b2, tnf) = irb_const_i64(b1, atom_tag_id("notFound"));
+            (em1, tv, pv) = emit_rt_call_word(
+                me.fns.len,
+                Emit(b: b2, exts: em0.exts),
+                "s1_map_get",
+                [map_ptr, kw, kk, tnf],
+            );
+            if s1_type_is_tagged(out_ty) {
+                unwrap_tagged_container_hit(me, em1, tv, pv, out_ty, "notFound")
+            } else {
+                uty = #union([out_ty, #atom("notFound")]);
+                b3 = emit_mark_tagged_ty(me, em1.b, tv, pv, uty);
+                (Emit(b: b3, exts: em1.exts), #tagged(tv, pv, uty))
+            }
+        },
+    }
+}
+
+/// Emits O(1) membership check on either `fwd` or `rev` map returning `bool`.
+local emit_bimap_contains(me: ModuleEnv, em: Emit, map_ptr: int, key_lv: LowerVal, in_ty: S1Type) -> (
+    Emit,
+    LowerVal,
+)
+    | CompileErr {
+    keff = if in_ty is #any then val_type_of(key_lv) else in_ty;
+    match coerce_and_box_word(me, em, key_lv, keff) {
+        #err(e) -> #err(e),
+        (em0, kw) -> {
+            (b1, kk) = irb_const_i64(em0.b, s1_map_key_kind(keff));
+            (em1, has_k) = emit_rt_call(
+                me.fns.len,
+                Emit(b: b1, exts: em0.exts),
+                "s1_map_contains",
+                [map_ptr, kw, kk],
+            );
+            (em1, #val(has_k, #bool))
+        },
+    }
+}
+
+/// Evicts the stale peer entry in [peer_map] if [probe_key] already exists in [probe_map].
+local emit_evict_peer_if_present(
+    me: ModuleEnv,
+    em0: Emit,
+    probe_map: int,
+    peer_map: int,
+    probe_key: int,
+    probe_kk: int,
+    peer_kk: int,
+    peer_key_ty: S1Type,
+) -> (Emit, int) {
+    fc = me.fns.len;
+    (b1, tnf) = irb_const_i64(em0.b, atom_tag_id("notFound"));
+    (b2, z0) = irb_const_i64(b1, 0);
+    (em1, tv, old_peer) = emit_rt_call_word(
+        fc,
+        Emit(b: b2, exts: em0.exts),
+        "s1_map_get",
+        [probe_map, probe_key, probe_kk, tnf],
+    );
+    b3 = emit_mark_tagged_ty(me, em1.b, tv, old_peer, #union([peer_key_ty, #atom("notFound")]));
+    (b4, hit) = irb_emit(b3, IR_CMP, TY_I64, tv, z0, CC_E, 0, 0);
+    (b5, br_h) = irb_emit_br_placeholder(b4, hit, b4.block_start.len);
+    (b_t, _) = irb_open_block(b5);
+    (em_r, peer_rm) = emit_rt_call(
+        fc,
+        Emit(b: b_t, exts: em1.exts),
+        "s1_map_remove",
+        [peer_map, old_peer, peer_kk],
+    );
+    (b_jt, j_t) = irb_emit_jmp_placeholder(em_r.b);
+    b_pe = irb_patch_br_else(b_jt, br_h, b_jt.block_start.len);
+    (b_e, _) = irb_open_block(b_pe);
+    (b_je, j_e) = irb_emit_jmp_placeholder(b_e);
+    (b_m, peer_clean) = emit_merge_rc_ptr(b_je, j_t, peer_rm, j_e, peer_map);
+    (Emit(b: b_m, exts: em_r.exts), peer_clean)
+}
+
+/// Performs O(1) dual-index bijective insert of `(kw, vw)` into `(fwd0, rev0)`, maintaining strict bijection
+/// invariants on both key overwrite and value overwrite.
+local emit_bimap_upsert_words(
+    me: ModuleEnv,
+    em0: Emit,
+    fwd0: int,
+    rev0: int,
+    kw: int,
+    vw: int,
+    keff: S1Type,
+    veff: S1Type,
+) -> (Emit, int, int) {
+    fc = me.fns.len;
+    (b1, kk) = irb_const_i64(em0.b, s1_map_key_kind(keff));
+    (b2, vk) = irb_const_i64(b1, s1_map_key_kind(veff));
+    (b3, kv_rc) = irb_const_i64(b2, bm_kv_rc(me, keff, veff));
+    (b4, vk_rc) = irb_const_i64(b3, bm_kv_rc(me, veff, keff));
+    (em1, rev1) = emit_evict_peer_if_present(me, Emit(b: b4, exts: em0.exts), fwd0, rev0, kw, kk, vk, veff);
+    (em2, fwd1) = emit_evict_peer_if_present(me, em1, rev1, fwd0, vw, vk, kk, keff);
+    (em3, fwd2) = emit_rt_call(fc, em2, "s1_map_set_rc", [fwd1, kw, vw, kk, kv_rc]);
+    (em4, rev2) = emit_rt_call(fc, em3, "s1_map_set_rc", [rev1, vw, kw, vk, vk_rc]);
+    (em4, fwd2, rev2)
+}
+
+/// Lowers O(1) bijective `bimap_set(bm, k, v)` / `bimap_upsert(bm, k, v)`.
+local lower_bimap_dual_set(
+    me: ModuleEnv,
+    em: Emit,
+    fwd0: int,
+    rev0: int,
+    kty: S1Type,
+    vty: S1Type,
+    k_lv: LowerVal,
+    v_lv: LowerVal,
+) -> (Emit, LowerVal) | CompileErr {
+    keff = if kty is #any then val_type_of(k_lv) else kty;
+    veff = if vty is #any then val_type_of(v_lv) else vty;
+    match coerce_and_box_word(me, em, k_lv, keff) {
+        #err(e) -> #err(e),
+        (em0, kw) -> match coerce_and_box_word(me, em0, v_lv, veff) {
+            #err(e) -> #err(e),
+            (em1, vw) -> {
+                (em2, fwd2, rev2) = emit_bimap_upsert_words(me, em1, fwd0, rev0, kw, vw, keff, veff);
+                (em3, pair_p) = emit_alloc_words_rc(me.fns.len, em2, [fwd2, rev2], [true, true]);
+                (em3, #boxed(pair_p, bm_dual_ty(keff, veff)))
+            },
+        },
+    }
+}
+
+/// Lowers O(1) dual-index removal by key (`by_val = false`) or by value (`by_val = true`).
+local lower_bimap_dual_remove(
+    me: ModuleEnv,
+    em: Emit,
+    pair_p: int,
+    fwd0: int,
+    rev0: int,
+    kty: S1Type,
+    vty: S1Type,
+    arg_lv: LowerVal,
+    by_val: bool,
+) -> (Emit, LowerVal) | CompileErr {
+    fc = me.fns.len;
+    keff = if !by_val && kty is #any then val_type_of(arg_lv) else kty;
+    veff = if by_val && vty is #any then val_type_of(arg_lv) else vty;
+    probe_ty = if by_val then veff else keff;
+    peer_ty = if by_val then keff else veff;
+    match coerce_and_box_word(me, em, arg_lv, probe_ty) {
+        #err(e) -> #err(e),
+        (em0, pw) -> {
+            (b1, kk) = irb_const_i64(em0.b, s1_map_key_kind(keff));
+            (b2, vk) = irb_const_i64(b1, s1_map_key_kind(veff));
+            (b3, tnf) = irb_const_i64(b2, atom_tag_id("notFound"));
+            (b4, z0) = irb_const_i64(b3, 0);
+            probe_m = if by_val then rev0 else fwd0;
+            probe_k = if by_val then vk else kk;
+            (em1, tv, old_peer) = emit_rt_call_word(
+                fc,
+                Emit(b: b4, exts: em0.exts),
+                "s1_map_get",
+                [probe_m, pw, probe_k, tnf],
+            );
+            b5 = emit_mark_tagged_ty(me, em1.b, tv, old_peer, #union([peer_ty, #atom("notFound")]));
+            (b6, hit) = irb_emit(b5, IR_CMP, TY_I64, tv, z0, CC_E, 0, 0);
+            (b7, br_h) = irb_emit_br_placeholder(b6, hit, b6.block_start.len);
+            (b_t, _) = irb_open_block(b7);
+            rm_k = if by_val then old_peer else pw;
+            rm_v = if by_val then pw else old_peer;
+            (em_f, fwd1) = emit_rt_call(fc, Emit(b: b_t, exts: em1.exts), "s1_map_remove", [fwd0, rm_k, kk]);
+            (em_r, rev1) = emit_rt_call(fc, em_f, "s1_map_remove", [rev0, rm_v, vk]);
+            (em_b, hit_p) = emit_alloc_words_rc(fc, em_r, [fwd1, rev1], [true, true]);
+            (b_jt, j_t) = irb_emit_jmp_placeholder(em_b.b);
+            b_pe = irb_patch_br_else(b_jt, br_h, b_jt.block_start.len);
+            (b_e, _) = irb_open_block(b_pe);
+            (b_je, j_e) = irb_emit_jmp_placeholder(b_e);
+            (b_m, res_p) = emit_merge_rc_ptr(b_je, j_t, hit_p, j_e, pair_p);
+            (Emit(b: b_m, exts: em_b.exts), #boxed(res_p, bm_dual_ty(keff, veff)))
+        },
+    }
+}
+
+/// Lowers `BiMap(...)` / `bimap(...)` constructor into a dual-index `(fwd, rev)` boxed pair.
+local lower_bimap_ctor(me: ModuleEnv, em: Emit, avs: [LowerVal]) -> (Emit, LowerVal) | CompileErr {
+    fc = me.fns.len;
+    (b0, z0) = irb_const_i64(em.b, 0);
+    st = loop i {
+        initial .cur = Emit(b: b0, exts: em.exts);
+        initial .fwd = z0;
+        initial .rev = z0;
+        initial .kt: S1Type = #any;
+        initial .vt: S1Type = #any;
+        initial .err: CompileErr | #none = #none;
+        while i < avs.len && err is #none;
+        ex: (Emit, int, int, S1Type, S1Type) | CompileErr = match avs[i] {
+            #agg(ag) -> match ag.ty {
+                #tuple(ts) -> if ts.len == 2 && ag.slots.len == 2 {
+                    (cur, gi(ag.slots, 0, 0), gi(ag.slots, 1, 0), ts[0], ts[1])
+                } else { err_check("`BiMap` constructor expects `(key, value)` pair arguments") },
+                _ -> err_check("`BiMap` constructor expects `(key, value)` pair arguments"),
+            },
+            #boxed(p, #tuple(ts)) -> if ts.len == 2 {
+                (b1, kw) = emit_load_typed_word(me, cur.b, p, 0, ts[0]);
+                (b2, vw) = emit_load_typed_word(me, b1, p, RC_LAYOUT[#wordBytes], ts[1]);
+                (Emit(b: b2, exts: cur.exts), kw, vw, ts[0], ts[1])
+            } else { err_check("`BiMap` constructor expects `(key, value)` pair arguments") },
+            _ -> err_check("`BiMap` constructor expects `(key, value)` pair arguments"),
+        };
+        (cur', fwd', rev', kt', vt', err') = match ex {
+            #err(e) -> (cur, fwd, rev, kt, vt, #err(e)),
+            (em1, kw, vw, k1, v1) -> {
+                kn = if kt is #any then k1 else kt;
+                vn = if vt is #any then v1 else vt;
+                (em2, f2, r2) = emit_bimap_upsert_words(me, em1, fwd, rev, kw, vw, kn, vn);
+                (em2, f2, r2, kn, vn, err)
+            },
+        };
+    };
+    match st.err {
+        #err(e) -> #err(e),
+        #none -> {
+            (em_p, pair_p) = emit_alloc_words_rc(fc, st.cur, [st.fwd, st.rev], [true, true]);
+            (em_p, #boxed(pair_p, bm_dual_ty(st.kt, st.vt)))
+        },
+    }
+}
+
+/// Emits `s1_map_invert` producing the one-shot inverse of a plain `Map(kty, vty)`.
 lower_bimap_invert(me: ModuleEnv, em: Emit, ptr: int, kty: S1Type, vty: S1Type) -> (Emit, LowerVal) {
     (b1, vk) = irb_const_i64(em.b, s1_map_key_kind(vty));
     (b2, vkrc) = irb_const_i64(b1, bm_kv_rc(me, vty, kty));
@@ -59,137 +347,7 @@ lower_bimap_invert(me: ModuleEnv, em: Emit, ptr: int, kty: S1Type, vty: S1Type) 
     (em1, #val(inv_p, #map(vty, kty)))
 }
 
-/// Lowers `bm.get_inv(v)` / `bimap_get_inv(bm, v)` returning `K | #notFound`.
-local lower_bimap_get_inv(me: ModuleEnv, em: Emit, ptr: int, kty: S1Type, vty: S1Type, avs: [LowerVal]) -> (
-    Emit,
-    LowerVal,
-)
-    | CompileErr = if avs.len != 1 { err_check("BiMap `get_inv` expects 1 argument") } else {
-    veff = if vty is #any then val_type_of(avs[0]) else vty;
-    match coerce_and_box_word(me, em, avs[0], veff) {
-        #err(e) -> #err(e),
-        (em0, vw) -> {
-            (b1, vk) = irb_const_i64(em0.b, s1_map_key_kind(veff));
-            (b2, vkrc) = irb_const_i64(b1, bm_kv_rc(me, veff, kty));
-            (b3, tnf) = irb_const_i64(b2, atom_tag_id("notFound"));
-            (em1, inv_p) = emit_rt_call(
-                me.fns.len,
-                Emit(b: b3, exts: em0.exts),
-                "s1_map_invert",
-                [ptr, vk, vkrc],
-            );
-            (em2, tv, pv) = emit_rt_call_word(me.fns.len, em1, "s1_map_get", [inv_p, vw, vk, tnf]);
-            b4 = emit_mark_tagged_ty(me, em2.b, tv, pv, kty);
-            (Emit(b: b4, exts: em2.exts), #tagged(tv, pv, #union([kty, #atom("notFound")])))
-        },
-    }
-};
-
-/// Lowers `bm.contains_val(v)` / `bimap_contains_val(bm, v)` returning `bool`.
-local lower_bimap_contains_val(
-    me: ModuleEnv,
-    em: Emit,
-    ptr: int,
-    kty: S1Type,
-    vty: S1Type,
-    avs: [LowerVal],
-) -> (Emit, LowerVal) | CompileErr = if avs.len != 1 {
-    err_check("BiMap `contains_val` expects 1 argument")
-} else {
-    veff = if vty is #any then val_type_of(avs[0]) else vty;
-    match coerce_and_box_word(me, em, avs[0], veff) {
-        #err(e) -> #err(e),
-        (em0, vw) -> {
-            (b1, vk) = irb_const_i64(em0.b, s1_map_key_kind(veff));
-            (b2, vkrc) = irb_const_i64(b1, bm_kv_rc(me, veff, kty));
-            (em1, inv_p) = emit_rt_call(
-                me.fns.len,
-                Emit(b: b2, exts: em0.exts),
-                "s1_map_invert",
-                [ptr, vk, vkrc],
-            );
-            (em2, has_v) = emit_rt_call(me.fns.len, em1, "s1_map_contains", [inv_p, vw, vk]);
-            (em2, #val(has_v, #bool))
-        },
-    }
-};
-
-/// Emits eviction of any existing key currently mapped to value word [vw] in `BiMap` [ptr].
-local emit_bimap_evict_val(me: ModuleEnv, em0: Emit, ptr: int, vw: int, kty: S1Type, vty: S1Type) -> (
-    Emit,
-    int,
-) {
-    fc = me.fns.len;
-    (b1, kk) = irb_const_i64(em0.b, s1_map_key_kind(kty));
-    (b2, vk) = irb_const_i64(b1, s1_map_key_kind(vty));
-    (b3, vkrc) = irb_const_i64(b2, bm_kv_rc(me, vty, kty));
-    (b4, tnf) = irb_const_i64(b3, atom_tag_id("notFound"));
-    (b5, z0) = irb_const_i64(b4, 0);
-    (em1, inv_p) = emit_rt_call(fc, Emit(b: b5, exts: em0.exts), "s1_map_invert", [ptr, vk, vkrc]);
-    (em2, tv, old_k) = emit_rt_call_word(fc, em1, "s1_map_get", [inv_p, vw, vk, tnf]);
-    b6 = emit_mark_tagged_ty(me, em2.b, tv, old_k, kty);
-    (b7, hit) = irb_emit(b6, IR_CMP, TY_I64, tv, z0, CC_E, 0, 0);
-    (b8, br_h) = irb_emit_br_placeholder(b7, hit, b7.block_start.len);
-    (b_t, _) = irb_open_block(b8);
-    (em_r, m_rm) = emit_rt_call(fc, Emit(b: b_t, exts: em2.exts), "s1_map_remove", [ptr, old_k, kk]);
-    (b_jt, j_t) = irb_emit_jmp_placeholder(em_r.b);
-    b_pe = irb_patch_br_else(b_jt, br_h, b_jt.block_start.len);
-    (b_e, _) = irb_open_block(b_pe);
-    (b_je, j_e) = irb_emit_jmp_placeholder(b_e);
-    (b_m, m_clean) = emit_merge_rc_ptr(b_je, j_t, m_rm, j_e, ptr);
-    (Emit(b: b_m, exts: em_r.exts), m_clean)
-}
-
-/// Lowers bijective upsert `bm.bimap_set(k, v)` / `bm.bimap_upsert(k, v)`, evicting any colliding `(*, v)`.
-local lower_bimap_upsert(me: ModuleEnv, em: Emit, ptr: int, kty: S1Type, vty: S1Type, avs: [LowerVal]) -> (
-    Emit,
-    LowerVal,
-)
-    | CompileErr = if avs.len != 2 { err_check("BiMap `bimap_set` expects 2 arguments") } else {
-    keff = if kty is #any then val_type_of(avs[0]) else kty;
-    veff = if vty is #any then val_type_of(avs[1]) else vty;
-    match coerce_and_box_word(me, em, avs[0], keff) {
-        #err(e) -> #err(e),
-        (em0, kw) -> match coerce_and_box_word(me, em0, avs[1], veff) {
-            #err(e) -> #err(e),
-            (em1, vw) -> {
-                (em2, m_clean) = emit_bimap_evict_val(me, em1, ptr, vw, keff, veff);
-                (b1, kk) = irb_const_i64(em2.b, s1_map_key_kind(keff));
-                (b2, kvr) = irb_const_i64(b1, bm_kv_rc(me, keff, veff));
-                (em3, m2) = emit_rt_call(
-                    me.fns.len,
-                    Emit(b: b2, exts: em2.exts),
-                    "s1_map_set_rc",
-                    [m_clean, kw, vw, kk, kvr],
-                );
-                (em3, #val(m2, #map(keff, veff)))
-            },
-        },
-    }
-};
-
-/// Lowers `bm.bimap_remove_val(v)` removing the pair whose value equals [v].
-local lower_bimap_remove_val(
-    me: ModuleEnv,
-    em: Emit,
-    ptr: int,
-    kty: S1Type,
-    vty: S1Type,
-    avs: [LowerVal],
-) -> (Emit, LowerVal) | CompileErr = if avs.len != 1 {
-    err_check("BiMap `bimap_remove_val` expects 1 argument")
-} else {
-    veff = if vty is #any then val_type_of(avs[0]) else vty;
-    match coerce_and_box_word(me, em, avs[0], veff) {
-        #err(e) -> #err(e),
-        (em0, vw) -> {
-            (em1, m_clean) = emit_bimap_evict_val(me, em0, ptr, vw, kty, veff);
-            (em1, #val(m_clean, #map(kty, veff)))
-        },
-    }
-};
-
-/// Lowers `BiMap` receiver methods on `#map(kty, vty)` values.
+/// Lowers relational `Map` joins and plain-`Map` `inv`/`invert` receiver methods.
 try_lower_bimap_method(
     me: ModuleEnv,
     em: Emit,
@@ -198,13 +356,26 @@ try_lower_bimap_method(
     vty: S1Type,
     method: Utf8String,
     avs: [LowerVal],
-) -> (Emit, LowerVal) | #notBiMapMethod | CompileErr = if (method == "inv" || method == "invert")
-    && avs.len == 0 { lower_bimap_invert(me, em, ptr, kty, vty) } else if method == "get_inv" {
-    lower_bimap_get_inv(me, em, ptr, kty, vty, avs)
-} else if method == "contains_val" { lower_bimap_contains_val(me, em, ptr, kty, vty, avs) } else if method
-    == "bimap_set"
-    || method == "bimap_upsert" { lower_bimap_upsert(me, em, ptr, kty, vty, avs) } else if method
-    == "bimap_remove_val" { lower_bimap_remove_val(me, em, ptr, kty, vty, avs) } else { #notBiMapMethod };
+) -> (Emit, LowerVal) | #notBiMapMethod | CompileErr = match try_lower_map_join_method(
+    me,
+    em,
+    ptr,
+    kty,
+    vty,
+    method,
+    avs,
+) {
+    #notMapJoin -> if (method == "inv" || method == "invert") && avs.len == 0 {
+        lower_bimap_invert(me, em, ptr, kty, vty)
+    } else if method == "get_inv"
+        || method == "contains_val"
+        || method == "bimap_set"
+        || method == "bimap_upsert"
+        || method == "bimap_remove_val" {
+        err_check("BiMap `" ++ method ++ "` requires a dual-index `BiMap` created via `BiMap()`")
+    } else { #notBiMapMethod },
+    res -> res,
+};
 
 /// Lowers receiver methods (`get`, `set`, `compose`) on `#keyPath(sty, fty)` values.
 try_lower_keypath_method(
@@ -221,10 +392,73 @@ try_lower_keypath_method(
     lower_keypath_compose(me, em, kp_v, sty, fty, avs)
 } else { #notKeyPathMethod };
 
+/// Dispatches O(1) dual-index `bimap_*` free builtin calls.
+local try_lower_bimap_free(me: ModuleEnv, em: Emit, c: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
+    | #notBiMapKp
+    | CompileErr = if (c == "bimap_inv" || c == "bimap_invert") && avs.len == 1 {
+    match extract_bimap_dual(me, em, avs[0], c) {
+        #err(e) -> #err(e),
+        (em0, _, fwd, rev, kt, vt) -> {
+            (em1, sw_p) = emit_alloc_words_rc(me.fns.len, em0, [rev, fwd], [true, true]);
+            (em1, #boxed(sw_p, bm_dual_ty(vt, kt)))
+        },
+    }
+} else if c == "bimap_len" && avs.len == 1 {
+    match extract_bimap_dual(me, em, avs[0], c) {
+        #err(e) -> #err(e),
+        (em0, _, fwd, _, _, _) -> {
+            (em1, lv) = emit_rt_call(me.fns.len, em0, "s1_map_len", [fwd]);
+            (em1, #val(lv, #int))
+        },
+    }
+} else if (c == "bimap_fwd" || c == "bimap_rev") && avs.len == 1 {
+    match extract_bimap_dual(me, em, avs[0], c) {
+        #err(e) -> #err(e),
+        (em0, _, fwd, rev, kt, vt) -> if c == "bimap_fwd" then (em0, #val(fwd, #map(kt, vt))) else (
+            em0,
+            #val(rev, #map(vt, kt)),
+        ),
+    }
+} else if (c == "bimap_get" || c == "bimap_get_inv") && avs.len == 2 {
+    match extract_bimap_dual(me, em, avs[0], c) {
+        #err(e) -> #err(e),
+        (em0, _, fwd, rev, kt, vt) -> if c == "bimap_get" {
+            emit_bimap_lookup(me, em0, fwd, avs[1], kt, vt)
+        } else { emit_bimap_lookup(me, em0, rev, avs[1], vt, kt) },
+    }
+} else if (c == "bimap_contains" || c == "bimap_contains_key" || c == "bimap_contains_val") && avs.len == 2 {
+    match extract_bimap_dual(me, em, avs[0], c) {
+        #err(e) -> #err(e),
+        (em0, _, fwd, rev, kt, vt) -> if c == "bimap_contains_val" {
+            emit_bimap_contains(me, em0, rev, avs[1], vt)
+        } else { emit_bimap_contains(me, em0, fwd, avs[1], kt) },
+    }
+} else if (c == "bimap_set" || c == "bimap_upsert") && avs.len == 3 {
+    match extract_bimap_dual(me, em, avs[0], c) {
+        #err(e) -> #err(e),
+        (em0, _, fwd, rev, kt, vt) -> lower_bimap_dual_set(me, em0, fwd, rev, kt, vt, avs[1], avs[2]),
+    }
+} else if (c == "bimap_remove" || c == "bimap_remove_key" || c == "bimap_remove_val") && avs.len == 2 {
+    match extract_bimap_dual(me, em, avs[0], c) {
+        #err(e) -> #err(e),
+        (em0, p, fwd, rev, kt, vt) -> lower_bimap_dual_remove(
+            me,
+            em0,
+            p,
+            fwd,
+            rev,
+            kt,
+            vt,
+            avs[1],
+            c == "bimap_remove_val",
+        ),
+    }
+} else { #notBiMapKp };
+
 /// Lowers free builtin calls for `BiMap` and `KeyPath` (`BiMap`, `bimap`, `bimap_*`, `keypath_*`).
 try_lower_bimap_keypath_call(me: ModuleEnv, em: Emit, c: Utf8String, avs: [LowerVal]) -> (Emit, LowerVal)
     | #notBiMapKp
-    | CompileErr = if c == "BiMap" || c == "bimap" { lower_coll_ctor_env(me, em, avs, true) } else if c
+    | CompileErr = if c == "BiMap" || c == "bimap" { lower_bimap_ctor(me, em, avs) } else if c
     == "keypath_get"
     && avs.len == 2 {
     match avs[0] {
@@ -241,29 +475,4 @@ try_lower_bimap_keypath_call(me: ModuleEnv, em: Emit, c: Utf8String, avs: [Lower
         #val(kv, #keyPath(st, ft)) -> lower_keypath_compose(me, em, kv, st, ft, [avs[1]]),
         _ -> err_check("`keypath_compose` expects a `KeyPath` as its first argument"),
     }
-} else if (c == "bimap_inv" || c == "bimap_invert") && avs.len == 1 {
-    match avs[0] {
-        #val(p, #map(kt, vt)) -> lower_bimap_invert(me, em, p, kt, vt),
-        _ -> err_check("`bimap_inv` expects a `BiMap` argument"),
-    }
-} else if c == "bimap_get_inv" && avs.len == 2 {
-    match avs[0] {
-        #val(p, #map(kt, vt)) -> lower_bimap_get_inv(me, em, p, kt, vt, [avs[1]]),
-        _ -> err_check("`bimap_get_inv` expects a `BiMap` as its first argument"),
-    }
-} else if c == "bimap_contains_val" && avs.len == 2 {
-    match avs[0] {
-        #val(p, #map(kt, vt)) -> lower_bimap_contains_val(me, em, p, kt, vt, [avs[1]]),
-        _ -> err_check("`bimap_contains_val` expects a `BiMap` as its first argument"),
-    }
-} else if (c == "bimap_set" || c == "bimap_upsert") && avs.len == 3 {
-    match avs[0] {
-        #val(p, #map(kt, vt)) -> lower_bimap_upsert(me, em, p, kt, vt, [avs[1], avs[2]]),
-        _ -> err_check("`" ++ c ++ "` expects a `BiMap` as its first argument"),
-    }
-} else if c == "bimap_remove_val" && avs.len == 2 {
-    match avs[0] {
-        #val(p, #map(kt, vt)) -> lower_bimap_remove_val(me, em, p, kt, vt, [avs[1]]),
-        _ -> err_check("`bimap_remove_val` expects a `BiMap` as its first argument"),
-    }
-} else { #notBiMapKp };
+} else { try_lower_bimap_free(me, em, c, avs) };

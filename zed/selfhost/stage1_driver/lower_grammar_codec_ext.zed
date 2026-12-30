@@ -1,0 +1,493 @@
+//! Direct AOT Low-ZIR lowering for extended binary `struct ... grammar` codecs (`depth <= 8` nested structs +
+//! variable-length TLV `Bytes`/`[u8]` with `#truncated` bounds checks, `PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{gi, si};
+import inst.{CC_E, CC_GE, CC_L, CC_LE};
+import ir.{IR_ADD, IR_AND, IR_CMP, IR_OR, IR_SAR, IR_SHL, IR_SHR, TY_I64};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_load_i64,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_store_i64,
+};
+import stage1_driver.lower_box.{box_val_to_word_env, emit_rt_call};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
+import stage1_driver.lower_grammar_codec_bin_plan.{BinExtPlan, BitFieldSpec, bin_ext_root};
+import stage1_driver.lower_grammar_codec_lex.{BinScalar, bin_scalar_width};
+import stage1_driver.rc_lower.{emit_alloc_words_rc, emit_load_typed_word, emit_mark_tagged_ty};
+import stage1_driver.rc_meta.{s1_types_rc_flags};
+import stage1_driver.s1_types.{S1Type, atom_tag_id};
+import stage1_driver.types.{CompileErr, err_check};
+
+local type Str = Utf8String;
+
+local MAX_D = 8;
+
+local struct SerCtx { ro: LowerRo, fc: int, msk: int, plan: BinExtPlan }
+
+local struct SerSt { em: Emit, acc: int, bvs: [int] }
+
+local struct DecCtx {
+    ro: LowerRo,
+    fc: int,
+    wp: int,
+    wl: int,
+    z0: int,
+    ttag: int,
+    stag: int,
+    plan: BinExtPlan,
+}
+
+local struct FailEdges { brs: [int], tags: [int], poss: [int] }
+
+local struct DecSt { em: Emit, ws: [int], pos: int, fe: FailEdges }
+
+local ext_sc_bvs(b0: IrBuilder, wv: int, w: int, is_le: bool, msk: int, out0: [int]) -> (IrBuilder, [int]) {
+    st = loop k {
+        initial .b = b0;
+        initial .out = out0;
+        while k < w;
+        sh = if is_le then k * 8 else (w - 1 - k) * 8;
+        (b1, sv) = if sh == 0 { (b, wv) } else {
+            (ba, sh_c) = irb_const_i64(b, sh);
+            irb_emit(ba, IR_SHR, TY_I64, wv, sh_c, 0, 0, 0)
+        };
+        (b2, bv) = irb_emit(b1, IR_AND, TY_I64, sv, msk, 0, 0, 0);
+        (b', out') = (b2, out.push(bv));
+    };
+    (st.b, st.out)
+}
+
+local ext_bit_bvs(
+    b0: IrBuilder,
+    ptr: int,
+    nb: int,
+    msb: bool,
+    bfs: [BitFieldSpec],
+    msk: int,
+    out0: [int],
+) -> (IrBuilder, [int]) {
+    tot = nb * 8;
+    (b_z, z0) = irb_const_i64(b0, 0);
+    pk = loop k {
+        initial .b = b_z;
+        initial .acc = z0;
+        while k < bfs.len;
+        bf = bfs[k];
+        (b1, wv) = if bf.slot >= 0 { irb_load_i64(b, ptr, bf.slot * 8) } else { (b, z0) };
+        (b2, fmsk) = irb_const_i64(b1, shl(1, bf.nbits) - 1);
+        (b3, mv) = irb_emit(b2, IR_AND, TY_I64, wv, fmsk, 0, 0, 0);
+        sh = if bf.is_msb then tot - bf.bit_off - bf.nbits else bf.bit_off;
+        (b4, sv) = if sh == 0 { (b3, mv) } else {
+            (ba, sc) = irb_const_i64(b3, sh);
+            irb_emit(ba, IR_SHL, TY_I64, mv, sc, 0, 0, 0)
+        };
+        (b', acc') = irb_emit(b4, IR_OR, TY_I64, acc, sv, 0, 0, 0);
+    };
+    ext_sc_bvs(pk.b, pk.acc, nb, !msb, msk, out0)
+}
+
+local flush_ser_bvs(fc: int, em0: Emit, acc0: int, bvs: [int]) -> (Emit, int) {
+    n = bvs.len;
+    if n == 0 { (em0, acc0) } else {
+        (em1, chunk) = if n == 1 { emit_rt_call(fc, em0, "s1_bytes_single", [gi(bvs, 0, 0)]) } else {
+            (b1, sz) = irb_const_i64(em0.b, n * 8);
+            (ea, buf) = emit_rt_call(fc, Emit(b: b1, exts: em0.exts), "s1_heap_alloc", [sz]);
+            b_st = loop k {
+                initial .cb = ea.b;
+                while k < n;
+                cb' = irb_store_i64(cb, buf, gi(bvs, k, 0), k * 8);
+            }.cb;
+            (b2, nv) = irb_const_i64(b_st, n);
+            emit_rt_call(fc, Emit(b: b2, exts: ea.exts), "s1_bytes_from_words", [buf, nv])
+        };
+        if acc0 < 0 then (em1, chunk) else emit_rt_call(fc, em1, "s1_str_concat", [acc0, chunk])
+    }
+}
+
+/// Converts a `[u8]` array vreg [arr_ptr] into a `Bytes` vreg via a Low-ZIR loop.
+local emit_u8_arr_to_bytes(scx: SerCtx, em0: Emit, arr_ptr: int) -> (Emit, int) {
+    (em1, alen) = emit_rt_call(scx.fc, em0, "s1_arr_len", [arr_ptr]);
+    (b0, z0) = irb_const_i64(em1.b, 0);
+    (b1, one_v) = irb_const_i64(b0, 1);
+    (b2, sh3) = irb_const_i64(b1, 3);
+    (b3, is_emp) = irb_emit(b2, IR_CMP, TY_I64, alen, z0, CC_LE, 0, 0);
+    (b4, br_emp) = irb_emit_br_placeholder(b3, is_emp, b3.block_start.len);
+    (b5, _) = irb_open_block(b4);
+    (em_e, emp_b) = emit_rt_call(scx.fc, Emit(b: b5, exts: em1.exts), "s1_bytes_empty", []);
+    (b6, j_emp) = irb_emit_jmp_placeholder(em_e.b);
+    (b7, blk_ne) = irb_open_block(b6);
+    b8 = irb_patch_br_else(b7, br_emp, blk_ne);
+    (b9, sz_v) = irb_emit(b8, IR_SHL, TY_I64, alen, sh3, 0, 0, 0);
+    (em2, buf) = emit_rt_call(scx.fc, Emit(b: b9, exts: em_e.exts), "s1_heap_alloc", [sz_v]);
+    (b10, j_hdr) = irb_emit_jmp_placeholder(em2.b);
+    (b11, hdr_blk) = irb_open_block(b10);
+    (b12, k_phi) = irb_block_param(b11);
+    b13 = irb_patch_jmp_phi(b12, j_hdr, hdr_blk, [k_phi], [z0]);
+    (b14, cond) = irb_emit(b13, IR_CMP, TY_I64, k_phi, alen, CC_L, 0, 0);
+    (b15, br_lp) = irb_emit_br_placeholder(b14, cond, b14.block_start.len);
+    (b16, _) = irb_open_block(b15);
+    (em3, ev) = emit_rt_call(scx.fc, Emit(b: b16, exts: em2.exts), "s1_arr_get_unchecked", [arr_ptr, k_phi]);
+    (b17, bv) = irb_emit(em3.b, IR_AND, TY_I64, ev, scx.msk, 0, 0, 0);
+    (b18, off_v) = irb_emit(b17, IR_SHL, TY_I64, k_phi, sh3, 0, 0, 0);
+    (b19, dst_p) = irb_emit(b18, IR_ADD, TY_I64, buf, off_v, 0, 0, 0);
+    b20 = irb_store_i64(b19, dst_p, bv, 0);
+    (b21, k_nxt) = irb_emit(b20, IR_ADD, TY_I64, k_phi, one_v, 0, 0, 0);
+    (b22, j_back) = irb_emit_jmp_placeholder(b21);
+    b23 = irb_patch_jmp_phi(b22, j_back, hdr_blk, [k_phi], [k_nxt]);
+    (b24, exit_blk) = irb_open_block(b23);
+    b25 = irb_patch_br_else(b24, br_lp, exit_blk);
+    (em4, chunk) = emit_rt_call(scx.fc, Emit(b: b25, exts: em3.exts), "s1_bytes_from_words", [buf, alen]);
+    (b26, j_ne) = irb_emit_jmp_placeholder(em4.b);
+    (b27, join_blk) = irb_open_block(b26);
+    (b28, res_phi) = irb_block_param(b27);
+    b29 = irb_patch_jmp_phi(b28, j_emp, join_blk, [res_phi], [emp_b]);
+    b30 = irb_patch_jmp_phi(b29, j_ne, join_blk, [res_phi], [chunk]);
+    (Emit(b: b30, exts: em4.exts), res_phi)
+}
+
+local load_slot_word(b: IrBuilder, ptr: int, slot: int) -> (IrBuilder, int) = if slot >= 0 {
+    irb_load_i64(b, ptr, slot * 8)
+} else { irb_const_i64(b, 0) };
+
+local emit_ser_ext_node(scx: SerCtx, sst0: SerSt, ptr: int, node_idx: int, depth: int) -> SerSt {
+    if depth > MAX_D || node_idx < 0 || node_idx >= scx.plan.nodes.len {
+        return sst0;
+    }
+    nd = scx.plan.nodes[node_idx] else #outOfBounds -> @sentinel bin_ext_root(scx.plan);
+    loop s {
+        initial .st = sst0;
+        while s < nd.steps.len;
+        st' = match nd.steps[s] {
+            #eBytesLit(bs, _) -> {
+                lp = loop j {
+                    initial .cb = st.em.b;
+                    initial .co = st.bvs;
+                    while j < bs.len;
+                    (bn, cv) = irb_const_i64(cb, gi(bs, j, 0));
+                    (cb', co') = (bn, co.push(cv));
+                };
+                SerSt(em: Emit(b: lp.cb, exts: st.em.exts), acc: st.acc, bvs: lp.co)
+            },
+            #eScalar(sc, is_le, slot) -> {
+                (bl, wv) = load_slot_word(st.em.b, ptr, slot);
+                (b1, bvs1) = ext_sc_bvs(bl, wv, bin_scalar_width(sc), is_le, scx.msk, st.bvs);
+                SerSt(em: Emit(b: b1, exts: st.em.exts), acc: st.acc, bvs: bvs1)
+            },
+            #eBitRun(nb, msb, bfs) -> {
+                (b1, bvs1) = ext_bit_bvs(st.em.b, ptr, nb, msb, bfs, scx.msk, st.bvs);
+                SerSt(em: Emit(b: b1, exts: st.em.exts), acc: st.acc, bvs: bvs1)
+            },
+            #eSubStruct(_, sub_idx, pslot) -> {
+                (bl, sp) = load_slot_word(st.em.b, ptr, pslot);
+                emit_ser_ext_node(scx, st with { em = Emit(b: bl, exts: st.em.exts) }, sp, sub_idx, depth + 1)
+            },
+            #eVarBytes(_, _, slot, is_u8) -> {
+                (e1, a1) = flush_ser_bvs(scx.fc, st.em, st.acc, st.bvs);
+                if slot < 0 { SerSt(em: e1, acc: a1, bvs: []) } else {
+                    fty: S1Type = if is_u8 then #array(#int) else #bytes;
+                    (bl, raw_p) = emit_load_typed_word(scx.ro.mod_env, e1.b, ptr, slot * 8, fty);
+                    (e2, pv) = if is_u8 {
+                        emit_u8_arr_to_bytes(scx, Emit(b: bl, exts: e1.exts), raw_p)
+                    } else { (Emit(b: bl, exts: e1.exts), raw_p) };
+                    (e3, a2) = if a1 < 0 then (e2, pv) else emit_rt_call(
+                        scx.fc,
+                        e2,
+                        "s1_str_concat",
+                        [a1, pv],
+                    );
+                    SerSt(em: e3, acc: a2, bvs: [])
+                }
+            },
+            #outOfBounds -> st,
+        };
+    }.st
+}
+
+/// Lowers `StructVal.serializeBytes` for extended binary grammar [plan] (`depth <= 8` + TLV) to Low-ZIR.
+emit_bin_ext_serialize(ro: LowerRo, em0: Emit, lv: LowerVal, plan: BinExtPlan) -> (Emit, LowerVal)
+    | CompileErr = match box_val_to_word_env(ro.mod_env, em0, lv) {
+    #err(e) -> #err(e),
+    (em1, ptr) -> {
+        fc = ro.mod_env.fns.len;
+        (b0, msk) = irb_const_i64(em1.b, 255);
+        scx = SerCtx(ro:, fc:, msk:, plan:);
+        fin = emit_ser_ext_node(
+            scx,
+            SerSt(em: Emit(b: b0, exts: em1.exts), acc: -1, bvs: []),
+            ptr,
+            plan.root_idx,
+            0,
+        );
+        (em3, acc2) = flush_ser_bvs(fc, fin.em, fin.acc, fin.bvs);
+        if acc2 < 0 {
+            (em4, emp) = emit_rt_call(fc, em3, "s1_bytes_empty", []);
+            (em4, #val(emp, #bytes))
+        } else { (em3, #val(acc2, #bytes)) }
+    },
+};
+
+local ext_grd(b: IrBuilder, cond: int, ftag: int, fpos: int, fe: FailEdges) -> (IrBuilder, FailEdges) {
+    (b1, br) = irb_emit_br_placeholder(b, cond, b.block_start.len);
+    (b2, _) = irb_open_block(b1);
+    (b2, FailEdges(brs: fe.brs.push(br), tags: fe.tags.push(ftag), poss: fe.poss.push(fpos)))
+}
+
+local chk_avail(ctx: DecCtx, b0: IrBuilder, pos: int, w: int, fe0: FailEdges) -> (IrBuilder, int, FailEdges) {
+    (b1, wv) = irb_const_i64(b0, w);
+    (b2, end_p) = irb_emit(b1, IR_ADD, TY_I64, pos, wv, 0, 0, 0);
+    (b3, ok) = irb_emit(b2, IR_CMP, TY_I64, end_p, ctx.wl, CC_LE, 0, 0);
+    (b4, fe1) = ext_grd(b3, ok, ctx.ttag, ctx.z0, fe0);
+    (b4, end_p, fe1)
+}
+
+local ld_byte(ctx: DecCtx, em: Emit, pos: int, k: int) -> (Emit, int) {
+    (b1, idx) = if k == 0 { (em.b, pos) } else {
+        (ba, kv) = irb_const_i64(em.b, k);
+        irb_emit(ba, IR_ADD, TY_I64, pos, kv, 0, 0, 0)
+    };
+    emit_rt_call(ctx.fc, Emit(b: b1, exts: em.exts), "s1_str_byte_at_unchecked", [ctx.wp, idx])
+}
+
+local dec_word(ctx: DecCtx, em0: Emit, pos: int, w: int, is_le: bool) -> (Emit, int) {
+    st = loop k {
+        initial .em = em0;
+        initial .acc = -1;
+        while k < w;
+        (em1, bv) = ld_byte(ctx, em, pos, k);
+        sh = if is_le then k * 8 else (w - 1 - k) * 8;
+        (b1, term) = if sh == 0 { (em1.b, bv) } else {
+            (ba, sh_c) = irb_const_i64(em1.b, sh);
+            irb_emit(ba, IR_SHL, TY_I64, bv, sh_c, 0, 0, 0)
+        };
+        (b2, next_acc) = if acc < 0 { (b1, term) } else { irb_emit(b1, IR_OR, TY_I64, acc, term, 0, 0, 0) };
+        (em', acc') = (Emit(b: b2, exts: em1.exts), next_acc);
+    };
+    (st.em, st.acc)
+}
+
+local finish_ext_scalar(ctx: DecCtx, b0: IrBuilder, sc: BinScalar, raw: int, pos: int, fe: FailEdges) -> (
+    IrBuilder,
+    int,
+    FailEdges,
+) = match sc {
+    (#i8 | #i16 | #i32) -> {
+        sh_amt = 64 - bin_scalar_width(sc) * 8;
+        (b1, sh_c) = irb_const_i64(b0, sh_amt);
+        (b2, hi) = irb_emit(b1, IR_SHL, TY_I64, raw, sh_c, 0, 0, 0);
+        (b3, sx) = irb_emit(b2, IR_SAR, TY_I64, hi, sh_c, 0, 0, 0);
+        (b3, sx, fe)
+    },
+    #bool -> {
+        (b1, c1) = irb_const_i64(b0, 1);
+        (b2, ok) = irb_emit(b1, IR_CMP, TY_I64, raw, c1, CC_LE, 0, 0);
+        (b3, fe1) = ext_grd(b2, ok, ctx.stag, pos, fe);
+        (b3, raw, fe1)
+    },
+    #u64 -> {
+        (b1, ok) = irb_emit(b0, IR_CMP, TY_I64, raw, ctx.z0, CC_GE, 0, 0);
+        (b2, fe1) = ext_grd(b1, ok, ctx.stag, pos, fe);
+        (b2, raw, fe1)
+    },
+    _ -> (b0, raw, fe),
+};
+
+local dec_u8_lp(ctx: DecCtx, em0: Emit, pos: int, end_pos: int) -> (Emit, int) {
+    (em1, arr0) = emit_rt_call(ctx.fc, em0, "s1_arr_empty", []);
+    (b0, one_v) = irb_const_i64(em1.b, 1);
+    (b1, j_hdr) = irb_emit_jmp_placeholder(b0);
+    (b2, hdr_blk) = irb_open_block(b1);
+    (b3, i_phi) = irb_block_param(b2);
+    (b4, a_phi) = irb_block_param(b3);
+    b5 = irb_patch_jmp_phi(b4, j_hdr, hdr_blk, [i_phi, a_phi], [pos, arr0]);
+    (b6, cond) = irb_emit(b5, IR_CMP, TY_I64, i_phi, end_pos, CC_L, 0, 0);
+    (b7, br_lp) = irb_emit_br_placeholder(b6, cond, b6.block_start.len);
+    (b8, _) = irb_open_block(b7);
+    (em2, bv) = emit_rt_call(
+        ctx.fc,
+        Emit(b: b8, exts: em1.exts),
+        "s1_str_byte_at_unchecked",
+        [ctx.wp, i_phi],
+    );
+    (em3, a_nxt) = emit_rt_call(ctx.fc, em2, "s1_arr_push_rc", [a_phi, bv, ctx.z0]);
+    (b9, i_nxt) = irb_emit(em3.b, IR_ADD, TY_I64, i_phi, one_v, 0, 0, 0);
+    (b10, j_back) = irb_emit_jmp_placeholder(b9);
+    b11 = irb_patch_jmp_phi(b10, j_back, hdr_blk, [i_phi, a_phi], [i_nxt, a_nxt]);
+    (b12, exit_blk) = irb_open_block(b11);
+    b13 = irb_patch_br_else(b12, br_lp, exit_blk);
+    (Emit(b: b13, exts: em3.exts), a_phi)
+}
+
+local dec_var(ctx: DecCtx, dst: DecSt, ls: int, cl: int, slot: int, is_u8: bool) -> DecSt {
+    (b0, len_v) = if ls >= 0 { (dst.em.b, gi(dst.ws, ls, ctx.z0)) } else { irb_const_i64(dst.em.b, cl) };
+    (b1, ge0) = irb_emit(b0, IR_CMP, TY_I64, len_v, ctx.z0, CC_GE, 0, 0);
+    (b2, fe1) = ext_grd(b1, ge0, ctx.ttag, ctx.z0, dst.fe);
+    (b3, end_p) = irb_emit(b2, IR_ADD, TY_I64, dst.pos, len_v, 0, 0, 0);
+    (b4, no_ov) = irb_emit(b3, IR_CMP, TY_I64, end_p, dst.pos, CC_GE, 0, 0);
+    (b5, fe2) = ext_grd(b4, no_ov, ctx.ttag, ctx.z0, fe1);
+    (b6, in_b) = irb_emit(b5, IR_CMP, TY_I64, end_p, ctx.wl, CC_LE, 0, 0);
+    (b7, fe3) = ext_grd(b6, in_b, ctx.ttag, ctx.z0, fe2);
+    em1 = Emit(b: b7, exts: dst.em.exts);
+    if slot < 0 { DecSt(em: em1, ws: dst.ws, pos: end_p, fe: fe3) } else if !is_u8 {
+        (em2, sv) = emit_rt_call(ctx.fc, em1, "s1_bytes_slice", [ctx.wp, dst.pos, end_p]);
+        DecSt(em: em2, ws: si(dst.ws, slot, sv), pos: end_p, fe: fe3)
+    } else {
+        (em2, av) = dec_u8_lp(ctx, em1, dst.pos, end_p);
+        DecSt(em: em2, ws: si(dst.ws, slot, av), pos: end_p, fe: fe3)
+    }
+}
+
+local dec_bits(ctx: DecCtx, dst: DecSt, nb: int, msb: bool, bfs: [BitFieldSpec]) -> DecSt {
+    (b0, end_p, fe1) = chk_avail(ctx, dst.em.b, dst.pos, nb, dst.fe);
+    (em1, raw) = dec_word(ctx, Emit(b: b0, exts: dst.em.exts), dst.pos, nb, !msb);
+    tot = nb * 8;
+    unp = loop k {
+        initial .b = em1.b;
+        initial .ws = dst.ws;
+        while k < bfs.len;
+        bf = bfs[k];
+        if bf.slot >= 0 {
+            sh = if bf.is_msb then tot - bf.bit_off - bf.nbits else bf.bit_off;
+            (b1, sv) = if sh == 0 { (b, raw) } else {
+                (ba, sc) = irb_const_i64(b, sh);
+                irb_emit(ba, IR_SHR, TY_I64, raw, sc, 0, 0, 0)
+            };
+            (b2, fmsk) = irb_const_i64(b1, shl(1, bf.nbits) - 1);
+            (b3, mv) = irb_emit(b2, IR_AND, TY_I64, sv, fmsk, 0, 0, 0);
+            (b4, dv) = if bf.is_signed && bf.nbits < 64 {
+                (ba, sx_c) = irb_const_i64(b3, 64 - bf.nbits);
+                (bb, hi) = irb_emit(ba, IR_SHL, TY_I64, mv, sx_c, 0, 0, 0);
+                irb_emit(bb, IR_SAR, TY_I64, hi, sx_c, 0, 0, 0)
+            } else { (b3, mv) };
+            (b', ws') = (b4, si(ws, bf.slot, dv));
+        };
+    };
+    DecSt(em: Emit(b: unp.b, exts: em1.exts), ws: unp.ws, pos: end_p, fe: fe1)
+}
+
+local dec_lit(ctx: DecCtx, dst: DecSt, bs: [int], slot: int) -> DecSt {
+    (b1, end_p, fe1) = chk_avail(ctx, dst.em.b, dst.pos, bs.len, dst.fe);
+    chk = loop j {
+        initial .ce = Emit(b: b1, exts: dst.em.exts);
+        initial .cfe = fe1;
+        while j < bs.len;
+        (e1, bv) = ld_byte(ctx, ce, dst.pos, j);
+        (ba, want) = irb_const_i64(e1.b, gi(bs, j, 0));
+        (bb, eq) = irb_emit(ba, IR_CMP, TY_I64, bv, want, CC_E, 0, 0);
+        (bc, cfe1) = ext_grd(bb, eq, ctx.stag, dst.pos, cfe);
+        (ce', cfe') = (Emit(b: bc, exts: e1.exts), cfe1);
+    };
+    if slot < 0 { DecSt(em: chk.ce, ws: dst.ws, pos: end_p, fe: chk.cfe) } else {
+        (e2, sv) = emit_rt_call(ctx.fc, chk.ce, "s1_bytes_slice", [ctx.wp, dst.pos, end_p]);
+        DecSt(em: e2, ws: si(dst.ws, slot, sv), pos: end_p, fe: chk.cfe)
+    }
+}
+
+local dec_node(ctx: DecCtx, em0: Emit, pos0: int, node_idx: int, depth: int, fe0: FailEdges) -> (
+    Emit,
+    int,
+    int,
+    FailEdges,
+) {
+    nd = ctx.plan.nodes[node_idx] else #outOfBounds -> @sentinel bin_ext_root(ctx.plan);
+    init_ws = for _ in 0..<nd.field_types.len { ctx.z0 };
+    dec = loop s {
+        initial .st = DecSt(em: em0, ws: init_ws, pos: pos0, fe: fe0);
+        while s < nd.steps.len;
+        st' = match nd.steps[s] {
+            #eBytesLit(bs, slot) -> dec_lit(ctx, st, bs, slot),
+            #eScalar(sc, is_le, slot) -> {
+                sw = bin_scalar_width(sc);
+                (b1, end_p, fe1) = chk_avail(ctx, st.em.b, st.pos, sw, st.fe);
+                (e1, raw) = dec_word(ctx, Emit(b: b1, exts: st.em.exts), st.pos, sw, is_le);
+                (b2, dv, fe2) = finish_ext_scalar(ctx, e1.b, sc, raw, st.pos, fe1);
+                ws1 = if slot >= 0 then si(st.ws, slot, dv) else st.ws;
+                DecSt(em: Emit(b: b2, exts: e1.exts), ws: ws1, pos: end_p, fe: fe2)
+            },
+            #eBitRun(nb, msb, bfs) -> dec_bits(ctx, st, nb, msb, bfs),
+            #eSubStruct(_, sub_idx, slot) -> if depth >= MAX_D { st } else {
+                (e1, sp, np, fe1) = dec_node(ctx, st.em, st.pos, sub_idx, depth + 1, st.fe);
+                DecSt(em: e1, ws: if slot >= 0 then si(st.ws, slot, sp) else st.ws, pos: np, fe: fe1)
+            },
+            #eVarBytes(ls, cl, slot, is_u8) -> dec_var(ctx, st, ls, cl, slot, is_u8),
+            #outOfBounds -> st,
+        };
+    }.st;
+    rc_fl = s1_types_rc_flags(ctx.ro.mod_env, nd.field_types);
+    (em_bx, box_ptr) = emit_alloc_words_rc(ctx.fc, dec.em, dec.ws, rc_fl);
+    (em_bx, box_ptr, dec.pos, dec.fe)
+}
+
+local fail_join(ctx: DecCtx, em: Emit, ok_jmp: int, ok_pay: int, fe: FailEdges, out_ty: S1Type) -> (
+    Emit,
+    LowerVal,
+) {
+    tr = loop k {
+        initial .b = em.b;
+        initial .ejmps: [int] = [];
+        while k < fe.brs.len;
+        (b1, fblk) = irb_open_block(b);
+        b2 = irb_patch_br_else(b1, gi(fe.brs, k, -1), fblk);
+        (b3, ej) = irb_emit_jmp_placeholder(b2);
+        (b', ejmps') = (b3, ejmps.push(ej));
+    };
+    (b_j0, jblk) = irb_open_block(tr.b);
+    (b_j1, p_tv) = irb_block_param(b_j0);
+    (b_j2, p_pv) = irb_block_param(b_j1);
+    b_mk = emit_mark_tagged_ty(ctx.ro.mod_env, b_j2, p_tv, p_pv, out_ty);
+    b_ok = irb_patch_jmp_phi(b_mk, ok_jmp, jblk, [p_tv, p_pv], [ctx.z0, ok_pay]);
+    b_fin = loop k {
+        initial .cb = b_ok;
+        while k < tr.ejmps.len;
+        cb' = irb_patch_jmp_phi(
+            cb,
+            gi(tr.ejmps, k, -1),
+            jblk,
+            [p_tv, p_pv],
+            [gi(fe.tags, k, 0), gi(fe.poss, k, 0)],
+        );
+    }.cb;
+    (Emit(b: b_fin, exts: em.exts), #tagged(p_tv, p_pv, out_ty))
+}
+
+/// Lowers `StructName.parseBytes(wire)` for extended binary grammar [plan] (`S | #truncated | #syntaxError`).
+emit_bin_ext_parse(ro: LowerRo, em0: Emit, sname: Str, plan: BinExtPlan, avs: [LowerVal]) -> (Emit, LowerVal)
+    | CompileErr = if avs.len != 1 { err_check("`parseBytes` expects 1 argument") } else {
+    match avs[0] {
+        #val(wire_ptr, (#bytes | #str)) -> {
+            fc = ro.mod_env.fns.len;
+            root = bin_ext_root(plan);
+            (b0, z0) = irb_const_i64(em0.b, 0);
+            (b1, ttag) = irb_const_i64(b0, atom_tag_id("truncated"));
+            (b2, stag) = irb_const_i64(b1, atom_tag_id("syntaxError"));
+            (b3, wlen) = irb_load_i64(b2, wire_ptr, 0);
+            (b4, min_v) = irb_const_i64(b3, root.min_bytes);
+            (b5, len_ok) = irb_emit(b4, IR_CMP, TY_I64, wlen, min_v, CC_GE, 0, 0);
+            (b6, fe0) = ext_grd(b5, len_ok, ttag, z0, FailEdges(brs: [], tags: [], poss: []));
+            ctx = DecCtx(ro:, fc:, wp: wire_ptr, wl: wlen, z0:, ttag:, stag:, plan:);
+            (em1, box_ptr, end_pos, fe1) = dec_node(
+                ctx,
+                Emit(b: b6, exts: em0.exts),
+                z0,
+                plan.root_idx,
+                0,
+                fe0,
+            );
+            (b7, exact_ok) = irb_emit(em1.b, IR_CMP, TY_I64, end_pos, wlen, CC_E, 0, 0);
+            (b8, fe2) = ext_grd(b7, exact_ok, stag, end_pos, fe1);
+            (b9, ok_jmp) = irb_emit_jmp_placeholder(b8);
+            out_ty: S1Type = #union([#struct(sname), #atom("truncated"), #atomVal("syntaxError", #int)]);
+            fail_join(ctx, Emit(b: b9, exts: em1.exts), ok_jmp, box_ptr, fe2, out_ty)
+        },
+        _ -> err_check("`parseBytes` expects `Bytes`"),
+    }
+};

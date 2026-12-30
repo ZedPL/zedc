@@ -1,0 +1,279 @@
+//! Real pure-Zed linear-memory ABI & compiler dispatch for `docs/site/wasm/playground_main.zed`
+//! (`PortCaps = []`, zero OS/FFI imports, scalar `local` constants ONLY, zero module-level heap maps).
+//!
+//! Provides:
+//! 1. Persistent bump + first-fit free-list linear-memory allocator (`pg_lin_alloc`, `pg_lin_dealloc`) backed
+//!    by linear-memory header slots (`PG_HDR_*`) — never resetting a fresh arena on each call.
+//! 2. Real linear-memory UTF-8 slice reader/writer (`pg_lin_read_utf8`, `pg_lin_write_utf8`) and dispatcher
+//!    (`pg_real_export_dispatch(ptr, len, op)` with `op=0` format, `op=1` check, `op=2` eval).
+//! 3. Compiler-backed `pg_real_format_zed_str` (`syntax.format.canon`), `pg_real_check_zed_str`
+//!    (`playground_compiler_bridge` + `zedc_full.boot_type_check.check_workspace_unknown_types`), and
+//!    `pg_real_eval_zed_str` (`playground_eval` + `zedc_full.ws_eval_*`).
+//! 4. Pure `PgLinearMem` round-trip ABI helpers (`pg_real_abi_*`) sharing the exact same compiler pipeline.
+
+PortCaps = [];
+
+import zedc_full.boot_type_check.{check_workspace_unknown_types};
+import playground_compiler_bridge.{PgParsedUnit, pg_check_report, pg_format_source};
+import playground_eval.{pg_eval_source};
+import playground_json.{pg_make_diag, pg_render_err_json, pg_render_ok_json};
+import playground_mem.{
+    PG_HEAP_BASE,
+    PG_HEAP_LIMIT,
+    PgLinearMem,
+    pack_ptr_len,
+    pg_mem_alloc,
+    pg_mem_alloc_utf8,
+    pg_mem_dealloc,
+    pg_mem_read_utf8,
+    pg_to_i32,
+};
+
+/// Operation selector codes for `pg_real_export_dispatch` (`0`=format, `1`=check, `2`=eval).
+PG_OP_FORMAT = 0;
+
+PG_OP_CHECK = 1;
+
+PG_OP_EVAL = 2;
+
+/// Persistent linear-memory allocator header slots stored below `PG_HEAP_BASE` (`64 KiB`).
+local PG_HDR_NEXT_PTR = 65472;
+
+local PG_HDR_FREE_HEAD = 65480;
+
+local PG_HDR_LIVE_CNT = 65488;
+
+/// Minimum 16-byte block granule so freed blocks hold intrusive `(next_free: i64, cap: i64)` links.
+local PG_MIN_BLK = 16;
+
+local PG_ALIGN_MASK = 15;
+
+local PG_U8_MAX = 255;
+
+local PG_CHUNK_SZ = 64;
+
+/// Maximum intrusive free-list probe depth preventing unbounded loops on corrupt headers.
+local PG_FREE_SCAN_MAX = 4096;
+
+/// Linear-memory byte load intrinsic (lowered to `i32.load8_u` by Wasm32 backend; pure scalar on native).
+local wasm_load_u8(addr: int) -> int = bitAnd(addr, 0);
+
+/// Linear-memory byte store intrinsic (lowered to `i32.store8` by Wasm32 backend; pure scalar on native).
+local wasm_store_u8(addr: int, val: int) -> int = bitAnd(addr + val, 0);
+
+/// Linear-memory 64-bit load intrinsic (lowered to `i64.load` by Wasm32 backend; pure scalar on native).
+local wasm_load_i64(addr: int) -> int = bitAnd(addr, 0);
+
+/// Linear-memory 64-bit store intrinsic (lowered to `i64.store` by Wasm32 backend; pure scalar on native).
+local wasm_store_i64(addr: int, val: int) -> int = bitAnd(addr + val, 0);
+
+/// Aligns allocation request [size] up to `PG_MIN_BLK` (`16` bytes) for intrusive free-list reuse.
+local pg_align16(size: int) -> int = if size <= PG_MIN_BLK { PG_MIN_BLK } else {
+    (size + PG_ALIGN_MASK) div PG_MIN_BLK * PG_MIN_BLK
+};
+
+/// Returns `true` iff `(ptr, len)` lies within `[PG_HEAP_BASE, PG_HEAP_LIMIT]`.
+pg_real_valid_span(ptr: int, len: int) -> bool = ptr >= PG_HEAP_BASE
+    && ptr <= PG_HEAP_LIMIT
+    && len >= 0
+    && len <= PG_HEAP_LIMIT
+    && ptr + len <= PG_HEAP_LIMIT;
+
+/// Zeroes `[ptr..ptr+len)` in Wasm linear memory.
+local pg_lin_zero_span(ptr: int, len: int) -> int = loop i {
+    initial .acc = 0;
+    while i < len;
+    acc' = wasm_store_u8(ptr + i, 0);
+}.acc;
+
+/// Searches the intrusive linear-memory free list for a block with `cap >= need`, unlinking it if found.
+local pg_lin_pop_free(need: int) -> int {
+    head = wasm_load_i64(PG_HDR_FREE_HEAD);
+    st = loop step {
+        initial .prev = 0;
+        initial .cur = head;
+        initial .found = 0;
+        while step < PG_FREE_SCAN_MAX && cur >= PG_HEAP_BASE && cur < PG_HEAP_LIMIT && found == 0;
+        nxt = wasm_load_i64(cur);
+        cap = wasm_load_i64(cur + 8);
+        if cap >= need {
+            _ = if prev == 0 then wasm_store_i64(PG_HDR_FREE_HEAD, nxt) else wasm_store_i64(prev, nxt);
+            found' = cur;
+        } else {
+            prev' = cur;
+            cur' = nxt;
+        };
+    };
+    st.found
+}
+
+/// Persistent bump + first-fit free-list linear-memory allocator (`alloc(size: i32) -> i32`).
+pg_lin_alloc(size: i32) -> i32 = if size < 0 || size > PG_HEAP_LIMIT { 0 } else {
+    need = pg_align16(size);
+    reused = pg_lin_pop_free(need);
+    if reused >= PG_HEAP_BASE && reused + need <= PG_HEAP_LIMIT {
+        _ = pg_lin_zero_span(reused, size);
+        _ = wasm_store_i64(PG_HDR_LIVE_CNT, wasm_load_i64(PG_HDR_LIVE_CNT) + 1);
+        pg_to_i32(reused)
+    } else {
+        raw_next = wasm_load_i64(PG_HDR_NEXT_PTR);
+        base = if raw_next >= PG_HEAP_BASE && raw_next <= PG_HEAP_LIMIT then raw_next else PG_HEAP_BASE;
+        if base + need > PG_HEAP_LIMIT { 0 } else {
+            _ = wasm_store_i64(PG_HDR_NEXT_PTR, base + need);
+            _ = pg_lin_zero_span(base, size);
+            _ = wasm_store_i64(PG_HDR_LIVE_CNT, wasm_load_i64(PG_HDR_LIVE_CNT) + 1);
+            pg_to_i32(base)
+        }
+    }
+};
+
+/// Releases a linear-memory allocation `(ptr, size)` onto the persistent free list (`0` ok, `-1` err).
+pg_lin_dealloc(ptr: i32, size: i32) -> i32 = if !pg_real_valid_span(ptr, size) || ptr mod 8 != 0 { -1 } else {
+    cap = pg_align16(size);
+    if ptr + cap > PG_HEAP_LIMIT { -1 } else {
+        head = wasm_load_i64(PG_HDR_FREE_HEAD);
+        _ = wasm_store_i64(ptr, head);
+        _ = wasm_store_i64(ptr + 8, cap);
+        _ = wasm_store_i64(PG_HDR_FREE_HEAD, ptr);
+        live = wasm_load_i64(PG_HDR_LIVE_CNT);
+        _ = wasm_store_i64(PG_HDR_LIVE_CNT, if live > 0 then live - 1 else 0);
+        0
+    }
+};
+
+/// Joins [chunks] pairwise in `O(N log N)` into one contiguous `Bytes` buffer.
+local pg_join_chunks(chunks: [Bytes]) -> Bytes = if chunks.len == 0 { Bytes() } else {
+    res = loop {
+        initial .cur = chunks;
+        while cur.len > 1;
+        nxt = loop {
+            initial .i: int[0..] = 0;
+            initial .acc: [Bytes] = [];
+            while i < cur.len;
+            if i + 1 < cur.len {
+                acc*.push(cur[i] ++ cur[i + 1]);
+                i' = i + 2;
+            } else {
+                acc*.push(cur[i]);
+                i' = i + 1;
+            };
+        }.acc;
+        cur' = nxt;
+    }.cur;
+    if res.len > 0 then res[0] else Bytes()
+};
+
+/// Reads and UTF-8-validates `[ptr..ptr+len)` directly from Wasm linear memory.
+pg_lin_read_utf8(ptr: int, len: int) -> Utf8String | #badMem = if !pg_real_valid_span(ptr, len) {
+    #badMem
+} else if len == 0 { "" } else {
+    st = loop i {
+        initial .out: [Bytes] = [];
+        initial .cur = Bytes();
+        while i < len;
+        v = wasm_load_u8(ptr + i);
+        b: int[0..=255] = if v >= 0 && v <= PG_U8_MAX then v else 0;
+        c2 = cur ++ Bytes(b);
+        if c2.len >= PG_CHUNK_SZ {
+            out*.push(c2);
+            cur' = Bytes();
+        } else {
+            cur' = c2;
+        };
+    };
+    all_chunks = if st.cur.len > 0 then st.out.push(st.cur) else st.out;
+    raw = pg_join_chunks(all_chunks);
+    str_from_bytes(raw) else #badEncoding -> #badMem
+};
+
+/// Allocates a linear-memory buffer via [pg_lin_alloc], copies UTF-8 bytes of [text], and packs `(ptr|len)`.
+pg_lin_write_utf8(text: Utf8String) -> i64 {
+    bs = text.bytes();
+    n = bs.len;
+    out_ptr = pg_lin_alloc(pg_to_i32(n));
+    if out_ptr == 0 { 0 } else {
+        _ = loop i {
+            initial .acc = 0;
+            while i < n;
+            acc' = wasm_store_u8(out_ptr + i, bs[i]);
+        }.acc;
+        pack_ptr_len(out_ptr, n)
+    }
+}
+
+/// Runs `boot_type_check.check_workspace_unknown_types` on [unit], returning `""` on `#ok` or error text.
+local pg_check_unknown_types(unit: PgParsedUnit) -> Utf8String = match check_workspace_unknown_types(
+    Map().set("playground", unit.parsed_source),
+    "playground",
+) {
+    #ok -> "",
+    #err(msg) -> msg,
+};
+
+/// Formats [source] via real pure-Zed `syntax.format.canon`, returning JSON.
+pg_real_format_zed_str(source: Utf8String) -> Utf8String = pg_format_source(source);
+
+/// Parses and statically checks [source] via `playground_compiler_bridge` + `boot_type_check`, returning
+/// JSON.
+pg_real_check_zed_str(source: Utf8String) -> Utf8String {
+    rep = pg_check_report(source);
+    if !rep.ok { pg_render_err_json(rep.diags) } else {
+        ty_err = pg_check_unknown_types(rep.unit);
+        if ty_err != "" {
+            pg_render_err_json([pg_make_diag("E_RES_UNRESOLVED", "error", ty_err, 1, 1, 1, 2)])
+        } else { pg_render_ok_json(#vUnit, "", rep.inlays, [], rep.syms, true) }
+    }
+}
+
+/// Parses, statically checks (including unknown types), and evaluates [source], returning JSON.
+pg_real_eval_zed_str(source: Utf8String) -> Utf8String {
+    rep = pg_check_report(source);
+    if !rep.ok { pg_render_err_json(rep.diags) } else {
+        ty_err = pg_check_unknown_types(rep.unit);
+        if ty_err != "" {
+            pg_render_err_json([pg_make_diag("E_RES_UNRESOLVED", "error", ty_err, 1, 1, 1, 2)])
+        } else { pg_eval_source(source) }
+    }
+}
+
+/// Dispatches a real Wasm32 linear-memory ABI call `(ptr, len, op)`: reads UTF-8 source bytes from
+/// `[ptr..ptr+len)`, executes `format_zed_str` (`op=0`), `check_zed_str` (`op=1`), or `eval_zed_str`
+/// (`op=2`), copies the JSON result into an allocated linear-memory buffer, and returns `(out_ptr<<32)|len`.
+pg_real_export_dispatch(ptr: i32, len: i32, op: i32) -> i64 = if op < PG_OP_FORMAT || op > PG_OP_EVAL {
+    0
+} else if !pg_real_valid_span(ptr, len) { 0 } else {
+    match pg_lin_read_utf8(ptr, len) {
+        #badMem -> 0,
+        src -> {
+            json = if op == PG_OP_FORMAT { pg_real_format_zed_str(src) } else if op == PG_OP_CHECK {
+                pg_real_check_zed_str(src)
+            } else { pg_real_eval_zed_str(src) };
+            pg_lin_write_utf8(json)
+        },
+    }
+};
+
+/// Pure `PgLinearMem` allocator enforcing `[PG_HEAP_BASE, PG_HEAP_LIMIT]`.
+pg_real_abi_alloc(mem: PgLinearMem, size: int) -> (PgLinearMem, int) = if size < 0 || size > PG_HEAP_LIMIT {
+    (mem, 0)
+} else { pg_mem_alloc(mem, size) };
+
+/// Pure `PgLinearMem` deallocator enforcing `[PG_HEAP_BASE, PG_HEAP_LIMIT]` (`0` ok, `-1` fail-closed).
+pg_real_abi_dealloc(mem: PgLinearMem, ptr: int, size: int) -> (PgLinearMem, int) = if ptr < PG_HEAP_BASE
+    || size < 0
+    || size > PG_HEAP_LIMIT { (mem, -1) } else { pg_mem_dealloc(mem, ptr, size) };
+
+/// Pure `PgLinearMem` dispatcher reading `[ptr..ptr+len)`, running real compiler ops, and allocating output.
+pg_real_abi_dispatch(mem: PgLinearMem, ptr: int, len: int, op: int) -> (PgLinearMem, i64) = if op
+    < PG_OP_FORMAT
+    || op > PG_OP_EVAL { (mem, 0) } else {
+    match pg_mem_read_utf8(mem, ptr, len) {
+        #badMem -> (mem, 0),
+        src -> {
+            json = if op == PG_OP_FORMAT { pg_real_format_zed_str(src) } else if op == PG_OP_CHECK {
+                pg_real_check_zed_str(src)
+            } else { pg_real_eval_zed_str(src) };
+            pg_mem_alloc_utf8(mem, json)
+        },
+    }
+};

@@ -1,0 +1,312 @@
+//! Core all-9-domain and transitive `PortCaps` enforcer (`PortCaps = []`) operating on lean [PortCapUnitView]
+//! records with zero dependency on `mod_graph` / `check`.
+
+PortCaps = [];
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_ty};
+import syntax.ast.expr_ops.{Param};
+import syntax.ast.ids.{DeclId, TypeId};
+import stage1_driver.mod_topo.{ImportSpec};
+import stage1_driver.static_portcaps_enforce_helpers.{
+    FnCapReq,
+    UnitCapDecl,
+    UnitFnScan,
+    cap_expr_allows_domain,
+    find_unit_portcaps_decl,
+    portcap_name_matches_domain,
+    scan_unit_decls,
+};
+import stage1_driver.types.{CompileErr, err_check};
+
+local type Str = Utf8String;
+
+/// Lightweight parsed-unit projection shared by `check_workspace_portcaps` and focused native tests.
+struct PortCapUnitView {
+    name: Str,
+    it: StringInterner,
+    arena: AstArena,
+    top_decls: [DeclId],
+    imports: [ImportSpec],
+}
+
+local has_tok(list: Str, nm: Str) -> bool = nm != "" && list.contains("|" ++ nm ++ "|");
+
+/// Maps a builtin or runtime symbol name to its required capability domain, or `""` if pure.
+builtin_required_cap(name: Str) -> Str = if has_tok(
+    "|readFile|writeFile|readBytes|writeBytes|readDir|fileExists|stat|lstat|"
+        ++ "mkdir|unlink|rmdir|rename|chmod|writeFileAtomic|s1_read_file|s1_write_file|",
+    name,
+)
+    || name.starts_with("s1_fs_") { "fs" } else if has_tok(
+    "|println|print|eprintln|eprint|readLine|readAllStdin|",
+    name,
+)
+    || name.starts_with("s1_println")
+    || name.starts_with("s1_print")
+    || name.starts_with("s1_read_line") { "stdio" } else if has_tok("|getenv|getEnv|envVar|s1_getenv|", name)
+    || name.starts_with("s1_argv_") { "env" } else if has_tok(
+    "|runProc|exec|spawn|system|exit|getpid|s1_run_proc|s1_exec|s1_spawn|s1_system|s1_exit|",
+    name,
+) { "process" } else if has_tok("|clockNowNs|monotonicNs|sleep|sleepMs|", name)
+    || name.starts_with("s1_clock_") { "clock" } else if has_tok("|randomBytes|getrandom|", name)
+    || name.starts_with("s1_random_") { "random" } else if has_tok(
+    "|tcpConnect|tcpListen|udpBind|udpSend|dnsResolve|netLocalAddr|netPeerAddr|netPoll|netClose|",
+    name,
+)
+    || name.starts_with("s1_net_")
+    || name.starts_with("netTcp")
+    || name.starts_with("netUdp")
+    || name.starts_with("netUnix")
+    || name.starts_with("netSet") { "net" } else if has_tok("|pmuOpen|pmuRead|", name)
+    || name.starts_with("s1_pmu_") { "pmu" } else { "" };
+
+local is_trusted_rt_unit(uname: Str) -> bool = uname == "rt_core"
+    || uname == "prelude"
+    || uname.starts_with("rt_exports_")
+    || uname.starts_with("rt_unified_")
+    || uname.starts_with("rt_core.")
+    || uname.starts_with("prelude.")
+    || uname.contains(".rt_exports_")
+    || uname.contains(".rt_unified_")
+    || uname.contains(".rt_core")
+    || uname.contains(".prelude");
+
+local is_stage1_rt_shim(uname: Str, c_sym: Str) -> bool = (c_sym.starts_with("s1_")
+    || c_sym.starts_with("__rt_"))
+    && has_tok(
+        "|stage1_driver.cli_bench_live|stage1_driver.ir_opt_pipeline_par|"
+            ++ "stage1_driver.s1_compile_profile_live|stage1_driver.s1_incr_cache|"
+            ++ "stage1_driver.s1_incr_cache_io|stage1_driver.s1_incr_cache_verify|"
+            ++ "stage1_driver.s1_par_codegen|stage1_driver.zir_clean|"
+            ++ "stage1_driver.zir_disk_store|stage1_driver.zir_incr_pipeline|"
+            ++ "stage1_driver.zero_shim_cli.zero_shim_rt_core_abi|",
+        uname,
+    );
+
+local type_grants_domain(
+    arena: AstArena,
+    it: StringInterner,
+    tid: TypeId,
+    domain: Str,
+) -> bool = match arena_ty(arena, tid) {
+    #name(segs) -> if segs.len == 0 { false } else {
+        last = interner_resolve_or_empty(it, segs[segs.len - 1]);
+        last == "Port"
+            || last == "MainArgs" && (domain == "stdio" || domain == "env")
+            || portcap_name_matches_domain(last, domain)
+    },
+    #apply(ta) -> if ta.path.len == 0 { false } else {
+        head = interner_resolve_or_empty(it, ta.path[ta.path.len - 1]);
+        (head == "port" || head == "Port")
+            && (ta.args.len == 0
+                || loop i {
+                    initial .ok = false;
+                    while i < ta.args.len && !ok;
+                    ok' = type_grants_domain(arena, it, ta.args[i].ty, domain);
+                }.ok)
+    },
+    _ -> false,
+};
+
+local params_grant_domain(
+    arena: AstArena,
+    it: StringInterner,
+    fn_name: Str,
+    params: [Param],
+    domain: Str,
+) -> bool = loop i {
+    initial .ok = false;
+    while i < params.len && !ok;
+    p = params[i];
+    ok' = match p.ty {
+        #none -> fn_name == "main" && domain == "stdio" && interner_resolve_or_empty(it, p.name) == "args",
+        tid -> type_grants_domain(arena, it, tid, domain),
+    };
+}.ok;
+
+local build_imported_caps(imps: [ImportSpec], ws_caps: Map(Str, Map(Str, FnCapReq))) -> Map(
+    Str,
+    FnCapReq,
+) = loop i {
+    initial .out: Map(Str, FnCapReq) = Map();
+    while i < imps.len;
+    sp = imps[i];
+    out' = match ws_caps.get(sp.mod_name) {
+        #notFound -> out,
+        mcaps -> if sp.is_selective {
+            loop k {
+                initial .m = out;
+                while k < sp.names.len;
+                nm = sp.names[k];
+                m' = match mcaps.get(nm) { #notFound -> m, req -> m.set(nm, req) };
+            }.m
+        } else {
+            qual = if sp.alias != "" { sp.alias } else {
+                segs = sp.mod_name.split(".");
+                if segs.len > 0 then segs[segs.len - 1] else sp.mod_name
+            };
+            ks = mcaps.keys();
+            loop k {
+                initial .m = out;
+                while k < ks.len;
+                fnm = ks[k];
+                m' = match mcaps.get(fnm) { #notFound -> m, req -> m.set(qual ++ "." ++ fnm, req) };
+            }.m
+        },
+    };
+}.out;
+
+local portcap_diag(uname: Str, decl: UnitCapDecl, callee: Str, cap: Str) -> CompileErr = if decl.is_empty {
+    err_check(
+        "E_PORT_CAP: unit '"
+            ++ uname
+            ++ "' declares PortCaps = [] but calls '"
+            ++ callee
+            ++ "' requiring capability '"
+            ++ cap
+            ++ "'",
+    )
+} else {
+    err_check(
+        "E_PORT_CAP: unit '"
+            ++ uname
+            ++ "' does not declare capability '"
+            ++ cap
+            ++ "' in PortCaps for '"
+            ++ callee
+            ++ "'",
+    )
+};
+
+local seed_unit_caps(
+    u: PortCapUnitView,
+    decl: UnitCapDecl,
+    scans: [UnitFnScan],
+    imp_caps: Map(Str, FnCapReq),
+    local_defs: Set(Str),
+) -> Map(Str, FnCapReq) | CompileErr {
+    trusted = is_trusted_rt_unit(u.name);
+    st = loop i {
+        initial .fc: Map(Str, FnCapReq) = Map();
+        initial .err: CompileErr | #none = #none;
+        while i < scans.len && err is #none;
+        sc = scans[i];
+        (fc1, err1) = if sc.is_foreign && !trusted && !is_stage1_rt_shim(u.name, sc.foreign_sym) {
+            if decl.has_decl && !cap_expr_allows_domain(u.arena, u.it, decl.expr_id, "foreign") {
+                (fc, portcap_diag(u.name, decl, sc.fn_name, "foreign"))
+            } else { (fc.set(sc.fn_name, FnCapReq(cap: "foreign", callee: sc.fn_name)), err) }
+        } else { (fc, err) };
+        if err1 is #none {
+            sub = loop k {
+                initial .f = fc1;
+                initial .e: CompileErr | #none = #none;
+                while k < sc.callees.len && e is #none;
+                cn = sc.callees[k];
+                req: FnCapReq | #none = match imp_caps.get(cn) {
+                    #notFound -> match f.get(cn) {
+                        #notFound -> if local_defs.contains(cn) { #none } else {
+                            bc = builtin_required_cap(cn);
+                            if bc != "" then FnCapReq(cap: bc, callee: cn) else #none
+                        },
+                        r -> r,
+                    },
+                    r -> FnCapReq(cap: r.cap, callee: cn),
+                };
+                match req {
+                    #none -> {},
+                    r -> if !params_grant_domain(u.arena, u.it, sc.fn_name, sc.params, r.cap) {
+                        if decl.has_decl && !cap_expr_allows_domain(u.arena, u.it, decl.expr_id, r.cap) {
+                            e' = portcap_diag(u.name, decl, r.callee, r.cap);
+                        } else if sc.fn_name != "<init>" && !f.contains(sc.fn_name) {
+                            f' = f.set(sc.fn_name, r);
+                        };
+                    },
+                };
+            };
+            (fc', err') = (sub.f, sub.e);
+        } else {
+            (fc', err') = (fc1, err1);
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> st.fc }
+}
+
+local fixpoint_unit_caps(
+    u: PortCapUnitView,
+    decl: UnitCapDecl,
+    scans: [UnitFnScan],
+    fc0: Map(Str, FnCapReq),
+) -> Map(Str, FnCapReq) | CompileErr {
+    fix = loop iter {
+        initial .fc = fc0;
+        initial .changed = true;
+        initial .err: CompileErr | #none = #none;
+        while changed && iter <= scans.len && err is #none;
+        step = loop i {
+            initial .f = fc;
+            initial .ch = false;
+            initial .e: CompileErr | #none = #none;
+            while i < scans.len && e is #none;
+            sc = scans[i];
+            if sc.fn_name == "<init>" || !f.contains(sc.fn_name) {
+                sub = loop k {
+                    initial .f2 = f;
+                    initial .ch2 = ch;
+                    initial .e2: CompileErr | #none = #none;
+                    while k < sc.callees.len && e2 is #none;
+                    cn = sc.callees[k];
+                    match f2.get(cn) {
+                        #notFound -> {},
+                        r -> if !params_grant_domain(u.arena, u.it, sc.fn_name, sc.params, r.cap) {
+                            if decl.has_decl && !cap_expr_allows_domain(u.arena, u.it, decl.expr_id, r.cap) {
+                                e2' = portcap_diag(u.name, decl, cn, r.cap);
+                            } else if sc.fn_name != "<init>" && !f2.contains(sc.fn_name) {
+                                (f2', ch2') = (f2.set(sc.fn_name, FnCapReq(cap: r.cap, callee: cn)), true);
+                            };
+                        },
+                    };
+                };
+                (f', ch', e') = (sub.f2, sub.ch2, sub.e2);
+            };
+        };
+        (fc', changed', err') = (step.f, step.ch, step.e);
+    };
+    match fix.err { #err(e) -> #err(e), #none -> fix.fc }
+}
+
+local check_one_unit_portcaps(u: PortCapUnitView, ws_caps: Map(Str, Map(Str, FnCapReq))) -> Map(Str, FnCapReq)
+    | CompileErr {
+    decl = find_unit_portcaps_decl(u.arena, u.it, u.top_decls);
+    scans = scan_unit_decls(u.arena, u.it, u.top_decls);
+    imp_caps = build_imported_caps(u.imports, ws_caps);
+    local_defs = loop i {
+        initial .s: Set(Str) = Set();
+        while i < scans.len;
+        sc = scans[i];
+        s' = if !sc.is_foreign && sc.fn_name != "<init>" then s.insert(sc.fn_name) else s;
+    }.s;
+    match seed_unit_caps(u, decl, scans, imp_caps, local_defs) {
+        #err(e) -> #err(e),
+        fc0 -> fixpoint_unit_caps(u, decl, scans, fc0),
+    }
+}
+
+/// Enforces `PortCaps` capability rules across all 9 domains and transitive callers for [units].
+check_units_portcaps(units: [PortCapUnitView]) -> #ok | CompileErr {
+    st = loop i {
+        initial .ws_caps: Map(Str, Map(Str, FnCapReq)) = Map();
+        initial .err: CompileErr | #none = #none;
+        while i < units.len && err is #none;
+        u = units[i];
+        match check_one_unit_portcaps(u, ws_caps) {
+            #err(e) -> {
+                err' = #err(e);
+            },
+            ucaps -> {
+                ws_caps' = ws_caps.set(u.name, ucaps);
+            },
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> #ok }
+}

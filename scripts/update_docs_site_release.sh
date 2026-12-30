@@ -225,15 +225,85 @@ validate_wasm_binary() {
   fi
 }
 
+# Mandatory fail-closed Rust-ban audit: rejects any playground .wasm containing frozen Rust
+# compiler paths or toy-playground strings.
+audit_playground_wasm_no_rust() {
+  local wasm_path="$1"
+  [ -s "$wasm_path" ] || { echo "RUST_BAN_AUDIT_FAIL: missing or empty $wasm_path" >&2; return 1; }
+  command -v strings >/dev/null 2>&1 || { echo "RUST_BAN_AUDIT_FAIL: 'strings' not found on PATH" >&2; return 1; }
+  local hit=""
+  hit="$(strings "$wasm_path" | grep -E 'crates/zed-|/rustc/|core::panicking|unsupported construct in minimal playground' | head -n 1 || true)"
+  if [ -n "$hit" ]; then
+    echo "RUST_BAN_AUDIT_FAIL ($wasm_path): forbidden Rust/toy string detected: $hit" >&2
+    return 1
+  fi
+}
+
+# Mandatory fail-closed 8-program Node.js WebAssembly.instantiate smoke audit.
+audit_playground_wasm_smoke8() {
+  local wasm_path="$1"
+  node --input-type=module - "$wasm_path" <<'NODE'
+import assert from "node:assert/strict";
+import fs from "node:fs";
+
+const [wasmPath] = process.argv.slice(2);
+const bytes = fs.readFileSync(wasmPath);
+const mod = new WebAssembly.Module(bytes);
+assert.equal(WebAssembly.Module.imports(mod).length, 0, "expected 0 WASM imports");
+const { exports } = await WebAssembly.instantiate(mod);
+assert.ok(exports.memory instanceof WebAssembly.Memory, "missing memory export");
+for (const fn of ["alloc", "dealloc", "format_zed", "check_zed", "eval_zed"]) {
+  assert.equal(typeof exports[fn], "function", `missing function export: ${fn}`);
+}
+const enc = new TextEncoder();
+const dec = new TextDecoder();
+function callAbi(fnName, src) {
+  const raw = enc.encode(src);
+  const inPtr = exports.alloc(raw.length) >>> 0;
+  assert.ok(inPtr > 0, `alloc(${raw.length}) returned 0`);
+  new Uint8Array(exports.memory.buffer, inPtr, raw.length).set(raw);
+  const packed = BigInt(exports[fnName](inPtr, raw.length));
+  exports.dealloc(inPtr, raw.length);
+  const outPtr = Number((packed >> 32n) & 0xffffffffn);
+  const outLen = Number(packed & 0xffffffffn);
+  assert.ok(outPtr > 0 && outLen > 0, `${fnName} returned empty output`);
+  assert.notEqual(outPtr, inPtr, `${fnName} echoed input pointer`);
+  const txt = dec.decode(new Uint8Array(exports.memory.buffer, outPtr, outLen));
+  exports.dealloc(outPtr, outLen);
+  return JSON.parse(txt);
+}
+const r1 = callAbi("eval_zed", "struct Pt { x: int, y: int }\nmain() -> int { p = Pt(x: 17, y: 25); p.x + p.y }");
+assert.equal(r1.ok, true); assert.equal(r1.value, "42");
+const r2 = callAbi("eval_zed", "main() -> int = loop i { initial .acc = 0; while i < 10; acc' = acc + i; }.acc;");
+assert.equal(r2.ok, true); assert.equal(r2.value, "45");
+const r3 = callAbi("eval_zed", "classify(n: int) -> int = match n { 0 -> 10, 1 -> 20, _ -> 30 };\nmain() -> int = classify(1) + classify(7);");
+assert.equal(r3.ok, true); assert.equal(r3.value, "50");
+const r4 = callAbi("eval_zed", "triple(n: int) -> int = n * 3;\nmain() -> int = triple(14);");
+assert.equal(r4.ok, true); assert.equal(r4.value, "42");
+const r5 = callAbi("format_zed", "main()->int=1+2;");
+assert.equal(r5.ok, true); assert.ok(typeof r5.formatted === "string" && r5.formatted.includes("main() -> int = 1 + 2;"));
+const r6 = callAbi("check_zed", 'x = 1 + "oops";');
+assert.equal(r6.ok, false); assert.ok(Array.isArray(r6.diagnostics) && r6.diagnostics.length > 0);
+assert.ok(!r6.diagnostics.some((d) => d?.code === "E_WASM_TRAP"));
+const r7 = callAbi("check_zed", "f(x: UnknownTypeName) -> int = 1;\nmain() -> int = 0;");
+assert.equal(r7.ok, false); assert.ok(Array.isArray(r7.diagnostics) && r7.diagnostics.length > 0);
+assert.ok(!r7.diagnostics.some((d) => d?.code === "E_WASM_TRAP"));
+const r8 = callAbi("eval_zed", 'main() -> Utf8String = "hello " ++ "zed";');
+assert.equal(r8.ok, true); assert.equal(r8.value, '"hello zed"');
+NODE
+}
+
 # Shared D1 validator imported directly from docs/site/runtime/playground_wasm.js:
-# verifies memory + all 5 function exports (alloc, dealloc, eval_zed, check_zed, format_zed)
-# with exact export kinds, instantiates, and runs format + check + evaluate smoke tests.
+# verifies Rust-ban, 8-program smoke audit, memory + all 5 function exports (alloc, dealloc,
+# eval_zed, check_zed, format_zed) with exact export kinds, and format + check + evaluate round-trips.
 check_playground_abi() {
   local wasm_path="$1"
   local bridge_js="$SITE_DIR/runtime/playground_wasm.js"
   if [ ! -f "$bridge_js" ]; then
     bridge_js="$REPO_ROOT/docs/site/runtime/playground_wasm.js"
   fi
+  audit_playground_wasm_no_rust "$wasm_path" || return 1
+  audit_playground_wasm_smoke8 "$wasm_path" || return 1
   node --input-type=module -e '
     import path from "node:path";
     import { pathToFileURL } from "node:url";
@@ -510,40 +580,23 @@ elif [ -n "$ZEDC_BIN" ] && [ -x "$ZEDC_BIN" ] && [ -f "$WASM_DIR/playground_main
     && check_playground_abi "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG"; then
     chmod 0644 "$PG_WASM_STAGE"
     echo "==> Built & verified playground WASM via --target wasm (awaiting atomic commit)"
+  elif rm -f "$PG_WASM_STAGE" \
+    && ZED_S1_VERIFY_LIVE_ZERO=1 "$PG_BUILDER_BIN" emit-wasm \
+      "$WASM_DIR/playground_main.zed" "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG" \
+    && [ -s "$PG_WASM_STAGE" ] \
+    && validate_wasm_binary "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG" \
+    && check_playground_abi "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG"; then
+    chmod 0644 "$PG_WASM_STAGE"
+    echo "==> Built & verified playground WASM via emit-wasm (awaiting atomic commit)"
   else
     pg_standalone_err="$(cat "$PG_STANDALONE_ERR_LOG" 2>/dev/null || true)"
     pg_fallback_err="$(cat "$PG_FALLBACK_ERR_LOG" 2>/dev/null || true)"
     rm -f "$PG_STANDALONE_ERR_LOG" "$PG_FALLBACK_ERR_LOG"
     PG_STANDALONE_ERR_LOG=""
     PG_FALLBACK_ERR_LOG=""
-    if printf '%s\n' "$pg_standalone_err" | grep -Eqi \
-      'unknown target|unsupported target|E_TARGET_BLOCKED|invalid target|unrecognized|unknown flag'; then
-      LEGACY_BOOTSTRAP_ZEDC=1
-    fi
-
-    if [ "$LEGACY_BOOTSTRAP_ZEDC" -eq 1 ] && [ -n "$WASI_WASM_STAGE" ] && [ -f "$WASI_WASM_STAGE" ]; then
-      if check_playground_abi "$WASI_WASM" 2>/dev/null; then
-        rm -f "$PG_WASM_STAGE"
-        cp "$WASI_WASM" "$PG_WASM_STAGE"
-        chmod 0644 "$PG_WASM_STAGE"
-        echo "==> Legacy bootstrap $ZEDC_BIN lacks wasm32-standalone support; staged unified verified release WASM candidate (awaiting atomic commit)"
-      else
-        rm -rf "$PG_WASM_STAGE_DIR"
-        PG_WASM_STAGE=""
-        PG_WASM_STAGE_DIR=""
-        [ -f "$WASM_DIR/zed_playground.wasm" ] \
-          || die "legacy bootstrap $ZEDC_BIN lacks wasm32-standalone support and $WASM_DIR/zed_playground.wasm is missing; existing site untouched"
-        validate_wasm_binary "$WASM_DIR/zed_playground.wasm" \
-          || die "legacy bootstrap fallback rejected: existing $WASM_DIR/zed_playground.wasm failed WASM header/section validation; existing site untouched"
-        check_playground_abi "$WASM_DIR/zed_playground.wasm" \
-          || die "legacy bootstrap fallback rejected: existing $WASM_DIR/zed_playground.wasm failed playground ABI/round-trip validation; existing site untouched"
-        echo "==> Legacy bootstrap $ZEDC_BIN lacks wasm32-standalone support; staging verified release zedc-wasm32-wasi.wasm directly and keeping ABI-verified $WASM_DIR/zed_playground.wasm (awaiting atomic commit)"
-      fi
-    else
-      [ -n "$pg_standalone_err" ] && printf '%s\n' "$pg_standalone_err" >&2
-      [ -n "$pg_fallback_err" ] && printf '%s\n' "$pg_fallback_err" >&2
-      die "failed to build playground WASM with wasm32-standalone, wasm32-wasi, wasm32-wasip1, or wasm; existing site untouched"
-    fi
+    [ -n "$pg_standalone_err" ] && printf '%s\n' "$pg_standalone_err" >&2
+    [ -n "$pg_fallback_err" ] && printf '%s\n' "$pg_fallback_err" >&2
+    die "failed to build pure-Zed playground WASM (fail-closed: Rust preservation fallback is forbidden); existing site untouched"
   fi
   rm -f "$PG_STANDALONE_ERR_LOG" "$PG_FALLBACK_ERR_LOG"
   PG_STANDALONE_ERR_LOG=""

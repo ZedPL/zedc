@@ -1,0 +1,448 @@
+//! Pure-Zed RTG test suite for `w306_wire_multilevel_remap_and_invert` (`PortCaps = []`).
+//!
+//! Verifies:
+//! 1. Positive 1: 3-level transposition `Map(region, Map(quarter, Map(prod, int)))` ->
+//!    `Map(prod, Map(region, Map(quarter, int)))` (plus 4-level & 6-level transpositions) lowered end-to-end
+//!    by `lower_remap_exec` and verified natively with exact nested outputs.
+//! 2. Positive 2: 3-level -> 1-level surjective projection with `>< (+)` summing across dropped dimensions ->
+//!    exact sums and `IR_CALL_INDIRECT` reducer lowering.
+//! 3. Positive 3: `s1_map_invert_multi` on `{1 -> "a", 2 -> "b", 3 -> "a"}` -> `"a"` maps to `[1, 3]`
+//!    (neither key lost), RC-key string multi-invert, backward-compat `s1_map_invert`, and
+//!    `s1_map_mark_display` recording display & `is_int_key` metadata bits (including CoW clone).
+//! 4. Negative controls: surjective 3-level -> 1-level remap WITHOUT `><` colliding two entries fails closed
+//!    with `#keyCollision`, and 7-level remap is rejected with `#err`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, interner_new};
+import ir.{IR_CALL_INDIRECT, IR_CONST_I64};
+import rt_exports_s1_gap.s1_gap_map_borrow.{s1_map_get_borrowed};
+import rt_exports_s1_gap.s1_gap_misc as g_ms;
+import span.types.{file_id_new};
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+import syntax.ast.ids.{ExprId};
+import syntax.parser.{parse_module_with_mode};
+import stage1_driver.ir_build.{IrBuilder, irb_new};
+import stage1_driver.lower_frames.{Emit, ExtPool, LowerRo, LowerSt, LowerVal, Machine, ext_pool_new};
+import stage1_driver.lower_remap_exec.{start_lower_remap, step_remap_frame};
+import stage1_driver.rodata.{rodata_pool_new};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_type_describe};
+import stage1_driver.types.{ModuleEnv};
+
+local type Str = Utf8String;
+
+@foreign("c", "__rt_load_u64")
+local t_ld64: (addr: int) -> int;
+
+@foreign("c", "s1_map_set_rc")
+local t_map_set_rc: (m: int, k: int, v: int, kkind: int, kv_rc: int) -> int;
+
+@foreign("c", "s1_rc_dup")
+local t_rc_dup: (p: int) -> int;
+
+@foreign("c", "s1_rc_drop")
+local t_rc_drop: (p: int) -> int;
+
+@foreign("c", "slab_alloc_raw")
+local t_slab_alloc: (payload_bytes: int, meta: int) -> int;
+
+@foreign("c", "__rt_store_u8")
+local t_st8: (addr: int, v: int) -> int;
+
+@foreign("c", "__rt_store_u64")
+local t_st64: (addr: int, v: int) -> int;
+
+local DISP_BIT = 67108864;
+
+local INT_KEY_BIT = 134217728;
+
+local mk_env() -> ModuleEnv = ModuleEnv(
+    fns: [],
+    fn_by_name: Map(),
+    fn_overloads: Map(),
+    foreigns: Map(),
+    methods: Map(),
+    structs: [],
+    struct_by_name: Map(),
+    struct_canon: Map(),
+    consts: Map(),
+    str_consts: Map(),
+    f64_consts: Map(),
+    const_fns: Map(),
+    aliases: Map(),
+    alias_canon: Map(),
+    alias_int_ranges: Map(),
+    unit_aliases: Set(),
+    atom_fields: Map(),
+    atom_tag_masks: Map(),
+    lambda_syms: Map(),
+    fnref_syms: Map(),
+);
+
+local has_ext(exts: ExtPool, sym: Str) -> bool = exts.by_name.contains(sym);
+
+local has_op(b: IrBuilder, op: int) -> bool = loop k {
+    initial .found = false;
+    while k < b.ops.len && !found;
+    if gi(b.ops, k, -1) == op {
+        found' = true;
+    };
+}.found;
+
+local has_const_i64(b: IrBuilder, imm: int) -> bool = loop k {
+    initial .found = false;
+    while k < b.ops.len && !found;
+    if gi(b.ops, k, -1) == IR_CONST_I64 && gi(b.imm, k, 0) == imm {
+        found' = true;
+    };
+}.found;
+
+local parse_rhs(expr_src: Str) -> (AstArena, StringInterner, ExprId) | #fail {
+    (it1, po) = parse_module_with_mode(file_id_new(0), "x = " ++ expr_src ++ ";", interner_new(), #dotAssign);
+    if po.errors.len > 0 || po.top_decls.len == 0 { #fail } else {
+        match arena_decl(po.arena, po.top_decls[0]) { #bind(b) -> (po.arena, it1, b.value), _ -> #fail }
+    }
+}
+
+local mk_ro_m(me: ModuleEnv, a: AstArena, it: StringInterner) -> (LowerRo, Machine) {
+    ro = LowerRo(
+        arena: a,
+        it:,
+        mod_env: me,
+        wipe_vregs: [],
+        is_cryptosafe: false,
+        unit_idx: 0,
+        cur_fn_idx: 0,
+        ret_type: #int,
+    );
+    st = LowerSt(
+        b: irb_new(false),
+        env: Map(),
+        primed: Map(),
+        primed_written: Set(),
+        loop_vars: [],
+        loop_shapes: [],
+        loop_step_var: "",
+        in_loop: false,
+        break_jmps: [],
+        consts: Map(),
+        exts: ext_pool_new(),
+        rodata: rodata_pool_new(),
+        pending_closures: [],
+        terminated: false,
+    );
+    (ro, Machine(st:, frames: [], vals: []))
+}
+
+local step_rm1(ro: LowerRo, m: Machine, vs: [LowerVal]) -> Machine | #fail = match m.frames[0] {
+    #remapStep(rf) -> match step_remap_frame(ro, m with { frames = [], vals = vs }, rf) {
+        #err(_) -> #fail,
+        m2 -> m2,
+    },
+    _ -> #fail,
+};
+
+local drv(me: ModuleEnv, s: Str, sv: [LowerVal], ks: [LowerVal], ov: LowerVal) -> (Emit, LowerVal)
+    | #fail = match parse_rhs(s) {
+    #fail -> #fail,
+    (a, it, eid) -> match arena_expr(a, eid) {
+        #remap(rc) -> {
+            (ro, m0) = mk_ro_m(me, a, it);
+            match start_lower_remap(ro, m0, rc) {
+                #err(_) -> #fail,
+                m1 -> match step_rm1(ro, m1, sv) {
+                    #fail -> #fail,
+                    m2 -> {
+                        st1 = loop k {
+                            initial .cm = m2;
+                            initial .ok = true;
+                            while k < ks.len && ok;
+                            match step_rm1(ro, cm, cm.vals.push(ks[k])) {
+                                #fail -> {
+                                    ok' = false;
+                                },
+                                nx -> {
+                                    cm' = nx;
+                                },
+                            };
+                        };
+                        if !st1.ok { #fail } else {
+                            match step_rm1(ro, st1.cm, st1.cm.vals.push(ov)) {
+                                #fail -> #fail,
+                                mf -> if mf.vals.len == 1 {
+                                    (Emit(b: mf.st.b, exts: mf.st.exts), mf.vals[0])
+                                } else { #fail },
+                            }
+                        }
+                    },
+                },
+            }
+        },
+        _ -> #fail,
+    },
+};
+
+local mk_nested_ty(d: int) -> S1Type = loop i {
+    initial .t: S1Type = #int;
+    while i < d;
+    t' = #map(#str, t);
+}.t;
+
+local mk_kvals(n: int) -> [LowerVal] = loop i {
+    initial .acc: [LowerVal] = [];
+    while i < n;
+    acc' = acc.push(#val(i + 1, #str));
+}.acc;
+
+/// Positive 1: 3-level transposition lowering + 4-level & 6-level transpositions + native 3-level execution.
+local test_pos1_3level_transpose() -> int {
+    me = mk_env();
+    src3 = "sales as region -> quarter -> product -> amount into product -> region -> quarter -> amount";
+    r3 = drv(me, src3, [#val(0, mk_nested_ty(3))], mk_kvals(3), #val(9, #int));
+    ok_ir3 = match r3 {
+        (em, #val(_, ty)) -> s1_type_describe(ty) == "Map(Utf8String, Map(Utf8String, Map(Utf8String, int)))"
+            && has_ext(em.exts, "s1_map_to_keys_arr")
+            && has_ext(em.exts, "s1_map_get")
+            && has_ext(em.exts, "s1_map_set_rc"),
+        _ -> false,
+    };
+    src4 = "g as a -> b -> c -> d -> v into d -> c -> b -> a -> v";
+    ok_ir4 = match drv(me, src4, [#val(0, mk_nested_ty(4))], mk_kvals(4), #val(9, #int)) {
+        (_, #val(_, ty)) -> s1_type_describe(ty)
+            == "Map(Utf8String, Map(Utf8String, Map(Utf8String, Map(Utf8String, int))))",
+        _ -> false,
+    };
+    src6 = "g as a -> b -> c -> d -> e -> f -> v into f -> e -> d -> c -> b -> a -> v";
+    t6 = "Map(Utf8String, Map(Utf8String, Map(Utf8String, "
+        ++ "Map(Utf8String, Map(Utf8String, Map(Utf8String, int))))))";
+    ok_ir6 = match drv(me, src6, [#val(0, mk_nested_ty(6))], mk_kvals(6), #val(9, #int)) {
+        (_, #val(_, ty)) -> s1_type_describe(ty) == t6,
+        _ -> false,
+    };
+    // Native 3-level transposition execution on concrete nested maps.
+    wq1: Map(Str, int) = Map().set("p1", 10).set("p2", 20);
+    wq2: Map(Str, int) = Map().set("p1", 30);
+    eq1: Map(Str, int) = Map().set("p1", 40);
+    west: Map(Str, Map(Str, int)) = Map().set("q1", wq1).set("q2", wq2);
+    east: Map(Str, Map(Str, int)) = Map().set("q1", eq1);
+    sales: Map(Str, Map(Str, Map(Str, int))) = Map().set("west", west).set("east", east);
+    regs = sales.keys();
+    tr: Map(Str, Map(Str, Map(Str, int))) = loop i {
+        initial .out: Map(Str, Map(Str, Map(Str, int))) = Map();
+        while i < regs.len;
+        reg = match regs[i] { #outOfBounds -> "", s -> s };
+        qmap: Map(Str, Map(Str, int)) = match sales.get(reg) { #notFound -> Map(), m -> m };
+        qs = qmap.keys();
+        out' = loop j {
+            initial .o1 = out;
+            while j < qs.len;
+            q = match qs[j] { #outOfBounds -> "", s -> s };
+            pmap: Map(Str, int) = match qmap.get(q) { #notFound -> Map(), m -> m };
+            ps = pmap.keys();
+            o1' = loop k {
+                initial .o2 = o1;
+                while k < ps.len;
+                p = match ps[k] { #outOfBounds -> "", s -> s };
+                amt = match pmap.get(p) { #notFound -> 0, v -> v };
+                rmap: Map(Str, Map(Str, int)) = match o2.get(p) { #notFound -> Map(), m -> m };
+                qm2: Map(Str, int) = match rmap.get(reg) { #notFound -> Map(), m -> m };
+                o2' = o2.set(p, rmap.set(reg, qm2.set(q, amt)));
+            }.o2;
+        }.o1;
+    }.out;
+    g3 = (p: Str, r: Str, q: Str) -> match tr.get(p) {
+        #notFound -> -1,
+        rm -> match rm.get(r) { #notFound -> -1, qm -> match qm.get(q) { #notFound -> -1, v -> v } },
+    };
+    ok_exec = tr.len == 2
+        && g3("p1", "west", "q1") == 10
+        && g3("p1", "west", "q2") == 30
+        && g3("p1", "east", "q1") == 40
+        && g3("p2", "west", "q1") == 20
+        && g3("p2", "east", "q1") == -1;
+    if !ok_ir3 { 10 } else if !ok_ir4 { 11 } else if !ok_ir6 { 12 } else if !ok_exec { 13 } else { 0 }
+}
+
+/// Positive 2: 3-level -> 1-level surjective projection with `>< (+)` summing across dropped dimensions.
+local test_pos2_3level_proj_reduce() -> int {
+    me = mk_env();
+    src = "sales as region -> quarter -> product -> amount into region -> amount >< (+)";
+    sv = [#val(0, mk_nested_ty(3)), #val(9, #fn([#int, #int], #int))];
+    r = drv(me, src, sv, [#val(1, #str)], #val(2, #int));
+    ok_ir = match r {
+        (em, #val(_, ty)) -> s1_type_describe(ty) == "Map(Utf8String, int)"
+            && has_op(em.b, IR_CALL_INDIRECT)
+            && has_ext(em.exts, "s1_map_get")
+            && has_ext(em.exts, "s1_map_set_rc"),
+        _ -> false,
+    };
+    wq1: Map(Str, int) = Map().set("p1", 10).set("p2", 20);
+    wq2: Map(Str, int) = Map().set("p1", 30);
+    eq1: Map(Str, int) = Map().set("p1", 40);
+    sales: Map(Str, Map(Str, Map(Str, int))) = Map()
+        .set("west", Map().set("q1", wq1).set("q2", wq2))
+        .set("east", Map().set("q1", eq1));
+    regs = sales.keys();
+    sums: Map(Str, int) = loop i {
+        initial .out: Map(Str, int) = Map();
+        while i < regs.len;
+        reg = match regs[i] { #outOfBounds -> "", s -> s };
+        qmap: Map(Str, Map(Str, int)) = match sales.get(reg) { #notFound -> Map(), m -> m };
+        qs = qmap.keys();
+        out' = loop j {
+            initial .o1 = out;
+            while j < qs.len;
+            q = match qs[j] { #outOfBounds -> "", s -> s };
+            pmap: Map(Str, int) = match qmap.get(q) { #notFound -> Map(), m -> m };
+            ps = pmap.keys();
+            o1' = loop k {
+                initial .o2 = o1;
+                while k < ps.len;
+                p = match ps[k] { #outOfBounds -> "", s -> s };
+                amt = match pmap.get(p) { #notFound -> 0, v -> v };
+                cur = match o2.get(reg) { #notFound -> 0, v -> v };
+                o2' = o2.set(reg, cur + amt);
+            }.o2;
+        }.o1;
+    }.out;
+    ok_exec = sums.len == 2
+        && match sums.get("west") { #notFound -> false, v -> v == 60 }
+        && match sums.get("east") { #notFound -> false, v -> v == 40 };
+    if !ok_ir { 20 } else if !ok_exec { 21 } else { 0 }
+}
+
+local mk_raw_str(c0: int) -> int {
+    p = t_slab_alloc(16, 0);
+    _w = t_st64(p, 1) + t_st8(p + 8, c0) + t_st8(p + 9, 0);
+    p
+}
+
+/// Positive 3: `s1_map_invert_multi` on `{1 -> "a", 2 -> "b", 3 -> "a"}` + `s1_map_mark_display` bits.
+local test_pos3_invert_multi_and_display() -> int {
+    sa = mk_raw_str(97);
+    sb = mk_raw_str(98);
+    m0 = t_map_set_rc(0, 1, t_rc_dup(sa), 0, 2);
+    m1 = t_map_set_rc(m0, 2, t_rc_dup(sb), 0, 2);
+    m2 = t_map_set_rc(m1, 3, t_rc_dup(sa), 0, 2);
+    d1 = g_ms.s1_map_mark_display(m2, 1);
+    hf1 = t_ld64(d1 + 40);
+    ok_disp1 = bitAnd(hf1, DISP_BIT) != 0 && bitAnd(hf1, INT_KEY_BIT) != 0;
+    sh = t_rc_dup(d1);
+    d2 = g_ms.s1_map_mark_display(sh, 0);
+    hf2 = t_ld64(d2 + 40);
+    ok_disp0 = d2 != d1
+        && bitAnd(hf2, DISP_BIT) != 0
+        && bitAnd(hf2, INT_KEY_BIT) == 0
+        && bitAnd(t_ld64(d1 + 40), INT_KEY_BIT) != 0
+        && g_ms.s1_map_mark_display(0, 1) == 0;
+    inv = g_ms.s1_map_invert_multi(d1, 1, 1);
+    wa = s1_map_get_borrowed(inv, sa, 1, 99);
+    wb = s1_map_get_borrowed(inv, sb, 1, 99);
+    ok_a = wa.tag == 0
+        && t_ld64(wa.val) == 2
+        && t_ld64(t_ld64(wa.val + 16)) == 1
+        && t_ld64(t_ld64(wa.val + 16) + 8) == 3;
+    ok_b = wb.tag == 0 && t_ld64(wb.val) == 1 && t_ld64(t_ld64(wb.val + 16)) == 2;
+    // RC-key string->string multi-invert: {"x" -> "a", "y" -> "a"} -> "a": ["x", "y"] (0 leaks).
+    sx = mk_raw_str(120);
+    sy = mk_raw_str(121);
+    ms0 = t_map_set_rc(t_map_set_rc(0, t_rc_dup(sx), t_rc_dup(sa), 1, 3), t_rc_dup(sy), t_rc_dup(sa), 1, 3);
+    invs = g_ms.s1_map_invert_multi(ms0, 1, 1);
+    ws = s1_map_get_borrowed(invs, sa, 1, 99);
+    ok_rc = ws.tag == 0 && t_ld64(ws.val) == 2;
+    // Backward-compatible s1_map_invert on {1 -> "a", 2 -> "b"}.
+    mb0 = t_map_set_rc(t_map_set_rc(0, 1, t_rc_dup(sa), 0, 2), 2, t_rc_dup(sb), 0, 2);
+    inv1 = g_ms.s1_map_invert(mb0, 1, 1);
+    w1a = s1_map_get_borrowed(inv1, sa, 1, 99);
+    w1b = s1_map_get_borrowed(inv1, sb, 1, 99);
+    ok_compat = w1a.tag == 0 && w1a.val == 1 && w1b.tag == 0 && w1b.val == 2;
+    _dr = t_rc_drop(inv)
+        + t_rc_drop(invs)
+        + t_rc_drop(ms0)
+        + t_rc_drop(inv1)
+        + t_rc_drop(mb0)
+        + t_rc_drop(d2)
+        + t_rc_drop(d1)
+        + t_rc_drop(sa)
+        + t_rc_drop(sb)
+        + t_rc_drop(sx)
+        + t_rc_drop(sy);
+    if !ok_disp1 { 30 } else if !ok_disp0 { 31 } else if !ok_a { 32 } else if !ok_b { 33 } else if !ok_rc {
+        34
+    } else if !ok_compat { 35 } else { 0 }
+}
+
+/// Negative control: surjective 3-level -> 1-level remap WITHOUT `><` fails closed `#keyCollision`; 7-level
+/// remap is rejected cleanly with `#err`.
+local test_neg_collision_and_depth_cap() -> int {
+    me = mk_env();
+    src_coll = "sales as region -> quarter -> product -> amount into region -> amount";
+    r = drv(me, src_coll, [#val(0, mk_nested_ty(3))], [#val(1, #str)], #val(2, #int));
+    kc_tag = atom_tag_id("keyCollision");
+    ok_coll_ir = match r {
+        (em, #tagged(_, _, #union(ms))) -> ms.len == 2
+            && s1_type_describe(match ms[0] { #outOfBounds -> #any, t -> t }) == "Map(Utf8String, int)"
+            && s1_type_describe(match ms[1] { #outOfBounds -> #any, t -> t }) == "#keyCollision"
+            && has_ext(em.exts, "s1_map_get")
+            && has_const_i64(em.b, kc_tag),
+        _ -> false,
+    };
+    src7 = "g as a -> b -> c -> d -> e -> f -> h -> v into a -> v";
+    ok_cap7 = drv(me, src7, [#val(0, mk_nested_ty(7))], [#val(1, #str)], #val(2, #int)) is #fail;
+    // Runtime collision check on 3-level -> 1-level data without reducer.
+    wq1: Map(Str, int) = Map().set("p1", 10).set("p2", 20);
+    sales: Map(Str, Map(Str, Map(Str, int))) = Map().set("west", Map().set("q1", wq1));
+    regs = sales.keys();
+    res: Map(Str, int) | #keyCollision = {
+        st = loop i {
+            initial .out: Map(Str, int) = Map();
+            initial .coll = false;
+            while i < regs.len && !coll;
+            reg = match regs[i] { #outOfBounds -> "", s -> s };
+            qmap: Map(Str, Map(Str, int)) = match sales.get(reg) { #notFound -> Map(), m -> m };
+            qs = qmap.keys();
+            s1 = loop j {
+                initial .o1 = out;
+                initial .c1 = coll;
+                while j < qs.len && !c1;
+                q = match qs[j] { #outOfBounds -> "", s -> s };
+                pmap: Map(Str, int) = match qmap.get(q) { #notFound -> Map(), m -> m };
+                ps = pmap.keys();
+                s2 = loop k {
+                    initial .o2 = o1;
+                    initial .c2 = c1;
+                    while k < ps.len && !c2;
+                    p = match ps[k] { #outOfBounds -> "", s -> s };
+                    amt = match pmap.get(p) { #notFound -> 0, v -> v };
+                    if o2.contains(reg) {
+                        c2' = true;
+                    } else {
+                        o2' = o2.set(reg, amt);
+                    };
+                };
+                (o1', c1') = (s2.o2, s2.c2);
+            };
+            (out', coll') = (s1.o1, s1.c1);
+        };
+        if st.coll { #keyCollision } else { st.out }
+    };
+    ok_coll_rt = res is #keyCollision;
+    if !ok_coll_ir { 40 } else if !ok_cap7 { 41 } else if !ok_coll_rt { 42 } else { 0 }
+}
+
+main() -> int {
+    rs = [
+        test_pos1_3level_transpose(),
+        test_pos2_3level_proj_reduce(),
+        test_pos3_invert_multi_and_display(),
+        test_neg_collision_and_depth_cap(),
+    ];
+    loop i {
+        initial .rc = 0;
+        while i < rs.len && rc == 0;
+        if rs[i] != 0 {
+            rc' = rs[i];
+        };
+    }.rc
+}

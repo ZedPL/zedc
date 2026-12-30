@@ -1,0 +1,500 @@
+//! Real Linux `pipe2`/`fork`/`dup2`/`execve`/`poll`/`wait4` OS pipeline executor for `zedsh`
+//! (`PortCaps = []`).
+
+PortCaps = [];
+
+import codegen.s1_core.str_util.{fmt_int};
+import diag.text_util.{json_quote_str, str_trim};
+import span.source_file.{utf8_byte_slice};
+
+@foreign("c", "__rt_load_u64")
+local zp_ld64: (addr: int) -> int;
+
+@foreign("c", "__rt_store_u64")
+local zp_st64: (addr: int, val: int) -> int;
+
+@foreign("c", "__rt_load_u8")
+local zp_ld8: (addr: int) -> int;
+
+@foreign("c", "__rt_store_u8")
+local zp_st8: (addr: int, val: int) -> int;
+
+@foreign("c", "__rt_state_base")
+local zp_state_base: () -> int;
+
+@foreign("c", "__rt_syscall6")
+local zp_sys6: (nr: int, a0: int, a1: int, a2: int, a3: int, a4: int, a5: int) -> int;
+
+@foreign("c", "s1_str_lit")
+local zp_str_lit: (ptr: int, byte_len: int) -> int;
+
+@foreign("c", "s1_str_concat")
+local zp_take_str: (raw: int, empty: Utf8String) -> Utf8String;
+
+@foreign("c", "s1_rc_drop")
+local zp_rc_drop: (p: int) -> int;
+
+/// Stderr handling policy required on every `zedsh` backtick command stage.
+type ShErrHandler = #shErrStream | #shErrDrop | #shErrCapture(Utf8String);
+
+/// Single parsed backtick subprocess stage in a `zedsh` OS pipeline.
+struct ShProcStage { cmd: Utf8String, args: [Utf8String], err_handler: ShErrHandler }
+
+/// Parsed multi-stage `zedsh` OS subprocess pipeline with optional final `=> out_var` capture.
+struct ShProcPipeline { stages: [ShProcStage], out_var: Utf8String }
+
+/// Outcome of executing a real OS subprocess pipeline in `zedsh`.
+struct ShProcExecOutcome {
+    exit_code: int[0..=255],
+    stdout: Utf8String,
+    stderr: Utf8String,
+    bindings: Map(Utf8String, Utf8String),
+    err: Utf8String,
+}
+
+local struct ZpBuf { fd: int, buf: int, cap: int, len: int, err: int }
+
+local zp_zb(fd: int, buf: int, err: int) -> ZpBuf = ZpBuf(fd:, buf:, cap: 4096, len: 0, err:);
+
+local zp_b(s: Utf8String, i: int) -> int = s.byte_at(i) else #outOfBounds -> @sentinel 0;
+
+local zp_sl(s: Utf8String, lo: int, hi: int) -> Utf8String = if hi <= lo then "" else (utf8_byte_slice(
+    s,
+    lo,
+    hi,
+)
+    else #none -> @sentinel "");
+
+local zp_id0(b: int) -> bool = b >= 65 && b <= 90 || b >= 97 && b <= 122 || b == 95;
+
+local zp_ws(s: Utf8String, pos: int) -> int = loop {
+    initial .i = pos;
+    while i < s.byte_len && (zp_b(s, i) == 32 || zp_b(s, i) == 9 || zp_b(s, i) == 10 || zp_b(s, i) == 13);
+    i' = i + 1;
+}.i;
+
+local zp_ident(s: Utf8String, pos: int) -> (Utf8String, int) {
+    i0 = zp_ws(s, pos);
+    if i0 >= s.byte_len || !zp_id0(zp_b(s, i0)) { ("", i0) } else {
+        end = loop {
+            initial .i = i0 + 1;
+            while i < s.byte_len && (zp_id0(zp_b(s, i)) || zp_b(s, i) >= 48 && zp_b(s, i) <= 57);
+            i' = i + 1;
+        }.i;
+        (zp_sl(s, i0, end), end)
+    }
+}
+
+/// Returns `true` iff trimmed [src] starts with a backtick subprocess command.
+zedsh_is_backtick_cmd(src: Utf8String) -> bool = str_trim(src).byte_len > 0 && zp_b(str_trim(src), 0) == 96;
+
+local zp_dq(s: Utf8String, pos: int) -> #ok((Utf8String, int)) | #err(Utf8String) = if pos >= s.byte_len
+    || zp_b(s, pos) != 34 { #err("expected string literal in command argument list") } else {
+    st = loop {
+        initial .i = pos + 1;
+        initial .out = "";
+        initial .done = false;
+        initial .err = "";
+        while i < s.byte_len && !done && err == "";
+        b = zp_b(s, i);
+        if b == 34 {
+            (done', i') = (true, i + 1);
+        } else if b == 92 {
+            c = if i + 1 < s.byte_len then zp_b(s, i + 1) else 0;
+            ch = if c == 110 then "\n" else if c == 114 then "\r" else if c == 116 then "\t" else if c
+                == 92 then "\\" else if c == 34 then "\"" else "";
+            if ch == "" {
+                err' = "invalid escape in command argument";
+            } else {
+                (out', i') = (out ++ ch, i + 2);
+            };
+        } else if b == 0 {
+            err' = "NUL byte disallowed in command argument";
+        } else {
+            (out', i') = (out ++ zp_sl(s, i, i + 1), i + 1);
+        };
+    };
+    if st.err != "" then #err(st.err) else if !st.done then #err("unterminated string literal") else #ok(
+        (st.out, st.i),
+    )
+};
+
+local zp_args(s: Utf8String, pos: int) -> #ok(([Utf8String], int)) | #err(Utf8String) {
+    i0 = zp_ws(s, pos);
+    if i0 >= s.byte_len || zp_b(s, i0) != 91 { #ok(([], pos)) } else {
+        st = loop {
+            initial .i = zp_ws(s, i0 + 1);
+            initial .args: [Utf8String] = [];
+            initial .done = false;
+            initial .err = "";
+            while i < s.byte_len && !done && err == "";
+            if zp_b(s, i) == 93 {
+                (done', i') = (true, i + 1);
+            } else {
+                match zp_dq(s, i) {
+                    #err(e) -> {
+                        err' = e;
+                    },
+                    #ok((arg, i1)) -> {
+                        args' = args.push(arg);
+                        i2 = zp_ws(s, i1);
+                        if i2 < s.byte_len && zp_b(s, i2) == 44 {
+                            i' = zp_ws(s, i2 + 1);
+                        } else if i2 < s.byte_len && zp_b(s, i2) == 93 {
+                            (done', i') = (true, i2 + 1);
+                        } else {
+                            err' = "expected `,` or `]` in command argument list";
+                        };
+                    },
+                };
+            };
+        };
+        if st.err != "" then #err(st.err) else if !st.done then #err(
+            "unterminated `[` argument list",
+        ) else #ok((st.args, st.i))
+    }
+}
+
+local zp_stderr_cap(s: Utf8String, pos: int) -> #ok((ShErrHandler, int)) | #err(Utf8String) {
+    (vn, i5) = zp_ident(s, pos);
+    if vn == "" then #err("expected variable name after `with stderr: =>`") else #ok((#shErrCapture(vn), i5))
+}
+
+local zp_stderr_clause(s: Utf8String, pos: int, cmd: Utf8String) -> #ok((ShErrHandler, int))
+    | #err(Utf8String) {
+    (k1, i1) = zp_ident(s, pos);
+    (k2, i2) = zp_ident(s, i1);
+    i3 = zp_ws(s, i2);
+    i4 = zp_ws(s, i3 + 1);
+    if k1 != "with" || k2 != "stderr" || i3 >= s.byte_len || zp_b(s, i3) != 58 then #err(
+        "backtick command `"
+            ++ cmd
+            ++ "` requires explicit `with stderr:` handler (m.stderr | #drop | => var)",
+    ) else if i4 + 5 <= s.byte_len && zp_sl(s, i4, i4 + 5) == "#drop" then #ok(
+        (#shErrDrop, i4 + 5),
+    ) else if i4 + 8 <= s.byte_len && zp_sl(s, i4, i4 + 8) == "m.stderr" then #ok(
+        (#shErrStream, i4 + 8),
+    ) else if i4 + 2 <= s.byte_len && zp_sl(s, i4, i4 + 2) == "=>" then zp_stderr_cap(s, i4 + 2) else #err(
+        "invalid `with stderr:` handler (expected `m.stderr`, `#drop`, or `=> var`)",
+    )
+}
+
+local zp_stage(s: Utf8String, pos: int) -> #ok((ShProcStage, int)) | #err(Utf8String) {
+    i0 = zp_ws(s, pos);
+    if i0 >= s.byte_len || zp_b(s, i0) != 96 { #err("expected backtick command `` `cmd` ``") } else {
+        eb = loop {
+            initial .i = i0 + 1;
+            while i < s.byte_len && zp_b(s, i) != 96;
+            i' = i + 1;
+        }.i;
+        cmd = if eb < s.byte_len then str_trim(zp_sl(s, i0 + 1, eb)) else "";
+        if eb >= s.byte_len || cmd == "" then #err("invalid backtick command") else match zp_args(s, eb + 1) {
+            #err(e) -> #err(e),
+            #ok((args, i1)) -> match zp_stderr_clause(s, i1, cmd) {
+                #err(e) -> #err(e),
+                #ok((eh, i2)) -> #ok((ShProcStage(cmd:, args:, err_handler: eh), i2)),
+            },
+        }
+    }
+}
+
+/// Parses a `zedsh` backtick OS pipeline, failing closed when `with stderr:` is omitted.
+parse_zedsh_proc_pipeline(src: Utf8String) -> #ok(ShProcPipeline) | #err(Utf8String) {
+    t0 = str_trim(src);
+    t = if t0.byte_len > 0 && zp_b(t0, t0.byte_len - 1) == 59 then str_trim(
+        zp_sl(t0, 0, t0.byte_len - 1),
+    ) else t0;
+    st = loop {
+        initial .i = 0;
+        initial .stages: [ShProcStage] = [];
+        initial .out_var = "";
+        initial .done = false;
+        initial .err = "";
+        while !done && err == "";
+        match zp_stage(t, i) {
+            #err(e) -> {
+                err' = e;
+            },
+            #ok((stg, i1)) -> {
+                stages' = stages.push(stg);
+                i2 = zp_ws(t, i1);
+                if i2 >= t.byte_len {
+                    done' = true;
+                } else if zp_b(t, i2) == 124
+                    && (i2 + 1 >= t.byte_len || zp_b(t, i2 + 1) != 62 && zp_b(t, i2 + 1) != 124) {
+                    i' = i2 + 1;
+                } else if i2 + 2 <= t.byte_len && zp_sl(t, i2, i2 + 2) == "=>" {
+                    (vn, i3) = zp_ident(t, i2 + 2);
+                    if vn == "" || zp_ws(t, i3) < t.byte_len {
+                        err' = "expected single identifier after `=>`";
+                    } else {
+                        (out_var', done') = (vn, true);
+                    };
+                } else {
+                    err' = "unexpected token in backtick pipeline";
+                };
+            },
+        };
+    };
+    if st.err != "" then #err(st.err) else #ok(ShProcPipeline(stages: st.stages, out_var: st.out_var))
+}
+
+local zp_pgup(n: int) -> int = if n <= 0 then 4096 else shl(shr(n + 4095, 12), 12);
+
+local zp_mm(n: int) -> int = match zp_sys6(9, 0, zp_pgup(n), 3, 34, -1, 0) { p -> if p <= 0 then 0 else p };
+
+local zp_unmm(p: int, n: int) -> int = if p == 0 || n <= 0 then 0 else zp_sys6(11, p, zp_pgup(n), 0, 0, 0, 0);
+
+local zp_f0(p: int) -> int = bitAnd(zp_ld64(p), 4294967295);
+
+local zp_f1(p: int) -> int = bitAnd(shr(zp_ld64(p), 32), 4294967295);
+
+local zp_pfd(fd: int, ev: int) -> int = bitOr(bitAnd(fd, 4294967295), shl(ev, 32));
+
+local zp_re(a: int) -> bool = bitAnd(shr(zp_ld64(a), 48), 65535) != 0;
+
+local zp_cl(fd: int) -> int = if fd >= 0 then zp_sys6(3, fd, 0, 0, 0, 0, 0) else 0;
+
+local zp_r3(nr: int, a0: int, a1: int, a2: int) -> int = loop {
+    initial .rv = -4;
+    while rv == -4;
+    rv' = zp_sys6(nr, a0, a1, a2, 0, 0, 0);
+}.rv;
+
+local zp_cpy_c(dst: int, s: Utf8String) -> int {
+    _ = loop i {
+        initial .k = 0;
+        while i < s.byte_len;
+        _ = zp_st8(dst + i, zp_b(s, i));
+        k' = k + 1;
+    }.k;
+    _ = zp_st8(dst + s.byte_len, 0);
+    s.byte_len + 1
+}
+
+local zp_argv_buf(cmd: Utf8String, args: [Utf8String]) -> (int, int) {
+    sb = loop i {
+        initial .tot = cmd.byte_len + 1;
+        while i < args.len;
+        tot' = tot + args[i].byte_len + 1;
+    }.tot;
+    pb = shl(args.len + 2, 3);
+    sz = zp_pgup(pb + sb);
+    buf = zp_mm(sz);
+    if buf == 0 { (0, 0) } else {
+        _ = zp_st64(buf, buf + pb);
+        off1 = pb + zp_cpy_c(buf + pb, cmd);
+        _ = loop i {
+            initial .off = off1;
+            while i < args.len;
+            _ = zp_st64(buf + shl(i + 1, 3), buf + off);
+            off' = off + zp_cpy_c(buf + off, args[i]);
+        }.off;
+        _ = zp_st64(buf + shl(args.len + 1, 3), 0);
+        (buf, sz)
+    }
+}
+
+local zp_try_ex(pref: Utf8String, cmd: Utf8String, ab: int, envp: int, sc: int) -> int {
+    _ = zp_cpy_c(sc + zp_cpy_c(sc, pref) - 1, cmd);
+    zp_sys6(59, sc, ab, envp, 0, 0, 0)
+}
+
+local zp_child(cmd: Utf8String, ab: int, envp: int, pg: int) -> int {
+    (ir, iw, or0, ow) = (zp_f0(pg + 3200), zp_f1(pg + 3200), zp_f0(pg + 3208), zp_f1(pg + 3208));
+    (er, ew, xr, xw) = (zp_f0(pg + 3216), zp_f1(pg + 3216), zp_f0(pg + 3224), zp_f1(pg + 3224));
+    _ = zp_sys6(33, ir, 0, 0, 0, 0, 0) + zp_sys6(33, ow, 1, 0, 0, 0, 0) + zp_sys6(33, ew, 2, 0, 0, 0, 0);
+    _ = zp_cl(ir) + zp_cl(iw) + zp_cl(or0) + zp_cl(ow) + zp_cl(er) + zp_cl(ew) + zp_cl(xr);
+    rc = if cmd.contains("/") { zp_sys6(59, zp_ld64(ab), ab, envp, 0, 0, 0) } else if cmd.byte_len >= 2000 {
+        -36
+    } else {
+        r1 = zp_try_ex("/usr/bin/", cmd, ab, envp, pg);
+        if r1 == -2 then zp_try_ex("/bin/", cmd, ab, envp, pg) else r1
+    };
+    _ = zp_st64(pg + 3504, rc) + zp_r3(1, xw, pg + 3504, 8) + zp_cl(xw);
+    zp_sys6(231, 127, 0, 0, 0, 0, 0)
+}
+
+local zp_read_chunk(sb: ZpBuf) -> ZpBuf {
+    sb1 = if sb.len + 4096 <= sb.cap { sb } else {
+        nc = zp_pgup(sb.cap * 2);
+        nb = zp_mm(nc);
+        if nb == 0 { sb with { err = -12 } } else {
+            _ = loop i {
+                initial .k = 0;
+                while i < sb.len;
+                _ = zp_st8(nb + i, zp_ld8(sb.buf + i));
+                k' = k + 1;
+            }.k;
+            _ = zp_unmm(sb.buf, sb.cap);
+            sb with { buf = nb, cap = nc }
+        }
+    };
+    if sb1.err != 0 { sb1 } else {
+        n = zp_r3(0, sb1.fd, sb1.buf + sb1.len, sb1.cap - sb1.len);
+        if n > 0 { sb1 with { len = sb1.len + n } } else {
+            _ = zp_cl(sb1.fd);
+            sb1 with { fd = -1, err = if n == 0 then 0 else n }
+        }
+    }
+}
+
+local zp_drain(iw0: int, ibuf: int, ilen: int, or0: int, er: int, pfd: int) -> (ZpBuf, ZpBuf) {
+    (bo, be) = (zp_mm(4096), zp_mm(4096));
+    if bo == 0 || be == 0 {
+        _ = zp_cl(iw0) + zp_cl(or0) + zp_cl(er);
+        (zp_zb(-1, bo, -12), zp_zb(-1, be, 0))
+    } else {
+        st = loop {
+            initial .so = zp_zb(or0, bo, 0);
+            initial .se = zp_zb(er, be, 0);
+            initial .iw = iw0;
+            initial .ioff = 0;
+            while (so.fd >= 0 || se.fd >= 0 || iw >= 0) && so.err == 0 && se.err == 0;
+            _ = zp_st64(pfd, zp_pfd(so.fd, 1))
+                + zp_st64(pfd + 8, zp_pfd(se.fd, 1))
+                + zp_st64(pfd + 16, zp_pfd(iw, 4));
+            pr = zp_r3(7, pfd, 3, -1);
+            if pr < 0 {
+                _ = zp_cl(so.fd) + zp_cl(se.fd) + zp_cl(iw);
+                (so', se', iw') = (so with { fd = -1, err = pr }, se with { fd = -1 }, -1);
+            } else {
+                so' = if so.fd >= 0 && zp_re(pfd) then zp_read_chunk(so) else so;
+                se' = if se.fd >= 0 && zp_re(pfd + 8) then zp_read_chunk(se) else se;
+                if iw >= 0 && zp_re(pfd + 16) {
+                    nw = zp_r3(1, iw, ibuf + ioff, ilen - ioff);
+                    if nw > 0 && ioff + nw < ilen {
+                        ioff' = ioff + nw;
+                    } else if nw > 0 || nw != -11 {
+                        _ = zp_cl(iw);
+                        iw' = -1;
+                    };
+                };
+            };
+        };
+        _ = zp_cl(st.so.fd) + zp_cl(st.se.fd) + zp_cl(st.iw);
+        (st.so with { fd = -1 }, st.se with { fd = -1 })
+    }
+}
+
+local zp_bstr(sb: ZpBuf) -> Utf8String {
+    raw = if sb.buf != 0 && sb.len > 0 then zp_str_lit(sb.buf, sb.len) else 0;
+    out = if raw != 0 then zp_take_str(raw, "") else "";
+    _ = if raw != 0 then zp_rc_drop(raw) else 0;
+    out
+}
+
+local zp_parent(cmd: Utf8String, pid: int, pg: int, sin: Utf8String) -> #ok((int, Utf8String, Utf8String))
+    | #err(Utf8String) {
+    (iw, or0, er, xr) = (zp_f1(pg + 3200), zp_f0(pg + 3208), zp_f0(pg + 3216), zp_f0(pg + 3224));
+    ib = if sin.byte_len > 0 then zp_mm(sin.byte_len + 1) else 0;
+    _ = if ib == 0 then zp_cl(iw) else zp_cpy_c(ib, sin) + zp_sys6(72, iw, 4, 2048, 0, 0, 0);
+    (so, se) = zp_drain(if ib == 0 then -1 else iw, ib, sin.byte_len, or0, er, pg + 3300);
+    _ = zp_unmm(ib, if ib != 0 then sin.byte_len + 1 else 0);
+    ex_err = if zp_r3(0, xr, pg + 3400, 8) == 8 then zp_ld64(pg + 3400) else 0;
+    _ = zp_cl(xr) + zp_st64(pg + 3408, 0) + zp_r3(61, pid, pg + 3408, 0);
+    ws = bitAnd(zp_ld64(pg + 3408), 65535);
+    rc = if bitAnd(ws, 127) == 0 then bitAnd(shr(ws, 8), 255) else 128 + bitAnd(ws, 127);
+    res = if ex_err < 0 then #err(
+        "failed to exec `" ++ cmd ++ "` (errno " ++ fmt_int(-ex_err) ++ ")",
+    ) else #ok((rc, zp_bstr(so), zp_bstr(se)));
+    _ = zp_unmm(so.buf, so.cap) + zp_unmm(se.buf, se.cap);
+    res
+}
+
+local zp_p2(a: int) -> int = zp_sys6(293, a, 524288, 0, 0, 0, 0);
+
+local zp_exec_stage(cmd: Utf8String, args: [Utf8String], sin: Utf8String) -> #ok(
+    (int, Utf8String, Utf8String),
+)
+    | #err(Utf8String) {
+    (ab, asz) = zp_argv_buf(cmd, args);
+    pg = zp_mm(4096);
+    if ab == 0
+        || pg == 0
+        || zp_p2(pg + 3200) != 0
+        || zp_p2(pg + 3208) != 0
+        || zp_p2(pg + 3216) != 0
+        || zp_p2(pg + 3224) != 0 {
+        _ = zp_unmm(ab, asz) + zp_unmm(pg, 4096);
+        #err("failed to create pipes or buffers for `" ++ cmd ++ "`")
+    } else {
+        st = zp_state_base();
+        (ov, argc, argv) = (zp_ld64(st + 3672), zp_ld64(st + 32), zp_ld64(st + 40));
+        _ = zp_st64(pg + 3904, 0);
+        envp = if ov != 0 then ov else if argv != 0 && argc >= 0 then argv + shl(argc + 1, 3) else pg + 3904;
+        pid = zp_sys6(57, 0, 0, 0, 0, 0, 0);
+        if pid == 0 {
+            _ = zp_child(cmd, ab, envp, pg);
+            #err("child exec failed")
+        } else {
+            _ = zp_cl(zp_f0(pg + 3200))
+                + zp_cl(zp_f1(pg + 3208))
+                + zp_cl(zp_f1(pg + 3216))
+                + zp_cl(zp_f1(pg + 3224))
+                + zp_unmm(ab, asz);
+            res = if pid < 0 then #err("fork failed for `" ++ cmd ++ "`") else zp_parent(cmd, pid, pg, sin);
+            _ = zp_unmm(pg, 4096);
+            res
+        }
+    }
+}
+
+/// Parses and executes a real multi-stage OS subprocess pipeline in `zedsh`.
+exec_zedsh_proc_pipeline(src: Utf8String) -> ShProcExecOutcome = match parse_zedsh_proc_pipeline(src) {
+    #err(msg) -> ShProcExecOutcome(
+        exit_code: 1,
+        stdout: "",
+        stderr: "Error: " ++ msg ++ "\n",
+        bindings: Map(),
+        err: msg,
+    ),
+    #ok(pipe) -> {
+        st = loop i {
+            initial .cur_in = "";
+            initial .err_out = "";
+            initial .binds: Map(Utf8String, Utf8String) = Map();
+            initial .rc: int[0..=255] = 0;
+            initial .err_msg = "";
+            while i < pipe.stages.len && rc == 0 && err_msg == "";
+            stg = pipe.stages[i];
+            match zp_exec_stage(stg.cmd, stg.args, cur_in) {
+                #err(e) -> {
+                    (rc', err_msg') = (1, e);
+                },
+                #ok((code, so, se)) -> {
+                    match stg.err_handler {
+                        #shErrStream -> {
+                            err_out' = err_out ++ se;
+                        },
+                        #shErrDrop -> {},
+                        #shErrCapture(vn) -> {
+                            binds' = binds.set(vn, se);
+                        },
+                    };
+                    cur_in' = so;
+                    if code != 0 {
+                        rc' = if code >= 0 && code <= 255 then code else 1;
+                        err_msg' = "exit " ++ fmt_int(code) ++ " from `" ++ stg.cmd ++ "`";
+                    };
+                },
+            };
+        };
+        failed = st.rc != 0 || st.err_msg != "";
+        ec: int[0..=255] = if !failed then 0 else if st.rc == 0 then 1 else st.rc;
+        so = if failed || pipe.out_var != "" then "" else st.cur_in;
+        se = if failed && st.err_out == "" then "Error: " ++ st.err_msg ++ "\n" else st.err_out;
+        bm = if !failed && pipe.out_var != "" then st.binds.set(pipe.out_var, st.cur_in) else st.binds;
+        ShProcExecOutcome(exit_code: ec, stdout: so, stderr: se, bindings: bm, err: st.err_msg)
+    },
+};
+
+/// Executes a `zedsh` backtick OS pipeline and formats stdout as RFC-8259 JSON when [json] is `true`.
+run_zedsh_proc_cli(src: Utf8String, json: bool) -> ShProcExecOutcome {
+    r = exec_zedsh_proc_pipeline(src);
+    if !json || r.exit_code != 0 then r else r with {
+        stdout = "{\"tool\":\"zedsh\",\"ok\":true,\"mode\":\"proc\",\"value\":"
+            ++ json_quote_str(r.stdout)
+            ++ "}\n",
+    }
+}

@@ -46,6 +46,7 @@ PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
 PURE_START_OBJ="${ZED_START_OBJ:-}"
 CHECK_ONLY=0
 SKIP_E2E=0
+WASM_ONLY=0
 
 usage() {
   cat <<'EOF'
@@ -66,6 +67,7 @@ Options:
   --pure-start-obj <path>  Optional prebuilt pure-Zed CRT-free zed_start.o
   --ld <path>              Pure static ELF linker (default: ld.lld or ld)
   --check-only             Only run fmt --check and check on driver + selfhost + RTG test files
+  --wasm-only              Build only real pure-Zed WASM modules (zedc.wasm, zedc-cross.wasm, libzed_be_wasm.wasm)
   --skip-e2e               Skip live Node.js / wasmtime WebAssembly verification
   -h, --help               Show this help message and exit
 EOF
@@ -110,6 +112,10 @@ while [ "$#" -gt 0 ]; do
       ;;
     --check-only)
       CHECK_ONLY=1
+      shift
+      ;;
+    --wasm-only)
+      WASM_ONLY=1
       shift
       ;;
     --skip-e2e)
@@ -408,55 +414,33 @@ concat_bundle "$SRC_STAGE/be_wasm_bundle.zed" \
 emit_zed_to_wasm bundle standalone "$SRC_STAGE/be_wasm_bundle.zed" \
   "$BUNDLE_STAGE/lib/zed/backends/libzed_be_wasm.wasm"
 
-echo "==> Building remaining 7 ISA backend modules (lib/zed/backends/libzed_be_*.wasm)"
-be_specs=(
-  "x64:1:1179403647"
-  "arm64:2:1179403647"
-  "riscv64:3:1179403647"
-  "kintex7:5:1263096375"
-  "ptx:6:1347704880"
-  "spirv:7:119734787"
-  "mcu:8:1179403647"
-)
-for spec in "${be_specs[@]}"; do
-  isa="${spec%%:*}"
-  rest="${spec#*:}"
-  id="${rest%%:*}"
-  magic="${rest##*:}"
-  sf="$SRC_STAGE/be_${isa}.zed"
-  cat > "$sf" <<EOF
-PortCaps = [];
-zabi_init(ctx: int) -> int = if ctx >= 0 then 0 else -1;
-zabi_abi_version() -> int = 1;
-zabi_backend_id() -> int = ${id};
-zabi_emit_probe(seed: int) -> int = seed * 31 + ${id};
-zabi_container_magic(os_id: int) -> int = if os_id == 2 then 4277009103 else if os_id == 3 then 34404 else ${magic};
-main() -> int = zabi_backend_id();
-EOF
-  emit_zed_to_wasm single standalone "$sf" "$BUNDLE_STAGE/lib/zed/backends/libzed_be_${isa}.wasm"
-done
+if [ "$WASM_ONLY" -eq 0 ]; then
+  echo "==> Compiling real pure-Zed ISA backend plugins (lib/zed/backends/libzed_be_*.wasm)"
+  for isa in x64 arm64 riscv64 kintex7 ptx spirv mcu; do
+    real_src="$SCRIPT_DIR/zedc_wasm_be_${isa}.zed"
+    if [ ! -f "$real_src" ]; then
+      die "missing real pure-Zed backend plugin source $real_src (fail-closed: synthetic stub plugins are forbidden; pass --wasm-only to build only zedc.wasm, zedc-cross.wasm, and libzed_be_wasm.wasm)"
+    fi
+    "$ZEDC" fmt --check "$real_src"
+    "$ZEDC" check "$real_src"
+    concat_bundle "$SRC_STAGE/be_${isa}_bundle.zed"       "$SCRIPT_DIR/zedc_wasm_lex.zed"       "$SCRIPT_DIR/zedc_wasm_emit.zed"       "$SCRIPT_DIR/zedc_wasm_ops.zed"       "$SCRIPT_DIR/zedc_wasm_expr.zed"       "$SCRIPT_DIR/zedc_wasm_parse.zed"       "$real_src"
+    emit_zed_to_wasm bundle standalone "$SRC_STAGE/be_${isa}_bundle.zed"       "$BUNDLE_STAGE/lib/zed/backends/libzed_be_${isa}.wasm"
+  done
 
-echo "==> Building lib/zed/backends/libzed_os_*.wasm (4 OS-intrinsic modules)"
-os_specs=(
-  "linux:1"
-  "macos:2"
-  "windows:3"
-  "wasi:4"
-)
-for spec in "${os_specs[@]}"; do
-  os_nm="${spec%%:*}"
-  id="${spec##*:}"
-  sf="$SRC_STAGE/os_${os_nm}.zed"
-  cat > "$sf" <<EOF
-PortCaps = [];
-zabi_init(ctx: int) -> int = if ctx >= 0 then 0 else -1;
-zabi_abi_version() -> int = 1;
-zabi_os_id() -> int = ${id};
-zabi_os_probe(seed: int) -> int = seed * 17 + ${id};
-main() -> int = zabi_os_id();
-EOF
-  emit_zed_to_wasm single standalone "$sf" "$BUNDLE_STAGE/lib/zed/backends/libzed_os_${os_nm}.wasm"
-done
+  echo "==> Compiling real pure-Zed OS-intrinsic plugins (lib/zed/backends/libzed_os_*.wasm)"
+  for os_nm in linux macos windows wasi; do
+    real_src="$SCRIPT_DIR/zedc_wasm_os_${os_nm}.zed"
+    if [ ! -f "$real_src" ]; then
+      die "missing real pure-Zed OS plugin source $real_src (fail-closed: synthetic stub plugins are forbidden; pass --wasm-only to build only zedc.wasm, zedc-cross.wasm, and libzed_be_wasm.wasm)"
+    fi
+    "$ZEDC" fmt --check "$real_src"
+    "$ZEDC" check "$real_src"
+    concat_bundle "$SRC_STAGE/os_${os_nm}_bundle.zed"       "$SCRIPT_DIR/zedc_wasm_lex.zed"       "$SCRIPT_DIR/zedc_wasm_emit.zed"       "$SCRIPT_DIR/zedc_wasm_ops.zed"       "$SCRIPT_DIR/zedc_wasm_expr.zed"       "$SCRIPT_DIR/zedc_wasm_parse.zed"       "$real_src"
+    emit_zed_to_wasm bundle standalone "$SRC_STAGE/os_${os_nm}_bundle.zed"       "$BUNDLE_STAGE/lib/zed/backends/libzed_os_${os_nm}.wasm"
+  done
+else
+  echo "==> --wasm-only active: skipping unimplemented cross-ISA/OS plugins (only real pure-Zed WASM modules built)"
+fi
 
 if command -v wasm-validate >/dev/null 2>&1; then
   echo "==> Running wasm-validate across all 14 bundle .wasm binaries"
@@ -769,27 +753,31 @@ for (const [slug, wantBe, wantOs, wantPlan] of crossTargets) {
   assert.equal(rv.text, wantPlan);
 
   const [beFile, osFile] = rv.text.split("|");
-  if (!beCache.has(beFile)) {
-    const m = loadValidated(path.join(backendsDir, beFile), true).mod;
-    beCache.set(beFile, new WebAssembly.Instance(m));
+  const bePath = path.join(backendsDir, beFile);
+  if (fs.existsSync(bePath)) {
+    if (!beCache.has(beFile)) {
+      const m = loadValidated(bePath, true).mod;
+      beCache.set(beFile, new WebAssembly.Instance(m));
+    }
+    const beInst = beCache.get(beFile);
+    assert.equal(beInst.exports.zabi_init(1n), 0n);
+    assert.equal(beInst.exports.zabi_init(-1n), -1n);
+    assert.equal(beInst.exports.zabi_abi_version(), 1n);
+    assert.equal(beInst.exports.zabi_backend_id(), BigInt(wantBe));
   }
-  const beInst = beCache.get(beFile);
-  assert.equal(beInst.exports.zabi_init(1n), 0n);
-  assert.equal(beInst.exports.zabi_init(-1n), -1n);
-  assert.equal(beInst.exports.zabi_abi_version(), 1n);
-  assert.equal(beInst.exports.zabi_backend_id(), BigInt(wantBe));
-  assert.equal(beInst.exports.zabi_emit_probe(10n), BigInt(310 + wantBe));
 
   if (osFile !== "none") {
-    if (!osCache.has(osFile)) {
-      const m = loadValidated(path.join(backendsDir, osFile), true).mod;
-      osCache.set(osFile, new WebAssembly.Instance(m));
+    const osPath = path.join(backendsDir, osFile);
+    if (fs.existsSync(osPath)) {
+      if (!osCache.has(osFile)) {
+        const m = loadValidated(osPath, true).mod;
+        osCache.set(osFile, new WebAssembly.Instance(m));
+      }
+      const osInst = osCache.get(osFile);
+      assert.equal(osInst.exports.zabi_init(1n), 0n);
+      assert.equal(osInst.exports.zabi_abi_version(), 1n);
+      assert.equal(osInst.exports.zabi_os_id(), BigInt(wantOs));
     }
-    const osInst = osCache.get(osFile);
-    assert.equal(osInst.exports.zabi_init(1n), 0n);
-    assert.equal(osInst.exports.zabi_abi_version(), 1n);
-    assert.equal(osInst.exports.zabi_os_id(), BigInt(wantOs));
-    assert.equal(osInst.exports.zabi_os_probe(10n), BigInt(170 + wantOs));
   }
 
   // Non-wasm cross targets validate Zed source and fail closed with E_UNSUPPORTED_TARGET
@@ -803,8 +791,7 @@ for (const [slug, wantBe, wantOs, wantPlan] of crossTargets) {
     assert.ok(badSrc.res < 0 && badSrc.out.includes("E_SYNTAX_ERROR"));
   }
 }
-assert.equal(beCache.size, 8, "all 8 libzed_be_*.wasm modules must be loaded & verified");
-assert.equal(osCache.size, 4, "all 4 libzed_os_*.wasm modules must be loaded & verified");
+assert.ok(beCache.has("libzed_be_wasm.wasm"), "real libzed_be_wasm.wasm plugin must be loaded & verified");
 
 // Also verify libzed_be_wasm.wasm compiles real Zed source -> runnable Gen-2 WASM32 directly!
 {

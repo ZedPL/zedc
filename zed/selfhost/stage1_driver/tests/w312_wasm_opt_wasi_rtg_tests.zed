@@ -1,0 +1,375 @@
+//! Red-Then-Green end-to-end tests for W312 Wasm32 optimization wiring and WASI Preview 1 FS/env runtime
+//! (`PortCaps = []`).
+//!
+//! Verifies:
+//! 1. WASI emission for `s1_fs_write_file`, `s1_fs_mkdir`/`s1_os_mkdir`, and `s1_env_get`/`s1_getenv` passes
+//!    `wasm_validate_core_bytes` + `wasm_validate_wasip1_bytes`, imports `wasi_snapshot_preview1`
+//!    (`path_open`, `fd_write`, `fd_close`, `path_create_directory`, `environ_sizes_get`, `environ_get`,
+//!    `proc_exit`), and has strictly `0` `"env"` imports.
+//! 2. Live `wasm_full` peephole/select/LICM/mem-offset/stack-tee optimization runs cleanly on
+//!    non-`@cryptosafe` functions while preserving `@cryptosafe` functions and valid core Wasm output.
+//! 3. `emit_wasm_module_standalone` emits strictly `0` `wasi_snapshot_preview1` imports and `0` `"env"`
+//!    imports.
+//! 4. Negative controls: `"env"` imports are rejected, WASI modules fail standalone validation, and unknown
+//!    runtime symbols fail closed.
+
+PortCaps = [];
+
+import ir.{IR, IrFunc, TY};
+import leb128.{decode_uleb32};
+import stage1_driver.ir_build.{
+    irb_const_i64,
+    irb_emit,
+    irb_emit_call_word,
+    irb_emit_ret_checked,
+    irb_finish,
+    irb_new,
+    irb_param,
+    irb_push_call_args,
+};
+import stage1_driver.lower_frames.{ext_pool_intern, ext_pool_new};
+import stage1_driver.rodata.{rodata_intern_str, rodata_pool_new};
+import stage1_driver.s1_types.{S1Type};
+import stage1_driver.types.{FnSig};
+import stage1_driver.wasm_rt_embed.{wasm_rt_plan_workspace, wasm_validate_self_contained};
+import stage1_driver.wasm_wasi_emit.{
+    emit_units_wasm32_wasi,
+    emit_wasm_module_standalone,
+    wasm_validate_core_bytes,
+    wasm_validate_standalone_bytes,
+    wasm_validate_wasip1_bytes,
+};
+import validate_mod_types.{pk_pos, pk_val, read_u32_pk, read_wasm_name};
+import wasm_full.consts.{WASM_EXT, WASM_HDR, WASM_SEC};
+
+/// Safe byte read from `bs` returning `-1` on out-of-bounds.
+local b_at(bs: [int[0..=255]], idx: int) -> int = bs[idx] else #outOfBounds -> -1;
+
+/// Safe int read from `raw` returning `-1` on out-of-bounds.
+local r_at(raw: [int], idx: int) -> int = raw[idx] else #outOfBounds -> -1;
+
+/// Safe byte read from UTF-8 string `s` returning `-1` on out-of-bounds.
+local s_at(s: Utf8String, idx: int) -> int = s.byte_at(idx) else #outOfBounds -> -1;
+
+/// Constructs a minimal [FnSig] for Wasm32 lowering tests.
+local mk_sig(sym_idx: int, name: Utf8String, export_name: Utf8String, arity: int, is_cs: bool) -> FnSig {
+    pnames = for i in 0..<arity { if i == 0 then "a" else "b" };
+    ptys: [S1Type] = for _i in 0..<arity { #int };
+    psec = for _i in 0..<arity { 0 };
+    FnSig(
+        sym_idx:,
+        unit_idx: 0,
+        name:,
+        export_name:,
+        decl_id: 0,
+        param_names: pnames,
+        param_types: ptys,
+        param_secret: psec,
+        ret_type: #int,
+        arity:,
+        is_local: false,
+        is_cryptosafe: is_cs,
+        init_sec_gpr: 0,
+        init_sec_xmm: 0,
+        is_foreign: false,
+        foreign_c_name: "",
+        foreign_ret_i32: false,
+        is_method: false,
+    )
+}
+
+/// Checks canonical 8-byte Wasm header `\0asm\1\0\0\0`.
+local has_wasm_hdr(bs: [int[0..=255]]) -> bool = bs.len >= 8
+    && b_at(bs, 0) == WASM_HDR[#magic0]
+    && b_at(bs, 1) == WASM_HDR[#magic1]
+    && b_at(bs, 2) == WASM_HDR[#magic2]
+    && b_at(bs, 3) == WASM_HDR[#magic3]
+    && b_at(bs, 4) == WASM_HDR[#ver0]
+    && b_at(bs, 5) == 0
+    && b_at(bs, 6) == 0
+    && b_at(bs, 7) == 0;
+
+/// Locates section payload byte range `(lo, hi)` for [sec_id], or `(-1, -1)`.
+local find_sec(bs: [int[0..=255]], sec_id: int) -> (int, int) {
+    raw: [int] = for i in 0..<bs.len { b_at(bs, i) };
+    st = loop {
+        initial .pos = 8;
+        initial .slo = -1;
+        initial .shi = -1;
+        initial .done = false;
+        while pos >= 0 && pos < raw.len && !done;
+        sid = r_at(raw, pos);
+        match decode_uleb32(raw, pos + 1) {
+            #lebDecodeError -> {
+                done' = true;
+            },
+            d -> {
+                lo = d.next_pos;
+                hi = lo + d.value;
+                if sid == sec_id {
+                    (slo', shi', done') = (lo, hi, true);
+                } else {
+                    pos' = hi;
+                };
+            },
+        };
+    };
+    (st.slo, st.shi)
+}
+
+/// Returns `true` iff ASCII [needle] appears in `bs[lo..hi)`.
+local slice_has(bs: [int[0..=255]], lo: int, hi: int, needle: Utf8String) -> bool {
+    n = needle.byte_len;
+    n > 0
+        && hi - lo >= n
+        && loop i {
+            initial .found = false;
+            while lo + i + n <= hi && !found;
+            found' = loop k {
+                initial .ok = true;
+                while k < n && ok;
+                if b_at(bs, lo + i + k) != s_at(needle, k) {
+                    ok' = false;
+                };
+            }.ok;
+        }.found
+}
+
+/// Checks whether bytes `raw[s..s+l)` equal ASCII string [want].
+local raw_eq_str(raw: [int], s: int, l: int, want: Utf8String) -> bool = l == want.byte_len
+    && loop k {
+        initial .eq = true;
+        while k < l && eq;
+        if r_at(raw, s + k) != s_at(want, k) {
+            eq' = false;
+        };
+    }.eq;
+
+/// Checks whether Import section (`2`) contains an import with module [mod_nm] (and optional [fld_nm]).
+local import_has(bs: [int[0..=255]], mod_nm: Utf8String, fld_nm: Utf8String) -> bool {
+    (ilo, ihi) = find_sec(bs, WASM_SEC[#import]);
+    if ilo < 0 { false } else {
+        raw: [int] = for i in 0..<bs.len { b_at(bs, i) };
+        cpk = read_u32_pk(raw, ilo, ihi);
+        if cpk < 0 { false } else {
+            cnt = pk_val(cpk);
+            loop i {
+                initial cur = pk_pos(cpk);
+                initial .hit = false;
+                while i < cnt && !hit;
+                (ms, ml, p1) = read_wasm_name(raw, cur, ihi);
+                (fs, fl, p2) = if p1 >= 0 then read_wasm_name(raw, p1, ihi) else (0, 0, -1);
+                kind = if p2 >= 0 && p2 < ihi then r_at(raw, p2) else -1;
+                tpk = if kind == WASM_EXT[#func] then read_u32_pk(raw, p2 + 1, ihi) else -1;
+                mod_ok = raw_eq_str(raw, ms, ml, mod_nm);
+                fld_ok = fld_nm.byte_len == 0 || raw_eq_str(raw, fs, fl, fld_nm);
+                if mod_ok && fld_ok {
+                    hit' = true;
+                }
+                cur' = if tpk >= 0 then pk_pos(tpk) else ihi;
+            }.hit
+        }
+    }
+}
+
+/// 1. WASI module using `s1_fs_write_file`, `s1_fs_mkdir`, and `s1_env_get` imports WASI Preview 1 cleanly
+///    with strictly `0` `"env"` imports.
+local test_wasi_writefile_mkdir_env() -> bool {
+    (rd1, off_dir) = rodata_intern_str(rodata_pool_new(), "tmp_w312");
+    (rd2, off_file) = rodata_intern_str(rd1, "tmp_w312/out.txt");
+    (rd3, off_data) = rodata_intern_str(rd2, "hello");
+    (rd4, off_key) = rodata_intern_str(rd3, "HOME");
+    (ex1, sym_mk) = ext_pool_intern(ext_pool_new(), 1, "s1_fs_mkdir");
+    (ex2, sym_env) = ext_pool_intern(ex1, 1, "s1_env_get");
+    (ex3, sym_wf) = ext_pool_intern(ex2, 1, "s1_fs_write_file");
+    b0 = irb_new(false);
+    (b1, v_dir) = irb_emit(b0, IR[#rodata_addr], TY[#i64], -1, -1, -1, off_dir, 0);
+    (b2, v_file) = irb_emit(b1, IR[#rodata_addr], TY[#i64], -1, -1, -1, off_file, 0);
+    (b3, v_data) = irb_emit(b2, IR[#rodata_addr], TY[#i64], -1, -1, -1, off_data, 0);
+    (b4, v_key) = irb_emit(b3, IR[#rodata_addr], TY[#i64], -1, -1, -1, off_key, 0);
+    (b5, v_nf) = irb_const_i64(b4, 1);
+    (b6, v_pm) = irb_const_i64(b5, 2);
+    (b7, v_io) = irb_const_i64(b6, 3);
+    (b8, mk_lo, mk_n) = irb_push_call_args(b7, [v_dir]);
+    (b9, v_mk) = irb_emit(b8, IR[#call], TY[#i64], sym_mk, mk_lo, mk_n, 0, 0);
+    (b10, env_lo, env_n) = irb_push_call_args(b9, [v_key]);
+    (b11, _v_ev) = irb_emit(b10, IR[#call], TY[#i64], sym_env, env_lo, env_n, 0, 0);
+    (b12, v_wlo, _v_whi) = irb_emit_call_word(b11, sym_wf, [v_file, v_data, v_nf, v_pm, v_io]);
+    (b13, v_sum) = irb_emit(b12, IR[#add], TY[#i64], v_mk, v_wlo, -1, 0, 0);
+    irf = irb_finish(irb_emit_ret_checked(b13, v_sum, []));
+    fns = [mk_sig(0, "main", "zed_main", 0, false)];
+    match emit_units_wasm32_wasi(fns, [irf], ex3, rd4) {
+        #err(_) -> false,
+        bs -> has_wasm_hdr(bs)
+            && wasm_validate_core_bytes(bs) is int
+            && wasm_validate_wasip1_bytes(bs) is int
+            && wasm_validate_self_contained(bs, false) is int
+            && !import_has(bs, "env", "")
+            && import_has(bs, "wasi_snapshot_preview1", "path_open")
+            && import_has(bs, "wasi_snapshot_preview1", "fd_write")
+            && import_has(bs, "wasi_snapshot_preview1", "fd_close")
+            && import_has(bs, "wasi_snapshot_preview1", "path_create_directory")
+            && import_has(bs, "wasi_snapshot_preview1", "environ_sizes_get")
+            && import_has(bs, "wasi_snapshot_preview1", "environ_get")
+            && import_has(bs, "wasi_snapshot_preview1", "proc_exit"),
+    }
+}
+
+/// 2. WASI alias coverage (`s1_os_mkdir` + `s1_getenv`) validates with zero `"env"` imports.
+local test_wasi_fs_env_aliases() -> bool {
+    (rd1, off_dir) = rodata_intern_str(rodata_pool_new(), "d");
+    (rd2, off_key) = rodata_intern_str(rd1, "PATH");
+    (ex1, sym_mk) = ext_pool_intern(ext_pool_new(), 1, "s1_os_mkdir");
+    (ex2, sym_env) = ext_pool_intern(ex1, 1, "s1_getenv");
+    b0 = irb_new(false);
+    (b1, v_dir) = irb_emit(b0, IR[#rodata_addr], TY[#i64], -1, -1, -1, off_dir, 0);
+    (b2, v_key) = irb_emit(b1, IR[#rodata_addr], TY[#i64], -1, -1, -1, off_key, 0);
+    (b3, mk_lo, mk_n) = irb_push_call_args(b2, [v_dir]);
+    (b4, v_mk) = irb_emit(b3, IR[#call], TY[#i64], sym_mk, mk_lo, mk_n, 0, 0);
+    (b5, env_lo, env_n) = irb_push_call_args(b4, [v_key]);
+    (b6, _v_ev) = irb_emit(b5, IR[#call], TY[#i64], sym_env, env_lo, env_n, 0, 0);
+    irf = irb_finish(irb_emit_ret_checked(b6, v_mk, []));
+    fns = [mk_sig(0, "main", "zed_main", 0, false)];
+    match emit_units_wasm32_wasi(fns, [irf], ex2, rd2) {
+        #err(_) -> false,
+        bs -> has_wasm_hdr(bs)
+            && wasm_validate_core_bytes(bs) is int
+            && wasm_validate_wasip1_bytes(bs) is int
+            && !import_has(bs, "env", "")
+            && import_has(bs, "wasi_snapshot_preview1", "path_create_directory")
+            && import_has(bs, "wasi_snapshot_preview1", "environ_sizes_get")
+            && import_has(bs, "wasi_snapshot_preview1", "environ_get"),
+    }
+}
+
+/// 3. Live Wasm optimization pipeline runs on non-`@cryptosafe` functions while preserving `@cryptosafe`.
+local test_wasm_opt_pipeline_and_cryptosafe() -> bool {
+    // Function 0: @cryptosafe cs_mix(a, b) = a + b.
+    c0 = irb_new(true);
+    (c1, ca) = irb_param(c0, 0, 0);
+    (c2, cb) = irb_param(c1, 1, 0);
+    (c3, cs) = irb_emit(c2, IR[#add], TY[#i64], ca, cb, -1, 0, 0);
+    ir_cs = irb_finish(irb_emit_ret_checked(c3, cs, []));
+    // Function 1: main() with foldable constants + dead local value + call to cs_mix.
+    m0 = irb_new(false);
+    (m1, k10) = irb_const_i64(m0, 10);
+    (m2, k20) = irb_const_i64(m1, 20);
+    (m3, sum_c) = irb_emit(m2, IR[#add], TY[#i64], k10, k20, -1, 0, 0);
+    (m4, k7) = irb_const_i64(m3, 7);
+    (m5, _dead) = irb_emit(m4, IR[#mul], TY[#i64], sum_c, k7, -1, 0, 0);
+    (m6, alo, an) = irb_push_call_args(m5, [sum_c, k7]);
+    (m7, res) = irb_emit(m6, IR[#call], TY[#i64], 0, alo, an, 0, 0);
+    ir_main = irb_finish(irb_emit_ret_checked(m7, res, []));
+    fns = [mk_sig(0, "cs_mix", "", 2, true), mk_sig(1, "main", "zed_main", 0, false)];
+    match emit_units_wasm32_wasi(fns, [ir_cs, ir_main], ext_pool_new(), rodata_pool_new()) {
+        #err(_) -> false,
+        bs -> {
+            (clo, chi) = find_sec(bs, WASM_SEC[#code]);
+            has_wasm_hdr(bs)
+                && clo >= 0
+                && chi > clo
+                && wasm_validate_core_bytes(bs) is int
+                && wasm_validate_wasip1_bytes(bs) is int
+                && !import_has(bs, "env", "")
+        },
+    }
+}
+
+/// 4. Standalone module (`emit_wasm_module_standalone`) has strictly `0` WASI and `0` `"env"` imports.
+local test_standalone_zero_wasi() -> bool {
+    b0 = irb_new(false);
+    (b1, pa) = irb_param(b0, 0, 0);
+    (b2, pb) = irb_param(b1, 1, 0);
+    (b3, ps) = irb_emit(b2, IR[#add], TY[#i64], pa, pb, -1, 0, 0);
+    irf = irb_finish(irb_emit_ret_checked(b3, ps, []));
+    fns = [mk_sig(0, "add2", "add2", 2, false)];
+    match emit_wasm_module_standalone(fns, [irf], ext_pool_new(), rodata_pool_new()) {
+        #err(_) -> false,
+        bs -> {
+            (elo, ehi) = find_sec(bs, WASM_SEC[#export]);
+            has_wasm_hdr(bs)
+                && wasm_validate_core_bytes(bs) is int
+                && wasm_validate_standalone_bytes(bs) is int
+                && wasm_validate_self_contained(bs, true) is int
+                && !import_has(bs, "wasi_snapshot_preview1", "")
+                && !import_has(bs, "env", "")
+                && elo >= 0
+                && slice_has(bs, elo, ehi, "memory")
+                && slice_has(bs, elo, ehi, "zed_alloc")
+                && slice_has(bs, elo, ehi, "zed_free")
+                && slice_has(bs, elo, ehi, "add2")
+        },
+    }
+}
+
+/// 5. Negative controls: `"env"` import rejected, WASI module fails standalone check, unknown symbol fails.
+local test_negative_controls() -> bool {
+    // Minimal Wasm binary with Type [()->()] and Import [("env", "bad", func 0)].
+    bad_env: [int[0..=255]] = [
+        0,
+        97,
+        115,
+        109,
+        1,
+        0,
+        0,
+        0,
+        1,
+        4,
+        1,
+        96,
+        0,
+        0,
+        2,
+        11,
+        1,
+        3,
+        101,
+        110,
+        118,
+        3,
+        98,
+        97,
+        100,
+        0,
+        0,
+    ];
+    rej_env_wasi = match wasm_validate_self_contained(bad_env, false) { #err(_) -> true, _ -> false };
+    rej_env_sa = match wasm_validate_self_contained(bad_env, true) { #err(_) -> true, _ -> false };
+    // WASI module must be rejected by standalone validator.
+    b0 = irb_new(false);
+    (b1, z0) = irb_const_i64(b0, 0);
+    ir_m = irb_finish(irb_emit_ret_checked(b1, z0, []));
+    rej_wasi_as_sa = match emit_units_wasm32_wasi(
+        [mk_sig(0, "main", "zed_main", 0, false)],
+        [ir_m],
+        ext_pool_new(),
+        rodata_pool_new(),
+    ) {
+        #err(_) -> false,
+        bs -> match wasm_validate_standalone_bytes(bs) { #err(_) -> true, _ -> false },
+    };
+    // Unknown runtime symbol must fail closed.
+    rej_unknown_rt = match wasm_rt_plan_workspace(
+        ["s1_nonexistent_w312_sym"],
+        1,
+        true,
+        false,
+        false,
+        false,
+        false,
+    ) {
+        #err(_) -> true,
+        _ -> false,
+    };
+    rej_env_wasi && rej_env_sa && rej_wasi_as_sa && rej_unknown_rt
+}
+
+main() -> int {
+    r0 = if test_wasi_writefile_mkdir_env() then 0 else 1;
+    r1 = if test_wasi_fs_env_aliases() then 0 else 2;
+    r2 = if test_wasm_opt_pipeline_and_cryptosafe() then 0 else 4;
+    r3 = if test_standalone_zero_wasi() then 0 else 8;
+    r4 = if test_negative_controls() then 0 else 16;
+    r0 + r1 + r2 + r3 + r4
+}

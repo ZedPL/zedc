@@ -1,19 +1,23 @@
 //! Checked contract lowering helpers (`PortCaps = []`) for `@requires`, `@ensures`, and `@invariant`.
 //!
-//! Propagates statically verified `@requires` and `@invariant` predicates into `GuardFactTable` and
-//! `BceFactTable` for zero-overhead proof erasure, shares contract clause extraction with
-//! `static_contracts_wire`, and provides `emit_contract_assert_ir` for checked Low-ZIR contract branches.
+//! Carries ONLY statically verified `@requires` and `@invariant` predicates (or predicates guarded by a live
+//! `emit_contract_assert_ir` runtime check) into `GuardFactTable` and `BceFactTable`, shares contract clause
+//! extraction with `static_contracts_wire`, and lowers unproved predicates to checked Low-ZIR branches.
 
 PortCaps = [];
 
+import inst.{CC_E, CC_G, CC_GE, CC_L, CC_LE, CC_NE};
 import intern.interner.{StringInterner, SymId, interner_get, interner_resolve_or_empty};
+import ir;
 import syntax.ast.{AstArena, arena_decl, arena_decl_count, arena_expr};
 import syntax.ast.decl_annot.{Annot};
 import syntax.ast.expr.{ExprAnnotated};
+import syntax.ast.expr_ops.{BinOp};
 import syntax.ast.ids.{DeclId, ExprId};
 import stage1_driver.ir_build.{
     IrBuilder,
     irb_const_i64,
+    irb_emit,
     irb_emit_br_placeholder,
     irb_emit_ret_checked,
     irb_open_block,
@@ -24,9 +28,12 @@ import stage1_driver.lower_bce_types.{BceFactTable, bce_fact_table_empty};
 import stage1_driver.lower_frames.{LowerRo, LowerVal, Machine};
 import stage1_driver.lower_guard_facts.{add_guard_facts_for_cond_tbl};
 import stage1_driver.lower_guard_facts_types.{GuardFactTable};
-import stage1_driver.types.{CompileErr, err_check};
+import stage1_driver.types.{CompileErr, err_check, parse_int_lit_signed};
 
 local type Str = Utf8String;
+
+/// Non-zero trap return code emitted by `emit_contract_assert_ir` when a runtime contract check fails.
+CONTRACT_ASSERT_FAIL_CODE = 109;
 
 /// Extracted `@requires`, `@ensures`, and `@invariant` predicate handles for one declaration or expression.
 struct ContractClauses { requires: [ExprId], ensures: [ExprId], invariants: [ExprId] }
@@ -36,7 +43,7 @@ contract_clauses_empty() -> ContractClauses = ContractClauses(requires: [], ensu
 
 local res(it: StringInterner, s: SymId) -> Str = interner_resolve_or_empty(it, s);
 
-/// Fast `O(1)` interner gate: `true` iff [it] contains any contract annotation keyword.
+/// Fast `O(1)` interner check: `true` iff [it] contains any contract annotation keyword.
 arena_has_contract_annots(it: StringInterner) -> bool = !(interner_get(it, "requires") is #none)
     || !(interner_get(it, "require") is #none)
     || !(interner_get(it, "ensures") is #none)
@@ -128,15 +135,90 @@ collect_decl_contract_clauses(
     }
 };
 
-/// Seeds function-entry [GuardFactTable] and [BceFactTable] from parameter length bounds plus statically
-/// verified `@require`/`@requires` preconditions on [decl_id].
-seed_fn_entry_facts(ro: LowerRo, env: Map(Utf8String, LowerVal), decl_id: DeclId) -> (
+local is_trivially_true_pred(a: AstArena, eid: ExprId) -> bool = match arena_expr(
+    a,
+    unwrap_annot_expr(a, eid),
+) {
+    #bool(v) -> v,
+    _ -> false,
+};
+
+local bin_cmp_cc(op: BinOp) -> int = match op {
+    #eq -> CC_E,
+    #ne -> CC_NE,
+    #lt -> CC_L,
+    #le -> CC_LE,
+    #gt -> CC_G,
+    #ge -> CC_GE,
+    _ -> -1,
+};
+
+/// Lowers a scalar/boolean contract predicate expression [eid] into a Low-ZIR SSA vreg using [env]. Returns
+/// `(updated_builder, vreg)` where `vreg < 0` indicates an expression that cannot be lowered.
+lower_pred_to_vreg(ro: LowerRo, b: IrBuilder, env: Map(Utf8String, LowerVal), eid: ExprId, depth: int) -> (
+    IrBuilder,
+    int,
+) = if depth <= 0 || eid < 0 { (b, -1) } else {
+    match arena_expr(ro.arena, unwrap_annot_expr(ro.arena, eid)) {
+        #bool(v) -> irb_const_i64(b, if v then 1 else 0),
+        #int(sym) -> match parse_int_lit_signed(res(ro.it, sym), false) {
+            #badInt -> (b, -1),
+            v -> irb_const_i64(b, v),
+        },
+        #name(sym) -> match env.get(res(ro.it, sym)) { #val(vreg, _) -> (b, vreg), _ -> (b, -1) },
+        #unary(u) -> {
+            (b1, ov) = lower_pred_to_vreg(ro, b, env, u.operand, depth - 1);
+            if ov < 0 { (b1, -1) } else if u.op is #neg {
+                irb_emit(b1, ir.IR_NEG, ir.TY_I64, ov, 0, 0, 0, 0)
+            } else {
+                (b2, z) = irb_const_i64(b1, 0);
+                irb_emit(b2, ir.IR_CMP, ir.TY_I64, ov, z, CC_E, 0, 0)
+            }
+        },
+        #binary(eb) -> {
+            (b1, lv) = lower_pred_to_vreg(ro, b, env, eb.lhs, depth - 1);
+            (b2, rv) = if lv < 0 { (b1, -1) } else { lower_pred_to_vreg(ro, b1, env, eb.rhs, depth - 1) };
+            if lv < 0 || rv < 0 { (b2, -1) } else {
+                cc = bin_cmp_cc(eb.op);
+                if cc >= 0 { irb_emit(b2, ir.IR_CMP, ir.TY_I64, lv, rv, cc, 0, 0) } else {
+                    match eb.op {
+                        #add -> irb_emit(b2, ir.IR_ADD, ir.TY_I64, lv, rv, 0, 0, 0),
+                        #sub -> irb_emit(b2, ir.IR_SUB, ir.TY_I64, lv, rv, 0, 0, 0),
+                        #mul -> irb_emit(b2, ir.IR_MUL, ir.TY_I64, lv, rv, 0, 0, 0),
+                        #and -> irb_emit(b2, ir.IR_AND, ir.TY_I64, lv, rv, 0, 0, 0),
+                        #or -> irb_emit(b2, ir.IR_OR, ir.TY_I64, lv, rv, 0, 0, 0),
+                        _ -> (b2, -1),
+                    }
+                }
+            }
+        },
+        _ -> (b, -1),
+    }
+};
+
+/// Emits a checked Low-ZIR contract assertion branching on [cond_vreg]: continues in a fresh `ok` block when
+/// true, or returns [fail_code] in a dedicated failure block when false (passing `ir_validate`).
+emit_contract_assert_ir(b: IrBuilder, cond_vreg: int, fail_code: int) -> IrBuilder {
+    ok_blk = b.block_start.len + 1;
+    (b1, br_idx) = irb_emit_br_placeholder(b, cond_vreg, ok_blk);
+    (b2, fail_blk) = irb_open_block(b1);
+    b3 = irb_patch_br_else(b2, br_idx, fail_blk);
+    (b4, fv) = irb_const_i64(b3, fail_code);
+    b5 = irb_emit_ret_checked(b4, fv, []);
+    (b6, _ok_id) = irb_open_block(b5);
+    b6
+}
+
+/// Seeds function-entry [GuardFactTable] and [BceFactTable] from parameter length bounds plus ONLY statically
+/// proved `@require`/`@requires` preconditions when [is_proved] is `true`. Unproved preconditions are NEVER
+/// injected into `GuardFactTable` or `BceFactTable`.
+seed_fn_entry_facts_proved(ro: LowerRo, env: Map(Utf8String, LowerVal), decl_id: DeclId, is_proved: bool) -> (
     GuardFactTable,
     BceFactTable,
 ) {
     gf0 = seed_param_len_guards(ro, env, decl_id);
     bce0 = bce_fact_table_empty();
-    if ro.is_cryptosafe || !arena_has_contract_annots(ro.it) { (gf0, bce0) } else {
+    if ro.is_cryptosafe || !is_proved || !arena_has_contract_annots(ro.it) { (gf0, bce0) } else {
         cs = collect_decl_contract_clauses(ro.arena, ro.it, decl_id);
         if cs.requires.len == 0 { (gf0, bce0) } else {
             st = loop k {
@@ -152,8 +234,80 @@ seed_fn_entry_facts(ro: LowerRo, env: Map(Utf8String, LowerVal), decl_id: DeclId
     }
 }
 
-/// Lowers an `#annotated` expression node [ann], propagating any `@invariant` predicates into `guard_facts`
-/// and `bce_facts` with `#restoreFacts` cleanup while rejecting misplaced `@requires`/`@ensures`.
+/// Seeds function-entry [GuardFactTable] and [BceFactTable] from parameter length bounds only (sound default:
+/// unproved `@requires` clauses are NEVER assumed without a static proof or live runtime assertion).
+seed_fn_entry_facts(ro: LowerRo, env: Map(Utf8String, LowerVal), decl_id: DeclId) -> (
+    GuardFactTable,
+    BceFactTable,
+) = seed_fn_entry_facts_proved(ro, env, decl_id, false);
+
+/// Lowers function-entry `@requires` clauses for [decl_id]: when [is_proved] is `true`, erases runtime checks
+/// and seeds `GuardFactTable`/`BceFactTable`; when `false`, emits live `emit_contract_assert_ir` checks and
+/// ONLY injects facts that were guarded by an emitted runtime check.
+lower_fn_entry_contracts(
+    ro: LowerRo,
+    b0: IrBuilder,
+    env: Map(Utf8String, LowerVal),
+    decl_id: DeclId,
+    is_proved: bool,
+) -> (IrBuilder, GuardFactTable, BceFactTable) {
+    gf0 = seed_param_len_guards(ro, env, decl_id);
+    bce0 = bce_fact_table_empty();
+    if ro.is_cryptosafe || !arena_has_contract_annots(ro.it) { (b0, gf0, bce0) } else if is_proved {
+        (gf1, bce1) = seed_fn_entry_facts_proved(ro, env, decl_id, true);
+        (b0, gf1, bce1)
+    } else {
+        cs = collect_decl_contract_clauses(ro.arena, ro.it, decl_id);
+        st = loop k {
+            initial .b = b0;
+            initial .gf = gf0;
+            initial .bce = bce0;
+            while k < cs.requires.len;
+            req_e = cs.requires[k];
+            if is_trivially_true_pred(ro.arena, req_e) {
+                gf' = add_guard_facts_for_cond_tbl(ro, env, gf, req_e, false);
+                bce' = bce_facts_propagate_cond_pol(ro, env, bce, req_e, "", false);
+            } else {
+                (b1, cv) = lower_pred_to_vreg(ro, b, env, req_e, 16);
+                if cv >= 0 {
+                    b' = emit_contract_assert_ir(b1, cv, CONTRACT_ASSERT_FAIL_CODE);
+                    gf' = add_guard_facts_for_cond_tbl(ro, env, gf, req_e, false);
+                    bce' = bce_facts_propagate_cond_pol(ro, env, bce, req_e, "", false);
+                };
+            };
+        };
+        (st.b, st.gf, st.bce)
+    }
+}
+
+/// Emits live `emit_contract_assert_ir` checks for unproved call-site `@requires` predicates [reqs]. Returns
+/// `(updated_builder, emitted_any_runtime_check)`.
+lower_call_contract_check(
+    ro: LowerRo,
+    b0: IrBuilder,
+    env: Map(Utf8String, LowerVal),
+    reqs: [ExprId],
+    is_proved: bool,
+) -> (IrBuilder, bool) = if is_proved || ro.is_cryptosafe || reqs.len == 0 { (b0, false) } else {
+    st = loop k {
+        initial .b = b0;
+        initial .emitted = false;
+        while k < reqs.len;
+        req_e = reqs[k];
+        if !is_trivially_true_pred(ro.arena, req_e) {
+            (b1, cv) = lower_pred_to_vreg(ro, b, env, req_e, 16);
+            if cv >= 0 {
+                b' = emit_contract_assert_ir(b1, cv, CONTRACT_ASSERT_FAIL_CODE);
+                emitted' = true;
+            };
+        };
+    };
+    (st.b, st.emitted)
+};
+
+/// Lowers an `#annotated` expression node [ann], emitting live `emit_contract_assert_ir` checks for unproved
+/// `@invariant` predicates before propagating them into `guard_facts`/`bce_facts` (never injecting unproved
+/// unchecked invariants), while rejecting misplaced `@requires`/`@ensures`.
 lower_annotated_expr_contracts(ro: LowerRo, m: Machine, ann: ExprAnnotated, in_tail: bool) -> Machine
     | CompileErr = if !arena_has_contract_annots(ro.it) {
     m with { frames = m.frames.push(#eval(ann.expr, in_tail)) }
@@ -177,29 +331,45 @@ lower_annotated_expr_contracts(ro: LowerRo, m: Machine, ann: ExprAnnotated, in_t
                 saved_gf = m.st.guard_facts;
                 saved_bce = m.st.bce_facts;
                 st = loop k {
+                    initial .b = m.st.b;
                     initial .gf = saved_gf;
                     initial .bce = saved_bce;
+                    initial .any_added = false;
                     while k < cs.invariants.len;
                     inv_e = cs.invariants[k];
-                    gf' = add_guard_facts_for_cond_tbl(ro, m.st.env, gf, inv_e, false);
-                    bce' = bce_facts_propagate_cond_pol(ro, m.st.env, bce, inv_e, m.st.loop_step_var, false);
+                    if is_trivially_true_pred(ro.arena, inv_e) {
+                        gf' = add_guard_facts_for_cond_tbl(ro, m.st.env, gf, inv_e, false);
+                        bce' = bce_facts_propagate_cond_pol(
+                            ro,
+                            m.st.env,
+                            bce,
+                            inv_e,
+                            m.st.loop_step_var,
+                            false,
+                        );
+                        any_added' = true;
+                    } else {
+                        (b1, cv) = lower_pred_to_vreg(ro, b, m.st.env, inv_e, 16);
+                        if cv >= 0 {
+                            b' = emit_contract_assert_ir(b1, cv, CONTRACT_ASSERT_FAIL_CODE);
+                            gf' = add_guard_facts_for_cond_tbl(ro, m.st.env, gf, inv_e, false);
+                            bce' = bce_facts_propagate_cond_pol(
+                                ro,
+                                m.st.env,
+                                bce,
+                                inv_e,
+                                m.st.loop_step_var,
+                                false,
+                            );
+                            any_added' = true;
+                        };
+                    };
                 };
-                fs = m.frames.push(#restoreFacts(saved_gf, saved_bce)).push(#eval(ann.expr, in_tail));
-                m with { st = m.st with { guard_facts = st.gf, bce_facts = st.bce }, frames = fs }
+                fs = if st.any_added {
+                    m.frames.push(#restoreFacts(saved_gf, saved_bce)).push(#eval(ann.expr, in_tail))
+                } else { m.frames.push(#eval(ann.expr, in_tail)) };
+                m with { st = m.st with { b = st.b, guard_facts = st.gf, bce_facts = st.bce }, frames = fs }
             }
         },
     }
 };
-
-/// Emits a checked Low-ZIR contract assertion branching on [cond_vreg]: continues in a fresh `ok` block when
-/// true, or returns [fail_code] in a dedicated failure block when false (passing `ir_validate`).
-emit_contract_assert_ir(b: IrBuilder, cond_vreg: int, fail_code: int) -> IrBuilder {
-    ok_blk = b.block_start.len + 1;
-    (b1, br_idx) = irb_emit_br_placeholder(b, cond_vreg, ok_blk);
-    (b2, fail_blk) = irb_open_block(b1);
-    b3 = irb_patch_br_else(b2, br_idx, fail_blk);
-    (b4, fv) = irb_const_i64(b3, fail_code);
-    b5 = irb_emit_ret_checked(b4, fv, []);
-    (b6, _ok_id) = irb_open_block(b5);
-    b6
-}

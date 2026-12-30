@@ -1,0 +1,409 @@
+//! Native Stage-1 Low-ZIR lowering for relational `Map(K, V1)` x `Map(K, V2)` joins (`PortCaps = []`).
+//!
+//! Pure module (`PortCaps = []`, zero C shims, zero new runtime symbols). Lowers `innerJoin`, `leftJoin`,
+//! `outerJoin`, `semiJoin`, and `antiJoin` (plus snake_case aliases) into counted SSA loops over existing
+//! `s1_map_*`, `s1_arr_*`, and `s1_box_*` runtime helpers with exact Perceus RC metadata.
+
+PortCaps = [];
+
+import inst.{CC_E, CC_NE};
+import ir.{IR_CMP, TY_I64};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_load_i64,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.ir_build_ext.{irb_close_counted_loop, irb_mark_rc, irb_open_counted_loop};
+import stage1_driver.lower_box.{
+    box_val_to_word,
+    emit_rt_call,
+    emit_rt_call_word,
+    s1_map_key_kind,
+    val_type_of,
+};
+import stage1_driver.lower_call_typecheck.{check_call_arg_sound};
+import stage1_driver.lower_frames.{Emit, LowerVal};
+import stage1_driver.rc_lower.{
+    emit_alloc_words_rc,
+    emit_box_pair_for_ty,
+    emit_load_tagged_pair,
+    emit_mark_tagged_ty,
+    emit_mark_word_ty,
+    unwrap_tagged_container_hit,
+};
+import stage1_driver.rc_meta.{RC_KIND, s1_type_word_is_rc};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_expand_alias, s1_type_is_tagged, s1_union_merge};
+import stage1_driver.types.{CompileErr, ModuleEnv, err_check};
+
+local join_kv_rc(me: ModuleEnv, kty: S1Type, vty: S1Type) -> int = (if s1_type_word_is_rc(
+    me,
+    kty,
+) then 1 else 0)
+    + (if s1_type_word_is_rc(me, vty) then 2 else 0);
+
+local emit_join_merge_ptr(b0: IrBuilder, j_a: int, v_a: int, j_b: int, v_b: int) -> (IrBuilder, int) {
+    (b1, mg) = irb_open_block(b0);
+    (b2, out) = irb_block_param(b1);
+    b3 = irb_mark_rc(b2, out, RC_KIND[#ptr]);
+    b4 = irb_patch_jmp_phi(b3, j_a, mg, [out], [v_a]);
+    (irb_patch_jmp_phi(b4, j_b, mg, [out], [v_b]), out)
+}
+
+/// Boxes a present map value word [wv] of type [vty] into an `S1_KIND_PAIR` for [opt_ty] (`V | #none`).
+local emit_box_opt_present(me: ModuleEnv, em: Emit, wv: int, vty: S1Type, opt_ty: S1Type, z0: int) -> (
+    Emit,
+    int,
+) = if s1_type_is_tagged(vty) {
+    (b1, tv, pv) = emit_load_tagged_pair(me, em.b, wv, vty);
+    emit_box_pair_for_ty(me, Emit(b: b1, exts: em.exts), tv, pv, opt_ty)
+} else { emit_box_pair_for_ty(me, em, z0, wv, opt_ty) };
+
+/// Looks up [kw] in map [m_ptr] and boxes the `V | #none` result as an `S1_KIND_PAIR` for [opt_ty].
+local emit_lookup_opt_box(
+    me: ModuleEnv,
+    em: Emit,
+    m_ptr: int,
+    kw: int,
+    kk: int,
+    t_none: int,
+    vty: S1Type,
+    opt_ty: S1Type,
+) -> (Emit, int) {
+    (em1, tv, pv) = emit_rt_call_word(me.fns.len, em, "s1_map_get", [m_ptr, kw, kk, t_none]);
+    if s1_type_is_tagged(vty) {
+        (em2, lv) = unwrap_tagged_container_hit(me, em1, tv, pv, vty, "none");
+        match lv {
+            #tagged(tv2, pv2, _) -> emit_box_pair_for_ty(me, em2, tv2, pv2, opt_ty),
+            _ -> emit_box_pair_for_ty(me, em2, tv, pv, opt_ty),
+        }
+    } else {
+        b1 = emit_mark_tagged_ty(me, em1.b, tv, pv, opt_ty);
+        emit_box_pair_for_ty(me, Emit(b: b1, exts: em1.exts), tv, pv, opt_ty)
+    }
+}
+
+/// Lowers `m1.semiJoin(m2)` (`keep_present = true`) and `m1.antiJoin(m2)` (`keep_present = false`).
+local lower_map_filter_join(
+    me: ModuleEnv,
+    em: Emit,
+    ptr1: int,
+    ptr2: int,
+    keff: S1Type,
+    v1ty: S1Type,
+    keep_present: bool,
+) -> (Emit, LowerVal) {
+    fc = me.fns.len;
+    (em1, ks1) = emit_rt_call(fc, em, "s1_map_to_keys_arr", [ptr1]);
+    (em2, vs1) = emit_rt_call(fc, em1, "s1_map_to_vals_arr", [ptr1]);
+    (b0, len1) = irb_load_i64(em2.b, ks1, 0);
+    (b1, out0) = irb_const_i64(b0, 0);
+    (b2, kk) = irb_const_i64(b1, s1_map_key_kind(keff));
+    (b3, kvr) = irb_const_i64(b2, join_kv_rc(me, keff, v1ty));
+    (b4, z0) = irb_const_i64(b3, 0);
+    (b_body, hdr_blk, i_v, out_v, br_i) = irb_open_counted_loop(b4, out0, len1);
+    (em_k, kw) = emit_rt_call(fc, Emit(b: b_body, exts: em2.exts), "s1_arr_get_unchecked", [ks1, i_v]);
+    b_k = emit_mark_word_ty(me, em_k.b, kw, keff);
+    (em_c, has2) = emit_rt_call(fc, Emit(b: b_k, exts: em_k.exts), "s1_map_contains", [ptr2, kw, kk]);
+    cc = if keep_present then CC_NE else CC_E;
+    (b_cmp, keep_c) = irb_emit(em_c.b, IR_CMP, TY_I64, has2, z0, cc, 0, 0);
+    (b_br, br_k) = irb_emit_br_placeholder(b_cmp, keep_c, b_cmp.block_start.len);
+    (b_t, _) = irb_open_block(b_br);
+    (em_v, vw1) = emit_rt_call(fc, Emit(b: b_t, exts: em_c.exts), "s1_arr_get_unchecked", [vs1, i_v]);
+    b_v = emit_mark_word_ty(me, em_v.b, vw1, v1ty);
+    (em_s, out_t) = emit_rt_call(
+        fc,
+        Emit(b: b_v, exts: em_v.exts),
+        "s1_map_set_rc",
+        [out_v, kw, vw1, kk, kvr],
+    );
+    (b_jt, j_t) = irb_emit_jmp_placeholder(em_s.b);
+    b_pe = irb_patch_br_else(b_jt, br_k, b_jt.block_start.len);
+    (b_e, _) = irb_open_block(b_pe);
+    (b_je, j_e) = irb_emit_jmp_placeholder(b_e);
+    (b_m, out1) = emit_join_merge_ptr(b_je, j_t, out_t, j_e, out_v);
+    b_end = irb_close_counted_loop(b_m, hdr_blk, i_v, out_v, out1, br_i);
+    (Emit(b: b_end, exts: em_s.exts), #val(out_v, #map(keff, v1ty)))
+}
+
+/// Lowers `m1.innerJoin(m2)` -> `Map(K, (V1, V2))`.
+local lower_map_inner_join(
+    me: ModuleEnv,
+    em: Emit,
+    ptr1: int,
+    ptr2: int,
+    keff: S1Type,
+    v1ty: S1Type,
+    v2ty: S1Type,
+) -> (Emit, LowerVal) {
+    fc = me.fns.len;
+    pair_ty = #tuple([v1ty, v2ty]);
+    v2_opt_nf = #union([v2ty, #atom("notFound")]);
+    (em1, ks1) = emit_rt_call(fc, em, "s1_map_to_keys_arr", [ptr1]);
+    (em2, vs1) = emit_rt_call(fc, em1, "s1_map_to_vals_arr", [ptr1]);
+    (b0, len1) = irb_load_i64(em2.b, ks1, 0);
+    (b1, out0) = irb_const_i64(b0, 0);
+    (b2, kk) = irb_const_i64(b1, s1_map_key_kind(keff));
+    (b3, kvr) = irb_const_i64(b2, join_kv_rc(me, keff, pair_ty));
+    (b4, t_nf) = irb_const_i64(b3, atom_tag_id("notFound"));
+    (b5, z0) = irb_const_i64(b4, 0);
+    (b_body, hdr_blk, i_v, out_v, br_i) = irb_open_counted_loop(b5, out0, len1);
+    (em_k, kw) = emit_rt_call(fc, Emit(b: b_body, exts: em2.exts), "s1_arr_get_unchecked", [ks1, i_v]);
+    b_k = emit_mark_word_ty(me, em_k.b, kw, keff);
+    (em_g, tv2, vw2) = emit_rt_call_word(
+        fc,
+        Emit(b: b_k, exts: em_k.exts),
+        "s1_map_get",
+        [ptr2, kw, kk, t_nf],
+    );
+    b_g = emit_mark_tagged_ty(me, em_g.b, tv2, vw2, v2_opt_nf);
+    (b_cmp, is_hit) = irb_emit(b_g, IR_CMP, TY_I64, tv2, z0, CC_E, 0, 0);
+    (b_br, br_h) = irb_emit_br_placeholder(b_cmp, is_hit, b_cmp.block_start.len);
+    (b_t, _) = irb_open_block(b_br);
+    (em_v, vw1) = emit_rt_call(fc, Emit(b: b_t, exts: em_g.exts), "s1_arr_get_unchecked", [vs1, i_v]);
+    b_v = emit_mark_word_ty(me, em_v.b, vw1, v1ty);
+    rc_fs = [s1_type_word_is_rc(me, v1ty), s1_type_word_is_rc(me, v2ty)];
+    (em_p, pair_p) = emit_alloc_words_rc(fc, Emit(b: b_v, exts: em_v.exts), [vw1, vw2], rc_fs);
+    (em_s, out_t) = emit_rt_call(fc, em_p, "s1_map_set_rc", [out_v, kw, pair_p, kk, kvr]);
+    (b_jt, j_t) = irb_emit_jmp_placeholder(em_s.b);
+    b_pe = irb_patch_br_else(b_jt, br_h, b_jt.block_start.len);
+    (b_e, _) = irb_open_block(b_pe);
+    (b_je, j_e) = irb_emit_jmp_placeholder(b_e);
+    (b_m, out1) = emit_join_merge_ptr(b_je, j_t, out_t, j_e, out_v);
+    b_end = irb_close_counted_loop(b_m, hdr_blk, i_v, out_v, out1, br_i);
+    (Emit(b: b_end, exts: em_s.exts), #val(out_v, #map(keff, pair_ty)))
+}
+
+/// Lowers `m1.leftJoin(m2)` -> `Map(K, (V1, V2 | #none))`.
+local lower_map_left_join(
+    me: ModuleEnv,
+    em: Emit,
+    ptr1: int,
+    ptr2: int,
+    keff: S1Type,
+    v1ty: S1Type,
+    v2ty: S1Type,
+) -> (Emit, LowerVal) {
+    fc = me.fns.len;
+    opt2_ty = s1_union_merge(v2ty, #atom("none"));
+    pair_ty = #tuple([v1ty, opt2_ty]);
+    (em1, ks1) = emit_rt_call(fc, em, "s1_map_to_keys_arr", [ptr1]);
+    (em2, vs1) = emit_rt_call(fc, em1, "s1_map_to_vals_arr", [ptr1]);
+    (b0, len1) = irb_load_i64(em2.b, ks1, 0);
+    (b1, out0) = irb_const_i64(b0, 0);
+    (b2, kk) = irb_const_i64(b1, s1_map_key_kind(keff));
+    (b3, kvr) = irb_const_i64(b2, join_kv_rc(me, keff, pair_ty));
+    (b4, t_none) = irb_const_i64(b3, atom_tag_id("none"));
+    (b_body, hdr_blk, i_v, out_v, br_i) = irb_open_counted_loop(b4, out0, len1);
+    (em_k, kw) = emit_rt_call(fc, Emit(b: b_body, exts: em2.exts), "s1_arr_get_unchecked", [ks1, i_v]);
+    b_k = emit_mark_word_ty(me, em_k.b, kw, keff);
+    (em_v, vw1) = emit_rt_call(fc, Emit(b: b_k, exts: em_k.exts), "s1_arr_get_unchecked", [vs1, i_v]);
+    b_v = emit_mark_word_ty(me, em_v.b, vw1, v1ty);
+    (em_o2, opt2_p) = emit_lookup_opt_box(
+        me,
+        Emit(b: b_v, exts: em_v.exts),
+        ptr2,
+        kw,
+        kk,
+        t_none,
+        v2ty,
+        opt2_ty,
+    );
+    rc_fs = [s1_type_word_is_rc(me, v1ty), true];
+    (em_p, pair_p) = emit_alloc_words_rc(fc, em_o2, [vw1, opt2_p], rc_fs);
+    (em_s, out1) = emit_rt_call(fc, em_p, "s1_map_set_rc", [out_v, kw, pair_p, kk, kvr]);
+    b_end = irb_close_counted_loop(em_s.b, hdr_blk, i_v, out_v, out1, br_i);
+    (Emit(b: b_end, exts: em_s.exts), #val(out_v, #map(keff, pair_ty)))
+}
+
+/// Pass 1 of `outerJoin`: inserts every `(k, (v1, m2[k] | #none))` from `m1`.
+local emit_outer_pass1(
+    me: ModuleEnv,
+    em: Emit,
+    ptr1: int,
+    ptr2: int,
+    keff: S1Type,
+    v1ty: S1Type,
+    v2ty: S1Type,
+    opt1_ty: S1Type,
+    opt2_ty: S1Type,
+    kk: int,
+    kvr: int,
+    t_none: int,
+    z0: int,
+) -> (Emit, int) {
+    fc = me.fns.len;
+    (em1, ks1) = emit_rt_call(fc, em, "s1_map_to_keys_arr", [ptr1]);
+    (em2, vs1) = emit_rt_call(fc, em1, "s1_map_to_vals_arr", [ptr1]);
+    (b0, len1) = irb_load_i64(em2.b, ks1, 0);
+    (b_body, hdr_blk, i_v, out_v, br_i) = irb_open_counted_loop(b0, z0, len1);
+    (em_k, kw) = emit_rt_call(fc, Emit(b: b_body, exts: em2.exts), "s1_arr_get_unchecked", [ks1, i_v]);
+    b_k = emit_mark_word_ty(me, em_k.b, kw, keff);
+    (em_v, vw1) = emit_rt_call(fc, Emit(b: b_k, exts: em_k.exts), "s1_arr_get_unchecked", [vs1, i_v]);
+    b_v = emit_mark_word_ty(me, em_v.b, vw1, v1ty);
+    (em_o1, opt1_p) = emit_box_opt_present(me, Emit(b: b_v, exts: em_v.exts), vw1, v1ty, opt1_ty, z0);
+    (em_o2, opt2_p) = emit_lookup_opt_box(me, em_o1, ptr2, kw, kk, t_none, v2ty, opt2_ty);
+    (em_p, pair_p) = emit_alloc_words_rc(fc, em_o2, [opt1_p, opt2_p], [true, true]);
+    (em_s, out1) = emit_rt_call(fc, em_p, "s1_map_set_rc", [out_v, kw, pair_p, kk, kvr]);
+    b_end = irb_close_counted_loop(em_s.b, hdr_blk, i_v, out_v, out1, br_i);
+    (Emit(b: b_end, exts: em_s.exts), out_v)
+}
+
+/// Pass 2 of `outerJoin`: inserts every `(k, (#none, v2))` for keys in `m2` absent from `m1`.
+local emit_outer_pass2(
+    me: ModuleEnv,
+    em: Emit,
+    out_init: int,
+    ptr1: int,
+    ptr2: int,
+    keff: S1Type,
+    v2ty: S1Type,
+    opt1_ty: S1Type,
+    opt2_ty: S1Type,
+    kk: int,
+    kvr: int,
+    t_none: int,
+    z0: int,
+) -> (Emit, int) {
+    fc = me.fns.len;
+    (em1, ks2) = emit_rt_call(fc, em, "s1_map_to_keys_arr", [ptr2]);
+    (em2, vs2) = emit_rt_call(fc, em1, "s1_map_to_vals_arr", [ptr2]);
+    (b0, len2) = irb_load_i64(em2.b, ks2, 0);
+    (b_body, hdr_blk, i_v, out_v, br_i) = irb_open_counted_loop(b0, out_init, len2);
+    (em_k, kw) = emit_rt_call(fc, Emit(b: b_body, exts: em2.exts), "s1_arr_get_unchecked", [ks2, i_v]);
+    b_k = emit_mark_word_ty(me, em_k.b, kw, keff);
+    (em_c, has1) = emit_rt_call(fc, Emit(b: b_k, exts: em_k.exts), "s1_map_contains", [ptr1, kw, kk]);
+    (b_cmp, is_abs) = irb_emit(em_c.b, IR_CMP, TY_I64, has1, z0, CC_E, 0, 0);
+    (b_br, br_a) = irb_emit_br_placeholder(b_cmp, is_abs, b_cmp.block_start.len);
+    (b_t, _) = irb_open_block(b_br);
+    (em_v, vw2) = emit_rt_call(fc, Emit(b: b_t, exts: em_c.exts), "s1_arr_get_unchecked", [vs2, i_v]);
+    b_v = emit_mark_word_ty(me, em_v.b, vw2, v2ty);
+    (em_o1, opt1_p) = emit_box_pair_for_ty(me, Emit(b: b_v, exts: em_v.exts), t_none, z0, opt1_ty);
+    (em_o2, opt2_p) = emit_box_opt_present(me, em_o1, vw2, v2ty, opt2_ty, z0);
+    (em_p, pair_p) = emit_alloc_words_rc(fc, em_o2, [opt1_p, opt2_p], [true, true]);
+    (em_s, out_t) = emit_rt_call(fc, em_p, "s1_map_set_rc", [out_v, kw, pair_p, kk, kvr]);
+    (b_jt, j_t) = irb_emit_jmp_placeholder(em_s.b);
+    b_pe = irb_patch_br_else(b_jt, br_a, b_jt.block_start.len);
+    (b_e, _) = irb_open_block(b_pe);
+    (b_je, j_e) = irb_emit_jmp_placeholder(b_e);
+    (b_m, out1) = emit_join_merge_ptr(b_je, j_t, out_t, j_e, out_v);
+    b_end = irb_close_counted_loop(b_m, hdr_blk, i_v, out_v, out1, br_i);
+    (Emit(b: b_end, exts: em_s.exts), out_v)
+}
+
+/// Lowers `m1.outerJoin(m2)` -> `Map(K, (V1 | #none, V2 | #none))`.
+local lower_map_outer_join(
+    me: ModuleEnv,
+    em: Emit,
+    ptr1: int,
+    ptr2: int,
+    keff: S1Type,
+    v1ty: S1Type,
+    v2ty: S1Type,
+) -> (Emit, LowerVal) {
+    opt1_ty = s1_union_merge(v1ty, #atom("none"));
+    opt2_ty = s1_union_merge(v2ty, #atom("none"));
+    pair_ty = #tuple([opt1_ty, opt2_ty]);
+    (b1, kk) = irb_const_i64(em.b, s1_map_key_kind(keff));
+    (b2, kvr) = irb_const_i64(b1, join_kv_rc(me, keff, pair_ty));
+    (b3, t_none) = irb_const_i64(b2, atom_tag_id("none"));
+    (b4, z0) = irb_const_i64(b3, 0);
+    (em1, out1) = emit_outer_pass1(
+        me,
+        Emit(b: b4, exts: em.exts),
+        ptr1,
+        ptr2,
+        keff,
+        v1ty,
+        v2ty,
+        opt1_ty,
+        opt2_ty,
+        kk,
+        kvr,
+        t_none,
+        z0,
+    );
+    (em2, out2) = emit_outer_pass2(
+        me,
+        em1,
+        out1,
+        ptr1,
+        ptr2,
+        keff,
+        v2ty,
+        opt1_ty,
+        opt2_ty,
+        kk,
+        kvr,
+        t_none,
+        z0,
+    );
+    (em2, #val(out2, #map(keff, pair_ty)))
+}
+
+/// Validates the single right-hand `Map(K, V2)` argument for a relational Map join.
+local validate_join_rhs(me: ModuleEnv, em: Emit, k1ty: S1Type, method: Utf8String, avs: [LowerVal]) -> (
+    Emit,
+    int,
+    S1Type,
+    S1Type,
+)
+    | CompileErr = if avs.len != 1 { err_check("Map `" ++ method ++ "` expects 1 Map argument") } else {
+    match s1_expand_alias(me.aliases, val_type_of(avs[0])) {
+        #map(k2ty, v2ty) -> {
+            k_chk: #ok | CompileErr = if !(k1ty is #any) && !(k2ty is #any) {
+                check_call_arg_sound(me, method, 0, k2ty, k1ty)
+            } else { #ok };
+            match k_chk {
+                #err(e) -> #err(e),
+                #ok -> match box_val_to_word(me.fns.len, em, avs[0]) {
+                    #err(e) -> #err(e),
+                    (em0, ptr2) -> (em0, ptr2, if k1ty is #any then k2ty else k1ty, v2ty),
+                },
+            }
+        },
+        _ -> err_check("E_TYPE_MISMATCH: Map `" ++ method ++ "` expects a `Map` argument"),
+    }
+};
+
+/// Lowers relational Map join methods (`innerJoin`, `leftJoin`, `outerJoin`, `semiJoin`, `antiJoin`).
+try_lower_map_join_method(
+    me: ModuleEnv,
+    em: Emit,
+    ptr: int,
+    kty: S1Type,
+    vty: S1Type,
+    method: Utf8String,
+    avs: [LowerVal],
+) -> (Emit, LowerVal) | #notMapJoin | CompileErr = if method == "innerJoin" || method == "inner_join" {
+    match validate_join_rhs(me, em, kty, method, avs) {
+        #err(e) -> #err(e),
+        (em0, ptr2, keff, v2ty) -> lower_map_inner_join(me, em0, ptr, ptr2, keff, vty, v2ty),
+    }
+} else if method == "leftJoin" || method == "left_join" {
+    match validate_join_rhs(me, em, kty, method, avs) {
+        #err(e) -> #err(e),
+        (em0, ptr2, keff, v2ty) -> lower_map_left_join(me, em0, ptr, ptr2, keff, vty, v2ty),
+    }
+} else if method == "outerJoin" || method == "outer_join" {
+    match validate_join_rhs(me, em, kty, method, avs) {
+        #err(e) -> #err(e),
+        (em0, ptr2, keff, v2ty) -> lower_map_outer_join(me, em0, ptr, ptr2, keff, vty, v2ty),
+    }
+} else if method == "semiJoin" || method == "semi_join" {
+    match validate_join_rhs(me, em, kty, method, avs) {
+        #err(e) -> #err(e),
+        (em0, ptr2, keff, _v2ty) -> lower_map_filter_join(me, em0, ptr, ptr2, keff, vty, true),
+    }
+} else if method == "antiJoin" || method == "anti_join" {
+    match validate_join_rhs(me, em, kty, method, avs) {
+        #err(e) -> #err(e),
+        (em0, ptr2, keff, _v2ty) -> lower_map_filter_join(me, em0, ptr, ptr2, keff, vty, false),
+    }
+} else { #notMapJoin };

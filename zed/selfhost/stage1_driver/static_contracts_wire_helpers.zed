@@ -1,0 +1,476 @@
+//! Interval/refinement verification helpers (`PortCaps = []`) for `stage1_driver.static_contracts_wire`.
+//!
+//! Provides parameter range-type interval extraction (`int[lo..=hi]`), predicate checking/refinement,
+//! inductive loop `@invariant` verification (entry + step preservation), and [ProvedContractSet] tracking.
+
+PortCaps = [];
+
+import domains.interval as iv;
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import span.types.{span_int_to_dec};
+import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_ty};
+import syntax.ast.decl_annot.{Annot};
+import syntax.ast.expr.{ExprLoop};
+import syntax.ast.expr_ops.{BinOp, Param};
+import syntax.ast.gen.{primed_base_of};
+import syntax.ast.ids.{ExprId, TypeId};
+import stage1_driver.lower_contracts.{contract_kw_kind, extract_contract_clause_checked, unwrap_annot_expr};
+import stage1_driver.types.{CompileErr, err_check, parse_int_lit_signed};
+
+local type Str = Utf8String;
+
+local type A = AstArena;
+
+local type It = StringInterner;
+
+type Iv = iv.Interval;
+
+type IvEnv = Map(Str, Iv);
+
+local type Ce = CompileErr;
+
+local type Eid = ExprId;
+
+/// Three-valued static predicate verification result.
+type PredStatus = #proved | #refuted | #unknown;
+
+/// Verification outcome for a call-site or loop contract: statically proved or requiring runtime check.
+type CallContractStatus = #proved | #needsRuntimeCheck;
+
+/// Function `@requires` signature metadata stored across a workspace.
+struct FnReqSpec { unit_idx: int, params: [Str], param_ivs: [Iv], reqs: [Eid] }
+
+/// Struct `@invariant` metadata stored across a workspace for construction-site checking.
+struct StructInvSpec { unit_idx: int, fields: [Str], defaults: [Eid], invs: [Eid] }
+
+/// Workspace-wide record of statically proved vs runtime-checked contract sites.
+struct ProvedContractSet {
+    proved_calls: Set(Str),
+    runtime_calls: Set(Str),
+    proved_loops: Set(Str),
+    runtime_loops: Set(Str),
+    proved_fns: Set(Str),
+    runtime_fns: Set(Str),
+}
+
+/// Returns an empty [ProvedContractSet].
+proved_set_empty() -> ProvedContractSet = ProvedContractSet(
+    proved_calls: Set(),
+    runtime_calls: Set(),
+    proved_loops: Set(),
+    runtime_loops: Set(),
+    proved_fns: Set(),
+    runtime_fns: Set(),
+);
+
+/// Canonical key `"unit_idx:eid"` for indexing call-site and loop contract sites.
+contract_site_key(unit_idx: int, eid: int) -> Str = span_int_to_dec(unit_idx) ++ ":" ++ span_int_to_dec(eid);
+
+local res(it: It, s: SymId) -> Str = interner_resolve_or_empty(it, s);
+
+local flip_cmp(op: BinOp) -> BinOp = match op { #lt -> #gt, #le -> #ge, #gt -> #lt, #ge -> #le, o -> o };
+
+local neg_cmp(op: BinOp) -> BinOp = match op {
+    #lt -> #ge,
+    #le -> #gt,
+    #gt -> #le,
+    #ge -> #lt,
+    #eq -> #ne,
+    #ne -> #eq,
+    o -> o,
+};
+
+/// Evaluates AST expression [eid] into an abstract [Iv] under environment [env].
+eval_iv(a: A, it: It, env: IvEnv, eid: Eid, d: int) -> Iv = if d <= 0 || eid < 0 { iv.iv_top() } else {
+    match arena_expr(a, unwrap_annot_expr(a, eid)) {
+        #int(sym) -> match parse_int_lit_signed(res(it, sym), false) {
+            #badInt -> iv.iv_top(),
+            v -> iv.iv_singleton(v),
+        },
+        #name(sym) -> env.get(res(it, sym)) else #notFound -> iv.iv_top(),
+        #unary(u) -> if u.op is #neg {
+            match arena_expr(a, unwrap_annot_expr(a, u.operand)) {
+                #int(sym) -> match parse_int_lit_signed(res(it, sym), true) {
+                    #badInt -> iv.iv_top(),
+                    v -> iv.iv_singleton(v),
+                },
+                _ -> iv.iv_neg(eval_iv(a, it, env, u.operand, d - 1)),
+            }
+        } else { iv.iv_top() },
+        #binary(b) -> {
+            (lv, rv) = (eval_iv(a, it, env, b.lhs, d - 1), eval_iv(a, it, env, b.rhs, d - 1));
+            match b.op {
+                #add -> iv.iv_add(lv, rv),
+                #sub -> iv.iv_sub(lv, rv),
+                #mul -> iv.iv_mul(lv, rv),
+                _ -> iv.iv_top(),
+            }
+        },
+        #if(eif) -> {
+            (et, okt) = refine_pred(a, it, env, eif.cond, d - 1);
+            (ee, oke) = refine_neg(a, it, env, eif.cond, d - 1);
+            tv = if okt then eval_iv(a, it, et, eif.then_branch, d - 1) else iv.iv_empty();
+            ev = match eif.else_branch {
+                #none -> iv.iv_top(),
+                eb -> if oke then eval_iv(a, it, ee, eb, d - 1) else iv.iv_empty(),
+            };
+            iv.iv_join(tv, ev)
+        },
+        #block(blk) -> {
+            st = loop k {
+                initial .e: IvEnv = env;
+                while k < blk.stmts.len;
+                e' = match arena_stmt(a, blk.stmts[k]) {
+                    #bind(sb) -> if sb.targets.len == 1 {
+                        match sb.targets[0] {
+                            #name(ns) -> e.set(res(it, ns), eval_iv(a, it, e, sb.value, d - 1)),
+                            #wild -> e,
+                        }
+                    } else { e },
+                    _ -> e,
+                };
+            };
+            match blk.tail { #none -> iv.iv_top(), te -> eval_iv(a, it, st.e, te, d - 1) }
+        },
+        #call(c) -> match arena_expr(a, unwrap_annot_expr(a, c.callee)) {
+            #name(cs) -> if res(it, cs) == "abs" && c.args.len == 1 {
+                match c.args[0].value {
+                    #none -> iv.iv_top(),
+                    ae -> iv.iv_abs(eval_iv(a, it, env, ae, d - 1)),
+                }
+            } else { iv.iv_top() },
+            _ -> iv.iv_top(),
+        },
+        _ -> iv.iv_top(),
+    }
+};
+
+/// Extracts an integer interval bound from a surface type annotation (e.g. `int[1..=100]` or `5`).
+param_ty_iv(a: A, it: It, tid_opt: TypeId | #none) -> Iv = match tid_opt {
+    #none -> iv.iv_top(),
+    tid -> match arena_ty(a, tid) {
+        #range(tr) -> {
+            lo_opt: int | #none = match tr.low {
+                #none -> #none,
+                le -> iv.iv_as_singleton(eval_iv(a, it, Map(), le, 8)),
+            };
+            hi_opt: int | #none = match tr.high {
+                #none -> #none,
+                he -> iv.iv_as_singleton(eval_iv(a, it, Map(), he, 8)),
+            };
+            match lo_opt {
+                #none -> match hi_opt {
+                    #none -> iv.iv_top(),
+                    hi_raw -> iv.iv_at_most(if tr.kind is #below then hi_raw - 1 else hi_raw),
+                },
+                lo -> match hi_opt {
+                    #none -> iv.iv_at_least(lo),
+                    hi_raw -> {
+                        hi = if tr.kind is #below then hi_raw - 1 else hi_raw;
+                        if lo <= hi then iv.iv_from_i64(lo, hi) else iv.iv_top()
+                    },
+                },
+            }
+        },
+        #litInt(li) -> match parse_int_lit_signed(res(it, li.text), li.neg) {
+            #badInt -> iv.iv_top(),
+            v -> iv.iv_singleton(v),
+        },
+        _ -> iv.iv_top(),
+    },
+};
+
+/// Seeds an [IvEnv] with each parameter's refinement interval from [ps].
+seed_params_iv_env(a: A, it: It, ps: [Param]) -> IvEnv = loop p {
+    initial .e: IvEnv = Map();
+    while p < ps.len;
+    e' = e.set(res(it, ps[p].name), param_ty_iv(a, it, ps[p].ty));
+}.e;
+
+local check_rel(op: BinOp, lv: Iv, rv: Iv) -> PredStatus {
+    d = iv.iv_sub(lv, rv);
+    z = iv.iv_singleton(0);
+    if op is #ne {
+        if iv.iv_is_empty(iv.iv_meet(d, z)) { #proved } else if iv.iv_is_subset_of(d, z) { #refuted } else {
+            #unknown
+        }
+    } else if !(op is #ge || op is #gt || op is #le || op is #lt || op is #eq) { #unknown } else {
+        tgt = match op {
+            #ge -> iv.iv_at_least(0),
+            #gt -> iv.iv_at_least(1),
+            #le -> iv.iv_at_most(0),
+            #lt -> iv.iv_at_most(-1),
+            _ -> z,
+        };
+        if iv.iv_is_subset_of(d, tgt) { #proved } else if iv.iv_is_empty(iv.iv_meet(d, tgt)) {
+            #refuted
+        } else { #unknown }
+    }
+}
+
+/// Checks boolean predicate [eid] under interval environment [env].
+check_pred(a: A, it: It, env: IvEnv, eid: Eid, d: int) -> PredStatus = if d <= 0 || eid < 0 {
+    #unknown
+} else {
+    match arena_expr(a, unwrap_annot_expr(a, eid)) {
+        #bool(b) -> if b then #proved else #refuted,
+        #unary(u) -> if u.op is #not {
+            match check_pred(a, it, env, u.operand, d - 1) {
+                #proved -> #refuted,
+                #refuted -> #proved,
+                #unknown -> #unknown,
+            }
+        } else { #unknown },
+        #binary(b) -> match b.op {
+            #and -> {
+                (ls, rs) = (check_pred(a, it, env, b.lhs, d - 1), check_pred(a, it, env, b.rhs, d - 1));
+                if ls is #refuted || rs is #refuted { #refuted } else if ls is #proved && rs is #proved {
+                    #proved
+                } else { #unknown }
+            },
+            #or -> {
+                (ls, rs) = (check_pred(a, it, env, b.lhs, d - 1), check_pred(a, it, env, b.rhs, d - 1));
+                if ls is #proved || rs is #proved { #proved } else if ls is #refuted && rs is #refuted {
+                    #refuted
+                } else { #unknown }
+            },
+            op -> check_rel(op, eval_iv(a, it, env, b.lhs, d - 1), eval_iv(a, it, env, b.rhs, d - 1)),
+        },
+        _ -> #unknown,
+    }
+};
+
+local bound_rel(op: BinOp, rv: Iv) -> Iv = match op {
+    #ge -> iv.iv_add(rv, iv.iv_at_least(0)),
+    #gt -> iv.iv_add(rv, iv.iv_at_least(1)),
+    #le -> iv.iv_add(rv, iv.iv_at_most(0)),
+    #lt -> iv.iv_add(rv, iv.iv_at_most(-1)),
+    #eq -> rv,
+    _ -> iv.iv_top(),
+};
+
+local tighten_var(a: A, it: It, env: IvEnv, eid: Eid, bnd: Iv) -> (IvEnv, bool) = match arena_expr(
+    a,
+    unwrap_annot_expr(a, eid),
+) {
+    #name(sym) -> {
+        nm = res(it, sym);
+        nv = iv.iv_meet(env.get(nm) else #notFound -> iv.iv_top(), bnd);
+        if iv.iv_is_empty(nv) then (env, false) else (env.set(nm, nv), true)
+    },
+    _ -> (env, true),
+};
+
+local apply_rel(a: A, it: It, env: IvEnv, op: BinOp, lhs: Eid, rhs: Eid, d: int) -> (
+    IvEnv,
+    bool,
+) = if !(op is #lt || op is #le || op is #gt || op is #ge || op is #eq || op is #ne) { (env, true) } else {
+    (lv, rv) = (eval_iv(a, it, env, lhs, d), eval_iv(a, it, env, rhs, d));
+    if check_rel(op, lv, rv) is #refuted { (env, false) } else {
+        (e1, ok1) = tighten_var(a, it, env, lhs, bound_rel(op, rv));
+        if !ok1 then (e1, false) else tighten_var(a, it, e1, rhs, bound_rel(flip_cmp(op), lv))
+    }
+};
+
+/// Refines [env] assuming the negation of predicate [eid].
+refine_neg(a: A, it: It, env: IvEnv, eid: Eid, d: int) -> (IvEnv, bool) = if d <= 0 || eid < 0 {
+    (env, true)
+} else {
+    match arena_expr(a, unwrap_annot_expr(a, eid)) {
+        #bool(b) -> (env, !b),
+        #unary(u) -> if u.op is #not then refine_pred(a, it, env, u.operand, d - 1) else (env, true),
+        #binary(b) -> apply_rel(a, it, env, neg_cmp(b.op), b.lhs, b.rhs, d - 1),
+        _ -> (env, true),
+    }
+};
+
+/// Refines [env] assuming predicate [eid] holds.
+refine_pred(a: A, it: It, env: IvEnv, eid: Eid, d: int) -> (IvEnv, bool) = if d <= 0 || eid < 0 {
+    (env, true)
+} else {
+    match arena_expr(a, unwrap_annot_expr(a, eid)) {
+        #bool(b) -> (env, b),
+        #unary(u) -> if u.op is #not then refine_neg(a, it, env, u.operand, d - 1) else (env, true),
+        #binary(b) -> match b.op {
+            #and -> {
+                (e1, ok1) = refine_pred(a, it, env, b.lhs, d - 1);
+                if !ok1 then (e1, false) else refine_pred(a, it, e1, b.rhs, d - 1)
+            },
+            op -> apply_rel(a, it, env, op, b.lhs, b.rhs, d - 1),
+        },
+        _ -> (env, true),
+    }
+};
+
+local loop_collect_inits(a: A, it: It, stmts: [int], outer: IvEnv) -> (IvEnv, [Str], [Eid]) {
+    st = loop k {
+        initial .env: IvEnv = outer;
+        initial .vars: [Str] = [];
+        initial .whiles: [Eid] = [];
+        while k < stmts.len;
+        match arena_stmt(a, stmts[k]) {
+            #initial(si) -> {
+                v = eval_iv(a, it, env, si.value, 16);
+                k1 = match si.target {
+                    #typed(tt) -> res(it, tt.name),
+                    #names(ns) -> match ns[0] { #outOfBounds -> "", s0 -> res(it, s0) },
+                    _ -> "",
+                };
+                if k1.len > 0 {
+                    env' = env.set(k1, v);
+                    vars' = vars.push(k1);
+                };
+            },
+            #while(we) -> {
+                whiles' = whiles.push(we);
+            },
+            _ -> {},
+        };
+    };
+    (st.env, st.vars, st.whiles)
+}
+
+local apply_loop_bind(a: A, it: It, cur_env: IvEnv, next_env: IvEnv, nm: Str, val_eid: Eid) -> (
+    IvEnv,
+    IvEnv,
+) {
+    v = eval_iv(a, it, cur_env, val_eid, 12);
+    match primed_base_of(nm) {
+        #none -> (cur_env.set(nm, v), next_env),
+        bnm -> (cur_env, next_env.set(bnm, v)),
+    }
+}
+
+local step_loop_stmts(a: A, it: It, stmts: [int], cur0: IvEnv, next0: IvEnv) -> IvEnv {
+    st = loop k {
+        initial .cur: IvEnv = cur0;
+        initial .nxt: IvEnv = next0;
+        while k < stmts.len;
+        (cur', nxt') = match arena_stmt(a, stmts[k]) {
+            #bind(sb) -> if sb.targets.len == 1 {
+                match sb.targets[0] {
+                    #name(ns) -> apply_loop_bind(a, it, cur, nxt, res(it, ns), sb.value),
+                    #wild -> (cur, nxt),
+                }
+            } else { (cur, nxt) },
+            #decl(did) -> match arena_decl(a, did) {
+                #bind(db) -> if db.targets.len == 1 {
+                    match db.targets[0] {
+                        #name(ns) -> apply_loop_bind(a, it, cur, nxt, res(it, ns), db.value),
+                        #wild -> (cur, nxt),
+                    }
+                } else { (cur, nxt) },
+                _ -> (cur, nxt),
+            },
+            _ -> (cur, nxt),
+        };
+    };
+    st.nxt
+}
+
+local check_loop_step_pres(
+    a: A,
+    it: It,
+    lp: ExprLoop,
+    stmts: [int],
+    outer: IvEnv,
+    lvars: [Str],
+    whiles: [Eid],
+    invs: [Eid],
+    entry_proved: bool,
+) -> PredStatus | Ce {
+    se0 = loop k {
+        initial .e = outer;
+        while k < lvars.len;
+        e' = e.set(lvars[k], iv.iv_top());
+    }.e;
+    se1 = match lp.step_var { #none -> se0, sv -> se0.set(res(it, sv), iv.iv_at_least(0)) };
+    ref_i = loop k {
+        initial .e: IvEnv = se1;
+        initial .ok = true;
+        while k < invs.len && ok;
+        (e', ok') = refine_pred(a, it, e, invs[k], 16);
+    };
+    if !ref_i.ok { err_check("E_CONTRACT_INVARIANT: contradictory `@invariant` on expression/loop") } else {
+        ref_w = loop k {
+            initial .e: IvEnv = ref_i.e;
+            initial .ok = true;
+            while k < whiles.len && ok;
+            (e', ok') = refine_pred(a, it, e, whiles[k], 16);
+        };
+        if !ref_w.ok { if entry_proved then #proved else #unknown } else {
+            nxt0 = step_loop_stmts(a, it, stmts, ref_w.e, ref_w.e);
+            nxt = match lp.step_var {
+                #none -> nxt0,
+                sv -> {
+                    sn = res(it, sv);
+                    rw_env: IvEnv = ref_w.e;
+                    sv_iv = rw_env.get(sn) else #notFound -> iv.iv_at_least(0);
+                    nxt0.set(sn, iv.iv_add(sv_iv, iv.iv_singleton(1)))
+                },
+            };
+            stp = loop k {
+                initial .all_p = entry_proved;
+                initial .err: Ce | #none = #none;
+                while k < invs.len && err is #none;
+                st = check_pred(a, it, nxt, invs[k], 16);
+                if st is #refuted {
+                    err' = err_check("E_CONTRACT_INVARIANT: `@invariant` violated by loop step");
+                } else if !(st is #proved) {
+                    all_p' = false;
+                };
+            };
+            match stp.err { #err(e) -> #err(e), #none -> if stp.all_p then #proved else #unknown }
+        }
+    }
+}
+
+/// Verifies loop `@invariant` clauses on [lp] for BOTH entry (`initial`) AND inductive step preservation
+/// (`x'` next-state updates under `invariant && while`). Returns `#proved`, `#unknown`, or `CompileErr`.
+check_loop_invariants(a: A, it: It, annots: [Annot], lp: ExprLoop, outer: IvEnv) -> PredStatus | Ce {
+    ex = loop k {
+        initial .invs: [Eid] = [];
+        initial .err: Ce | #none = #none;
+        while k < annots.len && err is #none;
+        kw = res(it, annots[k].name);
+        kk = contract_kw_kind(kw);
+        if kk == 1 || kk == 2 {
+            err' = err_check("E_CONTRACT_PLACEMENT: `@" ++ kw ++ "` is not valid on expression/loop");
+        } else if kk == 3 {
+            match extract_contract_clause_checked(a, annots[k], kw) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                eid -> {
+                    invs' = invs.push(eid);
+                },
+            };
+        };
+    };
+    match ex.err {
+        #err(e) -> #err(e),
+        #none -> if ex.invs.len == 0 { #proved } else {
+            stmts: [int] = match arena_expr(a, unwrap_annot_expr(a, lp.body)) {
+                #block(blk) -> blk.stmts,
+                _ -> [],
+            };
+            (ie0, lvars, whiles) = loop_collect_inits(a, it, stmts, outer);
+            ie = match lp.step_var { #none -> ie0, sv -> ie0.set(res(it, sv), iv.iv_singleton(0)) };
+            ent = loop k {
+                initial .all_p = true;
+                initial .err: Ce | #none = #none;
+                while k < ex.invs.len && err is #none;
+                st = check_pred(a, it, ie, ex.invs[k], 16);
+                if st is #refuted {
+                    err' = err_check("E_CONTRACT_INVARIANT: `@invariant` violated on loop entry");
+                } else if !(st is #proved) {
+                    all_p' = false;
+                };
+            };
+            match ent.err {
+                #err(e) -> #err(e),
+                #none -> check_loop_step_pres(a, it, lp, stmts, outer, lvars, whiles, ex.invs, ent.all_p),
+            }
+        },
+    }
+}

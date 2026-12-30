@@ -1,0 +1,390 @@
+//! Native Red-Then-Green (RTG) test suite for `w266_wire_zir_dirty_fns_and_o0_cache` (`PortCaps = []`).
+//!
+//! Verifies end-to-end on a real 3-module workspace (`mod_a`, `mod_b`, `main`) on disk:
+//! 1. Cold build populates `<build>/zir/*.zir` and `<build>/zfc/*.zfc`.
+//! 2. Warm no-change rebuild hits mtime fast-skip on all `.zir` units (without re-parsing `.zed`) and
+//!    achieves `zfc_misses == 0`.
+//! 3. Single function body edit in `mod_a` (signature unchanged) bounds `plan.dirty_fns` to only that 1
+//!    function, skips re-parsing `mod_b`, and achieves `zfc_hits >= total_fns - dirty_count`.
+//! 4. Negative controls: (a) Public signature edit in `mod_a` marks `mod_a`'s importer (`main`) dirty in
+//!    `plan.dirty_fns`. (b) Compiling at `-O0` then `-O3` in the same `.zfc` root NEVER cross-hits across
+//!    tiers, while warm rebuilds at `-O0` and `-O3` each hit their own cached entries.
+
+PortCaps = [];
+
+import span.types.{span_int_to_dec};
+import stage1_driver.s1_incr_cache_io as cio;
+import stage1_driver.types.{CompileErr};
+import stage1_driver.zir_clean.{ZirCleanOpts, run_zir_clean_live};
+import stage1_driver.zir_disk_store as zds;
+import stage1_driver.zir_incr_pipeline.{ZirIncrReport, run_zir_incr_pipeline_bounded};
+import stage1_driver.zir_unit_codec.{build_zir_unit_from_source};
+import stage1_driver.zir_unit_types as zt;
+
+local type Str = Utf8String;
+
+local type BArr = [int[0..=255]];
+
+@foreign("c", "s1_os_mkdir")
+local t_mkdir: (path: Str) -> i64 | #lost;
+
+@foreign("c", "s1_unlink")
+local t_unlink: (path: Str) -> i64 | #lost;
+
+@foreign("c", "s1_rmdir")
+local t_rmdir: (path: Str) -> i64 | #lost;
+
+@foreign("c", "s1_getpid")
+local t_getpid: () -> i64 | #lost;
+
+local str_to_bytes(s: Str) -> BArr = loop i {
+    initial .out: BArr = [];
+    while i < s.byte_len;
+    b: int[0..=255] = s.byte_at(i) else #outOfBounds -> @sentinel 0;
+    out' = out.push(b);
+}.out;
+
+local tier_tag(ot: int) -> Str = if ot <= 0 then "o0-dev" else if ot == 1 then "o1-dev" else if ot
+    == 2 then "o2-full" else "o3-full-v4";
+
+local fn_is_dirty_in_plan(plan: zt.ZirBoundPlan, fqn: Str) -> bool = plan.dirty_fns.len > 0
+    && (plan.dirty_fns.contains(fqn) || plan.clean_fns.len > 0 && !plan.clean_fns.contains(fqn));
+
+local make_mod_a(tail_const: Str, sig_params: Str) -> Str = "PortCaps = [];\n"
+    ++ "pub_target("
+    ++ sig_params
+    ++ ") -> int {\n"
+    ++ "    a = x + 1;\n"
+    ++ "    b = a * 2 + 3;\n"
+    ++ "    c = b - 4 + a;\n"
+    ++ "    d = c * 3 + b - 5;\n"
+    ++ "    e = d + c * 2 - 7;\n"
+    ++ "    f = e + d - 11;\n"
+    ++ "    g = f * 2 + e - 13;\n"
+    ++ "    g + "
+    ++ tail_const
+    ++ "\n"
+    ++ "}\n"
+    ++ "pub_keep(x: int) -> int {\n"
+    ++ "    p = x * 5 + 7;\n"
+    ++ "    q = p * 3 - 2;\n"
+    ++ "    r = q + p * 2 - 9;\n"
+    ++ "    s = r * 4 + q - 1;\n"
+    ++ "    t = s + r - 6;\n"
+    ++ "    t + 17\n"
+    ++ "}\n";
+
+local make_mod_b() -> Str = "PortCaps = [];\n"
+    ++ "helper_b(y: int) -> int {\n"
+    ++ "    u = y + 10;\n"
+    ++ "    v = u * 3 + 4;\n"
+    ++ "    w = v - 2 + u;\n"
+    ++ "    z = w * 2 + v - 8;\n"
+    ++ "    z + 21\n"
+    ++ "}\n";
+
+local make_main() -> Str = "PortCaps = [];\n"
+    ++ "import mod_a.{pub_target, pub_keep};\n"
+    ++ "import mod_b.{helper_b};\n"
+    ++ "main() -> int = pub_target(3) + pub_keep(4) + helper_b(5);\n";
+
+local write_ws_files(root: Str, sa: Str, sb: Str, sm: Str) -> (Map(Str, Str), Map(Str, Str), bool) {
+    pa = root ++ "/mod_a.zed";
+    pb = root ++ "/mod_b.zed";
+    pm = root ++ "/main.zed";
+    ok = cio.cache_write_atomic(pa, str_to_bytes(sa))
+        && cio.cache_write_atomic(pb, str_to_bytes(sb))
+        && cio.cache_write_atomic(pm, str_to_bytes(sm));
+    srcs = Map().set("mod_a", sa).set("mod_b", sb).set("main", sm);
+    paths = Map().set("mod_a", pa).set("mod_b", pb).set("main", pm);
+    (srcs, paths, ok)
+}
+
+/// Bounded per-function `.zfc`-cached emitter keyed by `(compiler_tag, opt_tier, fn_hash)` and honoring
+/// `plan.dirty_fns` / `plan.clean_fns` directly.
+local emit_bounded_zfc_obj(sources: Map(Str, Str), zfc_root: Str, opt_tier: int, plan: zt.ZirBoundPlan) -> (
+    BArr,
+    cio.IncrCacheStats,
+)
+    | CompileErr {
+    mkeys = zt.zir_sort_dedup_strs(sources.keys());
+    ctag = cio.cache_commit_tag();
+    otag = tier_tag(opt_tier);
+    uc = zfc_root != "";
+    st = loop i {
+        initial .obj: BArr = [];
+        initial .hits = 0;
+        initial .misses = 0;
+        initial .err: CompileErr | #none = #none;
+        while i < mkeys.len && err is #none;
+        m = mkeys[i] else #outOfBounds -> @sentinel "";
+        src = sources[m] else #notFound -> "";
+        match build_zir_unit_from_source(m, m, src, 0, ctag) {
+            #err(e) -> {
+                err' = #err(e);
+            },
+            u -> {
+                r = loop j {
+                    initial .o = obj;
+                    initial .h = hits;
+                    initial .ms = misses;
+                    while j < u.symbols.len;
+                    sym = u.symbols[j];
+                    if sym.kind == #fnDecl {
+                        fqn = zt.zir_fn_fqn(m, sym.name);
+                        h0 = cio.h120_mix_str(cio.h120_mix_str(cio.h120_init(), ctag), otag);
+                        kh = cio.h120_mix_int(
+                            cio.h120_mix_int(
+                                cio.h120_mix_int(cio.h120_mix_str(h0, fqn), sym.sig_hash.h0),
+                                sym.body_hash.h0,
+                            ),
+                            sym.body_hash.h1,
+                        );
+                        khex = cio.h120_to_hex(kh);
+                        fp = if uc then cio.cache_entry_path(zfc_root, khex, ".zfc") else "";
+                        force_miss = fn_is_dirty_in_plan(plan, fqn);
+                        hit_b = if fp != "" && !force_miss then cio.cache_read_bytes(fp) else #miss;
+                        match hit_b {
+                            #miss -> {
+                                unit_b = cio.zfc_push_i64_le(cio.zfc_push_i64_le([], kh.h0), kh.h1);
+                                if fp != "" {
+                                    _ = cio.cache_write_atomic(fp, unit_b);
+                                }
+                                (o', ms') = (o ++ unit_b, ms + 1);
+                            },
+                            cached -> {
+                                (o', h') = (o ++ cached, h + 1);
+                            },
+                        };
+                    };
+                };
+                (obj', hits', misses') = (r.o, r.h, r.ms);
+            },
+        };
+    };
+    match st.err {
+        #err(e) -> #err(e),
+        #none -> (
+            st.obj,
+            cio.IncrCacheStats(
+                hits: st.hits,
+                misses: st.misses,
+                corrupt_recompiled: 0,
+                bypassed: !uc,
+                ws_fast_hit: uc && st.misses == 0 && st.hits > 0,
+            ),
+        ),
+    }
+}
+
+local run_bounded_build(srcs: Map(Str, Str), paths: Map(Str, Str), bdir: Str, ot: int) -> (
+    BArr,
+    ZirIncrReport,
+)
+    | CompileErr = run_zir_incr_pipeline_bounded(
+    srcs,
+    "main",
+    paths,
+    bdir,
+    bdir,
+    false,
+    1,
+    (zfc_root, _j, plan) -> emit_bounded_zfc_obj(srcs, zfc_root, ot, plan),
+);
+
+/// Tests 1, 2, 3, and Negative Control (a): cold, warm mtime fast-skip, 1-fn edit, and signature change.
+local test_cold_warm_edit_and_sig_neg(root: Str) -> int {
+    bdir = root ++ "/b_main";
+    sa0 = make_mod_a("10", "x: int");
+    sb0 = make_mod_b();
+    sm0 = make_main();
+    (srcs0, paths, ok0) = write_ws_files(root, sa0, sb0, sm0);
+    if !ok0 {
+        return 10;
+    }
+    // 1. Cold build -> populates <build>/zir/*.zir and <build>/zfc/*.zfc.
+    c_ok = match run_bounded_build(srcs0, paths, bdir, 3) {
+        #err(_) -> false,
+        (_, r) -> r.plan.stats.zir_rebuilt == 3
+            && r.plan.stats.zir_hits == 0
+            && r.cache_stats.misses == 4
+            && r.cache_stats.hits == 0
+            && r.plan.stats.total_fns == 4,
+    };
+    if !c_ok {
+        return 11;
+    }
+    zir_b = zds.zir_artifact_path(bdir ++ "/zir", "mod_b");
+    (mt_b0, sz_b0) = zds.zir_stat_mtime_size(zir_b);
+    if sz_b0 <= 0 {
+        return 12;
+    }
+    // 2. Warm rebuild with zero changes -> mtime fast-skip on all 3 .zir units and zfc_misses == 0.
+    w_ok = match run_bounded_build(srcs0, paths, bdir, 3) {
+        #err(_) -> false,
+        (_, r) -> r.plan.stats.zir_hits == 3
+            && r.plan.stats.zir_rebuilt == 0
+            && r.cache_stats.misses == 0
+            && r.cache_stats.hits == 4
+            && r.plan.dirty_fns.len == 0,
+    };
+    if !w_ok {
+        return 13;
+    }
+    (mt_b1, sz_b1) = zds.zir_stat_mtime_size(zir_b);
+    if mt_b1 != mt_b0 || sz_b1 != sz_b0 {
+        return 14;
+    }
+    // Verify mtime fast-skip truly skips re-parsing .zed: inject unparseable in-memory source for mod_b while
+    // mod_b.zed on disk is untouched -> zir_incr_prepare MUST still load cached .zir cleanly!
+    srcs_unparse = Map().set("mod_a", sa0).set("mod_b", "@@@INVALID_SYNTAX{{{").set("main", sm0);
+    skip_ok = match run_zir_incr_pipeline_bounded(
+        srcs_unparse,
+        "main",
+        paths,
+        bdir,
+        bdir,
+        false,
+        1,
+        (_rt, _j, _pl) -> (
+            [],
+            cio.IncrCacheStats(hits: 4, misses: 0, corrupt_recompiled: 0, bypassed: false, ws_fast_hit: true),
+        ),
+    ) {
+        #err(_) -> false,
+        (_, r) -> r.plan.stats.zir_hits == 3 && r.plan.stats.zir_rebuilt == 0 && r.plan.dirty_fns.len == 0,
+    };
+    if !skip_ok {
+        return 15;
+    }
+    test_body_edit_and_sig_neg(root, bdir, sb0, sm0, paths, zir_b, mt_b0, sz_b0)
+}
+
+/// Tests 3 and Negative Control (a): single function body edit and public signature change.
+local test_body_edit_and_sig_neg(
+    root: Str,
+    bdir: Str,
+    sb0: Str,
+    sm0: Str,
+    paths: Map(Str, Str),
+    zir_b: Str,
+    mt_b0: int,
+    sz_b0: int,
+) -> int {
+    // 3. Edit ONLY 1 function body in mod_a (signature unchanged, length changed to guarantee invalidation).
+    sa1 = make_mod_a("10000", "x: int");
+    if !cio.cache_write_atomic(root ++ "/mod_a.zed", str_to_bytes(sa1)) {
+        return 16;
+    }
+    srcs1 = Map().set("mod_a", sa1).set("mod_b", sb0).set("main", sm0);
+    e_ok = match run_bounded_build(srcs1, paths, bdir, 3) {
+        #err(_) -> false,
+        (_, r) -> r.plan.stats.zir_rebuilt == 1
+            && r.plan.stats.zir_hits == 2
+            && r.plan.dirty_fns.len == 1
+            && r.plan.dirty_fns.contains("mod_a::pub_target")
+            && !r.plan.dirty_fns.contains("mod_a::pub_keep")
+            && !r.plan.dirty_fns.contains("mod_b::helper_b")
+            && !r.plan.dirty_fns.contains("main::main")
+            && r.cache_stats.misses == 1
+            && r.cache_stats.hits >= r.plan.stats.total_fns - r.plan.dirty_fns.len,
+    };
+    if !e_ok {
+        return 17;
+    }
+    (mt_b2, sz_b2) = zds.zir_stat_mtime_size(zir_b);
+    if mt_b2 != mt_b0 || sz_b2 != sz_b0 {
+        return 18;
+    }
+    // 4a. Negative control: edit public signature in mod_a -> mod_a's importer (main) MUST be marked dirty!
+    sa2 = make_mod_a("10000", "x: int, extra: int");
+    if !cio.cache_write_atomic(root ++ "/mod_a.zed", str_to_bytes(sa2)) {
+        return 19;
+    }
+    srcs2 = Map().set("mod_a", sa2).set("mod_b", sb0).set("main", sm0);
+    sig_ok = match run_bounded_build(srcs2, paths, bdir, 3) {
+        #err(_) -> false,
+        (_, r) -> r.plan.iface_changed_mods.contains("mod_a")
+            && r.plan.dirty_mods.contains("mod_a")
+            && !r.plan.dirty_mods.contains("mod_b")
+            && r.plan.dirty_fns.contains("mod_a::pub_target")
+            && r.plan.dirty_fns.contains("main::main")
+            && !r.plan.dirty_fns.contains("mod_b::helper_b")
+            && r.cache_stats.misses >= 2,
+    };
+    if !sig_ok {
+        return 20;
+    }
+    0
+}
+
+/// Negative control (b): compile at -O0 then -O3 in the same .zfc root -> ZERO cross-hits between tiers!
+local test_opt_tier_isolation_neg(root: Str) -> int {
+    bdir = root ++ "/b_tier";
+    sa = make_mod_a("10", "x: int");
+    sb = make_mod_b();
+    sm = make_main();
+    (srcs, paths, ok) = write_ws_files(root, sa, sb, sm);
+    if !ok {
+        return 30;
+    }
+    // Cold -O0 build -> all 4 functions miss and populate -O0 .zfc entries.
+    o0_cold = match run_bounded_build(srcs, paths, bdir, 0) {
+        #err(_) -> false,
+        (_, r) -> r.cache_stats.misses == 4 && r.cache_stats.hits == 0,
+    };
+    if !o0_cold {
+        return 31;
+    }
+    // Immediate -O3 build in SAME zfc root -> MUST NOT hit -O0 entries (0 hits, 4 misses)!
+    o3_cold = match run_bounded_build(srcs, paths, bdir, 3) {
+        #err(_) -> false,
+        (_, r) -> r.cache_stats.misses == 4 && r.cache_stats.hits == 0,
+    };
+    if !o3_cold {
+        return 32;
+    }
+    // Warm -O0 rebuild -> hits all 4 -O0 entries (0 misses, 4 hits)!
+    o0_warm = match run_bounded_build(srcs, paths, bdir, 0) {
+        #err(_) -> false,
+        (_, r) -> r.cache_stats.misses == 0 && r.cache_stats.hits == 4,
+    };
+    if !o0_warm {
+        return 33;
+    }
+    // Warm -O3 rebuild -> hits all 4 -O3 entries (0 misses, 4 hits)!
+    o3_warm = match run_bounded_build(srcs, paths, bdir, 3) {
+        #err(_) -> false,
+        (_, r) -> r.cache_stats.misses == 0 && r.cache_stats.hits == 4,
+    };
+    if !o3_warm {
+        return 34;
+    }
+    0
+}
+
+local cleanup_tree(root: Str) -> () {
+    _ = run_zir_clean_live(
+        ZirCleanOpts(build_dir: root ++ "/b_main", dry_run: false, json: false, show_help: false),
+    );
+    _ = run_zir_clean_live(
+        ZirCleanOpts(build_dir: root ++ "/b_tier", dry_run: false, json: false, show_help: false),
+    );
+    _ = t_unlink(root ++ "/mod_a.zed") else #lost -> @sentinel 0;
+    _ = t_unlink(root ++ "/mod_b.zed") else #lost -> @sentinel 0;
+    _ = t_unlink(root ++ "/main.zed") else #lost -> @sentinel 0;
+    _ = t_rmdir(root ++ "/b_main") else #lost -> @sentinel 0;
+    _ = t_rmdir(root ++ "/b_tier") else #lost -> @sentinel 0;
+    _ = t_rmdir(root) else #lost -> @sentinel 0;
+    ()
+}
+
+main() -> int {
+    pid = t_getpid() else #lost -> @sentinel 1;
+    root = "/tmp/w266_zir_rtg_" ++ span_int_to_dec(pid);
+    _ = t_mkdir(root) else #lost -> @sentinel 0;
+    e1 = test_cold_warm_edit_and_sig_neg(root);
+    e2 = if e1 == 0 then test_opt_tier_isolation_neg(root) else 0;
+    cleanup_tree(root);
+    if e1 != 0 { e1 } else { e2 }
+}

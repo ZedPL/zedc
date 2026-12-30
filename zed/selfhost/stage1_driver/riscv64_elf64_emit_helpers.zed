@@ -1,0 +1,254 @@
+//! RV64 post-lowering peephole optimizer (`slli+add -> sh{1,2,3}add` when Zba enabled, redundant `mv r, r` /
+//! `addi r, r, 0` elimination with branch & relocation offset remapping) and post-emit instruction/relocation
+//! verifier (`PortCaps = []`) for `riscv64_elf64_emit.zed`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import riscv64_full.isa_tiers.{feat_zba, feat_zbb, tier_has_features};
+import riscv64_full.peephole_rvv_helpers.{
+    RV_OPC,
+    Rv64Inst,
+    auipc_disp,
+    decode_rv64_word,
+    is_auipc_lo12,
+    is_rv64_branch,
+    is_rv64_nop,
+    mk_rv64,
+    reg_dead,
+    remap_br_checked,
+    target_safe_dead,
+    try_pair,
+    try_triple,
+    ub,
+    words_to_bytes,
+};
+import span.types.{span_int_to_dec};
+import stage1_driver.riscv64_bridge_enc.{RV_RELOC};
+import stage1_driver.types.{CompileErr, err_backend};
+
+local RV_VER = { #br_min -> -4096, #br_max -> 4094, #jal_min -> -1048576, #jal_max -> 1048574 };
+
+local struct RvBarriers { ds: [Rv64Inst], t: [int], rb: [int], bad: bool }
+
+/// Decodes little-endian byte buffer [code] (length multiple of 4) into 32-bit RV64 instruction words.
+rv64_bytes_to_words(code: [int]) -> [int] = if code.len mod 4 != 0 { [] } else {
+    loop i {
+        initial .ws: [int] = [];
+        while i * 4 < code.len;
+        b = i * 4;
+        w = gi(code, b, 0)
+            + shl(gi(code, b + 1, 0), 8)
+            + shl(gi(code, b + 2, 0), 16)
+            + shl(gi(code, b + 3, 0), 24);
+        ws*.push(w);
+    }.ws
+};
+
+local build_rv_barriers(words: [int], reloc_offs: [int]) -> RvBarriers {
+    n = words.len;
+    z0 = fill_ints(n + 1, 0);
+    st = loop i {
+        initial .ds: [Rv64Inst] = [];
+        initial .t = z0;
+        initial .rb = z0;
+        initial .bad = false;
+        while i < n;
+        d = decode_rv64_word(gi(words, i, 0));
+        dn = if i + 1 < n then decode_rv64_word(gi(words, i + 1, 0)) else mk_rv64(#other, 0, 0, 0, 0);
+        is_al = i + 1 < n && is_auipc_lo12(d, dn);
+        ad = if is_al then auipc_disp(d, dn) else 0;
+        ti = i + d.imm div 4;
+        ati = i + ad div 4;
+        cj = is_rv64_branch(d.op) || d.op == #jal;
+        if cj && d.imm mod 4 != 0 || is_al && ad mod 4 != 0 {
+            bad' = true;
+        }
+        ds*.push(d);
+        t1 = if cj && d.imm mod 4 == 0 && ti >= 0 && ti < n then si(t, ti, 1) else t;
+        t2 = if is_al && ad mod 4 == 0 && ati >= 0 && ati < n then si(t1, ati, 1) else t1;
+        t' = if d.op == #auipc {
+            ta = si(t2, i, 1);
+            if i + 1 < n then si(ta, i + 1, 1) else ta
+        } else { t2 };
+        rb' = if d.op == #auipc {
+            ra = si(rb, i, 1);
+            if i + 1 < n then si(ra, i + 1, 1) else ra
+        } else { rb };
+    };
+    r2 = loop k {
+        initial .rb = st.rb;
+        initial .t = st.t;
+        while k < reloc_offs.len;
+        ri = gi(reloc_offs, k, -1) div 4;
+        if ri >= 0 && ri < n {
+            rb1 = si(rb, ri, 1);
+            t1 = si(t, ri, 1);
+            rb' = if ri + 1 < n then si(rb1, ri + 1, 1) else rb1;
+            t' = if ri + 1 < n then si(t1, ri + 1, 1) else t1;
+        };
+    };
+    RvBarriers(ds: st.ds, t: r2.t, rb: r2.rb, bad: st.bad)
+}
+
+local set_o2n_span(o2n: [int], i: int, cur: int, span: int, tag: int) -> [int] {
+    m1 = si(o2n, i, cur);
+    m2 = if span >= 2 then si(m1, i + 1, if tag == 9 then cur + 1 else cur) else m1;
+    if span == 3 then si(m2, i + 2, cur) else m2
+}
+
+/// Runs relocation- and branch-safe RV64 peepholes (`slli+add -> sh{1,2,3}add` when Zba enabled, `mv r, r` /
+/// `addi r, r, 0` elimination, copy folding, `sd+ld` forwarding) preserving `@cryptosafe` verbatim.
+rv64_peephole_unit(code: [int], reloc_offs: [int], host_features: int, cryptosafe: bool) -> ([int], [int]) {
+    if cryptosafe || code.len < 4 || code.len mod 4 != 0 { (code, reloc_offs) } else {
+        words = rv64_bytes_to_words(code);
+        n = words.len;
+        zba_en = tier_has_features(host_features, feat_zba());
+        zbb_en = tier_has_features(host_features, feat_zbb());
+        dm = build_rv_barriers(words, reloc_offs);
+        if dm.bad { (code, reloc_offs) } else {
+            st = loop {
+                initial i = 0;
+                initial .out: [int] = [];
+                initial .src: [int] = [];
+                initial .o2n = fill_ints(n + 1, 0);
+                while i < n;
+                d0 = dm.ds[i] else #outOfBounds -> mk_rv64(#other, 0, 0, 0, 0);
+                d1 = dm.ds[i + 1] else #outOfBounds -> mk_rv64(#other, 0, 0, 0, 0);
+                d2 = dm.ds[i + 2] else #outOfBounds -> mk_rv64(#other, 0, 0, 0, 0);
+                rb0 = gi(dm.rb, i, 0) != 0;
+                np = !rb0 && is_rv64_nop(d0) && (i + 1 < n || gi(dm.t, i, 0) == 0);
+                cp2 = !np && !rb0 && gi(dm.rb, i + 1, 0) == 0 && i + 1 < n && gi(dm.t, i + 1, 0) == 0;
+                cp3 = cp2 && gi(dm.rb, i + 2, 0) == 0 && i + 2 < n && gi(dm.t, i + 2, 0) == 0;
+                (t3, fw3) = if cp3 {
+                    try_triple(
+                        d0,
+                        d1,
+                        d2,
+                        zbb_en,
+                        reg_dead(dm.ds, i + 3, d0.rd),
+                        reg_dead(dm.ds, i + 3, d1.rd),
+                    )
+                } else { (0, -1) };
+                ts = target_safe_dead(dm.ds, i + 1 + d1.imm div 4, d0.rd);
+                (t2, fw2) = if t3 == 0 && cp2 {
+                    try_pair(d0, d1, zba_en, zbb_en, reg_dead(dm.ds, i + 2, d0.rd), ts)
+                } else { (0, -1) };
+                tag = if t3 > 0 then t3 else t2;
+                fw = if t3 > 0 then fw3 else fw2;
+                span = if t3 > 0 then 3 else if t2 > 0 then 2 else 1;
+                o2n' = set_o2n_span(o2n, i, out.len, span, tag);
+                if tag == 9 {
+                    out' = out.push(gi(words, i, 0)).push(fw);
+                    src' = src.push(i).push(i + 1);
+                } else if !np && tag != 2 && tag != 5 {
+                    out*.push(if tag > 0 then fw else gi(words, i, 0));
+                    src*.push(if tag == 7 then i + 1 else i);
+                }
+                i' = i + span;
+            };
+            o2n = si(st.o2n, n, st.out.len);
+            (rw, ok) = remap_br_checked(st.out, st.src, o2n, n);
+            if !ok || rw.len == 0 { (code, reloc_offs) } else {
+                new_ro = loop k {
+                    initial .o: [int] = [];
+                    while k < reloc_offs.len;
+                    oi = gi(reloc_offs, k, 0) div 4;
+                    o*.push(gi(o2n, oi, rw.len) * 4);
+                }.o;
+                (words_to_bytes(rw), new_ro)
+            }
+        }
+    }
+}
+
+local rv64_opc_valid(opc: int) -> bool = opc == 0x03
+    || opc == 0x07
+    || opc == 0x0F
+    || opc == 0x13
+    || opc == 0x17
+    || opc == 0x1B
+    || opc == 0x23
+    || opc == 0x27
+    || opc == 0x2F
+    || opc == 0x33
+    || opc == 0x37
+    || opc == 0x3B
+    || opc == 0x43
+    || opc == 0x47
+    || opc == 0x4B
+    || opc == 0x4F
+    || opc == 0x53
+    || opc == 0x57
+    || opc == 0x63
+    || opc == 0x67
+    || opc == 0x6F
+    || opc == 0x73;
+
+/// Post-emit RV64 instruction, branch-range, and relocation validator; fails closed with `CompileErr`.
+rv64_verify_emitted_unit(code: [int], reloc_offs: [int], reloc_kinds: [int]) -> bool | CompileErr {
+    if code.len == 0 || code.len mod 4 != 0 {
+        err_backend("RV64 post-emit verify failed: code length must be non-empty and 4-byte aligned")
+    } else if reloc_offs.len != reloc_kinds.len {
+        err_backend("RV64 post-emit verify failed: relocation table length mismatch")
+    } else {
+        ws = rv64_bytes_to_words(code);
+        n = ws.len;
+        wchk = loop i {
+            initial .err = "";
+            while i < n && err == "";
+            w = gi(ws, i, 0);
+            opc = bitAnd(w, 127);
+            if bitAnd(w, 3) != 3 || !rv64_opc_valid(opc) {
+                err' = "RV64 post-emit verify failed: malformed 32-bit encoding at word "
+                    ++ span_int_to_dec(i);
+            } else if opc == RV_OPC[#br] {
+                d = decode_rv64_word(w);
+                ti = i + d.imm div 4;
+                if !is_rv64_branch(d.op)
+                    || d.imm mod 4 != 0
+                    || d.imm < RV_VER[#br_min]
+                    || d.imm > RV_VER[#br_max]
+                    || ti < 0
+                    || ti >= n {
+                    err' = "RV64 post-emit verify failed: invalid branch target at word "
+                        ++ span_int_to_dec(i);
+                };
+            } else if opc == RV_OPC[#jal] {
+                d = decode_rv64_word(w);
+                ti = i + d.imm div 4;
+                if d.imm mod 4 != 0
+                    || d.imm < RV_VER[#jal_min]
+                    || d.imm > RV_VER[#jal_max]
+                    || ti < 0
+                    || ti >= n {
+                    err' = "RV64 post-emit verify failed: invalid jal target at word " ++ span_int_to_dec(i);
+                };
+            } else if opc == 0x67 && ub(w, 12, 7) != 0 {
+                err' = "RV64 post-emit verify failed: invalid jalr funct3 at word " ++ span_int_to_dec(i);
+            };
+        }.err;
+        if wchk != "" { err_backend(wchk) } else {
+            rchk = loop k {
+                initial .err = "";
+                while k < reloc_offs.len && err == "";
+                (ro, rk) = (gi(reloc_offs, k, -1), gi(reloc_kinds, k, -1));
+                wi = ro div 4;
+                if ro < 0 || ro mod 4 != 0 || ro + 8 > code.len {
+                    err' = "RV64 post-emit verify failed: relocation offset out of range";
+                } else {
+                    op0 = bitAnd(gi(ws, wi, 0), 127);
+                    op1 = bitAnd(gi(ws, wi + 1, 0), 127);
+                    pair_ok = op0 == RV_OPC[#auipc]
+                        && (rk == RV_RELOC[#call_plt] && op1 == 0x67
+                            || rk == RV_RELOC[#pcrel_hi20]
+                                && (op1 == RV_OPC[#opImm] || op1 == RV_OPC[#load] || op1 == 0x07));
+                    if !pair_ok {
+                        err' = "RV64 post-emit verify failed: relocation does not match auipc pair";
+                    };
+                };
+            }.err;
+            if rchk != "" then err_backend(rchk) else true
+        }
+    }
+}

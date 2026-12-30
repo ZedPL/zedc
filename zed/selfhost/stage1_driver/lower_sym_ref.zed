@@ -1,24 +1,52 @@
-//! Stage-1 lowering for uninvoked symbol references (`sym::ref`, `mod.sym::ref`, `Type.method::ref`,
-//! `Struct.field::ref`) via `#readFacet(..., facet = "ref")` (`PortCaps = []`).
+//! Stage-1 lowering for uninvoked symbol references (`sym::ref`, `mod.sym::ref`, `Type::ref`,
+//! `Type.method::ref`, `Struct.field[.sub]::ref`, and `CONST::ref`) via `#readFacet(..., facet = "ref")`
+//! (`PortCaps = []`).
 
 PortCaps = [];
 
 import intern.interner.{interner_resolve_or_empty};
+import ir.{IR_CALL, IR_RODATA_ADDR, TY_I64};
 import syntax.ast.{arena_expr};
 import syntax.ast.expr.{ExprReadFacet};
 import syntax.ast.ids.{ExprId};
-import stage1_driver.ir_build.{irb_const_i64};
+import stage1_driver.ir_build.{irb_const_i64, irb_emit, irb_push_call_args};
 import stage1_driver.ir_build_ext.{irb_sym_addr_pc32};
 import stage1_driver.lam_ret_ctx.{resolve_fnref_overload_ctx, resolve_local_fnref_ovl};
-import stage1_driver.lower_box.{emit_rt_call};
+import stage1_driver.lower_box.{emit_rt_call, unbox_word_to_val};
+import stage1_driver.lower_float_ieee.{emit_float_const_txt_val};
 import stage1_driver.lower_frames.{Emit, LowerRo, Machine};
 import stage1_driver.lower_union.{s1_lookup_struct_layout};
 import stage1_driver.rc_lower.{emit_alloc_words_rc};
-import stage1_driver.s1_types.{s1_union_merge};
-import stage1_driver.types.{CompileErr, empty_fn_sig, err_check, err_lower};
+import stage1_driver.rodata.{rodata_intern_str};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_expand_alias, s1_union_merge};
+import stage1_driver.types.{
+    CompileErr,
+    ModuleEnv,
+    StructLayout,
+    empty_fn_sig,
+    err_check,
+    err_lower,
+    err_parse,
+};
 
-local ERR_BAD_SYM_REF_PATH = "`::ref` requires a symbol path (`sym::ref`, `mod.sym::ref`, "
-    ++ "`Type.method::ref`, or `Struct.field::ref`)";
+local ERR_BAD_SYM_REF_PATH = "`::ref` requires a symbol path (`sym::ref`, `mod.sym::ref`, `Type::ref`, "
+    ++ "`Type.method::ref`, or `Struct.field[.sub]::ref`)";
+
+local KP_MAX_HOPS = 7;
+
+local KP_DEPTH_SHIFT = 56;
+
+local KP_HOP_MASK = 255;
+
+/// Packs an ordered hop list (`1..7` field indices) into a non-RC `KeyPath` `i64` word.
+local pack_kp_hops(hs: [int]) -> int = if hs.len == 1 { hs[0] } else {
+    body = loop k {
+        initial .acc = 0;
+        while k < hs.len;
+        acc' = bitOr(acc, shl(bitAnd(hs[k], KP_HOP_MASK), k * 8));
+    }.acc;
+    bitOr(shl(hs.len, KP_DEPTH_SHIFT), body)
+};
 
 /// Emits a first-class closure pair for top-level function or method [fidx] without invoking it.
 local emit_sym_fnref_val(ro: LowerRo, m: Machine, fidx: int) -> Machine | CompileErr {
@@ -41,8 +69,8 @@ local emit_sym_fnref_val(ro: LowerRo, m: Machine, fidx: int) -> Machine | Compil
     }
 }
 
-/// Extracts a dotted path (`mod.sym`, `a.b.sym`) from nested `#field`/`#name` nodes, else `""`.
-local extract_dotted_path(ro: LowerRo, root: ExprId) -> Utf8String {
+/// Extracts ordered path segments (`["a", "b", "c"]`) from nested `#field`/`#name` nodes, else `[]`.
+local extract_dotted_segs(ro: LowerRo, root: ExprId) -> [Utf8String] {
     st = loop {
         initial cur = root;
         initial .parts: [Utf8String] = [];
@@ -62,27 +90,114 @@ local extract_dotted_path(ro: LowerRo, root: ExprId) -> Utf8String {
             },
         };
     };
-    if !st.ok || st.parts.len == 0 { "" } else {
-        loop i {
-            initial .out = "";
-            while i < st.parts.len;
-            seg = st.parts[st.parts.len - 1 - i];
-            out' = if i == 0 then seg else out ++ "." ++ seg;
-        }.out
+    if !st.ok || st.parts.len == 0 { [] } else {
+        for i in 0..<st.parts.len { st.parts[st.parts.len - 1 - i] }
     }
 }
+
+/// Joins path segments [segs] with `"."`.
+local join_dotted_segs(segs: [Utf8String]) -> Utf8String = loop i {
+    initial .out = "";
+    while i < segs.len;
+    out' = if i == 0 then segs[i] else out ++ "." ++ segs[i];
+}.out;
 
 /// Formats an `E_UNBOUND` error for unknown `sym::ref` target [label].
 local err_unbound_sym_ref(label: Utf8String) -> CompileErr = err_check(
     "E_UNBOUND: unknown symbol `" ++ label ++ "` in `" ++ label ++ "::ref`",
 );
 
-/// Lowers bare `sym::ref` without evaluating or invoking `sym`.
+/// Returns `true` iff [nm] names a known struct in [me].
+local is_known_struct_sym(me: ModuleEnv, nm: Utf8String) -> bool {
+    canon = me.struct_canon.get(nm) else #notFound -> nm;
+    s1_lookup_struct_layout(me, canon).fields.len > 0
+}
+
+/// Calls synthesized zero-arg constant getter [cfidx] for non-scalar `CONST::ref`.
+local call_const_getter_ref(ro: LowerRo, m: Machine, cfidx: int) -> Machine | CompileErr = if cfidx >= 0
+    && cfidx < ro.mod_env.fns.len {
+    sig = ro.mod_env.fns[cfidx];
+    (b1, astart, alen) = irb_push_call_args(m.st.b, []);
+    (b2, res) = irb_emit(b1, IR_CALL, TY_I64, cfidx, astart, alen, 0, 0);
+    (em1, val) = unbox_word_to_val(ro.mod_env, Emit(b: b2, exts: m.st.exts), res, sig.ret_type);
+    m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = m.vals.push(val) }
+} else { err_lower("invalid constant getter symbol index") };
+
+/// Attempts to lower a quoted module constant (`MY_CONST::ref` or `mod.MY_CONST::ref`).
+local try_lower_const_sym_ref(ro: LowerRo, m: Machine, nm: Utf8String) -> Machine
+    | #notConst
+    | CompileErr = match ro.mod_env.consts.get(nm) {
+    #notFound -> match ro.mod_env.prim_int_consts.get(nm) {
+        (lo, hi, bits, signed) -> if bits == 128 {
+            (b1, vlo) = irb_const_i64(m.st.b, lo);
+            (b2, vhi) = irb_const_i64(b1, hi);
+            m with { st = m.st with { b = b2 }, vals = m.vals.push(#int128(vlo, vhi, signed)) }
+        } else {
+            (b1, vlo) = irb_const_i64(m.st.b, lo);
+            cs1 = if signed || lo >= 0 then m.st.consts.set(vlo, lo) else m.st.consts;
+            m with {
+                st = m.st with { b = b1, consts = cs1 },
+                vals = m.vals.push(#val(vlo, #intW(bits, signed))),
+            }
+        },
+        #notFound -> match ro.mod_env.str_consts.get(nm) {
+            #notFound -> match ro.mod_env.f64_consts.get(nm) {
+                #notFound -> match ro.mod_env.const_fns.get(nm) {
+                    #notFound -> #notConst,
+                    cfidx -> call_const_getter_ref(ro, m, cfidx),
+                },
+                ftxt -> match emit_float_const_txt_val(m.st.b, ftxt) {
+                    #badFloat -> err_parse("malformed float constant `" ++ nm ++ "`"),
+                    (b1, lv) -> m with { st = m.st with { b = b1 }, vals = m.vals.push(lv) },
+                },
+            },
+            sv -> {
+                (rd2, roff) = rodata_intern_str(m.st.rodata, sv);
+                (b1, v) = irb_emit(m.st.b, IR_RODATA_ADDR, TY_I64, 0, 0, 0, roff, 0);
+                m with { st = m.st with { b = b1, rodata = rd2 }, vals = m.vals.push(#val(v, #str)) }
+            },
+        },
+    },
+    cv -> {
+        (b1, v) = irb_const_i64(m.st.b, cv);
+        m with {
+            st = m.st with { b = b1, consts = m.st.consts.set(v, cv) },
+            vals = m.vals.push(#val(v, #int)),
+        }
+    },
+};
+
+/// Attempts to lower a quoted struct or type-alias symbol (`Type::ref` or `mod.Type::ref`).
+local try_lower_type_sym_ref(ro: LowerRo, m: Machine, nm: Utf8String) -> Machine | #notType {
+    me = ro.mod_env;
+    canon = if me.struct_canon.contains(nm) || me.struct_by_name.contains(nm) {
+        me.struct_canon.get(nm) else #notFound -> nm
+    } else if me.alias_canon.contains(nm) || me.aliases.contains(nm) {
+        me.alias_canon.get(nm) else #notFound -> nm
+    } else { "" };
+    if canon == "" { #notType } else {
+        tid = atom_tag_id(canon);
+        (b1, tv) = irb_const_i64(m.st.b, tid);
+        m with {
+            st = m.st with { b = b1, consts = m.st.consts.set(tv, tid) },
+            vals = m.vals.push(#val(tv, #atom(canon))),
+        }
+    }
+}
+
+/// Lowers bare `sym::ref` (local, top-level fn, module constant, or struct/type symbol).
 local lower_name_sym_ref(ro: LowerRo, m: Machine, nm: Utf8String) -> Machine
     | CompileErr = match m.st.env.get(nm) {
     #notFound -> match resolve_fnref_overload_ctx(ro, m.frames, nm) {
         #err(e) -> #err(e),
-        #notFound -> err_unbound_sym_ref(nm),
+        #notFound -> match try_lower_const_sym_ref(ro, m, nm) {
+            #err(e) -> #err(e),
+            #notConst -> match try_lower_type_sym_ref(ro, m, nm) {
+                #notType -> err_unbound_sym_ref(nm),
+                m2 -> m2,
+            },
+            m2 -> m2,
+        },
         fidx -> emit_sym_fnref_val(ro, m, fidx),
     },
     lv -> match resolve_local_fnref_ovl(ro, m.frames, nm, lv) {
@@ -99,48 +214,148 @@ local lookup_type_method_sym_ref(ro: LowerRo, bnm: Utf8String, fnm: Utf8String) 
     if m1 >= 0 { m1 } else { me.methods.get(bnm ++ "." ++ fnm) else #notFound -> -1 }
 }
 
-/// Lowers `mod.sym::ref`, `Type.method::ref`, or `Struct.field::ref` on `#field(base, field)`.
+/// Validates and advances one field hop [fseg] on struct [cur_sl] for KeyPath [qnm].
+local step_kp_hop_ref(
+    me: ModuleEnv,
+    cur_sl: StructLayout,
+    fseg: Utf8String,
+    has_more: bool,
+    qnm: Utf8String,
+) -> (int, S1Type, StructLayout) | CompileErr {
+    fpos = cur_sl.field_index.get(fseg) else #notFound -> -1;
+    if fpos < 0 || fpos >= cur_sl.field_types.len {
+        err_check(
+            "E_UNBOUND: unknown field `"
+                ++ fseg
+                ++ "` on struct `"
+                ++ cur_sl.name
+                ++ "` in `"
+                ++ qnm
+                ++ "::ref`",
+        )
+    } else {
+        fty = cur_sl.field_types[fpos];
+        if !has_more { (fpos, fty, cur_sl) } else {
+            match s1_expand_alias(me.aliases, fty) {
+                #struct(nsn) -> {
+                    nsl = s1_lookup_struct_layout(me, nsn);
+                    if nsl.fields.len == 0 {
+                        err_check(
+                            "E_UNBOUND: unknown struct `"
+                                ++ nsn
+                                ++ "` for field `"
+                                ++ fseg
+                                ++ "` in `"
+                                ++ qnm
+                                ++ "::ref`",
+                        )
+                    } else { (fpos, fty, nsl) }
+                },
+                _ -> err_check(
+                    "E_UNBOUND: field `"
+                        ++ fseg
+                        ++ "` on struct `"
+                        ++ cur_sl.name
+                        ++ "` is not a struct in `"
+                        ++ qnm
+                        ++ "::ref`",
+                ),
+            }
+        }
+    }
+}
+
+/// Lowers a single- or multi-segment struct KeyPath (`Outer.inner.leaf::ref`), failing closed on any
+/// nonexistent or non-struct intermediate field segment.
+local lower_nested_kp_ref(
+    ro: LowerRo,
+    m: Machine,
+    root_nm: Utf8String,
+    fsegs: [Utf8String],
+    qnm: Utf8String,
+) -> Machine | CompileErr {
+    me = ro.mod_env;
+    canon = me.struct_canon.get(root_nm) else #notFound -> root_nm;
+    sl0 = s1_lookup_struct_layout(me, canon);
+    if sl0.fields.len == 0 || fsegs.len == 0 { err_unbound_sym_ref(qnm) } else if fsegs.len > KP_MAX_HOPS {
+        err_check("KeyPath `" ++ qnm ++ "::ref` exceeds maximum depth of 7 hops")
+    } else {
+        st = loop i {
+            initial .cur_sl = sl0;
+            initial .hops: [int] = [];
+            initial .leaf_ty: S1Type = #any;
+            initial .err: CompileErr | #none = #none;
+            while i < fsegs.len && err is #none;
+            match step_kp_hop_ref(me, cur_sl, fsegs[i], i + 1 < fsegs.len, qnm) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                (fpos, fty, nsl) -> {
+                    (hops', leaf_ty', cur_sl') = (hops.push(fpos), fty, nsl);
+                },
+            };
+        };
+        match st.err {
+            #err(e) -> #err(e),
+            #none -> {
+                packed = pack_kp_hops(st.hops);
+                (b1, iv) = irb_const_i64(m.st.b, packed);
+                kp_ty = #keyPath(#struct(sl0.name), st.leaf_ty);
+                m with {
+                    st = m.st with { b = b1, consts = m.st.consts.set(iv, packed) },
+                    vals = m.vals.push(#val(iv, kp_ty)),
+                }
+            },
+        }
+    }
+}
+
+/// Resolves a qualified path [qnm] as a top-level fn, module constant, or type symbol.
+local lower_qual_fallback_ref(ro: LowerRo, m: Machine, qnm: Utf8String) -> Machine
+    | CompileErr = match resolve_fnref_overload_ctx(ro, m.frames, qnm) {
+    #err(e) -> #err(e),
+    #notFound -> match try_lower_const_sym_ref(ro, m, qnm) {
+        #err(e) -> #err(e),
+        #notConst -> match try_lower_type_sym_ref(ro, m, qnm) {
+            #notType -> err_unbound_sym_ref(qnm),
+            m2 -> m2,
+        },
+        m2 -> m2,
+    },
+    fidx -> emit_sym_fnref_val(ro, m, fidx),
+};
+
+/// Lowers `mod.sym::ref`, `Type.method::ref`, `Struct.field::ref`, or nested `Outer.inner.leaf::ref`.
 local lower_field_sym_ref(ro: LowerRo, m: Machine, base: ExprId, fnm: Utf8String) -> Machine | CompileErr {
     me = ro.mod_env;
     match arena_expr(ro.arena, base) {
         #name(bsym) -> {
             bnm = interner_resolve_or_empty(ro.it, bsym);
             qnm = bnm ++ "." ++ fnm;
-            if me.unit_aliases.contains(bnm) {
-                match resolve_fnref_overload_ctx(ro, m.frames, qnm) {
-                    #err(e) -> #err(e),
-                    #notFound -> err_unbound_sym_ref(qnm),
-                    fidx -> emit_sym_fnref_val(ro, m, fidx),
-                }
-            } else {
+            if me.unit_aliases.contains(bnm) { lower_qual_fallback_ref(ro, m, qnm) } else {
                 midx = lookup_type_method_sym_ref(ro, bnm, fnm);
-                if midx >= 0 { emit_sym_fnref_val(ro, m, midx) } else {
-                    canon = me.struct_canon.get(bnm) else #notFound -> bnm;
-                    sl = s1_lookup_struct_layout(me, canon);
-                    fpos = if sl.fields.len > 0 { sl.field_index.get(fnm) else #notFound -> -1 } else { -1 };
-                    if fpos >= 0 && fpos < sl.field_types.len {
-                        (b1, iv) = irb_const_i64(m.st.b, fpos);
-                        kp_ty = #keyPath(#struct(sl.name), sl.field_types[fpos]);
-                        m with { st = m.st with { b = b1 }, vals = m.vals.push(#val(iv, kp_ty)) }
-                    } else {
-                        match resolve_fnref_overload_ctx(ro, m.frames, qnm) {
-                            #err(e) -> #err(e),
-                            #notFound -> err_unbound_sym_ref(qnm),
-                            fidx -> emit_sym_fnref_val(ro, m, fidx),
-                        }
-                    }
-                }
+                if midx >= 0 { emit_sym_fnref_val(ro, m, midx) } else if is_known_struct_sym(me, bnm) {
+                    lower_nested_kp_ref(ro, m, bnm, [fnm], qnm)
+                } else { lower_qual_fallback_ref(ro, m, qnm) }
             }
         },
         #field(_) -> {
-            bp = extract_dotted_path(ro, base);
-            if bp == "" { err_check(ERR_BAD_SYM_REF_PATH) } else {
-                qnm = bp ++ "." ++ fnm;
-                match resolve_fnref_overload_ctx(ro, m.frames, qnm) {
-                    #err(e) -> #err(e),
-                    #notFound -> err_unbound_sym_ref(qnm),
-                    fidx -> emit_sym_fnref_val(ro, m, fidx),
-                }
+            bsegs = extract_dotted_segs(ro, base);
+            if bsegs.len < 2 { err_check(ERR_BAD_SYM_REF_PATH) } else {
+                segs = bsegs.push(fnm);
+                qnm = join_dotted_segs(segs);
+                s0 = segs[0] else #outOfBounds -> "";
+                s1 = segs[1] else #outOfBounds -> "";
+                s2 = segs[2] else #outOfBounds -> "";
+                if me.unit_aliases.contains(s0) {
+                    qtype = s0 ++ "." ++ s1;
+                    midx = if segs.len == 3 then lookup_type_method_sym_ref(ro, qtype, s2) else -1;
+                    if midx >= 0 { emit_sym_fnref_val(ro, m, midx) } else if is_known_struct_sym(me, qtype) {
+                        lower_nested_kp_ref(ro, m, qtype, segs.slice(2, segs.len), qnm)
+                    } else { lower_qual_fallback_ref(ro, m, qnm) }
+                } else if is_known_struct_sym(me, s0) {
+                    lower_nested_kp_ref(ro, m, s0, segs.slice(1, segs.len), qnm)
+                } else { lower_qual_fallback_ref(ro, m, qnm) }
             }
         },
         _ -> err_check(ERR_BAD_SYM_REF_PATH),
