@@ -1,0 +1,327 @@
+//! Perceus-driven Virtual Overlay / Patch-Diff View, Read-Through, Dead-COW Elimination & Deferred In-Place
+//! Commit Pass (`PortCaps = []`) running right before `rc_analyze_fn` in `rc_pass_emit.zed`.
+//!
+//! Preserves Perceus `rc == 1` uniqueness strictly:
+//! - Patched field/key hits (`s'.patched -> val`) ALWAYS forward (`0` loads, never extends `base` lifetime).
+//! - Unpatched read-through (`s'.other -> base.other`) ONLY fires when `base` is ALREADY live after `s'`
+//!   (both old & new needed) OR all uses of `s'` are reads (eliminating the COW mutation entirely), so a
+//!   unique `rc == 1` in-place update is NEVER degraded into a shared COW!
+//! - Recognizes `s1_box_set`, `emit_box_set_fast` `rc == 1` diamonds + subsequent `store_i64` field patches,
+//!   `s1_arr_set`, and `s1_map_set`/`s1_map_set_rc`.
+//! - Consults `ir_opt_cow_overlay_policy` for dynamic collection overlays, falling back to `#fullCow` on
+//!   large patches with numerous same-phase reads or `@cryptosafe`.
+//! - Sinks total COW mutations strictly AFTER final same-block reads of `base` so Perceus sees `base` die
+//!   before the commit (`rc == 1` in-place commit, zero COW copy!). Every rewrite is gated by `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_build.{IrBuilder, irb_finish};
+import stage1_driver.ir_opt_cow_overlay_helpers.{
+    OV_ARR,
+    OV_BOX,
+    OV_MAP,
+    OV_NONE,
+    OV_WORD_BYTES,
+    OvChain,
+    ov_apply_vmap_and_reorder,
+    ov_c64_val,
+    ov_count_all_uses_b,
+    ov_count_blk_reads,
+    ov_has_later_use_in_blk,
+    ov_inst_uses_v,
+    ov_is_pure_ro_inst,
+    ov_match_box_fast_phi,
+    ov_match_cow_call,
+    ov_patch_lookup_off,
+    ov_patch_lookup_vkey,
+};
+import stage1_driver.ir_opt_cow_overlay_policy.{overlay_coll_read_through_profitable};
+import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.rc_meta_syms.{rc_ext_nm};
+
+/// Summary counters emitted by [ir_opt_cow_overlay_builder].
+struct CowOverlayStats {
+    struct_patch_hits: int,
+    struct_read_throughs: int,
+    coll_patch_hits: int,
+    coll_read_throughs: int,
+    deferred_commits: int,
+    dead_cows_elided: int,
+    skipped_full_cow_cost: int,
+    fns_skipped_cryptosafe: int,
+}
+
+cow_overlay_stats_zero() -> CowOverlayStats = CowOverlayStats(
+    struct_patch_hits: 0,
+    struct_read_throughs: 0,
+    coll_patch_hits: 0,
+    coll_read_throughs: 0,
+    deferred_commits: 0,
+    dead_cows_elided: 0,
+    skipped_full_cow_cost: 0,
+    fns_skipped_cryptosafe: 0,
+);
+
+/// Runs pre-RC Perceus Virtual Overlay Read-Through, Deferred In-Place Commit Sinking, and Dead-COW
+/// Elimination on lowered [b0] right before `rc_analyze_fn`. Skips `@cryptosafe` dynamic overlays and fails
+/// closed via `ir_validate`.
+ir_opt_cow_overlay_builder(b0: IrBuilder, fn_cnt: int, exts: ExtPool) -> (IrBuilder, CowOverlayStats) {
+    z = cow_overlay_stats_zero();
+    n = b0.ops.len;
+    if n < 4 {
+        return (b0, z);
+    }
+    if b0.cryptosafe {
+        return (b0, z with { fns_skipped_cryptosafe = 1 });
+    }
+    has_cow = loop i {
+        initial .h = false;
+        while i < n && !.h;
+        .h' = ov_match_cow_call(b0, fn_cnt, exts, i)[0] != OV_NONE;
+    }.h;
+    if !has_cow {
+        return (b0, z);
+    }
+    uses = ov_count_all_uses_b(b0);
+    // Phase 1: Intra-block virtual overlay read-through & patch forwarding.
+    p1 = loop blk {
+        initial .rmap = fill_ints(n, -1);
+        initial .dead1 = fill_ints(n, 0);
+        initial .a0_ov = b0.a0;
+        initial .cap: Map(int, int) = Map();
+        initial .sh = 0;
+        initial .sr = 0;
+        initial .ch = 0;
+        initial .cr = 0;
+        initial .sk = 0;
+        while blk < b0.block_start.len;
+        (bs, bl) = (gi(b0.block_start, blk, 0), gi(b0.block_len, blk, 0));
+        be = bs + bl;
+        st = loop off {
+            initial .rm = .rmap;
+            initial .d1 = .dead1;
+            initial .a0m = .a0_ov;
+            initial .cm = .cap;
+            initial .ovs: Map(int, OvChain) = Map();
+            initial .sh1 = .sh;
+            initial .sr1 = .sr;
+            initial .ch1 = .ch;
+            initial .cr1 = .cr;
+            initial .sk1 = .sk;
+            while off < bl;
+            i = bs + off;
+            op = gi(b0.ops, i, -1);
+            (is_df, d_bp, d_nw, d_off, d_vv) = ov_match_box_fast_phi(b0, fn_cnt, exts, i);
+            (ck, bp, nw, ky, vv) = if is_df { (OV_BOX, d_bp, d_nw, d_off, d_vv) } else {
+                ov_match_cow_call(b0, fn_cnt, exts, i)
+            };
+            if ck != OV_NONE {
+                ch_new = match .ovs.get(bp) {
+                    #notFound -> OvChain(
+                        base: bp,
+                        kind: ck,
+                        nwords: nw,
+                        keys: [ky],
+                        vals: [vv],
+                        is_diamond: is_df,
+                    ),
+                    prev -> if prev.kind == ck {
+                        OvChain(
+                            base: prev.base,
+                            kind: ck,
+                            nwords: prev.nwords,
+                            keys: prev.keys.push(ky),
+                            vals: prev.vals.push(vv),
+                            is_diamond: prev.is_diamond || is_df,
+                        )
+                    } else {
+                        OvChain(base: bp, kind: ck, nwords: nw, keys: [ky], vals: [vv], is_diamond: is_df)
+                    },
+                };
+                .ovs' = .ovs.set(i, ch_new);
+            } else if op == IR[#store_i64] || op == IR[#store_f64] {
+                ptr = gi(b0.a0, i, -1);
+                soff = gi(b0.imm, i, -1);
+                sv = gi(b0.a1, i, -1);
+                match .ovs.get(ptr) {
+                    #notFound -> {},
+                    ch -> if ch.kind == OV_BOX && soff >= 0 && soff < ch.nwords * OV_WORD_BYTES && sv >= 0 {
+                        .ovs' = .ovs.set(ptr, ch with { keys = ch.keys.push(soff), vals = ch.vals.push(sv) });
+                    },
+                };
+            } else if op == IR[#load_i64] || op == IR[#load_f64] {
+                ptr = gi(.a0m, i, -1);
+                loff = gi(b0.imm, i, -1);
+                match .ovs.get(ptr) {
+                    #notFound -> {},
+                    ch -> if ch.kind == OV_BOX && loff >= 0 && loff < ch.nwords * OV_WORD_BYTES {
+                        pv = ov_patch_lookup_off(ch.keys, ch.vals, loff);
+                        if pv >= 0 && gi(b0.types, pv, -1) == gi(b0.types, i, -2) {
+                            (.rm', .d1', .sh1') = (si(.rm, i, pv), si(.d1, i, 1), .sh1 + 1);
+                        } else if pv < 0 {
+                            n_rds = ov_count_blk_reads(b0, fn_cnt, exts, i, be, ptr, OV_BOX);
+                            rt_safe = !ch.is_diamond && gi(uses, ptr, 0) <= n_rds
+                                || ov_has_later_use_in_blk(b0, i, be, ch.base);
+                            if rt_safe {
+                                (.a0m', .sr1') = (si(.a0m, i, ch.base), .sr1 + 1);
+                            }
+                        }
+                    },
+                };
+            } else if op == IR[#call] {
+                nm = rc_ext_nm(exts, fn_cnt, gi(b0.a0, i, -1));
+                (cs, cl) = (gi(b0.a1, i, 0), gi(b0.a2, i, 0));
+                if nm == "s1_box_get_rc_word" && cl == 2 {
+                    (ptr, fpv) = (gi(b0.call_args, cs, -1), gi(b0.call_args, cs + 1, -1));
+                    (ok_f, fp) = ov_c64_val(b0.ops, b0.imm, fpv);
+                    if ok_f {
+                        match .ovs.get(ptr) {
+                            #notFound -> {},
+                            ch -> if ch.kind == OV_BOX && fp >= 0 && fp < ch.nwords {
+                                pv = ov_patch_lookup_off(ch.keys, ch.vals, fp * OV_WORD_BYTES);
+                                if pv >= 0 && gi(b0.types, pv, -1) == gi(b0.types, i, -2) {
+                                    (.rm', .d1', .sh1') = (si(.rm, i, pv), si(.d1, i, 1), .sh1 + 1);
+                                } else if pv < 0 {
+                                    n_rds = ov_count_blk_reads(b0, fn_cnt, exts, i, be, ptr, OV_BOX);
+                                    rt_safe = !ch.is_diamond && gi(uses, ptr, 0) <= n_rds
+                                        || ov_has_later_use_in_blk(b0, i, be, ch.base);
+                                    if rt_safe {
+                                        (.cm', .sr1') = (.cm.set(cs, ch.base), .sr1 + 1);
+                                    }
+                                }
+                            },
+                        };
+                    }
+                } else if (nm == "s1_arr_get" || nm == "s1_map_get") && cl >= 2 {
+                    (ptr, qk) = (gi(b0.call_args, cs, -1), gi(b0.call_args, cs + 1, -1));
+                    match .ovs.get(ptr) {
+                        #notFound -> {},
+                        ch -> if ch.kind == OV_ARR && nm == "s1_arr_get"
+                            || ch.kind == OV_MAP && nm == "s1_map_get" {
+                            n_rds = ov_count_blk_reads(b0, fn_cnt, exts, i, be, ptr, ch.kind);
+                            esc = gi(uses, ptr, 0) > n_rds;
+                            if overlay_coll_read_through_profitable(
+                                ch.nwords,
+                                ch.keys.len,
+                                n_rds,
+                                esc,
+                                true,
+                                false,
+                            ) {
+                                (pv, all_neq) = ov_patch_lookup_vkey(b0.ops, b0.imm, ch.keys, ch.vals, qk);
+                                if pv >= 0 && gi(b0.types, pv, -1) == gi(b0.types, i, -2) {
+                                    (.rm', .d1', .ch1') = (si(.rm, i, pv), si(.d1, i, 1), .ch1 + 1);
+                                } else if pv < 0
+                                    && all_neq
+                                    && (!esc || ov_has_later_use_in_blk(b0, i, be, ch.base)) {
+                                    (.cm', .cr1') = (.cm.set(cs, ch.base), .cr1 + 1);
+                                }
+                            } else {
+                                .sk1' = .sk1 + 1;
+                            }
+                        },
+                    };
+                }
+            }
+        };
+        (.rmap', .dead1', .a0_ov', .cap', .sh', .sr', .ch', .cr', .sk') = (
+            st.rm,
+            st.d1,
+            st.a0m,
+            st.cm,
+            st.sh1,
+            st.sr1,
+            st.ch1,
+            st.cr1,
+            st.sk1,
+        );
+    };
+    b1 = b0 with { a0 = p1.a0_ov };
+    changed_p1 = p1.sh + p1.sr + p1.ch + p1.cr > 0;
+    b_mid = if changed_p1 {
+        ov_apply_vmap_and_reorder(b1, p1.rmap, p1.cap, fill_ints(n, 0), fill_ints(n, -1), p1.dead1)
+    } else { b1 };
+    m = b_mid.ops.len;
+    uses2 = ov_count_all_uses_b(b_mid);
+    // Phase 2: Dead-COW elimination & Deferred In-Place Commit sinking past final reads of `base`.
+    p2 = loop blk {
+        initial .sfrom = fill_ints(m, 0);
+        initial .sto = fill_ints(m, -1);
+        initial .dead = fill_ints(m, 0);
+        initial .ndef = 0;
+        initial .ndead = 0;
+        while blk < b_mid.block_start.len;
+        (bs, bl) = (gi(b_mid.block_start, blk, 0), gi(b_mid.block_len, blk, 0));
+        be = bs + bl;
+        st = loop off {
+            initial .sf = .sfrom;
+            initial .st_to = .sto;
+            initial .dd = .dead;
+            initial .df = .ndef;
+            initial .de = .ndead;
+            while off + 1 < bl;
+            i = bs + off;
+            (ck, bp, _, _, _) = ov_match_cow_call(b_mid, fn_cnt, exts, i);
+            if ck != OV_NONE && gi(.dd, i, 0) == 0 {
+                if gi(uses2, i, 0) == 0 {
+                    (.dd', .de') = (si(.dd, i, 1), .de + 1);
+                } else {
+                    scan = loop step {
+                        initial .last_base_rd = -1;
+                        initial .ok = true;
+                        while i + 1 + step < be - 1 && .ok;
+                        j = i + 1 + step;
+                        uses_new = ov_inst_uses_v(
+                            b_mid.ops,
+                            b_mid.a0,
+                            b_mid.a1,
+                            b_mid.a2,
+                            b_mid.call_args,
+                            j,
+                            i,
+                        );
+                        uses_base = ov_inst_uses_v(
+                            b_mid.ops,
+                            b_mid.a0,
+                            b_mid.a1,
+                            b_mid.a2,
+                            b_mid.call_args,
+                            j,
+                            bp,
+                        );
+                        pure_j = ov_is_pure_ro_inst(b_mid.ops, b_mid.a0, fn_cnt, exts, j);
+                        if uses_new || !pure_j {
+                            .ok' = false;
+                        } else if uses_base {
+                            .last_base_rd' = j;
+                        }
+                    };
+                    if scan.last_base_rd > i && gi(.sf, i, 0) == 0 {
+                        (.sf', .st_to', .df') = (si(.sf, i, 1), si(.st_to, i, scan.last_base_rd), .df + 1);
+                    }
+                }
+            }
+        };
+        (.sfrom', .sto', .dead', .ndef', .ndead') = (st.sf, st.st_to, st.dd, st.df, st.de);
+    };
+    st_out = CowOverlayStats(
+        struct_patch_hits: p1.sh,
+        struct_read_throughs: p1.sr,
+        coll_patch_hits: p1.ch,
+        coll_read_throughs: p1.cr,
+        deferred_commits: p2.ndef,
+        dead_cows_elided: p2.ndead,
+        skipped_full_cow_cost: p1.sk,
+        fns_skipped_cryptosafe: 0,
+    );
+    if !changed_p1 && p2.ndef == 0 && p2.ndead == 0 {
+        return (b0, st_out);
+    }
+    cand = if p2.ndef > 0 || p2.ndead > 0 {
+        ov_apply_vmap_and_reorder(b_mid, fill_ints(m, -1), Map(), p2.sfrom, p2.sto, p2.dead)
+    } else { b_mid };
+    if ir_validate(irb_finish(cand)) is [int] { (cand, st_out) } else { (b0, z) }
+}

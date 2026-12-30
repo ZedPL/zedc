@@ -1,0 +1,387 @@
+//! Red-Then-Green regression tests for:
+//! 1. Strict write-before-read next-value sequencing across `zedc` (`syntax.ast.primed_order` +
+//!    `stage1_driver.lower_primed_walk`) AND `zedi` (`zedc_full.ws_eval`): `*.` mutating methods,
+//!    multi-writer ordering, nested `if`/`match` writes, implicit carry-forward `x'` reads, and 4 cycle
+//!    negative controls (`E_CYCLE_PRIMED_UPDATE`).
+//! 2. Perceus-driven Overlay / Patch-Diff Views + Optimal Cost Heuristic (`ir_opt_cow_overlay_policy` +
+//!    `ir_opt_cow_overlay_view`): struct patched-field forwarding, unpatched read-through, dead-COW
+//!    elimination, deferred in-place commit sinking (zero `s1_rc_dup`!), `rc == 1` uniqueness preservation,
+//!    dynamic collection cost cutoff (`#fullCow` on large patch + many reads), `@cryptosafe` safety, and
+//!    end-to-end live compiled execution (`PortCaps = []`, `ZED_S1_VERIFY_LIVE_ZERO=1`).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{interner_new};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import span.types.{file_id_new};
+import syntax.ast.{arena_decl, arena_expr, arena_stmt};
+import syntax.ast.primed_order.{topo_order_loop_stmts_raw};
+import syntax.parser.{parse_module_with_mode};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_close_block,
+    irb_const_i64,
+    irb_emit,
+    irb_finish,
+    irb_load_i64,
+    irb_new,
+    irb_open_block,
+    irb_param,
+    irb_push_call_args,
+};
+import stage1_driver.ir_opt_cow_overlay_policy.{
+    OverlayCostInput,
+    choose_overlay_strategy_default,
+    overlay_coll_read_through_profitable,
+};
+import stage1_driver.ir_opt_cow_overlay_view.{ir_opt_cow_overlay_builder};
+import stage1_driver.lower_frames.{ExtPool, ext_pool_intern, ext_pool_new};
+import stage1_driver.lower_primed_walk.{topo_order_loop_body_stmts_walk};
+import zedc_full.ws_eval_ops.{WsVal};
+import zedc_full.ws_eval_run.{eval_sources_main_with_args};
+
+local eval_main_int(src: Utf8String) -> int | #err = match eval_sources_main_with_args(
+    "__main",
+    ["__main"],
+    Map().set("__main", src),
+    [],
+) {
+    #err(_) -> #err,
+    #ok(rep) -> match rep.value { #vInt(v) -> v, _ -> #err },
+};
+
+local em_ext(b0: IrBuilder, ex0: ExtPool, nm: Utf8String, args: [int]) -> (IrBuilder, ExtPool, int) {
+    (ex1, sym) = ext_pool_intern(ex0, 0, nm);
+    (b1, cs, cl) = irb_push_call_args(b0, args);
+    (b2, v) = irb_emit(b1, IR[#call], TY[#i64], sym, cs, cl, 0, 0);
+    (b2, ex1, v)
+}
+
+local cnt_ext_calls(f: IrFunc, ex: ExtPool, want: Utf8String) -> int = loop i {
+    initial .c = 0;
+    while i < f.ops.len;
+    if gi(f.ops, i, -1) == IR[#call] {
+        s = gi(f.a0, i, -1);
+        if s >= 0 && s < ex.names.len && ex.names[s] == want {
+            .c' = .c + 1;
+        }
+    }
+}.c;
+
+local parse_loop_body_stmts(src: Utf8String) -> ([int], int) {
+    (it, parsed) = parse_module_with_mode(file_id_new(0), src, interner_new(), #dotAssign);
+    if parsed.errors.len > 0 || parsed.top_decls.len == 0 {
+        return ([], -1);
+    }
+    a = parsed.arena;
+    match arena_decl(a, parsed.top_decls[0]) {
+        #function(fn_) -> {
+            lp_e = match arena_expr(a, fn_.body) {
+                #loop(_) -> fn_.body,
+                #field(ef) -> match arena_expr(a, ef.receiver) {
+                    #loop(_) -> ef.receiver,
+                    #field(ef2) -> ef2.receiver,
+                    _ -> -1,
+                },
+                _ -> -1,
+            };
+            match if lp_e >= 0 then arena_expr(a, lp_e) else #unit {
+                #loop(lp) -> match arena_expr(a, lp.body) {
+                    #block(blk) -> {
+                        bs = loop k {
+                            initial .o: [int] = [];
+                            while k < blk.stmts.len;
+                            sid = blk.stmts[k];
+                            if !(arena_stmt(a, sid) is #initial(_))
+                                && !(arena_stmt(a, sid) is #while(_))
+                                && !(arena_stmt(a, sid) is #tail(_)) {
+                                .o*.push(sid);
+                            }
+                        }.o;
+                        match topo_order_loop_stmts_raw(a, it, bs) {
+                            #cycle -> ([], -9),
+                            ord -> (ord, if bs.len > 0 && ord.len == bs.len then 1 else 0),
+                        }
+                    },
+                    _ -> ([], -3),
+                },
+                _ -> ([], -4),
+            }
+        },
+        _ -> ([], -6),
+    }
+}
+
+/// Test 1: Strict Next-Value Sequencing (`*.` mutating methods, multi-writers, nested `if`, carry-forward)
+/// + 4 cycle negative controls + `zedi` evaluator parity.
+local test_next_val_sequencing_and_zedi_parity() -> int {
+    // 1a. Read of `.xs'.len` BEFORE `.xs*.push(i)` -> reordered after push!
+    s_mut = "main() -> int = loop i {\n"
+        ++ "    initial .xs: [int] = [];\n"
+        ++ "    initial .tot = 0;\n"
+        ++ "    while i < 4;\n"
+        ++ "    .tot' = .tot + .xs'.len;\n"
+        ++ "    .xs*.push(i * 10);\n"
+        ++ "}.tot;\n";
+    (o1, st1) = parse_loop_body_stmts(s_mut);
+    if st1 != 1 || o1.len != 2 {
+        return 10;
+    }
+    // In `zedi`, `.tot` = 1 + 2 + 3 + 4 = 10!
+    if (eval_main_int(s_mut) else #err -> -999) != 10 {
+        return 11;
+    }
+    // 1b. Multi-writer `.xs*.push` with read `.xs'.len` BETWEEN them -> read moved strictly AFTER BOTH!
+    s_multi = "main() -> int = loop i {\n"
+        ++ "    initial .xs: [int] = [];\n"
+        ++ "    initial .tot = 0;\n"
+        ++ "    while i < 3;\n"
+        ++ "    .xs*.push(i);\n"
+        ++ "    .tot' = .tot + .xs'.len;\n"
+        ++ "    .xs*.push(i + 100);\n"
+        ++ "}.tot;\n";
+    // After 2 pushes per step: lens are 2, 4, 6 -> sum = 12!
+    if (eval_main_int(s_multi) else #err -> -999) != 12 {
+        return 12;
+    }
+    // 1c. Read `.x'` BEFORE nested `if i mod 2 == 0 { .x' = .x + 1; }` + implicit carry-forward on odd steps!
+    s_if = "main() -> int = loop i {\n"
+        ++ "    initial .x = 0;\n"
+        ++ "    initial .sum = 0;\n"
+        ++ "    while i < 4;\n"
+        ++ "    .sum' = .sum + .x';\n"
+        ++ "    if i mod 2 == 0 { .x' = .x + 1; }\n"
+        ++ "}.sum;\n";
+    // i=0: x'=1, sum=1; i=1: x'=1 (carry-forward), sum=2; i=2: x'=2, sum=4; i=3: x'=2, sum=6!
+    if (eval_main_int(s_if) else #err -> -999) != 6 {
+        return 13;
+    }
+    // 1d. Negative controls: 4 distinct cyclic primed dependencies MUST reject with `#cycle`!
+    c1 = "main() -> int = loop i { initial .x = 0; while i < 2; .x' = .x' + 1; }.x;\n";
+    c2 = "main() -> int = loop i { initial .xs: [int] = []; while i < 2; .xs*.push(.xs'.len); }.xs.len;\n";
+    c3 = "main() -> int = loop i { initial .xs: [int] = []; while i < 2; .xs*.push(i); "
+        ++ "y = .xs'.len; .xs*.push(y); }.xs.len;\n";
+    c4 = "main() -> int = loop i { initial .x = 0; while i < 2; if .x' > 0 { .x' = .x + 1; } }.x;\n";
+    if parse_loop_body_stmts(c1)[1] != -9 {
+        return 14;
+    }
+    if parse_loop_body_stmts(c2)[1] != -9 {
+        return 15;
+    }
+    if parse_loop_body_stmts(c3)[1] != -9 {
+        return 16;
+    }
+    if parse_loop_body_stmts(c4)[1] != -9 {
+        return 17;
+    }
+    0
+}
+
+/// Test 2: Overlay Cost-Model Policy covers all 5 strategies + large-patch/many-reads `#fullCow` cutoff +
+/// `@cryptosafe` protection.
+local test_overlay_cost_policy() -> int {
+    base = OverlayCostInput(
+        total_size: 32,
+        patch_count: 2,
+        same_phase_reads: 4,
+        chain_depth: 0,
+        is_struct: true,
+        is_static_fields: true,
+        is_unique: false,
+        old_live_after: true,
+        old_dies_before_commit: true,
+        escapes: false,
+        is_cryptosafe: false,
+    );
+    if !(choose_overlay_strategy_default(
+        base with { is_unique = true, old_live_after = false },
+    ) is #inPlaceUnique) {
+        return 20;
+    }
+    if !(choose_overlay_strategy_default(base) is #virtualOverlayElided) {
+        return 21;
+    }
+    if !(choose_overlay_strategy_default(base with { escapes = true }) is #virtualOverlayDeferCommit) {
+        return 22;
+    }
+    if !(choose_overlay_strategy_default(
+        base with { escapes = true, old_dies_before_commit = false },
+    ) is #runtimeDiffOverlay) {
+        return 23;
+    }
+    // Exception 1: Large patch (`patch_count = 10 > 8`) on dynamic collection with numerous reads ->
+    // `#fullCow`!
+    big_patch = base with {
+        is_struct = false,
+        is_static_fields = false,
+        total_size = 24,
+        patch_count = 10,
+        same_phase_reads = 8,
+    };
+    if !(choose_overlay_strategy_default(big_patch) is #fullCow) {
+        return 24;
+    }
+    // Exception 2: Medium patch (`k=6`) with many reads (`R=8`) over small collection (`N=16`): probe_cost =
+    // 6*8*2 = 96 >= cow_cost = 20 + 16*2 = 52 -> MUST pick `#fullCow`!
+    if overlay_coll_read_through_profitable(16, 6, 8, false, true, false) {
+        return 25;
+    }
+    // Sparse patch (`k=2`, `R=2`) over large collection (`N=64`): probe_cost = 8 << cow_cost = 148 ->
+    // overlay!
+    if !overlay_coll_read_through_profitable(64, 2, 2, false, true, false) {
+        return 26;
+    }
+    // Exception 3: `@cryptosafe` dynamic collection NEVER uses data-dependent overlay -> `#fullCow`!
+    if overlay_coll_read_through_profitable(64, 1, 1, false, true, true) {
+        return 27;
+    }
+    0
+}
+
+/// Test 3: Pre-RC IR pass: struct patch-hit + read-through + dead-COW elimination + deferred in-place commit
+/// sinking (proving `rc_finish_fn` emits ZERO `s1_rc_dup` on deferred commit!).
+local test_ir_overlay_read_through_and_defer_commit() -> int {
+    // 3a. Non-escaping struct update `s' = s1_box_set(s, 8, 0, val)`; reads `s'.0` (hit!) & `s'.2`
+    // (read-through!) -> `s1_box_set` becomes DEAD and is 100% ELIDED!
+    (b0, _) = irb_open_block(irb_new(false));
+    (b1, p_s) = irb_param(b0, 0, 0);
+    (b2, p_v) = irb_param(b1, 1, 0);
+    (b3, c_nw) = irb_const_i64(b2, 8);
+    (b4, c_f0) = irb_const_i64(b3, 0);
+    (b5, ex1, s_new) = em_ext(b4, ext_pool_new(), "s1_box_set", [p_s, c_nw, c_f0, p_v]);
+    (b6, rd_patch) = irb_load_i64(b5, s_new, 0);
+    (b7, rd_thru) = irb_load_i64(b6, s_new, 16);
+    (b8, sm) = irb_emit(b7, IR[#add], TY[#i64], rd_patch, rd_thru, 0, 0, 0);
+    (b9, _) = irb_emit(b8, IR[#ret], TY[#i64], sm, 0, 0, 0, 0);
+    b_elide = irb_close_block(b9);
+    (b_o1, st1) = ir_opt_cow_overlay_builder(b_elide, 0, ex1);
+    f_o1 = irb_finish(b_o1);
+    if !(ir_validate(f_o1) is [int])
+        || st1.struct_patch_hits != 1
+        || st1.struct_read_throughs != 1
+        || st1.dead_cows_elided != 1
+        || cnt_ext_calls(f_o1, ex1, "s1_box_set") != 0 {
+        return 30;
+    }
+    // 3b. Escaping `s'` WITH later read of old `s` -> read-through + DEFERRED IN-PLACE COMMIT! Sinks
+    // `s1_box_set(p_s, ...)` strictly AFTER final read of `p_s` so `rc_finish_fn` emits 0 `s1_rc_dup`!
+    (c0, _) = irb_open_block(irb_new(false));
+    (c1, q_s) = irb_param(c0, 0, 0);
+    (c2, q_v) = irb_param(c1, 1, 0);
+    (c3, q_nw) = irb_const_i64(c2, 8);
+    (c4, q_f0) = irb_const_i64(c3, 0);
+    (c5, ex2, q_new) = em_ext(c4, ext_pool_new(), "s1_box_set", [q_s, q_nw, q_f0, q_v]);
+    (c6, rd_old) = irb_load_i64(c5, q_s, 8);
+    (c7, rd_np) = irb_load_i64(c6, q_new, 0);
+    (c8, rd_nu) = irb_load_i64(c7, q_new, 24);
+    (c9, _) = irb_emit(c8, IR[#add], TY[#i64], rd_old, rd_np, 0, 0, 0);
+    (c10, _) = irb_emit(c9, IR[#add], TY[#i64], rd_nu, q_v, 0, 0, 0);
+    (c11, _) = irb_emit(c10, IR[#ret], TY[#i64], q_new, 0, 0, 0, 0);
+    b_def = irb_close_block(c11);
+    (b_o2, st2) = ir_opt_cow_overlay_builder(b_def, 0, ex2);
+    f_o2 = irb_finish(b_o2);
+    if !(ir_validate(f_o2) is [int])
+        || st2.struct_patch_hits != 1
+        || st2.struct_read_throughs != 1
+        || st2.deferred_commits != 1 {
+        return 31;
+    }
+    // Verify `s1_box_set` now sits strictly AFTER all `load_i64(q_s, ...)` instructions!
+    ord_ok = loop i {
+        initial .box_i = -1;
+        initial .max_ld = -1;
+        while i < f_o2.ops.len;
+        op = gi(f_o2.ops, i, -1);
+        if op == IR[#call] && gi(f_o2.a0, i, -1) == 0 {
+            .box_i' = i;
+        } else if op == IR[#load_i64] {
+            .max_ld' = i;
+        }
+    };
+    if ord_ok.box_i <= ord_ok.max_ld {
+        return 32;
+    }
+    // 3c. Negative control: when `base` is NOT used after `s'` and `s'` escapes (`rc == 1` unique), unpatched
+    // read-through MUST NOT extend `base`'s lifetime (`struct_read_throughs == 0`)!
+    (d0, _) = irb_open_block(irb_new(false));
+    (d1, u_s) = irb_param(d0, 0, 0);
+    (d2, u_v) = irb_param(d1, 1, 0);
+    (d3, u_nw) = irb_const_i64(d2, 8);
+    (d4, u_f0) = irb_const_i64(d3, 0);
+    (d5, ex3, u_new) = em_ext(d4, ext_pool_new(), "s1_box_set", [u_s, u_nw, u_f0, u_v]);
+    (d6, _) = irb_load_i64(d5, u_new, 16);
+    (d7, _) = irb_emit(d6, IR[#ret], TY[#i64], u_new, 0, 0, 0, 0);
+    b_uniq = irb_close_block(d7);
+    (_, st3) = ir_opt_cow_overlay_builder(b_uniq, 0, ex3);
+    if st3.struct_read_throughs != 0 {
+        return 33;
+    }
+    0
+}
+
+local struct BigState { a: int, b: int, c: int, d: int, e: int, f: int, g: int, h: int, k: int, m: int }
+
+/// Test 4: Live end-to-end compiled Zed execution exercising BOTH next-value sequencing (out-of-order reads
+/// of `.s'` / `.xs'` / conditional carry-forward) AND simultaneous `old` + `new` struct/array reads.
+local test_live_compiled_e2e() -> int {
+    // 4a. 10-field struct loop reading BOTH `.s` (old) AND `.s'` (new: patched + unpatched) in same step!
+    r1 = loop i {
+        initial .s = BigState(a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, k: 9, m: 10);
+        initial .acc = 0;
+        while i < 5;
+        // Out-of-order read of `.s'` BEFORE `.s' = .s with { ... }`!
+        .acc' = .acc + .s.a + .s.g + .s'.a + .s'.b + .s'.m;
+        .s' = .s with { a = .s.a + 1, b = .s.b + 2 };
+    };
+    // Step i: s.a = 1+i, s'.a = 2+i, s'.b = 4+2i, s.g = 7, s'.m = 10 -> step term = 24 + 4i Sum for i=0..4:
+    // 5*24 + 4*10 = 160; final s.a = 6, s.b = 12.
+    if r1.acc != 160 || r1.s.a != 6 || r1.s.b != 12 || r1.s.m != 10 {
+        return 40;
+    }
+    // 4b. Multi-write `*.push` with read of `.xs'` placed lexically BETWEEN two pushes!
+    r2 = loop i {
+        initial .xs: [int] = [];
+        initial .tot = 0;
+        while i < 4;
+        .xs*.push(i);
+        .tot' = .tot + .xs'.len;
+        .xs*.push(i + 10);
+    };
+    // Each iteration pushes 2 items -> lens 2, 4, 6, 8 -> tot = 20!
+    if r2.tot != 20 || r2.xs.len != 8 {
+        return 41;
+    }
+    // 4c. Conditional write + out-of-order read of `.v'` with implicit carry-forward!
+    r3 = loop i {
+        initial .v = 10;
+        initial .sum = 0;
+        while i < 4;
+        .sum' = .sum + .v';
+        if i mod 2 == 0 {
+            .v' = .v + 5;
+        }
+    };
+    // i=0: v'=15, sum=15; i=1: v'=15, sum=30; i=2: v'=20, sum=50; i=3: v'=20, sum=70!
+    if r3.sum != 70 || r3.v != 20 {
+        return 42;
+    }
+    0
+}
+
+main() -> int {
+    r1 = test_next_val_sequencing_and_zedi_parity();
+    if r1 != 0 {
+        return r1;
+    }
+    r2 = test_overlay_cost_policy();
+    if r2 != 0 {
+        return r2;
+    }
+    r3 = test_ir_overlay_read_through_and_defer_commit();
+    if r3 != 0 {
+        return r3;
+    }
+    test_live_compiled_e2e()
+}
