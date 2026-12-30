@@ -6,7 +6,7 @@
 
   Mirrors:
     - `zed/backend/x64_full/x64_subc_post_ra_opt.zed` (unified single-pass post-RA
-      pipeline `x64_subc_post_ra_opt_cfg`, `pass_cmov_lea`, `try_lea`, `try_tco`,
+      pipeline `x64_subc_post_ra_opt_cfg`, `cm_l`, `try_lea`, `tco_k`,
       `enc_subc`, `run_pipe`, fail-closed `verify_machine_code` rollback & `@cryptosafe`
       byte-for-byte bypass)
     - `zed/backend/x64_full/x64_fast_peephole_fusion.zed` (5-class `O(N)` peephole

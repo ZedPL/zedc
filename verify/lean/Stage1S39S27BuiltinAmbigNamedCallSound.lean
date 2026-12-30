@@ -13,8 +13,8 @@
       (`check_builtin_fn_decl_static`, `check_special_call_static`)
     * `zed/selfhost/stage1_driver/static_check.zed:385` (module-wide declaration check)
     * `zed/selfhost/stage1_driver/lower_call.zed:431` (`finish_call_emit`)
-    * `zed/selfhost/stage1_driver/lower_call_defaults.zed:68-107`
-      (`score_ovl`, `def_resolve_fn_overload`)
+    * `zed/selfhost/stage1_driver/lower_call_defaults.zed` (`def_resolve_fn_overload`)
+    * `zed/selfhost/stage1_driver/lower_call_defaults_aux.zed` (`score_ovl`)
 
   - **CLAUDE_AUDIT S27**: Named-Argument Slot Permutation on Function Values
     (lambdas, closures, first-class function references, IIFEs, and opaque function values).

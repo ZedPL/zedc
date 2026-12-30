@@ -16,7 +16,7 @@
     - zed/selfhost/stage1_driver/ir_opt_field_steal.zed
       (`optimize_field_steal_fn`, `steal_inline_with_summary`)
     - zed/selfhost/stage1_driver/ir_opt_field_steal_helpers.zed
-      (`fs_can_steal`, `scan_range_steal`, `has_live_undup_earlier`)
+      (`fs_can_steal`, `scan_steal_dup_rng`, `has_live_undup_earlier`)
 
   Complete zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),
   kernel-checked formal proofs establishing:

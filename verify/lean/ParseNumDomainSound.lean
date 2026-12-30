@@ -364,7 +364,7 @@ theorem parse_pos_int_zero_val_badInt (bs : List Nat) (hz : decVal bs = 0) :
     Part 3: Exact Round-Trip Bijection `parse_uint (format_uint n) = some n`
     ============================================================================ -/
 
-/-- Tail-recursive base-10 formatter mirroring `zed/prelude/text.zed` `int_to_dec_step`. -/
+/-- Tail-recursive base-10 formatter mirroring `zed/bootstrap/ddc.zed` (`ddc_int_to_dec`). -/
 def formatUintStep (n : Nat) (acc : List Nat) : List Nat :=
   if h : n < 10 then
     (asciiZero + n) :: acc

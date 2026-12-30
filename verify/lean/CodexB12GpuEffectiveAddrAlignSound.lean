@@ -14,8 +14,10 @@
       (`check_mem_and_types`, `zir_gpu_analyze`)
     - `zed/backend/gpu_full/zir_to_ptx_lower.zed`
       (`ptx_mem_op`, `ptx_emit_param`, `ptx_emit_inst`)
+    - `zed/backend/gpu_full/zir_spv_emit_meta.zed`
+      (`spv_emit_zir_mem_w`, `spv_emit_scalar_mem_w` with `OpShiftRightLogical >> 3`)
     - `zed/backend/gpu_full/zir_to_spirv_lower.zed`
-      (`spv_prealloc`, `spv_emit_mem`, `spv_emit_inst` with `OpShiftRightLogical >> 3`)
+      (`spv_prealloc`, `spv_emit_inst`)
     - `zed/backend/gpu_full/tests/zir_to_gpu_b12_align_rtg_tests.zed`
 
   Standalone (zero imports beyond Lean 4 `Init`), zero-trust checked with:

@@ -16,7 +16,7 @@
     `wf_match_box_diamond`, `wf_is_safe_unique_diamond_ptr`)
   - `zed/selfhost/stage1_driver/ir_opt_with_fuse_steal.zed` (`inline_unique_takes`, `op_clobbers_slot`,
     `slot_clean_between`, `elide_zeroed_slot_drops`, `wf_inline_unique_takes_and_zero_drops`)
-  - `zed/selfhost/stage1_driver/ir_opt_field_steal_helpers.zed` (`is_other_take_field`, `scan_range_steal`)
+  - `zed/selfhost/stage1_driver/ir_opt_field_steal_helpers.zed` (`is_other_take_field`, `scan_steal_dup_rng`)
   - `zed/selfhost/stage1_driver/tests/perf_fip_inplace_arr_with_fuse_steal_rtg_tests.zed`
     (all positive workloads + 4 negative controls: `neg_alias_set`, `neg_closure_arr`,
      `neg_alias_with`, `@cryptosafe cs_guard_fn`)

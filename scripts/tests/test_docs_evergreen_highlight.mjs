@@ -73,7 +73,12 @@ async function collectMarkdownFiles(dir, relPrefix = '') {
 }
 
 function isReleaseNotesFile(relPath) {
-  return /^docs\/RELEASE_NOTES_.*\.md$/.test(relPath);
+  return /^docs\/RELEASE_NOTES_.*\.md$/.test(relPath)
+    || /^docs\/v\d+_features\/RELEASE_NOTES_.*\.md$/.test(relPath);
+}
+
+function isHistoricalAuditFile(relPath) {
+  return /^docs\/v\d+_audits\/.*\.md$/.test(relPath);
 }
 
 /**
@@ -304,6 +309,10 @@ let releaseNotesSkipped = 0;
 let totalPreCodeBlocks = 0;
 
 for (const { abs, rel } of allTargets) {
+  if (isHistoricalAuditFile(rel)) {
+    releaseNotesSkipped += 1;
+    continue;
+  }
   const content = await fs.readFile(abs, 'utf8');
 
   if (isReleaseNotesFile(rel)) {

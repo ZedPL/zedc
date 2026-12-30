@@ -6,8 +6,7 @@
     - `zed/prelude/rt_unified_pure/rt_unified_bigint_abi.zed` (`rtu_bi_from_mag_buf`,
       `rtu_bi_is_boxed`, `rtu_bi_sgn`, `rtu_bi_len`, `rtu_bi_limb`, `rtu_bi_fatal`)
     - `zed/prelude/rt_exports_s1_abi/s1_abi_bigint_slots.zed` (`bis_slot_get`,
-      `bis_slot_set`, `bis_slot_alloc`, `bis_bi_active`, `bis_bi_ptr`,
-      `bis_rc_dup_raw`, `bis_bi_dup_val`)
+      `bis_bi_active`, `bis_bi_ptr`, `bis_rc_dup_raw`, `bis_bi_dup_val`)
     - `zed/backend/abi/dense_word_lower.zed` (`dense_arch_layout`, `dense_bit_mask`,
       `dense_sign_extend`, `lower_dense_read_unsigned`, `dense_mem_new`)
     - `zed/selfhost/check/swapout/auto_swapout_plan.zed` (`swapout_elem_is_rc`,
