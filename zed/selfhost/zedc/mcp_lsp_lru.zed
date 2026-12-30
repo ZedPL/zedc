@@ -1,30 +1,45 @@
-//! Bounded LRU eviction, cache-capping, and single-parse snapshot helpers for `zedc.mcp_lsp_bridge`
-//! (`PortCaps = []`).
-//!
-//! Keeps open LSP document sets, per-document response caches, and canonical path caches strictly `O(1)`
-//! across arbitrary-length MCP batch scans.
+//! Bounded LRU eviction, cache-capping, real static-check diagnostics, and typed snapshot helpers for
+//! `zedc.mcp_lsp_bridge` and `zedc mcp` (`PortCaps = []`).
 
 PortCaps = [];
 
-import diag.model.{DiagDoc, diag_error};
+import diag.model.{DiagDoc, diag_error, diag_warning};
 import diag.render_json.{render_json_batch};
 import diag.text_util.{str_cmp_bytes};
 import driver.agent_dev.{DevDeclSummary, DevSnapshot, DevSymbol, render_dev_snapshot};
 import driver.agent_handles.{extract_decl_entries, module_interface_fingerprint};
 import driver.agent_json.{hash_source_hex};
-import intern.interner.{interner_new};
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
 import span.line_index.{line_index_from_bytes};
 import span.source.{source_map_new};
 import span.source_file.{SourceFile};
-import span.types.{file_id_new};
+import span.types.{file_id_new, span_synthetic};
+import stage1_driver.ws_static_check.{check_sources_static_for_eval};
+import syntax.ast.{AstArena, arena_decl, arena_expr};
+import syntax.ast.ids.{DeclId, ExprId};
 import syntax.diag_convert.{syntax_error_to_diag};
-import syntax.error.{syntax_error_span};
+import syntax.error.{SyntaxError, syntax_error_span};
+import syntax.format.{format_type};
 import syntax.format.text_util.{str_starts_with};
 import syntax.lexer.scanner.{bytes_text};
 import syntax.parser.{parse_module_with_mode};
+import zedc.core.json_writer.{
+    jw_begin_field_arr,
+    jw_begin_field_obj,
+    jw_begin_obj,
+    jw_end_arr,
+    jw_end_obj,
+    jw_field_int,
+    jw_field_str,
+    jw_finish,
+    jw_new,
+};
+import zedc.core.text.{str_join};
+
+local type S = Utf8String;
 
 /// Extracts the URI prefix before the `"\u{0000}"` separator in a `doc_resp_cache` composite key.
-resp_key_uri_prefix(ckey: Utf8String) -> Utf8String {
+resp_key_uri_prefix(ckey: S) -> S {
     bs = ckey.bytes();
     n = bs.len;
     pos = loop {
@@ -36,10 +51,7 @@ resp_key_uri_prefix(ckey: Utf8String) -> Utf8String {
 }
 
 /// Removes all entries in [cache] whose composite key starts with `uri ++ "\u{0000}"`.
-retain_str_pair_without_uri(cache: Map(Utf8String, (Utf8String, Utf8String)), uri: Utf8String) -> Map(
-    Utf8String,
-    (Utf8String, Utf8String),
-) {
+retain_str_pair_without_uri(cache: Map(S, (S, S)), uri: S) -> Map(S, (S, S)) {
     pref = uri ++ "\u{0000}";
     ks = cache.keys();
     loop i {
@@ -51,7 +63,7 @@ retain_str_pair_without_uri(cache: Map(Utf8String, (Utf8String, Utf8String)), ur
 }
 
 /// Removes all entries in [m] whose composite key starts with `uri ++ "\u{0000}"`.
-retain_int_map_without_uri(m: Map(Utf8String, int), uri: Utf8String) -> Map(Utf8String, int) {
+retain_int_map_without_uri(m: Map(S, int), uri: S) -> Map(S, int) {
     pref = uri ++ "\u{0000}";
     ks = m.keys();
     loop i {
@@ -62,23 +74,12 @@ retain_int_map_without_uri(m: Map(Utf8String, int), uri: Utf8String) -> Map(Utf8
     }.out
 }
 
-/// Returns `true` iff candidate `(cand_tier, cand_seq, cand_key)` is older than
-/// `(best_tier, best_seq, best_key)`.
-local lru_is_older(
-    cand_tier: int,
-    cand_seq: int,
-    cand_key: Utf8String,
-    best_tier: int,
-    best_seq: int,
-    best_key: Utf8String,
-) -> bool {
-    if cand_tier != best_tier { cand_tier < best_tier } else if cand_seq != best_seq {
-        cand_seq < best_seq
-    } else { str_cmp_bytes(cand_key, best_key) < 0 }
+local lru_is_older(ct: int, cs: int, ck: S, bt: int, bs: int, bk: S) -> bool {
+    if ct != bt { ct < bt } else if cs != bs { cs < bs } else { str_cmp_bytes(ck, bk) < 0 }
 }
 
 /// Finds the least-recently-used key in [keys] according to [access], preferring non-[protect] keys.
-find_lru_victim(keys: [Utf8String], access: Map(Utf8String, int), protect: Utf8String) -> Utf8String | #none {
+find_lru_victim(keys: [S], access: Map(S, int), protect: S) -> S | #none {
     st = loop i {
         initial .found = false;
         initial .best_k = "";
@@ -98,12 +99,8 @@ find_lru_victim(keys: [Utf8String], access: Map(Utf8String, int), protect: Utf8S
 
 /// Finds the least-recently-used key in `doc_resp_cache` [keys] using [resp_access] with [doc_access]
 /// fallback.
-find_lru_resp_victim(
-    keys: [Utf8String],
-    resp_access: Map(Utf8String, int),
-    doc_access: Map(Utf8String, int),
-    protect_uri: Utf8String,
-) -> Utf8String | #none {
+find_lru_resp_victim(keys: [S], resp_access: Map(S, int), doc_access: Map(S, int), protect_uri: S) -> S
+    | #none {
     st = loop i {
         initial .found = false;
         initial .best_k = "";
@@ -126,12 +123,10 @@ find_lru_resp_victim(
 }
 
 /// Evicts least-recently-used entries from [cache] and [access] until `cache.len <= max_entries`.
-cap_path_cache(
-    cache: Map(Utf8String, (Utf8String, Utf8String)),
-    access: Map(Utf8String, int),
-    max_entries: int,
-    protect: Utf8String,
-) -> (Map(Utf8String, (Utf8String, Utf8String)), Map(Utf8String, int)) {
+cap_path_cache(cache: Map(S, (S, S)), access: Map(S, int), max_entries: int, protect: S) -> (
+    Map(S, (S, S)),
+    Map(S, int),
+) {
     st = loop {
         initial .c = cache;
         initial .a = access;
@@ -147,12 +142,12 @@ cap_path_cache(
 
 /// Evicts least-recently-used entries from [cache] and [resp_access] until `cache.len <= max_entries`.
 cap_resp_cache(
-    cache: Map(Utf8String, (Utf8String, Utf8String)),
-    resp_access: Map(Utf8String, int),
-    doc_access: Map(Utf8String, int),
+    cache: Map(S, (S, S)),
+    resp_access: Map(S, int),
+    doc_access: Map(S, int),
     max_entries: int,
-    protect_uri: Utf8String,
-) -> (Map(Utf8String, (Utf8String, Utf8String)), Map(Utf8String, int)) {
+    protect_uri: S,
+) -> (Map(S, (S, S)), Map(S, int)) {
     st = loop {
         initial .c = cache;
         initial .ra = resp_access;
@@ -166,21 +161,138 @@ cap_resp_cache(
     (st.c, st.ra)
 }
 
-/// Builds a parse-only [DevSnapshot] from a single `#dotAssign` parse (zero double parse).
-compute_dev_snapshot_single_parse(uri: Utf8String, text: Utf8String) -> #ok(DevSnapshot) | #err(Utf8String) {
+local unwrap_decl(a: AstArena, raw: DeclId) -> DeclId = loop {
+    initial .cur = raw;
+    initial .done = false;
+    while !done;
+    (cur', done') = match arena_decl(a, cur) { #annotated(an) -> (an.decl, false), _ -> (cur, true) };
+}.cur;
+
+/// Infers a coarse type string directly from an AST expression [eid].
+local infer_expr_ty(a: AstArena, it: StringInterner, eid: ExprId) -> S | #none = match arena_expr(a, eid) {
+    #int(_) -> "int",
+    #float(_) -> "f64",
+    #rat(_) -> "rat",
+    #bool(_) -> "bool",
+    (#string(_) | #stringInterp(_)) -> "Utf8String",
+    #atom(sym) -> "#" ++ interner_resolve_or_empty(it, sym),
+    #is(_) -> "bool",
+    #unary(u) -> match u.op { #not -> "bool", #neg -> infer_expr_ty(a, it, u.operand) },
+    #binary(b) -> match b.op {
+        (#add | #sub | #mul | #div | #intDiv | #mod | #pow) -> "int",
+        (#eq | #ne | #lt | #le | #gt | #ge | #and | #or | #in | #notIn) -> "bool",
+        #concat -> "Utf8String",
+        #reduce -> #none,
+    },
+    #block(blk) -> match blk.tail { #none -> #none, te -> infer_expr_ty(a, it, te) },
+    #if(ei) -> infer_expr_ty(a, it, ei.then_branch),
+    _ -> #none,
+};
+
+/// Formats or infers the type signature string for top-level declaration [raw_id].
+local infer_decl_ty(a: AstArena, it: StringInterner, raw_id: DeclId) -> S | #none = match arena_decl(
+    a,
+    unwrap_decl(a, raw_id),
+) {
+    #function(f) -> {
+        pts = for p in f.params { match p.ty { #none -> "_", tid -> format_type(a, it, tid) } };
+        rt = match f.ret_ty {
+            #none -> infer_expr_ty(a, it, f.body) else #none -> @sentinel "_",
+            tid -> format_type(a, it, tid),
+        };
+        "(" ++ str_join(pts, ", ") ++ ") -> " ++ rt
+    },
+    #method(m) -> {
+        pts = for p in m.params { match p.ty { #none -> "_", tid -> format_type(a, it, tid) } };
+        rt = match m.ret_ty {
+            #none -> infer_expr_ty(a, it, m.body) else #none -> @sentinel "_",
+            tid -> format_type(a, it, tid),
+        };
+        "(" ++ str_join(pts, ", ") ++ ") -> " ++ rt
+    },
+    #signature(sg) -> format_type(a, it, sg.ty),
+    #bind(b) -> match b.ty { #none -> infer_expr_ty(a, it, b.value), tid -> format_type(a, it, tid) },
+    #struct(st) -> "struct " ++ interner_resolve_or_empty(it, st.name),
+    #typeAlias(td) -> format_type(a, it, td.ty),
+    _ -> #none,
+};
+
+/// Extracts a leading `E_...` / `W_...` diagnostic code prefix before `:` from [msg], else `"E_CHECK"`.
+local extract_diag_code(msg: S) -> S {
+    bs = msg.bytes();
+    colon = loop {
+        initial .i = 0;
+        initial .hit = -1;
+        while i < bs.len && i < 40 && hit < 0;
+        if bs[i] == 58 {
+            hit' = i;
+        } else {
+            i' = i + 1;
+        };
+    }.hit;
+    if colon > 2 && (str_starts_with(msg, "E_") || str_starts_with(msg, "W_")) {
+        bytes_text(bs, 0, colon)
+    } else { "E_CHECK" }
+}
+
+/// Collects real parse + `ws_static_check` diagnostics and exact `(error_count, warning_count)`.
+local collect_static_diags(file: S, text: S, errs: [SyntaxError]) -> ([DiagDoc], int, int) {
+    syn = loop i {
+        initial .acc: [DiagDoc] = [];
+        initial .ec = 0;
+        initial .wc = 0;
+        while i < errs.len;
+        err = errs[i];
+        sd = syntax_error_to_diag(err);
+        sp = loop j {
+            initial .hit = false;
+            initial .s = syntax_error_span(err);
+            while j < sd.labels.len && !hit;
+            lbl = sd.labels[j];
+            if lbl.primary {
+                s' = lbl.span;
+                hit' = true;
+            };
+        }.s;
+        if sd.severity == #warning {
+            acc*.push(diag_warning(sd.code, sp, sd.headline));
+            wc' = wc + 1;
+        } else {
+            acc*.push(diag_error(sd.code, sp, sd.headline));
+            ec' = ec + 1;
+        };
+    };
+    if errs.len > 0 { (syn.acc, syn.ec, syn.wc) } else {
+        entry = if file.byte_len > 0 then file else "<mcp>";
+        match check_sources_static_for_eval(Map().set(entry, text), entry) {
+            #ok -> (syn.acc, syn.ec, syn.wc),
+            #err(msg) -> {
+                code = extract_diag_code(msg);
+                if str_starts_with(code, "W_") {
+                    (syn.acc.push(diag_warning(code, span_synthetic(), msg)), syn.ec, syn.wc + 1)
+                } else { (syn.acc.push(diag_error(code, span_synthetic(), msg)), syn.ec + 1, syn.wc) }
+            },
+        }
+    }
+}
+
+/// Builds a typed [DevSnapshot] from a single `#dotAssign` parse with real inferred types.
+compute_dev_snapshot_single_parse(uri: S, text: S) -> #ok(DevSnapshot) | #err(S) {
     fid = file_id_new(0);
     (it, parsed) = parse_module_with_mode(fid, text, interner_new(), #dotAssign);
     if parsed.errors.len > 0 { #err("parse error in `" ++ uri ++ "`") } else {
         rb = text.bytes();
         sf = SourceFile(id: fid, name: uri, text:, raw_bytes: rb, lines: line_index_from_bytes(rb));
         decls = extract_decl_entries(parsed.arena, parsed.top_decls, it, sf, text.byte_len);
-        outline = for d in decls { DevDeclSummary(decl: d, inferred_type: #none) };
+        outline = for d in decls {
+            DevDeclSummary(decl: d, inferred_type: infer_decl_ty(parsed.arena, it, d.decl_id))
+        };
         symbols = for d in decls {
             DevSymbol(
                 name: d.name,
                 kind: d.kind,
                 exported: !d.is_local,
-                inferred_type: #none,
+                inferred_type: infer_decl_ty(parsed.arena, it, d.decl_id),
                 line: d.line_start,
                 col: 1,
             )
@@ -204,26 +316,23 @@ compute_dev_snapshot_single_parse(uri: Utf8String, text: Utf8String) -> #ok(DevS
     }
 }
 
-/// Returns `true` iff [kind] denotes a named declaration surfaced in `DevSnapshot.symbols`.
-local is_named_dev_sym_kind(kind: Utf8String) -> bool = kind == "function"
+local is_named_dev_sym_kind(kind: S) -> bool = kind == "function"
     || kind == "method"
     || kind == "struct"
     || kind == "type"
     || kind == "bind";
 
-/// Builds and renders a full `zedc.dev.v1` JSON snapshot for MCP `dev` including real parse diagnostics,
-/// declaration outline, exports, interface fingerprint, and named symbols.
-render_mcp_dev_snapshot_json(file: Utf8String, text: Utf8String) -> Utf8String {
+/// Builds and renders a `zedc.dev.v1` JSON snapshot with real `ws_static_check` diagnostics and inferred
+/// declaration/symbol types.
+render_mcp_dev_snapshot_json(file: S, text: S) -> S {
     fid = file_id_new(0);
     (it, parsed) = parse_module_with_mode(fid, text, interner_new(), #dotAssign);
     rb = text.bytes();
     sf = SourceFile(id: fid, name: file, text:, raw_bytes: rb, lines: line_index_from_bytes(rb));
     decls = extract_decl_entries(parsed.arena, parsed.top_decls, it, sf, text.byte_len);
-    outline = loop i {
-        initial .acc: [DevDeclSummary] = [];
-        while i < decls.len;
-        acc*.push(DevDeclSummary(decl: decls[i], inferred_type: #none));
-    }.acc;
+    outline = for d in decls {
+        DevDeclSummary(decl: d, inferred_type: infer_decl_ty(parsed.arena, it, d.decl_id))
+    };
     symbols = loop i {
         initial .acc: [DevSymbol] = [];
         while i < decls.len;
@@ -234,31 +343,15 @@ render_mcp_dev_snapshot_json(file: Utf8String, text: Utf8String) -> Utf8String {
                     name: d.name,
                     kind: d.kind,
                     exported: !d.is_local,
-                    inferred_type: #none,
+                    inferred_type: infer_decl_ty(parsed.arena, it, d.decl_id),
                     line: d.line_start,
                     col: 1,
                 ),
             );
         };
     }.acc;
-    diags_json = if parsed.errors.len == 0 { "[]" } else {
-        diags = loop i {
-            initial .acc: [DiagDoc] = [];
-            while i < parsed.errors.len;
-            err = parsed.errors[i];
-            sd = syntax_error_to_diag(err);
-            sp = loop j {
-                initial .hit = false;
-                initial .s = syntax_error_span(err);
-                while j < sd.labels.len && !hit;
-                lbl = sd.labels[j];
-                if lbl.primary {
-                    s' = lbl.span;
-                    hit' = true;
-                };
-            }.s;
-            acc*.push(diag_error(sd.code, sp, sd.headline));
-        }.acc;
+    (diags, err_cnt, warn_cnt) = collect_static_diags(file, text, parsed.errors);
+    diags_json = if diags.len == 0 { "[]" } else {
         sm = match source_map_new().add_file_raw(file, text) {
             (#fileTooLarge(_, _) | #tooManyFiles) -> source_map_new(),
             (m, _fid) -> m,
@@ -272,12 +365,50 @@ render_mcp_dev_snapshot_json(file: Utf8String, text: Utf8String) -> Utf8String {
         prelude_hash: "",
         prelude_used: false,
         max_check_executions: 1,
-        error_count: parsed.errors.len,
-        warning_count: 0,
+        error_count: err_cnt,
+        warning_count: warn_cnt,
         diagnostics_plain: "",
         diagnostics_json: diags_json,
         outline:,
         symbols:,
     );
     render_dev_snapshot(snap, true)
+}
+
+/// Runs real parse + `ws_static_check` diagnostics for MCP `lsp_diagnostics` and returns clean JSON (no
+/// double-wrapped JSON-RPC envelope).
+render_mcp_lsp_diagnostics_json(file: S, text: S) -> S {
+    fid = file_id_new(0);
+    (_, parsed) = parse_module_with_mode(fid, text, interner_new(), #dotAssign);
+    (diags, _, _) = collect_static_diags(file, text, parsed.errors);
+    rb = text.bytes();
+    sf = SourceFile(id: fid, name: file, text:, raw_bytes: rb, lines: line_index_from_bytes(rb));
+    w0 = jw_begin_field_arr(
+        jw_field_str(jw_field_str(jw_begin_obj(jw_new()), "kind", "full"), "file", file),
+        "items",
+    );
+    w1 = loop i {
+        initial .w = w0;
+        while i < diags.len;
+        d = diags[i];
+        sp = if d.labels.len > 0 then d.labels[0].span else span_synthetic();
+        (ls, le) = (sf.line_col(sp.start), sf.line_col(sp.end));
+        sl = max(ls.line - 1, 0);
+        sc = max(ls.col - 1, 0);
+        el = max(le.line - 1, sl);
+        ec = max(le.col - 1, 0);
+        sev = match d.severity { #error -> 1, #warning -> 2, _ -> 3 };
+        r0 = jw_begin_field_obj(jw_begin_obj(w), "range");
+        s0 = jw_end_obj(
+            jw_field_int(jw_field_int(jw_begin_field_obj(r0, "start"), "line", sl), "character", sc),
+        );
+        r1 = jw_end_obj(
+            jw_end_obj(
+                jw_field_int(jw_field_int(jw_begin_field_obj(s0, "end"), "line", el), "character", ec),
+            ),
+        );
+        d1 = jw_field_str(jw_field_int(r1, "severity", sev), "code", d.code.raw);
+        w' = jw_end_obj(jw_field_str(jw_field_str(d1, "source", "zedc"), "message", d.headline));
+    }.w;
+    jw_finish(jw_end_obj(jw_end_arr(w1)))
 }

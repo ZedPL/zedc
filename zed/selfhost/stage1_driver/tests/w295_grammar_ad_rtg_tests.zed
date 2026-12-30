@@ -1,0 +1,476 @@
+//! Standalone native RTG test suite for `w295_wire_grammar_and_ad_gaps` (`PortCaps = []`, `< 4,000`
+//! functions, zero leaks under `ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1`):
+//! 1. Text `struct ... grammar` (`Vec3` and `Reading`) preserves real `S1Type` (`#f64`, `#int`, `#bool`,
+//!    `#str`) and `with` facets (`endian`, `bits`, `taint`, `units`), fails closed on malformed facets, and
+//!    emits `ir_validate`-clean parse/serialize Low-ZIR.
+//! 2. First-class curried `derivative(f)` / `grad(f)` lambdas rewrite 1-arg calls, synthesize validated
+//!    `PendingClosure` + `s1_box_pair` IR, emit exact symbolic derivative SSA IR inside the closure body
+//!    (`df(0.0) == 2.0`, `df(3.0) == 20.0`), capture outer locals, and fail closed on non-lambda callees.
+//! 3. Symbolic AD differentiates piecewise `if`/`else` (`relu(x) = if x > 0.0 { x * x } else { 0.0 }`:
+//!    `derivative(relu)(4.0) == 8.0`, `derivative(relu)(-4.0) == 0.0`) and local-binding blocks (`2.0` at
+//!    `0.0`, `20.0` at `3.0`), emits `ir_validate`-clean Low-ZIR, and fails closed on `if` without `else`.
+
+PortCaps = [];
+
+import intern.interner.{StringInterner, SymId, interner_intern, interner_new};
+import ir.{IR_PARAM, TY_F64};
+import ir_validate.{ir_validate};
+import span.types.{Span, byte_pos_new, file_id_new, span_new};
+import stage1_driver.ir_build.{irb_emit, irb_emit_ret_checked, irb_finish, irb_new, irb_param};
+import stage1_driver.lower_ad_integral.{lower_sym_ad_call_done, try_rewrite_sym_ad_call};
+import stage1_driver.lower_ad_sym_diff.{sym_diff_node, sym_lift_callable_n};
+import stage1_driver.lower_ad_sym_eval.{sym_eval_f64_fast};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerSt, LowerVal, Machine, ext_pool_new};
+import stage1_driver.lower_grammar_codec_plan.{
+    TextPlan,
+    grammar_plan_field_info,
+    grammar_plan_field_types,
+    lookup_struct_grammar_plan,
+    text_plan_field_facets,
+};
+import stage1_driver.lower_grammar_codec_text.{emit_text_grammar_parse, emit_text_grammar_serialize};
+import stage1_driver.rodata.{rodata_pool_new};
+import stage1_driver.types.{ModuleEnv};
+import syntax.ast.{AstArena, arena_new};
+import syntax.ast.decl.{Stmt, StmtBind};
+import syntax.ast.decl_item.{Decl, DeclFunction, DeclStruct, DeclTypeAlias};
+import syntax.ast.expr.{Expr, ExprBinary, ExprBlock, ExprCall, ExprIf, ExprLambda};
+import syntax.ast.expr_ops.{BinOp, CallArg, Param};
+import syntax.ast.ids.{DeclId, ExprId, StmtId};
+
+local type Str = Utf8String;
+
+local sp0() -> Span = span_new(file_id_new(0), byte_pos_new(0), byte_pos_new(0));
+
+local struct AB { a: AstArena, it: StringInterner }
+
+local ab_new() -> AB = AB(a: arena_new(), it: interner_new());
+
+local ab_sym(b: AB, s: Str) -> (AB, SymId) {
+    (it1, id) = interner_intern(b.it, s);
+    (b with { it = it1 }, id)
+}
+
+local ab_expr(b: AB, e: Expr) -> (AB, ExprId) {
+    id = b.a.exprs.len;
+    (b with { a = b.a with { exprs = b.a.exprs.push(e) } }, id)
+}
+
+local ab_stmt(b: AB, st: Stmt) -> (AB, StmtId) {
+    id = b.a.stmts.len;
+    (b with { a = b.a with { stmts = b.a.stmts.push(st) } }, id)
+}
+
+local ab_name(b: AB, s: Str) -> (AB, ExprId) {
+    (b1, sym) = ab_sym(b, s);
+    ab_expr(b1, #name(sym))
+}
+
+local ab_f64(b: AB, s: Str) -> (AB, ExprId) {
+    (b1, sym) = ab_sym(b, s);
+    ab_expr(b1, #float(sym))
+}
+
+local ab_bin(b: AB, op: BinOp, l: ExprId, r: ExprId) -> (AB, ExprId) = ab_expr(
+    b,
+    #binary(ExprBinary(op:, lhs: l, rhs: r)),
+);
+
+local ab_param(b: AB, s: Str) -> (AB, Param) {
+    (b1, sym) = ab_sym(b, s);
+    (b1, Param(name: sym, ty: #none, default: #none, span: sp0()))
+}
+
+local ab_arg(eid: ExprId) -> CallArg = CallArg(label: #none, value: eid, span: sp0());
+
+local mk_ro(arena: AstArena, it: StringInterner, lam_syms: Map(ExprId, int)) -> LowerRo = LowerRo(
+    arena:,
+    it:,
+    mod_env: ModuleEnv(
+        fns: [],
+        fn_by_name: Map(),
+        fn_overloads: Map(),
+        foreigns: Map(),
+        methods: Map(),
+        structs: [],
+        struct_by_name: Map(),
+        struct_canon: Map(),
+        consts: Map(),
+        str_consts: Map(),
+        f64_consts: Map(),
+        const_fns: Map(),
+        aliases: Map(),
+        alias_canon: Map(),
+        alias_int_ranges: Map(),
+        unit_aliases: Set(),
+        atom_fields: Map(),
+        atom_tag_masks: Map(),
+        lambda_syms: lam_syms,
+        fnref_syms: Map(),
+    ),
+    wipe_vregs: [],
+    is_cryptosafe: false,
+    unit_idx: 0,
+    cur_fn_idx: 0,
+    ret_type: #f64,
+);
+
+local mk_machine(env: Map(Str, LowerVal), nparams: int) -> (Machine, [int]) {
+    st_p = loop i {
+        initial .b = irb_new(false);
+        initial .ps: [int] = [];
+        while i < nparams;
+        (b1, pv) = irb_emit(b, IR_PARAM, TY_F64, 0, 0, 0, i, 0);
+        (b', ps') = (b1, ps.push(pv));
+    };
+    lst = LowerSt(
+        b: st_p.b,
+        env:,
+        primed: Map(),
+        primed_written: Set(),
+        loop_vars: [],
+        loop_shapes: [],
+        loop_step_var: "",
+        in_loop: false,
+        break_jmps: [],
+        consts: Map(),
+        exts: ext_pool_new(),
+        rodata: rodata_pool_new(),
+        pending_closures: [],
+        terminated: false,
+    );
+    (Machine(st: lst, frames: [], vals: []), st_p.ps)
+}
+
+local check_machine_ir(m: Machine) -> bool = match m.vals[m.vals.len - 1] {
+    #outOfBounds -> false,
+    lv -> {
+        rv = match lv { #val(v, _) -> v, #boxed(v, _) -> v, _ -> 0 };
+        ir_validate(irb_finish(irb_emit_ret_checked(m.st.b, rv, []))) is [int]
+    },
+};
+
+local eval_deriv(a: AstArena, it: StringInterner, eid: ExprId, x: f64) -> f64
+    | #fail = match sym_lift_callable_n(a, it, eid, Set(), 8) {
+    #err(_) -> #fail,
+    (sa, rid, pnms, _) -> if pnms.len != 1 { #fail } else {
+        match sym_diff_node(sa, rid, pnms[0]) {
+            #err(_) -> #fail,
+            (sa2, did) -> match sym_eval_f64_fast(sa2, did, pnms[0], x) { #err(_) -> #fail, v -> v },
+        }
+    },
+};
+
+local build_grammar_ro() -> LowerRo {
+    g_vec3 = "\"(\" x: f64 \",\" y: f64 \",\" z: f64 \")\"";
+    g_read = "\"t=\" temp: f64 with units(\"celsius\") \" n=\" count: int with bits(16), endian(#big) "
+        ++ "\" ok=\" ok: bool with taint(\"untrusted\") \" tag=\" tag: WordW295";
+    s_defs: [(Str, Str)] = [
+        ("Vec3", g_vec3),
+        ("Reading", g_read),
+        ("BadFacet", "\"x=\" x: f64 with bogus(\"z\")"),
+        ("BadBits", "\"x=\" x: int with bits(0)"),
+        ("BadEndian", "\"x=\" x: int with endian(#middle)"),
+        ("BadUnclosed", "\"x=\" x: int with endian(#big"),
+    ];
+    (it0, s_u8s) = interner_intern(interner_new(), "Utf8String");
+    st_s = loop i {
+        initial .it = it0;
+        initial .decls: [Decl] = [];
+        initial .sg: Map(DeclId, SymId) = Map();
+        while i < s_defs.len;
+        (nm, body) = s_defs[i];
+        (it1, sn) = interner_intern(it, nm);
+        (it2, sb) = interner_intern(it1, body);
+        did: DeclId = decls.len;
+        d: Decl = #struct(DeclStruct(is_local: false, name: sn, type_params: [], fields: []));
+        (it', decls', sg') = (it2, decls.push(d), sg.set(did, sb));
+    };
+    (it1, sw) = interner_intern(st_s.it, "WordW295");
+    (it2, sb) = interner_intern(it1, "alpha+");
+    td: Decl = #typeAlias(DeclTypeAlias(is_local: false, name: sw, type_params: [], ty: 0));
+    arena = arena_new() with {
+        decls = st_s.decls.push(td),
+        types = [#name([s_u8s])],
+        struct_grammars = st_s.sg,
+        type_matching_grammars = Map().set(0, sb),
+    };
+    mk_ro(arena, it2, Map())
+}
+
+local check_vec3_ir(ro: LowerRo, tp: TextPlan) -> bool {
+    (b0, sv) = irb_param(irb_new(false), 0, 0);
+    p_ok = match emit_text_grammar_parse(
+        ro,
+        Emit(b: b0, exts: ext_pool_new()),
+        "Vec3",
+        tp,
+        [#val(sv, #str)],
+    ) {
+        #err(_) -> false,
+        (e1, lv) -> {
+            rv = match lv { #val(v, _) -> v, #boxed(v, _) -> v, _ -> 0 };
+            ir_validate(irb_finish(irb_emit_ret_checked(e1.b, rv, []))) is [int]
+        },
+    };
+    (b1, pv) = irb_param(irb_new(false), 0, 0);
+    s_ok = match emit_text_grammar_serialize(ro, Emit(b: b1, exts: ext_pool_new()), #boxed(pv, #any), tp) {
+        #err(_) -> false,
+        (e2, lv) -> {
+            rv = match lv { #val(v, _) -> v, #boxed(v, _) -> v, _ -> 0 };
+            ir_validate(irb_finish(irb_emit_ret_checked(e2.b, rv, []))) is [int]
+        },
+    };
+    p_ok && s_ok
+}
+
+local test_grammar_vec3_and_facets() -> int {
+    ro = build_grammar_ro();
+    r1 = match lookup_struct_grammar_plan(ro, "Vec3") {
+        #text(tp) -> {
+            (fnms, ftys) = grammar_plan_field_types(#text(tp));
+            y_ok = match grammar_plan_field_info(#text(tp), "y") {
+                #notFound -> false,
+                (idx, ty) -> idx == 1 && ty is #f64,
+            };
+            f_ok = tp.fields.len == 3
+                && tp.fields[0] == "x"
+                && tp.fields[1] == "y"
+                && tp.fields[2] == "z"
+                && fnms.len == 3
+                && y_ok;
+            t_ok = ftys.len == 3 && ftys[0] is #f64 && ftys[1] is #f64 && ftys[2] is #f64;
+            if !f_ok { 11 } else if !t_ok { 12 } else if !check_vec3_ir(ro, tp) { 13 } else { 0 }
+        },
+        _ -> 10,
+    };
+    if r1 != 0 { r1 } else {
+        r2 = match lookup_struct_grammar_plan(ro, "Reading") {
+            #text(tp) -> {
+                tys = tp.field_types;
+                t_ok = tys.len == 4 && tys[0] is #f64 && tys[1] is #int && tys[2] is #bool && tys[3] is #str;
+                u_ok = match text_plan_field_facets(tp, "temp") {
+                    #notFound -> false,
+                    fc -> fc.units == "celsius" && fc.bits == 0 && fc.endian == "",
+                };
+                c_ok = match text_plan_field_facets(tp, "count") {
+                    #notFound -> false,
+                    fc -> fc.bits == 16 && fc.endian == "big",
+                };
+                k_ok = match text_plan_field_facets(tp, "ok") {
+                    #notFound -> false,
+                    fc -> fc.taint == "untrusted",
+                };
+                m_ok = text_plan_field_facets(tp, "missing") is #notFound;
+                if !t_ok { 14 } else if !u_ok || !c_ok || !k_ok || !m_ok { 15 } else { 0 }
+            },
+            _ -> 16,
+        };
+        if r2 != 0 { r2 } else if !(lookup_struct_grammar_plan(ro, "BadFacet") is #none) {
+            17
+        } else if !(lookup_struct_grammar_plan(ro, "BadBits") is #none) {
+            18
+        } else if !(lookup_struct_grammar_plan(ro, "BadEndian") is #none) {
+            19
+        } else if !(lookup_struct_grammar_plan(ro, "BadUnclosed") is #none) { 20 } else { 0 }
+    }
+}
+
+/// Builds AST for `derivative(x -> 3.0 * x * x + 2.0 * x + 1.0)` and checks curried closure + exact eval.
+local test_curried_deriv() -> int {
+    (b1, ex) = ab_name(ab_new(), "x");
+    (b2, c3) = ab_f64(b1, "3.0");
+    (b3, c2) = ab_f64(b2, "2.0");
+    (b4, c1) = ab_f64(b3, "1.0");
+    (b5, m1) = ab_bin(b4, #mul, c3, ex);
+    (b6, m2) = ab_bin(b5, #mul, m1, ex);
+    (b7, m3) = ab_bin(b6, #mul, c2, ex);
+    (b8, s1) = ab_bin(b7, #add, m2, m3);
+    (b9, body) = ab_bin(b8, #add, s1, c1);
+    (b10, px) = ab_param(b9, "x");
+    (b11, leid) = ab_expr(b10, #lambda(ExprLambda(params: [px], body:)));
+    (b12, callee) = ab_name(b11, "derivative");
+    args = [ab_arg(leid)];
+    (b13, ceid) = ab_expr(b12, #call(ExprCall(callee:, args:)));
+    ro = mk_ro(b13.a, b13.it, Map().set(leid, 7));
+    r_clo = match try_rewrite_sym_ad_call(ro, Map(), callee, args) {
+        #notAd -> 31,
+        (cn, rargs) -> {
+            (m0, _) = mk_machine(Map(), 0);
+            match lower_sym_ad_call_done(ro, m0, cn, rargs, [#void]) {
+                #err(_) -> 32,
+                m1 -> {
+                    pc_ok = match m1.st.pending_closures[0] {
+                        #outOfBounds -> false,
+                        pc -> m1.st.pending_closures.len == 1
+                            && pc.sym_idx == 7
+                            && pc.body == ceid
+                            && pc.param_names.len == 1
+                            && (pc.param_names[0] else #outOfBounds -> @sentinel "") == "x",
+                    };
+                    clo_ok = check_machine_ir(m1);
+                    (mc0, ps) = mk_machine(Map(), 1);
+                    x_v = ps[0] else #outOfBounds -> @sentinel 0;
+                    mc1 = mc0 with { st = mc0.st with { env = Map().set("x", #val(x_v, #f64)) } };
+                    ro_in = ro with { is_closure = true, cur_fn_idx = 7 };
+                    body_ok = match lower_sym_ad_call_done(ro_in, mc1, cn, rargs, [#void]) {
+                        #err(_) -> false,
+                        m2 -> check_machine_ir(m2),
+                    };
+                    if !pc_ok { 33 } else if !clo_ok { 34 } else if !body_ok { 35 } else { 0 }
+                },
+            }
+        },
+    };
+    if r_clo != 0 { r_clo } else {
+        v0 = eval_deriv(b13.a, b13.it, leid, 0.0);
+        v3 = eval_deriv(b13.a, b13.it, leid, 3.0);
+        match (v0, v3) {
+            (#fail, _) -> 36,
+            (_, #fail) -> 36,
+            (a, b) -> if a == 2.0 && b == 20.0 then 0 else 37,
+        }
+    }
+}
+
+/// Checks curried `grad((x, y) -> a * x * x + y)` with captured outer local `a` + non-lambda negative
+/// control.
+local test_curried_grad_and_neg() -> int {
+    (b1, ea) = ab_name(ab_new(), "a");
+    (b2, ex) = ab_name(b1, "x");
+    (b3, ey) = ab_name(b2, "y");
+    (b4, ax) = ab_bin(b3, #mul, ea, ex);
+    (b5, ax2) = ab_bin(b4, #mul, ax, ex);
+    (b6, body) = ab_bin(b5, #add, ax2, ey);
+    (b7, px) = ab_param(b6, "x");
+    (b8, py) = ab_param(b7, "y");
+    (b9, leid) = ab_expr(b8, #lambda(ExprLambda(params: [px, py], body:)));
+    (b10, callee) = ab_name(b9, "grad");
+    args = [ab_arg(leid)];
+    (b11, _) = ab_expr(b10, #call(ExprCall(callee:, args:)));
+    ro = mk_ro(b11.a, b11.it, Map().set(leid, 9));
+    (m0, ps) = mk_machine(Map(), 1);
+    a_v = ps[0] else #outOfBounds -> @sentinel 0;
+    m_env = m0 with { st = m0.st with { env = Map().set("a", #val(a_v, #f64)) } };
+    r_mv = match lower_sym_ad_call_done(ro, m_env, "grad", args, [#void]) {
+        #err(_) -> 38,
+        m1 -> match m1.st.pending_closures[0] {
+            #outOfBounds -> 39,
+            pc -> if m1.st.pending_closures.len == 1
+                && pc.cap_names.len == 1
+                && (pc.cap_names[0] else #outOfBounds -> @sentinel "") == "a"
+                && check_machine_ir(m1) { 0 } else { 39 },
+        },
+    };
+    if r_mv != 0 { r_mv } else {
+        (nb1, nx) = ab_name(ab_new(), "x");
+        (nb2, nsq) = ab_bin(nb1, #mul, nx, nx);
+        (nb3, npx) = ab_param(nb2, "x");
+        (nb4, s_sq) = ab_sym(nb3, "sq");
+        df: Decl = #function(
+            DeclFunction(is_local: false, name: s_sq, params: [npx], ret_ty: #none, body: nsq, tests: []),
+        );
+        nb5 = nb4 with { a = nb4.a with { decls = nb4.a.decls.push(df) } };
+        (nb6, e_sq) = ab_name(nb5, "sq");
+        (nb7, c_der) = ab_name(nb6, "derivative");
+        nargs = [ab_arg(e_sq)];
+        (nb8, _) = ab_expr(nb7, #call(ExprCall(callee: c_der, args: nargs)));
+        ro_n = mk_ro(nb8.a, nb8.it, Map());
+        (mn0, _) = mk_machine(Map(), 0);
+        match lower_sym_ad_call_done(ro_n, mn0, "derivative", nargs, [#void]) {
+            #err(e) -> if e.msg.contains("E_AD_UNSUPPORTED") then 0 else 40,
+            _ -> 41,
+        }
+    }
+}
+
+/// Checks piecewise `relu(x) = if x > 0.0 { x * x } else { 0.0 }`, local-binding block, and no-else error.
+local test_piecewise_and_locals_ad() -> int {
+    (b1, ex) = ab_name(ab_new(), "x");
+    (b2, c0) = ab_f64(b1, "0.0");
+    (b3, cond) = ab_bin(b2, #gt, ex, c0);
+    (b4, xx) = ab_bin(b3, #mul, ex, ex);
+    (b5, eif) = ab_expr(b4, #if(ExprIf(cond:, then_branch: xx, else_branch: c0)));
+    (b6, px) = ab_param(b5, "x");
+    (b7, s_relu) = ab_sym(b6, "relu");
+    d_relu: Decl = #function(
+        DeclFunction(is_local: false, name: s_relu, params: [px], ret_ty: #none, body: eif, tests: []),
+    );
+    b8 = b7 with { a = b7.a with { decls = b7.a.decls.push(d_relu) } };
+    (b9, erelu) = ab_name(b8, "relu");
+    vp = eval_deriv(b9.a, b9.it, erelu, 4.0);
+    vn = eval_deriv(b9.a, b9.it, erelu, -4.0);
+    ok_r = match (vp, vn) { (#fail, _) -> false, (_, #fail) -> false, (a, b) -> a == 8.0 && b == 0.0 };
+    if !ok_r { 51 } else {
+        ro_r = mk_ro(b9.a, b9.it, Map());
+        (mr0, ps) = mk_machine(Map(), 1);
+        xv = ps[0] else #outOfBounds -> @sentinel 0;
+        r_ir = match lower_sym_ad_call_done(
+            ro_r,
+            mr0,
+            "derivative",
+            [ab_arg(erelu)],
+            [#void, #val(xv, #f64)],
+        ) {
+            #err(_) -> 52,
+            m1 -> if check_machine_ir(m1) then 0 else 53,
+        };
+        if r_ir != 0 { r_ir } else {
+            (lb1, lx) = ab_name(ab_new(), "x");
+            (lb2, lc3) = ab_f64(lb1, "3.0");
+            (lb3, lc2) = ab_f64(lb2, "2.0");
+            (lb4, lc1) = ab_f64(lb3, "1.0");
+            (lb5, lxx) = ab_bin(lb4, #mul, lx, lx);
+            (lb6, s_t) = ab_sym(lb5, "t");
+            (lb7, st_t) = ab_stmt(
+                lb6,
+                #bind(StmtBind(is_local: false, targets: [#name(s_t)], ty: #none, value: lxx)),
+            );
+            (lb8, et) = ab_name(lb7, "t");
+            (lb9, t3) = ab_bin(lb8, #mul, lc3, et);
+            (lb10, x2) = ab_bin(lb9, #mul, lc2, lx);
+            (lb11, uval) = ab_bin(lb10, #add, t3, x2);
+            (lb12, s_u) = ab_sym(lb11, "u");
+            (lb13, st_u) = ab_stmt(
+                lb12,
+                #bind(StmtBind(is_local: false, targets: [#name(s_u)], ty: #none, value: uval)),
+            );
+            (lb14, eu) = ab_name(lb13, "u");
+            (lb15, tail) = ab_bin(lb14, #add, eu, lc1);
+            (lb16, blk) = ab_expr(lb15, #block(ExprBlock(stmts: [st_t, st_u], tail:)));
+            (lb17, lpx) = ab_param(lb16, "x");
+            (lb18, llam) = ab_expr(lb17, #lambda(ExprLambda(params: [lpx], body: blk)));
+            l0 = eval_deriv(lb18.a, lb18.it, llam, 0.0);
+            l3 = eval_deriv(lb18.a, lb18.it, llam, 3.0);
+            ok_l = match (l0, l3) {
+                (#fail, _) -> false,
+                (_, #fail) -> false,
+                (a, b) -> a == 2.0 && b == 20.0,
+            };
+            if !ok_l { 54 } else {
+                (nb1, nx) = ab_name(ab_new(), "x");
+                (nb2, n0) = ab_f64(nb1, "0.0");
+                (nb3, nc) = ab_bin(nb2, #gt, nx, n0);
+                (nb4, nxx) = ab_bin(nb3, #mul, nx, nx);
+                (nb5, nif) = ab_expr(nb4, #if(ExprIf(cond: nc, then_branch: nxx, else_branch: #none)));
+                (nb6, npx) = ab_param(nb5, "x");
+                (nb7, nlam) = ab_expr(nb6, #lambda(ExprLambda(params: [npx], body: nif)));
+                match sym_lift_callable_n(nb7.a, nb7.it, nlam, Set(), 8) {
+                    #err(e) -> if e.msg.contains("E_AD_UNSUPPORTED") then 0 else 55,
+                    _ -> 56,
+                }
+            }
+        }
+    }
+}
+
+main() -> int {
+    r1 = test_grammar_vec3_and_facets();
+    if r1 != 0 { r1 } else {
+        r2 = test_curried_deriv();
+        if r2 != 0 { r2 } else {
+            r3 = test_curried_grad_and_neg();
+            if r3 != 0 { r3 } else { test_piecewise_and_locals_ad() }
+        }
+    }
+}

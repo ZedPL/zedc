@@ -1,42 +1,21 @@
 //! Pure Kintex-7 FPGA compilation and ZABI v1 `libzed_be_kintex7` dispatch for `zedc-cross`
-//! (`PortCaps = []`). Parses Zed source, lowers hardware functions to ZIR, validates ZABI v1 metadata, and
-//! emits `.bit`/`.fasm`/`.sv`.
+//! (`PortCaps = []`). Routes through `build_workspace_env` + `run_workspace_static_checks` + type-checking,
+//! lowers hardware functions via `cross_emit_hw_helpers` into `kintex7_direct_pipeline`, and fails closed on
+//! unbacked silicon `--emit=bit` while supporting `--emit=sv`, `--emit=fasm`, and `--emit=emu-bit`.
 
 PortCaps = [];
 
-import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
-import span.types.{Span, file_id_new, span_synthetic};
-import syntax.ast.{AstArena, arena_decl, arena_expr, arena_stmt, arena_ty};
-import syntax.ast.decl_item.{DeclFunction};
-import syntax.ast.expr_ops.{BinOp};
-import syntax.ast.ids.{DeclId, ExprId};
-import syntax.error.{syntax_error_display};
-import syntax.lexer.{lex_recovering};
-import syntax.parser.{parse_module_with_mode};
-import zedc_full.target_emit_hw.{emit_kintex7_from_zir};
-import zedc_full.target_types.{format_target_dispatch_error, parse_fpga_emit_flag, parse_fpga_part_flag};
-import zir.builder.{
-    ModuleBuilder,
-    ParamSpec,
-    builder_begin_function,
-    builder_finish,
-    builder_new,
-    builder_set_entry,
-    builder_set_region_results,
-    param_spec_new,
-};
-import zir.builder_emit.{builder_emit_const, builder_emit_prim};
-import zir.facts.{EdgeFact, domain_summary_from_interval, edge_fact_typed, int_interval_closed};
-import zir.ir.{ZirModule};
-import zir.ir_ops.{ConstVal, PrimOp};
+import cross_emit_hw_helpers.{lower_ws_to_k7_spec};
+import fpga_kintex7.kintex7_direct_emit.{k7_silicon_bit_err_msg};
+import fpga_kintex7.kintex7_direct_pipeline as k7p;
+import stage1_driver.compiler_static_gate.{lower_workspace_user_fns, run_workspace_static_checks};
+import stage1_driver.lower_frames.{ext_pool_new};
+import stage1_driver.mod_graph.{build_workspace_env};
+import stage1_driver.rodata.{rodata_pool_new};
+import stage1_driver.types.{compile_err_message};
+import zedc_full.target_types.{format_target_dispatch_error, parse_fpga_part_flag};
 
 local HW_U8_MAX = 255;
-
-local ASCII_ZERO = 48;
-
-local ASCII_NINE = 57;
-
-local ASCII_UNDERSCORE = 95;
 
 local K7_BE_STEM = "libzed_be_kintex7";
 
@@ -76,7 +55,7 @@ k7_zabi_meta_builtin() -> K7ZabiDispatchMeta = K7ZabiDispatchMeta(
 /// Returns the default `zedc-cross build --target kintex7` output filename for `--emit` [emit_raw].
 k7_default_output_path(emit_raw: Utf8String) -> Utf8String = if emit_raw == "fasm" {
     "a.fasm"
-} else if emit_raw == "sv" { "a.sv" } else { "a.bit" };
+} else if emit_raw == "sv" { "a.sv" } else if emit_raw == "emu-bit" { "a.emu.bit" } else { "a.bit" };
 
 local has_prefix(s: Utf8String, pfx: Utf8String) -> bool = s.byte_len >= pfx.byte_len
     && (str_from_bytes(s.bytes().slice(0, pfx.byte_len)) else #badEncoding -> @sentinel "") == pfx;
@@ -114,338 +93,30 @@ local to_u8_bytes_checked(raw: [int]) -> #ok([int[0..=255]]) | #err(Utf8String) 
     if st.ok then #ok(st.out) else #err("Kintex-7 emit: output byte out of 0..=255 range")
 }
 
-local parse_dec_lit(s: Utf8String) -> #ok(int) | #err(Utf8String) {
-    st = loop i {
-        initial .acc = 0;
-        initial .digits = 0;
-        initial .ok = true;
-        while i < s.byte_len && ok;
-        b = s.byte_at(i) else #outOfBounds -> @sentinel 0;
-        if b >= ASCII_ZERO && b <= ASCII_NINE {
-            acc' = acc * 10 + (b - ASCII_ZERO);
-            digits' = digits + 1;
-        } else if b != ASCII_UNDERSCORE {
-            ok' = false;
-        };
-    };
-    if st.ok && st.digits > 0 then #ok(st.acc) else #err("Kintex-7 lower: invalid int literal `" ++ s ++ "`")
-}
+local parse_hw_emit_mode(emit_raw: Utf8String) -> #ok((k7p.K7EmitFormat, Utf8String))
+    | #err(Utf8String) = if emit_raw == "sv" { #ok((#emitSv, "sv")) } else if emit_raw == "fasm" {
+    #ok((#emitFasm, "fasm"))
+} else if emit_raw == "emu-bit" { #ok((#emitBit, "emu-bit")) } else if emit_raw == "bit" || emit_raw == "" {
+    #err(k7_silicon_bit_err_msg())
+} else { #err("unsupported Kintex-7 --emit `" ++ emit_raw ++ "` (expected sv|fasm|emu-bit)") };
 
-local eval_const_int_expr(arena: AstArena, it: StringInterner, eid: ExprId) -> #ok(int)
-    | #err(Utf8String) = match arena_expr(arena, eid) {
-    #none -> #err("Kintex-7 lower: missing range bound expression"),
-    #int(sym) -> parse_dec_lit(interner_resolve_or_empty(it, sym)),
-    #unary(u) -> if u.op is #neg {
-        match eval_const_int_expr(arena, it, u.operand) { #err(e) -> #err(e), #ok(v) -> #ok(0 - v) }
-    } else { #err("Kintex-7 lower: unsupported unary bound expression") },
-    _ -> #err("Kintex-7 lower: non-constant range bound expression"),
-};
-
-local param_type_edge_fact(arena: AstArena, it: StringInterner, ty_id: int) -> #ok(EdgeFact)
-    | #err(Utf8String) = if ty_id < 0 { #ok(edge_fact_typed(#int)) } else {
-    match arena_ty(arena, ty_id) {
-        #none -> #err("Kintex-7 lower: missing parameter type node"),
-        #name(path) -> {
-            nm = if path.len > 0 then interner_resolve_or_empty(it, path[0]) else "";
-            if nm == "bool" { #ok(edge_fact_typed(#bool)) } else if nm == "int" {
-                #ok(edge_fact_typed(#int))
-            } else { #err("Kintex-7 lower: unsupported parameter type `" ++ nm ++ "`") }
+local check_and_lower_hw_ws(
+    sources: Map(Utf8String, Utf8String),
+    entry_name: Utf8String,
+    design_name: Utf8String,
+) -> #ok(k7p.K7KernelSpec) | #err(Utf8String) = match build_workspace_env(sources, entry_name) {
+    #err(e) -> #err(compile_err_message(#err(e))),
+    ws -> match run_workspace_static_checks(ws) {
+        #err(e) -> #err(compile_err_message(#err(e))),
+        #ok -> match lower_workspace_user_fns(ws, ws.fns.len, ext_pool_new(), rodata_pool_new()) {
+            #err(e) -> #err(compile_err_message(#err(e))),
+            _ -> lower_ws_to_k7_spec(ws, design_name),
         },
-        #range(tr) -> {
-            lo_id = tr.low else #none -> @sentinel -1;
-            hi_id = tr.high else #none -> @sentinel -1;
-            if lo_id < 0 || hi_id < 0 { #ok(edge_fact_typed(#int)) } else {
-                match eval_const_int_expr(arena, it, lo_id) {
-                    #err(e) -> #err(e),
-                    #ok(lo) -> match eval_const_int_expr(arena, it, hi_id) {
-                        #err(e) -> #err(e),
-                        #ok(hi_raw) -> {
-                            hi = if tr.kind is #below then hi_raw - 1 else hi_raw;
-                            if lo > hi { #err("Kintex-7 lower: inverted parameter range") } else {
-                                #ok(
-                                    edge_fact_typed(#int) with {
-                                        domain = domain_summary_from_interval(int_interval_closed(lo, hi)),
-                                    },
-                                )
-                            }
-                        },
-                    },
-                }
-            }
-        },
-        _ -> #err("Kintex-7 lower: unsupported parameter type annotation"),
-    }
-};
-
-local map_bin_op(op: BinOp) -> #ok(PrimOp) | #err(Utf8String) = match op {
-    #add -> #ok(#add),
-    #sub -> #ok(#sub),
-    #mul -> #ok(#mul),
-    #eq -> #ok(#eq),
-    #ne -> #ok(#ne),
-    #lt -> #ok(#lt),
-    #le -> #ok(#le),
-    #gt -> #ok(#gt),
-    #ge -> #ok(#ge),
-    _ -> #err("Kintex-7 lower: unsupported binary operator"),
-};
-
-local emit_const_val(b0: ModuleBuilder, reg: int, cv: ConstVal, ef: EdgeFact, sp: Span) -> #ok(
-    (ModuleBuilder, int),
-)
-    | #err(Utf8String) = match builder_emit_const(b0, reg, cv, ef, sp) {
-    #err(_) -> #err("Kintex-7 lower: failed emitting constant"),
-    res -> {
-        (b1, _, v) = res;
-        #ok((b1, v))
     },
 };
 
-local emit_prim_pair(
-    arena: AstArena,
-    it: StringInterner,
-    b0: ModuleBuilder,
-    reg: int,
-    env: Map(int, int),
-    pop: PrimOp,
-    lhs_e: ExprId,
-    rhs_e: ExprId,
-    sp: Span,
-) -> #ok((ModuleBuilder, int)) | #err(Utf8String) = match lower_k7_expr(arena, it, b0, reg, env, lhs_e, sp) {
-    #err(e) -> #err(e),
-    #ok(p1) -> {
-        (b1, lv) = p1;
-        match lower_k7_expr(arena, it, b1, reg, env, rhs_e, sp) {
-            #err(e) -> #err(e),
-            #ok(p2) -> {
-                (b2, rv) = p2;
-                match builder_emit_prim(b2, reg, pop, [lv, rv], edge_fact_typed(#int), sp) {
-                    #err(_) -> #err("Kintex-7 lower: failed emitting binary primitive"),
-                    res -> {
-                        (b3, _, outv) = res;
-                        #ok((b3, outv))
-                    },
-                }
-            },
-        }
-    },
-};
-
-local lower_k7_expr(
-    arena: AstArena,
-    it: StringInterner,
-    b0: ModuleBuilder,
-    reg: int,
-    env: Map(int, int),
-    eid: ExprId,
-    sp: Span,
-) -> #ok((ModuleBuilder, int)) | #err(Utf8String) = match arena_expr(arena, eid) {
-    #none -> #err("Kintex-7 lower: missing expression node"),
-    #int(_) -> match eval_const_int_expr(arena, it, eid) {
-        #err(e) -> #err(e),
-        #ok(k) -> emit_const_val(b0, reg, #int(k), edge_fact_typed(#int), sp),
-    },
-    #unary(_) -> match eval_const_int_expr(arena, it, eid) {
-        #err(e) -> #err(e),
-        #ok(k) -> emit_const_val(b0, reg, #int(k), edge_fact_typed(#int), sp),
-    },
-    #bool(bv) -> emit_const_val(b0, reg, #bool(bv), edge_fact_typed(#bool), sp),
-    #name(sym) -> match env.get(sym.raw) {
-        #notFound -> #err("Kintex-7 lower: unbound id `" ++ interner_resolve_or_empty(it, sym) ++ "`"),
-        vid -> #ok((b0, vid)),
-    },
-    #binary(bin) -> match map_bin_op(bin.op) {
-        #err(e) -> #err(e),
-        #ok(pop) -> emit_prim_pair(arena, it, b0, reg, env, pop, bin.lhs, bin.rhs, sp),
-    },
-    #call(c) -> match arena_expr(arena, c.callee) {
-        #name(fn_sym) -> {
-            fn_nm = interner_resolve_or_empty(it, fn_sym);
-            if c.args.len != 2 || fn_nm != "shl" && fn_nm != "shr" {
-                #err("Kintex-7 lower: unsupported call `" ++ fn_nm ++ "`")
-            } else {
-                a0 = c.args[0].value else #none -> @sentinel -1;
-                a1 = c.args[1].value else #none -> @sentinel -1;
-                pop: PrimOp = if fn_nm == "shl" { #shl } else { #shr };
-                if a0 < 0 || a1 < 0 { #err("Kintex-7 lower: shift arg missing") } else {
-                    emit_prim_pair(arena, it, b0, reg, env, pop, a0, a1, sp)
-                }
-            }
-        },
-        #none -> #err("Kintex-7 lower: missing callee expression"),
-        _ -> #err("Kintex-7 lower: unsupported callee expression"),
-    },
-    #block(blk) -> lower_k7_block(
-        arena,
-        it,
-        b0,
-        reg,
-        env,
-        blk.stmts,
-        blk.tail else #none -> @sentinel -1,
-        sp,
-    ),
-    _ -> #err("Kintex-7 lower: unsupported expression kind"),
-};
-
-local lower_k7_block(
-    arena: AstArena,
-    it: StringInterner,
-    b0: ModuleBuilder,
-    reg: int,
-    env0: Map(int, int),
-    stmts: [int],
-    tail_id: int,
-    sp: Span,
-) -> #ok((ModuleBuilder, int)) | #err(Utf8String) {
-    st = loop i {
-        initial .b = b0;
-        initial .env = env0;
-        initial .err = "";
-        while i < stmts.len && err == "";
-        match arena_stmt(arena, stmts[i]) {
-            #none -> {
-                err' = "Kintex-7 lower: missing statement node";
-            },
-            #bind(sb) -> if sb.targets.len != 1 {
-                err' = "Kintex-7 lower: multi-target binding unsupported";
-            } else {
-                match sb.targets[0] {
-                    #name(sym) -> match lower_k7_expr(arena, it, b, reg, env, sb.value, sp) {
-                        #err(e) -> {
-                            err' = e;
-                        },
-                        #ok(pair) -> {
-                            (b1, vid) = pair;
-                            b' = b1;
-                            env' = env.set(sym.raw, vid);
-                        },
-                    },
-                    _ -> {
-                        err' = "Kintex-7 lower: non-name binding target unsupported";
-                    },
-                };
-            },
-            _ -> {
-                err' = "Kintex-7 lower: unsupported statement inside hardware block";
-            },
-        };
-    };
-    if st.err != "" { #err(st.err) } else if tail_id < 0 {
-        #err("Kintex-7 lower: hardware block missing trailing result expression")
-    } else { lower_k7_expr(arena, it, st.b, reg, st.env, tail_id, sp) }
-}
-
-local select_ast_hw_fn(arena: AstArena, it: StringInterner, decls: [DeclId]) -> DeclFunction
-    | #none = loop i {
-    initial .hit: DeclFunction | #none = #none;
-    initial .has_main = false;
-    while i < decls.len && !has_main;
-    match arena_decl(arena, decls[i]) {
-        #function(df) -> {
-            if interner_resolve_or_empty(it, df.name) == "main" {
-                hit' = df;
-                has_main' = true;
-            } else if hit is #none {
-                hit' = df;
-            };
-        },
-        #none -> {},
-        _ -> {},
-    };
-}.hit;
-
-local lower_parsed_fn_to_zir(arena: AstArena, it: StringInterner, df: DeclFunction) -> #ok(ZirModule)
-    | #err(Utf8String) {
-    ps_st = loop i {
-        initial .ps: [ParamSpec] = [];
-        initial .err = "";
-        while i < df.params.len && err == "";
-        ty_id = df.params[i].ty else #none -> @sentinel -1;
-        match param_type_edge_fact(arena, it, ty_id) {
-            #err(e) -> {
-                err' = e;
-            },
-            #ok(ef) -> {
-                ps' = ps.push(param_spec_new(ef));
-            },
-        };
-    };
-    if ps_st.err != "" { #err(ps_st.err) } else {
-        sp = span_synthetic();
-        match builder_begin_function(builder_new(), df.name, ps_st.ps, !df.is_local, sp) {
-            #err(_) -> #err("Kintex-7 lower: failed starting ZIR function"),
-            beg -> {
-                (b1, fid, reg, pvals) = beg;
-                env = loop i {
-                    initial .m: Map(int, int) = Map();
-                    while i < df.params.len && i < pvals.len;
-                    m' = m.set(df.params[i].name.raw, pvals[i]);
-                }.m;
-                match lower_k7_expr(arena, it, b1, reg, env, df.body, sp) {
-                    #err(e) -> #err(e),
-                    #ok(pair) -> {
-                        (b2, ret_v) = pair;
-                        match builder_set_region_results(b2, reg, [ret_v]) {
-                            #err(_) -> #err("Kintex-7 lower: failed setting ZIR function result"),
-                            b3 -> #ok(builder_finish(builder_set_entry(b3, fid))),
-                        }
-                    },
-                }
-            },
-        }
-    }
-}
-
-local parse_and_lower_source_to_zir(src: Utf8String) -> #ok(ZirModule) | #err(Utf8String) {
-    fid = file_id_new(0);
-    (it1, lx) = lex_recovering(fid, src, interner_new());
-    if lx.errors.len > 0 { #err("lex error: " ++ syntax_error_display(lx.errors[0])) } else {
-        (it2, ps) = parse_module_with_mode(fid, src, it1, #dotAssign);
-        if ps.errors.len > 0 { #err("parse error: " ++ syntax_error_display(ps.errors[0])) } else {
-            match select_ast_hw_fn(ps.arena, it2, ps.top_decls) {
-                #none -> #err("Kintex-7 emit: no function declaration found in source"),
-                df -> lower_parsed_fn_to_zir(ps.arena, it2, df),
-            }
-        }
-    }
-}
-
-local build_k7_result(
-    zir: ZirModule,
-    eff_name: Utf8String,
-    part_slug: Utf8String,
-    emit_slug: Utf8String,
-    zm: (bool, Utf8String),
-) -> #ok(CrossHwEmitResult) | #err(Utf8String) = match emit_kintex7_from_zir(
-    zir,
-    0,
-    eff_name,
-    part_slug,
-    emit_slug,
-) {
-    #err(msg) -> #err(msg),
-    #ok(er) -> {
-        (raw_bs, txt, placed) = er;
-        (zabi_live, zabi_man) = zm;
-        match to_u8_bytes_checked(raw_bs) {
-            #err(msg) -> #err(msg),
-            #ok(u8_bs) -> #ok(
-                CrossHwEmitResult(
-                    bytes: u8_bs,
-                    text: txt,
-                    part: part_slug,
-                    emit_kind: emit_slug,
-                    placed_cells: placed,
-                    zabi_live_plugin: zabi_live,
-                    zabi_manifest: zabi_man,
-                ),
-            ),
-        }
-    },
-};
-
-/// Compiles Zed workspace [sources] to verified Kintex-7 bytes with ZABI v1 metadata [meta].
+/// Compiles Zed workspace [sources] to verified Kintex-7 outputs (`--emit=sv|fasm|emu-bit`) with ZABI v1
+/// metadata [meta], failing closed on unbacked real-silicon `--emit=bit`.
 dispatch_kintex7_with_zabi_meta(
     sources: Map(Utf8String, Utf8String),
     entry_name: Utf8String,
@@ -456,26 +127,47 @@ dispatch_kintex7_with_zabi_meta(
     #err(msg) -> #err(msg),
     #ok(zm) -> match parse_fpga_part_flag(part_raw) {
         #err(te) -> #err(format_target_dispatch_error(te)),
-        #ok(part_slug) -> match parse_fpga_emit_flag(emit_raw) {
-            #err(te) -> #err(format_target_dispatch_error(te)),
-            #ok(kind) -> match sources.get(entry_name) {
-                #notFound -> #err("Kintex-7 emit: entry module `" ++ entry_name ++ "` not found"),
-                src -> match parse_and_lower_source_to_zir(src) {
+        #ok(part_slug) -> match parse_hw_emit_mode(emit_raw) {
+            #err(em) -> #err(em),
+            #ok((efmt, eslug)) -> {
+                dname = if entry_name != "" then entry_name else "k7_design";
+                match check_and_lower_hw_ws(sources, entry_name, dname) {
                     #err(msg) -> #err(msg),
-                    #ok(zir) -> build_k7_result(
-                        zir,
-                        if entry_name != "" then entry_name else "k7_design",
-                        part_slug,
-                        if kind is #fpgaFasm { "fasm" } else if kind is #fpgaSv { "sv" } else { "bit" },
-                        zm,
-                    ),
-                },
+                    #ok(spec) -> match k7p.k7_parse_part(part_slug) {
+                        (pe is k7p.K7PipelineErr) -> #err(k7p.k7_format_pipeline_err(pe)),
+                        (part is k7p.K7Part) -> {
+                            opts = k7p.K7PipelineOptions(part:, emit_format: efmt, design_name: dname);
+                            match k7p.k7_compile_direct_pipeline(spec, opts) {
+                                (pe is k7p.K7PipelineErr) -> #err(k7p.k7_format_pipeline_err(pe)),
+                                (res is k7p.K7PipelineResult) -> {
+                                    (raw_bs, txt) = k7p.k7_select_emitted_payload(res);
+                                    (zabi_live, zabi_man) = zm;
+                                    match to_u8_bytes_checked(raw_bs) {
+                                        #err(msg) -> #err(msg),
+                                        #ok(u8_bs) -> #ok(
+                                            CrossHwEmitResult(
+                                                bytes: u8_bs,
+                                                text: txt,
+                                                part: part_slug,
+                                                emit_kind: eslug,
+                                                placed_cells: res.placed_cells.len,
+                                                zabi_live_plugin: zabi_live,
+                                                zabi_manifest: zabi_man,
+                                            ),
+                                        ),
+                                    }
+                                },
+                            }
+                        },
+                    },
+                }
             },
         },
     },
 };
 
-/// Compiles single-file Zed source [src] (design [mod_name]) to verified Kintex-7 `.bit`/`.fasm`/`.sv` bytes.
+/// Compiles single-file Zed source [src] (design [mod_name]) to verified Kintex-7 `--emit=sv|fasm|emu-bit`
+/// bytes, failing closed on unbacked real-silicon `--emit=bit`.
 compile_kintex7_source_bytes(
     src: Utf8String,
     mod_name: Utf8String,

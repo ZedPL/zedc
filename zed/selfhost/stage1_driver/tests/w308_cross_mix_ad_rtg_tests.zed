@@ -1,0 +1,356 @@
+//! W308 Red-Then-Green strict-RC tests (`PortCaps = []`, `0` leaks) for:
+//! 1. Cross-module partial evaluation `mix(mod.fn, static_arg)` & imported `mix(fn, static_arg)` across
+//!    `WorkspaceEnv` (both local closures and top-level specialized bindings + fail-closed negative
+//!    controls).
+//! 2. Multi-variable runtime AutoDiff `s1_ad_grad_n`, `s1_ad_jvp_n`, `s1_ad_vjp_n` on an 8-variable function
+//!    `sum(i * x_i^2)` proving the `k <= 5` truncation cap is removed and all 8 partials match to `< 1e-8`.
+//! 3. Adaptive composite Gauss-Legendre quadrature `s1_ad_integral_f64` on oscillatory `sin(10.0 * x)` over
+//!    `[0, pi]`, `[0, 1]`, `[0, pi/10]` and polynomial `x^3` accurate to `< 1e-10`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import ir.{IR, IrFunc};
+import ir_validate.{ir_validate};
+import lower_bigint.{IR_INT_RC_GUARD, IR_RC_DROP_INLINE, IR_RC_DUP_INLINE};
+import stage1_driver.closure_plan.{plan_workspace_closures};
+import stage1_driver.lower_expr.{lower_closure_to_ir_full_ws, lower_fn_to_ir_with_closures_ws};
+import stage1_driver.lower_frames.{PendingClosure, UnitView, ext_pool_new};
+import stage1_driver.mod_graph.{build_workspace_env};
+import stage1_driver.rodata.{rodata_pool_new};
+import stage1_driver.types.{FnSig};
+
+local type Fn1 = int -> int;
+
+local type Fn8 = (int, int, int, int, int, int, int, int) -> int;
+
+@foreign("c", "__rt_load_u64")
+local rt_ld64: (addr: int) -> int;
+
+@foreign("c", "__rt_store_u64")
+local rt_st64: (addr: int, val: int) -> int;
+
+@foreign("c", "s1_f64_to_bits")
+local rt_f2b: (x: f64) -> int;
+
+@foreign("c", "s1_f64_from_bits")
+local rt_b2f: (b: int) -> f64;
+
+@foreign("c", "s1_box_alloc")
+local rt_box_alloc: (nw: int, mask: int) -> int;
+
+@foreign("c", "s1_rc_drop")
+local rt_rc_drop: (p: int) -> int;
+
+@foreign("c", "s1_tail_i64_to_clo")
+local rt_c1_raw: (f: Fn1) -> int;
+
+@foreign("c", "s1_tail_i64_to_clo")
+local rt_c8_raw: (f: Fn8) -> int;
+
+@foreign("c", "s1_tail_clo_call_n")
+local rt_clo_call_n: (fp: int, k: int, buf: int) -> int;
+
+@foreign("c", "s1_ad_grad_n")
+local rt_ad_grad_n: (fp: int, xs_box: int, k: int) -> int;
+
+@foreign("c", "s1_ad_jvp_n")
+local rt_ad_jvp_n: (fp: int, xs_box: int, vs_box: int, k: int) -> int;
+
+@foreign("c", "s1_ad_vjp_n")
+local rt_ad_vjp_n: (fp: int, xs_box: int, dy_bits: int, k: int) -> int;
+
+@foreign("c", "s1_ad_integral_f64")
+local rt_ad_integral_f64: (fp: int, b_bits: int, c0_bits: int) -> f64;
+
+local PI = 3.141592653589793;
+
+local QNAN_BITS = 9221120237041090560;
+
+local abs_f(x: f64) -> f64 = if x < 0.0 { 0.0 - x } else { x };
+
+local mk_f64_box(xs: [f64]) -> int {
+    p = rt_box_alloc(xs.len, 0);
+    _w = loop i {
+        initial .c = 0;
+        while i < xs.len;
+        _s = rt_st64(p + shl(i, 3), rt_f2b(xs[i]));
+        c' = c + 1;
+    }.c;
+    p
+}
+
+/// Evaluates straight-line integer `IrFunc` [sym_idx] in [irs], resolving direct `IR_CALL` across units.
+local eval_ws_ir_call(irs: Map(int, IrFunc), sym_idx: int, args: [int], depth: int) -> int | #err = if depth
+    > 8 { #err } else {
+    match irs.get(sym_idx) {
+        #notFound -> #err,
+        f -> if f.num_blocks != 1 { #err } else {
+            st = loop i {
+                initial .vals: [int] = [];
+                initial .ret_v = 0;
+                initial .has_ret = false;
+                initial .ok = true;
+                while i < f.ops.len && ok && !has_ret;
+                op = gi(f.ops, i, -1);
+                a0 = gi(f.a0, i, 0);
+                a1 = gi(f.a1, i, 0);
+                a2 = gi(f.a2, i, 0);
+                imm = gi(f.imm, i, 0);
+                if op == IR[#param] {
+                    pv = if imm >= 0 && imm < args.len then args[imm] else 0;
+                    vals' = vals.push(pv);
+                } else if op == IR[#const_i64] {
+                    vals' = vals.push(imm);
+                } else if op == IR[#add] {
+                    vals' = vals.push(gi(vals, a0, 0) + gi(vals, a1, 0));
+                } else if op == IR[#sub] {
+                    vals' = vals.push(gi(vals, a0, 0) - gi(vals, a1, 0));
+                } else if op == IR[#mul] {
+                    vals' = vals.push(gi(vals, a0, 0) * gi(vals, a1, 0));
+                } else if op == IR[#shl] {
+                    vals' = vals.push(shl(gi(vals, a0, 0), gi(vals, a1, 0)));
+                } else if op == IR[#sar] || op == IR[#shr] {
+                    vals' = vals.push(shr(gi(vals, a0, 0), gi(vals, a1, 0)));
+                } else if op == IR[#and] {
+                    vals' = vals.push(bitAnd(gi(vals, a0, 0), gi(vals, a1, 0)));
+                } else if op == IR[#or] {
+                    vals' = vals.push(bitOr(gi(vals, a0, 0), gi(vals, a1, 0)));
+                } else if op == IR[#ret] {
+                    (ret_v', has_ret', vals') = (gi(vals, a0, 0), true, vals.push(0));
+                } else if op == IR[#call] || op == IR[#tail_call] {
+                    rc_mask = bitOr(IR_INT_RC_GUARD, bitOr(IR_RC_DROP_INLINE, IR_RC_DUP_INLINE));
+                    if bitAnd(imm, rc_mask) != 0 {
+                        vals' = vals.push(0);
+                    } else {
+                        cargs = loop j {
+                            initial .ca: [int] = [];
+                            while j < a2;
+                            vid = gi(f.call_args, a1 + j, -1);
+                            ca' = ca.push(gi(vals, vid, 0));
+                        }.ca;
+                        match eval_ws_ir_call(irs, a0, cargs, depth + 1) {
+                            #err -> {
+                                vals' = vals.push(0);
+                                ok' = false;
+                            },
+                            rv -> if op == IR[#tail_call] {
+                                (ret_v', has_ret', vals') = (rv, true, vals.push(rv));
+                            } else {
+                                vals' = vals.push(rv);
+                            },
+                        }
+                    }
+                } else {
+                    vals' = vals.push(0);
+                };
+            };
+            if st.ok && st.has_ret then st.ret_v else #err
+        },
+    }
+};
+
+/// Lowers a multi-module workspace [files] with entry [entry] and validates all generated IR.
+local lower_ws_irs(files: Map(Utf8String, Utf8String), entry: Utf8String) -> ([FnSig], Map(int, IrFunc))
+    | #err = match build_workspace_env(files, entry) {
+    #err(_) -> #err,
+    ws0 -> {
+        orig_cnt = ws0.fns.len;
+        plan = plan_workspace_closures(ws0);
+        ws = plan.ws;
+        uvs = loop ui {
+            initial .vs: [UnitView] = [];
+            while ui < ws.units.len;
+            u = ws.units[ui];
+            vs' = vs.push(UnitView(arena: u.arena, it: u.it, scope: u.scope));
+        }.vs;
+        st = loop i {
+            initial .ir_m: Map(int, IrFunc) = Map();
+            initial .q: [PendingClosure] = [];
+            initial .exts = ext_pool_new();
+            initial .rd = rodata_pool_new();
+            initial .ok = true;
+            while i < orig_cnt && i < ws.fns.len && ok;
+            sig = ws.fns[i];
+            if sig.unit_idx < 0 || sig.unit_idx >= ws.units.len {
+                ok' = false;
+            } else {
+                u = ws.units[sig.unit_idx];
+                match lower_fn_to_ir_with_closures_ws(
+                    u.arena,
+                    u.it,
+                    u.scope,
+                    sig,
+                    Map(),
+                    Map(),
+                    uvs,
+                    exts,
+                    rd,
+                ) {
+                    #err(_) -> {
+                        ok' = false;
+                    },
+                    out -> if !(ir_validate(out.irf) is [int]) {
+                        ok' = false;
+                    } else {
+                        (ir_m', exts', rd', q') = (
+                            ir_m.set(sig.sym_idx, out.irf),
+                            out.exts,
+                            out.rd,
+                            q ++ out.closures,
+                        );
+                    },
+                };
+            };
+        };
+        if !st.ok { #err } else {
+            dr = loop head {
+                initial .ir_m = st.ir_m;
+                initial .exts = st.exts;
+                initial .rd = st.rd;
+                initial .ok = true;
+                while head < st.q.len && ok;
+                pc = st.q[head];
+                if pc.unit_idx < 0 || pc.unit_idx >= ws.units.len {
+                    ok' = false;
+                } else {
+                    u = ws.units[pc.unit_idx];
+                    match lower_closure_to_ir_full_ws(u.arena, u.it, u.scope, pc, uvs, exts, rd) {
+                        #err(_) -> {
+                            ok' = false;
+                        },
+                        out -> if !(ir_validate(out.irf) is [int]) {
+                            ok' = false;
+                        } else {
+                            (ir_m', exts', rd') = (ir_m.set(pc.sym_idx, out.irf), out.exts, out.rd);
+                        },
+                    };
+                };
+            };
+            if dr.ok then (ws.fns, dr.ir_m) else #err
+        }
+    },
+};
+
+local find_sym_by_prefix(sigs: [FnSig], pfx: Utf8String) -> int = loop i {
+    initial .found = -1;
+    while i < sigs.len && found < 0;
+    if sigs[i].name.starts_with(pfx) {
+        found' = sigs[i].sym_idx;
+    };
+}.found;
+
+local test_cross_module_mix() -> int {
+    math_src = "PortCaps = [];\nscale_add(k: i16, x: i16) -> i32 = k * x + 1;\n";
+    hdr = "PortCaps = [];\nimport math_util;\n";
+    main_local = hdr ++ "main() -> int { f = mix(math_util.scale_add, 7); f(6) }\n";
+    main_top = hdr ++ "spec = mix(math_util.scale_add, 7);\nmain() -> int = spec(6);\n";
+    main_sel = "PortCaps = [];\nimport math_util.{scale_add};\n"
+        ++ "main() -> int { f = mix(scale_add, 7); f(6) }\n";
+    bad_unk = hdr ++ "spec = mix(math_util.missing_fn, 7);\nmain() -> int = spec(6);\n";
+    bad_ar = hdr ++ "spec = mix(math_util.scale_add, 7, 6, 99);\nmain() -> int = 0;\n";
+    ok_local = match lower_ws_irs(Map().set("math_util", math_src).set("__main", main_local), "__main") {
+        #err -> false,
+        (sigs, irs) -> {
+            csym = find_sym_by_prefix(sigs, "__s1_mix_");
+            csym >= 0 && match eval_ws_ir_call(irs, csym, [0, 6], 0) { #err -> false, v -> v == 43 }
+        },
+    };
+    ok_top = match lower_ws_irs(Map().set("math_util", math_src).set("__main", main_top), "__main") {
+        #err -> false,
+        (sigs, irs) -> {
+            ssym = find_sym_by_prefix(sigs, "spec");
+            ssym >= 0 && match eval_ws_ir_call(irs, ssym, [6], 0) { #err -> false, v -> v == 43 }
+        },
+    };
+    ok_sel = match lower_ws_irs(Map().set("math_util", math_src).set("__main", main_sel), "__main") {
+        #err -> false,
+        (sigs, irs) -> {
+            csym = find_sym_by_prefix(sigs, "__s1_mix_");
+            csym >= 0 && match eval_ws_ir_call(irs, csym, [0, 6], 0) { #err -> false, v -> v == 43 }
+        },
+    };
+    ok_neg_unk = lower_ws_irs(Map().set("math_util", math_src).set("__main", bad_unk), "__main") is #err;
+    ok_neg_ar = lower_ws_irs(Map().set("math_util", math_src).set("__main", bad_ar), "__main") is #err;
+    if !ok_local { 10 } else if !ok_top { 11 } else if !ok_sel { 12 } else if !ok_neg_unk {
+        13
+    } else if !ok_neg_ar { 14 } else { 0 }
+}
+
+local test_ad_grad8_jvp_vjp() -> bool {
+    f8 = (b0: int, b1: int, b2: int, b3: int, b4: int, b5: int, b6: int, b7: int) -> {
+        (x0, x1, x2, x3) = (rt_b2f(b0), rt_b2f(b1), rt_b2f(b2), rt_b2f(b3));
+        (x4, x5, x6, x7) = (rt_b2f(b4), rt_b2f(b5), rt_b2f(b6), rt_b2f(b7));
+        s = 0.0 * x0 * x0
+            + 1.0 * x1 * x1
+            + 2.0 * x2 * x2
+            + 3.0 * x3 * x3
+            + 4.0 * x4 * x4
+            + 5.0 * x5 * x5
+            + 6.0 * x6 * x6
+            + 7.0 * x7 * x7;
+        rt_f2b(s)
+    };
+    xs = [1.5, -2.0, 0.75, 3.0, -1.25, 2.5, -0.5, 4.0];
+    vs = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+    f8_p = rt_c8_raw(f8);
+    xs_b = mk_f64_box(xs);
+    vs_b = mk_f64_box(vs);
+    gn = rt_ad_grad_n(f8_p, xs_b, 8);
+    jn = rt_ad_jvp_n(f8_p, xs_b, vs_b, 8);
+    vn = rt_ad_vjp_n(f8_p, xs_b, rt_f2b(2.5), 8);
+    cot = rt_ld64(vn + 8);
+    ok_g = loop i {
+        initial .ok = true;
+        while i < 8 && ok;
+        got = rt_b2f(rt_ld64(gn + shl(i, 3)));
+        exp = 2.0 * f64(i) * xs[i];
+        ok' = abs_f(got - exp) < 1.0e-8;
+    }.ok;
+    ok_cot = loop i {
+        initial .ok = true;
+        while i < 8 && ok;
+        got = rt_b2f(rt_ld64(cot + shl(i, 3)));
+        exp = 2.5 * 2.0 * f64(i) * xs[i];
+        ok' = abs_f(got - exp) < 1.0e-8;
+    }.ok;
+    exp_y = 1.0 * 4.0 + 2.0 * 0.5625 + 3.0 * 9.0 + 4.0 * 1.5625 + 5.0 * 6.25 + 6.0 * 0.25 + 7.0 * 16.0;
+    exp_dy = 0.0 - 4.0 + 3.0 + 18.0 - 10.0 + 25.0 - 6.0 + 56.0;
+    ok_jvp = abs_f(rt_b2f(rt_ld64(jn)) - exp_y) < 1.0e-8 && abs_f(rt_b2f(rt_ld64(jn + 8)) - exp_dy) < 1.0e-8;
+    ok_vjp_y = abs_f(rt_b2f(rt_ld64(vn)) - exp_y) < 1.0e-8;
+    ok_neg_cap = rt_clo_call_n(f8_p, 13, xs_b) == QNAN_BITS;
+    _d = rt_rc_drop(xs_b) + rt_rc_drop(vs_b) + rt_rc_drop(gn) + rt_rc_drop(jn) + rt_rc_drop(vn);
+    _k = rt_c8_raw(f8);
+    ok_g && ok_cot && ok_jvp && ok_vjp_y && ok_neg_cap
+}
+
+local test_ad_integral_osc() -> bool {
+    fsin10 = (xb: int) -> rt_f2b(sin(10.0 * rt_b2f(xb)));
+    fcube = (xb: int) -> {
+        x = rt_b2f(xb);
+        rt_f2b(x * x * x)
+    };
+    p_sin = rt_c1_raw(fsin10);
+    p_cub = rt_c1_raw(fcube);
+    i_pi = rt_ad_integral_f64(p_sin, rt_f2b(PI), rt_f2b(0.0));
+    i_1 = rt_ad_integral_f64(p_sin, rt_f2b(1.0), rt_f2b(0.0));
+    i_half = rt_ad_integral_f64(p_sin, rt_f2b(PI / 10.0), rt_f2b(0.0));
+    i_cub = rt_ad_integral_f64(p_cub, rt_f2b(2.0), rt_f2b(1.5));
+    i_zero = rt_ad_integral_f64(p_sin, rt_f2b(0.0), rt_f2b(3.25));
+    i_null = rt_ad_integral_f64(0, rt_f2b(2.0), rt_f2b(2.75));
+    exp_1 = (1.0 - cos(10.0)) / 10.0;
+    _k = rt_c1_raw(fsin10) + rt_c1_raw(fcube);
+    abs_f(i_pi) < 1.0e-10
+        && abs_f(i_1 - exp_1) < 1.0e-10
+        && abs_f(i_half - 0.2) < 1.0e-10
+        && abs_f(i_cub - 5.5) < 1.0e-10
+        && abs_f(i_zero - 3.25) < 1.0e-12
+        && abs_f(i_null - 2.75) < 1.0e-12
+}
+
+main() -> int {
+    r1 = test_cross_module_mix();
+    ok2 = test_ad_grad8_jvp_vjp();
+    ok3 = test_ad_integral_osc();
+    if r1 != 0 { r1 } else if !ok2 { 2 } else if !ok3 { 3 } else { 0 }
+}

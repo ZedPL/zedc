@@ -1,0 +1,446 @@
+//! Pure AST-to-`K7KernelSpec` hardware lowerer backing `bins.zedc_cross.cross_emit_hw` (`PortCaps = []`).
+//!
+//! Lowers verified `WorkspaceEnv` units with multi-module helper inlining, `if`/`else` hardware muxes,
+//! bitwise `bitAnd`/`bitOr`/`bitXor`/`bitNot`, shifts `shl`/`shr`/`lshr`, bounded `for` loop unrolling,
+//! comparisons, arithmetic, and exact `int[lo..=hi]` bit-width inference into `fpga_kintex7.K7KernelSpec`.
+
+PortCaps = [];
+
+import cross_emit_hw_ext.{
+    HwState,
+    hw_bit_width_u,
+    hw_emit_bin_node,
+    hw_emit_bitwise_op,
+    hw_eval_const_int,
+    hw_iv_join,
+    hw_iv_of,
+    hw_map_bin_op,
+    hw_param_interval,
+    hw_push_node,
+};
+import fpga_kintex7.kintex7_direct_pipeline as k7p;
+import fpga_kintex7.zir_bitwidth_infer.{ZirOpKind};
+import fpga_kintex7.zir_bitwidth_infer_helpers.{iv_const, iv_make};
+import intern.interner.{interner_resolve_or_empty};
+import stage1_driver.mod_graph.{ParsedUnit, WorkspaceEnv};
+import syntax.ast.{arena_decl, arena_expr, arena_stmt};
+import syntax.ast.decl_item.{DeclFunction};
+import syntax.ast.expr.{ExprCall, ExprFor, ExprIf};
+import syntax.ast.ids.{ExprId};
+
+local HW_MAX_INLINE_DEPTH = 16;
+
+local HW_MAX_UNROLL = 64;
+
+local find_unit_by_name(ws: WorkspaceEnv, nm: Utf8String) -> int = loop i {
+    initial .hit = -1;
+    while i < ws.units.len && hit < 0;
+    if ws.units[i].name == nm {
+        hit' = i;
+    };
+}.hit;
+
+local find_decl_fn(u: ParsedUnit, fn_name: Utf8String) -> DeclFunction | #none = loop i {
+    initial .hit: DeclFunction | #none = #none;
+    while i < u.top_decls.len && hit is #none;
+    match arena_decl(u.arena, u.top_decls[i]) {
+        #function(df) -> if interner_resolve_or_empty(u.it, df.name) == fn_name {
+            hit' = df;
+        },
+        _ -> {},
+    };
+}.hit;
+
+local lookup_unit_fn(ws: WorkspaceEnv, uid: int, fn_name: Utf8String) -> (int, DeclFunction) | #none = if uid
+    < 0
+    || uid >= ws.units.len { #none } else {
+    match find_decl_fn(ws.units[uid], fn_name) { #none -> #none, df -> (uid, df) }
+};
+
+local resolve_imported_fn(ws: WorkspaceEnv, cur_u: ParsedUnit, fn_name: Utf8String) -> (int, DeclFunction)
+    | #none = loop i {
+    initial .hit: (int, DeclFunction) | #none = #none;
+    while i < cur_u.imports.len && hit is #none;
+    imp = cur_u.imports[i];
+    has_nm = !imp.is_selective
+        || loop j {
+            initial .f = false;
+            while j < imp.names.len && !f;
+            f' = imp.names[j] == fn_name;
+        }.f;
+    if has_nm {
+        hit' = lookup_unit_fn(ws, find_unit_by_name(ws, imp.mod_name), fn_name);
+    };
+}.hit;
+
+local resolve_qualified_fn(ws: WorkspaceEnv, cur_u: ParsedUnit, mod_ref: Utf8String, fn_name: Utf8String) -> (
+    int,
+    DeclFunction,
+)
+    | #none = loop i {
+    initial .hit: (int, DeclFunction) | #none = #none;
+    while i < cur_u.imports.len && hit is #none;
+    imp = cur_u.imports[i];
+    if imp.alias == mod_ref || imp.mod_name == mod_ref {
+        hit' = lookup_unit_fn(ws, find_unit_by_name(ws, imp.mod_name), fn_name);
+    };
+}.hit;
+
+local inline_target(
+    ws: WorkspaceEnv,
+    st0: HwState,
+    target: (int, DeclFunction) | #none,
+    nm: Utf8String,
+    avs: [int],
+    depth: int,
+) -> #ok((HwState, int)) | #err(Utf8String) = if depth >= HW_MAX_INLINE_DEPTH {
+    #err("Kintex-7 lower: helper inline depth limit exceeded for `" ++ nm ++ "`")
+} else {
+    match target {
+        #none -> #err("Kintex-7 lower: unresolved call `" ++ nm ++ "`"),
+        (tuid, df) -> if df.params.len != avs.len {
+            #err("Kintex-7 lower: arity mismatch calling `" ++ nm ++ "`")
+        } else {
+            match ws.units[tuid] {
+                #outOfBounds -> #err("Kintex-7 lower: invalid helper unit index"),
+                tu -> {
+                    cenv = loop i {
+                        initial .m: Map(Utf8String, int) = Map();
+                        while i < df.params.len && i < avs.len;
+                        m' = m.set(interner_resolve_or_empty(tu.it, df.params[i].name), avs[i]);
+                    }.m;
+                    lower_expr(ws, tuid, st0, cenv, df.body, depth + 1)
+                },
+            }
+        },
+    }
+};
+
+local lower_call_in(
+    ws: WorkspaceEnv,
+    uid: int,
+    u: ParsedUnit,
+    st0: HwState,
+    env: Map(Utf8String, int),
+    c: ExprCall,
+    depth: int,
+) -> #ok((HwState, int)) | #err(Utf8String) {
+    arg_st = loop i {
+        initial .st = st0;
+        initial .vals: [int] = [];
+        initial .err = "";
+        while i < c.args.len && err == "";
+        ae = c.args[i].value else #none -> @sentinel -1;
+        if ae < 0 {
+            err' = "Kintex-7 lower: missing call argument";
+        } else {
+            match lower_expr(ws, uid, st, env, ae, depth) {
+                #err(e) -> {
+                    err' = e;
+                },
+                #ok((st1, vid)) -> {
+                    (st', vals') = (st1, vals.push(vid));
+                },
+            };
+        };
+    };
+    if arg_st.err != "" { #err(arg_st.err) } else {
+        (st1, avs) = (arg_st.st, arg_st.vals);
+        match arena_expr(u.arena, c.callee) {
+            #name(sym) -> {
+                nm = interner_resolve_or_empty(u.it, sym);
+                if (nm == "shl" || nm == "shr" || nm == "lshr") && avs.len == 2 {
+                    kop: ZirOpKind = if nm == "shl" { #zirShl } else if nm == "shr" { #zirShr } else {
+                        #zirLshr
+                    };
+                    #ok(hw_emit_bin_node(st1, kop, st1.cop, false, avs[0], avs[1]))
+                } else if (nm == "bitAnd" || nm == "bitOr" || nm == "bitXor") && avs.len == 2 {
+                    hw_emit_bitwise_op(st1, nm, avs[0], avs[1])
+                } else if nm == "bitNot" && avs.len == 1 {
+                    ia = hw_iv_of(st1, avs[0]);
+                    if ia.lo < 0 { #err("Kintex-7 lower: bitNot requires non-negative operand") } else {
+                        w = max(1, hw_bit_width_u(ia.hi));
+                        (s2, mask) = hw_push_node(st1, #zirConst, iv_const(shl(1, w) - 1), -1, -1, -1);
+                        #ok(hw_emit_bin_node(s2, #zirSub, #sub, false, mask, avs[0]))
+                    }
+                } else {
+                    target: (int, DeclFunction) | #none = match find_decl_fn(u, nm) {
+                        #none -> resolve_imported_fn(ws, u, nm),
+                        df -> (uid, df),
+                    };
+                    inline_target(ws, st1, target, nm, avs, depth)
+                }
+            },
+            #field(f) -> match arena_expr(u.arena, f.receiver) {
+                #name(msym) -> {
+                    mnm = interner_resolve_or_empty(u.it, msym);
+                    fnm = interner_resolve_or_empty(u.it, f.field);
+                    inline_target(
+                        ws,
+                        st1,
+                        resolve_qualified_fn(ws, u, mnm, fnm),
+                        mnm ++ "." ++ fnm,
+                        avs,
+                        depth,
+                    )
+                },
+                _ -> #err("Kintex-7 lower: unsupported qualified callee"),
+            },
+            _ -> #err("Kintex-7 lower: unsupported callee expression"),
+        }
+    }
+}
+
+local lower_if(
+    ws: WorkspaceEnv,
+    uid: int,
+    st0: HwState,
+    env: Map(Utf8String, int),
+    fi: ExprIf,
+    depth: int,
+) -> #ok((HwState, int)) | #err(Utf8String) = match fi.else_branch {
+    #none -> #err("Kintex-7 lower: hardware `if` requires `else` branch for mux"),
+    else_id -> match lower_expr(ws, uid, st0, env, fi.cond, depth) {
+        #err(e) -> #err(e),
+        #ok((st1, cv)) -> match lower_expr(ws, uid, st1, env, fi.then_branch, depth) {
+            #err(e) -> #err(e),
+            #ok((st2, tv)) -> match lower_expr(ws, uid, st2, env, else_id, depth) {
+                #err(e) -> #err(e),
+                #ok((st3, ev)) -> #ok(
+                    hw_push_node(st3, #zirMux, hw_iv_join(hw_iv_of(st3, tv), hw_iv_of(st3, ev)), cv, tv, ev),
+                ),
+            },
+        },
+    },
+};
+
+local lower_for_in(
+    ws: WorkspaceEnv,
+    uid: int,
+    u: ParsedUnit,
+    st0: HwState,
+    env: Map(Utf8String, int),
+    ef: ExprFor,
+    depth: int,
+) -> #ok((HwState, int)) | #err(Utf8String) = if ef.gens.len != 1 || ef.gens[0].binders.len != 1 {
+    #err("Kintex-7 lower: bounded `for` requires single generator binder")
+} else {
+    bname = match ef.gens[0].binders[0] { #name(sym) -> interner_resolve_or_empty(u.it, sym), _ -> "" };
+    match arena_expr(u.arena, ef.gens[0].iter) {
+        #range(rg) -> {
+            end_id = rg.end else #none -> @sentinel -1;
+            if end_id < 0 { #err("Kintex-7 lower: `for` range must be bounded") } else {
+                match hw_eval_const_int(u.arena, u.it, rg.start) {
+                    #err(e) -> #err(e),
+                    #ok(lo) -> match hw_eval_const_int(u.arena, u.it, end_id) {
+                        #err(e) -> #err(e),
+                        #ok(hi_raw) -> {
+                            hi = if rg.kind is #below then hi_raw - 1 else hi_raw;
+                            trips = hi - lo + 1;
+                            if trips <= 0 || trips > HW_MAX_UNROLL {
+                                #err("Kintex-7 lower: `for` trip count must be in 1..=64")
+                            } else {
+                                lp = loop step {
+                                    initial .st = st0;
+                                    initial .last = -1;
+                                    initial .err = "";
+                                    while step < trips && err == "";
+                                    (s1, iv_n) = hw_push_node(st, #zirConst, iv_const(lo + step), -1, -1, -1);
+                                    e2 = if bname != "" then env.set(bname, iv_n) else env;
+                                    match lower_expr(ws, uid, s1, e2, ef.body, depth) {
+                                        #err(e) -> {
+                                            err' = e;
+                                        },
+                                        #ok((s2, vid)) -> {
+                                            (st', last') = (s2, vid);
+                                        },
+                                    };
+                                };
+                                if lp.err != "" then #err(lp.err) else #ok((lp.st, lp.last))
+                            }
+                        },
+                    },
+                }
+            }
+        },
+        _ -> #err("Kintex-7 lower: `for` requires constant range `lo..<hi` or `lo..=hi`"),
+    }
+};
+
+local lower_block_in(
+    ws: WorkspaceEnv,
+    uid: int,
+    u: ParsedUnit,
+    st0: HwState,
+    env0: Map(Utf8String, int),
+    stmts: [int],
+    tail_id: int,
+    depth: int,
+) -> #ok((HwState, int)) | #err(Utf8String) {
+    lp = loop i {
+        initial .st = st0;
+        initial .env = env0;
+        initial .err = "";
+        while i < stmts.len && err == "";
+        match arena_stmt(u.arena, stmts[i]) {
+            #bind(sb) -> if sb.targets.len != 1 {
+                err' = "Kintex-7 lower: multi-target binding unsupported";
+            } else {
+                match sb.targets[0] {
+                    #name(sym) -> match lower_expr(ws, uid, st, env, sb.value, depth) {
+                        #err(e) -> {
+                            err' = e;
+                        },
+                        #ok((s1, vid)) -> {
+                            (st', env') = (s1, env.set(interner_resolve_or_empty(u.it, sym), vid));
+                        },
+                    },
+                    _ -> {
+                        err' = "Kintex-7 lower: non-name binding target unsupported";
+                    },
+                };
+            },
+            _ -> {
+                err' = "Kintex-7 lower: unsupported statement in hardware block";
+            },
+        };
+    };
+    if lp.err != "" { #err(lp.err) } else if tail_id < 0 {
+        #err("Kintex-7 lower: hardware block missing trailing result expression")
+    } else { lower_expr(ws, uid, lp.st, lp.env, tail_id, depth) }
+}
+
+local lower_expr(
+    ws: WorkspaceEnv,
+    uid: int,
+    st0: HwState,
+    env: Map(Utf8String, int),
+    eid: ExprId,
+    depth: int,
+) -> #ok((HwState, int)) | #err(Utf8String) = match ws.units[uid] {
+    #outOfBounds -> #err("Kintex-7 lower: invalid unit index"),
+    u -> match arena_expr(u.arena, eid) {
+        #none -> #err("Kintex-7 lower: missing expression node"),
+        #int(_) -> match hw_eval_const_int(u.arena, u.it, eid) {
+            #err(e) -> #err(e),
+            #ok(k) -> #ok(hw_push_node(st0, #zirConst, iv_const(k), -1, -1, -1)),
+        },
+        #bool(bv) -> #ok(hw_push_node(st0, #zirConst, iv_const(if bv then 1 else 0), -1, -1, -1)),
+        #name(sym) -> {
+            nm = interner_resolve_or_empty(u.it, sym);
+            match env.get(nm) {
+                #notFound -> match u.scope.consts.get(nm) {
+                    #notFound -> #err("Kintex-7 lower: unbound id `" ++ nm ++ "`"),
+                    cv -> #ok(hw_push_node(st0, #zirConst, iv_const(cv), -1, -1, -1)),
+                },
+                vid -> #ok((st0, vid)),
+            }
+        },
+        #unary(un) -> match lower_expr(ws, uid, st0, env, un.operand, depth) {
+            #err(e) -> #err(e),
+            #ok((s1, ov)) -> if un.op is #neg {
+                (s2, c0) = hw_push_node(s1, #zirConst, iv_const(0), -1, -1, -1);
+                #ok(hw_emit_bin_node(s2, #zirSub, #sub, false, c0, ov))
+            } else {
+                (s2, c0) = hw_push_node(s1, #zirConst, iv_const(0), -1, -1, -1);
+                (s3, c1) = hw_push_node(s2, #zirConst, iv_const(1), -1, -1, -1);
+                #ok(hw_push_node(s3, #zirMux, iv_make(0, 1), ov, c0, c1))
+            },
+        },
+        #binary(bin) -> match lower_expr(ws, uid, st0, env, bin.lhs, depth) {
+            #err(e) -> #err(e),
+            #ok((s1, lv)) -> match lower_expr(ws, uid, s1, env, bin.rhs, depth) {
+                #err(e) -> #err(e),
+                #ok((s2, rv)) -> if bin.op is #and {
+                    (s3, c0) = hw_push_node(s2, #zirConst, iv_const(0), -1, -1, -1);
+                    #ok(hw_push_node(s3, #zirMux, iv_make(0, 1), lv, rv, c0))
+                } else if bin.op is #or {
+                    (s3, c1) = hw_push_node(s2, #zirConst, iv_const(1), -1, -1, -1);
+                    #ok(hw_push_node(s3, #zirMux, iv_make(0, 1), lv, c1, rv))
+                } else {
+                    match hw_map_bin_op(bin.op) {
+                        #none -> #err("Kintex-7 lower: unsupported binary operator"),
+                        (kop, cop, is_mul) -> #ok(hw_emit_bin_node(s2, kop, cop, is_mul, lv, rv)),
+                    }
+                },
+            },
+        },
+        #if(fi) -> lower_if(ws, uid, st0, env, fi, depth),
+        #for(ef) -> lower_for_in(ws, uid, u, st0, env, ef, depth),
+        #index(ix) -> lower_expr(ws, uid, st0, env, ix.receiver, depth),
+        #else(ee) -> lower_expr(ws, uid, st0, env, ee.expr, depth),
+        #call(c) -> lower_call_in(ws, uid, u, st0, env, c, depth),
+        #block(blk) -> lower_block_in(
+            ws,
+            uid,
+            u,
+            st0,
+            env,
+            blk.stmts,
+            blk.tail else #none -> @sentinel -1,
+            depth,
+        ),
+        _ -> #err("Kintex-7 lower: unsupported expression kind"),
+    },
+};
+
+local select_entry_fn(u: ParsedUnit) -> DeclFunction | #none = loop i {
+    initial .hit: DeclFunction | #none = #none;
+    initial .prio = 0;
+    while i < u.top_decls.len && prio < 3;
+    match arena_decl(u.arena, u.top_decls[i]) {
+        #function(df) -> {
+            nm = interner_resolve_or_empty(u.it, df.name);
+            p = if nm == "main" { 3 } else if !df.is_local { 2 } else { 1 };
+            if p > prio {
+                (hit', prio') = (df, p);
+            };
+        },
+        _ -> {},
+    };
+}.hit;
+
+/// Lowers the verified entry hardware function in [ws] (with helper inlining) into a [k7p.K7KernelSpec].
+lower_ws_to_k7_spec(ws: WorkspaceEnv, design_name: Utf8String) -> #ok(k7p.K7KernelSpec)
+    | #err(Utf8String) = match ws.units[ws.entry_idx] {
+    #outOfBounds -> #err("Kintex-7 emit: invalid workspace entry index"),
+    u -> match select_entry_fn(u) {
+        #none -> #err("Kintex-7 emit: no function declaration found in entry module"),
+        df -> {
+            p_st = loop i {
+                initial .st = HwState(nodes: [], ivs: [], cop: #add, mac: #none);
+                initial .env: Map(Utf8String, int) = Map();
+                initial .err = "";
+                while i < df.params.len && err == "";
+                tid = df.params[i].ty else #none -> @sentinel -1;
+                match hw_param_interval(u.arena, u.it, tid) {
+                    #err(e) -> {
+                        err' = e;
+                    },
+                    #ok(iv) -> {
+                        (s1, nid) = hw_push_node(st, #zirInput, iv, -1, -1, -1);
+                        (st', env') = (s1, env.set(interner_resolve_or_empty(u.it, df.params[i].name), nid));
+                    },
+                };
+            };
+            if p_st.err != "" { #err(p_st.err) } else {
+                match lower_expr(ws, ws.entry_idx, p_st.st, p_st.env, df.body, 0) {
+                    #err(e) -> #err(e),
+                    #ok((st_fin, out_id)) -> #ok(
+                        k7p.K7KernelSpec(
+                            design_name:,
+                            nodes: st_fin.nodes,
+                            octs: [],
+                            is_sequential: false,
+                            carry_op: st_fin.cop,
+                            exdc_spec: #none,
+                            mac_spec: st_fin.mac,
+                            mem_spec: #none,
+                            output_node: out_id,
+                        ),
+                    ),
+                }
+            }
+        },
+    },
+};

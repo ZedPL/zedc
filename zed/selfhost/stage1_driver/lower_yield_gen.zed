@@ -1,26 +1,33 @@
-//! Stackless `yield` generator and implicit suspension lowering (`PortCaps = []`).
-//!
-//! In Zed, async/await is implicit: there are ZERO `async` or `await` keywords. Functions that suspend on
-//! `yield` or blocking port operations lower to stackless state-machine frames whose live locals are tracked
-//! in explicit frame slots. Dropping a suspended frame early clears all live heap-owned slots so Perceus
-//! reference counts reach exact zero with zero leaks.
+//! Stackless `yield` generator state-machine Low-ZIR compiler (`PortCaps = []`). Synthesizes
+//! `gen_init(args...) -> frame` (`zed_s1_alloc`) and `gen_next(frame) -> (tag, val)` switching on
+//! `frame.state_id`, saving live locals across `yield`, validated via `ir_validate`.
 
 PortCaps = [];
 
+import bytes_util.{gi, si};
+import inst.{CC_E, CC_G, CC_GE, CC_L, CC_LE, CC_NE};
 import intern.interner.{StringInterner, interner_resolve_or_empty};
+import ir;
+import stage1_driver.ir_build as ib;
+import stage1_driver.s1_types.{atom_tag_id};
+import stage1_driver.types.{CompileErr, FnSig, err_backend, err_lower, parse_int_lit_signed};
 import syntax.ast.{AstArena, arena_expr, arena_stmt};
-import syntax.ast.expr.{ExprBlock};
+import syntax.ast.decl.{StmtInitial};
+import syntax.ast.expr.{ExprBinary, ExprBlock, ExprIf, ExprLoop};
+import syntax.ast.gen.{primed_base_of};
 import syntax.ast.ids.{ExprId, StmtId};
+import x64_full.ir_validate.{ir_validate};
 
 local type Str = Utf8String;
 
-/// Kind of implicit suspension point lowered into a stackless generator state.
 type SuspendKind = #yieldVal | #portRead | #portWrite | #blockingCall;
 
-/// Lowered suspension transition inside a stackless generator state machine.
 struct SuspendPoint { state_id: int, next_state: int, kind: SuspendKind, label: Str, live_slots: [int] }
 
-/// Stackless generator lowering plan extracted from a function body.
+struct GenUnit { arena: AstArena, it: StringInterner }
+
+struct GenWorkspace { units: [GenUnit], fn_count: int }
+
 struct YieldGenPlan {
     fn_name: Str,
     slot_count: int,
@@ -28,289 +35,464 @@ struct YieldGenPlan {
     has_implicit_suspend: bool,
 }
 
-/// Tagged slot value stored inside a stackless generator frame (supports heap-owned strings).
-type GenSlotVal = #empty | #intVal(int) | #strVal(Str);
+gen_tag_yielded() -> int = atom_tag_id("yielded");
 
-/// Lifecycle state of a stackless generator frame.
-type GenLifecycle = #ready | #suspended(int) | #done | #dropped;
+gen_tag_done() -> int = atom_tag_id("done");
 
-/// One lowered step executed by a stackless generator state machine.
-type GenStepOp = #setSlot(int, GenSlotVal) | #yieldSlot(int) | #suspendPort(Str, int) | #finish(GenSlotVal);
+local struct FrameLayout { slots: Map(Str, int), slot_names: [Str], yield_count: int, loop_count: int }
 
-/// Executable stackless generator frame with Perceus-safe explicit slot ownership.
-struct YieldGenFrame {
-    lifecycle: GenLifecycle,
-    pc: int,
-    slots: [GenSlotVal],
-    steps: [GenStepOp],
-    yielded: [GenSlotVal],
+local struct GenEmitSt {
+    b: ib.IrBuilder,
+    frame_v: int,
+    slots: Map(Str, int),
+    disp_blk: int,
+    disp_brs: [int],
+    next_sid: int,
 }
 
-/// Outcome of advancing a stackless generator frame by one step.
-type GenPollOut = #yielded(GenSlotVal) | #suspended(Str, GenSlotVal) | #completed(GenSlotVal) | #alreadyDone;
-
-/// Builds a fresh stackless generator frame with [slot_count] empty slots and [steps].
-yield_gen_frame_new(slot_count: int, steps: [GenStepOp]) -> YieldGenFrame {
-    slots = loop i {
-        initial .acc: [GenSlotVal] = [];
-        while i < slot_count;
-        acc' = acc.push(#empty);
-    }.acc;
-    YieldGenFrame(lifecycle: #ready, pc: 0, slots:, steps:, yielded: [])
-}
-
-/// Releases all live heap-owned slots on early drop or completion so Perceus frees all memory.
-yield_gen_drop(frame: YieldGenFrame) -> YieldGenFrame = YieldGenFrame(
-    lifecycle: #dropped,
-    pc: frame.steps.len,
-    slots: [],
-    steps: [],
-    yielded: [],
-);
-
-/// Counts non-empty live slots currently retained inside [frame].
-yield_gen_live_slot_count(frame: YieldGenFrame) -> int = loop i {
-    initial .cnt = 0;
-    while i < frame.slots.len;
-    if !(frame.slots[i] is #empty) {
-        cnt' = cnt + 1;
-    };
-}.cnt;
-
-/// Updates slot [idx] in [slots] to [val], returning the updated slot array.
-local set_slot_val(slots: [GenSlotVal], idx: int, val: GenSlotVal) -> [GenSlotVal] = loop i {
-    initial .out: [GenSlotVal] = [];
-    while i < slots.len;
-    v = if i == idx then val else slots[i];
-    out' = out.push(v);
-}.out;
-
-/// Reads slot [idx] from [slots], defaulting to `#empty` if out of bounds.
-local get_slot_val(slots: [GenSlotVal], idx: int) -> GenSlotVal = match slots[idx] {
-    #outOfBounds -> #empty,
-    v -> v,
+local layout_add_slot(ly: FrameLayout, nm: Str) -> FrameLayout = if nm == ""
+    || ly.slots.contains(nm) then ly else ly with {
+    slots = ly.slots.set(nm, ly.slot_names.len),
+    slot_names = ly.slot_names.push(nm),
 };
 
-/// Advances [frame] until the next `yield`, implicit port suspension, or completion.
-yield_gen_next(frame: YieldGenFrame) -> (YieldGenFrame, GenPollOut) = match frame.lifecycle {
-    (#done | #dropped) -> (frame, #alreadyDone),
-    (#ready | #suspended(_)) -> {
-        st = loop {
-            initial .pc = frame.pc;
-            initial .slots = frame.slots;
-            initial .yielded = frame.yielded;
-            initial .lc: GenLifecycle = frame.lifecycle;
-            initial .out: GenPollOut | #none = #none;
-            while out is #none;
-            match frame.steps[pc] {
-                #outOfBounds -> {
-                    lc' = #done;
-                    slots' = [];
-                    out' = #completed(#empty);
-                },
-                op -> match op {
-                    #setSlot(idx, val) -> {
-                        slots' = set_slot_val(slots, idx, val);
-                        pc' = pc + 1;
-                    },
-                    #yieldSlot(idx) -> {
-                        v = get_slot_val(slots, idx);
-                        next_pc = pc + 1;
-                        lc' = #suspended(next_pc);
-                        pc' = next_pc;
-                        yielded' = yielded.push(v);
-                        out' = #yielded(v);
-                    },
-                    #suspendPort(lbl, idx) -> {
-                        v = get_slot_val(slots, idx);
-                        next_pc = pc + 1;
-                        lc' = #suspended(next_pc);
-                        pc' = next_pc;
-                        out' = #suspended(lbl, v);
-                    },
-                    #finish(val) -> {
-                        lc' = #done;
-                        pc' = frame.steps.len;
-                        slots' = [];
-                        out' = #completed(val);
-                    },
-                },
-            };
-        };
-        res_out = st.out else #none -> @sentinel #alreadyDone;
-        next_frame = YieldGenFrame(
-            lifecycle: st.lc,
-            pc: st.pc,
-            slots: st.slots,
-            steps: frame.steps,
-            yielded: st.yielded,
-        );
-        (next_frame, res_out)
+local init_target_name(it: StringInterner, si_n: StmtInitial) -> Str = match si_n.target {
+    #typed(t) -> interner_resolve_or_empty(it, t.name),
+    #names(ss) -> if ss.len >= 1 then interner_resolve_or_empty(it, ss[0]) else "",
+    _ -> "",
+};
+
+local is_yield_call(arena: AstArena, it: StringInterner, eid: ExprId) -> ExprId | #none = match arena_expr(
+    arena,
+    eid,
+) {
+    #call(c) -> match arena_expr(arena, c.callee) {
+        #name(sym) -> if interner_resolve_or_empty(it, sym) == "yield" && c.args.len >= 1 {
+            c.args[0].value
+        } else { #none },
+        _ -> #none,
     },
+    _ -> #none,
 };
 
-/// Runs [frame] to completion, collecting all yielded values and releasing all frame slots.
-yield_gen_collect_all(frame: YieldGenFrame) -> ([GenSlotVal], GenSlotVal, YieldGenFrame) {
-    st = loop {
-        initial .f = frame;
-        initial .final_val: GenSlotVal = #empty;
-        initial .done = false;
-        while !done;
-        (f1, poll) = yield_gen_next(f);
-        f' = f1;
-        match poll {
-            (#yielded(_) | #suspended(_, _)) -> {},
-            #completed(v) -> {
-                final_val' = v;
-                done' = true;
-            },
-            #alreadyDone -> {
-                done' = true;
-            },
-        };
-    };
-    (st.f.yielded, st.final_val, st.f)
-}
-
-/// Helper: pushes all child expressions of [blk] onto [work].
-local push_blk_exprs_and_pts(
-    arena: AstArena,
-    blk: ExprBlock,
-    work: [ExprId],
-    pts0: [SuspendPoint],
-    slots0: int,
-) -> ([ExprId], [SuspendPoint], int) {
-    st = loop i {
-        initial .w = work;
-        initial .pts = pts0;
-        initial .slots = 0;
-        while i < blk.stmts.len;
-        match arena_stmt(arena, blk.stmts[i]) {
-            #none -> {},
-            s -> match s {
-                #bind(b) -> {
-                    w' = w.push(b.value);
-                    slots' = slots + 1;
-                },
-                #expr(e) -> {
-                    w' = w.push(e);
-                },
-                #initial(iv) -> {
-                    w' = w.push(iv.value);
-                },
-                #while(c) -> {
-                    w' = w.push(c);
-                },
-                #until(c) -> {
-                    w' = w.push(c);
-                },
-                #return(es) -> {
-                    w' = w ++ es;
-                },
-                #emit(em) -> {
-                    sid = pts.len;
-                    pt = SuspendPoint(
-                        state_id: sid,
-                        next_state: sid + 1,
-                        kind: #yieldVal,
-                        label: "yield",
-                        live_slots: for k in 0..<slots0 + slots { k },
-                    );
-                    pts' = pts.push(pt);
-                    w' = w.push(em.value);
-                },
-                #push(p) -> {
-                    sid = pts.len;
-                    pt = SuspendPoint(
-                        state_id: sid,
-                        next_state: sid + 1,
-                        kind: #portWrite,
-                        label: "port write",
-                        live_slots: for k in 0..<slots0 + slots { k },
-                    );
-                    pts' = pts.push(pt);
-                    w' = w.push(p.value);
-                },
-                _ -> {},
-            },
-        };
-    };
-    w_fin = match blk.tail { #none -> st.w, te -> st.w.push(te) };
-    (w_fin, st.pts, st.slots)
-}
-
-/// Helper: records one suspension point for [eid] and pushes child expressions onto [work].
-local step_ast_expr_suspend(
+local scan_block_layout(
     arena: AstArena,
     it: StringInterner,
-    eid: ExprId,
-    work0: [ExprId],
-    pts0: [SuspendPoint],
-    slots0: int,
-) -> ([ExprId], [SuspendPoint], int) = match arena_expr(arena, eid) {
-    #none -> (work0, pts0, slots0),
-    ex -> match ex {
-        #block(blk) -> {
-            (w1, pts1, add_s) = push_blk_exprs_and_pts(arena, blk, work0, pts0, slots0);
-            (w1, pts1, slots0 + add_s)
-        },
+    blk: ExprBlock,
+    w0: [ExprId],
+    ly0: FrameLayout,
+) -> ([ExprId], FrameLayout) {
+    bs = loop i {
+        initial .w = w0;
+        initial .l = ly0;
+        while i < blk.stmts.len;
+        (w', l') = match arena_stmt(arena, gi(blk.stmts, i, -1)) {
+            #bind(sb) -> {
+                nm = if sb.targets.len == 1 {
+                    match sb.targets[0] { #name(s) -> interner_resolve_or_empty(it, s), #wild -> "" }
+                } else { "" };
+                (w.push(sb.value), if primed_base_of(nm) is #none then layout_add_slot(l, nm) else l)
+            },
+            #initial(si_n) -> (w.push(si_n.value), layout_add_slot(l, init_target_name(it, si_n))),
+            #expr(e) -> (w.push(e), l),
+            #emit(em) -> (w.push(em.value), l with { yield_count = l.yield_count + 1 }),
+            (#while(c) | #until(c)) -> (w.push(c), l),
+            _ -> (w, l),
+        };
+    };
+    (match blk.tail { #none -> bs.w, te -> bs.w.push(te) }, bs.l)
+}
 
-        #call(c) -> {
-            cname = match arena_expr(arena, c.callee) {
-                #name(sym) -> interner_resolve_or_empty(it, sym),
-                _ -> "",
-            };
-            pts1 = if cname == "yield" {
-                sid = pts0.len;
-                pts0.push(
-                    SuspendPoint(
-                        state_id: sid,
-                        next_state: sid + 1,
-                        kind: #yieldVal,
-                        label: "yield",
-                        live_slots: for k in 0..<slots0 { k },
-                    ),
-                )
-            } else { pts0 };
-            w1 = loop i {
-                initial .w = work0.push(c.callee);
-                while i < c.args.len;
-                match c.args[i].value {
-                    #none -> {},
-                    v -> {
-                        w' = w.push(v);
-                    },
+local scan_frame_layout(arena: AstArena, it: StringInterner, pnames: [Str], body_id: ExprId) -> FrameLayout {
+    ly0 = loop k {
+        initial .ly = FrameLayout(
+            slots: Map().set("__state_id", 0),
+            slot_names: ["__state_id"],
+            yield_count: 0,
+            loop_count: 0,
+        );
+        while k < pnames.len;
+        ly' = layout_add_slot(ly, pnames[k]);
+    }.ly;
+    loop {
+        initial .work: [ExprId] = [body_id];
+        initial .ly = ly0;
+        while work.len > 0;
+        cur = work[work.len - 1];
+        rest = work.slice(0, work.len - 1);
+        (work', ly') = match arena_expr(arena, cur) {
+            #block(blk) -> scan_block_layout(arena, it, blk, rest, ly),
+            #loop(lp) -> {
+                l1 = match lp.step_var {
+                    #none -> ly,
+                    sv -> layout_add_slot(ly, interner_resolve_or_empty(it, sv)),
                 };
-            }.w;
-            (w1, pts1, slots0)
+                (rest.push(lp.body), l1 with { loop_count = l1.loop_count + 1 })
+            },
+            #if(fi) -> {
+                w1 = rest.push(fi.then_branch);
+                (match fi.else_branch { #none -> w1, eb -> w1.push(eb) }, ly)
+            },
+            #call(_) -> match is_yield_call(arena, it, cur) {
+                #none -> (rest, ly),
+                yv -> (rest.push(yv), ly with { yield_count = ly.yield_count + 1 }),
+            },
+            _ -> (rest, ly),
+        };
+    }.ly
+}
+
+local build_gen_init_ir(fn_count: int, sig: FnSig, ly: FrameLayout) -> ir.IrFunc {
+    ps = loop k {
+        initial .b = ib.irb_new(sig.is_cryptosafe);
+        initial .pvs: [int] = [];
+        while k < sig.param_names.len;
+        (b', pv) = ib.irb_param(b, k, 0);
+        pvs' = pvs.push(pv);
+    };
+    (b1, nw_v) = ib.irb_const_i64(ps.b, ly.slot_names.len);
+    (b2, astart, alen) = ib.irb_push_call_args(b1, [nw_v]);
+    (b3, fv) = ib.irb_emit(b2, ir.IR_CALL, ir.TY_I64, fn_count, astart, alen, 0, 0);
+    (b4, zv) = ib.irb_const_i64(b3, 0);
+    b6 = loop k {
+        initial .b = ib.irb_store_i64(b4, fv, zv, 0);
+        while k < ly.slot_names.len - 1;
+        b' = ib.irb_store_i64(b, fv, if k < ps.pvs.len then gi(ps.pvs, k, 0) else zv, (1 + k) * 8);
+    }.b;
+    ib.irb_finish(ib.irb_emit_ret_checked(b6, fv, []))
+}
+
+local emit_gen_binary(arena: AstArena, it: StringInterner, st: GenEmitSt, eb: ExprBinary) -> (GenEmitSt, int)
+    | CompileErr = match emit_gen_expr(arena, it, st, eb.lhs) {
+    #err(e) -> #err(e),
+    (st1, lv) -> match emit_gen_expr(arena, it, st1, eb.rhs) {
+        #err(e) -> #err(e),
+        (st2, rv) -> {
+            (op, cc) = match eb.op {
+                #add -> (ir.IR_ADD, 0),
+                #sub -> (ir.IR_SUB, 0),
+                #mul -> (ir.IR_MUL, 0),
+                (#div | #intDiv) -> (ir.IR_DIV, 0),
+                #mod -> (ir.IR_MOD, 0),
+                #and -> (ir.IR_AND, 0),
+                #or -> (ir.IR_OR, 0),
+                #eq -> (ir.IR_CMP, CC_E),
+                #ne -> (ir.IR_CMP, CC_NE),
+                #lt -> (ir.IR_CMP, CC_L),
+                #le -> (ir.IR_CMP, CC_LE),
+                #gt -> (ir.IR_CMP, CC_G),
+                #ge -> (ir.IR_CMP, CC_GE),
+                _ -> (-1, 0),
+            };
+            if op < 0 { err_lower("unsupported binary operator in generator body") } else {
+                (b1, v) = ib.irb_emit(st2.b, op, ir.TY_I64, lv, rv, cc, 0, 0);
+                (st2 with { b = b1 }, v)
+            }
         },
-        #if(fi) -> {
-            w1 = work0.push(fi.cond).push(fi.then_branch);
-            w2 = match fi.else_branch { #none -> w1, eb -> w1.push(eb) };
-            (w2, pts0, slots0)
-        },
-        #loop(lp) -> (work0.push(lp.body), pts0, slots0),
-        #for(fr) -> (work0.push(fr.body), pts0, slots0),
-        _ -> (work0, pts0, slots0),
     },
 };
 
-/// Lowers AST function body [body_id] into a stackless [YieldGenPlan] with implicit suspension points.
+local emit_gen_expr(arena: AstArena, it: StringInterner, st: GenEmitSt, eid: ExprId) -> (GenEmitSt, int)
+    | CompileErr = match arena_expr(arena, eid) {
+    #none -> err_lower("invalid expression handle in generator body"),
+    #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(it, sym), false) {
+        #badInt -> err_lower("invalid integer literal in generator body"),
+        iv -> match ib.irb_const_i64(st.b, iv) { (b1, v) -> (st with { b = b1 }, v) },
+    },
+    #bool(flag) -> match ib.irb_const_i64(st.b, if flag then 1 else 0) { (b1, v) -> (st with { b = b1 }, v) },
+    #name(sym) -> match st.slots.get(interner_resolve_or_empty(it, sym)) {
+        #notFound -> err_lower(
+            "unknown variable `" ++ interner_resolve_or_empty(it, sym) ++ "` in generator body",
+        ),
+        slot -> match ib.irb_load_i64(st.b, st.frame_v, slot * 8) { (b1, v) -> (st with { b = b1 }, v) },
+    },
+    #unary(eu) -> match emit_gen_expr(arena, it, st, eu.operand) {
+        #err(e) -> #err(e),
+        (st1, ov) -> {
+            (b2, v) = match eu.op {
+                #neg -> ib.irb_emit(st1.b, ir.IR_NEG, ir.TY_I64, ov, 0, 0, 0, 0),
+                #not -> {
+                    (b1, zv) = ib.irb_const_i64(st1.b, 0);
+                    ib.irb_emit(b1, ir.IR_CMP, ir.TY_I64, ov, zv, CC_E, 0, 0)
+                },
+            };
+            (st1 with { b = b2 }, v)
+        },
+    },
+    #binary(eb) -> emit_gen_binary(arena, it, st, eb),
+    _ -> err_lower("unsupported expression in generator body"),
+};
+
+local emit_gen_yield(arena: AstArena, it: StringInterner, st: GenEmitSt, val_eid: ExprId) -> GenEmitSt
+    | CompileErr = match emit_gen_expr(arena, it, st, val_eid) {
+    #err(e) -> #err(e),
+    (st1, yv) -> {
+        sid = st1.next_sid;
+        if sid < 1 || sid >= st1.disp_brs.len {
+            err_lower("generator suspension state index out of range")
+        } else {
+            (b1, sid_v) = ib.irb_const_i64(st1.b, sid);
+            b2 = ib.irb_store_i64(b1, st1.frame_v, sid_v, 0);
+            (b3, yt_v) = ib.irb_const_i64(b2, gen_tag_yielded());
+            (b4, rblk) = ib.irb_open_block(ib.irb_emit_ret_word_checked(b3, yt_v, yv, []));
+            b5 = b4 with { a1 = si(b4.a1, gi(st1.disp_brs, sid, -1), rblk) };
+            st1 with { b = b5, next_sid = sid + 1 }
+        }
+    },
+};
+
+local store_slot_val(st: GenEmitSt, nm: Str, val_v: int) -> GenEmitSt | CompileErr = match st.slots.get(nm) {
+    #notFound -> err_lower("missing frame slot for `" ++ nm ++ "`"),
+    slot -> st with { b = ib.irb_store_i64(st.b, st.frame_v, val_v, slot * 8) },
+};
+
+local emit_gen_loop_cfg(
+    arena: AstArena,
+    it: StringInterner,
+    st0: GenEmitSt,
+    sv_nm: Str,
+    wconds: [ExprId],
+    uconds: [ExprId],
+    body_stmts: [StmtId],
+) -> GenEmitSt | CompileErr {
+    head_sid = st0.next_sid;
+    (b0a, hsid_v) = ib.irb_const_i64(st0.b, head_sid);
+    (b1, je) = ib.irb_emit_jmp_placeholder(ib.irb_store_i64(b0a, st0.frame_v, hsid_v, 0));
+    (b2, head_blk) = ib.irb_open_block(ib.irb_patch_jmp_phi(b1, je, st0.disp_blk, [], []));
+    b2p = b2 with { a1 = si(b2.a1, gi(st0.disp_brs, head_sid, -1), head_blk) };
+    chk = loop i {
+        initial .st = st0 with { b = b2p, next_sid = head_sid + 1 };
+        initial .ebrs: [int] = [];
+        initial .err: CompileErr | #none = #none;
+        while i < wconds.len + uconds.len && err is #none;
+        is_w = i < wconds.len;
+        ceid = if is_w then gi(wconds, i, -1) else gi(uconds, i - wconds.len, -1);
+        (st', ebrs', err') = match emit_gen_expr(arena, it, st, ceid) {
+            #err(e) -> (st, ebrs, #err(e)),
+            (st1, cv0) -> {
+                (bc, cv) = if is_w { (st1.b, cv0) } else {
+                    (bz, zv) = ib.irb_const_i64(st1.b, 0);
+                    ib.irb_emit(bz, ir.IR_CMP, ir.TY_I64, cv0, zv, CC_E, 0, 0)
+                };
+                (bbr, br_i) = ib.irb_emit_br_placeholder(bc, cv, -1);
+                (bn, nb) = ib.irb_open_block(bbr);
+                (st1 with { b = bn with { a1 = si(bn.a1, br_i, nb) } }, ebrs.push(br_i), err)
+            },
+        };
+    };
+    match chk.err {
+        #err(e) -> #err(e),
+        #none -> match emit_gen_stmts(arena, it, chk.st, body_stmts) {
+            #err(e) -> #err(e),
+            sb -> {
+                si2 = if sv_nm == "" { sb } else {
+                    sl = sb.slots.get(sv_nm) else #notFound -> -1;
+                    if sl < 0 { sb } else {
+                        (bi1, cv) = ib.irb_load_i64(sb.b, sb.frame_v, sl * 8);
+                        (bi2, ov) = ib.irb_const_i64(bi1, 1);
+                        (bi3, nv) = ib.irb_emit(bi2, ir.IR_ADD, ir.TY_I64, cv, ov, 0, 0, 0);
+                        sb with { b = ib.irb_store_i64(bi3, sb.frame_v, nv, sl * 8) }
+                    }
+                };
+                (be0, bh_v) = ib.irb_const_i64(si2.b, head_sid);
+                (be1, jb) = ib.irb_emit_jmp_placeholder(ib.irb_store_i64(be0, si2.frame_v, bh_v, 0));
+                (be3, xblk) = ib.irb_open_block(ib.irb_patch_jmp_phi(be1, jb, si2.disp_blk, [], []));
+                be4 = loop k {
+                    initial .b = be3;
+                    while k < chk.ebrs.len;
+                    b' = ib.irb_patch_br_else(b, gi(chk.ebrs, k, -1), xblk);
+                }.b;
+                si2 with { b = be4 }
+            },
+        },
+    }
+}
+
+local emit_gen_loop(arena: AstArena, it: StringInterner, st0: GenEmitSt, lp: ExprLoop) -> GenEmitSt
+    | CompileErr = match arena_expr(arena, lp.body) {
+    #block(blk) -> {
+        sv_nm = match lp.step_var { #none -> "", s -> interner_resolve_or_empty(it, s) };
+        st_sv = if sv_nm == "" { st0 } else {
+            (b1, zv) = ib.irb_const_i64(st0.b, 0);
+            match store_slot_val(st0 with { b = b1 }, sv_nm, zv) { #err(_) -> st0, s1 -> s1 }
+        };
+        part = loop i {
+            initial .st = st_sv;
+            initial .wc: [ExprId] = [];
+            initial .uc: [ExprId] = [];
+            initial .bd: [StmtId] = [];
+            initial .err: CompileErr | #none = #none;
+            while i < blk.stmts.len && err is #none;
+            sid = gi(blk.stmts, i, -1);
+            (st', wc', uc', bd', err') = match arena_stmt(arena, sid) {
+                #initial(si_n) -> match emit_gen_expr(arena, it, st, si_n.value) {
+                    #err(e) -> (st, wc, uc, bd, #err(e)),
+                    (st1, iv) -> match store_slot_val(st1, init_target_name(it, si_n), iv) {
+                        #err(e) -> (st1, wc, uc, bd, #err(e)),
+                        st2 -> (st2, wc, uc, bd, err),
+                    },
+                },
+                #while(c) -> (st, wc.push(c), uc, bd, err),
+                #until(c) -> (st, wc, uc.push(c), bd, err),
+                _ -> (st, wc, uc, bd.push(sid), err),
+            };
+        };
+        match part.err {
+            #err(e) -> #err(e),
+            #none -> emit_gen_loop_cfg(arena, it, part.st, sv_nm, part.wc, part.uc, part.bd),
+        }
+    },
+    _ -> err_lower("generator loop body must be a block"),
+};
+
+local emit_gen_if(arena: AstArena, it: StringInterner, st0: GenEmitSt, fi: ExprIf) -> GenEmitSt
+    | CompileErr = match emit_gen_expr(arena, it, st0, fi.cond) {
+    #err(e) -> #err(e),
+    (st1, cv) -> {
+        (b1, br_if) = ib.irb_emit_br_placeholder(st1.b, cv, -1);
+        (b2, tb) = ib.irb_open_block(b1);
+        st_th = st1 with { b = b2 with { a1 = si(b2.a1, br_if, tb) } };
+        match emit_gen_body_expr(arena, it, st_th, fi.then_branch) {
+            #err(e) -> #err(e),
+            st_t -> {
+                (bt1, jt) = ib.irb_emit_jmp_placeholder(st_t.b);
+                (bt2, eb_id) = ib.irb_open_block(bt1);
+                st_e0 = st_t with { b = ib.irb_patch_br_else(bt2, br_if, eb_id) };
+                match match fi.else_branch {
+                    #none -> st_e0,
+                    eb -> emit_gen_body_expr(arena, it, st_e0, eb),
+                } {
+                    #err(e) -> #err(e),
+                    st_e -> {
+                        (be1, je) = ib.irb_emit_jmp_placeholder(st_e.b);
+                        (be2, jb) = ib.irb_open_block(be1);
+                        be3 = ib.irb_patch_jmp_phi(be2, jt, jb, [], []);
+                        st_e with { b = ib.irb_patch_jmp_phi(be3, je, jb, [], []) }
+                    },
+                }
+            },
+        }
+    },
+};
+
+local emit_gen_body_expr(arena: AstArena, it: StringInterner, st: GenEmitSt, eid: ExprId) -> GenEmitSt
+    | CompileErr = match is_yield_call(arena, it, eid) {
+    #none -> match arena_expr(arena, eid) {
+        #block(blk) -> match emit_gen_stmts(arena, it, st, blk.stmts) {
+            #err(e) -> #err(e),
+            st1 -> match blk.tail { #none -> st1, te -> emit_gen_body_expr(arena, it, st1, te) },
+        },
+        #loop(lp) -> emit_gen_loop(arena, it, st, lp),
+        #if(fi) -> emit_gen_if(arena, it, st, fi),
+        _ -> match emit_gen_expr(arena, it, st, eid) { #err(e) -> #err(e), (st1, _) -> st1 },
+    },
+    yv -> emit_gen_yield(arena, it, st, yv),
+};
+
+local emit_gen_stmt_one(arena: AstArena, it: StringInterner, st: GenEmitSt, sid: StmtId) -> GenEmitSt
+    | CompileErr = match arena_stmt(arena, sid) {
+    #none -> err_lower("invalid statement handle in generator body"),
+    #emit(em) -> emit_gen_yield(arena, it, st, em.value),
+    #expr(e) -> emit_gen_body_expr(arena, it, st, e),
+    #bind(sb) -> match emit_gen_expr(arena, it, st, sb.value) {
+        #err(e) -> #err(e),
+        (st1, rv) -> {
+            nm0 = if sb.targets.len == 1 {
+                match sb.targets[0] { #name(s) -> interner_resolve_or_empty(it, s), #wild -> "" }
+            } else { "" };
+            nm = match primed_base_of(nm0) { #none -> nm0, base -> base };
+            if nm == "" then st1 else store_slot_val(st1, nm, rv)
+        },
+    },
+    _ -> err_lower("unsupported statement in generator body"),
+};
+
+local emit_gen_stmts(arena: AstArena, it: StringInterner, st0: GenEmitSt, stmts: [StmtId]) -> GenEmitSt
+    | CompileErr {
+    r = loop i {
+        initial .st = st0;
+        initial .err: CompileErr | #none = #none;
+        while i < stmts.len && err is #none;
+        (st', err') = match emit_gen_stmt_one(arena, it, st, gi(stmts, i, -1)) {
+            #err(e) -> (st, #err(e)),
+            st1 -> (st1, err),
+        };
+    };
+    match r.err { #err(e) -> #err(e), #none -> r.st }
+}
+
+local build_gen_next_ir(
+    arena: AstArena,
+    it: StringInterner,
+    sig: FnSig,
+    body_id: ExprId,
+    ly: FrameLayout,
+) -> ir.IrFunc | CompileErr {
+    (b1, frame_v) = ib.irb_param(ib.irb_new(sig.is_cryptosafe), 0, 0);
+    (b1j, j_disp) = ib.irb_emit_jmp_placeholder(b1);
+    (b1d, disp_blk) = ib.irb_open_block(b1j);
+    (b2, sid_v) = ib.irb_load_i64(ib.irb_patch_jmp_phi(b1d, j_disp, disp_blk, [], []), frame_v, 0);
+    disp = loop s {
+        initial .b = b2;
+        initial .brs: [int] = [];
+        while s < ly.yield_count + ly.loop_count + 1;
+        (bc1, cs_v) = ib.irb_const_i64(b, s);
+        (bc2, eq_v) = ib.irb_emit(bc1, ir.IR_CMP, ir.TY_I64, sid_v, cs_v, CC_E, 0, 0);
+        (bc3, br_idx) = ib.irb_emit_br_placeholder(bc2, eq_v, -1);
+        (bc4, nxt_blk) = ib.irb_open_block(bc3);
+        b' = ib.irb_patch_br_else(bc4, br_idx, nxt_blk);
+        brs' = brs.push(br_idx);
+    };
+    (bd1, done_t) = ib.irb_const_i64(disp.b, gen_tag_done());
+    (bd2, zero_v) = ib.irb_const_i64(bd1, 0);
+    (bs0, s0_blk) = ib.irb_open_block(ib.irb_emit_ret_word_checked(bd2, done_t, zero_v, []));
+    bs1 = bs0 with { a1 = si(bs0.a1, gi(disp.brs, 0, -1), s0_blk) };
+    st0 = GenEmitSt(b: bs1, frame_v:, slots: ly.slots, disp_blk:, disp_brs: disp.brs, next_sid: 1);
+    match emit_gen_body_expr(arena, it, st0, body_id) {
+        #err(e) -> #err(e),
+        st_fin -> {
+            (bf1, n1) = ib.irb_const_i64(st_fin.b, -1);
+            (bf3, dt) = ib.irb_const_i64(ib.irb_store_i64(bf1, st_fin.frame_v, n1, 0), gen_tag_done());
+            (bf4, zv) = ib.irb_const_i64(bf3, 0);
+            ib.irb_finish(ib.irb_emit_ret_word_checked(bf4, dt, zv, []))
+        },
+    }
+}
+
+/// Compiles a Zed generator function `(ws, sig, body)` into validated `(gen_init, gen_next)` Low-ZIR `IrFunc`
+/// state-machine routines, verifying both with `x64_full/ir_validate.zed`.
+lower_generator_fn_to_state_machine_ir(ws: GenWorkspace, sig: FnSig, body: ExprId) -> (ir.IrFunc, ir.IrFunc)
+    | CompileErr = if sig.unit_idx < 0 || sig.unit_idx >= ws.units.len {
+    err_lower("invalid unit_idx in generator signature")
+} else {
+    u = ws.units[sig.unit_idx];
+    ly = scan_frame_layout(u.arena, u.it, sig.param_names, body);
+    init_fn = build_gen_init_ir(ws.fn_count, sig, ly);
+    match build_gen_next_ir(u.arena, u.it, sig, body, ly) {
+        #err(e) -> #err(e),
+        next_fn -> if ir_validate(init_fn) is #invalidIr | #cryptoViolation {
+            err_backend("generator `gen_init` IR failed ir_validate")
+        } else if ir_validate(next_fn) is #invalidIr | #cryptoViolation {
+            err_backend("generator `gen_next` IR failed ir_validate")
+        } else { (init_fn, next_fn) },
+    }
+};
+
 lower_ast_to_yield_gen_plan(
     arena: AstArena,
     it: StringInterner,
     fn_name: Str,
     body_id: ExprId,
 ) -> YieldGenPlan {
-    st = loop {
-        initial .work: [ExprId] = [body_id];
-        initial .pts: [SuspendPoint] = [];
-        initial .slots = 0;
-        while work.len > 0;
-        cur = work[work.len - 1];
-        w_pop = work.slice(0, work.len - 1);
-        (w1, p1, s1) = step_ast_expr_suspend(arena, it, cur, w_pop, pts, slots);
-        (work', pts', slots') = (w1, p1, s1);
+    ly = scan_frame_layout(arena, it, [], body_id);
+    ls = for k in 0..<ly.slot_names.len { k };
+    pts = for i in 0..<ly.yield_count {
+        SuspendPoint(state_id: i, next_state: i + 1, kind: #yieldVal, label: "yield", live_slots: ls)
     };
-    YieldGenPlan(fn_name:, slot_count: st.slots, suspend_points: st.pts, has_implicit_suspend: st.pts.len > 0)
+    YieldGenPlan(
+        fn_name:,
+        slot_count: ly.slot_names.len,
+        suspend_points: pts,
+        has_implicit_suspend: pts.len > 0,
+    )
 }

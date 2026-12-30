@@ -1,0 +1,457 @@
+//! Pure extended LSP 3.17 handlers (`semanticTokens/full`, `references`, `prepareRename`, `rename`,
+//! `signatureHelp`, `workspace/symbol`, and hover/definition/position dispatch) for standalone host-only
+//! `zedc lsp` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bins.zedc_host.host_lsp_blocking.{host_lsp_blocking_hover_section};
+import bins.zedc_host.host_lsp_enc.{
+    encode_host_lsp_definition,
+    encode_host_lsp_hover,
+    host_byte_off_to_u16,
+    host_scalar_to_u16,
+    host_write_lsp_range,
+};
+import bins.zedc_host.host_lsp_ext_helpers.{
+    handle_host_lsp_completion,
+    handle_host_lsp_meta_definition,
+    host_lsp_byte_at,
+    host_lsp_is_ident_byte,
+    host_lsp_preload_imports,
+    host_lsp_rpc_id_json,
+};
+import lsp.doc_links_parse.{extract_doc_comment_before};
+import lsp.doc_links_resolve.{resolve_lsp_symbol_at_pos};
+import lsp.doc_links_scope.{build_doc_module_scope};
+import lsp.doc_links_types.{DocDeclScope, DocModuleScope, DocSymbolEntry, format_symbol_hover_md};
+import lsp.lib_meta_provider.{LibMetaIndex, encode_lib_signature_help_rpc, lookup_lib_symbol};
+import lsp.sym_ref.{find_sym_ref_references, prepare_sym_ref_rename, rename_sym_ref_symbol};
+import lsp.sym_ref_rpc.{
+    encode_sym_ref_prepare_rename_rpc,
+    encode_sym_ref_references_rpc,
+    encode_sym_ref_rename_rpc,
+    encode_sym_ref_semantic_tokens_rpc,
+};
+import lsp.sym_ref_tokens.{collect_sym_ref_semantic_tokens};
+import syntax.ast.dot_assign.{SyntaxMode};
+import zedc.core.json_writer.{
+    jw_begin_field_arr,
+    jw_begin_field_obj,
+    jw_begin_obj,
+    jw_end_arr,
+    jw_end_obj,
+    jw_field_int,
+    jw_field_str,
+    jw_finish,
+};
+import zedc.core.text.{str_contains, str_find_from, str_join, str_slice_bytes_safe, str_to_ascii_lower};
+import zedc.lsp_json.{line_span_at, lsp_pos_to_byte_offset, utf16_col_to_scalar_col};
+import zedc.lsp_json_lex.{JsonDoc, RpcId, json_as_str, json_get, json_node};
+import zedc.lsp_reflow.{begin_rpc_response, json_rpc_error, json_rpc_null_result};
+
+local type Str = Utf8String;
+
+local EXT_ERR_PARAMS: int = -32602;
+
+local sym_kind_to_ws_kind(kind: Str) -> int = match kind {
+    "function" -> 12,
+    "method" -> 6,
+    "struct" -> 23,
+    "interface" -> 11,
+    "type" -> 26,
+    "const" -> 14,
+    "field" -> 8,
+    _ -> 13,
+};
+
+/// Merges newly discovered `.zed_meta` indexes into [base] without duplicates.
+host_lsp_merge_metas(base: [LibMetaIndex], extra: [LibMetaIndex]) -> [LibMetaIndex] = loop i {
+    initial .out = base;
+    while i < extra.len;
+    cand = extra[i];
+    if !out.any(m -> m.artifact_path == cand.artifact_path && m.lib_name == cand.lib_name) {
+        out*.push(cand);
+    };
+}.out;
+
+local u16_to_scalar(src: Str, line: int, u16_col: int) -> int = match line_span_at(src, line) {
+    #none -> u16_col,
+    sp -> utf16_col_to_scalar_col(sp.text, u16_col),
+};
+
+/// Handles `textDocument/semanticTokens/full` including `sym::ref` `quotedRef` tokens.
+handle_host_lsp_semantic_tokens(
+    id: RpcId,
+    uri: Str,
+    src: Str,
+    all_docs: Map(Str, Str),
+    mode: SyntaxMode,
+) -> Str {
+    toks = collect_sym_ref_semantic_tokens(uri, src, all_docs, mode);
+    encode_sym_ref_semantic_tokens_rpc(host_lsp_rpc_id_json(id), toks)
+}
+
+/// Handles `textDocument/references` across workspace documents including `sym::ref` sites.
+handle_host_lsp_references(
+    id: RpcId,
+    uri: Str,
+    src: Str,
+    all_docs: Map(Str, Str),
+    line: int,
+    sc: int,
+    inc_decl: bool,
+    mode: SyntaxMode,
+) -> Str {
+    refs = find_sym_ref_references(uri, src, all_docs, line, sc, inc_decl, mode);
+    encode_sym_ref_references_rpc(host_lsp_rpc_id_json(id), refs, all_docs)
+}
+
+/// Handles `textDocument/prepareRename` including `sym::ref` spans.
+handle_host_lsp_prepare_rename(
+    id: RpcId,
+    uri: Str,
+    src: Str,
+    all_docs: Map(Str, Str),
+    line: int,
+    sc: int,
+    mode: SyntaxMode,
+) -> Str {
+    prep = prepare_sym_ref_rename(uri, src, all_docs, line, sc, mode);
+    encode_sym_ref_prepare_rename_rpc(host_lsp_rpc_id_json(id), prep, src)
+}
+
+/// Handles `textDocument/rename` rewriting declarations, call sites, and `sym::ref` quotes.
+handle_host_lsp_rename(
+    id: RpcId,
+    uri: Str,
+    src: Str,
+    all_docs: Map(Str, Str),
+    line: int,
+    sc: int,
+    new_name: Str,
+    mode: SyntaxMode,
+) -> Str {
+    res = rename_sym_ref_symbol(uri, src, all_docs, line, sc, new_name, mode);
+    encode_sym_ref_rename_rpc(host_lsp_rpc_id_json(id), res, all_docs)
+}
+
+local find_enclosing_call(src: Str, cursor_byte: int) -> (Str, int) | #none {
+    bs = src.bytes();
+    hi = min(max(cursor_byte, 0), bs.len);
+    st = loop {
+        initial p = hi - 1;
+        initial depth = 0;
+        initial .commas = 0;
+        initial .open_p = -1;
+        while p >= 0 && open_p < 0;
+        b = host_lsp_byte_at(bs, p);
+        if b == 41 {
+            depth' = depth + 1;
+        } else if b == 40 {
+            if depth == 0 {
+                open_p' = p;
+            } else {
+                depth' = depth - 1;
+            };
+        } else if b == 44 && depth == 0 {
+            commas' = commas + 1;
+        }
+        p' = p - 1;
+    };
+    if st.open_p <= 0 { #none } else {
+        end_id = loop {
+            initial .q = st.open_p;
+            while q > 0 && (host_lsp_byte_at(bs, q - 1) == 32 || host_lsp_byte_at(bs, q - 1) == 9);
+            q' = q - 1;
+        }.q;
+        start_id = loop {
+            initial .q = end_id;
+            while q > 0
+                && (host_lsp_is_ident_byte(host_lsp_byte_at(bs, q - 1)) || host_lsp_byte_at(bs, q - 1) == 46);
+            q' = q - 1;
+        }.q;
+        callee = str_slice_bytes_safe(src, start_id, end_id);
+        if callee.byte_len > 0 then (callee, st.commas) else #none
+    }
+}
+
+local find_decl_in_scope(scope: DocModuleScope, callee: Str) -> (DocSymbolEntry, DocDeclScope) | #none {
+    leaf = match str_find_from(callee, ".", 0) {
+        -1 -> callee,
+        dot -> str_slice_bytes_safe(callee, dot + 1, callee.byte_len),
+    };
+    loop i {
+        initial .hit: (DocSymbolEntry, DocDeclScope) | #none = #none;
+        while i < scope.decls.len && hit is #none;
+        d = scope.decls[i];
+        if d.name == leaf {
+            sym_opt = loop j {
+                initial .sh: DocSymbolEntry | #none = #none;
+                while j < scope.top_symbols.len && sh is #none;
+                if scope.top_symbols[j].name == leaf {
+                    sh' = scope.top_symbols[j];
+                };
+            }.sh;
+            match sym_opt {
+                #none -> {},
+                sym -> {
+                    hit' = (sym, d);
+                },
+            };
+        };
+    }.hit
+}
+
+local encode_sig_help_decl(id: RpcId, sym: DocSymbolEntry, decl: DocDeclScope, active_p: int) -> Str {
+    clamped = if decl.params.len == 0 then 0 else min(max(active_p, 0), decl.params.len - 1);
+    p_lbls = loop pi {
+        initial .acc: [Str] = [];
+        while pi < decl.params.len;
+        pm = decl.params[pi];
+        pty = match pm.inferred_type { #none -> pm.exact_type, t -> t };
+        acc*.push(pm.name ++ match pty { #none -> "", t -> ": " ++ t });
+    }.acc;
+    ret_idx = str_find_from(sym.signature_line, " -> ", 0);
+    ret_suf = if ret_idx >= 0 {
+        str_slice_bytes_safe(sym.signature_line, ret_idx, sym.signature_line.byte_len)
+    } else { "" };
+    sig_lbl = sym.name ++ "(" ++ str_join(p_lbls, ", ") ++ ")" ++ ret_suf;
+    s0 = jw_field_str(
+        jw_begin_obj(jw_begin_field_arr(jw_begin_field_obj(begin_rpc_response(id), "result"), "signatures")),
+        "label",
+        sig_lbl,
+    );
+    doc_s = sym.doc_summary else #none -> @sentinel "";
+    s1 = if doc_s.byte_len > 0 {
+        jw_end_obj(
+            jw_field_str(
+                jw_field_str(jw_begin_field_obj(s0, "documentation"), "kind", "markdown"),
+                "value",
+                doc_s,
+            ),
+        )
+    } else { s0 };
+    p1 = loop pi {
+        initial .w = jw_begin_field_arr(s1, "parameters");
+        while pi < p_lbls.len;
+        w' = jw_end_obj(jw_field_str(jw_begin_obj(w), "label", p_lbls[pi]));
+    }.w;
+    s2 = jw_end_arr(jw_end_obj(jw_end_arr(p1)));
+    s3 = jw_field_int(jw_field_int(s2, "activeSignature", 0), "activeParameter", clamped);
+    jw_finish(jw_end_obj(jw_end_obj(s3)))
+}
+
+/// Handles `textDocument/signatureHelp` with parameter labels, types, and `///` docstrings.
+handle_host_lsp_signature_help(
+    id: RpcId,
+    uri: Str,
+    src: Str,
+    all_docs: Map(Str, Str),
+    metas: [LibMetaIndex],
+    line: int,
+    u16_col: int,
+    mode: SyntaxMode,
+) -> Str {
+    cbyte = lsp_pos_to_byte_offset(src, line, u16_col);
+    match find_enclosing_call(src, cbyte) {
+        #none -> json_rpc_null_result(id),
+        (callee, active_p) -> {
+            ks = all_docs.keys;
+            hit = loop i {
+                initial .found: (DocSymbolEntry, DocDeclScope) | #none = find_decl_in_scope(
+                    build_doc_module_scope(uri, src, mode),
+                    callee,
+                );
+                while i < ks.len && found is #none;
+                u = ks[i];
+                if u != uri {
+                    ds = all_docs.get(u) else #notFound -> @sentinel "";
+                    if ds.byte_len > 0 {
+                        found' = find_decl_in_scope(build_doc_module_scope(u, ds, mode), callee);
+                    };
+                };
+            }.found;
+            match hit {
+                #none -> {
+                    mhit = loop mi {
+                        initial .out: Str | #none = #none;
+                        while mi < metas.len && out is #none;
+                        if !(lookup_lib_symbol(metas[mi], callee) is #none) {
+                            out' = encode_lib_signature_help_rpc(
+                                host_lsp_rpc_id_json(id),
+                                metas[mi],
+                                callee,
+                                active_p,
+                            );
+                        };
+                    }.out;
+                    match mhit { #none -> json_rpc_null_result(id), resp -> resp }
+                },
+                (sym, decl) -> encode_sig_help_decl(id, sym, decl, active_p),
+            }
+        },
+    }
+}
+
+/// Handles `workspace/symbol` fuzzy/substring search across open workspace docs and `.zed_meta` libraries.
+handle_host_lsp_workspace_symbol(
+    id: RpcId,
+    docs: Map(Str, Str),
+    metas: [LibMetaIndex],
+    query: Str,
+    mode: SyntaxMode,
+) -> Str {
+    ql = str_to_ascii_lower(query);
+    w0 = jw_begin_field_arr(begin_rpc_response(id), "result");
+    ks = docs.keys;
+    w1 = loop i {
+        initial .w = w0;
+        while i < ks.len;
+        u = ks[i];
+        ds = docs.get(u) else #notFound -> @sentinel "";
+        if ds.byte_len > 0 {
+            sc = build_doc_module_scope(u, ds, mode);
+            w' = loop j {
+                initial .cw = w;
+                while j < sc.top_symbols.len;
+                sym = sc.top_symbols[j];
+                if ql.byte_len == 0 || str_contains(str_to_ascii_lower(sym.name), ql) {
+                    s_u16 = host_scalar_to_u16(ds, sym.line, sym.col);
+                    (el0, ec0) = host_byte_off_to_u16(ds, sym.end_byte);
+                    (el, ec) = if el0 < sym.line then (sym.line, s_u16) else (el0, ec0);
+                    o0 = jw_field_int(
+                        jw_field_str(jw_begin_obj(cw), "name", sym.name),
+                        "kind",
+                        sym_kind_to_ws_kind(sym.kind),
+                    );
+                    l0 = jw_field_str(jw_begin_field_obj(o0, "location"), "uri", u);
+                    cw' = jw_end_obj(jw_end_obj(host_write_lsp_range(l0, "range", sym.line, s_u16, el, ec)));
+                };
+            }.cw;
+        };
+    }.w;
+    w2 = loop mi {
+        initial .w = w1;
+        while mi < metas.len;
+        idx = metas[mi];
+        w' = loop si {
+            initial .cw = w;
+            while si < idx.symbols.len;
+            sym = idx.symbols[si];
+            if ql.byte_len == 0 || str_contains(str_to_ascii_lower(sym.name), ql) {
+                ln = max(sym.src_line, 0);
+                col = max(sym.src_col, 0);
+                u = if sym.src_rel_path.byte_len > 0 then "file://" ++ sym.src_rel_path else "file://"
+                    ++ idx.artifact_path;
+                o0 = jw_field_int(
+                    jw_field_str(jw_begin_obj(cw), "name", sym.name),
+                    "kind",
+                    sym_kind_to_ws_kind(sym.kind),
+                );
+                l0 = jw_field_str(jw_begin_field_obj(o0, "location"), "uri", u);
+                cw' = jw_end_obj(
+                    jw_end_obj(host_write_lsp_range(l0, "range", ln, col, ln, col + sym.name.byte_len)),
+                );
+            };
+        }.cw;
+    }.w;
+    jw_finish(jw_end_obj(jw_end_arr(w2)))
+}
+
+/// Dispatches `textDocument/hover` or `textDocument/definition` with unopened-import and `.zed_meta` support.
+host_lsp_exec_hover_or_def(
+    id: RpcId,
+    uri: Str,
+    src: Str,
+    docs: Map(Str, Str),
+    metas: [LibMetaIndex],
+    line: int,
+    u16_col: int,
+    want_def: bool,
+    mode: SyntaxMode,
+    read_file: Str -> #ok(Str) | #err(Str),
+) -> ([LibMetaIndex], Str) {
+    sc = u16_to_scalar(src, line, u16_col);
+    (all_docs, new_ms) = host_lsp_preload_imports(uri, src, docs, mode, read_file);
+    m2 = host_lsp_merge_metas(metas, new_ms);
+    resp = match resolve_lsp_symbol_at_pos(uri, src, all_docs, line, sc, mode, Map()) {
+        #none -> if want_def {
+            handle_host_lsp_meta_definition(id, src, line, sc, m2, read_file)
+                else #none -> @sentinel json_rpc_null_result(id)
+        } else { json_rpc_null_result(id) },
+        (hov, loc) -> if want_def {
+            if hov.kind == "import" {
+                match handle_host_lsp_meta_definition(id, src, line, sc, m2, read_file) {
+                    #none -> {
+                        tsrc: Str | #none = all_docs.get(loc.uri) else #notFound -> #none;
+                        encode_host_lsp_definition(id, loc, tsrc)
+                    },
+                    mresp -> mresp,
+                }
+            } else {
+                tsrc: Str | #none = all_docs.get(loc.uri) else #notFound -> #none;
+                encode_host_lsp_definition(id, loc, tsrc)
+            }
+        } else {
+            md = if hov.markdown != "" { hov.markdown } else {
+                format_symbol_hover_md(
+                    hov.kind ++ " " ++ hov.name,
+                    extract_doc_comment_before(src, loc.start_byte),
+                )
+            };
+            blk_sec = host_lsp_blocking_hover_section(src, mode, hov.name);
+            encode_host_lsp_hover(id, hov with { markdown = md ++ blk_sec })
+        },
+    };
+    (m2, resp)
+}
+
+/// Dispatches position-based extended LSP methods (`completion`, `signatureHelp`, `references`,
+/// `prepareRename`, `rename`).
+host_lsp_exec_pos_ext(
+    id: RpcId,
+    method: Str,
+    uri: Str,
+    src: Str,
+    docs: Map(Str, Str),
+    metas: [LibMetaIndex],
+    doc: JsonDoc,
+    params_id: int | #none,
+    ln: int,
+    u16: int,
+    mode: SyntaxMode,
+    read_file: Str -> #ok(Str) | #err(Str),
+) -> ([LibMetaIndex], Str) {
+    sc = u16_to_scalar(src, ln, u16);
+    (all_docs, new_ms) = host_lsp_preload_imports(uri, src, docs, mode, read_file);
+    m2 = host_lsp_merge_metas(metas, new_ms);
+    resp = if method == "textDocument/completion" {
+        handle_host_lsp_completion(id, uri, src, all_docs, m2, ln, u16, mode)
+    } else if method == "textDocument/signatureHelp" {
+        handle_host_lsp_signature_help(id, uri, src, all_docs, m2, ln, u16, mode)
+    } else if method == "textDocument/references" {
+        inc_decl = match params_id {
+            #none -> true,
+            pid -> match json_get(doc, pid, "context") {
+                #none -> true,
+                ctx -> match json_get(doc, ctx, "includeDeclaration") {
+                    #none -> true,
+                    bid -> match json_node(doc, bid) { #jBool(b) -> b, _ -> true },
+                },
+            },
+        };
+        handle_host_lsp_references(id, uri, src, all_docs, ln, sc, inc_decl, mode)
+    } else if method == "textDocument/prepareRename" {
+        handle_host_lsp_prepare_rename(id, uri, src, all_docs, ln, sc, mode)
+    } else {
+        nn_opt = match params_id {
+            #none -> #none,
+            pid -> match json_get(doc, pid, "newName") { #none -> #none, v -> json_as_str(doc, v) },
+        };
+        match nn_opt {
+            #none -> json_rpc_error(id, EXT_ERR_PARAMS, "missing newName"),
+            nn -> handle_host_lsp_rename(id, uri, src, all_docs, ln, sc, nn, mode),
+        }
+    };
+    (m2, resp)
+}

@@ -1,0 +1,498 @@
+//! Real Zed frontend -> Low-ZIR GPU lowering bridge (`zed/backend/gpu_full/gpu_lowzir_frontend.zed`): parses,
+//! statically checks, lowers, optimizes, inlines helpers, rejects host I/O & `@cryptosafe` offload, and
+//! adapts multi-param scalar kernels for PTX 8.0 and SPIR-V 1.6.
+
+PortCaps = [];
+
+import stage1_driver.compiler.{lower_ws_boxed};
+import stage1_driver.compiler_static_gate.{run_workspace_static_checks};
+import stage1_driver.ir_opt_inline_multi.{
+    inline_multi_block_call,
+    inline_single_block_call,
+    inline_tail_call_site,
+};
+import stage1_driver.ir_opt_pipeline.{optimize_workspace_full};
+import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.mod_graph.{WorkspaceEnv, build_workspace_env};
+import stage1_driver.s1_compile_profile_live.{LoweredWs};
+import stage1_driver.types.{FnSig, compile_err_message};
+import x64_full.bytes_util.{fill_ints, gi, si};
+import x64_full.ir.{IR, IrFunc, TY, ir_is_call, ir_uses_a0, ir_uses_a1, ir_uses_a2};
+import zir_to_gpu_helpers.{ZirGpuError, ZirGpuPlan, zir_gpu_analyze};
+
+local GPU_FE_K = { #max_inline -> 16, #max_sel -> 32, #lane_bytes -> 8 };
+
+/// One lowered, optimized, and GPU-validated kernel unit ready for PTX 8.0 or SPIR-V 1.6 emission.
+struct GpuKernelUnit {
+    name: Utf8String,
+    sym_idx: int,
+    param_names: [Utf8String],
+    param_types: [int],
+    ret_type: int,
+    is_cryptosafe: bool,
+    is_multi_scalar: bool,
+    ir: IrFunc,
+}
+
+local struct IrBuild {
+    block_start: [int] = [],
+    block_len: [int] = [],
+    ops: [int] = [],
+    types: [int] = [],
+    a0: [int] = [],
+    a1: [int] = [],
+    a2: [int] = [],
+    imm: [int] = [],
+    secret: [int] = [],
+    phi_dsts: [int] = [],
+    phi_srcs: [int] = [],
+    cryptosafe: bool = false,
+}
+
+local ib_push(b: IrBuild, op: int, ty: int, u0: int, u1: int, u2: int, im: int, sec: int) -> (
+    IrBuild,
+    int,
+) = (
+    b with {
+        ops = b.ops.push(op),
+        types = b.types.push(ty),
+        a0 = b.a0.push(u0),
+        a1 = b.a1.push(u1),
+        a2 = b.a2.push(u2),
+        imm = b.imm.push(im),
+        secret = b.secret.push(sec),
+    },
+    b.ops.len,
+);
+
+local ib_finish(b: IrBuild) -> IrFunc = IrFunc(
+    host_features: 0,
+    num_blocks: b.block_start.len,
+    block_start: b.block_start,
+    block_len: b.block_len,
+    ops: b.ops,
+    types: b.types,
+    a0: b.a0,
+    a1: b.a1,
+    a2: b.a2,
+    imm: b.imm,
+    phi_dsts: b.phi_dsts,
+    phi_srcs: b.phi_srcs,
+    call_args: [],
+    secret: b.secret,
+    cryptosafe: b.cryptosafe,
+);
+
+local format_gpu_err(kname: Utf8String, err: ZirGpuError) -> Utf8String = "GPU kernel `"
+    ++ kname
+    ++ "` rejected: "
+    ++ match err {
+        #invalidIr -> "invalid Low-ZIR",
+        #cryptoViolation -> "@cryptosafe violation",
+        #unsupportedHostCall -> "unsupported host call",
+        #unsupportedHostSymbol -> "unsupported host symbol",
+        #unsupportedGpuOp -> "unsupported GPU opcode",
+        #invalidKernelParams -> "invalid kernel parameters",
+        #invalidBufferBase -> "invalid buffer provenance",
+        #unalignedAccess -> "unaligned memory access",
+        #irreducibleOrUnsupportedCfg -> "unsupported GPU CFG",
+        #postEmitVerifyFailed -> "post-emit verify failed",
+    };
+
+local find_ws_call_site(f: IrFunc, fn_cnt: int) -> (int, int, int, int) = loop b {
+    initial .res = (-1, -1, -1, -1);
+    while b < f.num_blocks && res[1] < 0;
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    res' = loop k {
+        initial .h = res;
+        while k < bl && h[1] < 0;
+        (op, cal) = (gi(f.ops, bs + k, -1), gi(f.a0, bs + k, -1));
+        if (op == IR[#call] || op == IR[#tail_call]) && cal >= 0 && cal < fn_cnt {
+            h' = (b, bs + k, op, cal);
+        };
+    }.h;
+}.res;
+
+local inline_remaining_ws_calls(ir0: IrFunc, opt_irs: [IrFunc], self_idx: int, kname: Utf8String) -> #ok(
+    IrFunc,
+)
+    | #err(Utf8String) {
+    st = loop step {
+        initial .cur = ir0;
+        initial .done = false;
+        initial .err = "";
+        while step < GPU_FE_K[#max_inline] && !done && err == "";
+        (cb, ci, cop, cal) = find_ws_call_site(cur, opt_irs.len);
+        if ci < 0 {
+            done' = true;
+        } else if cal == self_idx {
+            err' = "GPU kernel `" ++ kname ++ "` contains unsupported recursive call";
+        } else {
+            match opt_irs[cal] {
+                #outOfBounds -> {
+                    err' = "GPU kernel `" ++ kname ++ "` references invalid helper";
+                },
+                g -> {
+                    cur' = if cop == IR[#tail_call] {
+                        inline_tail_call_site(cur, cb, ci, g)
+                    } else if g.num_blocks == 1 { inline_single_block_call(cur, cb, ci, g) } else {
+                        inline_multi_block_call(cur, cb, ci, g)
+                    };
+                },
+            };
+        };
+    };
+    if st.err != "" { #err(st.err) } else if !st.done {
+        #err("GPU kernel `" ++ kname ++ "` exceeded helper inline depth limit")
+    } else { #ok(st.cur) }
+}
+
+local check_no_host_ops(f: IrFunc, kname: Utf8String, fn_cnt: int, exts: ExtPool) -> #ok | #err(Utf8String) {
+    err = loop i {
+        initial .msg = "";
+        while i < f.ops.len && msg == "";
+        (op, im) = (gi(f.ops, i, -1), gi(f.imm, i, 0));
+        if op == IR[#rt_syscall6] || op >= IR[#rt_load_u8] {
+            msg' = "GPU kernel `" ++ kname ++ "` contains unsupported host I/O or syscall operation";
+        } else if ir_is_call(op) || op == IR[#tail_call] || op == IR[#tail_call_indirect] {
+            sym = exts.names[gi(f.a0, i, -1) - fn_cnt] else #outOfBounds -> @sentinel "<indirect>";
+            msg' = "GPU kernel `" ++ kname ++ "` contains unsupported host call `" ++ sym ++ "`";
+        } else if op >= IR[#rodata_addr] && op <= IR[#sym_addr_pc32] {
+            msg' = "GPU kernel `" ++ kname ++ "` references unsupported host symbol or rodata";
+        } else if op == IR[#wipe]
+            || op == IR[#ret_word]
+            || op == IR[#word_hi]
+            || op == IR[#lzcnt]
+            || op == IR[#tzcnt] {
+            msg' = "GPU kernel `" ++ kname ++ "` contains unsupported Low-ZIR opcode for GPU";
+        } else if op >= IR[#add] && op <= IR[#cmp] && im != 0 {
+            msg' = "GPU kernel `" ++ kname ++ "` contains host checked bigint op; use i64/i32/f64/bool";
+        };
+    }.msg;
+    if err != "" then #err(err) else #ok
+}
+
+local copy_inst_one(
+    f: IrFunc,
+    cb: IrBuild,
+    vm: [int],
+    oi: int,
+    sb: int,
+    ret_ty: int,
+    v_pout: int,
+    v_gid: int,
+) -> (IrBuild, [int]) {
+    (op, ty) = (gi(f.ops, oi, -1), gi(f.types, oi, TY[#i64]));
+    if v_pout >= 0 && op == IR[#ret] {
+        rv = gi(vm, gi(f.a0, oi, 0), 0);
+        (c1, vc8) = ib_push(cb, IR[#const_i64], TY[#i64], 0, 0, 0, GPU_FE_K[#lane_bytes], 0);
+        (c2, voff) = ib_push(c1, IR[#mul], TY[#i64], v_gid, vc8, 0, 0, 0);
+        (c3, vadr) = ib_push(c2, IR[#add], TY[#word_ptr], v_pout, voff, 0, 0, 0);
+        sop = if ret_ty == TY[#f64] then IR[#store_f64] else IR[#store_i64];
+        (c4, _) = ib_push(c3, sop, TY[#i64], vadr, rv, 0, 0, 0);
+        (c5, vc0) = ib_push(c4, IR[#const_i64], TY[#i64], 0, 0, 0, 0, 0);
+        (c6, nid) = ib_push(c5, IR[#ret], TY[#i64], vc0, 0, 0, 0, 0);
+        (c6, si(vm, oi, nid))
+    } else {
+        (ra0, ra1, ra2) = (gi(f.a0, oi, 0), gi(f.a1, oi, 0), gi(f.a2, oi, 0));
+        u0 = if op == IR[#jmp] { if sb < 0 || ra0 <= sb then ra0 else ra0 + 3 } else if ir_uses_a0(op) {
+            gi(vm, ra0, 0)
+        } else { ra0 };
+        u1 = if op == IR[#br_if] { if sb < 0 || ra1 <= sb then ra1 else ra1 + 3 } else if op == IR[#jmp] {
+            cb.phi_dsts.len
+        } else if ir_uses_a1(op) { gi(vm, ra1, 0) } else { ra1 };
+        u2 = if op == IR[#br_if] { if sb < 0 || ra2 <= sb then ra2 else ra2 + 3 } else if ir_uses_a2(op) {
+            gi(vm, ra2, 0)
+        } else { ra2 };
+        cb1 = if op == IR[#jmp] && u2 > 0 {
+            loop p {
+                initial .c = cb;
+                while p < u2;
+                c' = c with {
+                    phi_dsts = c.phi_dsts.push(gi(f.phi_dsts, ra1 + p, 0)),
+                    phi_srcs = c.phi_srcs.push(gi(f.phi_srcs, ra1 + p, 0)),
+                };
+            }.c
+        } else { cb };
+        (cb2, nid) = ib_push(cb1, op, ty, u0, u1, u2, gi(f.imm, oi, 0), gi(f.secret, oi, 0));
+        (cb2, si(vm, oi, nid))
+    }
+}
+
+local copy_range(
+    f: IrFunc,
+    bd: IrBuild,
+    vmap: [int],
+    lo: int,
+    hi: int,
+    sb: int,
+    ret_ty: int,
+    v_pout: int,
+    v_gid: int,
+) -> (IrBuild, [int]) {
+    r = loop k {
+        initial .cb = bd;
+        initial .vm = vmap;
+        while lo + k < hi;
+        (cb', vm') = copy_inst_one(f, cb, vm, lo + k, sb, ret_ty, v_pout, v_gid);
+    };
+    (r.cb, r.vm)
+}
+
+local emit_sel_diamond(f: IrFunc, bd: IrBuild, vmap: [int], sb: int, si_idx: int, cs: int, cl: int) -> (
+    IrBuild,
+    [int],
+    int,
+    int,
+) {
+    (cond_v, tv_v, fv_v) = (gi(f.a0, si_idx, 0), gi(f.a1, si_idx, 0), gi(f.a2, si_idx, 0));
+    (nb_s, b_t, b_f, b_m) = (bd.ops.len, sb + 1, sb + 2, sb + 3);
+    (cb0, vm0) = copy_range(f, bd, vmap, cs, si_idx, sb, TY[#i64], -1, -1);
+    (c1, _) = ib_push(cb0, IR[#br_if], TY[#i64], gi(vm0, cond_v, 0), b_t, b_f, 0, 0);
+    (bm_bp, po_t) = (c1.ops.len + 2, c1.phi_dsts.len);
+    c2 = c1 with {
+        block_start = c1.block_start.push(nb_s),
+        block_len = c1.block_len.push(c1.ops.len - nb_s),
+        phi_dsts = c1.phi_dsts.push(bm_bp),
+        phi_srcs = c1.phi_srcs.push(gi(vm0, tv_v, 0)),
+    };
+    bt_s = c2.ops.len;
+    (c3, _) = ib_push(c2, IR[#jmp], TY[#i64], b_m, po_t, 1, 0, 0);
+    po_f = c3.phi_dsts.len;
+    c4 = c3 with {
+        block_start = c3.block_start.push(bt_s),
+        block_len = c3.block_len.push(1),
+        phi_dsts = c3.phi_dsts.push(bm_bp),
+        phi_srcs = c3.phi_srcs.push(gi(vm0, fv_v, 0)),
+    };
+    bf_s = c4.ops.len;
+    (c5, _) = ib_push(c4, IR[#jmp], TY[#i64], b_m, po_f, 1, 0, 0);
+    bm_s = c5.ops.len;
+    c6 = c5 with { block_start = c5.block_start.push(bf_s), block_len = c5.block_len.push(1) };
+    (c7, bp_id) = ib_push(c6, IR[#block_param], TY[#f64], 0, 0, 0, 0, 0);
+    (c8, vm2) = copy_range(f, c7, si(vm0, si_idx, bp_id), si_idx + 1, cs + cl, sb, TY[#i64], -1, -1);
+    (
+        c8 with { block_start = c8.block_start.push(bm_s), block_len = c8.block_len.push(c8.ops.len - bm_s) },
+        vm2,
+        po_t,
+        po_f,
+    )
+}
+
+local expand_one_f64_select(f: IrFunc, sb: int, si_idx: int) -> IrFunc {
+    st = loop b {
+        initial .bd = IrBuild(cryptosafe: f.cryptosafe);
+        initial .vmap = fill_ints(f.ops.len, 0);
+        initial .pt = -1;
+        initial .pf = -1;
+        while b < f.num_blocks;
+        (cs, cl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        if b != sb {
+            nb_s = bd.ops.len;
+            (cb1, vm1) = copy_range(f, bd, vmap, cs, cs + cl, sb, TY[#i64], -1, -1);
+            (bd', vmap') = (
+                cb1 with {
+                    block_start = cb1.block_start.push(nb_s),
+                    block_len = cb1.block_len.push(cb1.ops.len - nb_s),
+                },
+                vm1,
+            );
+        } else {
+            (bd', vmap', pt', pf') = emit_sel_diamond(f, bd, vmap, sb, si_idx, cs, cl);
+        };
+    };
+    r = loop k {
+        initial .pd = st.bd.phi_dsts;
+        initial .ps = st.bd.phi_srcs;
+        while k < st.bd.phi_dsts.len;
+        if k != st.pt && k != st.pf {
+            (pd', ps') = (si(pd, k, gi(st.vmap, gi(pd, k, 0), 0)), si(ps, k, gi(st.vmap, gi(ps, k, 0), 0)));
+        };
+    };
+    ib_finish(st.bd with { phi_dsts = r.pd, phi_srcs = r.ps })
+}
+
+local expand_f64_selects(ir0: IrFunc) -> IrFunc = loop step {
+    initial .cur = ir0;
+    initial .done = false;
+    while step < GPU_FE_K[#max_sel] && !done;
+    (sb, si_idx) = loop b {
+        initial .res = (-1, -1);
+        while b < cur.num_blocks && res[1] < 0;
+        (bs, bl) = (gi(cur.block_start, b, 0), gi(cur.block_len, b, 0));
+        res' = loop k {
+            initial .h = res;
+            while k < bl && h[1] < 0;
+            if gi(cur.ops, bs + k, -1) == IR[#select] && gi(cur.types, bs + k, TY[#i64]) == TY[#f64] {
+                h' = (b, bs + k);
+            };
+        }.h;
+    }.res;
+    (done', cur') = if si_idx < 0 then (true, cur) else (false, expand_one_f64_select(cur, sb, si_idx));
+}.cur;
+
+local wrap_multi_scalar_to_ptr_mode(f: IrFunc, p_cnt: int, p_types: [int], ret_ty: int) -> IrFunc {
+    b0 = IrBuild(cryptosafe: f.cryptosafe);
+    (b1, v_pin) = ib_push(b0, IR[#param], TY[#word_ptr], 0, 0, 0, 0, 0);
+    (b2, v_pout) = ib_push(b1, IR[#param], TY[#word_ptr], 0, 0, 0, 1, 0);
+    (b3, v_gid) = ib_push(b2, IR[#param], TY[#i64], 0, 0, 0, 2, 0);
+    (b4, _) = ib_push(b3, IR[#param], TY[#i64], 0, 0, 0, 3, 0);
+    (b5, v_st) = ib_push(b4, IR[#const_i64], TY[#i64], 0, 0, 0, p_cnt * GPU_FE_K[#lane_bytes], 0);
+    (b6, v_off) = ib_push(b5, IR[#mul], TY[#i64], v_gid, v_st, 0, 0, 0);
+    (b7, v_base) = ib_push(b6, IR[#add], TY[#word_ptr], v_pin, v_off, 0, 0, 0);
+    ld = loop j {
+        initial .cb = b7;
+        initial .vm = fill_ints(f.ops.len, 0);
+        while j < p_cnt;
+        pt = gi(p_types, j, TY[#i64]);
+        lop = if pt == TY[#f64] then IR[#load_f64] else IR[#load_i64];
+        (cb2, lid) = ib_push(cb, lop, pt, v_base, 0, 0, j * GPU_FE_K[#lane_bytes], 0);
+        (cb', vm') = (cb2, si(vm, j, lid));
+    };
+    st = loop b {
+        initial .bd = ld.cb;
+        initial .vmap = ld.vm;
+        while b < f.num_blocks;
+        (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        (nb_s, lo) = (if b == 0 then 0 else bd.ops.len, if b == 0 then bs + p_cnt else bs);
+        (cb1, vm1) = copy_range(f, bd, vmap, lo, bs + bl, -1, ret_ty, v_pout, v_gid);
+        (bd', vmap') = (
+            cb1 with {
+                block_start = cb1.block_start.push(nb_s),
+                block_len = cb1.block_len.push(cb1.ops.len - nb_s),
+            },
+            vm1,
+        );
+    };
+    pd = for k in 0..<st.bd.phi_dsts.len { gi(st.vmap, gi(st.bd.phi_dsts, k, 0), 0) };
+    ps = for k in 0..<st.bd.phi_srcs.len { gi(st.vmap, gi(st.bd.phi_srcs, k, 0), 0) };
+    ib_finish(st.bd with { phi_dsts = pd, phi_srcs = ps })
+}
+
+local mk_gpu_unit(
+    sig: FnSig,
+    p_types: [int],
+    ret_ty: int,
+    is_cs: bool,
+    is_ms: bool,
+    ir_f: IrFunc,
+) -> GpuKernelUnit = GpuKernelUnit(
+    name: sig.name,
+    sym_idx: sig.sym_idx,
+    param_names: sig.param_names,
+    param_types: p_types,
+    ret_type: ret_ty,
+    is_cryptosafe: is_cs,
+    is_multi_scalar: is_ms,
+    ir: ir_f,
+);
+
+local finalize_gpu_unit(sig: FnSig, ir2: IrFunc, is_cs: bool) -> #ok(GpuKernelUnit) | #err(Utf8String) {
+    b0_len = gi(ir2.block_len, 0, 0);
+    p_cnt = loop k {
+        initial .c = 0;
+        while k < b0_len && gi(ir2.ops, k, -1) == IR[#param];
+        c' = c + 1;
+    }.c;
+    if p_cnt <= 0 { #err("GPU kernel `" ++ sig.name ++ "` requires at least one parameter") } else {
+        p_types = for k in 0..<p_cnt { gi(ir2.types, k, TY[#i64]) };
+        ret_ty = loop i {
+            initial .rt = TY[#i64];
+            initial .f = false;
+            while i < ir2.ops.len && !f;
+            if gi(ir2.ops, i, -1) == IR[#ret] {
+                (rt', f') = (gi(ir2.types, gi(ir2.a0, i, 0), TY[#i64]), true);
+            };
+        }.rt;
+        (p0_ty, p1_ty) = (gi(p_types, 0, TY[#i64]), gi(p_types, 1, TY[#i64]));
+        is_dir = p_cnt == 1 && p0_ty != TY[#word_ptr]
+            || p_cnt >= 2 && p_cnt <= 4 && p0_ty == TY[#word_ptr] && p1_ty == TY[#word_ptr];
+        all_sc = loop k {
+            initial .ok = true;
+            while k < p_cnt && ok;
+            t = gi(p_types, k, -1);
+            ok' = t == TY[#f64] || t == TY[#i64];
+        }.ok;
+        if !is_dir && !all_sc {
+            #err("GPU kernel `" ++ sig.name ++ "` has unsupported parameter type")
+        } else {
+            ir_f = if is_dir then ir2 else wrap_multi_scalar_to_ptr_mode(ir2, p_cnt, p_types, ret_ty);
+            match zir_gpu_analyze(ir_f) {
+                (is ZirGpuPlan) -> #ok(mk_gpu_unit(sig, p_types, ret_ty, is_cs, !is_dir, ir_f)),
+                (err is ZirGpuError) -> #err(format_gpu_err(sig.name, err)),
+            }
+        }
+    }
+}
+
+local lower_one_gpu_kernel(sig: FnSig, opt_irs: [IrFunc], exts: ExtPool) -> #ok(GpuKernelUnit)
+    | #err(Utf8String) = match opt_irs[sig.sym_idx] {
+    #outOfBounds -> #err("missing lowered IR for GPU kernel `" ++ sig.name ++ "`"),
+    ir0 -> if sig.is_cryptosafe || ir0.cryptosafe {
+        #ok(mk_gpu_unit(sig, [], TY[#i64], true, false, ir0 with { cryptosafe = true }))
+    } else {
+        match inline_remaining_ws_calls(ir0, opt_irs, sig.sym_idx, sig.name) {
+            #err(e) -> #err(e),
+            #ok(ir1) -> match check_no_host_ops(ir1, sig.name, opt_irs.len, exts) {
+                #err(e) -> #err(e),
+                #ok -> finalize_gpu_unit(sig, expand_f64_selects(ir1), false),
+            },
+        }
+    },
+};
+
+local select_entry_kernels(fns: [FnSig], entry_idx: int) -> [int] {
+    st = loop i {
+        initial .pub_ids: [int] = [];
+        initial .all_ids: [int] = [];
+        while i < fns.len;
+        match fns[i] {
+            #outOfBounds -> {},
+            s -> if s.unit_idx == entry_idx && !s.is_foreign && !s.is_method {
+                (all_ids', pub_ids') = (all_ids.push(i), if !s.is_local then pub_ids.push(i) else pub_ids);
+            },
+        };
+    };
+    if st.pub_ids.len > 0 then st.pub_ids else st.all_ids
+}
+
+/// Parses, statically checks, lowers, optimizes, and validates all entry-module GPU kernels in [sources].
+lower_workspace_to_gpu_ir(sources: Map(Utf8String, Utf8String), entry_name: Utf8String) -> #ok(
+    [GpuKernelUnit],
+)
+    | #err(Utf8String) = match build_workspace_env(sources, entry_name) {
+    #err(e) -> #err(compile_err_message(#err(e))),
+    (ws is WorkspaceEnv) -> match run_workspace_static_checks(ws) {
+        #err(e) -> #err(compile_err_message(#err(e))),
+        #ok -> match lower_ws_boxed(ws) {
+            #err(e) -> #err(compile_err_message(#err(e))),
+            (lw is LoweredWs) -> {
+                opt_irs = optimize_workspace_full(lw.fns, lw.irs, lw.exts);
+                k_ids = select_entry_kernels(lw.fns, ws.entry_idx);
+                if k_ids.len == 0 {
+                    #err("no GPU kernel function found in entry module `" ++ entry_name ++ "`")
+                } else {
+                    st = loop k {
+                        initial .units: [GpuKernelUnit] = [];
+                        initial .err = "";
+                        while k < k_ids.len && err == "";
+                        match lw.fns[gi(k_ids, k, -1)] {
+                            #outOfBounds -> {
+                                err' = "missing GPU kernel signature";
+                            },
+                            sig -> match lower_one_gpu_kernel(sig, opt_irs, lw.exts) {
+                                #err(m) -> {
+                                    err' = m;
+                                },
+                                #ok(u) -> {
+                                    units' = units.push(u);
+                                },
+                            },
+                        };
+                    };
+                    if st.err != "" then #err(st.err) else #ok(st.units)
+                }
+            },
+        },
+    },
+};

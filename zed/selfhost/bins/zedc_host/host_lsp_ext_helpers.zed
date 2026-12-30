@@ -1,0 +1,489 @@
+//! Pure LSP 3.17 helper handlers (`completion`, `codeAction`, unopened-import & `.zed_meta` preloading,
+//! Tier-3 `.zed_meta` definition resolution) for standalone host-only `zedc lsp` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bins.zedc_host.host_lsp_enc.{host_write_lsp_range};
+import driver.lsp_session.code_actions.{
+    CodeActionDiagInput,
+    CodeActionTextEdit,
+    LspCodeAction,
+    collect_code_actions,
+};
+import driver.lsp_session.completion.{completion_kind_lsp_code};
+import driver.lsp_session.completion_builtin.{complete_builtin_at_cursor};
+import lsp.doc_links_scope.{build_doc_module_scope};
+import lsp.doc_links_source.{extract_source_target_info_at_lc};
+import lsp.doc_links_types.{DocSymbolEntry};
+import lsp.lib_meta_provider.{
+    LibMetaIndex,
+    find_lib_completions,
+    format_lib_symbol_hover_md,
+    load_lib_meta_from_dylib_bytes,
+    load_lib_meta_from_zir_bytes,
+    lookup_lib_symbol,
+    parse_lib_meta_json,
+    resolve_lib_definition,
+};
+import span.types.{file_id_new};
+import syntax.ast.dot_assign.{SyntaxMode};
+import syntax.format.canon.{format_source_canonical_with_mode};
+import syntax.format.text_util.{str_ends_with, str_starts_with};
+import zedc.core.json_writer.{
+    JsonWriter,
+    jw_begin_field_arr,
+    jw_begin_field_obj,
+    jw_begin_obj,
+    jw_end_arr,
+    jw_end_obj,
+    jw_field_bool,
+    jw_field_int,
+    jw_field_str,
+    jw_finish,
+    jw_new,
+    jw_str_val,
+};
+import zedc.core.text.{path_join, path_parent, str_contains, str_find_from, str_join, str_slice_bytes_safe};
+import zedc.lsp_code_action_rpc.{encode_code_actions_resp};
+import zedc.lsp_json.{lsp_pos_to_byte_offset};
+import zedc.lsp_json_lex.{JsonDoc, RpcId, json_as_arr, json_as_str, json_as_usize, json_get};
+import zedc.lsp_reflow.{begin_rpc_response};
+import zedc.mcp_patch_rpc_types.{decode_file_uri_to_path};
+
+local type Str = Utf8String;
+
+/// Converts [id] into raw JSON text for `lsp.sym_ref_rpc` and `lsp.lib_meta_provider` encoders.
+host_lsp_rpc_id_json(id: RpcId) -> Str = match id {
+    #rpcNull -> "null",
+    #rpcNum(n) -> n,
+    #rpcStr(s) -> jw_finish(jw_str_val(jw_new(), s)),
+};
+
+/// Returns `true` iff ASCII byte [b] is a valid Zed identifier character.
+host_lsp_is_ident_byte(b: int) -> bool = b >= 65 && b <= 90
+    || b >= 97 && b <= 122
+    || b >= 48 && b <= 57
+    || b == 95;
+
+/// Safe byte lookup into [bs] returning `0` when [idx] is out of bounds.
+host_lsp_byte_at(bs: Bytes, idx: int) -> int = if idx >= 0 && idx < bs.len then bs[idx] else 0;
+
+local sym_kind_to_completion_kind(k: Str) -> int = if k == "function" then 3 else if k
+    == "method" then 2 else if k == "struct" then 22 else if k == "interface" then 8 else if k
+    == "type" then 25 else if k == "field" then 5 else if k == "const" then 21 else if k
+    == "module" then 9 else if k == "atom" then 20 else 6;
+
+local try_parse_meta_text(path: Str, txt: Str, src_root: Str) -> LibMetaIndex | #none {
+    bs = txt.bytes();
+    match load_lib_meta_from_dylib_bytes(path, bs, src_root) {
+        #ok(idx) -> idx,
+        #err(_) -> match load_lib_meta_from_zir_bytes(path, bs, src_root) {
+            #ok(idx) -> idx,
+            #err(_) -> match parse_lib_meta_json(path, txt, 1, #dylibZedMeta, src_root) {
+                #ok(idx) -> idx,
+                #err(_) -> #none,
+            },
+        },
+    }
+}
+
+local has_open_sibling(docs: Map(Str, Str), stem: Str) -> bool = docs.keys.any(
+    u -> str_ends_with(u, "/" ++ stem ++ ".zed")
+        || str_ends_with(u, "/" ++ stem ++ "/lib.zed")
+        || u == stem ++ ".zed",
+);
+
+local try_read_first(cands: [Str], read_file: Str -> #ok(Str) | #err(Str)) -> (Str, Str) | #none = loop i {
+    initial .hit: (Str, Str) | #none = #none;
+    while i < cands.len && hit is #none;
+    p = cands[i];
+    if p.byte_len > 0 {
+        hit' = match read_file(p) { #ok(txt) -> (p, txt), #err(_) -> #none };
+    };
+}.hit;
+
+/// Preloads unopened imported `.zed` modules and `.zed_meta` sidecars via [read_file] for [uri]/[src].
+host_lsp_preload_imports(
+    uri: Str,
+    src: Str,
+    docs: Map(Str, Str),
+    mode: SyntaxMode,
+    read_file: Str -> #ok(Str) | #err(Str),
+) -> (Map(Str, Str), [LibMetaIndex]) {
+    base_docs = docs.set(uri, src);
+    p0 = match decode_file_uri_to_path(uri) { #none -> "", dp -> dp };
+    dir = if p0.byte_len > 0 then path_parent(p0) else "";
+    pdir = if dir.byte_len > 0 then path_parent(dir) else "";
+    scope = build_doc_module_scope(uri, src, mode);
+    st = loop i {
+        initial .d = base_docs;
+        initial .ms: [LibMetaIndex] = [];
+        while i < scope.imports.len;
+        stem = str_join(scope.imports[i].module_path, "/");
+        if stem.byte_len > 0 && !has_open_sibling(d, stem) {
+            cands = if dir.byte_len > 0 {
+                [
+                    path_join(dir, stem ++ ".zed"),
+                    path_join(dir, stem ++ "/lib.zed"),
+                    path_join(pdir, stem ++ ".zed"),
+                    path_join(pdir, stem ++ "/lib.zed"),
+                ]
+            } else { [stem ++ ".zed", stem ++ "/lib.zed"] };
+            match try_read_first(cands, read_file) {
+                #none -> {
+                    mcands = if dir.byte_len > 0 {
+                        [path_join(dir, stem ++ ".zed_meta"), path_join(pdir, stem ++ ".zed_meta")]
+                    } else { [stem ++ ".zed_meta"] };
+                    match try_read_first(mcands, read_file) {
+                        #none -> {},
+                        (mp, mtxt) -> match try_parse_meta_text(mp, mtxt, dir) {
+                            #none -> {},
+                            idx -> {
+                                ms*.push(idx);
+                            },
+                        },
+                    };
+                },
+                (fp, txt) -> {
+                    d*.set("file://" ++ fp, txt);
+                },
+            };
+        };
+    };
+    (st.d, st.ms)
+}
+
+local extract_ident_prefix(src: Str, cursor_byte: int) -> Str {
+    bs = src.bytes();
+    hi = min(max(cursor_byte, 0), bs.len);
+    lo = loop {
+        initial .p = hi;
+        while p > 0 && host_lsp_is_ident_byte(host_lsp_byte_at(bs, p - 1));
+        p' = p - 1;
+    }.p;
+    str_slice_bytes_safe(src, lo, hi)
+}
+
+local write_comp_item(w: JsonWriter, label: Str, kind: int, detail: Str, doc_md: Str) -> JsonWriter {
+    o0 = jw_field_str(
+        jw_field_int(jw_field_str(jw_begin_obj(w), "label", label), "kind", kind),
+        "detail",
+        detail,
+    );
+    o1 = if doc_md.byte_len > 0 {
+        jw_end_obj(
+            jw_field_str(
+                jw_field_str(jw_begin_field_obj(o0, "documentation"), "kind", "markdown"),
+                "value",
+                doc_md,
+            ),
+        )
+    } else { o0 };
+    jw_end_obj(o1)
+}
+
+local append_scope_completions(
+    w0: JsonWriter,
+    seen0: Map(Str, bool),
+    syms: [DocSymbolEntry],
+    prefix: Str,
+    only_pub: bool,
+) -> (JsonWriter, Map(Str, bool)) {
+    st = loop i {
+        initial .w = w0;
+        initial .seen = seen0;
+        while i < syms.len;
+        s = syms[i];
+        if (!only_pub || !s.is_local)
+            && !seen.contains(s.name)
+            && (prefix.byte_len == 0 || str_starts_with(s.name, prefix)) {
+            doc_s = s.doc_summary else #none -> @sentinel "";
+            w' = write_comp_item(w, s.name, sym_kind_to_completion_kind(s.kind), s.signature_line, doc_s);
+            seen*.set(s.name, true);
+        };
+    };
+    (st.w, st.seen)
+}
+
+/// Handles `textDocument/completion` across open workspace decls, imported modules, `.zed_meta`, and
+/// builtins.
+handle_host_lsp_completion(
+    id: RpcId,
+    uri: Str,
+    src: Str,
+    all_docs: Map(Str, Str),
+    metas: [LibMetaIndex],
+    line: int,
+    u16_col: int,
+    mode: SyntaxMode,
+) -> Str {
+    cbyte = lsp_pos_to_byte_offset(src, line, u16_col);
+    prefix = extract_ident_prefix(src, cbyte);
+    cur_scope = build_doc_module_scope(uri, src, mode);
+    r0 = jw_begin_field_arr(
+        jw_field_bool(jw_begin_field_obj(begin_rpc_response(id), "result"), "isIncomplete", false),
+        "items",
+    );
+    (w1, seen1) = append_scope_completions(r0, Map(), cur_scope.top_symbols, prefix, false);
+    ks = all_docs.keys;
+    st_docs = loop i {
+        initial .w = w1;
+        initial .seen = seen1;
+        while i < ks.len;
+        u = ks[i];
+        if u != uri {
+            ds = all_docs.get(u) else #notFound -> @sentinel "";
+            if ds.byte_len > 0 {
+                sc = build_doc_module_scope(u, ds, mode);
+                (nw, ns) = append_scope_completions(w, seen, sc.top_symbols, prefix, true);
+                w' = nw;
+                seen' = ns;
+            };
+        };
+    };
+    st_meta = loop i {
+        initial .w = st_docs.w;
+        initial .seen = st_docs.seen;
+        while i < metas.len;
+        idx = metas[i];
+        msyms = find_lib_completions(idx, prefix);
+        st_m = loop j {
+            initial .mw = w;
+            initial .ms = seen;
+            while j < msyms.len;
+            sym = msyms[j];
+            if !ms.contains(sym.name) {
+                mw' = write_comp_item(
+                    mw,
+                    sym.name,
+                    sym_kind_to_completion_kind(sym.kind),
+                    sym.signature,
+                    format_lib_symbol_hover_md(idx, sym),
+                );
+                ms*.set(sym.name, true);
+            };
+        };
+        w' = st_m.mw;
+        seen' = st_m.ms;
+    };
+    builtins = complete_builtin_at_cursor(src, cbyte, #any);
+    w_fin = loop i {
+        initial .w = st_meta.w;
+        initial .seen = st_meta.seen;
+        while i < builtins.len;
+        bi = builtins[i];
+        if !seen.contains(bi.label) {
+            w' = write_comp_item(w, bi.label, completion_kind_lsp_code(bi.kind), bi.detail, "");
+            seen*.set(bi.label, true);
+        };
+    }.w;
+    jw_finish(jw_end_obj(jw_end_obj(jw_end_arr(w_fin))))
+}
+
+local parse_ca_pos(doc: JsonDoc, pid: int | #none) -> (int, int) | #none = match pid {
+    #none -> #none,
+    p -> match (json_get(doc, p, "line"), json_get(doc, p, "character")) {
+        ((lid is int), (cid is int)) -> match (json_as_usize(doc, lid), json_as_usize(doc, cid)) {
+            ((l is int), (c is int)) -> (l, c),
+            _ -> #none,
+        },
+        _ -> #none,
+    },
+};
+
+local parse_ca_range(doc: JsonDoc, obj_id: int, src: Str) -> (int, int) = match json_get(
+    doc,
+    obj_id,
+    "range",
+) {
+    #none -> (0, src.byte_len),
+    rid -> {
+        sb = match parse_ca_pos(doc, json_get(doc, rid, "start")) {
+            #none -> 0,
+            (sl, sc) -> lsp_pos_to_byte_offset(src, sl, sc),
+        };
+        eb = match parse_ca_pos(doc, json_get(doc, rid, "end")) {
+            #none -> sb,
+            (el, ec) -> max(lsp_pos_to_byte_offset(src, el, ec), sb),
+        };
+        (sb, eb)
+    },
+};
+
+local parse_ca_diags(
+    doc: JsonDoc,
+    params_id: int | #none,
+    src: Str,
+) -> [CodeActionDiagInput] = match params_id {
+    #none -> [],
+    pid -> match json_get(doc, pid, "context") {
+        #none -> [],
+        ctx -> match json_get(doc, ctx, "diagnostics") {
+            #none -> [],
+            da -> match json_as_arr(doc, da) {
+                #none -> [],
+                ids -> loop i {
+                    initial .out: [CodeActionDiagInput] = [];
+                    while i < ids.len;
+                    did = ids[i];
+                    (sb, eb) = parse_ca_range(doc, did, src);
+                    code = match json_get(doc, did, "code") {
+                        #none -> "",
+                        cid -> json_as_str(doc, cid) else #none -> @sentinel "",
+                    };
+                    msg = match json_get(doc, did, "message") {
+                        #none -> "",
+                        mid -> json_as_str(doc, mid) else #none -> @sentinel "",
+                    };
+                    out*.push(
+                        CodeActionDiagInput(
+                            start_byte: sb,
+                            end_byte: eb,
+                            code:,
+                            message: msg,
+                            candidates: [],
+                        ),
+                    );
+                }.out,
+            },
+        },
+    },
+};
+
+local collect_extra_code_actions(
+    src: Str,
+    diags: [CodeActionDiagInput],
+    rs: int,
+    re: int,
+    mode: SyntaxMode,
+) -> [LspCodeAction] {
+    a0: [LspCodeAction] = [];
+    need_else = diags.any(d -> str_contains(d.message, "divByZero") || str_contains(d.code, "DIV"))
+        || str_contains(str_slice_bytes_safe(src, rs, max(re, rs)), " div ")
+            && !str_contains(src, "else #divByZero");
+    a1 = if need_else {
+        ins = if re > rs then re else str_find_from(src, ";", rs);
+        pos = if ins >= 0 then ins else src.byte_len;
+        a0.push(
+            LspCodeAction(
+                title: "Add `else #divByZero -> 0` handler",
+                kind: "quickfix",
+                diagnostic_code: "E_DIV_BY_ZERO",
+                is_preferred: true,
+                edits: [
+                    CodeActionTextEdit(start_byte: pos, end_byte: pos, new_text: " else #divByZero -> 0"),
+                ],
+            ),
+        )
+    } else { a0 };
+    scope = build_doc_module_scope("", src, mode);
+    a2 = loop i {
+        initial .acc = a1;
+        while i < scope.imports.len;
+        imp = scope.imports[i];
+        rest = str_slice_bytes_safe(src, imp.end_byte, src.byte_len);
+        if imp.item_name.byte_len > 0 && !str_contains(rest, imp.item_name) {
+            nl = str_find_from(src, "\n", imp.end_byte);
+            end_b = if nl >= 0 then nl + 1 else src.byte_len;
+            acc*.push(
+                LspCodeAction(
+                    title: "Remove unused import `" ++ imp.item_name ++ "`",
+                    kind: "quickfix",
+                    diagnostic_code: "W_UNUSED_IMPORT",
+                    is_preferred: false,
+                    edits: [CodeActionTextEdit(start_byte: imp.start_byte, end_byte: end_b, new_text: "")],
+                ),
+            );
+        };
+    }.acc;
+    match format_source_canonical_with_mode(file_id_new(0), src, mode) {
+        (#parseFailed(_) | #reparseFailed(_) | #astMismatch(_) | #commentRelocated(_)) -> a2,
+        out -> if out.formatted != src {
+            a2.push(
+                LspCodeAction(
+                    title: "Format document",
+                    kind: "source.format",
+                    diagnostic_code: "",
+                    is_preferred: false,
+                    edits: [
+                        CodeActionTextEdit(start_byte: 0, end_byte: src.byte_len, new_text: out.formatted),
+                    ],
+                ),
+            )
+        } else { a2 },
+    }
+}
+
+/// Handles `textDocument/codeAction` (quick fixes for `else #atom`, diagnostics, unused imports, formatting).
+handle_host_lsp_code_action(
+    id: RpcId,
+    uri: Str,
+    src: Str,
+    doc: JsonDoc,
+    params_id: int | #none,
+    mode: SyntaxMode,
+) -> Str {
+    (rs, re) = match params_id { #none -> (0, src.byte_len), pid -> parse_ca_range(doc, pid, src) };
+    diags = parse_ca_diags(doc, params_id, src);
+    base = collect_code_actions(src, diags, rs, re);
+    extra = collect_extra_code_actions(src, diags, rs, re, mode);
+    all = loop i {
+        initial .acc = base;
+        while i < extra.len;
+        acc*.push(extra[i]);
+    }.acc;
+    encode_code_actions_resp(id, uri, src, all)
+}
+
+/// Resolves Tier-3 `.zed_meta` definition location for the symbol at `(line, sc)` in [src].
+handle_host_lsp_meta_definition(
+    id: RpcId,
+    src: Str,
+    line: int,
+    sc: int,
+    metas: [LibMetaIndex],
+    read_file: Str -> #ok(Str) | #err(Str),
+) -> Str | #none {
+    tgt = extract_source_target_info_at_lc(src, line, sc);
+    if tgt.leaf.byte_len == 0 { #none } else {
+        loop i {
+            initial .hit: Str | #none = #none;
+            while i < metas.len && hit is #none;
+            idx = metas[i];
+            match lookup_lib_symbol(idx, tgt.leaf) {
+                #none -> {},
+                sym -> {
+                    sfiles: Map(Str, Str) = match idx.src_root {
+                        #none -> Map(),
+                        root -> if sym.src_rel_path.byte_len > 0 {
+                            fp = path_join(root, sym.src_rel_path);
+                            match read_file(fp) { #ok(t) -> Map().set(fp, t), #err(_) -> Map() }
+                        } else { Map() },
+                    };
+                    match resolve_lib_definition(idx, tgt.leaf, sfiles) {
+                        #none -> if sym.src_rel_path.byte_len > 0 && sym.src_line >= 0 {
+                            ln = sym.src_line;
+                            col = max(sym.src_col, 0);
+                            u = match idx.src_root {
+                                #none -> "file://" ++ sym.src_rel_path,
+                                root -> "file://" ++ path_join(root, sym.src_rel_path),
+                            };
+                            r0 = jw_field_str(jw_begin_field_obj(begin_rpc_response(id), "result"), "uri", u);
+                            r1 = host_write_lsp_range(r0, "range", ln, col, ln, col + sym.name.byte_len);
+                            hit' = jw_finish(jw_end_obj(jw_end_obj(r1)));
+                        },
+                        loc -> {
+                            r0 = jw_field_str(
+                                jw_begin_field_obj(begin_rpc_response(id), "result"),
+                                "uri",
+                                loc.uri,
+                            );
+                            r1 = host_write_lsp_range(r0, "range", loc.line, loc.col, loc.line, loc.end_col);
+                            hit' = jw_finish(jw_end_obj(jw_end_obj(r1)));
+                        },
+                    };
+                },
+            };
+        }.hit
+    }
+}

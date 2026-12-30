@@ -1,13 +1,14 @@
 //! Surface `mix(fn, static_arg, ...)` partial evaluation lowering (`PortCaps = []`) for top-level bindings
 //! (`spec_inc = mix(interp, 0);`) and local expressions (`f = mix(interp, 0); f(41)`), specializing scalar,
-//! struct, tuple, array, record, tagged-atom, `const_fns`, pure function-call, and fnref static arguments.
+//! struct, tuple, array, record, tagged-atom, `const_fns`, pure function-call, fnref, and cross-module
+//! (`mix(mod.fn, s0)` / imported `mix(fn, s0)`) static arguments across `WorkspaceEnv`.
 
 PortCaps = [];
 
-import intern.interner.{StringInterner};
-import ir.{IrFunc};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import ir.{IR_CALL, IrFunc, TY_F64, TY_I64};
 import ir_validate.{ir_validate};
-import syntax.ast.{AstArena, arena_expr};
+import syntax.ast.{AstArena, arena_decl, arena_expr};
 import syntax.ast.decl_item.{DeclBind};
 import syntax.ast.expr_ops.{CallArg, Param};
 import syntax.ast.ids.{DeclId, ExprId};
@@ -16,7 +17,9 @@ import stage1_driver.ir_build as ib;
 import stage1_driver.ir_build_ext.{irb_sym_addr_pc32};
 import stage1_driver.ir_opt_cfg_simplify.{optimize_cfg_simplify_fn};
 import stage1_driver.ir_opt_sccp.{optimize_sccp_fn};
+import stage1_driver.lower_agg.{make_struct_agg};
 import stage1_driver.lower_box as lb;
+import stage1_driver.lower_builtins_ext.{coerce_f64_vreg};
 import stage1_driver.lower_call_typecheck as lct;
 import stage1_driver.lower_compile.{lower_compile_builtin};
 import stage1_driver.lower_frames as lf;
@@ -25,8 +28,11 @@ import stage1_driver.lower_mix_const_aux.{MixEv, mix_coerce_val};
 import stage1_driver.lower_mix_scope as msc;
 import stage1_driver.lower_mix_scope_aux.{mix_check_and_rescale_dyn_args, mix_finish_prepared_st};
 import stage1_driver.lower_mix_sig as ms;
+import stage1_driver.lower_ret.{emit_mark_pair_fields};
+import stage1_driver.lower_util.{flatten_lower_val};
+import stage1_driver.s1_types.{S1Type, s1_type_is_tagged};
 import stage1_driver.static_units_table.{build_unit_mod_tbl};
-import stage1_driver.static_units_table_shape.{UnitModTbl};
+import stage1_driver.static_units_table_shape.{UnitModTbl, u_unwrap_decl};
 import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, empty_fn_sig, err_check, err_lower};
 
 local type Str = Utf8String;
@@ -45,21 +51,59 @@ is_mix_call_expr(arena: AstArena, it: Sym, eid: ExprId) -> bool = ms.mix_is_call
 local resolve_mix_chain(a: AstArena, it: Sym, me: ModuleEnv, ui: int, eid: ExprId) -> ms.MixChain
     | #none = ms.mix_resolve_chain_in(a, it, me.fns, me.fn_by_name, ui, eid);
 
+local is_same_unit_fn_decl(a: AstArena, it: Sym, sig: FnSig, tnm: Str) -> bool = if tnm.contains(".")
+    || sig.decl_id < 0
+    || sig.decl_id >= a.decls.len { false } else {
+    match arena_decl(a, u_unwrap_decl(a, sig.decl_id)) {
+        #function(f) -> interner_resolve_or_empty(it, f.name) == sig.name,
+        #bind(db) -> db.targets.len == 1
+            && match db.targets[0] { #name(s) -> interner_resolve_or_empty(it, s) == sig.name, _ -> false },
+        _ -> false,
+    }
+};
+
+local resolve_cross_unit_mix(ro: lf.LowerRo, eid: ExprId) -> (FnSig, [ExprId], ExprId)
+    | #none = match arena_expr(ro.arena, eid) {
+    #call(c) -> match ms.mix_extract_arg_eids(c.args) {
+        #none -> #none,
+        seids -> {
+            tnm = msc.mix_extract_target_name_qual(ro.arena, ro.it, ro.mod_env.unit_aliases, c.args);
+            fi = ro.mod_env.fn_by_name.get(tnm) else #notFound -> @sentinel -1;
+            if fi < 0 || fi >= ro.mod_env.fns.len { #none } else {
+                ts = ro.mod_env.fns[fi];
+                ok = ts.unit_idx != ro.unit_idx && ts.unit_idx >= 0 && ts.unit_idx < ro.unit_views.len;
+                if ok && !ts.is_foreign && !ts.is_method && seids.len <= ts.arity {
+                    (ts, seids, c.callee)
+                } else { #none }
+            }
+        },
+    },
+    _ -> #none,
+};
+
 /// Returns `true` iff local `mix(...)` call [eid] can be statically specialized into a zero-capture closure.
 is_static_mix_specializable(
-    arena: AstArena,
+    a: AstArena,
     it: Sym,
-    mod_env: ModuleEnv,
+    me: ModuleEnv,
     eid: ExprId,
-) -> bool = if !ms.mix_is_call_expr(arena, it, eid) || mod_env.fn_by_name.contains("mix") { false } else {
-    match arena_expr(arena, eid) {
-        #call(c) -> if msc.mix_scope_shadowed(arena, it, eid, c.args, true) { false } else {
-            fi = mod_env.fn_by_name.get(ms.mix_extract_target_name(arena, it, c.args))
-                else #notFound -> @sentinel -1;
-            if fi < 0 || fi >= mod_env.fns.len { false } else {
-                match resolve_mix_chain(arena, it, mod_env, mod_env.fns[fi].unit_idx, eid) {
-                    #none -> false,
-                    ch -> mix_are_static_args(arena, it, mod_env, ch.static_eids),
+) -> bool = if !ms.mix_is_call_expr(a, it, eid) || me.fn_by_name.contains("mix") { false } else {
+    match arena_expr(a, eid) {
+        #call(c) -> if msc.mix_scope_shadowed(a, it, eid, c.args, true) { false } else {
+            tnm = msc.mix_extract_target_name_qual(a, it, me.unit_aliases, c.args);
+            fi = me.fn_by_name.get(tnm) else #notFound -> @sentinel -1;
+            if fi < 0 || fi >= me.fns.len { false } else {
+                ts = me.fns[fi];
+                if ts.is_foreign || ts.is_method { false } else if is_same_unit_fn_decl(a, it, ts, tnm) {
+                    match resolve_mix_chain(a, it, me, ts.unit_idx, eid) {
+                        #none -> false,
+                        ch -> mix_are_static_args(a, it, me, ch.static_eids),
+                    }
+                } else {
+                    match ms.mix_extract_arg_eids(c.args) {
+                        #none -> false,
+                        seids -> seids.len <= ts.arity && mix_are_static_args(a, it, me, seids),
+                    }
                 }
             }
         },
@@ -70,7 +114,7 @@ is_static_mix_specializable(
 local add_mix_sig(
     acc: EnvAccum,
     db: DeclBind,
-    tsig: FnSig,
+    ts: FnSig,
     ui: int,
     upfx: Str,
     iid: DeclId,
@@ -86,24 +130,21 @@ local add_mix_sig(
         name = nm,
         export_name = exp,
         decl_id = iid,
-        param_names = tsig.param_names.slice(ns, tsig.param_names.len),
-        param_types = tsig.param_types.slice(ns, tsig.param_types.len),
-        param_secret = tsig.param_secret.slice(ns, tsig.param_secret.len),
-        ret_type = tsig.ret_type,
-        arity = tsig.arity - ns,
+        param_names = ts.param_names.slice(ns, ts.param_names.len),
+        param_types = ts.param_types.slice(ns, ts.param_types.len),
+        param_secret = ts.param_secret.slice(ns, ts.param_secret.len),
+        ret_type = ts.ret_type,
+        arity = ts.arity - ns,
         is_local = db.is_local,
-        is_cryptosafe = tsig.is_cryptosafe,
+        is_cryptosafe = ts.is_cryptosafe,
     };
-    pfns = if db.is_local then acc.pub_fns else acc.pub_fns.set(nm, idx);
-    pnms = if db.is_local then acc.pub_fn_names else acc.pub_fn_names.push(nm);
-    povs = if db.is_local then acc.pub_fn_overloads else acc.pub_fn_overloads.set(nm, [idx]);
     acc with {
         fns = acc.fns.push(sig),
         fn_by_name = acc.fn_by_name.set(nm, idx),
-        pub_fns = pfns,
-        pub_fn_names = pnms,
+        pub_fns = if db.is_local then acc.pub_fns else acc.pub_fns.set(nm, idx),
+        pub_fn_names = if db.is_local then acc.pub_fn_names else acc.pub_fn_names.push(nm),
         fn_overloads = acc.fn_overloads.set(nm, [idx]),
-        pub_fn_overloads = povs,
+        pub_fn_overloads = if db.is_local then acc.pub_fn_overloads else acc.pub_fn_overloads.set(nm, [idx]),
         exports = acc.exports.insert(exp),
         local_names = ln,
     }
@@ -111,7 +152,7 @@ local add_mix_sig(
 
 /// Registers a top-level `spec = mix(fn, s0, ...);` binding directly as a specialized residual `FnSig`.
 register_mix_const_decl(
-    arena: AstArena,
+    a: AstArena,
     it: Sym,
     acc: EnvAccum,
     ui: int,
@@ -120,27 +161,30 @@ register_mix_const_decl(
     db: DeclBind,
     nm: Str,
     ln: Set(Str),
-) -> EnvAccum | CompileErr = match arena_expr(arena, db.value) {
+) -> EnvAccum | CompileErr = match arena_expr(a, db.value) {
     #call(c) -> if c.args.len < MIX_MIN_ARGS {
         err_check("E_MIX_ARITY: `mix` requires a function and at least one static argument")
     } else {
-        fi = acc.fn_by_name.get(ms.mix_extract_target_name(arena, it, c.args)) else #notFound -> @sentinel -1;
+        tnm = msc.mix_extract_target_name_qual(a, it, acc.unit_aliases, c.args);
+        fi = acc.fn_by_name.get(tnm) else #notFound -> @sentinel -1;
         if fi < 0 || fi >= acc.fns.len {
             err_check("E_TYPE_MISMATCH: `mix` expects a known function as its first argument")
         } else {
-            tsig = acc.fns[fi];
+            ts = acc.fns[fi];
             match ms.mix_extract_arg_eids(c.args) {
                 #none -> err_check("E_MIX_ARITY: `mix` requires positional static arguments"),
-                seids -> if seids.len > tsig.arity {
+                seids -> if seids.len > ts.arity {
                     err_check("E_MIX_ARITY: `mix` received more static arguments than target arity")
                 } else {
-                    rchk = match ms.mix_resolve_chain_in(arena, it, acc.fns, acc.fn_by_name, ui, db.value) {
-                        #none -> #ok,
-                        ch -> ms.mix_check_static_arg_ranges(arena, it, ch.base_sig.decl_id, ch.static_eids),
+                    rchk = if ts.unit_idx != ui { #ok } else {
+                        match ms.mix_resolve_chain_in(a, it, acc.fns, acc.fn_by_name, ui, db.value) {
+                            #none -> #ok,
+                            ch -> ms.mix_check_static_arg_ranges(a, it, ch.base_sig.decl_id, ch.static_eids),
+                        }
                     };
                     match rchk {
                         #err(e) -> #err(e),
-                        #ok -> add_mix_sig(acc, db, tsig, ui, upfx, iid, nm, seids.len, ln),
+                        #ok -> add_mix_sig(acc, db, ts, ui, upfx, iid, nm, seids.len, ln),
                     }
                 },
             }
@@ -184,14 +228,141 @@ local bind_static_mix_args(ro: lf.LowerRo, mt: UnitModTbl, ps: [Param], ch: ms.M
     match st.err { #err(e) -> #err(e), #none -> (st.ev, st.env) }
 }
 
+local marshal_cross_args(me: ModuleEnv, em0: lf.Emit, sig: FnSig, env: Map(Str, LV)) -> (lf.Emit, [int])
+    | CompileErr {
+    res = loop k {
+        initial .cur = em0;
+        initial .flat: [int] = [];
+        initial .err: CompileErr | #none = #none;
+        while k < sig.arity && err is #none;
+        pnm = if k < sig.param_names.len then sig.param_names[k] else "";
+        av = env.get(pnm) else #notFound -> @sentinel #void;
+        step: (lf.Emit, [int]) | CompileErr = if !env.contains(pnm) {
+            err_lower("`mix` missing parameter binding for cross-module target `" ++ sig.name ++ "`")
+        } else {
+            wt = if k < sig.param_types.len then sig.param_types[k] else #any;
+            sc = match wt {
+                #struct(sn) -> lb.s1_struct_is_scalarized(lb.lookup_struct_layout(me, sn)),
+                _ -> false,
+            };
+            if s1_type_is_tagged(wt) || sc || wt is #intW(128, _) {
+                match lb.coerce_val_to_type(me, cur, av, wt) {
+                    #err(e) -> #err(e),
+                    (e1, #tagged(t, p, _)) -> (e1, [t, p]),
+                    (e1, cv) -> (e1, flatten_lower_val(cv)),
+                }
+            } else if wt is #f64 {
+                match coerce_f64_vreg(me.fns.len, cur, av, "mix") {
+                    #err(e) -> #err(e),
+                    (e1, fv) -> (e1, [fv]),
+                }
+            } else {
+                match lb.coerce_and_box_word(me, cur, av, wt) { #err(e) -> #err(e), (e1, w) -> (e1, [w]) }
+            }
+        };
+        (cur', flat', err') = match step {
+            #err(e) -> (cur, flat, #err(e)),
+            (e1, vs) -> (e1, flat ++ vs, err),
+        };
+    };
+    match res.err { #err(e) -> #err(e), #none -> (res.cur, res.flat) }
+}
+
+local emit_call_one(em: lf.Emit, sym: int, flat: [int], im: int, ty: int) -> (lf.Emit, int) {
+    (b1, st, ln) = ib.irb_push_call_args(em.b, flat);
+    (b2, cid) = ib.irb_emit(b1, IR_CALL, ty, sym, st, ln, im, 0);
+    (lf.Emit(b: b2, exts: em.exts), cid)
+}
+
+local emit_cross_call(me: ModuleEnv, cs: bool, em: lf.Emit, sig: FnSig, flat: [int]) -> (lf.Emit, LV) {
+    im = lct.cs_call_imm_for_sig(me, cs, sig);
+    rt = sig.ret_type;
+    if s1_type_is_tagged(rt) {
+        (b1, lo, hi) = ib.irb_emit_call_word_imm(em.b, sig.sym_idx, flat, im);
+        (lf.Emit(b: b1, exts: em.exts), #tagged(lo, hi, rt))
+    } else {
+        match rt {
+            #struct(sn) -> {
+                sl = lb.lookup_struct_layout(me, sn);
+                if lb.s1_struct_is_scalarized(sl) && sl.fields.len == 2 {
+                    (b1, lo, hi) = ib.irb_emit_call_word_imm(em.b, sig.sym_idx, flat, im);
+                    b2 = emit_mark_pair_fields(me, b1, sl, lo, hi);
+                    (lf.Emit(b: b2, exts: em.exts), #agg(make_struct_agg(sl, [lo, hi])))
+                } else {
+                    (em1, cid) = emit_call_one(em, sig.sym_idx, flat, im, TY_I64);
+                    if !lb.s1_struct_is_scalarized(sl) { (em1, #boxed(cid, rt)) } else if sl.fields.len >= 3 {
+                        lb.unbox_word_to_val(me, em1, cid, rt)
+                    } else { (em1, #agg(make_struct_agg(sl, if sl.fields.len == 0 then [] else [cid]))) }
+                }
+            },
+            #intW(128, sg) -> {
+                (b1, lo, hi) = ib.irb_emit_call_word_imm(em.b, sig.sym_idx, flat, im);
+                (lf.Emit(b: b1, exts: em.exts), #int128(lo, hi, sg))
+            },
+            _ -> {
+                (em1, cid) = emit_call_one(em, sig.sym_idx, flat, im, if rt is #f64 then TY_F64 else TY_I64);
+                lv = match rt {
+                    #tuple(ts) -> if ts.len == 0 then #val(cid, #unit) else #boxed(cid, rt),
+                    #array(ety) -> #arr(cid, ety, -1),
+                    _ -> #val(cid, rt),
+                };
+                (em1, lv)
+            },
+        }
+    }
+}
+
+local prepare_cross_unit_mix_st(ro: lf.LowerRo, ts: FnSig, seids: [ExprId], ce: ExprId, st0: lf.LowerSt) -> (
+    lf.LowerSt,
+    ExprId,
+)
+    | CompileErr {
+    uv = ro.unit_views[ts.unit_idx];
+    ps = ms.mix_base_fn_params(uv.arena, ts.decl_id);
+    mt = build_unit_mod_tbl(uv.arena, uv.it, uv.scope.struct_canon);
+    ch = ms.MixChain(
+        base_sig: ts,
+        body_eid: ce,
+        static_eids: seids,
+        param_names: ts.param_names,
+        param_types: ts.param_types,
+    );
+    match bind_static_mix_args(ro, mt, ps, ch, st0) {
+        #err(e) -> #err(e),
+        br -> {
+            (ev1, env1) = br;
+            match marshal_cross_args(ro.mod_env, ev1.em, ts, env1) {
+                #err(e) -> #err(e),
+                mr -> {
+                    (em_m, flat) = mr;
+                    (em_c, ret_lv) = emit_cross_call(ro.mod_env, ro.is_cryptosafe, em_m, ts, flat);
+                    st1 = st0 with {
+                        b = em_c.b,
+                        exts = em_c.exts,
+                        env = env1.set("mix", ret_lv),
+                        consts = ev1.cs,
+                        rodata = ev1.rd,
+                    };
+                    (st1, ce)
+                },
+            }
+        },
+    }
+}
+
 /// Binds static arguments of a `mix` call [mix_eid] into [st0] and returns `(updated_st, target_body_eid)`.
 prepare_mix_st(ro: lf.LowerRo, mix_eid: ExprId, st0: lf.LowerSt) -> (lf.LowerSt, ExprId)
     | CompileErr = match resolve_mix_chain(ro.arena, ro.it, ro.mod_env, ro.unit_idx, mix_eid) {
-    #none -> err_lower("`mix` target function cannot be statically resolved in current unit"),
+    #none -> match resolve_cross_unit_mix(ro, mix_eid) {
+        #none -> err_lower("`mix` target function cannot be statically resolved in workspace"),
+        (ts, seids, ce) -> prepare_cross_unit_mix_st(ro, ts, seids, ce, st0),
+    },
     ch -> match ms.mix_check_static_arg_ranges(ro.arena, ro.it, ch.base_sig.decl_id, ch.static_eids) {
         #err(e) -> #err(e),
         #ok -> {
-            ps = ms.mix_base_fn_params(ro.arena, ch.base_sig.decl_id);
+            cid = ch.base_sig.decl_id;
+            ns = ch.static_eids.len;
+            ps = ms.mix_base_fn_params(ro.arena, cid);
             mt = build_unit_mod_tbl(ro.arena, ro.it, ro.mod_env.struct_canon);
             match bind_static_mix_args(ro, mt, ps, ch, st0) {
                 #err(e) -> #err(e),
@@ -199,37 +370,65 @@ prepare_mix_st(ro: lf.LowerRo, mix_eid: ExprId, st0: lf.LowerSt) -> (lf.LowerSt,
                     ro,
                     mt,
                     mix_eid,
-                    ch.base_sig.decl_id,
+                    cid,
                     ps,
-                    ch.static_eids.len,
+                    ns,
                     st0,
                     ev1.em.b,
                     ev1.em.exts,
                     env1,
                 ) {
                     #err(e) -> #err(e),
-                    (bf, exf, envf) -> (
-                        st0 with {
-                            b = bf,
-                            exts = exf,
-                            env = envf,
-                            consts = ev1.cs,
-                            rodata = ev1.rd,
-                            guard_facts = msc.mix_seed_param_guards(
-                                ro,
-                                envf,
-                                st0.guard_facts,
-                                ch.base_sig.decl_id,
-                                ch.static_eids.len,
-                            ),
-                        },
-                        ch.body_eid,
-                    ),
+                    (bf, exf, envf) -> {
+                        gf = msc.mix_seed_param_guards(ro, envf, st0.guard_facts, cid, ns);
+                        (
+                            st0 with {
+                                b = bf,
+                                exts = exf,
+                                env = envf,
+                                consts = ev1.cs,
+                                rodata = ev1.rd,
+                                guard_facts = gf,
+                            },
+                            ch.body_eid,
+                        )
+                    },
                 },
             }
         },
     },
 };
+
+local emit_local_mix_closure(
+    ro: lf.LowerRo,
+    m: lf.Machine,
+    sym_idx: int,
+    eid: ExprId,
+    p_nms: [Str],
+    p_tys: [S1Type],
+    ns: int,
+    body: ExprId,
+    ret_ty: S1Type,
+) -> lf.Machine {
+    r_nms = p_nms.slice(ns, p_nms.len);
+    r_tys = p_tys.slice(ns, p_tys.len);
+    (b1, z) = ib.irb_const_i64(m.st.b, 0);
+    (b2, cp) = irb_sym_addr_pc32(b1, sym_idx);
+    (em1, clo) = lb.emit_rt_call(ro.mod_env.fns.len, lf.Emit(b: b2, exts: m.st.exts), "s1_box_pair", [cp, z]);
+    pc = lf.PendingClosure(
+        unit_idx: ro.unit_idx,
+        sym_idx:,
+        eid:,
+        param_names: r_nms,
+        param_tys: r_tys,
+        cap_names: [],
+        cap_tys: [],
+        body:,
+        ret_ty:,
+    );
+    st2 = m.st with { b = em1.b, exts = em1.exts, pending_closures = m.st.pending_closures.push(pc) };
+    m with { st = st2, vals = m.vals.push(#val(clo, #fn(r_tys, ret_ty))) }
+}
 
 /// Attempts to lower a local `mix(fn, s0, ...)` call [eid] into a zero-capture specialized closure.
 try_lower_local_mix(ro: lf.LowerRo, m: lf.Machine, eid: ExprId, args: [CallArg]) -> lf.Machine
@@ -240,39 +439,33 @@ try_lower_local_mix(ro: lf.LowerRo, m: lf.Machine, eid: ExprId, args: [CallArg])
         || msc.mix_scope_env_shadows(ro.arena, ro.it, m.st.env, args)
         || !is_static_mix_specializable(ro.arena, ro.it, ro.mod_env, eid) { #notStaticMix } else {
         match resolve_mix_chain(ro.arena, ro.it, ro.mod_env, ro.unit_idx, eid) {
-            #none -> #notStaticMix,
+            #none -> match resolve_cross_unit_mix(ro, eid) {
+                #none -> #notStaticMix,
+                (ts, seids, _) -> emit_local_mix_closure(
+                    ro,
+                    m,
+                    sym_idx,
+                    eid,
+                    ts.param_names,
+                    ts.param_types,
+                    seids.len,
+                    eid,
+                    ts.ret_type,
+                ),
+            },
             ch -> match ms.mix_check_static_arg_ranges(ro.arena, ro.it, ch.base_sig.decl_id, ch.static_eids) {
                 #err(e) -> #err(e),
-                #ok -> {
-                    ns = ch.static_eids.len;
-                    r_nms = ch.param_names.slice(ns, ch.param_names.len);
-                    r_tys = ch.param_types.slice(ns, ch.param_types.len);
-                    (b1, z) = ib.irb_const_i64(m.st.b, 0);
-                    (b2, cp) = irb_sym_addr_pc32(b1, sym_idx);
-                    (em1, clo) = lb.emit_rt_call(
-                        ro.mod_env.fns.len,
-                        lf.Emit(b: b2, exts: m.st.exts),
-                        "s1_box_pair",
-                        [cp, z],
-                    );
-                    pc = lf.PendingClosure(
-                        unit_idx: ro.unit_idx,
-                        sym_idx:,
-                        eid:,
-                        param_names: r_nms,
-                        param_tys: r_tys,
-                        cap_names: [],
-                        cap_tys: [],
-                        body: ch.body_eid,
-                        ret_ty: ch.base_sig.ret_type,
-                    );
-                    st2 = m.st with {
-                        b = em1.b,
-                        exts = em1.exts,
-                        pending_closures = m.st.pending_closures.push(pc),
-                    };
-                    m with { st = st2, vals = m.vals.push(#val(clo, #fn(r_tys, ch.base_sig.ret_type))) }
-                },
+                #ok -> emit_local_mix_closure(
+                    ro,
+                    m,
+                    sym_idx,
+                    eid,
+                    ch.param_names,
+                    ch.param_types,
+                    ch.static_eids.len,
+                    ch.body_eid,
+                    ch.base_sig.ret_type,
+                ),
             },
         }
     }

@@ -1,0 +1,493 @@
+//! Low-ZIR lowering for persistent DB-backed `with store(path)` blocks (`PortCaps = []`). Lowers
+//! `with store(path)` into real `s1_store_open`, `s1_store_map_get`, `s1_store_map_set`,
+//! `s1_store_map_remove`, `s1_store_commit`, `s1_store_rollback`, `s1_store_close`, and `s1_rc_drop`.
+
+PortCaps = [];
+
+import bytes_util.{gi, si};
+import inst.{CC_E};
+import intern.interner.{interner_resolve_or_empty};
+import ir.{IR_CALL, IR_CMP, IR_RODATA_ADDR, TY_I64};
+import stage1_driver.ir_build.{
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_call_word,
+    irb_emit_jmp_placeholder,
+    irb_emit_ret_checked,
+    irb_emit_ret_word_checked,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+    irb_push_call_args,
+    irb_store_i64,
+};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal, ext_pool_intern};
+import stage1_driver.rodata.{RodataPool, decode_str_lit, rodata_intern_str, rodata_pool_new};
+import stage1_driver.s1_types.{S1Type, atom_tag_id};
+import stage1_driver.types.{CompileErr, err_lower, parse_int_lit_signed};
+import syntax.ast.{arena_expr, arena_stmt};
+import syntax.ast.expr.{ExprBlock, ExprMethodCall, ExprWithFacet};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.ids.{ExprId};
+
+local type Str = Utf8String;
+
+/// Result of lowering a `with store(path)` expression with explicit `.rodata` pool threading.
+struct StoreLowerOut { em: Emit, rodata: RodataPool, val: LowerVal }
+
+local struct StoreCtx {
+    fc: int,
+    em: Emit,
+    rodata: RodataPool,
+    use_rodata: bool,
+    db_name: Str,
+    handle: int,
+    env: Map(Str, LowerVal),
+    tmp_rc: [int],
+}
+
+local emit_rt_call(fc: int, em: Emit, cn: Str, args: [int]) -> (Emit, int) {
+    (ex2, sym) = ext_pool_intern(em.exts, fc, cn);
+    (b1, astart, alen) = irb_push_call_args(em.b, args);
+    (b2, res) = irb_emit(b1, IR_CALL, TY_I64, sym, astart, alen, 0, 0);
+    (Emit(b: b2, exts: ex2), res)
+}
+
+/// Emits normal-exit cleanup: `s1_store_commit(h)`, `s1_store_close(h)`, and `s1_rc_drop(h)`.
+emit_store_cleanup_normal(fc: int, em: Emit, handle_vreg: int) -> Emit {
+    (em1, _c) = emit_rt_call(fc, em, "s1_store_commit", [handle_vreg]);
+    (em2, _cl) = emit_rt_call(fc, em1, "s1_store_close", [handle_vreg]);
+    (em3, _dr) = emit_rt_call(fc, em2, "s1_rc_drop", [handle_vreg]);
+    em3
+}
+
+/// Emits LIFO abort/early-return cleanup: `s1_store_rollback(h)`, `s1_store_close(h)`, `s1_rc_drop(h)`.
+emit_store_cleanup_abort(fc: int, em: Emit, handle_vreg: int) -> Emit {
+    (em1, _rb) = emit_rt_call(fc, em, "s1_store_rollback", [handle_vreg]);
+    (em2, _cl) = emit_rt_call(fc, em1, "s1_store_close", [handle_vreg]);
+    (em3, _dr) = emit_rt_call(fc, em2, "s1_rc_drop", [handle_vreg]);
+    em3
+}
+
+local pack_str_word_le(s: Str, base: int) -> int = loop k {
+    initial .acc = 0;
+    while k < 8;
+    b = if base + k < s.byte_len { s.byte_at(base + k) else #outOfBounds -> @sentinel 0 } else { 0 };
+    acc' = bitOr(acc, shl(b, k * 8));
+}.acc;
+
+local str_ascii_meta(s: Str) -> int {
+    is_asc = loop i {
+        initial .ok = true;
+        while i < s.byte_len && ok;
+        b = s.byte_at(i) else #outOfBounds -> @sentinel 0;
+        ok' = b < 128;
+    }.ok;
+    if is_asc then 32768 else 0
+}
+
+local emit_store_str_lit(cx: StoreCtx, txt: Str) -> (StoreCtx, int) = if cx.use_rodata {
+    (rd1, roff) = rodata_intern_str(cx.rodata, txt);
+    (b1, v) = irb_emit(cx.em.b, IR_RODATA_ADDR, TY_I64, 0, 0, 0, roff, 0);
+    (cx with { em = Emit(b: b1, exts: cx.em.exts), rodata = rd1 }, v)
+} else {
+    n = txt.byte_len;
+    nwords = (n + 8) div 8;
+    (b1, sz_v) = irb_const_i64(cx.em.b, 8 + nwords * 8);
+    (b2, mt_v) = irb_const_i64(b1, str_ascii_meta(txt));
+    (em1, ptr) = emit_rt_call(cx.fc, Emit(b: b2, exts: cx.em.exts), "slab_alloc_raw_uninit", [sz_v, mt_v]);
+    (b3, len_v) = irb_const_i64(em1.b, n);
+    b4 = irb_store_i64(b3, ptr, len_v, 0);
+    b5 = loop w {
+        initial .cur = b4;
+        while w < nwords;
+        (cb1, wv) = irb_const_i64(cur, pack_str_word_le(txt, w * 8));
+        cur' = irb_store_i64(cb1, ptr, wv, 8 + w * 8);
+    }.cur;
+    (cx with { em = Emit(b: b5, exts: em1.exts), tmp_rc = cx.tmp_rc.push(ptr) }, ptr)
+};
+
+local drop_tmp_rcs(cx: StoreCtx) -> StoreCtx {
+    em_fin = loop i {
+        initial .cur = cx.em;
+        while i < cx.tmp_rc.len;
+        (cur', _d) = emit_rt_call(cx.fc, cur, "s1_rc_drop", [gi(cx.tmp_rc, i, 0)]);
+    }.cur;
+    cx with { em = em_fin, tmp_rc = [] }
+}
+
+local store_kv_meta(kty: S1Type, vty: S1Type) -> (int, int) {
+    kk = if kty is #str then 1 else 0;
+    (kk, bitOr(if kty is #str then 1 else 0, if vty is #str then 2 else 0))
+}
+
+local require_word_val(lv: LowerVal, what: Str) -> (int, S1Type) | CompileErr = match lv {
+    #val(v, ty) -> (v, ty),
+    #tagged(_, pv, ty) -> (pv, ty),
+    _ -> err_lower("expected scalar/string value for " ++ what ++ " in `with store`"),
+};
+
+local require_arg_eid(args: [CallArg], idx: int, msg: Str) -> ExprId | CompileErr = if idx < 0
+    || idx >= args.len { err_lower(msg) } else {
+    match args[idx].value { #none -> err_lower(msg), eid -> eid }
+};
+
+local eval_store_word_arg(ro: LowerRo, cx: StoreCtx, args: [CallArg], idx: int, what: Str) -> (
+    StoreCtx,
+    int,
+    S1Type,
+)
+    | CompileErr = match require_arg_eid(args, idx, "missing " ++ what ++ " argument in `with store`") {
+    #err(e) -> #err(e),
+    eid -> match eval_store_arg(ro, cx, eid) {
+        #err(e) -> #err(e),
+        (cx1, lv) -> match require_word_val(lv, what) { #err(e) -> #err(e), (v, ty) -> (cx1, v, ty) },
+    },
+};
+
+local eval_store_arg(ro: LowerRo, cx: StoreCtx, eid: ExprId) -> (StoreCtx, LowerVal)
+    | CompileErr = match arena_expr(ro.arena, eid) {
+    #none -> err_lower("invalid expression handle in `with store`"),
+    #string(sym) -> {
+        (cx1, v) = emit_store_str_lit(cx, decode_str_lit(interner_resolve_or_empty(ro.it, sym)));
+        (cx1, #val(v, #str))
+    },
+    #int(sym) -> match parse_int_lit_signed(interner_resolve_or_empty(ro.it, sym), false) {
+        #badInt -> err_lower("invalid integer literal in `with store`"),
+        iv -> {
+            (b1, v) = irb_const_i64(cx.em.b, iv);
+            (cx with { em = Emit(b: b1, exts: cx.em.exts) }, #val(v, #int))
+        },
+    },
+    #bool(flag) -> {
+        (b1, v) = irb_const_i64(cx.em.b, if flag then 1 else 0);
+        (cx with { em = Emit(b: b1, exts: cx.em.exts) }, #val(v, #bool))
+    },
+    #name(sym) -> {
+        nm = interner_resolve_or_empty(ro.it, sym);
+        match cx.env.get(nm) {
+            #notFound -> err_lower("unknown variable `" ++ nm ++ "` in `with store`"),
+            lv -> (cx, lv),
+        }
+    },
+    #field(ef) -> match arena_expr(ro.arena, ef.receiver) {
+        #name(rs) -> if interner_resolve_or_empty(ro.it, rs) == cx.db_name
+            && interner_resolve_or_empty(ro.it, ef.field) == "len" {
+            (em1, nv) = emit_rt_call(cx.fc, cx.em, "s1_store_map_len", [cx.handle]);
+            (cx with { em = em1 }, #val(nv, #int))
+        } else { err_lower("unsupported field access in `with store`") },
+        _ -> err_lower("unsupported field access in `with store`"),
+    },
+    #methodCall(mc) -> lower_store_method(ro, cx, mc),
+    _ -> err_lower("unsupported expression in `with store` block"),
+};
+
+local lower_store_put(ro: LowerRo, cx: StoreCtx, args: [CallArg]) -> (StoreCtx, LowerVal)
+    | CompileErr = match eval_store_word_arg(ro, cx, args, 0, "store key") {
+    #err(e) -> #err(e),
+    (cx1, kv, kty) -> match eval_store_word_arg(ro, cx1, args, 1, "store value") {
+        #err(e) -> #err(e),
+        (cx2, vv, vty) -> {
+            (kk, kv_rc) = store_kv_meta(kty, vty);
+            (b1, kk_v) = irb_const_i64(cx2.em.b, kk);
+            (b2, rc_v) = irb_const_i64(b1, kv_rc);
+            (em1, ret_h) = emit_rt_call(
+                cx2.fc,
+                Emit(b: b2, exts: cx2.em.exts),
+                "s1_store_map_set",
+                [cx2.handle, kv, vv, kk_v, rc_v],
+            );
+            (em2, _d) = emit_rt_call(cx2.fc, em1, "s1_rc_drop", [ret_h]);
+            (b3, zv) = irb_const_i64(em2.b, 0);
+            (drop_tmp_rcs(cx2 with { em = Emit(b: b3, exts: em2.exts) }), #val(zv, #unit))
+        },
+    },
+};
+
+local lower_store_key_op(ro: LowerRo, cx: StoreCtx, mnm: Str, args: [CallArg]) -> (StoreCtx, LowerVal)
+    | CompileErr = match eval_store_word_arg(ro, cx, args, 0, "store key") {
+    #err(e) -> #err(e),
+    (cx1, kv, kty) -> {
+        (kk, _) = store_kv_meta(kty, #str);
+        (b1, kk_v) = irb_const_i64(cx1.em.b, kk);
+        if mnm == "get" {
+            (b2, nf_v) = irb_const_i64(b1, atom_tag_id("notFound"));
+            (exts2, sym) = ext_pool_intern(cx1.em.exts, cx1.fc, "s1_store_map_get");
+            (b3, tv, vv) = irb_emit_call_word(b2, sym, [cx1.handle, kv, kk_v, nf_v]);
+            (
+                drop_tmp_rcs(cx1 with { em = Emit(b: b3, exts: exts2) }),
+                #tagged(tv, vv, #union([#str, #atom("notFound")])),
+            )
+        } else if mnm == "contains" {
+            (em1, hv) = emit_rt_call(
+                cx1.fc,
+                Emit(b: b1, exts: cx1.em.exts),
+                "s1_store_map_contains",
+                [cx1.handle, kv, kk_v],
+            );
+            (drop_tmp_rcs(cx1 with { em = em1 }), #val(hv, #bool))
+        } else {
+            (em1, ret_h) = emit_rt_call(
+                cx1.fc,
+                Emit(b: b1, exts: cx1.em.exts),
+                "s1_store_map_remove",
+                [cx1.handle, kv, kk_v],
+            );
+            (em2, _d) = emit_rt_call(cx1.fc, em1, "s1_rc_drop", [ret_h]);
+            (b2, zv) = irb_const_i64(em2.b, 0);
+            (drop_tmp_rcs(cx1 with { em = Emit(b: b2, exts: em2.exts) }), #val(zv, #unit))
+        }
+    },
+};
+
+local lower_store_method(ro: LowerRo, cx: StoreCtx, mc: ExprMethodCall) -> (StoreCtx, LowerVal)
+    | CompileErr = match arena_expr(ro.arena, mc.receiver) {
+    #name(rs) -> {
+        rnm = interner_resolve_or_empty(ro.it, rs);
+        mnm = interner_resolve_or_empty(ro.it, mc.method);
+        if rnm != cx.db_name {
+            err_lower("unsupported method receiver `" ++ rnm ++ "` inside `with store`")
+        } else if mnm == "put" || mnm == "set" { lower_store_put(ro, cx, mc.args) } else if mnm == "get"
+            || mnm == "delete"
+            || mnm == "remove"
+            || mnm == "contains" { lower_store_key_op(ro, cx, mnm, mc.args) } else if mnm == "len" {
+            (em1, nv) = emit_rt_call(cx.fc, cx.em, "s1_store_map_len", [cx.handle]);
+            (cx with { em = em1 }, #val(nv, #int))
+        } else if mnm == "commit" {
+            (em1, gv) = emit_rt_call(cx.fc, cx.em, "s1_store_commit", [cx.handle]);
+            (cx with { em = em1 }, #val(gv, #int))
+        } else if mnm == "rollback" {
+            (em1, gv) = emit_rt_call(cx.fc, cx.em, "s1_store_rollback", [cx.handle]);
+            (cx with { em = em1 }, #val(gv, #int))
+        } else { err_lower("unsupported store operation `" ++ rnm ++ "." ++ mnm ++ "`") }
+    },
+    _ -> err_lower("unsupported method call inside `with store`"),
+};
+
+local lower_store_early_return(ro: LowerRo, cx: StoreCtx, es: [ExprId]) -> (StoreCtx, LowerVal)
+    | CompileErr = if es.len == 0 {
+    em1 = emit_store_cleanup_abort(cx.fc, cx.em, cx.handle);
+    (b1, zv) = irb_const_i64(em1.b, 0);
+    (cx with { em = Emit(b: irb_emit_ret_checked(b1, zv, ro.wipe_vregs), exts: em1.exts) }, #term)
+} else {
+    match eval_store_arg(ro, cx, gi(es, 0, -1)) {
+        #err(e) -> #err(e),
+        (cx1, rlv) -> {
+            cx2 = drop_tmp_rcs(cx1);
+            em1 = emit_store_cleanup_abort(cx2.fc, cx2.em, cx2.handle);
+            b2 = match rlv {
+                #tagged(tv, pv, _) -> irb_emit_ret_word_checked(em1.b, tv, pv, ro.wipe_vregs),
+                #val(v, _) -> irb_emit_ret_checked(em1.b, v, ro.wipe_vregs),
+                _ -> {
+                    (bz, zv) = irb_const_i64(em1.b, 0);
+                    irb_emit_ret_checked(bz, zv, ro.wipe_vregs)
+                },
+            };
+            (cx2 with { em = Emit(b: b2, exts: em1.exts) }, #term)
+        },
+    }
+};
+
+local lower_store_block(ro: LowerRo, cx0: StoreCtx, blk: ExprBlock) -> (StoreCtx, LowerVal) | CompileErr {
+    st = loop i {
+        initial .cx = cx0;
+        initial .last: LowerVal = #void;
+        initial .err: CompileErr | #none = #none;
+        initial .term = false;
+        while i < blk.stmts.len && err is #none && !term;
+        match arena_stmt(ro.arena, gi(blk.stmts, i, -1)) {
+            #none -> {
+                err' = err_lower("invalid statement handle in `with store`");
+            },
+            #expr(eid) -> match eval_store_arg(ro, cx, eid) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                (cx1, lv) -> {
+                    (cx', last') = (cx1, lv);
+                },
+            },
+            #bind(sb) -> match eval_store_arg(ro, cx, sb.value) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                (cx1, lv) -> {
+                    nm = if sb.targets.len == 1 {
+                        match sb.targets[0] { #name(s) -> interner_resolve_or_empty(ro.it, s), #wild -> "" }
+                    } else { "" };
+                    (cx', last') = (if nm != "" then cx1 with { env = cx1.env.set(nm, lv) } else cx1, lv);
+                },
+            },
+            #return(es) -> match lower_store_early_return(ro, cx, es) {
+                #err(e) -> {
+                    err' = #err(e);
+                },
+                (cx1, lv) -> {
+                    (cx', last', term') = (cx1, lv, true);
+                },
+            },
+            _ -> {
+                err' = err_lower("unsupported statement inside `with store` block");
+            },
+        };
+    };
+    match st.err {
+        #err(e) -> #err(e),
+        #none -> if st.term { (st.cx, #term) } else {
+            match blk.tail { #none -> (st.cx, st.last), te -> eval_store_arg(ro, st.cx, te) }
+        },
+    }
+}
+
+local extract_store_spec(ro: LowerRo, wf: ExprWithFacet) -> (ExprId, Str, ExprBlock | #none)
+    | CompileErr = match require_arg_eid(wf.args, 0, "`with store(...)` requires a path argument") {
+    #err(e) -> #err(e),
+    peid -> {
+        arg_alias = if wf.args.len >= 2 {
+            match wf.args[1].value {
+                #none -> "db",
+                ae -> match arena_expr(ro.arena, ae) {
+                    #name(s) -> interner_resolve_or_empty(ro.it, s),
+                    _ -> "db",
+                },
+            }
+        } else { "db" };
+        match arena_expr(ro.arena, wf.base) {
+            #block(blk) -> (peid, arg_alias, blk),
+            #lambda(lam) -> {
+                lam_alias = if lam.params.len >= 1 {
+                    interner_resolve_or_empty(ro.it, lam.params[0].name)
+                } else { arg_alias };
+                match arena_expr(ro.arena, lam.body) {
+                    #block(blk) -> (peid, lam_alias, blk),
+                    _ -> err_lower("`with store(...)` lambda body must be a block"),
+                }
+            },
+            _ -> (peid, arg_alias, #none),
+        }
+    },
+};
+
+local pack_store_result(em: Emit, lv: LowerVal) -> (Emit, int, int, S1Type) = match lv {
+    #tagged(tv, pv, ty) -> (em, tv, pv, ty),
+    #val(v, ty) -> {
+        (b1, zt) = irb_const_i64(em.b, 0);
+        (Emit(b: b1, exts: em.exts), zt, v, ty)
+    },
+    _ -> {
+        (b1, zt) = irb_const_i64(em.b, 0);
+        (b2, zv) = irb_const_i64(b1, 0);
+        (Emit(b: b2, exts: em.exts), zt, zv, #unit)
+    },
+};
+
+local finish_scoped_store_cfg(ro: LowerRo, cx: StoreCtx, h_v: int, blk: ExprBlock) -> StoreLowerOut
+    | CompileErr {
+    (b0, z0) = irb_const_i64(cx.em.b, 0);
+    (b1, is_null) = irb_emit(b0, IR_CMP, TY_I64, h_v, z0, CC_E, 0, 0);
+    (b2, br_err) = irb_emit_br_placeholder(b1, is_null, -1);
+    (b3, err_blk) = irb_open_block(b2);
+    b4 = b3 with { a1 = si(b3.a1, br_err, err_blk) };
+    (b5, err_tag) = irb_const_i64(b4, atom_tag_id("storeOpenFailed"));
+    (b6, err_pay) = irb_const_i64(b5, 0);
+    (b7, jmp_err) = irb_emit_jmp_placeholder(b6);
+    (b8, ok_blk) = irb_open_block(b7);
+    b9 = irb_patch_br_else(b8, br_err, ok_blk);
+    match lower_store_block(ro, cx with { em = Emit(b: b9, exts: cx.em.exts) }, blk) {
+        #err(e) -> #err(e),
+        (cx_end, res_lv) -> if res_lv is #term {
+            (b_j, join_blk) = irb_open_block(cx_end.em.b);
+            (b_j1, jp_t) = irb_block_param(b_j);
+            (b_j2, jp_p) = irb_block_param(b_j1);
+            b_j3 = irb_patch_jmp_phi(b_j2, jmp_err, join_blk, [jp_t, jp_p], [err_tag, err_pay]);
+            StoreLowerOut(
+                em: Emit(b: b_j3, exts: cx_end.em.exts),
+                rodata: cx_end.rodata,
+                val: #tagged(jp_t, jp_p, #atom("storeOpenFailed")),
+            )
+        } else {
+            em_cl = emit_store_cleanup_normal(cx_end.fc, cx_end.em, h_v);
+            (em_p, rt, rp, rty) = pack_store_result(em_cl, res_lv);
+            (b_ok_end, jmp_ok) = irb_emit_jmp_placeholder(em_p.b);
+            (b_jn0, jn_blk) = irb_open_block(b_ok_end);
+            (b_jn1, jt) = irb_block_param(b_jn0);
+            (b_jn2, jp) = irb_block_param(b_jn1);
+            b_jn3 = irb_patch_jmp_phi(b_jn2, jmp_err, jn_blk, [jt, jp], [err_tag, err_pay]);
+            b_jn4 = irb_patch_jmp_phi(b_jn3, jmp_ok, jn_blk, [jt, jp], [rt, rp]);
+            StoreLowerOut(
+                em: Emit(b: b_jn4, exts: em_p.exts),
+                rodata: cx_end.rodata,
+                val: #tagged(jt, jp, #union([rty, #atom("storeOpenFailed")])),
+            )
+        },
+    }
+}
+
+local lower_store_facet_impl(
+    ro: LowerRo,
+    em: Emit,
+    rd: RodataPool,
+    env: Map(Str, LowerVal),
+    use_rodata: bool,
+    wf: ExprWithFacet,
+) -> StoreLowerOut | CompileErr = match extract_store_spec(ro, wf) {
+    #err(e) -> #err(e),
+    (peid, db_name, blk_opt) -> {
+        fc = ro.mod_env.fns.len;
+        cx0 = StoreCtx(fc:, em:, rodata: rd, use_rodata:, db_name:, handle: -1, env:, tmp_rc: []);
+        match eval_store_arg(ro, cx0, peid) {
+            #err(e) -> #err(e),
+            (cx1, plv) -> match require_word_val(plv, "store path") {
+                #err(e) -> #err(e),
+                (path_v, _) -> {
+                    (b1, bk_v) = irb_const_i64(cx1.em.b, 1);
+                    (b2, z_v) = irb_const_i64(b1, 0);
+                    (em1, h_v) = emit_rt_call(
+                        fc,
+                        Emit(b: b2, exts: cx1.em.exts),
+                        "s1_store_open",
+                        [bk_v, z_v, path_v, z_v, z_v, z_v],
+                    );
+                    cx2 = drop_tmp_rcs(cx1 with { em = em1, handle = h_v });
+                    match blk_opt {
+                        #none -> StoreLowerOut(
+                            em: cx2.em,
+                            rodata: cx2.rodata,
+                            val: #val(h_v, #map(#str, #str)),
+                        ),
+                        blk -> finish_scoped_store_cfg(ro, cx2, h_v, blk),
+                    }
+                },
+            },
+        }
+    },
+};
+
+/// Lowers a `with store(path)` expression with explicit `.rodata` pool and local variable environment.
+lower_with_store_expr_with_rodata(
+    ro: LowerRo,
+    em: Emit,
+    rd: RodataPool,
+    env: Map(Str, LowerVal),
+    expr_id: ExprId,
+) -> StoreLowerOut | #notStore | CompileErr = match arena_expr(ro.arena, expr_id) {
+    #withFacet(wf) -> if interner_resolve_or_empty(ro.it, wf.facet) != "store" { #notStore } else {
+        lower_store_facet_impl(ro, em, rd, env, true, wf)
+    },
+    _ -> #notStore,
+};
+
+/// Clean single-call hook for `lower_with.zed`: lowers `#withFacet(store(...))` to `s1_store_*` Low-ZIR.
+try_lower_with_store_expr(ro: LowerRo, em: Emit, expr_id: ExprId) -> (Emit, LowerVal)
+    | #notStore
+    | CompileErr = match arena_expr(ro.arena, expr_id) {
+    #withFacet(wf) -> if interner_resolve_or_empty(ro.it, wf.facet) != "store" { #notStore } else {
+        match lower_store_facet_impl(ro, em, rodata_pool_new(), Map(), false, wf) {
+            #err(e) -> #err(e),
+            out -> (out.em, out.val),
+        }
+    },
+    _ -> #notStore,
+};
