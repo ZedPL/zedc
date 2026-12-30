@@ -1,0 +1,374 @@
+//! Dominator-safe compile-time sort-index & derived-map key-order reuse pass (`PortCaps = []`).
+//!
+//! 1. Repeated array sorts: whenever a function sorts the same immutable array (or RC alias / derived
+//!    map keys array) with the same constant comparator spec [ks] more than once — same direction or
+//!    opposite direction (`#asc` <-> `#desc`) — rewrites the later `s1_arr_sort_dir(src, ks, d2)` to
+//!    `s1_arr_sort_dir(v1, ks, d2)` while `v1` is provably live, unconsumed, and unmutated.
+//! 2. Derived-map sorted-key index propagation: whenever `m2` is derived from `m1` with identical keys
+//!    (`s1_map_map_vals_rc`, `s1_map_map_vals`, `s1_map_mark_display`) & live `k1 = s1_map_to_keys_arr(m1)`
+//!    is unmutated, rewrites `k2 = s1_map_to_keys_arr(m2)` -> `s1_rc_dup(k1)` (copying `m1`'s sorted keys in
+//!    `O(1)`) and aliases `k2 -> k1` so `m2.keys().sort(#asc|#desc)` reuses `s1 = m1.keys().sort(...)`!
+//! - Perceus-exact (`extra_dups` tracking), skips `@cryptosafe`, and fails closed via `ir_validate`.
+
+PortCaps = [];
+
+import bytes_util.{gi, si};
+import ir.{IR, IrFunc};
+import ir_validate.{ir_validate};
+import stage1_driver.ir_opt_rc_coalesce.{rc_ext_name};
+import stage1_driver.lower_frames.{ExtPool};
+
+local struct SortRec { src_root: int, ks_imm: int, res_v: int, extra_dups: int }
+
+local struct MapKeysRec { map_cls: int, keys_v: int, extra_dups: int }
+
+local struct AliasPair { k: int, v: int }
+
+local struct BlockState {
+    a0: [int],
+    ca: [int],
+    srecs: [SortRec],
+    mrecs: [MapKeysRec],
+    meqs: [AliasPair],
+    aals: [AliasPair],
+    next_cls: int,
+    rew: int,
+}
+
+local is_readonly_borrow_sym(nm: Utf8String) -> bool = nm == "s1_arr_sort_dir"
+    || nm == "s1_arr_sort"
+    || nm == "s1_arr_len"
+    || nm.starts_with("s1_arr_get")
+    || nm == "s1_arr_eq"
+    || nm == "s1_arr_eq_typed"
+    || nm == "s1_arr_eq_f64"
+    || nm == "s1_arr_contains"
+    || nm == "s1_map_len"
+    || nm == "s1_map_get"
+    || nm == "s1_map_get_borrowed"
+    || nm == "s1_map_index_get"
+    || nm == "s1_map_index_get_borrowed"
+    || nm == "s1_map_contains"
+    || nm == "s1_map_to_vals_arr";
+
+local is_map_same_keys_sym(nm: Utf8String) -> bool = nm == "s1_map_map_vals_rc"
+    || nm == "s1_map_map_vals"
+    || nm == "s1_map_mark_display";
+
+local is_map_mut_sym(nm: Utf8String) -> bool = nm == "s1_map_set_rc"
+    || nm == "s1_map_set"
+    || nm == "s1_map_remove"
+    || nm == "s1_map_del";
+
+local is_dup_sym(nm: Utf8String) -> bool = nm == "s1_rc_dup" || nm == "s1_rc_dup_raw";
+
+local is_const_i64(irf: IrFunc, v: int) -> bool = v >= 0
+    && v < irf.ops.len
+    && gi(irf.ops, v, -1) == IR[#const_i64];
+
+local lookup_pair(ps: [AliasPair], key: int, def_v: int) -> int = loop k {
+    initial .res = def_v;
+    while k < ps.len;
+    p = ps[k];
+    if p.k == key {
+        .res' = p.v;
+    }
+}.res;
+
+local count_arg_uses(irf: IrFunc, cs: int, cl: int, v: int) -> int = loop j {
+    initial .c = 0;
+    while j < cl && cs + j < irf.call_args.len;
+    if gi(irf.call_args, cs + j, -1) == v {
+        .c' = .c + 1;
+    }
+}.c;
+
+local find_sort_rec(recs: [SortRec], src_root: int, ks_imm: int) -> int = loop k {
+    initial .hit = -1;
+    while k < recs.len && .hit < 0;
+    r = recs[k];
+    if r.src_root == src_root && r.ks_imm == ks_imm {
+        .hit' = r.res_v;
+    }
+}.hit;
+
+local find_map_keys_rec(mrecs: [MapKeysRec], map_cls: int) -> int = loop k {
+    initial .hit = -1;
+    while k < mrecs.len && .hit < 0;
+    r = mrecs[k];
+    if r.map_cls == map_cls {
+        .hit' = r.keys_v;
+    }
+}.hit;
+
+local update_srecs(
+    irf: IrFunc,
+    cs: int,
+    cl: int,
+    is_ext: bool,
+    nm: Utf8String,
+    recs: [SortRec],
+    allow_dups: bool,
+) -> [SortRec] {
+    if recs.len == 0 || is_ext && is_readonly_borrow_sym(nm) || cl <= 0 || cs < 0 {
+        recs
+    } else if is_ext && allow_dups && is_dup_sym(nm) {
+        av = gi(irf.call_args, cs, -1);
+        loop k {
+            initial .out: [SortRec] = [];
+            while k < recs.len;
+            r = recs[k];
+            .out' = .out.push(if r.res_v == av then r with { extra_dups = r.extra_dups + 1 } else r);
+        }.out
+    } else {
+        loop k {
+            initial .out: [SortRec] = [];
+            while k < recs.len;
+            r = recs[k];
+            us = count_arg_uses(irf, cs, cl, r.src_root);
+            ur = count_arg_uses(irf, cs, cl, r.res_v);
+            if us == 0 {
+                if ur == 0 {
+                    .out' = .out.push(r);
+                } else if allow_dups && r.extra_dups >= ur {
+                    .out' = .out.push(r with { extra_dups = r.extra_dups - ur });
+                }
+            }
+        }.out
+    }
+}
+
+local update_mrecs(
+    irf: IrFunc,
+    cs: int,
+    cl: int,
+    is_ext: bool,
+    nm: Utf8String,
+    mrecs: [MapKeysRec],
+    allow_dups: bool,
+) -> [MapKeysRec] {
+    if mrecs.len == 0 || is_ext && is_readonly_borrow_sym(nm) || cl <= 0 || cs < 0 {
+        mrecs
+    } else if is_ext && allow_dups && is_dup_sym(nm) {
+        av = gi(irf.call_args, cs, -1);
+        loop k {
+            initial .out: [MapKeysRec] = [];
+            while k < mrecs.len;
+            r = mrecs[k];
+            .out' = .out.push(if r.keys_v == av then r with { extra_dups = r.extra_dups + 1 } else r);
+        }.out
+    } else {
+        loop k {
+            initial .out: [MapKeysRec] = [];
+            while k < mrecs.len;
+            r = mrecs[k];
+            uk = count_arg_uses(irf, cs, cl, r.keys_v);
+            if uk == 0 {
+                .out' = .out.push(r);
+            } else if allow_dups && r.extra_dups >= uk {
+                .out' = .out.push(r with { extra_dups = r.extra_dups - uk });
+            }
+        }.out
+    }
+}
+
+local has_any_cand_call(irf: IrFunc, fn_cnt: int, en: [Utf8String]) -> bool = loop i {
+    initial .hit = false;
+    while i < irf.ops.len && !.hit;
+    if gi(irf.ops, i, -1) == IR[#call] && gi(irf.imm, i, 0) == 0 {
+        nm = rc_ext_name(en, fn_cnt, gi(irf.a0, i, -1));
+        .hit' = nm == "s1_arr_sort_dir" || nm == "s1_arr_sort" || nm == "s1_map_to_keys_arr";
+    }
+}.hit;
+
+local sort_call_parts(irf: IrFunc, idx: int, fn_cnt: int, en: [Utf8String]) -> (bool, int, int, int) {
+    if gi(irf.imm, idx, 0) != 0 {
+        return (false, -1, 0, -1);
+    }
+    nm = rc_ext_name(en, fn_cnt, gi(irf.a0, idx, -1));
+    (cs, cl) = (gi(irf.a1, idx, 0), gi(irf.a2, idx, 0));
+    ok = (nm == "s1_arr_sort_dir" && cl == 3 || nm == "s1_arr_sort" && cl == 2)
+        && cs >= 0
+        && cs + cl <= irf.call_args.len;
+    if !ok { (false, -1, 0, -1) } else {
+        src = gi(irf.call_args, cs, -1);
+        ks_v = gi(irf.call_args, cs + 1, -1);
+        if src >= 0 && is_const_i64(irf, ks_v) {
+            (true, src, gi(irf.imm, ks_v, 0), cs)
+        } else { (false, -1, 0, -1) }
+    }
+}
+
+local step_call_inst(
+    irf: IrFunc,
+    idx: int,
+    fn_cnt: int,
+    en: [Utf8String],
+    dup_sym: int,
+    st: BlockState,
+) -> BlockState {
+    is_ext = gi(irf.imm, idx, 0) == 0;
+    nm = if is_ext then rc_ext_name(en, fn_cnt, gi(irf.a0, idx, -1)) else "";
+    (cs, cl) = (gi(irf.a1, idx, 0), gi(irf.a2, idx, 0));
+    if is_ext && (nm == "s1_arr_sort_dir" || nm == "s1_arr_sort") {
+        (ok, src, ks_imm, scs) = sort_call_parts(irf, idx, fn_cnt, en);
+        if !ok { st } else {
+            sroot = lookup_pair(st.aals, src, src);
+            hit = find_sort_rec(st.srecs, sroot, ks_imm);
+            if hit >= 0 && hit != src {
+                st with { ca = si(st.ca, scs, hit), rew = st.rew + 1 }
+            } else if hit < 0 {
+                rec = SortRec(src_root: sroot, ks_imm:, res_v: idx, extra_dups: 0);
+                st with { srecs = st.srecs.push(rec) }
+            } else { st }
+        }
+    } else if is_ext && nm == "s1_map_to_keys_arr" && cl == 1 && cs >= 0 && cs < irf.call_args.len {
+        m_v = gi(irf.call_args, cs, -1);
+        cls = lookup_pair(st.meqs, m_v, m_v);
+        hit_k = find_map_keys_rec(st.mrecs, cls);
+        if hit_k >= 0 && dup_sym >= 0 {
+            kroot = lookup_pair(st.aals, hit_k, hit_k);
+            st with {
+                a0 = si(st.a0, idx, fn_cnt + dup_sym),
+                ca = si(st.ca, cs, hit_k),
+                aals = st.aals.push(AliasPair(k: idx, v: kroot)),
+                rew = st.rew + 1,
+            }
+        } else if hit_k < 0 {
+            st with { mrecs = st.mrecs.push(MapKeysRec(map_cls: cls, keys_v: idx, extra_dups: 0)) }
+        } else { st }
+    } else if is_ext && is_map_same_keys_sym(nm) && cl >= 1 && cs >= 0 && cs < irf.call_args.len {
+        m0 = gi(irf.call_args, cs, -1);
+        cls = lookup_pair(st.meqs, m0, m0);
+        me2 = st.meqs.push(AliasPair(k: idx, v: cls));
+        me3 = if nm == "s1_map_mark_display" {
+            me2.push(AliasPair(k: m0, v: st.next_cls))
+        } else { me2 };
+        sr2 = update_srecs(irf, cs, cl, is_ext, nm, st.srecs, true);
+        mr2 = update_mrecs(irf, cs, cl, is_ext, nm, st.mrecs, true);
+        st with { meqs = me3, srecs = sr2, mrecs = mr2, next_cls = st.next_cls + 1 }
+    } else if is_ext && is_dup_sym(nm) && cl == 1 && cs >= 0 && cs < irf.call_args.len {
+        av = gi(irf.call_args, cs, -1);
+        sr2 = update_srecs(irf, cs, cl, is_ext, nm, st.srecs, true);
+        mr2 = update_mrecs(irf, cs, cl, is_ext, nm, st.mrecs, true);
+        st with {
+            srecs = sr2,
+            mrecs = mr2,
+            aals = st.aals.push(AliasPair(k: idx, v: lookup_pair(st.aals, av, av))),
+            meqs = st.meqs.push(AliasPair(k: idx, v: lookup_pair(st.meqs, av, av))),
+        }
+    } else {
+        me2 = if is_ext && is_map_mut_sym(nm) && cl >= 1 && cs >= 0 && cs < irf.call_args.len {
+            st.meqs.push(AliasPair(k: gi(irf.call_args, cs, -1), v: st.next_cls))
+        } else { st.meqs };
+        sr2 = update_srecs(irf, cs, cl, is_ext, nm, st.srecs, true);
+        mr2 = update_mrecs(irf, cs, cl, is_ext, nm, st.mrecs, true);
+        st with { meqs = me2, srecs = sr2, mrecs = mr2, next_cls = st.next_cls + 1 }
+    }
+}
+
+/// Scans basic block [b] starting from inherited [seed], rewriting repeated sorts & derived-map `.keys()`.
+local scan_sort_block(
+    irf: IrFunc,
+    b: int,
+    fn_cnt: int,
+    en: [Utf8String],
+    dup_sym: int,
+    seed: BlockState,
+) -> BlockState {
+    (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+    loop k {
+        initial .st = seed;
+        while k < bl;
+        idx = bs + k;
+        op = gi(irf.ops, idx, -1);
+        if op == IR[#store_i64] || op == IR[#store_f64] {
+            .st' = .st with { srecs = [], mrecs = [] };
+        } else if op == IR[#call] {
+            .st' = step_call_inst(irf, idx, fn_cnt, en, dup_sym, .st);
+        }
+    }.st
+}
+
+/// Rewrites repeated array sorts and derived-map `.keys()` / `.keys().sort()` calls to reuse the first
+/// sorted index (`O(1)` same-dir / `O(n)` reverse-dir / `O(1)` derived-map key copy).
+optimize_sort_reuse_fn(irf: IrFunc, exts: ExtPool, fn_cnt: int) -> (IrFunc, int) {
+    if irf.cryptosafe || irf.num_blocks <= 0 || !has_any_cand_call(irf, fn_cnt, exts.names) {
+        return (irf, 0);
+    }
+    en = exts.names;
+    dup_sym = exts.by_name.get("s1_rc_dup") else #notFound -> -1;
+    st0 = BlockState(
+        a0: irf.a0,
+        ca: irf.call_args,
+        srecs: [],
+        mrecs: [],
+        meqs: [],
+        aals: [],
+        next_cls: irf.ops.len + 1024,
+        rew: 0,
+    );
+    b0 = scan_sort_block(irf, 0, fn_cnt, en, dup_sym, st0);
+    safe = if irf.num_blocks <= 1 || b0.srecs.len == 0 && b0.mrecs.len == 0 {
+        ([], [])
+    } else {
+        sf = loop b {
+            initial .sr = b0.srecs;
+            initial .mr = b0.mrecs;
+            while b < irf.num_blocks && (.sr.len > 0 || .mr.len > 0);
+            if b > 0 {
+                (bs, bl) = (gi(irf.block_start, b, 0), gi(irf.block_len, b, 0));
+                inn = loop k {
+                    initial .csr: [SortRec] = .sr;
+                    initial .cmr: [MapKeysRec] = .mr;
+                    while k < bl && (.csr.len > 0 || .cmr.len > 0);
+                    idx = bs + k;
+                    op = gi(irf.ops, idx, -1);
+                    if op == IR[#store_i64] || op == IR[#store_f64] {
+                        (.csr', .cmr') = ([], []);
+                    } else if op == IR[#call] {
+                        ie = gi(irf.imm, idx, 0) == 0;
+                        nm = if ie then rc_ext_name(en, fn_cnt, gi(irf.a0, idx, -1)) else "";
+                        (ca_s, ca_l) = (gi(irf.a1, idx, 0), gi(irf.a2, idx, 0));
+                        (.csr', .cmr') = (
+                            update_srecs(irf, ca_s, ca_l, ie, nm, .csr, false),
+                            update_mrecs(irf, ca_s, ca_l, ie, nm, .cmr, false),
+                        );
+                    }
+                };
+                (.sr', .mr') = (inn.csr, inn.cmr);
+            }
+        };
+        (sf.sr, sf.mr)
+    };
+    fin = loop b {
+        initial .a0 = b0.a0;
+        initial .ca = b0.ca;
+        initial .rew = b0.rew;
+        while b < irf.num_blocks;
+        if b > 0 {
+            sb = scan_sort_block(
+                irf,
+                b,
+                fn_cnt,
+                en,
+                dup_sym,
+                BlockState(
+                    a0: .a0,
+                    ca: .ca,
+                    srecs: safe[0],
+                    mrecs: safe[1],
+                    meqs: b0.meqs,
+                    aals: b0.aals,
+                    next_cls: b0.next_cls + b * 64,
+                    rew: .rew,
+                ),
+            );
+            (.a0', .ca', .rew') = (sb.a0, sb.ca, sb.rew);
+        }
+    };
+    if fin.rew == 0 { (irf, 0) } else {
+        cand = irf with { a0 = fin.a0, call_args = fin.ca };
+        if ir_validate(cand) is [int] then (cand, fin.rew) else (irf, 0)
+    }
+}

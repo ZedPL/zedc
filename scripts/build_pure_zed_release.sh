@@ -2847,6 +2847,7 @@ const REQUIRED_TAIL_SYMS = [
   "s1_dl_open", "s1_dl_sym", "s1_dl_close", "s1_dl_last_error",
   "s1_zabi_call_init", "s1_zabi_call_backend_v1",
   "s1_arr_all", "s1_arr_any", "s1_arr_find", "s1_arr_map_rc", "s1_int_in_ranges",
+  "s1_arr_sort_cmp", "s1_nat_key_cmp",
 ];
 const DEF_TYPES = new Set(["T", "D", "R", "B", "W"]);
 const EXPORT_C_FN_RE = /@export_c\(\s*"([^"]+)"\s*\)\s*(?:@[A-Za-z_][A-Za-z0-9_]*(?:\([^)]*\))?\s*)*(?:local\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(/gm;
@@ -3070,7 +3071,7 @@ async function runPool(tasks, concurrency) {
     const abiDir = path.join(repoRoot, "zed/prelude/rt_exports_s1_abi");
     const vgStage = path.join(workDir, "vg_slab_stage");
     fs.mkdirSync(vgStage, { recursive: true });
-    for (const fname of ["zed.manifest", "s1_abi_slab_rc.zed", "s1_abi_slab_aux.zed", "s1_abi_slab_pool.zed", "s1_abi_slab_tls.zed", "s1_abi_graph_pin.zed", "s1_abi_heap_probe.zed"]) {
+    for (const fname of ["zed.manifest", "s1_abi_slab_rc.zed", "s1_abi_slab_aux.zed", "s1_abi_slab_pool.zed", "s1_abi_slab_tls.zed", "s1_abi_graph_pin.zed", "s1_abi_heap_probe.zed", "s1_abi_map_sort_idx.zed"]) {
       fs.copyFileSync(path.join(abiDir, fname), path.join(vgStage, fname));
     }
     fs.copyFileSync(path.join(abiDir, "s1_vg_slab_enabled.zed"), path.join(vgStage, "s1_abi_slab_hooks.zed"));

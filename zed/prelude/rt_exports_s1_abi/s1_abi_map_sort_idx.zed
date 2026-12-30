@@ -1,0 +1,258 @@
+//! Lock-safe runtime sorted-key ordering index table for `S1Map` & derived maps (`PortCaps = [#foreign]`).
+//!
+//! Associates live `S1Map` root pointers (`kind == 5, aux == 6`) with their cached sorted-key index `S1Arr`
+//! using bit 62 (`1 << 62`, bit 46 of `hi48` — never used by 6-word map nodes) as a 1-instruction fast-path
+//! tag, and a power-of-2 open-addressed hash table rooted at `__rt_state_base() + 3712..3743`:
+//! - `st + 3712`: table base pointer (`16B` per slot: `(m_ptr, ks_arr)`; `0`=empty, `1`=tombstone).
+//! - `st + 3720`: table slot capacity (power of 2; `0` until first map caches keys).
+//! - `st + 3728`: live + tombstone slot count (triggers rehash/grow when `used * 2 >= cap`).
+//! - `st + 3736`: dedicated leaf spinlock (never calls `s1_rc_drop` while held -> zero deadlock).
+//! - `msi_evict_raw` is hooked into `slab_rc_drop_free_root` (`0` lookups when bit 62 is clear) and
+//!   `msi_release_all` runs in `s1_verify_live_zero` -> strict `0` leaks and Valgrind `0/0`.
+
+PortCaps = [#foreign];
+
+import s1_abi_slab_tls as tl;
+
+@foreign("c", "__rt_load_u64")
+local msi_ld64: (addr: int) -> int;
+
+@foreign("c", "__rt_store_u64")
+local msi_st64: (addr: int, val: int) -> int;
+
+@foreign("c", "__rt_atomic_add_u64")
+local msi_xadd64: (addr: int, delta: int) -> int;
+
+@foreign("c", "__rt_state_base")
+local msi_state: () -> int;
+
+@foreign("c", "__rt_sys_mmap")
+local msi_mmap: (addr: int, len: int, prot: int, flags: int, fd: int, off: int) -> int;
+
+@foreign("c", "__rt_sys_munmap")
+local msi_munmap: (addr: int, len: int) -> int;
+
+@foreign("c", "s1_rc_drop")
+local msi_rc_drop: (p: int) -> int;
+
+/// Bit 62 (`1 << 62`): `S1RcHdr.meta` fast-path tag indicating an `S1Map` root has a cached key-order index.
+MSI_META_BIT = 4611686018427387904;
+
+local MSI_OFF_PTR = 3712;
+
+local MSI_OFF_CAP = 3720;
+
+local MSI_OFF_USED = 3728;
+
+local MSI_OFF_LOCK = 3736;
+
+local msi_is_map_root(m: int) -> bool = if m == 0 { false } else {
+    meta = msi_ld64(m - 8);
+    bitAnd(meta, 7) == 5 && bitAnd(shr(meta, 3), 4095) == 6 && bitAnd(shr(meta, 16), 3) == 3
+};
+
+local msi_has_tag(m: int) -> bool = m != 0 && bitAnd(msi_ld64(m - 8), MSI_META_BIT) != 0;
+
+local msi_hash(p: int, mask: int) -> int {
+    x = bitXor(shr(p, 4), shr(p, 16));
+    bitAnd(bitXor(x, shr(x, 12)) * 2654435761, mask)
+}
+
+local msi_dup(p: int) -> int = if p == 0 { 0 } else {
+    rc = msi_ld64(p - 16);
+    if rc > 0 {
+        _o = msi_xadd64(p - 16, 1);
+        p
+    } else { p }
+};
+
+local msi_lock(st: int) -> int = tl.slab_spin_lock(st + MSI_OFF_LOCK);
+
+local msi_unlock(st: int) -> int = msi_st64(st + MSI_OFF_LOCK, 0);
+
+local msi_insert_into(ptr: int, mask: int, m: int, ks: int) -> int {
+    h0 = msi_hash(m, mask);
+    loop step {
+        initial .ok = 0;
+        while step <= mask && .ok == 0;
+        off = ptr + shl(bitAnd(h0 + step, mask), 4);
+        k = msi_ld64(off);
+        if k == 0 || k == 1 {
+            _w = msi_st64(off, m) + msi_st64(off + 8, ks);
+            .ok' = 1;
+        }
+    }.ok
+}
+
+local msi_ensure_cap(st: int) -> (int, int) {
+    (ptr0, cap0) = (msi_ld64(st + MSI_OFF_PTR), msi_ld64(st + MSI_OFF_CAP));
+    used0 = msi_ld64(st + MSI_OFF_USED);
+    if ptr0 != 0 && shl(used0 + 1, 1) < cap0 { (ptr0, cap0) } else {
+        ncap = if cap0 <= 0 { 256 } else { shl(cap0, 1) };
+        nb = shl(ncap, 4);
+        np = msi_mmap(0, nb, 3, 34, -1, 0);
+        if np <= 0 { (ptr0, cap0) } else {
+            nmask = ncap - 1;
+            nused = if ptr0 == 0 || cap0 <= 0 { 0 } else {
+                loop i {
+                    initial .u = 0;
+                    while i < cap0;
+                    off = ptr0 + shl(i, 4);
+                    k = msi_ld64(off);
+                    if k > 1 {
+                        v = msi_ld64(off + 8);
+                        if v != 0 {
+                            _ins = msi_insert_into(np, nmask, k, v);
+                            .u' = .u + 1;
+                        }
+                    }
+                }.u
+            };
+            _u = if ptr0 != 0 && cap0 > 0 { msi_munmap(ptr0, shl(cap0, 4)) } else { 0 };
+            _s = msi_st64(st + MSI_OFF_PTR, np)
+                + msi_st64(st + MSI_OFF_CAP, ncap)
+                + msi_st64(st + MSI_OFF_USED, nused);
+            (np, ncap)
+        }
+    }
+}
+
+/// Removes [m] from the map sort-index table under `msi_lock`, returning the owned cached `S1Arr` (or `0`)
+/// WITHOUT calling `s1_rc_drop` (caller drops/enqueues outside the lock).
+msi_evict_raw(st: int, m: int) -> int = if m == 0 { 0 } else {
+    _lk = msi_lock(st);
+    (ptr, cap) = (msi_ld64(st + MSI_OFF_PTR), msi_ld64(st + MSI_OFF_CAP));
+    old = if ptr == 0 || cap <= 0 { 0 } else {
+        mask = cap - 1;
+        h0 = msi_hash(m, mask);
+        loop step {
+            initial .found = 0;
+            initial .done = false;
+            while step < cap && !.done;
+            off = ptr + shl(bitAnd(h0 + step, mask), 4);
+            k = msi_ld64(off);
+            if k == 0 {
+                .done' = true;
+            } else if k == m {
+                v = msi_ld64(off + 8);
+                _w = msi_st64(off, 1) + msi_st64(off + 8, 0);
+                (.found', .done') = (v, true);
+            }
+        }.found
+    };
+    _ul = msi_unlock(st);
+    old
+};
+
+/// Releases all remaining map sort-index entries and unmaps the table at `s1_verify_live_zero` exit.
+msi_release_all(st: int) -> int {
+    _lk = msi_lock(st);
+    (ptr, cap) = (msi_ld64(st + MSI_OFF_PTR), msi_ld64(st + MSI_OFF_CAP));
+    _z = msi_st64(st + MSI_OFF_PTR, 0) + msi_st64(st + MSI_OFF_CAP, 0) + msi_st64(st + MSI_OFF_USED, 0);
+    _ul = msi_unlock(st);
+    if ptr == 0 || cap <= 0 { 0 } else {
+        _dr = loop i {
+            initial .c = 0;
+            while i < cap;
+            off = ptr + shl(i, 4);
+            k = msi_ld64(off);
+            if k > 1 {
+                v = msi_ld64(off + 8);
+                _d = if v != 0 { msi_rc_drop(v) } else { 0 };
+                .c' = .c + 1;
+            }
+        }.c;
+        _um = msi_munmap(ptr, shl(cap, 4));
+        1
+    }
+}
+
+/// Returns an `rc_dup`'d cached sorted-key `S1Arr` for `S1Map` [m], or `0` on miss (`0` locks on untagged).
+@export_c("s1_map_sort_idx_get")
+s1_map_sort_idx_get(m: int) -> int = if !msi_has_tag(m) { 0 } else {
+    st = msi_state();
+    _lk = msi_lock(st);
+    (ptr, cap) = (msi_ld64(st + MSI_OFF_PTR), msi_ld64(st + MSI_OFF_CAP));
+    res = if ptr == 0 || cap <= 0 { 0 } else {
+        mask = cap - 1;
+        h0 = msi_hash(m, mask);
+        loop step {
+            initial .hit = 0;
+            initial .done = false;
+            while step < cap && !.done;
+            off = ptr + shl(bitAnd(h0 + step, mask), 4);
+            k = msi_ld64(off);
+            if k == 0 {
+                .done' = true;
+            } else if k == m {
+                v = msi_ld64(off + 8);
+                (.hit', .done') = (if v != 0 { msi_dup(v) } else { 0 }, true);
+            }
+        }.hit
+    };
+    _ul = msi_unlock(st);
+    res
+};
+
+/// Attaches [ks] as the cached sorted-key `S1Arr` for `S1Map` [m] (takes its own `rc_dup`; safe on replace).
+@export_c("s1_map_sort_idx_put")
+s1_map_sort_idx_put(m: int, ks: int) -> int = if ks == 0 || !msi_is_map_root(m) { 0 } else {
+    st = msi_state();
+    _lk = msi_lock(st);
+    (ptr, cap) = msi_ensure_cap(st);
+    old = if ptr == 0 || cap <= 0 { 0 } else {
+        mask = cap - 1;
+        h0 = msi_hash(m, mask);
+        scan = loop step {
+            initial .slot = -1;
+            initial .tomb = -1;
+            initial .prev = 0;
+            initial .done = false;
+            while step < cap && !.done;
+            off = ptr + shl(bitAnd(h0 + step, mask), 4);
+            k = msi_ld64(off);
+            if k == 0 {
+                (.slot', .done') = (if .tomb >= 0 { .tomb } else { off }, true);
+            } else if k == 1 {
+                if .tomb < 0 {
+                    .tomb' = off;
+                }
+            } else if k == m {
+                (.slot', .prev', .done') = (off, msi_ld64(off + 8), true);
+            }
+        };
+        if scan.slot < 0 { 0 } else {
+            _d = msi_dup(ks);
+            was_empty = msi_ld64(scan.slot) == 0;
+            _w = msi_st64(scan.slot, m) + msi_st64(scan.slot + 8, ks);
+            _u = if was_empty { msi_st64(st + MSI_OFF_USED, msi_ld64(st + MSI_OFF_USED) + 1) } else { 0 };
+            _t = msi_st64(m - 8, bitOr(msi_ld64(m - 8), MSI_META_BIT));
+            scan.prev
+        }
+    };
+    _ul = msi_unlock(st);
+    _dr = if old != 0 { msi_rc_drop(old) } else { 0 };
+    1
+};
+
+/// Copies [src_m]'s cached sorted-key index onto derived `S1Map` [dst_m] in `O(1)` (0 locks if untagged).
+@export_c("s1_map_sort_idx_copy")
+s1_map_sort_idx_copy(src_m: int, dst_m: int) -> int = if src_m == 0
+    || dst_m == 0
+    || src_m == dst_m
+    || !msi_has_tag(src_m) { 0 } else {
+    ks = s1_map_sort_idx_get(src_m);
+    if ks == 0 { 0 } else {
+        ok = s1_map_sort_idx_put(dst_m, ks);
+        _dr = msi_rc_drop(ks);
+        ok
+    }
+};
+
+/// Evicts [m]'s cached sorted-key index and clears its bit-62 tag (used on in-place size-changing muts).
+@export_c("s1_map_sort_idx_evict")
+s1_map_sort_idx_evict(m: int) -> int = if !msi_has_tag(m) { 0 } else {
+    _cl = msi_st64(m - 8, bitXor(msi_ld64(m - 8), MSI_META_BIT));
+    old = msi_evict_raw(msi_state(), m);
+    if old != 0 { msi_rc_drop(old) } else { 0 }
+};
