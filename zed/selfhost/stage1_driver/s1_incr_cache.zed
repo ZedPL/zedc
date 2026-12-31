@@ -18,14 +18,11 @@ import stage1_driver.verify_unit.{compile_one_verified_unit};
 import stage1_driver.zir_unit_types as zt;
 
 local type Str = Utf8String;
-
 local type BArr = [int[0..=255]];
-
 local type OptFn = ([FnSig], [IrFunc], ExtPool) -> [IrFunc];
-
 local type CacheRes = CachedUnitsOut | CompileErr;
-
 local CACHE_COMMIT_TAG = "v21-o3-pill-perceus-zfc3";
+local IC_PAR_MIN = 16;
 
 /// Per-compile incremental cache telemetry returned by `compile_x64_units_cached_stats`.
 type IncrCacheStats = cio.IncrCacheStats;
@@ -35,15 +32,19 @@ struct CachedUnitsOut { units: [UnitImage], names: [Str], stats: IncrCacheStats 
 
 /// Pre-codegen cache scan result partitioning optimized functions into hits and `#miss` slots.
 struct CacheScanOut {
-    names: [Str],
-    keys: [Str],
-    cached: [UnitImage | #miss],
-    hits: int,
-    misses: int,
-    corrupt: int,
+    names: [Str], keys: [Str], cached: [UnitImage | #miss], hits: int, misses: int, corrupt: int,
 }
 
 local struct BoundCtx { opt_tier: int, fn_fqns: [Str], plan: zt.ZirBoundPlan | #none }
+local struct FastSlot { ok: bool, uaf_ok: bool, unit: UnitImage }
+local struct ScanSlot {
+    name: Str, key: Str, unit: UnitImage | #miss, hit: int, miss: int, corrupt: int, err: CompileErr | #none,
+}
+
+local empty_unit_img() -> UnitImage = UnitImage(
+    code: [], reloc_offs: [], reloc_kinds: [], reloc_syms: [], reloc_addends: [],
+    callee_count: 0, spill_slots: 0, sub_rsp: 0, cryptosafe: false, host_features: 0,
+);
 
 /// Returns the active compiler/schema cache commit tag baked into every `.zfc`/`.zfw` key.
 cache_commit_tag() -> Str = cio.cache_commit_tag();
@@ -54,6 +55,12 @@ cache_opt_mode_tag(t: int) -> Str = if t <= 0 then "o0-dev" else if t == 1 then 
 
 @foreign("c", "s1_par_default_workers")
 local ic_default_workers_rt: () -> int | #lost;
+@foreign("c", "s1_par_for_range_rc")
+local ic_par_fast_rt: (lo: int, hi: int, f: int -> FastSlot, w: int, rc: int) -> [FastSlot];
+@foreign("c", "s1_par_for_range_rc")
+local ic_par_scan_rt: (lo: int, hi: int, f: int -> ScanSlot, w: int, rc: int) -> [ScanSlot];
+local id_fast_slots(xs: [FastSlot]) -> [FastSlot] = xs;
+local id_scan_slots(xs: [ScanSlot]) -> [ScanSlot] = xs;
 
 /// Resolves worker count for parallel cache-miss codegen from `ZED_JOBS` (defaulting to online CPU cores).
 cache_resolve_jobs() -> int = par_resolve_jobs(
@@ -147,16 +154,9 @@ decode_zfc_unit(bs: BArr) -> UnitImage | #corrupt {
             };
             if !cio.zfc_validate_relocs(rels.offs, rels.kinds, c_len) { #corrupt } else {
                 UnitImage(
-                    code:,
-                    reloc_offs: rels.offs,
-                    reloc_kinds: rels.kinds,
-                    reloc_syms: rels.syms,
-                    reloc_addends: rels.adds,
-                    callee_count: cc,
-                    spill_slots: sp,
-                    sub_rsp: sr,
-                    cryptosafe: cs_b == 1,
-                    host_features: hf,
+                    code:, reloc_offs: rels.offs, reloc_kinds: rels.kinds, reloc_syms: rels.syms,
+                    reloc_addends: rels.adds, callee_count: cc, spill_slots: sp, sub_rsp: sr,
+                    cryptosafe: cs_b == 1, host_features: hf,
                 )
             }
         }
@@ -206,72 +206,114 @@ local decode_zfw_manifest(bs: BArr, expected_n: int) -> [Str] | #corrupt {
     }
 }
 
-/// Attempts a 100% warm workspace fast-path load from `.zfw` + all per-function `.zfc` files, enforcing
-/// `mop_verify` on every loaded unit and bypassing fast-hit when `ZED_CACHE_VERIFY=1`.
-cache_try_ws_fast_hit(root: Str, ws_key: Str, fns: [FnSig], n: int) -> CachedUnitsOut | #miss = if n < 0
-    || fns.len != n
-    || !cio.cache_key_is_valid_hex(ws_key)
-    || cv.cache_env_verify() { #miss } else {
+local load_fast_slot_sig(root: Str, key: Str, sig: FnSig) -> FastSlot {
+    bad = FastSlot(ok: false, uaf_ok: true, unit: empty_unit_img());
+    match cio.cache_read_bytes(cio.cache_entry_path(root, key, ".zfc")) {
+        #miss -> bad,
+        ub -> match decode_zfc_unit(ub) {
+            #corrupt -> bad,
+            u -> if cv.cache_verify_loaded_unit(u, sig) {
+                FastSlot(ok: true, uaf_ok: true, unit: u)
+            } else { bad },
+        },
+    }
+}
+
+local load_fast_slot_ir(root: Str, key: Str, irf: IrFunc, sig: FnSig, ex: ExtPool, fcnt: int) -> FastSlot {
+    bad = FastSlot(ok: false, uaf_ok: true, unit: empty_unit_img());
+    match cio.cache_read_bytes(cio.cache_entry_path(root, key, ".zfc")) {
+        #miss -> bad,
+        ub -> match decode_zfc_unit(ub) {
+            #corrupt -> bad,
+            u -> if cv.cache_verify_loaded_unit_for_ir(u, irf, sig) {
+                FastSlot(ok: true, uaf_ok: ir_verify_no_interior_uaf(irf, ex, fcnt), unit: u)
+            } else { bad },
+        },
+    }
+}
+
+local run_ws_fast_hit(
+    root: Str, ws_key: Str, fns: [FnSig], n: int, jobs: int, load_one: (Str, int) -> FastSlot,
+) -> CachedUnitsOut | #miss | CompileErr = if n < 0
+    || fns.len != n || !cio.cache_key_is_valid_hex(ws_key) || cv.cache_env_verify() { #miss } else {
     match cio.cache_read_bytes(cio.cache_entry_path(root, ws_key, ".zfw")) {
         #miss -> #miss,
         mbytes -> match decode_zfw_manifest(mbytes, n) {
             #corrupt -> #miss,
             keys -> {
+                slots = if jobs > 1 && n >= IC_PAR_MIN {
+                    bad = FastSlot(ok: false, uaf_ok: true, unit: empty_unit_img());
+                    id_fast_slots(
+                        ic_par_fast_rt(
+                            0, n,
+                            (i: int) -> if i >= 0 && i < keys.len then load_one(keys[i], i) else bad,
+                            min(jobs, n), 1,
+                        ),
+                    )
+                } else {
+                    loop i {
+                        initial .acc: [FastSlot] = [];
+                        initial .ok = true;
+                        while i < n && i < keys.len && .ok;
+                        sl = load_one(keys[i], i);
+                        (.acc', .ok') = (.acc.push(sl), sl.ok);
+                    }.acc
+                };
                 st = loop i {
                     initial .units: [UnitImage] = [];
                     initial .names: [Str] = [];
                     initial .ok = true;
-                    while i < n && i < keys.len && i < fns.len && .ok;
-                    (.units', .names', .ok') = match cio.cache_read_bytes(
-                        cio.cache_entry_path(root, keys[i], ".zfc"),
-                    ) {
-                        #miss -> (.units, .names, false),
-                        ub -> match decode_zfc_unit(ub) {
-                            #corrupt -> (.units, .names, false),
-                            u -> if cv.cache_verify_loaded_unit(u, fns[i]) {
-                                (.units.push(u), .names.push(fns[i].export_name), true)
-                            } else { (.units, .names, false) },
-                        },
-                    };
+                    initial .uaf_bad = -1;
+                    while i < n && i < slots.len && i < fns.len && .ok;
+                    sl = slots[i];
+                    if !sl.ok { .ok' = false; } else {
+                        (.units', .names') = (.units.push(sl.unit), .names.push(fns[i].export_name));
+                        if !sl.uaf_ok && .uaf_bad < 0 { .uaf_bad' = i; }
+                    }
                 };
-                if st.ok {
+                if !st.ok || st.units.len != n { #miss } else if st.uaf_bad >= 0 && st.uaf_bad < fns.len {
+                    err_backend("interior-pointer UAF detected in `" ++ fns[st.uaf_bad].name ++ "`")
+                } else {
                     CachedUnitsOut(
-                        units: st.units,
-                        names: st.names,
+                        units: st.units, names: st.names,
                         stats: cio.IncrCacheStats(
-                            hits: n,
-                            misses: 0,
-                            corrupt_recompiled: 0,
-                            bypassed: false,
-                            ws_fast_hit: true,
+                            hits: n, misses: 0, corrupt_recompiled: 0, bypassed: false, ws_fast_hit: true,
                         ),
                     )
-                } else { #miss }
+                }
             },
         },
     }
 };
 
+/// Attempts a 100% warm workspace fast-path load from `.zfw` + all per-function `.zfc` files, enforcing
+/// `mop_verify` on every loaded unit and bypassing fast-hit when `ZED_CACHE_VERIFY=1`.
+cache_try_ws_fast_hit(root: Str, ws_key: Str, fns: [FnSig], n: int) -> CachedUnitsOut | #miss {
+    jobs = cache_resolve_jobs();
+    bad = FastSlot(ok: false, uaf_ok: true, unit: empty_unit_img());
+    r = run_ws_fast_hit(
+        root, ws_key, fns, n, jobs,
+        (k: Str, i: int) -> if i >= 0 && i < fns.len then load_fast_slot_sig(root, k, fns[i]) else bad,
+    );
+    match r { #err(_) -> #miss, ok -> ok }
+}
+
+/// Compiles one already UAF-verified optimized `IrFunc` [irf] / [sig] with `mop_verify` and NOP compaction.
+local compile_one_x64_unit_post_uaf(irf: IrFunc, sig: FnSig) -> UnitImage | CompileErr = match
+    compile_one_verified_unit(irf, sig, 5, 4, 13) { #err(e) -> #err(e), u -> compact_unit_nop_sleds(u) };
+
 /// Compiles one optimized `IrFunc` [irf] / [sig] with full UAF, `mop_verify`, and NOP compaction.
 compile_one_x64_unit_fresh(irf: IrFunc, sig: FnSig, exts: ExtPool, fns_len: int) -> UnitImage
     | CompileErr = if !ir_verify_no_interior_uaf(irf, exts, fns_len) {
     err_backend("interior-pointer UAF detected in `" ++ sig.name ++ "`")
-} else {
-    match compile_one_verified_unit(irf, sig, 5, 4, 13) { #err(e) -> #err(e), u -> compact_unit_nop_sleds(u) }
-};
+} else { compile_one_x64_unit_post_uaf(irf, sig) };
 
-/// Compiles function [idx] fresh and atomically persists its `.zfc` entry when [uc] is true.
+/// Compiles post-scan UAF-verified function [idx] fresh and atomically persists its `.zfc` entry when [uc].
 cache_compile_and_store_one(
-    fns: [FnSig],
-    irf: IrFunc,
-    idx: int,
-    exts: ExtPool,
-    root: Str,
-    keys: [Str],
-    uc: bool,
+    fns: [FnSig], irf: IrFunc, idx: int, _exts: ExtPool, root: Str, keys: [Str], uc: bool,
 ) -> UnitImage | CompileErr = match lookup_fn_sig_checked(fns, idx, "ELF64 emission") {
     #err(e) -> #err(e),
-    sig -> match compile_one_x64_unit_fresh(irf, sig, exts, fns.len) {
+    sig -> match compile_one_x64_unit_post_uaf(irf, sig) {
         #err(e) -> #err(e),
         u -> {
             k = if uc then (keys[idx] else #outOfBounds -> @sentinel "") else "";
@@ -291,27 +333,65 @@ local fn_is_plan_dirty(ctx: BoundCtx, fqn: Str) -> bool = match ctx.plan {
         && (p.dirty_fns.contains(fqn) || p.clean_fns.len > 0 && !p.clean_fns.contains(fqn)),
 };
 
-local try_load_zfc(rt: Str, key: Str, irf: IrFunc, s: FnSig, ex: ExtPool, n: int, vm: bool) -> UnitImage
-    | #miss
-    | #corrupt
-    | CompileErr = match cio.cache_read_bytes(cio.cache_entry_path(rt, key, ".zfc")) {
+local try_load_zfc(rt: Str, key: Str, irf: IrFunc, s: FnSig, vm: bool) -> UnitImage
+    | #miss | #corrupt | CompileErr = match cio.cache_read_bytes(cio.cache_entry_path(rt, key, ".zfc")) {
     #miss -> #miss,
     raw -> match decode_zfc_unit(raw) {
         #corrupt -> #corrupt,
-        u0 -> cv.cache_check_hit_unit_for_ir(u0, irf, s, vm, () -> compile_one_x64_unit_fresh(irf, s, ex, n)),
+        u0 -> cv.cache_check_hit_unit_for_ir(u0, irf, s, vm, () -> compile_one_x64_unit_post_uaf(irf, s)),
     },
 };
 
+local mk_scan(
+    name: Str, key: Str, unit: UnitImage | #miss, hit: int, miss: int, corrupt: int, err: CompileErr | #none,
+) -> ScanSlot = ScanSlot(name:, key:, unit:, hit:, miss:, corrupt:, err:);
+
+local scan_one_entry(
+    fns: [FnSig], opt: [IrFunc], ex: ExtPool, rt: Str, uc: bool, ctx: BoundCtx, bh: Hash120, vm: bool, i: int,
+) -> ScanSlot = if i < 0 || i >= opt.len {
+    mk_scan("", "", #miss, 0, 0, 0, err_backend("cache scan index out of bounds"))
+} else {
+    irf = opt[i];
+    match lookup_fn_sig_checked(fns, i, "ELF64 emission") {
+        #err(e) -> mk_scan("", "", #miss, 0, 0, 0, #err(e)),
+        sig -> if !ir_verify_no_interior_uaf(irf, ex, fns.len) {
+            er = err_backend("interior-pointer UAF detected in `" ++ sig.name ++ "`");
+            mk_scan("", "", #miss, 0, 0, 0, er)
+        } else if !uc { mk_scan(sig.export_name, "", #miss, 0, 0, 0, #none) } else {
+            key = cio.h120_to_hex(fn_key_h(bh, ctx.opt_tier, "post", irf, sig, ex, fns.len));
+            fqn = if i < ctx.fn_fqns.len then ctx.fn_fqns[i] else sig.export_name;
+            res = if fn_is_plan_dirty(ctx, fqn) then #miss else try_load_zfc(rt, key, irf, sig, vm);
+            match res {
+                #miss -> mk_scan(sig.export_name, key, #miss, 0, 1, 0, #none),
+                #corrupt -> mk_scan(sig.export_name, key, #miss, 0, 1, 1, #none),
+                #err(e) -> mk_scan(sig.export_name, key, #miss, 0, 0, 0, #err(e)),
+                u -> mk_scan(sig.export_name, key, u, 1, 0, 0, #none),
+            }
+        },
+    }
+};
+
 local scan_opt_entries_ctx(
-    fns: [FnSig],
-    opt: [IrFunc],
-    ex: ExtPool,
-    rt: Str,
-    uc: bool,
-    ctx: BoundCtx,
+    fns: [FnSig], opt: [IrFunc], ex: ExtPool, rt: Str, uc: bool, jobs: int, ctx: BoundCtx,
 ) -> CacheScanOut | CompileErr {
     bh = if uc then cv.cache_binary_id_hash() else cio.h120_init();
     vm = uc && cv.cache_env_verify();
+    n = opt.len;
+    slots = if jobs > 1 && n >= IC_PAR_MIN {
+        id_scan_slots(
+            ic_par_scan_rt(
+                0, n, (i: int) -> scan_one_entry(fns, opt, ex, rt, uc, ctx, bh, vm, i), min(jobs, n), 1,
+            ),
+        )
+    } else {
+        loop i {
+            initial .acc: [ScanSlot] = [];
+            initial .ok = true;
+            while i < n && .ok;
+            sl = scan_one_entry(fns, opt, ex, rt, uc, ctx, bh, vm, i);
+            (.acc', .ok') = (.acc.push(sl), sl.err is #none);
+        }.acc
+    };
     st = loop i {
         initial .names: [Str] = [];
         initial .keys: [Str] = [];
@@ -320,118 +400,72 @@ local scan_opt_entries_ctx(
         initial .misses = 0;
         initial .corrupt = 0;
         initial .err: CompileErr | #none = #none;
-        while i < opt.len && .err is #none;
-        irf = opt[i];
-        match lookup_fn_sig_checked(fns, i, "ELF64 emission") {
-            #err(e) -> {
-                .err' = #err(e);
-            },
-            sig -> if !ir_verify_no_interior_uaf(irf, ex, fns.len) {
-                .err' = err_backend("interior-pointer UAF detected in `" ++ sig.name ++ "`");
-            } else {
-                .names' = .names.push(sig.export_name);
-                if !uc {
-                    .cached' = .cached.push(#miss);
-                } else {
-                    key = cio.h120_to_hex(fn_key_h(bh, ctx.opt_tier, "post", irf, sig, ex, fns.len));
-                    .keys' = .keys.push(key);
-                    fqn = if i < ctx.fn_fqns.len then ctx.fn_fqns[i] else sig.export_name;
-                    res = if fn_is_plan_dirty(ctx, fqn) then #miss else try_load_zfc(
-                        rt,
-                        key,
-                        irf,
-                        sig,
-                        ex,
-                        fns.len,
-                        vm,
-                    );
-                    match res {
-                        #miss -> {
-                            (.cached', .misses') = (.cached.push(#miss), .misses + 1);
-                        },
-                        #corrupt -> {
-                            (.cached', .misses', .corrupt') = (
-                                .cached.push(#miss),
-                                .misses + 1,
-                                .corrupt + 1,
-                            );
-                        },
-                        #err(e) -> {
-                            .err' = #err(e);
-                        },
-                        u -> {
-                            (.cached', .hits') = (.cached.push(u), .hits + 1);
-                        },
-                    };
-                }
+        while i < slots.len && .err is #none;
+        sl = slots[i];
+        match sl.err {
+            #err(e) -> { .err' = #err(e); },
+            #none -> {
+                .names' = .names.push(sl.name);
+                if uc { .keys' = .keys.push(sl.key); }
+                .cached' = .cached.push(sl.unit);
+                (.hits', .misses', .corrupt') = (.hits + sl.hit, .misses + sl.miss, .corrupt + sl.corrupt);
             },
         };
     };
     match st.err {
         #err(e) -> #err(e),
         #none -> CacheScanOut(
-            names: st.names,
-            keys: st.keys,
-            cached: st.cached,
-            hits: st.hits,
-            misses: st.misses,
-            corrupt: st.corrupt,
+            names: st.names, keys: st.keys, cached: st.cached,
+            hits: st.hits, misses: st.misses, corrupt: st.corrupt,
         ),
     }
 }
 
 /// Scans per-function `.zfc` entries at `-O3` (`opt_tier = 3`), enforcing UAF and `mop_verify`.
 cache_scan_opt_entries(f: [FnSig], o: [IrFunc], e: ExtPool, rt: Str, uc: bool) -> CacheScanOut
-    | CompileErr = scan_opt_entries_ctx(f, o, e, rt, uc, BoundCtx(opt_tier: 3, fn_fqns: [], plan: #none));
+    | CompileErr = scan_opt_entries_ctx(
+    f, o, e, rt, uc, cache_resolve_jobs(), BoundCtx(opt_tier: 3, fn_fqns: [], plan: #none),
+);
 
 /// Persists workspace `.zfw` manifest when [uc] and packages [CachedUnitsOut] from [sc] + [units].
 cache_finish_units_out(sc: CacheScanOut, units: [UnitImage], rt: Str, wk: Str, uc: bool) -> CachedUnitsOut {
-    if uc
-        && cio.cache_key_is_valid_hex(wk)
-        && sc.keys.len == units.len
+    if uc && cio.cache_key_is_valid_hex(wk) && sc.keys.len == units.len
         && cio.cache_keys_all_valid_hex(sc.keys) {
         _ = cio.cache_write_atomic(cio.cache_entry_path(rt, wk, ".zfw"), cache_encode_zfw_manifest(sc.keys));
     }
     CachedUnitsOut(
-        units:,
-        names: sc.names,
+        units:, names: sc.names,
         stats: cio.IncrCacheStats(
-            hits: sc.hits,
-            misses: sc.misses,
-            corrupt_recompiled: sc.corrupt,
-            bypassed: !uc,
-            ws_fast_hit: false,
+            hits: sc.hits, misses: sc.misses, corrupt_recompiled: sc.corrupt,
+            bypassed: !uc, ws_fast_hit: false,
         ),
     )
 }
 
 local compile_x64_ctx(
-    f: [FnSig],
-    r: [IrFunc],
-    e: ExtPool,
-    rt: Str,
-    j: int,
-    ctx: BoundCtx,
-    ofn: OptFn,
+    f: [FnSig], r: [IrFunc], e: ExtPool, rt: Str, j: int, ctx: BoundCtx, ofn: OptFn,
 ) -> CacheRes {
     wk = if rt != "" then cache_ws_preopt_key_tier(f, r, e, ctx.opt_tier) else "";
-    wh = if rt != "" && !plan_has_dirty(ctx) then cache_try_ws_fast_hit(rt, wk, f, r.len) else #miss;
-    fast_ok: CachedUnitsOut | #miss = match wh {
-        #miss -> #miss,
-        fast -> if cv.cache_verify_ws_fast_units(fast.units, f, r) then fast else #miss,
-    };
-    match fast_ok {
+    fast_res: CachedUnitsOut | #miss | CompileErr = if rt != "" && !plan_has_dirty(ctx) {
+        bad = FastSlot(ok: false, uaf_ok: true, unit: empty_unit_img());
+        run_ws_fast_hit(
+            rt, wk, f, r.len, j,
+            (k: Str, i: int) -> if i >= 0 && i < r.len && i < f.len {
+                load_fast_slot_ir(rt, k, r[i], f[i], e, f.len)
+            } else { bad },
+        )
+    } else { #miss };
+    match fast_res {
+        #err(er) -> #err(er),
         #miss -> {
             opt = ofn(f, r, e);
-            match scan_opt_entries_ctx(f, opt, e, rt, rt != "", ctx) {
+            match scan_opt_entries_ctx(f, opt, e, rt, rt != "", j, ctx) {
                 #err(er) -> #err(er),
                 sc -> {
                     uc = rt != "";
                     ks = sc.keys;
                     match compile_missed_units_parallel(
-                        opt,
-                        sc.cached,
-                        j,
+                        opt, sc.cached, j,
                         (irf: IrFunc, idx: int) -> cache_compile_and_store_one(f, irf, idx, e, rt, ks, uc),
                     ) {
                         #err(er) -> #err(er),
@@ -440,34 +474,19 @@ local compile_x64_ctx(
                 },
             }
         },
-        fast -> match cv.cache_verify_ws_uaf(f, r, e) { #err(er) -> #err(er), #ok -> fast },
+        fast -> fast,
     }
 }
 
 /// Optimizes and compiles [r] with `.zfc` caching keyed by [ot] (`0`..`3`) and bounded by [pl].
 compile_x64_units_cached_bounded(
-    f: [FnSig],
-    r: [IrFunc],
-    e: ExtPool,
-    rt: Str,
-    j: int,
-    ot: int,
-    fq: [Str],
-    pl: zt.ZirBoundPlan,
-    ofn: OptFn,
+    f: [FnSig], r: [IrFunc], e: ExtPool, rt: Str, j: int, ot: int, fq: [Str], pl: zt.ZirBoundPlan, ofn: OptFn,
 ) -> CacheRes = compile_x64_ctx(f, r, e, rt, j, BoundCtx(opt_tier: ot, fn_fqns: fq, plan: pl), ofn);
 
 /// Optimizes and compiles [r] using an explicit on-disk `.zfc` cache [rt] (`""` bypasses cache).
 compile_x64_units_cached_at_root(
-    f: [FnSig],
-    r: [IrFunc],
-    e: ExtPool,
-    rt: Str,
-    j: int,
-    ofn: OptFn,
-) -> CacheRes {
-    compile_x64_ctx(f, r, e, rt, j, BoundCtx(opt_tier: 3, fn_fqns: [], plan: #none), ofn)
-}
+    f: [FnSig], r: [IrFunc], e: ExtPool, rt: Str, j: int, ofn: OptFn,
+) -> CacheRes = compile_x64_ctx(f, r, e, rt, j, BoundCtx(opt_tier: 3, fn_fqns: [], plan: #none), ofn);
 
 /// Optimizes and compiles [r] with live `.zfc` caching and explicit LPT parallel worker count [j].
 compile_x64_units_cached_jobs(f: [FnSig], r: [IrFunc], e: ExtPool, nc: bool, j: int, ofn: OptFn) -> CacheRes {

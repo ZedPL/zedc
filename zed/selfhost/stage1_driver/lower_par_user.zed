@@ -1,91 +1,79 @@
-//! User-facing `par for`, `parMap`, `parFold`, and auto-parallelized `for` lowering to zero-libc
-//! work-stealing OS-thread pool (`s1_par_map_rc`, `s1_par_for_range_rc`, `s1_par_fold`) (`PortCaps = []`).
+//! User-facing `par for`, `parMap`, `parFold`, auto-par `for` (range + array, all concrete non-unboxed
+//! scalar/RC types), and auto-par `loop` (Patterns A, B, and C DSWP) lowering (`PortCaps = []`).
 
 PortCaps = [];
 
+import bytes_util.{gi};
 import inst.{CC};
 import intern.interner.{StringInterner, interner_resolve_or_empty};
 import ir.{IR, TY};
 import span.types.{span_synthetic};
 import syntax.ast.{AstArena, arena_block_tail, arena_expr};
 import syntax.ast.decl_annot.{Annot};
-import syntax.ast.expr.{ExprFor};
+import syntax.ast.expr.{ExprFor, ExprLoop};
 import syntax.ast.expr_ops.{CallArg};
 import syntax.ast.ids.{ExprId};
 import stage1_driver.closure_fv.{collect_free_vars};
 import stage1_driver.fuel_plan.{FUEL_PARAM_NAME};
-import stage1_driver.ir_build.{irb_block_param, irb_const_i64, irb_emit, irb_open_block};
-import stage1_driver.ir_build.{irb_emit_br_placeholder, irb_emit_jmp_placeholder, irb_patch_br_else};
-import stage1_driver.ir_build.{irb_patch_jmp_phi};
-import stage1_driver.ir_build_ext.{irb_sym_addr_pc32};
-import stage1_driver.lower_auto_par.{
-    AUTO_PAR_K,
-    auto_par_for_clo_key,
-    auto_par_for_min_trips,
-    auto_par_for_refs_unboxed,
-    auto_par_for_static_ret,
-    s1_ty_refs_unboxed,
-};
-import stage1_driver.lower_box.{box_val_to_word, box_val_to_word_env, emit_rt_call};
-import stage1_driver.lower_box.{unbox_word_to_val, val_type_of};
+import stage1_driver.ir_build.{irb_block_param, irb_const_i64, irb_emit, irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder, irb_load_i64, irb_open_block, irb_patch_br_else, irb_patch_jmp_phi};
+import stage1_driver.ir_build_ext.{irb_close_counted_loop, irb_mark_rc, irb_open_counted_loop,
+    irb_sym_addr_pc32};
+import stage1_driver.lam_ret_guards.{lam_env_bind, lam_env_empty};
+import stage1_driver.lower_auto_par.{AUTO_PAR_K, auto_par_for_clo_key, auto_par_for_min_trips,
+    auto_par_for_refs_unboxed, auto_par_for_static_ret, emit_par_map_thresh_core, s1_ty_auto_par_ret_ok,
+    s1_ty_refs_unboxed};
+import stage1_driver.lower_auto_par_loop.{analyze_auto_par_loop, auto_par_loop_clo_key,
+    collect_apl_payload_fvs, infer_apl_plan_types};
+import stage1_driver.lower_box.{box_val_to_word, box_val_to_word_env, coerce_and_box_word, emit_rt_call,
+    s1_map_key_kind, unbox_word_to_val, val_type_of};
+import stage1_driver.lower_cond_guard.{open_guarded_bool_cond};
 import stage1_driver.lower_for_s53.{resolve_pfor_hi_len};
-import stage1_driver.lower_frames.{CallArgsFrame, Emit, LowerRo, LowerVal, Machine, PendingClosure};
+import stage1_driver.lower_frames.{AfterBindFrame, AggVal, BlockStepFrame, CallArgsFrame, Emit, LowerRo,
+    LowerVal, Machine, PendingClosure};
 import stage1_driver.lower_is_ranges.{infer_lambda_ret_ty};
-import stage1_driver.lower_util.{expect_int_vreg};
-import stage1_driver.rc_lower.{emit_alloc_words_rc, emit_mark_word_ty};
-import stage1_driver.rc_meta.{s1_type_word_is_rc, s1_types_rc_flags};
+import stage1_driver.lower_loop_ext_infer.{infer_loop_expr_ty};
+import stage1_driver.lower_util.{expect_int_vreg, pop_val};
+import stage1_driver.rc_lower.{emit_alloc_words_rc, emit_load_typed_word, emit_mark_word_ty};
+import stage1_driver.rc_meta.{RC_KIND, RC_LAYOUT, s1_type_word_is_rc, s1_types_rc_flags};
+import stage1_driver.record_canon.{canon_record_slots, canon_record_ty};
 import stage1_driver.s1_types.{S1Type, s1_expand_alias};
-import stage1_driver.types.{CompileErr, ModuleEnv, err_check};
+import stage1_driver.types.{CompileErr, ModuleEnv, err_check, err_lower};
+
+local type Str = Utf8String;
 
 /// Returns `true` iff [annots] contains a `@par` or contextual `par` annotation.
-has_par_annot(it: StringInterner, annots: [Annot]) -> bool = loop k {
-    initial .hit = false;
-    while k < annots.len && !.hit;
-    if interner_resolve_or_empty(it, annots[k].name) == "par" {
-        .hit' = true;
-    }
-}.hit;
+has_par_annot(it: StringInterner, annots: [Annot]) -> bool =
+    annots.any(a -> interner_resolve_or_empty(it, a.name) == "par");
 
-/// Returns `true` iff [eid] is a single-generator unguarded `par for` expression eligible for closure
-/// lifting.
+/// Returns `true` iff [eid] is a single-generator unguarded `par for` eligible for closure lifting.
 is_par_for_expr(arena: AstArena, it: StringInterner, eid: int) -> bool = match arena_expr(arena, eid) {
-    #annotated(ann) -> has_par_annot(it, ann.annots)
-        && match arena_expr(arena, ann.expr) {
-            #for(ef) -> ef.gens.len == 1 && ef.guard is #none && ef.gens[0].binders.len == 1,
-            _ -> false,
-        },
-    _ -> false,
+    #annotated(ann) -> has_par_annot(it, ann.annots) && match arena_expr(arena, ann.expr) {
+        #for(ef) -> ef.gens.len == 1 && ef.guard is #none && ef.gens[0].binders.len == 1, _ -> false,
+    }, _ -> false,
 };
+
+local par_fn_ret(lv: LowerVal) -> S1Type = match val_type_of(lv) { #fn(_, rt) -> rt, _ -> #int };
+local canon_ret(ty: S1Type) -> S1Type = match ty { #record(fs, ts) -> canon_record_ty(fs, ts), _ -> ty };
+local has_unboxed_cap(me: ModuleEnv, env: Map(Str, LowerVal), fvs: [Str]) -> bool =
+    me.structs.any(s -> s.is_unboxed) && fvs.any(cn -> match env.get(cn) {
+        #notFound -> false, lv -> s1_ty_refs_unboxed(me, val_type_of(lv)),
+    });
 
 local infer_par_for_body_ret(ro: LowerRo, body: ExprId) -> S1Type = match arena_expr(ro.arena, body) {
-    #float(_) -> #f64,
-    #bool(_) -> #bool,
-    #string(_) -> #str,
+    #float(_) -> #f64, #bool(_) -> #bool, #string(_) -> #str,
     #block(blk) -> match arena_block_tail(ro.arena, blk) {
         #none -> #int,
-        teid -> match arena_expr(ro.arena, teid) {
-            #float(_) -> #f64,
-            #bool(_) -> #bool,
-            #string(_) -> #str,
-            _ -> #int,
-        },
-    },
-    _ -> #int,
+        te -> match arena_expr(ro.arena, te) { #float(_) -> #f64, #bool(_) -> #bool, #string(_) -> #str,
+            _ -> #int },
+    }, _ -> #int,
 };
 
-local lift_par_for_clo_typed(
-    ro: LowerRo,
-    m: Machine,
-    sidx: int,
-    eid: int,
-    pnm: Utf8String,
-    pty: S1Type,
-    body: ExprId,
-    rty: S1Type,
-    pfor_range: (ExprId, ExprId, bool),
+local lift_par_clo_caps(
+    ro: LowerRo, m: Machine, sidx: int, eid: int, pnm: Str, pty: S1Type, body: ExprId, rty: S1Type,
+    caps_in: [Str], pfor_range: (ExprId, ExprId, bool),
 ) -> (Machine, LowerVal) | CompileErr {
     (me, fc) = (ro.mod_env, ro.mod_env.fns.len);
-    caps_in = collect_free_vars(ro.arena, ro.it, body, [pnm], m.st.env);
     caps = loop k {
         initial .cur = Emit(b: m.st.b, exts: m.st.exts);
         initial .ws: [int] = [];
@@ -98,402 +86,406 @@ local lift_par_for_clo_typed(
             (em1, w) -> (em1, .ws.push(w), .cts.push(val_type_of(lv)), .err),
         };
     };
-    match caps.err {
-        #err(e) -> #err(e),
-        #none -> {
-            hf = ro.fuel_ptr_vreg >= 0;
-            (cn_f, ws_f, ct_f) = if hf then (
-                caps_in.push(FUEL_PARAM_NAME),
-                caps.ws.push(ro.fuel_ptr_vreg),
-                caps.cts.push(#bool),
-            ) else (caps_in, caps.ws, caps.cts);
-            (em1, ep) = if ws_f.len == 0 {
-                (bz, z) = irb_const_i64(caps.cur.b, 0);
-                (caps.cur with { b = bz }, z)
-            } else { emit_alloc_words_rc(fc, caps.cur, ws_f, s1_types_rc_flags(me, ct_f)) };
-            (b2, cp) = irb_sym_addr_pc32(em1.b, sidx);
-            (em2, clo) = emit_rt_call(fc, em1 with { b = b2 }, "s1_box_pair", [cp, ep]);
-            pc = PendingClosure(
-                unit_idx: ro.unit_idx,
-                sym_idx: sidx,
-                eid:,
-                param_names: [pnm],
-                param_tys: [pty],
-                cap_names: cn_f,
-                cap_tys: ct_f,
-                body:,
-                ret_ty: rty,
-                fuel_workers: ro.fuel_workers,
-                fuel_fnrefs: ro.fuel_fnrefs,
-                pfor_range:,
-                pfor_hi_len: resolve_pfor_hi_len(ro, m.st.env, m.st.guard_facts, pfor_range[1]),
-            );
-            st2 = m.st with { b = em2.b, exts = em2.exts, pending_closures = m.st.pending_closures.push(pc) };
-            (m with { st = st2 }, #val(clo, #fn([pty], rty)))
-        },
-    }
+    match caps.err { #err(e) -> { return #err(e); }, #none -> {} };
+    hf = ro.fuel_ptr_vreg >= 0;
+    (cn_f, ws_f, ct_f) = if hf then (caps_in.push(FUEL_PARAM_NAME), caps.ws.push(ro.fuel_ptr_vreg),
+        caps.cts.push(#bool)) else (caps_in, caps.ws, caps.cts);
+    (em1, ep) = if ws_f.len == 0 {
+        (bz, z) = irb_const_i64(caps.cur.b, 0); (caps.cur with { b = bz }, z)
+    } else { emit_alloc_words_rc(fc, caps.cur, ws_f, s1_types_rc_flags(me, ct_f)) };
+    (b2, cp) = irb_sym_addr_pc32(em1.b, sidx);
+    (em2, clo) = emit_rt_call(fc, em1 with { b = b2 }, "s1_box_pair", [cp, ep]);
+    pc = PendingClosure(unit_idx: ro.unit_idx, sym_idx: sidx, eid:, param_names: [pnm],
+        param_tys: [pty], cap_names: cn_f, cap_tys: ct_f, body:, ret_ty: rty,
+        fuel_workers: ro.fuel_workers, fuel_fnrefs: ro.fuel_fnrefs, pfor_range:,
+        pfor_hi_len: resolve_pfor_hi_len(ro, m.st.env, m.st.guard_facts, pfor_range[1]));
+    (m with { st = m.st with { b = em2.b, exts = em2.exts,
+        pending_closures = m.st.pending_closures.push(pc) } }, #val(clo, #fn([pty], rty)))
 }
 
-local par_iter_elem_ty(
-    ro: LowerRo,
-    env: Map(Utf8String, LowerVal),
-    iter_eid: ExprId,
-) -> S1Type = match arena_expr(ro.arena, iter_eid) {
-    #name(sym) -> match env.get(interner_resolve_or_empty(ro.it, sym)) {
-        #notFound -> #int,
-        lv -> match val_type_of(lv) { #array(et) -> et, _ -> #int },
-    },
-    _ -> #int,
-};
+local par_iter_elem_ty(ro: LowerRo, env: Map(Str, LowerVal), iter_eid: ExprId) -> S1Type =
+    match arena_expr(ro.arena, iter_eid) {
+        #name(sym) -> match env.get(interner_resolve_or_empty(ro.it, sym)) {
+            #notFound -> #int, lv -> match val_type_of(lv) { #array(et) -> et, _ -> #int },
+        }, _ -> #int,
+    };
 
-local push_par_range_frame(
-    m1: Machine,
-    cnm: Utf8String,
-    clv: LowerVal,
-    body: ExprId,
-    start_e: ExprId,
-    end_e: ExprId,
-) -> Machine {
+local push_par_frame(m1: Machine, cnm: Str, clv: LowerVal, body: ExprId, es: [ExprId]) -> Machine {
     sp = span_synthetic();
-    cargs = [
-        CallArg(label: #none, value: body, span: sp),
-        CallArg(label: #none, value: start_e, span: sp),
-        CallArg(label: #none, value: end_e, span: sp),
-    ];
-    fr = CallArgsFrame(
-        callee_name: cnm,
-        is_atom_ctor: false,
-        args: cargs,
-        idx: 1,
-        acc_vals: [clv],
-        in_tail: false,
-    );
-    m1 with { frames = m1.frames.push(#callArgs(fr)) }
+    cargs = [CallArg(label: #none, value: body, span: sp)]
+        ++ es.map(e -> CallArg(label: #none, value: e, span: sp));
+    m1 with { frames = m1.frames.push(#callArgs(CallArgsFrame(callee_name: cnm, is_atom_ctor: false,
+        args: cargs, idx: 1, acc_vals: [clv], in_tail: false))) }
+}
+
+local lift_and_push_par(
+    ro: LowerRo, m: Machine, sidx: int, eid: int, pnm: Str, pty: S1Type, body: ExprId, rty: S1Type,
+    fvs: [Str], rng: (ExprId, ExprId, bool), cnm: Str, es: [ExprId],
+) -> Machine | CompileErr {
+    (m1, clv) = lift_par_clo_caps(ro, m, sidx, eid, pnm, pty, body, rty, fvs, rng)
+        else #err(e) -> { return #err(e); };
+    push_par_frame(m1, cnm, clv, body, es)
 }
 
 local lower_par_for_core(ro: LowerRo, m: Machine, eid: int, ef: ExprFor) -> Machine
-    | #fallbackFor(ExprFor)
-    | CompileErr {
+    | #fallbackFor(ExprFor) | CompileErr {
     sidx = ro.mod_env.lambda_syms.get(eid) else #notFound -> @sentinel -1;
     if sidx < 0 || ef.gens.len != 1 || !(ef.guard is #none) || ef.gens[0].binders.len != 1 {
         #fallbackFor(ef)
     } else {
         gen = ef.gens[0];
         pnm = match gen.binders[0] { #name(sym) -> interner_resolve_or_empty(ro.it, sym), _ -> "_" };
-        rty = infer_par_for_body_ret(ro, ef.body);
+        (rty, fvs) = (infer_par_for_body_ret(ro, ef.body),
+            collect_free_vars(ro.arena, ro.it, ef.body, [pnm], m.st.env));
         match arena_expr(ro.arena, gen.iter) {
             #range(er) -> match er.end {
                 #none -> #fallbackFor(ef),
                 end_e -> {
                     rng = (er.start, end_e, er.kind is #through);
-                    match lift_par_for_clo_typed(ro, m, sidx, eid, pnm, #int, ef.body, rty, rng) {
-                        #err(e) -> #err(e),
-                        (m1, clv) -> push_par_range_frame(
-                            m1,
-                            if rng[2] then "__s1_par_for_range_inc" else "__s1_par_for_range_exc",
-                            clv,
-                            ef.body,
-                            er.start,
-                            end_e,
-                        ),
-                    }
+                    lift_and_push_par(ro, m, sidx, eid, pnm, #int, ef.body, rty, fvs, rng,
+                        if rng[2] then "__s1_par_for_range_inc" else "__s1_par_for_range_exc",
+                        [er.start, end_e])
                 },
             },
+            _ -> lift_and_push_par(ro, m, sidx, eid, pnm, par_iter_elem_ty(ro, m.st.env, gen.iter), ef.body,
+                rty, fvs, (-1, -1, false), "__s1_par_for_arr", [gen.iter]),
+        }
+    }
+}
+
+local infer_auto_par_for_ret(ro: LowerRo, env: Map(Str, LowerVal), pnm: Str, ety: S1Type, body: ExprId) ->
+    S1Type | #none {
+    me = ro.mod_env;
+    t1 = canon_ret(infer_loop_expr_ty(ro, env, lam_env_bind(lam_env_empty(), pnm, ety, -1), body));
+    if s1_ty_auto_par_ret_ok(me, t1) { return t1; }
+    t2 = canon_ret(infer_lambda_ret_ty(ro, env, [pnm], [ety], body));
+    if s1_ty_auto_par_ret_ok(me, t2) { return t2; }
+    match auto_par_for_static_ret(ro.arena, ro.it, me, body) {
+        #none -> #none, t3 -> if s1_ty_auto_par_ret_ok(me, t3) then canon_ret(t3) else #none,
+    }
+}
+
+/// Attempts to auto-parallelize a pre-planned plain range or array `for` comprehension [ef].
+try_start_auto_par_for(ro: LowerRo, m: Machine, ef: ExprFor) -> Machine | #notAutoPar | CompileErr {
+    me = ro.mod_env;
+    sidx = me.lambda_syms.get(auto_par_for_clo_key(ef.body)) else #notFound -> @sentinel -1;
+    if sidx < 0 || ro.is_cryptosafe || ro.is_closure || ro.fuel_ptr_vreg >= 0 || ef.gens.len != 1
+        || !(ef.guard is #none) || ef.gens[0].binders.len != 1
+        || m.st.pending_closures.any(pc -> pc.sym_idx == sidx)
+        || auto_par_for_refs_unboxed(ro.arena, ro.it, me, ef) { #notAutoPar } else {
+        gen = ef.gens[0];
+        pnm = match gen.binders[0] { #name(sym) -> interner_resolve_or_empty(ro.it, sym), _ -> "_" };
+        fvs = collect_free_vars(ro.arena, ro.it, ef.body, [pnm], m.st.env);
+        if has_unboxed_cap(me, m.st.env, fvs) { return #notAutoPar; }
+        hv = auto_par_for_min_trips(ro.arena, ro.it, ef.body) == AUTO_PAR_K[#forMinHeavy];
+        match arena_expr(ro.arena, gen.iter) {
+            #range(er) -> {
+                end_e = er.end else #none -> { return #notAutoPar; };
+                rty = infer_auto_par_for_ret(ro, m.st.env, pnm, #int, ef.body) else #none -> {
+                    return #notAutoPar;
+                };
+                rng = (er.start, end_e, er.kind is #through);
+                cnm = if rng[2] { if hv then "__s1_auto_par_for_inc_h" else "__s1_auto_par_for_inc_l" }
+                    else if hv { "__s1_auto_par_for_exc_h" } else { "__s1_auto_par_for_exc_l" };
+                lift_and_push_par(ro, m, sidx, ef.body, pnm, #int, ef.body, rty, fvs, rng, cnm,
+                    [er.start, end_e])
+            },
             _ -> {
-                ety = par_iter_elem_ty(ro, m.st.env, gen.iter);
-                match lift_par_for_clo_typed(ro, m, sidx, eid, pnm, ety, ef.body, rty, (-1, -1, false)) {
-                    #err(e) -> #err(e),
-                    (m1, clv) -> {
-                        sp = span_synthetic();
-                        cargs = [
-                            CallArg(label: #none, value: ef.body, span: sp),
-                            CallArg(label: #none, value: gen.iter, span: sp),
-                        ];
-                        fr = CallArgsFrame(
-                            callee_name: "__s1_par_for_arr",
-                            is_atom_ctor: false,
-                            args: cargs,
-                            idx: 1,
-                            acc_vals: [clv],
-                            in_tail: false,
-                        );
-                        m1 with { frames = m1.frames.push(#callArgs(fr)) }
-                    },
+                is_sec = match arena_expr(ro.arena, gen.iter) {
+                    #name(s) -> match m.st.env.get(interner_resolve_or_empty(ro.it, s)) {
+                        #arr(p, _, _) -> m.st.b.secret_arr_vregs.contains(p), _ -> false,
+                    }, _ -> false,
+                };
+                ity = s1_expand_alias(me.aliases, infer_loop_expr_ty(ro, m.st.env, lam_env_empty(),
+                    gen.iter));
+                match if is_sec then #any else ity {
+                    #array(ety) -> {
+                        if !s1_ty_auto_par_ret_ok(me, ety) { return #notAutoPar; }
+                        rty = infer_auto_par_for_ret(ro, m.st.env, pnm, ety, ef.body) else #none -> {
+                            return #notAutoPar;
+                        };
+                        lift_and_push_par(ro, m, sidx, ef.body, pnm, ety, ef.body, rty, fvs, (-1, -1, false),
+                            if hv then "__s1_auto_par_for_arr_h" else "__s1_auto_par_for_arr_l", [gen.iter])
+                    }, _ -> #notAutoPar,
                 }
             },
         }
     }
 }
 
-/// Attempts to auto-parallelize a pre-planned plain range `for` comprehension [ef].
-try_start_auto_par_for(ro: LowerRo, m: Machine, ef: ExprFor) -> Machine | #notAutoPar | CompileErr {
-    sidx = ro.mod_env.lambda_syms.get(auto_par_for_clo_key(ef.body)) else #notFound -> @sentinel -1;
-    if sidx < 0
-        || ro.is_cryptosafe
-        || ro.is_closure
-        || ef.gens.len != 1
-        || !(ef.guard is #none)
-        || ef.gens[0].binders.len != 1
-        || auto_par_for_refs_unboxed(ro.arena, ro.it, ro.mod_env, ef) { #notAutoPar } else {
-        gen = ef.gens[0];
-        pnm = match gen.binders[0] { #name(sym) -> interner_resolve_or_empty(ro.it, sym), _ -> "_" };
-        cap_ub = ro.mod_env.structs.any(s -> s.is_unboxed)
-            && collect_free_vars(ro.arena, ro.it, ef.body, [pnm], m.st.env).any(
-                cn -> match m.st.env.get(cn) {
-                    #notFound -> false,
-                    lv -> s1_ty_refs_unboxed(ro.mod_env, val_type_of(lv)),
-                },
-            );
-        match if cap_ub then #error else arena_expr(ro.arena, gen.iter) {
-            #range(er) -> match er.end {
-                #none -> #notAutoPar,
-                end_e -> {
-                    inf = infer_lambda_ret_ty(ro, m.st.env, [pnm], [#int], ef.body);
-                    rty_opt: S1Type | #none = match s1_expand_alias(ro.mod_env.aliases, inf) {
-                        (#int | #f64 | #bool | #str) -> inf,
-                        #any -> auto_par_for_static_ret(ro.arena, ro.it, ro.mod_env, ef.body),
-                        _ -> #none,
-                    };
-                    match rty_opt {
-                        #none -> #notAutoPar,
-                        rty -> {
-                            rng = (er.start, end_e, er.kind is #through);
-                            match lift_par_for_clo_typed(ro, m, sidx, ef.body, pnm, #int, ef.body, rty, rng) {
-                                #err(e) -> #err(e),
-                                (m1, clv) -> {
-                                    hv = auto_par_for_min_trips(ro.arena, ro.it, ef.body)
-                                        == AUTO_PAR_K[#forMinHeavy];
-                                    cnm = if rng[2] {
-                                        if hv then "__s1_auto_par_for_inc_h" else "__s1_auto_par_for_inc_l"
-                                    } else if hv { "__s1_auto_par_for_exc_h" } else {
-                                        "__s1_auto_par_for_exc_l"
-                                    };
-                                    push_par_range_frame(m1, cnm, clv, ef.body, er.start, end_e)
-                                },
-                            }
-                        },
-                    }
-                },
-            },
-            _ -> #notAutoPar,
-        }
-    }
-}
-
 /// Lowers `@par` or contextual `par for ... { ... }` annotated expressions into parallel pool calls.
 lower_par_annotated_expr(ro: LowerRo, m: Machine, eid: int, inner_eid: ExprId, in_tail: bool) -> Machine
-    | #fallbackFor(ExprFor)
-    | CompileErr = match arena_expr(ro.arena, inner_eid) {
+    | #fallbackFor(ExprFor) | CompileErr = match arena_expr(ro.arena, inner_eid) {
     #for(ef) -> lower_par_for_core(ro, m, eid, ef),
     _ -> m with { frames = m.frames.push(#eval(inner_eid, in_tail)) },
 };
 
-local par_workers_vreg(fn_cnt: int, em: Emit, opt_w: LowerVal | #none, ctx: Utf8String) -> (Emit, int)
-    | CompileErr = match opt_w {
-    #none -> emit_rt_call(fn_cnt, em, "s1_par_default_workers", []),
-    wv_lv -> match expect_int_vreg(wv_lv, ctx) { #err(e) -> #err(e), wv -> (em, wv) },
-};
+local par_workers_vreg(fc: int, em: Emit, opt_w: LowerVal | #none, ctx: Str) -> (Emit, int) | CompileErr =
+    match opt_w {
+        #none -> emit_rt_call(fc, em, "s1_par_default_workers", []),
+        wv_lv -> match expect_int_vreg(wv_lv, ctx) { #err(e) -> #err(e), wv -> (em, wv) },
+    };
 
 local emit_par_map_call(
-    mod_env: ModuleEnv,
-    fn_cnt: int,
-    em: Emit,
-    ptr: int,
-    clo: LowerVal,
-    opt_w: LowerVal | #none,
-) -> (Emit, LowerVal) | CompileErr = match val_type_of(clo) {
-    #fn(pts, rty) -> if pts.len != 1 {
-        err_check("`parMap` closure expects 1 parameter")
-    } else if s1_expand_alias(mod_env.aliases, rty) is #any {
-        err_check("E_TYPE_MISMATCH: lambda return type in `parMap` is unknown")
-    } else {
-        match box_val_to_word(fn_cnt, em, clo) {
-            #err(e) -> #err(e),
-            (em1, cw) -> match par_workers_vreg(fn_cnt, em1, opt_w, "parMap workers") {
-                #err(e) -> #err(e),
-                (em2, wv) -> {
-                    (b1, out_rc) = irb_const_i64(em2.b, if s1_type_word_is_rc(mod_env, rty) then 1 else 0);
-                    (em3, np) = emit_rt_call(
-                        fn_cnt,
-                        em2 with { b = b1 },
-                        "s1_par_map_rc",
-                        [ptr, cw, wv, out_rc],
-                    );
-                    (em3, #arr(np, rty, -1))
-                },
-            },
-        }
-    },
-    _ -> err_check("`parMap` expects a function/closure argument"),
-};
+    me: ModuleEnv, fc: int, em: Emit, ptr: int, clo: LowerVal, opt_w: LowerVal | #none,
+) -> (Emit, LowerVal) | CompileErr {
+    match val_type_of(clo) {
+        #fn(pts, rty) -> {
+            if pts.len != 1 { return err_check("`parMap` closure expects 1 parameter"); }
+            if s1_expand_alias(me.aliases, rty) is #any {
+                return err_check("E_TYPE_MISMATCH: lambda return type in `parMap` is unknown");
+            }
+            (em1, cw) = box_val_to_word(fc, em, clo) else #err(e) -> { return #err(e); };
+            (em2, wv) = par_workers_vreg(fc, em1, opt_w, "parMap workers") else #err(e) -> {
+                return #err(e);
+            };
+            (b1, orc) = irb_const_i64(em2.b, if s1_type_word_is_rc(me, rty) then 1 else 0);
+            (em3, np) = emit_rt_call(fc, em2 with { b = b1 }, "s1_par_map_rc", [ptr, cw, wv, orc]);
+            (em3, #arr(np, rty, -1))
+        }, _ -> err_check("`parMap` expects a function/closure argument"),
+    }
+}
 
 local emit_par_fold_call(
-    mod_env: ModuleEnv,
-    fn_cnt: int,
-    em: Emit,
-    ptr: int,
-    init_v: LowerVal,
-    clo: LowerVal,
-    opt_w: LowerVal | #none,
+    me: ModuleEnv, fc: int, em: Emit, ptr: int, init_v: LowerVal, clo: LowerVal, opt_w: LowerVal | #none,
 ) -> (Emit, LowerVal) | CompileErr {
-    ity = val_type_of(init_v);
     match val_type_of(clo) {
-        #fn(pts, rty0) -> if pts.len != 2 {
-            err_check("`parFold` combine closure expects 2 parameters")
-        } else {
-            rty = if s1_expand_alias(mod_env.aliases, rty0) is #any { ity } else { rty0 };
-            match box_val_to_word(fn_cnt, em, init_v) {
-                #err(e) -> #err(e),
-                (em1, iw) -> match box_val_to_word(fn_cnt, em1, clo) {
-                    #err(e) -> #err(e),
-                    (em2, cw) -> match par_workers_vreg(fn_cnt, em2, opt_w, "parFold workers") {
-                        #err(e) -> #err(e),
-                        (em3, wv) -> {
-                            (em4, res_w) = emit_rt_call(fn_cnt, em3, "s1_par_fold", [ptr, iw, cw, wv]);
-                            bm = emit_mark_word_ty(mod_env, em4.b, res_w, rty);
-                            unbox_word_to_val(mod_env, em4 with { b = bm }, res_w, rty)
-                        },
-                    },
-                },
-            }
-        },
-        _ -> err_check("`parFold` expects a 2-argument combine closure"),
+        #fn(pts, rty0) -> {
+            if pts.len != 2 { return err_check("`parFold` combine closure expects 2 parameters"); }
+            rty = if s1_expand_alias(me.aliases, rty0) is #any then val_type_of(init_v) else rty0;
+            (em1, iw) = box_val_to_word(fc, em, init_v) else #err(e) -> { return #err(e); };
+            (em2, cw) = box_val_to_word(fc, em1, clo) else #err(e) -> { return #err(e); };
+            (em3, wv) = par_workers_vreg(fc, em2, opt_w, "parFold workers") else #err(e) -> {
+                return #err(e);
+            };
+            (em4, rw) = emit_rt_call(fc, em3, "s1_par_fold", [ptr, iw, cw, wv]);
+            unbox_word_to_val(me, em4 with { b = emit_mark_word_ty(me, em4.b, rw, rty) }, rw, rty)
+        }, _ -> err_check("`parFold` expects a 2-argument combine closure"),
     }
 }
 
 /// Lowers array/range methods `xs.parMap(f [, workers])` and `xs.parFold(init, f [, workers])`.
 lower_par_arr_method(
-    mod_env: ModuleEnv,
-    fn_cnt: int,
-    em: Emit,
-    ptr: int,
-    _ety: S1Type,
-    method: Utf8String,
-    avs: [LowerVal],
+    me: ModuleEnv, fc: int, em: Emit, ptr: int, _ety: S1Type, method: Str, avs: [LowerVal],
 ) -> (Emit, LowerVal) | #notBuiltinMethod | CompileErr = if method == "parMap" {
-    if avs.len < 1 || avs.len > 2 {
-        err_check("`parMap` expects 1 or 2 arguments: `(f)` or `(f, workers)`")
-    } else {
-        opt_w: LowerVal | #none = if avs.len == 2 then avs[1] else #none;
-        emit_par_map_call(mod_env, fn_cnt, em, ptr, avs[0], opt_w)
-    }
+    if avs.len < 1 || avs.len > 2 { err_check("`parMap` expects 1 or 2 arguments: `(f)` or `(f, workers)`") }
+    else { emit_par_map_call(me, fc, em, ptr, avs[0], if avs.len == 2 then avs[1] else #none) }
 } else if method == "parFold" {
     if avs.len < 2 || avs.len > 3 {
         err_check("`parFold` expects 2 or 3 arguments: `(init, combine)` or `(init, combine, workers)`")
-    } else {
-        opt_w: LowerVal | #none = if avs.len == 3 then avs[2] else #none;
-        emit_par_fold_call(mod_env, fn_cnt, em, ptr, avs[0], avs[1], opt_w)
-    }
+    } else { emit_par_fold_call(me, fc, em, ptr, avs[0], avs[1], if avs.len == 3 then avs[2] else #none) }
 } else { #notBuiltinMethod };
 
-local unpack_par_seq(fn_cnt: int, em: Emit, seq: LowerVal, ctx: Utf8String) -> (Emit, int)
-    | CompileErr = match seq {
-    #arr(ptr, _, _) -> (em, ptr),
-    #boxed(ptr, #tuple([#int, #int])) -> emit_rt_call(fn_cnt, em, "s1_range_to_arr", [ptr]),
+local unpack_par_seq(fc: int, em: Emit, seq: LowerVal, ctx: Str) -> (Emit, int) | CompileErr = match seq {
+    #arr(ptr, _, _) -> (em, ptr), #val(ptr, #array(_)) -> (em, ptr),
+    #boxed(ptr, #tuple([#int, #int])) -> emit_rt_call(fc, em, "s1_range_to_arr", [ptr]),
     _ -> err_check("`" ++ ctx ++ "` expects an array or integer range as first argument"),
 };
 
-local emit_par_for_range_call(
-    mod_env: ModuleEnv,
-    fn_cnt: int,
-    em: Emit,
-    avs: [LowerVal],
-    is_inc: bool,
-    min_trips: int,
-) -> (Emit, LowerVal) | CompileErr = if avs.len != 3 {
-    err_check("internal `par for` range expects 3 arguments")
-} else {
-    clo = avs[0];
-    rty = match val_type_of(clo) { #fn(_, rt) -> rt, _ -> #int };
-    match expect_int_vreg(avs[1], "par for range start") {
-        #err(e) -> #err(e),
-        lo_v -> match expect_int_vreg(avs[2], "par for range end") {
-            #err(e) -> #err(e),
-            hi_v -> match box_val_to_word(fn_cnt, em, clo) {
-                #err(e) -> #err(e),
-                (em1, cw) -> {
-                    (b1, hi_eff) = if is_inc {
-                        (b0, one) = irb_const_i64(em1.b, 1);
-                        irb_emit(b0, IR[#add], TY[#i64], hi_v, one, 0, 0, 0)
-                    } else { (em1.b, hi_v) };
-                    (em_w, wv) = if min_trips <= 0 {
-                        emit_rt_call(fn_cnt, em1 with { b = b1 }, "s1_par_default_workers", [])
-                    } else {
-                        (b2, spn) = irb_emit(b1, IR[#sub], TY[#i64], hi_eff, lo_v, 0, 0, 0);
-                        (b3, mv) = irb_const_i64(b2, min_trips);
-                        (b4, up) = irb_emit(b3, IR[#cmp], TY[#i64], spn, mv, CC[#ge], 0, 0);
-                        (b5, br_i) = irb_emit_br_placeholder(b4, up, b4.block_start.len);
-                        (b6, _tb) = irb_open_block(b5);
-                        (ew_p, w_p) = emit_rt_call(fn_cnt, em1 with { b = b6 }, "s1_par_default_workers", []);
-                        (b7, j_p) = irb_emit_jmp_placeholder(ew_p.b);
-                        (b8, _eb) = irb_open_block(irb_patch_br_else(b7, br_i, b7.block_start.len));
-                        (b9, w_s) = irb_const_i64(b8, 1);
-                        (b10, j_s) = irb_emit_jmp_placeholder(b9);
-                        (b11, mblk) = irb_open_block(b10);
-                        (b12, w_phi) = irb_block_param(b11);
-                        b13 = irb_patch_jmp_phi(b12, j_p, mblk, [w_phi], [w_p]);
-                        (ew_p with { b = irb_patch_jmp_phi(b13, j_s, mblk, [w_phi], [w_s]) }, w_phi)
-                    };
-                    (b_o, out_rc) = irb_const_i64(em_w.b, if s1_type_word_is_rc(mod_env, rty) then 1 else 0);
-                    (em2, np) = emit_rt_call(
-                        fn_cnt,
-                        em_w with { b = b_o },
-                        "s1_par_for_range_rc",
-                        [lo_v, hi_eff, cw, wv, out_rc],
-                    );
-                    (em2, #arr(np, rty, -1))
-                },
-            },
-        },
-    }
-};
+local emit_par_range_core(
+    me: ModuleEnv, fc: int, em1: Emit, cw: int, rty: S1Type, lo_v: int, hi_v: int, is_inc: bool, mt: int,
+) -> (Emit, int) {
+    (b1, hi_eff) = if is_inc {
+        (b0, one) = irb_const_i64(em1.b, 1); irb_emit(b0, IR[#add], TY[#i64], hi_v, one, 0, 0, 0)
+    } else { (em1.b, hi_v) };
+    (em_w, wv) = if mt <= 0 { emit_rt_call(fc, em1 with { b = b1 }, "s1_par_default_workers", []) } else {
+        (b2, spn) = irb_emit(b1, IR[#sub], TY[#i64], hi_eff, lo_v, 0, 0, 0);
+        (b3, mv) = irb_const_i64(b2, mt);
+        (b4, up) = irb_emit(b3, IR[#cmp], TY[#i64], spn, mv, CC[#ge], 0, 0);
+        (b5, br_i) = irb_emit_br_placeholder(b4, up, b4.block_start.len);
+        (ew_p, w_p) = emit_rt_call(fc, em1 with { b = irb_open_block(b5)[0] }, "s1_par_default_workers", []);
+        (b7, j_p) = irb_emit_jmp_placeholder(ew_p.b);
+        (b8, _) = irb_open_block(irb_patch_br_else(b7, br_i, b7.block_start.len));
+        (b9, w_s) = irb_const_i64(b8, 1);
+        (b10, j_s) = irb_emit_jmp_placeholder(b9);
+        (b11, mblk) = irb_open_block(b10);
+        (b12, w_phi) = irb_block_param(b11);
+        b13 = irb_patch_jmp_phi(b12, j_p, mblk, [w_phi], [w_p]);
+        (ew_p with { b = irb_patch_jmp_phi(b13, j_s, mblk, [w_phi], [w_s]) }, w_phi)
+    };
+    (b_o, orc) = irb_const_i64(em_w.b, if s1_type_word_is_rc(me, rty) then 1 else 0);
+    emit_rt_call(fc, em_w with { b = b_o }, "s1_par_for_range_rc", [lo_v, hi_eff, cw, wv, orc])
+}
 
-/// Lowers free-function calls `parMap`, `parFold`, and internal `par for` range/array runtime calls.
-try_lower_par_builtin_call(mod_env: ModuleEnv, fn_cnt: int, em: Emit, cname: Utf8String, avs: [LowerVal]) -> (
-    Emit,
-    LowerVal,
-)
-    | #notParBuiltin
-    | CompileErr = if cname == "parMap" {
-    if avs.len < 2 || avs.len > 3 {
-        err_check("`parMap` expects 2 or 3 arguments: `(xs, f)` or `(xs, f, workers)`")
+local emit_map_collect(me: ModuleEnv, fc: int, em: Emit, pp0: int, kty: S1Type, vty: S1Type) -> (
+    Emit, LowerVal,
+) | CompileErr {
+    kk = s1_map_key_kind(s1_expand_alias(me.aliases, kty));
+    if kk < 0 { return err_check("unsupported map key type in auto-par loop collector"); }
+    (em0, m0) = emit_rt_call(fc, em, "s1_map_new", []);
+    (b0, len_v) = irb_load_i64(em0.b, pp0, 0);
+    (b1, kk_v) = irb_const_i64(b0, kk);
+    kvr = (if s1_type_word_is_rc(me, kty) then 1 else 0) + (if s1_type_word_is_rc(me, vty) then 2 else 0);
+    (b2, kvr_v) = irb_const_i64(b1, kvr);
+    (bb, hdr, iv, ov, br) = irb_open_counted_loop(b2, m0, len_v);
+    (em1, pp) = emit_rt_call(fc, Emit(b: bb, exts: em0.exts), "s1_arr_get_unchecked", [pp0, iv]);
+    (b4, kw) = emit_load_typed_word(me, irb_mark_rc(em1.b, pp, RC_KIND[#ptr]), pp, 0, kty);
+    (b5, vw) = emit_load_typed_word(me, b4, pp, RC_LAYOUT[#wordBytes], vty);
+    (em2, o1) = emit_rt_call(fc, Emit(b: b5, exts: em1.exts), "s1_map_set_rc", [ov, kw, vw, kk_v, kvr_v]);
+    (Emit(b: irb_close_counted_loop(em2.b, hdr, iv, ov, o1, br), exts: em2.exts), #val(ov, #map(kty, vty)))
+}
+
+local finish_apl_par_arr(
+    me: ModuleEnv, fc: int, em: Emit, pa: int, rty: S1Type, is_m: bool, cnm: Str, f3: bool,
+    hb: bool, bnm: Str, bw: int, bty: S1Type,
+) -> (Emit, LowerVal) | CompileErr {
+    (em_c, clv) = if !is_m { (em, #arr(pa, rty, -1)) } else {
+        match s1_expand_alias(me.aliases, rty) {
+            #tuple(ts) -> if ts.len == 2 {
+                emit_map_collect(me, fc, em, pa, ts[0], ts[1]) else #err(e) -> { return #err(e); }
+            } else { return err_lower("bad map-collector pair type"); },
+            _ -> { return err_lower("bad map-collector pair type"); },
+        }
+    };
+    if f3 { return (em_c, clv); }
+    (em1, cw) = box_val_to_word_env(me, em_c, clv) else #err(e) -> { return #err(e); };
+    ct = val_type_of(clv);
+    (ns0, sl0, st0) = if hb then ([bnm, cnm], [bw, cw], [bty, ct]) else ([cnm], [cw], [ct]);
+    (ns, sl, st) = canon_record_slots(ns0, sl0, st0);
+    fm = if hb then Map().set(bnm, bw).set(cnm, cw) else Map().set(cnm, cw);
+    ft = if hb then Map().set(bnm, bty).set(cnm, ct) else Map().set(cnm, ct);
+    (em1, #agg(AggVal(fields: fm, field_types: ft, slot_names: ns, slots: sl, slot_types: st,
+        ty: #record(ns, st))))
+}
+
+/// Attempts auto-parallel lowering of a pre-planned `#loop` [lp] (Pattern A, B, or C DSWP).
+try_start_auto_par_loop(ro: LowerRo, m: Machine, lp_eid: ExprId, lp: ExprLoop, _it: bool) -> Machine
+    | #notAutoPar | CompileErr {
+    me = ro.mod_env;
+    sidx = me.lambda_syms.get(auto_par_loop_clo_key(lp_eid)) else #notFound -> -1;
+    if sidx < 0 || ro.is_cryptosafe || ro.is_closure || ro.fuel_ptr_vreg >= 0
+        || m.st.pending_closures.any(pc -> pc.sym_idx == sidx) { return #notAutoPar; }
+    p = analyze_auto_par_loop(ro.arena, ro.it, me, Set(), lp_eid) else #none -> { return #notAutoPar; };
+    (ity, rty) = infer_apl_plan_types(ro, m.st.env, p) else #none -> { return #notAutoPar; };
+    fvs = collect_apl_payload_fvs(ro.arena, ro.it, p.prefix_stmts, p.key_eid, p.val_eid, p.iter_var,
+        m.st.env);
+    if has_unboxed_cap(me, m.st.env, fvs) { return #notAutoPar; }
+    (m1, clv) = lift_par_clo_caps(ro, m, sidx, auto_par_loop_clo_key(lp_eid), p.iter_var, ity, lp.body, rty,
+        fvs, (-1, -1, false)) else #err(e) -> { return #err(e); };
+    if p.pat != 3 {
+        cnm = "__s1_apl|" ++ (if p.is_map then "1|" else "0|") ++ (if p.is_inc then "1|" else "0|")
+            ++ (if p.form3_bare then "1|" else "0|") ++ p.coll_name;
+        push_par_frame(m1, cnm, clv, lp.body, [p.while_eid])
     } else {
-        match unpack_par_seq(fn_cnt, em, avs[0], "parMap") {
-            #err(e) -> #err(e),
-            (em1, ptr) -> {
-                opt_w: LowerVal | #none = if avs.len == 3 then avs[2] else #none;
-                emit_par_map_call(mod_env, fn_cnt, em1, ptr, avs[1], opt_w)
+        cw = match clv { #val(v, _) -> v, _ -> -1 };
+        bf = BlockStepFrame(
+            stmts: [p.while_eid, p.step_b_eid, cw, if p.is_map then 1 else 0,
+                if p.b_exposed then 1 else 0, if p.form3_bare then 1 else 0],
+            idx: 0, exposed: Map(), exp_types: Map(), exp_names: [p.iter_var, p.coll_name], exp_slots: [],
+            exp_slot_types: [ity, rty], tail: #none, in_tail: false);
+        ab = AfterBindFrame(sid: -201, targets: [], ty: #none, rest: bf);
+        m1 with { frames = m1.frames.push(#afterBind(ab)).push(#eval(p.init_b_eid, false)) }
+    }
+}
+
+/// Steps Pattern C DSWP lowering frames (`sid` `-201` unroller hdr, `-202` spine push, `-203` par+collect).
+step_auto_par_loop_frame(ro: LowerRo, m: Machine, ab: AfterBindFrame) -> Machine | CompileErr {
+    (me, fc, bf) = (ro.mod_env, ro.mod_env.fns.len, ab.rest);
+    if bf.exp_slot_types.len < 2 || bf.exp_names.len < 2 { err_lower("bad auto-par loop frame") } else {
+        (b_ty, rty, bnm, cnm) = (bf.exp_slot_types[0], bf.exp_slot_types[1], bf.exp_names[0],
+            bf.exp_names[1]);
+        (we, sbe, cw, is_m, b_exp, f3) = (gi(bf.stmts, 0, -1), gi(bf.stmts, 1, -1), gi(bf.stmts, 2, -1),
+            gi(bf.stmts, 3, 0) != 0, gi(bf.stmts, 4, 0) != 0, gi(bf.stmts, 5, 0) != 0);
+        (vs, pv) = pop_val(m) else #err(e) -> { return #err(e); };
+        match ab.sid {
+            -201 -> {
+                (em1, b0_w) = coerce_and_box_word(me, Emit(b: m.st.b, exts: m.st.exts), pv, b_ty)
+                    else #err(e) -> { return #err(e); };
+                (em2, sp0) = emit_rt_call(fc, em1, "s1_arr_empty", []);
+                (b1, je) = irb_emit_jmp_placeholder(em2.b);
+                (b2, hdr) = irb_open_block(b1);
+                (b3, cb_w) = irb_block_param(b2);
+                (b4, csp) = irb_block_param(b3);
+                b5 = irb_mark_rc(emit_mark_word_ty(me, b4, cb_w, b_ty), csp, RC_KIND[#ptr]);
+                b6 = irb_patch_jmp_phi(b5, je, hdr, [cb_w, csp], [b0_w, sp0]);
+                (em3, clv) = unbox_word_to_val(me, Emit(b: b6, exts: em2.exts), cb_w, b_ty);
+                ab2 = ab with { sid = -202, rest = bf with { exp_slots = [hdr, cb_w, csp] } };
+                fs = m.frames.push(#restoreEnv(m.st.env)).push(#afterBind(ab2)).push(#eval(we, false));
+                st2 = m.st with { b = em3.b, exts = em3.exts, env = m.st.env.set(bnm, clv) };
+                m with { st = st2, vals = vs, frames = fs }
+            },
+            -202 -> {
+                (m0, vc) = open_guarded_bool_cond(ro, m, vs, pv, "while condition")
+                    else #err(e) -> { return #err(e); };
+                (b1, wbr) = irb_emit_br_placeholder(m0.st.b, vc, m0.st.b.block_start.len);
+                (b2, _) = irb_open_block(b1);
+                (b3, brc) = irb_const_i64(b2, if s1_type_word_is_rc(me, b_ty) then 1 else 0);
+                (em1, sp1) = emit_rt_call(fc, Emit(b: b3, exts: m0.st.exts), "s1_arr_push_rc",
+                    [gi(bf.exp_slots, 2, 0), gi(bf.exp_slots, 1, 0), brc]);
+                es2 = bf.exp_slots.push(wbr).push(sp1);
+                ab3 = ab with { sid = -203, rest = bf with { exp_slots = es2 } };
+                m0 with { st = m0.st with { b = em1.b, exts = em1.exts },
+                    frames = m0.frames.push(#afterBind(ab3)).push(#eval(sbe, false)) }
+            },
+            _ -> {
+                (em1, nb_w) = coerce_and_box_word(me, Emit(b: m.st.b, exts: m.st.exts), pv, b_ty)
+                    else #err(e) -> { return #err(e); };
+                (hdr, cb_w, csp, wbr, sp1) = (gi(bf.exp_slots, 0, 0), gi(bf.exp_slots, 1, 0),
+                    gi(bf.exp_slots, 2, 0), gi(bf.exp_slots, 3, 0), gi(bf.exp_slots, 4, 0));
+                (b1, jb) = irb_emit_jmp_placeholder(em1.b);
+                b2 = irb_patch_jmp_phi(b1, jb, hdr, [cb_w, csp], [nb_w, sp1]);
+                (b3, _) = irb_open_block(irb_patch_br_else(b2, wbr, b2.block_start.len));
+                (b4, orc) = irb_const_i64(b3, if s1_type_word_is_rc(me, rty) then 1 else 0);
+                (em2, pa) = emit_par_map_thresh_core(fc, Emit(b: b4, exts: em1.exts), csp, cw, orc,
+                    AUTO_PAR_K[#forMinHeavy]);
+                (ef, rlv) = finish_apl_par_arr(me, fc, em2, pa, rty, is_m, cnm, f3, b_exp, bnm, cb_w, b_ty)
+                    else #err(e) -> { return #err(e); };
+                m with { st = m.st with { b = ef.b, exts = ef.exts }, vals = vs.push(rlv) }
             },
         }
+    }
+}
+
+/// Lowers free-function calls `parMap`, `parFold`, and internal `par for`/auto-par loop runtime calls.
+try_lower_par_builtin_call(me: ModuleEnv, fc: int, em: Emit, cname: Str, avs: [LowerVal]) -> (
+    Emit, LowerVal,
+) | #notParBuiltin | CompileErr = if cname == "parMap" {
+    if avs.len < 2 || avs.len > 3 { err_check("`parMap` expects 2 or 3 arguments") } else {
+        (em1, ptr) = unpack_par_seq(fc, em, avs[0], "parMap") else #err(e) -> { return #err(e); };
+        emit_par_map_call(me, fc, em1, ptr, avs[1], if avs.len == 3 then avs[2] else #none)
     }
 } else if cname == "parFold" {
-    if avs.len < 3 || avs.len > 4 {
-        err_check("`parFold` expects 3 or 4 arguments: `(xs, init, combine [, workers])`")
-    } else {
-        match unpack_par_seq(fn_cnt, em, avs[0], "parFold") {
-            #err(e) -> #err(e),
-            (em1, ptr) -> {
-                opt_w: LowerVal | #none = if avs.len == 4 then avs[3] else #none;
-                emit_par_fold_call(mod_env, fn_cnt, em1, ptr, avs[1], avs[2], opt_w)
-            },
-        }
+    if avs.len < 3 || avs.len > 4 { err_check("`parFold` expects 3 or 4 arguments") } else {
+        (em1, ptr) = unpack_par_seq(fc, em, avs[0], "parFold") else #err(e) -> { return #err(e); };
+        emit_par_fold_call(me, fc, em1, ptr, avs[1], avs[2], if avs.len == 4 then avs[3] else #none)
     }
-} else if cname == "__s1_par_for_range_exc" || cname == "__s1_par_for_range_inc" {
-    emit_par_for_range_call(mod_env, fn_cnt, em, avs, cname == "__s1_par_for_range_inc", 0)
-} else if cname == "__s1_auto_par_for_exc_h"
-    || cname == "__s1_auto_par_for_inc_h"
-    || cname == "__s1_auto_par_for_exc_l"
-    || cname == "__s1_auto_par_for_inc_l" {
-    is_inc = cname == "__s1_auto_par_for_inc_h" || cname == "__s1_auto_par_for_inc_l";
-    mt = if cname == "__s1_auto_par_for_exc_h" || cname == "__s1_auto_par_for_inc_h" {
-        AUTO_PAR_K[#forMinHeavy]
-    } else { AUTO_PAR_K[#forMinLight] };
-    emit_par_for_range_call(mod_env, fn_cnt, em, avs, is_inc, mt)
+} else if cname == "__s1_par_for_range_exc" || cname == "__s1_par_for_range_inc"
+    || cname.starts_with("__s1_auto_par_for_exc_") || cname.starts_with("__s1_auto_par_for_inc_") {
+    if avs.len != 3 { err_check("internal `par for` range expects 3 arguments") } else {
+        is_inc = cname == "__s1_par_for_range_inc" || cname.starts_with("__s1_auto_par_for_inc_");
+        mt = if cname.ends_with("_h") then AUTO_PAR_K[#forMinHeavy] else if cname.ends_with("_l")
+            then AUTO_PAR_K[#forMinLight] else 0;
+        rty = par_fn_ret(avs[0]);
+        lo_v = expect_int_vreg(avs[1], "par for range start") else #err(e) -> { return #err(e); };
+        hi_v = expect_int_vreg(avs[2], "par for range end") else #err(e) -> { return #err(e); };
+        (em1, cw) = box_val_to_word(fc, em, avs[0]) else #err(e) -> { return #err(e); };
+        (em2, np) = emit_par_range_core(me, fc, em1, cw, rty, lo_v, hi_v, is_inc, mt);
+        (em2, #arr(np, rty, -1))
+    }
+} else if cname == "__s1_auto_par_for_arr_h" || cname == "__s1_auto_par_for_arr_l" {
+    if avs.len != 2 { err_check("internal auto-par `for` array expects 2 arguments") } else {
+        mt = if cname.ends_with("_h") then AUTO_PAR_K[#forMinHeavy] else AUTO_PAR_K[#forMinLight];
+        rty = par_fn_ret(avs[0]);
+        (em1, ptr) = unpack_par_seq(fc, em, avs[1], "auto-par for") else #err(e) -> { return #err(e); };
+        (em2, cw) = box_val_to_word(fc, em1, avs[0]) else #err(e) -> { return #err(e); };
+        (b1, orc) = irb_const_i64(em2.b, if s1_type_word_is_rc(me, rty) then 1 else 0);
+        (em3, op) = emit_par_map_thresh_core(fc, Emit(b: b1, exts: em2.exts), ptr, cw, orc, mt);
+        (em3, #arr(op, rty, -1))
+    }
 } else if cname == "__s1_par_for_arr" {
     if avs.len != 2 { err_check("internal `par for` array expects 2 arguments") } else {
-        match unpack_par_seq(fn_cnt, em, avs[1], "par for") {
-            #err(e) -> #err(e),
-            (em1, ptr) -> emit_par_map_call(mod_env, fn_cnt, em1, ptr, avs[0], #none),
-        }
+        (em1, ptr) = unpack_par_seq(fc, em, avs[1], "par for") else #err(e) -> { return #err(e); };
+        emit_par_map_call(me, fc, em1, ptr, avs[0], #none)
+    }
+} else if cname.starts_with("__s1_apl|") {
+    ps = cname.split("|");
+    if ps.len != 5 || avs.len != 2 { err_lower("internal auto-par loop call arity mismatch") } else {
+        rty = par_fn_ret(avs[0]);
+        hi_v = expect_int_vreg(avs[1], "auto-par loop upper bound") else #err(e) -> { return #err(e); };
+        (em1, cw) = box_val_to_word(fc, em, avs[0]) else #err(e) -> { return #err(e); };
+        (b0, lo_v) = irb_const_i64(em1.b, 0);
+        (em2, pa) = emit_par_range_core(me, fc, Emit(b: b0, exts: em1.exts), cw, rty, lo_v, hi_v,
+            ps[2] == "1", AUTO_PAR_K[#forMinHeavy]);
+        finish_apl_par_arr(me, fc, em2, pa, rty, ps[1] == "1", ps[4], ps[3] == "1", false, "", -1, #any)
     }
 } else { #notParBuiltin };

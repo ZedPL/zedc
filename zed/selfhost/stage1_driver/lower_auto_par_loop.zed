@@ -1,0 +1,482 @@
+//! Pure AST analyzer, free-variable/type planner, closure-frame builder, and stub-filler for automatic safe
+//! parallelization of apparently-linear `loop`s (`PortCaps = []`): Pattern A (indexed list-collector),
+//! Pattern B (indexed map-collector), and Pattern C (backbone-decoupled 3-phase DSWP).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_block_stmts_no_tail, arena_block_tail, arena_decl, arena_expr, arena_stmt};
+import syntax.ast.expr.{ExprLoop};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.dot_assign_arena.{arena_is_stmt_exposed, arena_stmt_exposed_names};
+import syntax.ast.ids.{DeclId, ExprId, StmtId, TypeId};
+import stage1_driver.closure_fv.{FreeTask, collect_free_vars, fv_add_bind_targets, fv_step_children};
+import stage1_driver.lam_ret_guards.{lam_env_bind, lam_env_empty};
+import stage1_driver.lower_auto_par.{AUTO_PAR_K, auto_par_expr_refs_unboxed, auto_par_for_clo_key,
+    auto_par_step_top_children, decl_has_cs_or_fuel, s1_ty_auto_par_ret_ok, scan_expr_pure_and_cost};
+import stage1_driver.lower_box.{s1_map_key_kind};
+import stage1_driver.lower_compat.{topo_order_loop_body_stmts};
+import stage1_driver.lower_frames.{BlockStepFrame, LowerFrame, LowerRo, LowerVal, PendingClosure,
+    TupleElemsFrame};
+import stage1_driver.lower_loop_ext_infer.{bind_loop_stmt_local_ty, infer_loop_expr_ty};
+import stage1_driver.record_canon.{canon_record_ty};
+import stage1_driver.s1_type_res.{resolve_s1_type};
+import stage1_driver.s1_types.{S1Type, s1_expand_alias};
+import stage1_driver.types.{CompileErr, ModuleEnv, err_lower, parse_int_lit_signed};
+
+local type Ar = AstArena;
+local type It = StringInterner;
+local type Me = ModuleEnv;
+local type Str = Utf8String;
+
+AUTO_PAR_LOOP_KEY_BIAS = 6000000;
+AUTO_PAR_LOOP_CLO_HI = -6000000;
+AUTO_PAR_STUB_EID = -1999999999;
+
+auto_par_loop_clo_key(lp_eid: ExprId) -> int = -(lp_eid + AUTO_PAR_LOOP_KEY_BIAS);
+
+local struct LoopInitInfo {
+    ok: bool, name: Str, exposed: bool, ty_ann: TypeId | #none, val_eid: ExprId, coll_kind: int,
+}
+
+struct AutoParLoopPlan {
+    pat: int, is_map: bool, is_inc: bool, iter_var: Str, b_exposed: bool, init_b_eid: ExprId,
+    init_b_ty: TypeId | #none, step_b_eid: ExprId, while_eid: ExprId, coll_name: Str, coll_exposed: bool,
+    coll_ty_ann: TypeId | #none, form3_bare: bool, prefix_stmts: [StmtId], key_eid: ExprId, val_eid: ExprId,
+}
+
+local rn(it: It, s: SymId) -> Str = interner_resolve_or_empty(it, s);
+local enm(a: Ar, it: It, e: ExprId) -> Str = match arena_expr(a, e) { #name(s) -> rn(it, s), _ -> "" };
+local canon_rec(ty: S1Type) -> S1Type = match ty { #record(fs, ts) -> canon_record_ty(fs, ts), _ -> ty };
+local bad_init() -> LoopInitInfo = LoopInitInfo(
+    ok: false, name: "", exposed: false, ty_ann: #none, val_eid: -1, coll_kind: 0);
+
+local expr_refs_any(a: Ar, it: It, root: ExprId, forb: Set(Str)) -> bool = root >= 0 && forb.len > 0 && loop {
+    initial .stk, .hit, .steps = ([FreeTask(eid: root, bound: Set())], false, 0);
+    while .stk.len > 0 && !.hit && .steps < AUTO_PAR_K[#maxAstSteps];
+    (rem, tk) = .stk.pop() else #empty -> @sentinel (([], FreeTask(eid: -1, bound: Set())));
+    h = match arena_expr(a, tk.eid) {
+        #name(s) -> !tk.bound.contains(rn(it, s)) && forb.contains(rn(it, s)),
+        #call(c) -> c.args.any(x -> x.value is #none && match x.label {
+            #none -> false, s -> !tk.bound.contains(rn(it, s)) && forb.contains(rn(it, s)),
+        }),
+        #record(fs) -> fs.any(f -> f.value is #none && !tk.bound.contains(rn(it, f.name))
+            && forb.contains(rn(it, f.name))),
+        _ -> false,
+    };
+    ns = if h then rem else fv_step_children(a, it, rem, tk.bound, tk.eid);
+    (.stk', .hit', .steps') = (ns, h, .steps + 1);
+}.hit;
+
+local same_unit_fn_body(a: Ar, it: It, sc: Me, ce: ExprId) -> ExprId {
+    nm = enm(a, it, ce);
+    fi = if nm != "" then (sc.fn_by_name.get(nm) else #notFound -> -1) else -1;
+    if fi >= 0 && fi < sc.fns.len && sc.fns[fi].decl_id >= 0 {
+        match arena_decl(a, sc.fns[fi].decl_id) { #function(f) -> f.body, _ -> -1 }
+    } else { -1 }
+}
+
+local expr_has_loop_1lvl(a: Ar, it: It, sc: Me, root: ExprId) -> bool = loop {
+    initial .stk, .hit, .steps = ([(root, 0)], false, 0);
+    while .stk.len > 0 && !.hit && .steps < AUTO_PAR_K[#maxAstSteps];
+    (rem, item) = .stk.pop() else #empty -> @sentinel (([], (-1, 0)));
+    (eid, dep) = item;
+    (.stk', .hit', .steps') = match arena_expr(a, eid) {
+        (#loop(_) | #for(_)) -> (rem, true, .steps + 1),
+        #call(c) -> {
+            fb = if dep == 0 then same_unit_fn_body(a, it, sc, c.callee) else -1;
+            ch = fv_step_children(a, it, [], Set(), eid).map(t -> (t.eid, dep));
+            (if fb >= 0 then (rem ++ ch).push((fb, 1)) else rem ++ ch, false, .steps + 1)
+        },
+        _ -> (rem ++ fv_step_children(a, it, [], Set(), eid).map(t -> (t.eid, dep)), false, .steps + 1),
+    };
+}.hit;
+
+local eff_cost_1lvl(a: Ar, it: It, sc: Me, imp: Set(Str), root: ExprId) -> int = match arena_expr(a, root) {
+    #call(c) -> {
+        fb = same_unit_fn_body(a, it, sc, c.callee);
+        if fb >= 0 then scan_expr_pure_and_cost(a, it, fb, sc, imp).cost + c.args.len
+        else scan_expr_pure_and_cost(a, it, root, sc, imp).cost
+    }, _ -> scan_expr_pure_and_cost(a, it, root, sc, imp).cost,
+};
+
+local eval_cint(a: Ar, it: It, eid: ExprId) -> int | #none = match arena_expr(a, eid) {
+    #int(s) -> parse_int_lit_signed(rn(it, s), false) else #badInt -> #none,
+    #unary(u) -> match if u.op is #neg then arena_expr(a, u.operand) else #error {
+        #int(s) -> parse_int_lit_signed(rn(it, s), true) else #badInt -> #none, _ -> #none,
+    }, _ -> #none,
+};
+
+local parse_init_info(a: Ar, it: It, sid: StmtId) -> LoopInitInfo = match arena_stmt(a, sid) {
+    #initial(si) -> if si.carry_forward { bad_init() } else {
+        (ok_t, nm, tya): (bool, Str, TypeId | #none) = match si.target {
+            #typed(ti) -> (true, rn(it, ti.name), ti.ty),
+            #names(ns) -> if ns.len == 1 then (true, rn(it, ns[0]), #none) else (false, "", #none),
+            _ -> (false, "", #none),
+        };
+        ck = match arena_expr(a, si.value) {
+            #array(xs) -> if xs.len == 0 then 1 else 0,
+            #display(de) -> if de is #empty then 2 else 0,
+            #call(c) -> if c.args.len == 0 && enm(a, it, c.callee) == "Map" then 2 else 0,
+            _ -> 0,
+        };
+        LoopInitInfo(ok: ok_t && nm != "", name: nm, exposed: arena_stmt_exposed_names(a, sid).len > 0,
+            ty_ann: tya, val_eid: si.value, coll_kind: ck)
+    }, _ -> bad_init(),
+};
+
+local extract_counted_bound(a: Ar, it: It, eid: ExprId, sv: Str) -> (ExprId, bool) | #none =
+    match arena_expr(a, eid) {
+        #binary(bn) -> {
+            (il, ir) = (enm(a, it, bn.lhs) == sv, enm(a, it, bn.rhs) == sv);
+            if il && bn.op is #lt { (bn.rhs, false) } else if il && bn.op is #le { (bn.rhs, true) }
+            else if ir && bn.op is #gt { (bn.lhs, false) } else if ir && bn.op is #ge { (bn.lhs, true) }
+            else { #none }
+        }, _ -> #none,
+    };
+
+local match_coll_args(a: Ar, it: It, recv: ExprId, meth: Str, args: [CallArg], cn: Str, is_m: bool) -> (
+    ExprId, ExprId,
+) | #none = if enm(a, it, recv) != cn { #none } else if !is_m && meth == "push" && args.len == 1 {
+    match args[0].value { #none -> #none, ve -> (-1, ve) }
+} else if is_m && meth == "set" && args.len == 2 {
+    match (args[0].value, args[1].value) { ((ke is int), (ve is int)) -> (ke, ve), _ -> #none }
+} else { #none };
+
+local match_coll_call(a: Ar, it: It, eid: ExprId, cn: Str, is_m: bool, mut_m: bool) -> (
+    ExprId, ExprId,
+) | #none = match arena_expr(a, eid) {
+    #methodCall(mc) -> if mut_m then #none else match_coll_args(a, it, mc.receiver, rn(it, mc.method),
+        mc.args, cn, is_m),
+    #mutMethodCall(mm) -> if !mut_m then #none else match_coll_args(a, it, mm.receiver, rn(it, mm.method),
+        mm.args, cn, is_m),
+    _ -> #none,
+};
+
+local analyze_body_stmts(
+    a: Ar, it: It, ord: [StmtId], is_c: bool, is_m: bool, ivar: Str, cn: Str,
+) -> ([StmtId], ExprId, ExprId, ExprId, Set(Str)) | #none {
+    (cn_p, iv_p) = (cn ++ "'", ivar ++ "'");
+    st = loop k {
+        initial .ok, .cc, .bc, .ke, .ve, .sb = (true, 0, 0, -1, -1, -1);
+        initial .pfx: [StmtId] = [];
+        initial .ploc: Set(Str) = Set();
+        while k < ord.len && .ok;
+        sid = gi(ord, k, -1);
+        if arena_stmt_exposed_names(a, sid).len > 0 { .ok' = false; } else {
+            match arena_stmt(a, sid) {
+                #bind(sb) -> {
+                    t0 = if sb.targets.len >= 1 {
+                        match sb.targets[0] { #name(s) -> rn(it, s), _ -> "" }
+                    } else { "" };
+                    t1 = if sb.targets.len >= 2 {
+                        match sb.targets[1] { #name(s) -> rn(it, s), _ -> "" }
+                    } else { "" };
+                    if sb.targets.len == 1 && sb.ty is #none && t0 == cn_p {
+                        match match_coll_call(a, it, sb.value, cn, is_m, false) {
+                            #none -> { .ok' = false; },
+                            (ke, ve) -> { (.cc', .ke', .ve') = (.cc + 1, ke, ve); },
+                        };
+                    } else if is_c && sb.targets.len == 1 && sb.ty is #none && t0 == iv_p {
+                        (.bc', .sb') = (.bc + 1, sb.value);
+                    } else if is_c && sb.targets.len == 2 && sb.ty is #none
+                        && (t0 == cn_p && t1 == iv_p || t0 == iv_p && t1 == cn_p) {
+                        es = match arena_expr(a, sb.value) { #tuple(xs) -> xs, _ -> [] };
+                        (ce, be) = if t0 == cn_p then (gi(es, 0, -1), gi(es, 1, -1))
+                            else (gi(es, 1, -1), gi(es, 0, -1));
+                        if es.len != 2 { .ok' = false; } else {
+                            match match_coll_call(a, it, ce, cn, is_m, false) {
+                                #none -> { .ok' = false; },
+                                (ke, ve) -> {
+                                    (.cc', .bc', .ke', .ve', .sb') = (.cc + 1, .bc + 1, ke, ve, be);
+                                },
+                            };
+                        }
+                    } else if !arena_is_stmt_exposed(a, sid) && !sb.targets.any(t -> match t {
+                        #name(s) -> { n = rn(it, s); n.ends_with("'") || n == cn || n == ivar }, _ -> false,
+                    }) {
+                        (.pfx', .ploc') = (.pfx.push(sid), fv_add_bind_targets(it, .ploc, sb.targets));
+                    } else { .ok' = false; }
+                },
+                #expr(ee) -> match match_coll_call(a, it, ee, cn, is_m, true) {
+                    #none -> { .ok' = false; },
+                    (ke, ve) -> { (.cc', .ke', .ve') = (.cc + 1, ke, ve); },
+                },
+                #tail(ee) -> match match_coll_call(a, it, ee, cn, is_m, true) {
+                    #none -> { .ok' = false; },
+                    (ke, ve) -> { (.cc', .ke', .ve') = (.cc + 1, ke, ve); },
+                },
+                _ -> { .ok' = false; },
+            };
+        }
+    };
+    if !st.ok || st.cc != 1 || (if is_c then st.bc != 1 else st.bc != 0) then #none
+    else (st.pfx, st.ke, st.ve, st.sb, st.ploc)
+}
+
+local parse_loop_hdr(a: Ar, it: It, sc: Me, imp: Set(Str), lp: ExprLoop, inits: [StmtId], w0: ExprId) -> (
+    int, bool, Str, bool, ExprId, TypeId | #none, ExprId, LoopInitInfo,
+) {
+    i0 = parse_init_info(a, it, gi(inits, 0, -1));
+    z: (int, bool, Str, bool, ExprId, TypeId | #none, ExprId, LoopInitInfo) = (
+        0, false, "", false, -1, #none, -1, i0);
+    if inits.len == 1 {
+        match lp.step_var {
+            #none -> z,
+            sym -> if !i0.ok || i0.coll_kind == 0 { z } else {
+                sv = rn(it, sym);
+                match extract_counted_bound(a, it, w0, sv) {
+                    #none -> z,
+                    (ne, inc) -> {
+                        sm = match eval_cint(a, it, ne) {
+                            #none -> false, nv -> (if inc then nv + 1 else nv) < AUTO_PAR_K[#forMinHeavy],
+                        };
+                        fb = Set().insert(sv).insert(i0.name).insert(i0.name ++ "'");
+                        ok = sv != i0.name && !sm && scan_expr_pure_and_cost(a, it, ne, sc, imp).ok
+                            && !expr_refs_any(a, it, ne, fb);
+                        if ok then (i0.coll_kind, inc, sv, false, -1, #none, ne, i0) else z
+                    },
+                }
+            },
+        }
+    } else {
+        i1 = parse_init_info(a, it, gi(inits, 1, -1));
+        ok_p = lp.step_var is #none && i0.ok && i1.ok && i0.name != i1.name
+            && (i0.coll_kind == 0) != (i1.coll_kind == 0);
+        if !ok_p { z } else {
+            (bi, ci) = if i0.coll_kind == 0 then (i0, i1) else (i1, i0);
+            ok_b = scan_expr_pure_and_cost(a, it, bi.val_eid, sc, imp).ok
+                && scan_expr_pure_and_cost(a, it, w0, sc, imp).ok
+                && !expr_refs_any(a, it, bi.val_eid, Set().insert(ci.name));
+            if ok_b then (3, false, bi.name, bi.exposed, bi.val_eid, bi.ty_ann, w0, ci) else z
+        }
+    }
+}
+
+/// Analyzes `#loop` expression [lp_eid] for Pattern A, Pattern B, or Pattern C DSWP auto-parallelization.
+analyze_auto_par_loop(a: Ar, it: It, sc: Me, imp: Set(Str), lp_eid: ExprId) -> AutoParLoopPlan | #none =
+    match arena_expr(a, lp_eid) {
+        #loop(lp) -> if auto_par_expr_refs_unboxed(a, it, sc, lp.body) { #none } else {
+            match arena_expr(a, lp.body) {
+                #block(blk) -> {
+                    (s_nt, tl) = (arena_block_stmts_no_tail(a, blk), arena_block_tail(a, blk));
+                    pt = loop k {
+                        initial .inits: [StmtId] = [];
+                        initial .wh: [ExprId] = [];
+                        initial .body: [StmtId] = [];
+                        initial .un = 0;
+                        while k < s_nt.len;
+                        sid = gi(s_nt, k, -1);
+                        match arena_stmt(a, sid) {
+                            #initial(_) -> { .inits' = .inits.push(sid); },
+                            #while(c) -> { .wh' = .wh.push(c); },
+                            #until(_) -> { .un' = .un + 1; },
+                            _ -> { .body' = .body.push(sid); },
+                        };
+                    };
+                    if pt.wh.len != 1 || pt.un != 0 || pt.inits.len < 1 || pt.inits.len > 2 { #none } else {
+                        (pat, is_inc, ivar, b_exp, ib_e, ib_ty, we, ci) = parse_loop_hdr(
+                            a, it, sc, imp, lp, pt.inits, gi(pt.wh, 0, -1));
+                        is_m = ci.coll_kind == 2;
+                        (ok_t, f3, bs0) = if pat == 0 { (false, false, pt.body) } else {
+                            match tl {
+                                #none -> (ci.exposed, false, pt.body),
+                                te -> if !ci.exposed && !b_exp && enm(a, it, te) == ci.name ++ "'" {
+                                    (true, true, pt.body)
+                                } else if ci.exposed && !(match_coll_call(a, it, te, ci.name, is_m, true)
+                                    is #none) {
+                                    (true, false, pt.body.push(gi(blk.stmts, blk.stmts.len - 1, -1)))
+                                } else { (false, false, pt.body) },
+                            }
+                        };
+                        if !ok_t { #none } else {
+                            match topo_order_loop_body_stmts(a, it, bs0) {
+                                #err(_) -> #none,
+                                ord -> match analyze_body_stmts(a, it, ord, pat == 3, is_m, ivar, ci.name) {
+                                    #none -> #none,
+                                    (pfx, ke, ve, sb_e, ploc) -> {
+                                        fc = Set().insert(ci.name).insert(ci.name ++ "'").insert(ivar ++ "'");
+                                        es = pfx.map(s -> match arena_stmt(a, s) {
+                                            #bind(b) -> b.value, _ -> -1,
+                                        }) ++ (if ke >= 0 then [ke, ve] else [ve]);
+                                        chk = loop j {
+                                            initial .ok, .cost, .ec, .hlc = (true, 0, 0, false);
+                                            while j < es.len && .ok;
+                                            ej = gi(es, j, -1);
+                                            sj = scan_expr_pure_and_cost(a, it, ej, sc, imp);
+                                            okj = ej >= 0 && sj.ok && !expr_refs_any(a, it, ej, fc);
+                                            (.ok', .cost', .ec', .hlc') = (okj, .cost + sj.cost,
+                                                .ec + eff_cost_1lvl(a, it, sc, imp, ej),
+                                                .hlc || sj.has_loop_or_call);
+                                        };
+                                        bb_ok = pat != 3 || scan_expr_pure_and_cost(a, it, sb_e, sc, imp).ok
+                                            && !expr_refs_any(a, it, we, fc)
+                                            && !expr_refs_any(a, it, we, ploc)
+                                            && !expr_refs_any(a, it, sb_e, fc)
+                                            && !expr_refs_any(a, it, sb_e, ploc)
+                                            && !expr_has_loop_1lvl(a, it, sc, sb_e)
+                                            && eff_cost_1lvl(a, it, sc, imp, sb_e) < chk.ec;
+                                        ok_all = chk.ok && chk.cost >= AUTO_PAR_K[#minBodyCost]
+                                            && chk.hlc && bb_ok;
+                                        if ok_all {
+                                            AutoParLoopPlan(pat:, is_map: is_m, is_inc:, iter_var: ivar,
+                                                b_exposed: b_exp, init_b_eid: ib_e, init_b_ty: ib_ty,
+                                                step_b_eid: sb_e, while_eid: we, coll_name: ci.name,
+                                                coll_exposed: ci.exposed, coll_ty_ann: ci.ty_ann,
+                                                form3_bare: f3, prefix_stmts: pfx, key_eid: ke, val_eid: ve)
+                                        } else { #none }
+                                    },
+                                },
+                            }
+                        }
+                    }
+                }, _ -> #none,
+            }
+        }, _ -> #none,
+    };
+
+/// Scans top-level non-`@cryptosafe`/non-`@fuel` functions/methods in a unit for auto-par `#loop`s.
+collect_unit_auto_par_loops(a: Ar, it: It, ds: [DeclId], sc: Me, imp: Set(Str)) -> Set(int) {
+    roots = loop i {
+        initial .rs: [FreeTask] = [];
+        while i < ds.len;
+        (inner, skip) = decl_has_cs_or_fuel(a, it, gi(ds, i, -1));
+        .rs' = if skip then .rs else match arena_decl(a, inner) {
+            #function(f) -> .rs.push(FreeTask(eid: f.body, bound: Set())),
+            #method(m) -> .rs.push(FreeTask(eid: m.body, bound: Set())), _ -> .rs,
+        };
+    }.rs;
+    loop {
+        initial .stk = roots;
+        initial .out: Set(int) = Set();
+        while .stk.len > 0;
+        (rem, tk) = .stk.pop() else #empty -> @sentinel (([], FreeTask(eid: -1, bound: Set())));
+        (.stk', .out') = match arena_expr(a, tk.eid) {
+            #loop(_) -> if !(analyze_auto_par_loop(a, it, sc, imp, tk.eid) is #none) then (
+                rem, .out.insert(tk.eid)) else (auto_par_step_top_children(a, it, rem, tk), .out),
+            (#lambda(_) | #annotated(_) | #remap(_)) -> (rem, .out),
+            _ -> (auto_par_step_top_children(a, it, rem, tk), .out),
+        };
+    }.out
+}
+
+local add_uniq_fvs(sn0: Set(Str), out0: [Str], vs: [Str]) -> (Set(Str), [Str]) {
+    r = loop j {
+        initial .s, .o = (sn0, out0);
+        while j < vs.len;
+        (.s', .o') = if !.s.contains(vs[j]) then (.s.insert(vs[j]), .o.push(vs[j])) else (.s, .o);
+    };
+    (r.s, r.o)
+}
+
+/// Collects outer free variables captured strictly by the payload statements and key/value expressions.
+collect_apl_payload_fvs(
+    a: Ar, it: It, pfx: [StmtId], ke: ExprId, ve: ExprId, ivar: Str, env: Map(Str, LowerVal),
+) -> [Str] {
+    st = loop k {
+        initial .b: [Str] = [ivar];
+        initial .sn: Set(Str) = Set();
+        initial .out: [Str] = [];
+        while k < pfx.len;
+        match arena_stmt(a, gi(pfx, k, -1)) {
+            #bind(sb) -> {
+                (sn1, out1) = add_uniq_fvs(.sn, .out, collect_free_vars(a, it, sb.value, .b, env));
+                nb = loop j {
+                    initial .nb = .b;
+                    while j < sb.targets.len;
+                    .nb' = match sb.targets[j] { #name(s) -> .nb.push(rn(it, s)), _ -> .nb };
+                }.nb;
+                (.b', .sn', .out') = (nb, sn1, out1);
+            }, _ -> {},
+        };
+    };
+    (s1, o1) = if ke >= 0 then add_uniq_fvs(st.sn, st.out, collect_free_vars(a, it, ke, st.b, env))
+        else (st.sn, st.out);
+    add_uniq_fvs(s1, o1, collect_free_vars(a, it, ve, st.b, env))[1]
+}
+
+/// Infers concrete `(iter_ty, worker_ret_ty)` for an [AutoParLoopPlan], failing closed with `#none`.
+infer_apl_plan_types(ro: LowerRo, env: Map(Str, LowerVal), p: AutoParLoopPlan) -> (S1Type, S1Type) | #none {
+    me = ro.mod_env;
+    ity: S1Type = if p.pat != 3 { #int } else {
+        match p.init_b_ty {
+            #none -> canon_rec(infer_loop_expr_ty(ro, env, lam_env_empty(), p.init_b_eid)),
+            tid -> canon_rec(resolve_s1_type(ro.arena, ro.it, me.struct_canon, me.aliases, me.alias_canon,
+                tid) else #unknownType(_) -> #any),
+        }
+    };
+    if !s1_ty_auto_par_ret_ok(me, ity) { #none } else {
+        le = loop k {
+            initial .l = lam_env_bind(lam_env_empty(), p.iter_var, ity, -1);
+            while k < p.prefix_stmts.len;
+            .l' = match arena_stmt(ro.arena, gi(p.prefix_stmts, k, -1)) {
+                #bind(sb) -> bind_loop_stmt_local_ty(ro, env, .l, sb), _ -> .l,
+            };
+        }.l;
+        ann_t: S1Type = match p.coll_ty_ann {
+            #none -> #any,
+            tid -> s1_expand_alias(me.aliases, resolve_s1_type(ro.arena, ro.it, me.struct_canon, me.aliases,
+                me.alias_canon, tid) else #unknownType(_) -> #any),
+        };
+        rty = if !p.is_map {
+            match ann_t {
+                #array(et) -> canon_rec(et),
+                _ -> canon_rec(infer_loop_expr_ty(ro, env, le, p.val_eid)),
+            }
+        } else {
+            (kt, vt) = match ann_t {
+                #map(ak, av) -> (canon_rec(ak), canon_rec(av)),
+                _ -> (canon_rec(infer_loop_expr_ty(ro, env, le, p.key_eid)),
+                    canon_rec(infer_loop_expr_ty(ro, env, le, p.val_eid))),
+            };
+            if s1_map_key_kind(s1_expand_alias(me.aliases, kt)) >= 0 then #tuple([kt, vt]) else #any
+        };
+        if s1_ty_auto_par_ret_ok(me, rty) then (ity, rty) else #none
+    }
+}
+
+/// Builds initial lowering frames for a lifted auto-par loop payload closure [lp_eid].
+auto_par_loop_clo_init_frames(a: Ar, it: It, me: Me, lp_eid: ExprId) -> [LowerFrame] | CompileErr =
+    match analyze_auto_par_loop(a, it, me, Set(), lp_eid) {
+        #none -> err_lower("internal error: invalid auto-par loop closure body"),
+        p -> {
+            t_e = if p.is_map then p.key_eid else p.val_eid;
+            bf = BlockStepFrame(stmts: p.prefix_stmts, idx: 0, exposed: Map(), exp_types: Map(),
+                exp_names: [], exp_slots: [], exp_slot_types: [], tail: t_e, in_tail: false);
+            if !p.is_map { [#blockStep(bf)] } else {
+                tf = TupleElemsFrame(elems: [p.key_eid, p.val_eid], idx: 1, acc_vals: [], is_array: false);
+                [#tupPush(tf), #blockStep(bf)]
+            }
+        },
+    };
+
+/// Emits dead-stub `PendingClosure`s for any pre-planned auto-par `for`/`loop` skipped during lowering.
+fill_unemitted_auto_par_stubs(ro: LowerRo, body_eid: ExprId, pcs: [PendingClosure]) -> [PendingClosure] =
+    if ro.is_closure || ro.fuel_ptr_vreg >= 0 || ro.mod_env.lambda_syms.len == 0 { pcs } else {
+        em0 = loop k {
+            initial .s: Set(int) = Set();
+            while k < pcs.len;
+            .s' = .s.insert(pcs[k].sym_idx);
+        }.s;
+        loop {
+            initial .stk, .em, .out = ([FreeTask(eid: body_eid, bound: Set())], em0, pcs);
+            while .stk.len > 0;
+            (rem, tk) = .stk.pop() else #empty -> @sentinel (([], FreeTask(eid: -1, bound: Set())));
+            eid = tk.eid;
+            sidx = match arena_expr(ro.arena, eid) {
+                #for(ef) -> ro.mod_env.lambda_syms.get(auto_par_for_clo_key(ef.body)) else #notFound -> -1,
+                #loop(_) -> ro.mod_env.lambda_syms.get(auto_par_loop_clo_key(eid)) else #notFound -> -1,
+                _ -> -1,
+            };
+            (.em', .out') = if sidx >= 0 && !.em.contains(sidx) {
+                (.em.insert(sidx), .out.push(PendingClosure(unit_idx: ro.unit_idx, sym_idx: sidx,
+                    eid: AUTO_PAR_STUB_EID, param_names: [], param_tys: [], cap_names: [], cap_tys: [],
+                    body: eid, ret_ty: #int)))
+            } else { (.em, .out) };
+            .stk' = match arena_expr(ro.arena, eid) {
+                (#lambda(_) | #annotated(_) | #remap(_)) -> rem,
+                _ -> auto_par_step_top_children(ro.arena, ro.it, rem, tk),
+            };
+        }.out
+    };

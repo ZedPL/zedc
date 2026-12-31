@@ -11,16 +11,17 @@ import pgo_func_layout.{PgoFuncProfile};
 import pgo_layout.{PGO_K, PgoBlockProfile, pgo_cfg_fingerprint, pgo_extract_ir_cfg, pgo_sort_triples_desc};
 import stage1_driver.ir_opt_closure_devirt_rc.{clo_callee_unlock_flags, clo_rc_call_kind};
 import stage1_driver.ir_opt_pgo_loop_depth.{
-    pgo_bfs_reach_csr,
-    pgo_compute_block_loop_depths,
-    pgo_live_ops_reach,
+    pgo_bfs_reach_csr, pgo_compute_block_loop_depths, pgo_live_ops_reach,
 };
 import stage1_driver.ir_opt_pipeline_ext.{pgo_csr_reaches, pgo_ws_acyclic_levels};
 import stage1_driver.ir_opt_pgo_v2_helpers.{pgo_site_deny};
 import stage1_driver.pgo_driver.{WorkspacePgoProfile, pgo_lookup_fn_profile};
+import stage1_driver.s1_incr_cache_io.{ws_par_resolve_jobs};
 
 /// Cold fallback call marker flag (`5`).
 COLD_CALL_FLAG = IR_COLD_CALL;
+
+local PGO_PAR_MIN = 128;
 
 local T = { #c -> 0, #w -> 1, #h -> 2 };
 
@@ -33,51 +34,27 @@ type CallsiteTier = #hot | #warm | #cold;
 
 /// Tunable PGO callsite inline budget and bonus configuration.
 struct InlineBudgetConfig {
-    hot_max_ops: int,
-    warm_max_ops: int,
-    cold_max_ops: int,
-    max_caller_growth_ops: int,
-    rc_elision_bonus: int,
-    const_arg_bonus: int,
-    loop_depth_multiplier: int,
+    hot_max_ops: int, warm_max_ops: int, cold_max_ops: int, max_caller_growth_ops: int,
+    rc_elision_bonus: int, const_arg_bonus: int, loop_depth_multiplier: int,
 }
 
 /// Cost-model breakdown for an approved callsite inline candidate.
 struct InlineScore {
-    tier: CallsiteTier,
-    callee_live_ops: int,
-    const_args: int,
-    rc_param_ops: int,
-    loop_depth: int,
-    block_count: int,
-    callgraph_weight: int,
-    effective_cost: int,
-    budget_limit: int,
-    priority: int,
+    tier: CallsiteTier, callee_live_ops: int, const_args: int, rc_param_ops: int, loop_depth: int,
+    block_count: int, callgraph_weight: int, effective_cost: int, budget_limit: int, priority: int,
 }
 
 /// Fail-closed PGO callsite inlining decision returned by [score_callsite_pgo].
-type InlineDecision = #inline(InlineScore)
-    | #denyCryptoSafe
-    | #denyRecursive
-    | #denyColdCallsite
-    | #denyBudget
-    | #denyInvalidCallsite
-    | #denyHostFeatures
-    | #denyCalleeUnsupported;
+type InlineDecision = #inline(InlineScore) | #denyCryptoSafe | #denyRecursive | #denyColdCallsite
+    | #denyBudget | #denyInvalidCallsite | #denyHostFeatures | #denyCalleeUnsupported;
 
 /// Low-ZIR hot/warm/cold basic-block partition for one `IrFunc`.
 struct HotColdSplit { hot_blocks: [int], warm_blocks: [int], cold_blocks: [int], used_pgo: bool }
 
 /// One approved inlining step ordered bottom-up by topological level and descending priority.
 struct InlinePlanEntry {
-    caller_idx: int,
-    callee_idx: int,
-    caller_name: Utf8String,
-    callee_name: Utf8String,
-    call_idx: int,
-    topo_level: int,
-    score: InlineScore,
+    caller_idx: int, callee_idx: int, caller_name: Utf8String, callee_name: Utf8String,
+    call_idx: int, topo_level: int, score: InlineScore,
 }
 
 local clamp_i(v: int, lo: int, hi: int) -> int = if v < lo then lo else if v > hi then hi else v;
@@ -86,27 +63,73 @@ local c_cap(v: int) -> int = clamp_i(v, 0, CAP[#heat]);
 
 local is_dir_call(op: int) -> bool = op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call];
 
-local scan_callee(g: IrFunc, cid: int, gid: int, cf: bool, cw: bool) -> (int, bool, bool, bool) {
-    (n, b0) = (g.ops.len, gi(g.block_len, 0, 0));
-    (rok, rbad) = if cw then (IR[#ret_word], IR[#ret]) else (IR[#ret], IR[#ret_word]);
-    st = loop i {
-        initial .pc = 0;
-        initial .br = false;
-        initial .rc = false;
-        initial .bo = g.num_blocks <= 0 || g.num_blocks > LIM[#bk] || n <= 0;
-        initial .rt = 0;
-        while i < n;
-        (op, a0, a1) = (gi(g.ops, i, -1), gi(g.a0, i, -1), gi(g.a1, i, -1));
-        (ir, f0) = (op == rok, gi(g.types, a0, 0) == TY[#f64]);
-        bad_w = a1 < 0 || a1 >= n || f0 || gi(g.types, a1, 0) == TY[#f64];
-        br_v = a0 < 0 || a0 >= n || (if cw then bad_w else f0 != cf);
-        .pc' = .pc + (if i < b0 && i == .pc && op == IR[#param] then 1 else 0);
-        .br' = .br || ir && br_v;
-        .rc' = .rc || is_dir_call(op) && (gid >= 0 && a0 == gid || cid >= 0 && a0 == cid);
-        .bo' = .bo || op == IR[#tail_call] || op == IR[#tail_call_indirect] || op == rbad;
-        .rt' = .rt + (if ir then 1 else 0);
-    };
-    (st.pc, st.br, st.rc, st.bo || st.rt == 0 || g.num_blocks == 1 && gi(g.ops, n - 1, -1) != rok)
+local struct CalleeMeta { valid: bool, pc: int, flags: int, live_ops: int, rc_base: int, rc_dr: int }
+local struct MetaChunk { metas: [CalleeMeta] }
+local struct CandChunk { ents: [InlinePlanEntry] }
+
+local empty_callee_meta(lf: bool) -> CalleeMeta = CalleeMeta(
+    valid: false, pc: 0, flags: if lf then 128 else 0, live_ops: 0, rc_base: 0, rc_dr: 0,
+);
+
+local compute_callee_meta(
+    g: IrFunc, gid: int, fc: int, exts: [Utf8String], lf: bool, max_ops: int,
+) -> CalleeMeta {
+    (n, nb) = (g.ops.len, g.num_blocks);
+    elig = !g.cryptosafe && nb > 0 && nb <= LIM[#bk] && n > 0 && (max_ops <= 0 || n <= max_ops);
+    if g.cryptosafe || max_ops > 0 && !elig { empty_callee_meta(lf) } else {
+        match ir_build_block_map(g) {
+            #invalidIr -> empty_callee_meta(lf),
+            gb -> {
+                b0 = gi(g.block_len, 0, 0);
+                st = loop i {
+                    initial .pc = 0;
+                    initial .sr = false;
+                    initial .ht = false;
+                    initial .nr = 0;
+                    initial .nw = 0;
+                    initial .bm = 0;
+                    while i < n;
+                    (op, a0, a1) = (gi(g.ops, i, -1), gi(g.a0, i, -1), gi(g.a1, i, -1));
+                    .pc' = .pc + (if i < b0 && i == .pc && op == IR[#param] then 1 else 0);
+                    .sr' = .sr || is_dir_call(op) && gid >= 0 && a0 == gid;
+                    .ht' = .ht || op == IR[#tail_call] || op == IR[#tail_call_indirect];
+                    if op == IR[#ret] {
+                        (ba, f0) = (a0 < 0 || a0 >= n, gi(g.types, a0, 0) == TY[#f64]);
+                        b_add = (if ba || f0 then 2 else 0) + (if ba || !f0 then 4 else 0);
+                        (.nr', .bm') = (.nr + 1, bitOr(.bm, b_add));
+                    } else if op == IR[#ret_word] {
+                        bad_w = a0 < 0 || a0 >= n || a1 < 0 || a1 >= n
+                            || gi(g.types, a0, 0) == TY[#f64] || gi(g.types, a1, 0) == TY[#f64];
+                        (.nw', .bm') = (.nw + 1, if bad_w then bitOr(.bm, 8) else .bm);
+                    }
+                };
+                (hb, lop) = (nb <= 0 || nb > LIM[#bk] || n <= 0, gi(g.ops, n - 1, -1));
+                ur = hb || st.ht || st.nw > 0 || st.nr == 0 || nb == 1 && lop != IR[#ret];
+                uw = hb || st.ht || st.nr > 0 || st.nw == 0 || nb == 1 && lop != IR[#ret_word];
+                (lv, rcb, rcd, ubx) = if (ur && uw) || st.sr { (0, 0, 0, false) } else {
+                    (gcs, gcd) = pgo_extract_ir_cfg(g);
+                    gr = pgo_bfs_reach_csr(nb, gcs, gcd, 0, -1);
+                    cr = loop i {
+                        initial .c = 0;
+                        initial .dr = 0;
+                        while i < n && st.pc > 0;
+                        rk = clo_rc_call_kind(g, i, fc, exts);
+                        av = if rk != 0 && gi(gr, gi(gb, i, -1), 0) != 0 then gi(
+                            g.call_args, gi(g.a1, i, 0), -1,
+                        ) else -1;
+                        ok = av >= 0 && av < st.pc && gi(g.ops, av, -1) == IR[#param];
+                        .c' = .c + (if ok then 1 else 0);
+                        .dr' = if ok && av < CAP[#maxp] && rk != 1 then bitOr(.dr, shl(1, av)) else .dr;
+                    };
+                    ub = lf && exts.len > 0 && bitAnd(clo_callee_unlock_flags(g, fc, exts), 1) != 0;
+                    (pgo_live_ops_reach(g, gb, gr), cr.c, cr.dr, ub)
+                };
+                fl = st.bm + (if st.sr then 1 else 0) + (if ur then 16 else 0) + (if uw then 32 else 0)
+                    + (if ubx then 64 else 0) + (if lf then 128 else 0) + (if elig then 256 else 0);
+                CalleeMeta(valid: true, pc: st.pc, flags: fl, live_ops: lv, rc_base: rcb, rc_dr: rcd)
+            },
+        }
+    }
 }
 
 local args_sig_and_const(f: IrFunc, g: IrFunc, ci: int, pc: int) -> (bool, int) {
@@ -124,35 +147,25 @@ local args_sig_and_const(f: IrFunc, g: IrFunc, ci: int, pc: int) -> (bool, int) 
     (st.ok, st.ca)
 }
 
-local rc_c(f: IrFunc, g: IrFunc, gb: [int], gr: [int], m: (int, int, int, int), ex: [Utf8String]) -> int {
-    (ci, cb, pc, fc) = m;
-    cr = loop i {
-        initial .c = 0;
-        initial .dr = 0;
-        while i < g.ops.len && pc > 0;
-        rk = clo_rc_call_kind(g, i, fc, ex);
-        av = if rk != 0 && gi(gr, gi(gb, i, -1), 0) != 0 then gi(g.call_args, gi(g.a1, i, 0), -1) else -1;
-        ok = av >= 0 && av < pc && gi(g.ops, av, -1) == IR[#param];
-        .c' = .c + (if ok then 1 else 0);
-        .dr' = if ok && av < CAP[#maxp] && rk != 1 then bitOr(.dr, shl(1, av)) else .dr;
-    };
+local rc_caller(f: IrFunc, cm: CalleeMeta, ci: int, cb: int, fc: int, ex: [Utf8String]) -> int = if cm.rc_dr
+    == 0 { cm.rc_base } else {
     (bs, a1) = (gi(f.block_start, cb, 0), gi(f.a1, ci, 0));
     loop j {
-        initial .tot = cr.c;
+        initial .tot = cm.rc_base;
         initial .mt = 0;
-        while bs + j < ci && cr.dr != 0;
+        while bs + j < ci;
         rk = clo_rc_call_kind(f, bs + j, fc, ex);
         dv = if rk == 1 || rk == 3 then gi(f.call_args, gi(f.a1, bs + j, 0), -1) else -1;
         mk = if dv < 0 then -1 else loop k {
             initial .h = -1;
-            while k < pc && k < CAP[#maxp] && .h < 0;
+            while k < cm.pc && k < CAP[#maxp] && .h < 0;
             b = shl(1, k);
-            hit = bitAnd(cr.dr, b) != 0 && bitAnd(.mt, b) == 0 && gi(f.call_args, a1 + k, -1) == dv;
+            hit = bitAnd(cm.rc_dr, b) != 0 && bitAnd(.mt, b) == 0 && gi(f.call_args, a1 + k, -1) == dv;
             .h' = if hit then k else .h;
         }.h;
         (.tot', .mt') = (.tot + (if mk >= 0 then 1 else 0), if mk >= 0 then bitOr(.mt, shl(1, mk)) else .mt);
     }.tot
-}
+};
 
 local block_loop_depth(fn: IrFunc, tb: int) -> int = gi(pgo_compute_block_loop_depths(fn), tb, 0);
 
@@ -182,18 +195,18 @@ local lookup_cg_w(prof: WorkspacePgoProfile, cid: int, gid: int, cent: int) -> i
         (cs, cd, cw) = (cg.call_src, cg.call_dst, cg.call_weight);
         h1 = gid >= 0 && cg.magic == PGO_K[#magic] && cg.version == PGO_K[#version];
         st = loop i {
-            initial .ok = h1 && cs.len > 0 && cs.len == cd.len && cs.len == cw.len;
-            initial .we = 0;
-            initial .wm = 0;
-            initial .wa = 0;
-            while i < cs.len && .ok;
+            initial .s = (h1 && cs.len > 0 && cs.len == cd.len && cs.len == cw.len, 0, 0, 0);
+            while i < cs.len && .s[0];
             (u, v, w) = (gi(cs, i, -1), gi(cd, i, -1), gi(cw, i, -1));
-            (.ok', hit) = (w >= 0, w >= 0 && v == gid);
-            .we' = .we + (if hit && cid >= 0 && u == cid then w else 0);
-            .wm' = .wm + (if hit && u != gid && cent > 0 && gi(cg.func_counts, u, -1) == cent then w else 0);
-            .wa' = .wa + (if hit && u != gid then w else 0);
-        };
-        if !st.ok then 0 else if cid >= 0 then st.we else if st.wm > 0 then st.wm else st.wa
+            hit = w >= 0 && v == gid;
+            .s' = (
+                w >= 0,
+                .s[1] + (if hit && cid >= 0 && u == cid then w else 0),
+                .s[2] + (if hit && u != gid && cent > 0 && gi(cg.func_counts, u, -1) == cent then w else 0),
+                .s[3] + (if hit && u != gid then w else 0),
+            );
+        }.s;
+        if !st[0] then 0 else if cid >= 0 then st[1] else if st[2] > 0 then st[2] else st[3]
     },
 };
 
@@ -210,16 +223,16 @@ classify_hot_cold_blocks(fn: IrFunc, prof: WorkspacePgoProfile, fn_name: Utf8Str
     cnts = match lu { #none -> [], bp -> valid_blk_counts(fn, bp) };
     (hp, ent) = (!fn.cryptosafe && cnts.len == nb && nb > 0, if cnts.len == nb then gi(cnts, 0, 0) else 0);
     st = loop b {
-        initial .hb: [int] = [];
-        initial .wb: [int] = [];
-        initial .cb: [int] = [];
+        initial .s: ([int], [int], [int]) = ([], [], []);
         while b < nb;
         t = if fn.cryptosafe then T[#w] else blk_tier_id(hp, gi(cnts, b, 0), ent, blk_has_cold(fn, b), 0);
-        .hb' = if t == T[#h] then .hb.push(b) else .hb;
-        .wb' = if t == T[#w] then .wb.push(b) else .wb;
-        .cb' = if t == T[#c] then .cb.push(b) else .cb;
-    };
-    HotColdSplit(hot_blocks: st.hb, warm_blocks: st.wb, cold_blocks: st.cb, used_pgo: hp)
+        .s' = (
+            if t == T[#h] then .s[0].push(b) else .s[0],
+            if t == T[#w] then .s[1].push(b) else .s[1],
+            if t == T[#c] then .s[2].push(b) else .s[2],
+        );
+    }.s;
+    HotColdSplit(hot_blocks: st[0], warm_blocks: st[1], cold_blocks: st[2], used_pgo: hp)
 }
 
 local cost(g: IrFunc, lv: int, m: (int, int, int, int, int, int), c: InlineBudgetConfig) -> InlineDecision {
@@ -238,20 +251,10 @@ local cost(g: IrFunc, lv: int, m: (int, int, int, int, int, int), c: InlineBudge
         if blim <= 0 || eff > blim { #denyBudget } else {
             ts = if ti == T[#h] then 1000 else if ti == T[#w] then 100 else 0;
             pr = ts + c_cap(bc) + c_cap(cw) + (blim - eff) + rc * 32 + ca * 16 + ld * 64;
-            #inline(
-                InlineScore(
-                    tier:,
-                    callee_live_ops: lv,
-                    const_args: ca,
-                    rc_param_ops: rc,
-                    loop_depth: ld,
-                    block_count: bc,
-                    callgraph_weight: cw,
-                    effective_cost: eff,
-                    budget_limit: blim,
-                    priority: pr,
-                ),
-            )
+            #inline(InlineScore(
+                tier:, callee_live_ops: lv, const_args: ca, rc_param_ops: rc, loop_depth: ld,
+                block_count: bc, callgraph_weight: cw, effective_cost: eff, budget_limit: blim, priority: pr,
+            ))
         }
     }
 }
@@ -272,12 +275,8 @@ local precompute_caller_ctx(fn: IrFunc, p: WorkspacePgoProfile, cn: Utf8String) 
 };
 
 local score_idx_pre(
-    fg: (IrFunc, IrFunc),
-    ci: int,
-    pcfg: (WorkspacePgoProfile, InlineBudgetConfig),
-    id: (Utf8String, Utf8String, int, int),
-    ex: (int, [Utf8String]),
-    cctx: CallerCtx,
+    fg: (IrFunc, IrFunc), ci: int, pcfg: (WorkspacePgoProfile, InlineBudgetConfig),
+    id: (Utf8String, Utf8String, int, int), ex: (int, [Utf8String]), cctx: CallerCtx, cm: CalleeMeta,
 ) -> InlineDecision {
     (f, g) = fg;
     (p, cfg) = pcfg;
@@ -285,13 +284,17 @@ local score_idx_pre(
     (fc, exts) = ex;
     if f.cryptosafe || g.cryptosafe { #denyCryptoSafe } else if cn == gn || cid >= 0 && cid == gid {
         #denyRecursive
-    } else if ci < 0 || ci >= f.ops.len || !is_dir_call(gi(f.ops, ci, -1)) { #denyInvalidCallsite } else {
+    } else if ci < 0 || ci >= f.ops.len || !is_dir_call(gi(f.ops, ci, -1)) || !cm.valid {
+        #denyInvalidCallsite
+    } else {
         vb_res = if cctx.pre then cctx.vb else ir_build_block_map(f);
-        match (vb_res, ir_build_block_map(g)) {
-            ((vb is [int]), (gb is [int])) -> {
-                cw_f = gi(f.ops, ci, -1) == IR[#call_word];
-                (pc, bad_r, is_rec, unsup) = scan_callee(g, cid, gid, gi(f.types, ci, 0) == TY[#f64], cw_f);
-                (sig_ok, ca) = args_sig_and_const(f, g, ci, pc);
+        match vb_res {
+            (vb is [int]) -> {
+                (cw_f, cf_f) = (gi(f.ops, ci, -1) == IR[#call_word], gi(f.types, ci, 0) == TY[#f64]);
+                br_bit = if cw_f then 8 else if cf_f then 4 else 2;
+                (bad_r, is_rec) = (bitAnd(cm.flags, br_bit) != 0, bitAnd(cm.flags, 1) != 0);
+                unsup = bitAnd(cm.flags, if cw_f then 32 else 16) != 0;
+                (sig_ok, ca) = args_sig_and_const(f, g, ci, cm.pc);
                 if !sig_ok || bad_r { #denyInvalidCallsite } else if is_rec {
                     #denyRecursive
                 } else if f.host_features != g.host_features { #denyHostFeatures } else {
@@ -308,11 +311,9 @@ local score_idx_pre(
                         cw = lookup_cg_w(p, cid, gid, ent);
                         ti = blk_tier_id(hp, bc, ent, false, cw);
                         if ti == T[#c] && cfg.cold_max_ops <= 0 { #denyColdCallsite } else {
-                            (gcs, gcd) = pgo_extract_ir_cfg(g);
-                            gr = pgo_bfs_reach_csr(g.num_blocks, gcs, gcd, 0, -1);
-                            rc = rc_c(f, g, gb, gr, (ci, cb, pc, fc), exts);
+                            rc = rc_caller(f, cm, ci, cb, fc, exts);
                             ld = if cctx.pre then gi(cctx.depths, cb, 0) else block_loop_depth(f, cb);
-                            cost(g, pgo_live_ops_reach(g, gb, gr), (ti, bc, cw, ca, rc, ld), cfg)
+                            cost(g, cm.live_ops, (ti, bc, cw, ca, rc, ld), cfg)
                         }
                     }
                 }
@@ -324,27 +325,17 @@ local score_idx_pre(
 
 /// Scores callsite [call_idx] in [caller] targeting [callee] under [prof] and [cfg] (fail-closed).
 score_callsite_pgo(
-    caller: IrFunc,
-    callee: IrFunc,
-    call_idx: int,
-    prof: WorkspacePgoProfile,
-    caller_name: Utf8String,
-    callee_name: Utf8String,
-    cfg: InlineBudgetConfig,
+    caller: IrFunc, callee: IrFunc, call_idx: int, prof: WorkspacePgoProfile,
+    caller_name: Utf8String, callee_name: Utf8String, cfg: InlineBudgetConfig,
 ) -> InlineDecision {
     gid = if call_idx >= 0 && call_idx < caller.ops.len then gi(caller.a0, call_idx, -1) else -1;
-    score_idx_pre(
-        (caller, callee),
-        call_idx,
-        (prof, cfg),
-        (caller_name, callee_name, -1, gid),
-        (-1, []),
-        empty_caller_ctx(),
-    )
+    cm = compute_callee_meta(callee, gid, -1, [], false, 0);
+    score_idx_pre((caller, callee), call_idx, (prof, cfg), (caller_name, callee_name, -1, gid), (-1, []),
+        empty_caller_ctx(), cm)
 }
 
 local select_plan(irs: [IrFunc], cands: [InlinePlanEntry], max_g: int) -> [InlinePlanEntry] {
-    (n, m) = (irs.len, cands.len);
+    n = irs.len;
     sa = for k in 0..<cands.len { cands[k].caller_idx * CAP[#heat] + cands[k].call_idx };
     sw = for k in 0..<cands.len {
         (CAP[#heat] - clamp_i(cands[k].topo_level, 0, CAP[#heat] - 1)) * CAP[#pscale]
@@ -363,118 +354,147 @@ local select_plan(irs: [IrFunc], cands: [InlinePlanEntry], max_g: int) -> [Inlin
                 lv = sc.callee_live_ops;
                 grow = lv + (if irs[e.callee_idx].num_blocks == 1 then 0 else 1);
                 (nxt, cnxt) = (gi(.used, e.caller_idx, 0) + grow, gi(.cused, e.callee_idx, 0) + grow);
-                ccap = if sc.loop_depth >= 1 && sc.const_args >= 3 { 2400 } else if sc.loop_depth >= 1
-                    || sc.tier == #hot { 640 } else { 160 };
+                ccap = if sc.loop_depth >= 1 && sc.const_args >= 3 then 2400 else if sc.loop_depth >= 1
+                    || sc.tier == #hot then 640 else 160;
                 if nxt <= max_g && (lv <= 32 || sc.loop_depth >= 1 && lv <= 48 || cnxt <= ccap) {
-                    (u1, c1) = (si(.used, e.caller_idx, nxt), si(.cused, e.callee_idx, cnxt));
-                    (.plan', .used', .cused') = (.plan.push(e), u1, c1);
+                    (.plan', .used', .cused') = (
+                        .plan.push(e), si(.used, e.caller_idx, nxt), si(.cused, e.callee_idx, cnxt),
+                    );
                 }
             }
         }
     }.plan
 }
 
-local pgo_sc(g: IrFunc, n: int, en: [Utf8String], lf: bool, sc: InlineScore) -> InlineScore {
+local pgo_sc_meta(cm: CalleeMeta, sc: InlineScore) -> InlineScore {
+    lf = bitAnd(cm.flags, 128) != 0;
     hl = if lf && sc.loop_depth >= 1 && sc.callee_live_ops <= 48 then 256 else 0;
-    bx = if lf && en.len > 0 && bitAnd(clo_callee_unlock_flags(g, n, en), 1) != 0 then 128 else 0;
+    bx = if bitAnd(cm.flags, 64) != 0 then 128 else 0;
     sc with { priority = sc.priority + hl + bx }
 }
 
-local has_cand_call(fn: IrFunc, u: int, irs: [IrFunc]) -> bool = !fn.cryptosafe
+local has_cand_call(fn: IrFunc, u: int, cmetas: [CalleeMeta]) -> bool = !fn.cryptosafe
     && loop i {
         initial .h = false;
         while i < fn.ops.len && !.h;
         (op, v) = (gi(fn.ops, i, -1), gi(fn.a0, i, -1));
-        .h' = is_dir_call(op)
-            && v >= 0
-            && v < irs.len
-            && v != u
-            && !irs[v].cryptosafe
-            && irs[v].num_blocks <= LIM[#bk]
-            && irs[v].ops.len <= 640;
+        .h' = is_dir_call(op) && v >= 0 && v < cmetas.len && v != u
+            && bitAnd(cmetas[v].flags, 256) != 0;
     }.h;
+
+local callee_meta_chunk(
+    irs: [IrFunc], offs: [int], ext_names: [Utf8String], lo: int, hi: int,
+) -> MetaChunk = MetaChunk(
+    metas: loop {
+        initial v = lo;
+        initial .out: [CalleeMeta] = [];
+        while v >= 0 && v < hi && v < irs.len;
+        lf = gi(offs, v + 1, 0) == gi(offs, v, 0);
+        .out' = .out.push(compute_callee_meta(irs[v], v, irs.len, ext_names, lf, 640));
+        v' = v + 1;
+    }.out,
+);
+
+local collect_cands_chunk(
+    names: [Utf8String], irs: [IrFunc], ext_names: [Utf8String], prof: WorkspacePgoProfile,
+    cfg: InlineBudgetConfig, cmetas: [CalleeMeta], graph: ([int], [int], [int], [int], [int]),
+    lo: int, hi: int,
+) -> CandChunk {
+    (offs, adj, alive, lvls, fans) = graph;
+    n = irs.len;
+    out = loop {
+        initial u = lo;
+        initial .out: [InlinePlanEntry] = [];
+        while u >= 0 && u < hi && u < irs.len && u < names.len;
+        fn = irs[u];
+        if has_cand_call(fn, u, cmetas) {
+            match precompute_caller_ctx(fn, prof, names[u]) {
+                #invalidIr -> {},
+                cctx -> {
+                    .out' = loop i {
+                        initial .acc = .out;
+                        while i < fn.ops.len;
+                        (op, v) = (gi(fn.ops, i, -1), gi(fn.a0, i, -1));
+                        if is_dir_call(op) && v >= 0 && v < irs.len && v < names.len && v < cmetas.len
+                            && v != u && bitAnd(cmetas[v].flags, 256) != 0
+                            && !pgo_csr_reaches(n, offs, adj, alive, v, u) {
+                            (g, cm) = (irs[v], cmetas[v]);
+                            lf = bitAnd(cm.flags, 128) != 0;
+                            dec = score_idx_pre(
+                                (fn, g), i, (prof, cfg), (names[u], names[v], u, v),
+                                (n, ext_names), cctx, cm,
+                            );
+                            match dec {
+                                #inline(sc0) -> {
+                                    fl = (op == IR[#call_word], lf, sc0.tier == #hot);
+                                    sd = (
+                                        v, n, gi(fans, v, 1), sc0.callee_live_ops,
+                                        sc0.loop_depth, sc0.const_args,
+                                    );
+                                    if !pgo_site_deny((fn, g), sd, ext_names, fl) {
+                                        .acc' = .acc.push(InlinePlanEntry(
+                                            caller_idx: u, callee_idx: v, caller_name: names[u],
+                                            callee_name: names[v], call_idx: i,
+                                            topo_level: gi(lvls, u, 0), score: pgo_sc_meta(cm, sc0),
+                                        ));
+                                    }
+                                },
+                                _ -> {},
+                            };
+                        }
+                    }.acc;
+                },
+            };
+        }
+        u' = u + 1;
+    }.out;
+    CandChunk(ents: out)
+}
+
+local pgo_chunk_lo(c: int, n: int, nc: int) -> int = (c * n) div nc else #divByZero -> @sentinel 0;
 
 /// Plans approved workspace callsites bottom-up, blocking cyclic, multi-COW, and code-bloat callees.
 plan_workspace_inlines_with_exts(
-    names: [Utf8String],
-    irs: [IrFunc],
-    ext_names: [Utf8String],
-    prof: WorkspacePgoProfile,
-    cfg: InlineBudgetConfig,
+    names: [Utf8String], irs: [IrFunc], ext_names: [Utf8String],
+    prof: WorkspacePgoProfile, cfg: InlineBudgetConfig,
 ) -> [InlinePlanEntry] {
     n = irs.len;
     if n == 0 || names.len != n || cfg.max_caller_growth_ops < 0 { [] } else {
-        (offs, adj, alive, lvls, fans) = pgo_ws_acyclic_levels(irs);
-        cands = loop u {
-            initial .out: [InlinePlanEntry] = [];
-            while u < n && u < names.len && u < irs.len;
-            fn = irs[u];
-            if has_cand_call(fn, u, irs) {
-                match precompute_caller_ctx(fn, prof, names[u]) {
-                    #invalidIr -> {},
-                    cctx -> {
-                        .out' = loop i {
-                            initial .acc = .out;
-                            while i < fn.ops.len;
-                            (op, v) = (gi(fn.ops, i, -1), gi(fn.a0, i, -1));
-                            if is_dir_call(op)
-                                && v >= 0
-                                && v < irs.len
-                                && v < names.len
-                                && v != u
-                                && !irs[v].cryptosafe
-                                && irs[v].num_blocks <= LIM[#bk]
-                                && irs[v].ops.len <= 640
-                                && !pgo_csr_reaches(n, offs, adj, alive, v, u) {
-                                (g, lf) = (irs[v], gi(offs, v + 1, 0) == gi(offs, v, 0));
-                                dec = score_idx_pre(
-                                    (fn, g),
-                                    i,
-                                    (prof, cfg),
-                                    (names[u], names[v], u, v),
-                                    (n, ext_names),
-                                    cctx,
-                                );
-                                match dec {
-                                    #inline(sc0) -> {
-                                        fl = (op == IR[#call_word], lf, sc0.tier == #hot);
-                                        sd = (
-                                            v,
-                                            n,
-                                            gi(fans, v, 1),
-                                            sc0.callee_live_ops,
-                                            sc0.loop_depth,
-                                            sc0.const_args,
-                                        );
-                                        if !pgo_site_deny((fn, g), sd, ext_names, fl) {
-                                            ent = InlinePlanEntry(
-                                                caller_idx: u,
-                                                callee_idx: v,
-                                                caller_name: names[u],
-                                                callee_name: names[v],
-                                                call_idx: i,
-                                                topo_level: gi(lvls, u, 0),
-                                                score: pgo_sc(g, n, ext_names, lf, sc0),
-                                            );
-                                            .acc' = .acc.push(ent);
-                                        }
-                                    },
-                                    _ -> {},
-                                };
-                            }
-                        }.acc;
-                    },
-                };
-            }
-        }.out;
+        graph = pgo_ws_acyclic_levels(irs);
+        (offs, _, _, _, _) = graph;
+        jobs = ws_par_resolve_jobs();
+        par_ok = jobs > 1 && n >= PGO_PAR_MIN;
+        (w, nc) = if par_ok then (min(jobs, n), min(min(jobs, n) * 4, n)) else (1, 1);
+        cidxs = if par_ok then for c in 0..<nc { c } else [];
+        cmetas = if !par_ok { callee_meta_chunk(irs, offs, ext_names, 0, n).metas } else {
+            m_chunks = cidxs.parMap((c: int) -> callee_meta_chunk(
+                irs, offs, ext_names, pgo_chunk_lo(c, n, nc), pgo_chunk_lo(c + 1, n, nc),
+            ), w);
+            loop c {
+                initial .out: [CalleeMeta] = [];
+                while c < m_chunks.len;
+                ms = m_chunks[c].metas;
+                .out' = loop k { initial .a = .out; while k < ms.len; .a' = .a.push(ms[k]); }.a;
+            }.out
+        };
+        cands = if !par_ok { collect_cands_chunk(names, irs, ext_names, prof, cfg, cmetas, graph, 0, n).ents }
+        else {
+            c_chunks = cidxs.parMap((c: int) -> collect_cands_chunk(
+                names, irs, ext_names, prof, cfg, cmetas, graph,
+                pgo_chunk_lo(c, n, nc), pgo_chunk_lo(c + 1, n, nc),
+            ), w);
+            loop c {
+                initial .out: [InlinePlanEntry] = [];
+                while c < c_chunks.len;
+                es = c_chunks[c].ents;
+                .out' = loop k { initial .a = .out; while k < es.len; .a' = .a.push(es[k]); }.a;
+            }.out
+        };
         select_plan(irs, cands, cfg.max_caller_growth_ops)
     }
 }
 
 /// Plans workspace callsites bottom-up without external symbol metadata.
 plan_workspace_inlines(
-    ns: [Utf8String],
-    irs: [IrFunc],
-    p: WorkspacePgoProfile,
-    c: InlineBudgetConfig,
+    ns: [Utf8String], irs: [IrFunc], p: WorkspacePgoProfile, c: InlineBudgetConfig,
 ) -> [InlinePlanEntry] = plan_workspace_inlines_with_exts(ns, irs, [], p, c);

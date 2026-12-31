@@ -1,12 +1,15 @@
 //! Fail-closed static-check gate and checked signature/closure/IR assembly helpers (`PortCaps = []`) shared
-//! by `check_workspace` and `compile_workspace_target` in `stage1_driver.compiler`.
+//! by `check_workspace`, `compile_workspace_target`, and `host_x64_emit`.
 
 PortCaps = [];
 
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
 import ir.{IrFunc};
+import ir_validate.{ir_validate};
 import span.types.{span_int_to_dec};
-import syntax.ast.{arena_expr};
-import stage1_driver.compiler_lower_par.{try_lower_workspace_user_fns_par};
+import syntax.ast.{arena_decl, arena_expr};
+import syntax.ast.decl_annot.{Annot};
+import stage1_driver.compiler_lower_par.{try_lower_workspace_user_fns_par_fuel};
 import stage1_driver.fuel_plan.{
     FuelPlan,
     emit_fuel_fnref_thunk_ir,
@@ -17,11 +20,66 @@ import stage1_driver.lower_expr.{lower_fn_to_ir_with_closures_ws};
 import stage1_driver.lower_frames.{ExtPool, PendingClosure, UnitView};
 import stage1_driver.mod_graph.{ParsedUnit, WorkspaceEnv};
 import stage1_driver.rodata.{RodataPool};
-import stage1_driver.ws_static_check as wsc;
+import stage1_driver.s1_incr_cache_io.{ws_par_resolve_jobs};
 import stage1_driver.static_must_consume_meta.{McRegistry, it_has_mc_tokens, mc_registry_empty};
 import stage1_driver.static_must_consume_reg.{collect_arena_mc_registry};
 import stage1_driver.static_units_ws.{units_have_unit_facets};
-import stage1_driver.types.{CompileErr, FnSig, err_backend, err_lower};
+import stage1_driver.types.{CheckSummary, CompileErr, FnSig, err_backend, err_crypto, err_lower};
+import stage1_driver.ws_static_check as wsc;
+
+local PAR_VAL_MIN_FNS = 32;
+
+/// Checked user-function lowering output carrying precomputed workspace [uviews] for closure draining.
+struct LowerUserFnsOut {
+    ws: WorkspaceEnv,
+    uviews: [UnitView],
+    ir_m: Map(int, IrFunc),
+    queue: [PendingClosure],
+    exts: ExtPool,
+    rd: RodataPool,
+}
+
+local struct ValShard { blks: int, insts: int, cs: int, err: CompileErr | #none }
+
+local is_mc_nm(it: StringInterner, s: SymId) -> bool {
+    nm = interner_resolve_or_empty(it, s);
+    nm == "mustConsume" || nm == "onAbort"
+}
+
+local annots_have_mc(it: StringInterner, ans: [Annot]) -> bool = loop k {
+    initial .h = false;
+    while k < ans.len && !.h;
+    .h' = is_mc_nm(it, ans[k].name);
+}.h;
+
+/// Returns `true` iff [u] uses an inline `mustConsume`/`onAbort` facet or local binding annotation.
+local unit_has_inline_mc(u: ParsedUnit) -> bool = it_has_mc_tokens(u.it)
+    && (loop i {
+        initial .h = false;
+        while i < u.arena.exprs.len && !.h;
+        .h' = match arena_expr(u.arena, i) { #withFacet(wf) -> is_mc_nm(u.it, wf.facet), _ -> false };
+    }.h
+        || {
+            tks = u.arena.type_facets.keys();
+            loop i {
+                initial .h = false;
+                while i < tks.len && !.h;
+                fs = u.arena.type_facets.get(tks[i]) else #notFound -> [];
+                .h' = loop j {
+                    initial .fh = false;
+                    while j < fs.len && !.fh;
+                    .fh' = is_mc_nm(u.it, fs[j].facet);
+                }.fh;
+            }.h
+        }
+        || loop i {
+            initial .h = false;
+            while i < u.arena.decls.len && !.h;
+            .h' = match arena_decl(u.arena, i) {
+                #annotated(an) -> annots_have_mc(u.it, an.annots),
+                _ -> false,
+            };
+        }.h);
 
 /// Builds workspace-wide `McRegistry` once across all [us] with an `O(U)` token fast gate.
 local build_ws_mc_reg_once(us: [ParsedUnit]) -> McRegistry {
@@ -36,7 +94,14 @@ local build_ws_mc_reg_once(us: [ParsedUnit]) -> McRegistry {
             while i < us.len;
             .acc' = collect_arena_mc_registry(us[i].arena, us[i].it, .acc);
         }.acc;
-        r0 with { has_any = true }
+        has_reg = r0.type_specs.len > 0 || r0.fn_ret_specs.len > 0 || r0.fn_param_specs.len > 0;
+        has_any = has_reg
+            || loop i {
+                initial .h = false;
+                while i < us.len && !.h;
+                .h' = unit_has_inline_mc(us[i]);
+            }.h;
+        r0 with { has_any = has_any }
     }
 }
 
@@ -52,6 +117,17 @@ build_ws_unit_views(ws: WorkspaceEnv) -> [UnitView] {
         base.set(0, base[0] with { ws_unit_facets = has_uf, ws_mc_reg = ws_mc })
     }
 }
+
+/// Appends [add] onto [q] via Perceus FIP unique-owner push loop (avoiding quadratic `q ++ add`).
+push_pending_closures(q: [PendingClosure], add: [PendingClosure]) -> [PendingClosure] = if add.len == 0 {
+    q
+} else {
+    loop k {
+        initial .o = q;
+        while k < add.len;
+        .o' = .o.push(add[k]);
+    }.o
+};
 
 /// Runs duplicate-binding, facet, range, taint, unit, capability, unhandled `div`/`mod`, array-length,
 /// const-cycle (`S539`), typed-hole/theory, `@cli(...)`, CALM, cost/error-bounds/`@fip`, `@nonblocking`,
@@ -113,7 +189,7 @@ local lower_one_fuel_entry(
             rd0,
         ) {
             #err(e) -> #err(e with { msg = "[" ++ unit.name ++ "::" ++ sig.name ++ "] " ++ e.msg }),
-            out -> (out.irf, q0 ++ out.closures, out.exts, out.rd),
+            out -> (out.irf, push_pending_closures(q0, out.closures), out.exts, out.rd),
         }
     };
     match pub_res {
@@ -132,7 +208,12 @@ local lower_one_fuel_entry(
                 rd1,
             ) {
                 #err(e) -> #err(e with { msg = "[" ++ unit.name ++ "::" ++ sig.name ++ "] " ++ e.msg }),
-                out -> (ir0.set(i, p_irf).set(w_sym, out.irf), q1 ++ out.closures, out.exts, out.rd),
+                out -> (
+                    ir0.set(i, p_irf).set(w_sym, out.irf),
+                    push_pending_closures(q1, out.closures),
+                    out.exts,
+                    out.rd,
+                ),
             },
         },
     }
@@ -198,28 +279,36 @@ local lower_one_plain_entry(
     rd0,
 ) {
     #err(e) -> #err(e with { msg = "[" ++ unit.name ++ "::" ++ sig.name ++ "] " ++ e.msg }),
-    out -> (ir0.set(sig.sym_idx, out.irf), q0 ++ out.closures, out.exts, out.rd),
+    out -> (ir0.set(sig.sym_idx, out.irf), push_pending_closures(q0, out.closures), out.exts, out.rd),
 };
 
-/// Plans `@fuel(n)` wrappers/workers/fnrefs and lowers all [orig_fn_cnt] user functions in [ws0].
-lower_workspace_user_fns(ws0: WorkspaceEnv, orig_fn_cnt: int, exts0: ExtPool, rd0: RodataPool) -> (
-    WorkspaceEnv,
-    Map(int, IrFunc),
-    [PendingClosure],
-    ExtPool,
-    RodataPool,
-)
-    | CompileErr = match plan_workspace_fuel(ws0, orig_fn_cnt) {
+/// Plans `@fuel(n)` wrappers/workers/fnrefs, builds [uviews] once, lowers all [orig_fn_cnt] user functions
+/// (in parallel across `ZED_JOBS` threads even when `@fuel` is present), and returns [LowerUserFnsOut].
+lower_workspace_user_fns_uv(
+    ws0: WorkspaceEnv,
+    orig_fn_cnt: int,
+    exts0: ExtPool,
+    rd0: RodataPool,
+) -> LowerUserFnsOut | CompileErr = match plan_workspace_fuel(ws0, orig_fn_cnt) {
     #err(e) -> #err(e),
     fplan -> {
         ws = fplan.ws;
         uviews = build_ws_unit_views(ws);
-        par_res = if !fplan.has_fuel {
-            try_lower_workspace_user_fns_par(ws, uviews, orig_fn_cnt, exts0, rd0)
-        } else { #useSeq };
-        match par_res {
+        match try_lower_workspace_user_fns_par_fuel(ws, fplan, uviews, orig_fn_cnt, exts0, rd0) {
             #err(e) -> #err(e),
-            (ir_p, q_p, ex_p, rd_p) -> (ws, ir_p, q_p, ex_p, rd_p),
+            (ir_p, q_p, ex_p, rd_p) -> if fplan.has_fuel {
+                match emit_all_fuel_fnref_thunks(ws, fplan, ir_p, ex_p, rd_p) {
+                    #err(e) -> #err(e),
+                    (ir2, ex2, rd2) -> LowerUserFnsOut(
+                        ws:,
+                        uviews:,
+                        ir_m: ir2,
+                        queue: q_p,
+                        exts: ex2,
+                        rd: rd2,
+                    ),
+                }
+            } else { LowerUserFnsOut(ws:, uviews:, ir_m: ir_p, queue: q_p, exts: ex_p, rd: rd_p) },
             #useSeq -> {
                 st = loop i {
                     initial .ir_by_sym: Map(int, IrFunc) = Map();
@@ -269,12 +358,32 @@ lower_workspace_user_fns(ws0: WorkspaceEnv, orig_fn_cnt: int, exts0: ExtPool, rd
                     #err(e) -> #err(e),
                     #none -> match emit_all_fuel_fnref_thunks(ws, fplan, st.ir_by_sym, st.exts, st.rd) {
                         #err(e) -> #err(e),
-                        (ir2, ex2, rd2) -> (ws, ir2, st.queue, ex2, rd2),
+                        (ir2, ex2, rd2) -> LowerUserFnsOut(
+                            ws:,
+                            uviews:,
+                            ir_m: ir2,
+                            queue: st.queue,
+                            exts: ex2,
+                            rd: rd2,
+                        ),
                     },
                 }
             },
         }
     },
+};
+
+/// Plans `@fuel(n)` wrappers/workers/fnrefs and lowers all [orig_fn_cnt] user functions in [ws0].
+lower_workspace_user_fns(ws0: WorkspaceEnv, orig_fn_cnt: int, exts0: ExtPool, rd0: RodataPool) -> (
+    WorkspaceEnv,
+    Map(int, IrFunc),
+    [PendingClosure],
+    ExtPool,
+    RodataPool,
+)
+    | CompileErr = match lower_workspace_user_fns_uv(ws0, orig_fn_cnt, exts0, rd0) {
+    #err(e) -> #err(e),
+    r -> (r.ws, r.ir_m, r.queue, r.exts, r.rd),
 };
 
 /// Assembles lowered `IrFunc`s in canonical `0..<fns.len` symbol order, failing closed with a descriptive
@@ -296,4 +405,94 @@ assemble_ordered_irs(fns: [FnSig], orig_fn_cnt: int, ir_f: Map(int, IrFunc)) -> 
         };
     };
     match ord.err { #err(e) -> #err(e), #none -> ord.out }
+}
+
+local validate_ir_range(all_fns: [FnSig], irs: [IrFunc], lo: int, hi: int) -> ValShard {
+    st = loop {
+        initial .i = max(0, lo);
+        initial .blks = 0;
+        initial .insts = 0;
+        initial .cs = 0;
+        initial .err: CompileErr | #none = #none;
+        while .i < hi && .i < irs.len && .err is #none;
+        idx = .i;
+        step = match lookup_fn_sig_checked(all_fns, idx, "IR validation") {
+            #err(e) -> (.blks, .insts, .cs, #err(e)),
+            sig -> match irs[idx] {
+                #outOfBounds -> (.blks, .insts, .cs, .err),
+                irf -> match ir_validate(irf) {
+                    #invalidIr -> (
+                        .blks,
+                        .insts,
+                        .cs,
+                        err_backend("invalid Low-ZIR in `" ++ sig.name ++ "`"),
+                    ),
+                    #cryptoViolation -> (
+                        .blks,
+                        .insts,
+                        .cs,
+                        err_crypto("@cryptosafe violation in `" ++ sig.name ++ "`"),
+                    ),
+                    _ -> (
+                        .blks + irf.num_blocks,
+                        .insts + irf.ops.len,
+                        .cs + (if sig.is_cryptosafe then 1 else 0),
+                        .err,
+                    ),
+                },
+            },
+        };
+        (.blks', .insts', .cs', .err', .i') = (step[0], step[1], step[2], step[3], idx + 1);
+    };
+    ValShard(blks: st.blks, insts: st.insts, cs: st.cs, err: st.err)
+}
+
+/// Validates Low-ZIR (`ir_validate`) across all lowered functions in [ws] (in parallel via work-stealing
+/// `parMap` when `irs.len >= 32` and `jobs > 1`), returning the first error in `0..<irs.len` order.
+validate_checked_ir_par(ws: WorkspaceEnv, all_fns: [FnSig], irs: [IrFunc]) -> CheckSummary | CompileErr {
+    jobs = ws_par_resolve_jobs();
+    st = if jobs <= 1 || irs.len < PAR_VAL_MIN_FNS { validate_ir_range(all_fns, irs, 0, irs.len) } else {
+        w = min(jobs, irs.len);
+        n_shards = min(w * 4, irs.len);
+        chunk = (irs.len + n_shards - 1) div n_shards else #divByZero -> @sentinel 1;
+        s_idxs = for s in 0..<n_shards { s };
+        shards = s_idxs.parMap(
+            (s: int) -> validate_ir_range(
+                all_fns,
+                irs,
+                min(s * chunk, irs.len),
+                min((s + 1) * chunk, irs.len),
+            ),
+            w,
+        );
+        m = loop s {
+            initial .blks = 0;
+            initial .insts = 0;
+            initial .cs = 0;
+            initial .err: CompileErr | #none = #none;
+            while s < shards.len && .err is #none;
+            sh = shards[s];
+            match sh.err {
+                #err(e) -> {
+                    .err' = #err(e);
+                },
+                #none -> {
+                    (.blks', .insts', .cs') = (.blks + sh.blks, .insts + sh.insts, .cs + sh.cs);
+                },
+            };
+        };
+        ValShard(blks: m.blks, insts: m.insts, cs: m.cs, err: m.err)
+    };
+    match st.err {
+        #none -> CheckSummary(
+            fn_count: ws.fns.len,
+            struct_count: ws.structs.len,
+            const_count: ws.total_consts,
+            total_blocks: st.blks,
+            total_insts: st.insts,
+            cryptosafe_count: st.cs,
+            has_main: ws.entry_has_main,
+        ),
+        e -> e,
+    }
 }
