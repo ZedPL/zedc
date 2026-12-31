@@ -2,22 +2,32 @@
 //! (`zed/prelude/rt_exports_s1_abi/s1_abi_heap_probe.zed`).
 //!
 //! Uses a lazily allocated 128 KiB (`16384 * 8` bytes) raw-`SYS_mmap` direct-mapped page table at `st + 2792`
-//! plus a cached PID at `st + 2744`. Fast path is 0 syscalls and 0 locks (~4 ns). Slow path acquires
-//! `cc_lock` (`st + 2736`) to serialize `st + 3984` `iovec` scratch access across OS threads.
+//! plus a cached PID at `st + 2744` and atomic unmap epoch at `st + 3560`. Fast path is 0 syscalls and 0
+//! locks (~4 ns). Slow path acquires `cc_lock` (`st + 2736`) to serialize `st + 3568` `iovec` scratch access
+//! across OS threads and skips caching mutable pages while `par_active || mt_threads > 0`.
 
 PortCaps = [#foreign];
 
 @foreign("c", "__rt_load_u64")
 local hp_ld64: (addr: int) -> int;
 
+@foreign("c", "__rt_atomic_load_u64")
+local hp_ld64_acq: (addr: int) -> int;
+
 @foreign("c", "__rt_store_u64")
 local hp_st64: (addr: int, val: int) -> int;
+
+@foreign("c", "__rt_atomic_add_u64")
+local hp_xadd64: (addr: int, delta: int) -> int;
 
 @foreign("c", "__rt_atomic_cas_u64")
 local hp_cas64: (addr: int, expected: int, desired: int) -> int;
 
 @foreign("c", "__rt_pause")
 local hp_pause: () -> int;
+
+@foreign("c", "__rt_sched_yield")
+local hp_sched_yield: () -> int;
 
 @foreign("c", "__rt_state_base")
 local hp_state: () -> int;
@@ -43,11 +53,21 @@ local HP_USER_MAX = 140737488355328;
 
 local HP_CC_LOCK_OFF = 2736;
 
-local HP_TBL_OFF = 2792;
-
 local HP_PID_OFF = 2744;
 
-local HP_SCRATCH_OFF = 3984;
+local HP_PAR_ACTIVE_OFF = 2752;
+
+local HP_TBL_OFF = 2792;
+
+local HP_LOCK_TBL_OFF = 2896;
+
+local HP_RETIRE_PG_OFF = 504;
+
+local HP_MT_THREADS_OFF = 3552;
+
+local HP_UNMAP_EPOCH = 3560;
+
+local HP_SCRATCH_OFF = 3568;
 
 local HP_TBL_BYTES = 131072;
 
@@ -57,30 +77,92 @@ local HP_TBL_MASK = 16383;
 
 local hp_slot(pg: int) -> int = bitAnd(bitXor(shr(pg, 12), shr(pg, 26)), HP_TBL_MASK);
 
-local hp_cc_lock(st: int) -> int {
-    lk = st + HP_CC_LOCK_OFF;
-    loop {
-        initial .spins = 0;
-        initial .got = 0;
-        while .got == 0;
-        if hp_ld64(lk) == 0 && hp_cas64(lk, 0, 1) == 0 {
-            .got' = 1;
-        } else {
-            _p = if bitAnd(.spins, 255) == 255 { hp_sys6(24, 0, 0, 0, 0, 0, 0) } else { hp_pause() };
-            .spins' = .spins + 1;
+local hp_par_active(st: int) -> bool = hp_ld64_acq(st + HP_PAR_ACTIVE_OFF) != 0
+    || hp_ld64_acq(st + HP_MT_THREADS_OFF) != 0;
+
+/// Acquires spinlock [lk] using acquire-load test-and-CAS with `__rt_pause` / `__rt_sched_yield` backoff.
+hp_spin_lock(lk: int) -> int = loop {
+    initial .spins = 0;
+    initial .got = 0;
+    while .got == 0;
+    if hp_ld64_acq(lk) == 0 && hp_cas64(lk, 0, 1) == 0 {
+        .got' = 1;
+    } else {
+        _p = if bitAnd(.spins, 255) == 255 { hp_sched_yield() } else { hp_pause() };
+        .spins' = .spins + 1;
+    }
+}.got;
+
+/// Releases spinlock [lk] using atomic release CAS (`1 -> 0`), returning `0`.
+hp_spin_unlock(lk: int) -> int = hp_cas64(lk, 1, 0) * 0;
+
+local hp_lock_addr(st: int, idx: int) -> int {
+    cur = hp_ld64_acq(st + HP_LOCK_TBL_OFF);
+    tbl = if cur > 0 { cur } else {
+        nt = hp_sys6(9, 0, 4096, 3, 34, -1, 0);
+        if nt <= 0 { 0 } else if hp_cas64(st + HP_LOCK_TBL_OFF, 0, nt) == 0 { nt } else {
+            _u = hp_sys6(11, nt, 4096, 0, 0, 0, 0);
+            hp_ld64_acq(st + HP_LOCK_TBL_OFF)
         }
-    }.got
+    };
+    if tbl > 0 { tbl + shl(bitAnd(idx, 15), 6) } else { st + 2688 }
 }
 
-local hp_cc_unlock(st: int) -> int = hp_st64(st + HP_CC_LOCK_OFF, 0);
+/// Acquires cache-line-separated bucket lock [idx] (`0..6` small, `7..13` pages, `14` bump, `15` retire).
+hp_bucket_lock(st: int, idx: int) -> int = hp_spin_lock(hp_lock_addr(st, idx));
+
+/// Releases cache-line-separated bucket lock [idx] with release CAS.
+hp_bucket_unlock(st: int, idx: int) -> int = hp_spin_unlock(hp_lock_addr(st, idx));
+
+/// Zeroes [nw] 8-byte words at [ptr] using a 4x-unrolled loop.
+hp_zero_words(ptr: int, nw: int) -> int {
+    r = loop {
+        initial .i = 0;
+        while .i + 4 <= nw;
+        p = ptr + shl(.i, 3);
+        _z = hp_st64(p, 0) + hp_st64(p + 8, 0) + hp_st64(p + 16, 0) + hp_st64(p + 24, 0);
+        .i' = .i + 4;
+    }.i;
+    loop {
+        initial .i = r;
+        while .i < nw;
+        _z = hp_st64(ptr + shl(.i, 3), 0);
+        .i' = .i + 1;
+    }.i
+}
+
+/// Records an old resized table `(ptr, nb, is_pool)` in chained 4 KiB retire pages at `st + 504` (locked).
+hp_retire_push(st: int, ptr: int, nb: int, is_pool: int) -> int = if ptr == 0 || nb <= 0 { 0 } else {
+    _lk = hp_bucket_lock(st, 15);
+    pg0 = hp_ld64(st + HP_RETIRE_PG_OFF);
+    pg = if pg0 > 0 && hp_ld64(pg0) < 169 { pg0 } else {
+        np = hp_sys6(9, 0, 4096, 3, 34, -1, 0);
+        if np > 0 {
+            _s = hp_st64(np, 0) + hp_st64(np + 8, pg0) + hp_st64(st + HP_RETIRE_PG_OFF, np);
+            np
+        } else { 0 }
+    };
+    res = if pg <= 0 { 0 } else {
+        cnt = hp_ld64(pg);
+        e = pg + 16 + cnt * 24;
+        _w = hp_st64(e, ptr) + hp_st64(e + 8, nb) + hp_st64(e + 16, is_pool);
+        hp_st64(pg, cnt + 1) + 1
+    };
+    _ul = hp_bucket_unlock(st, 15);
+    res
+};
+
+local hp_cc_lock(st: int) -> int = hp_spin_lock(st + HP_CC_LOCK_OFF);
+
+local hp_cc_unlock(st: int) -> int = hp_spin_unlock(st + HP_CC_LOCK_OFF);
 
 local hp_ensure_tbl(st: int) -> int {
-    t0 = hp_ld64(st + HP_TBL_OFF);
+    t0 = hp_ld64_acq(st + HP_TBL_OFF);
     if t0 != 0 { t0 } else {
         nb = hp_sys6(9, 0, HP_TBL_BYTES, 3, 34, -1, 0);
         if nb <= 0 { 0 } else if hp_cas64(st + HP_TBL_OFF, 0, nb) == 0 { nb } else {
             _u = hp_sys6(11, nb, HP_TBL_BYTES, 0, 0, 0, 0);
-            hp_ld64(st + HP_TBL_OFF)
+            hp_ld64_acq(st + HP_TBL_OFF)
         }
     }
 }
@@ -125,10 +207,11 @@ heap_probe_reg_pages(st: int, base: int, len: int) -> int = if base <= 0 || len 
     }
 };
 
-/// Unregisters all 4 KiB pages in `[base, base + len)` from `st + 2792` BEFORE `SYS_munmap`.
+/// Unregisters all 4 KiB pages in `[base, base + len)` from `st + 2792` BEFORE `SYS_munmap`, bumping epoch.
 heap_probe_unreg_pages(st: int, base: int, len: int) -> int = if base <= 0 || len <= 0 { 0 } else {
-    tbl = hp_ld64(st + HP_TBL_OFF);
-    if tbl == 0 { 0 } else {
+    _e0 = hp_xadd64(st + HP_UNMAP_EPOCH, 1);
+    tbl = hp_ld64_acq(st + HP_TBL_OFF);
+    cnt = if tbl == 0 { 0 } else {
         np = shr(len + 4095, 12);
         bpg = bitAnd(base, -4096);
         if np <= HP_TBL_SLOTS {
@@ -137,7 +220,7 @@ heap_probe_unreg_pages(st: int, base: int, len: int) -> int = if base <= 0 || le
                 while i < np;
                 pg = bpg + shl(i, 12);
                 sa = tbl + shl(hp_slot(pg), 3);
-                v = hp_ld64(sa);
+                v = hp_ld64_acq(sa);
                 _z = if bitAnd(v, -2) == pg { hp_cas64(sa, v, 0) } else { 0 };
                 .c' = .c + 1;
             }.c
@@ -147,48 +230,49 @@ heap_probe_unreg_pages(st: int, base: int, len: int) -> int = if base <= 0 || le
                 initial .c = 0;
                 while i < HP_TBL_SLOTS;
                 sa = tbl + shl(i, 3);
-                v = hp_ld64(sa);
+                v = hp_ld64_acq(sa);
                 vp = bitAnd(v, -2);
                 _z = if vp >= bpg && vp < epg { hp_cas64(sa, v, 0) } else { 0 };
                 .c' = .c + 1;
             }.c
         }
-    }
+    };
+    _e1 = hp_xadd64(st + HP_UNMAP_EPOCH, 1);
+    cnt
 };
 
 /// Unmaps the 128 KiB page probe table at `st + 2792` during `s1_verify_live_zero` (`0` leaks).
 heap_probe_free_table(st: int) -> int {
-    tbl = hp_ld64(st + HP_TBL_OFF);
+    tbl = hp_ld64_acq(st + HP_TBL_OFF);
     if tbl == 0 { 0 } else {
-        _z = hp_st64(st + HP_TBL_OFF, 0);
+        _z = hp_cas64(st + HP_TBL_OFF, tbl, 0);
         _u = hp_sys6(11, tbl, HP_TBL_BYTES, 0, 0, 0, 0);
         1
     }
 }
 
-/// Returns `1` iff [p] is a valid Perceus heap object or static immortal string/array (`0` syscalls fast
-/// path).
-heap_probe_is_heap_ptr(p: int) -> int = if !hp_is_ptr_shape(p) { 0 } else if p == hp_empty_str()
+local hp_is_heap_raw(st: int, p: int, need_lk: bool) -> int = if !hp_is_ptr_shape(p) { 0 } else if p
+    == hp_empty_str()
     || p == hp_empty_arr() { 1 } else {
-    st = hp_state();
-    tbl = hp_ld64(st + HP_TBL_OFF);
+    tbl = hp_ld64_acq(st + HP_TBL_OFF);
     (pg0, pg1) = (bitAnd(p - 24, -4096), bitAnd(p - 1, -4096));
-    e0 = if tbl != 0 { hp_ld64(tbl + shl(hp_slot(pg0), 3)) } else { 0 };
-    e1 = if tbl != 0 && pg1 != pg0 { hp_ld64(tbl + shl(hp_slot(pg1), 3)) } else { e0 };
+    e0 = if tbl != 0 { hp_ld64_acq(tbl + shl(hp_slot(pg0), 3)) } else { 0 };
+    e1 = if tbl != 0 && pg1 != pg0 { hp_ld64_acq(tbl + shl(hp_slot(pg1), 3)) } else { e0 };
     if tbl != 0 && bitAnd(e0, -2) == pg0 && bitAnd(e1, -2) == pg1 {
         mg = hp_ld64(p - 24);
         if mg == HP_HDR_MAGIC {
-            rc = hp_ld64(p - 16);
+            rc = hp_ld64_acq(p - 16);
             if rc == -1 || rc > 0 { 1 } else { 0 }
         } else if bitAnd(e0, 1) != 0 {
-            rc = hp_ld64(p - 16);
+            rc = hp_ld64_acq(p - 16);
             if rc == -1 {
                 mt = hp_ld64(p - 8);
                 if mt == 0 || mt == 32768 || mt == 16385 { 1 } else { 0 }
             } else { 0 }
         } else { 0 }
     } else {
-        _lk = hp_cc_lock(st);
+        _lk = if need_lk { hp_cc_lock(st) } else { 0 };
+        ep0 = hp_ld64_acq(st + HP_UNMAP_EPOCH);
         (pid, buf) = (hp_pid_locked(st), st + HP_SCRATCH_OFF);
         _0 = hp_st64(buf, buf + 32) + hp_st64(buf + 8, 24);
         _1 = hp_st64(buf + 16, p - 24) + hp_st64(buf + 24, 24);
@@ -198,28 +282,35 @@ heap_probe_is_heap_ptr(p: int) -> int = if !hp_is_ptr_shape(p) { 0 } else if p =
             || n == -1 {
             ml = if pg1 > pg0 { 8192 } else { 4096 };
             if hp_sys6(27, pg0, ml, buf + 32, 0, 0, 0) == 0 {
-                hp_hdr_ok(hp_ld64(p - 24), hp_ld64(p - 16), hp_ld64(p - 8))
+                hp_hdr_ok(hp_ld64(p - 24), hp_ld64_acq(p - 16), hp_ld64(p - 8))
             } else { false }
         } else { false };
-        _c = if ok { hp_cache_page(st, pg0) + if pg1 != pg0 { hp_cache_page(st, pg1) } else { 0 } } else {
+        can_c = ok && !hp_par_active(st) && hp_ld64_acq(st + HP_UNMAP_EPOCH) == ep0;
+        _c = if can_c { hp_cache_page(st, pg0) + if pg1 != pg0 { hp_cache_page(st, pg1) } else { 0 } } else {
             0
         };
-        _ul = hp_cc_unlock(st);
+        _ul = if need_lk { hp_cc_unlock(st) } else { 0 };
         if ok { 1 } else { 0 }
     }
 };
 
-/// Returns `1` iff the 8-byte aligned word containing [addr] is safely readable (`0` syscalls fast path).
-heap_probe_is_readable_word(addr: int) -> int = if addr < 65536
+/// Returns `1` iff [p] is a valid Perceus heap object or static immortal string/array (`0` syscalls fast
+/// path).
+heap_probe_is_heap_ptr(p: int) -> int = hp_is_heap_raw(hp_state(), p, true);
+
+/// Variant of `heap_probe_is_heap_ptr` for callers already holding `cc_lock` (`st + 2736`).
+heap_probe_is_heap_ptr_locked(st: int, p: int) -> int = hp_is_heap_raw(st, p, false);
+
+local hp_is_readable_raw(st: int, addr: int, need_lk: bool) -> int = if addr < 65536
     || addr >= HP_USER_MAX
     || hp_bi_tag(addr) != 0
     || hp_bi_z13(addr) != 0 { 0 } else {
     a = bitAnd(addr, -8);
     pg = bitAnd(a, -4096);
-    st = hp_state();
-    tbl = hp_ld64(st + HP_TBL_OFF);
-    if tbl != 0 && bitAnd(hp_ld64(tbl + shl(hp_slot(pg), 3)), -2) == pg { 1 } else {
-        _lk = hp_cc_lock(st);
+    tbl = hp_ld64_acq(st + HP_TBL_OFF);
+    if tbl != 0 && bitAnd(hp_ld64_acq(tbl + shl(hp_slot(pg), 3)), -2) == pg { 1 } else {
+        _lk = if need_lk { hp_cc_lock(st) } else { 0 };
+        ep0 = hp_ld64_acq(st + HP_UNMAP_EPOCH);
         (pid, buf) = (hp_pid_locked(st), st + HP_SCRATCH_OFF);
         _0 = hp_st64(buf, buf + 32) + hp_st64(buf + 8, 8);
         _1 = hp_st64(buf + 16, a) + hp_st64(buf + 24, 8);
@@ -227,8 +318,15 @@ heap_probe_is_readable_word(addr: int) -> int = if addr < 65536
         ok = if n == 8 { true } else if n == -38 || n == -1 {
             hp_sys6(27, pg, 4096, buf + 32, 0, 0, 0) == 0
         } else { false };
-        _c = if ok { hp_cache_page(st, pg) } else { 0 };
-        _ul = hp_cc_unlock(st);
+        can_c = ok && !hp_par_active(st) && hp_ld64_acq(st + HP_UNMAP_EPOCH) == ep0;
+        _c = if can_c { hp_cache_page(st, pg) } else { 0 };
+        _ul = if need_lk { hp_cc_unlock(st) } else { 0 };
         if ok { 1 } else { 0 }
     }
 };
+
+/// Returns `1` iff the 8-byte aligned word containing [addr] is safely readable (`0` syscalls fast path).
+heap_probe_is_readable_word(addr: int) -> int = hp_is_readable_raw(hp_state(), addr, true);
+
+/// Variant of `heap_probe_is_readable_word` for callers already holding `cc_lock` (`st + 2736`).
+heap_probe_is_readable_word_locked(st: int, addr: int) -> int = hp_is_readable_raw(st, addr, false);

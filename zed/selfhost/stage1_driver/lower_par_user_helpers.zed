@@ -1,0 +1,202 @@
+//! Soundness, type-inference, and RC-aware dispatch helpers (`PortCaps = []`) for
+//! `stage1_driver.lower_par_user` (`par for`, `parMap`, `parFold`, and auto-par bounds checks).
+
+PortCaps = [];
+
+import intern.interner.{interner_resolve_or_empty};
+import syntax.ast.{arena_expr};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.ir_build.{irb_const_i64};
+import stage1_driver.ir_build.{IrBuilder};
+import stage1_driver.lam_ret_guards.{lam_env_bind, lam_env_empty};
+import stage1_driver.lower_arr_unboxed.{s1_unboxed_elem_layout};
+import stage1_driver.lower_auto_par.{auto_par_for_static_ret, s1_ty_auto_par_ret_ok, s1_ty_has_fail_atom,
+    s1_ty_refs_unboxed};
+import stage1_driver.lower_box.{box_val_to_word_env, emit_rt_call, unbox_word_to_val, val_type_of};
+import stage1_driver.lower_call_typecheck.{check_call_arg_sound, s1_types_sound_compat};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
+import stage1_driver.lower_is_ranges.{infer_lambda_ret_ty};
+import stage1_driver.lower_loop_ext_infer.{infer_loop_expr_ty};
+import stage1_driver.lower_util.{expect_int_vreg};
+import stage1_driver.rc_lower.{emit_mark_word_ty};
+import stage1_driver.rc_meta.{s1_type_word_is_int, s1_type_word_is_rc};
+import stage1_driver.record_canon.{canon_record_ty};
+import stage1_driver.s1_types.{S1Type, s1_expand_alias, s1_type_is_tagged};
+import stage1_driver.types.{CompileErr, ModuleEnv, err_check};
+
+local type Str = Utf8String;
+
+local canon_ret(ty: S1Type) -> S1Type = match ty { #record(fs, ts) -> canon_record_ty(fs, ts), _ -> ty };
+
+/// Returns `true` iff [ty] expands to a concrete non-`#any`, non-`#tvar`, untagged type.
+par_ty_is_concrete_untagged(me: ModuleEnv, ty: S1Type) -> bool {
+    ex = s1_expand_alias(me.aliases, ty);
+    !(ex is #any) && !(ex is #tvar(_)) && !s1_type_is_tagged(ex)
+}
+
+/// Returns `true` iff range/loop bound [eid] has a concrete, untagged integer type.
+par_bound_expr_ok(ro: LowerRo, env: Map(Str, LowerVal), eid: ExprId) -> bool {
+    ty = s1_expand_alias(ro.mod_env.aliases, infer_loop_expr_ty(ro, env, lam_env_empty(), eid));
+    !(ty is #any) && !(ty is #tvar(_)) && !s1_type_is_tagged(ty) && (ty is #int || ty is #intW(_, _))
+}
+
+/// Returns `true` iff Pattern C `while` condition [eid] has a concrete, untagged boolean type.
+par_cond_expr_ok(ro: LowerRo, env: Map(Str, LowerVal), ivar: Str, ity: S1Type, eid: ExprId) -> bool {
+    le = lam_env_bind(lam_env_empty(), ivar, ity, -1);
+    ty = s1_expand_alias(ro.mod_env.aliases, infer_loop_expr_ty(ro, env, le, eid));
+    !(ty is #any) && !(ty is #tvar(_)) && !s1_type_is_tagged(ty) && ty is #bool
+}
+
+/// Returns `true` iff iterator expression [iter_eid] names a `#secret` array in [b].
+par_iter_is_secret(ro: LowerRo, env: Map(Str, LowerVal), b: IrBuilder, iter_eid: ExprId) -> bool =
+    match arena_expr(ro.arena, iter_eid) {
+        #name(s) -> match env.get(interner_resolve_or_empty(ro.it, s)) {
+            #arr(p, _, _) -> b.secret_arr_vregs.contains(p),
+            _ -> false,
+        },
+        _ -> false,
+    };
+
+/// Infers the concrete element type of a `par for` iterator, failing closed on `#any`/`#tvar`/tagged/unboxed.
+par_iter_elem_ty_checked(ro: LowerRo, env: Map(Str, LowerVal), iter_eid: ExprId) -> S1Type | #none {
+    me = ro.mod_env;
+    ity = s1_expand_alias(me.aliases, infer_loop_expr_ty(ro, env, lam_env_empty(), iter_eid));
+    if ity is #any || ity is #tvar(_) || s1_type_is_tagged(ity) { #none } else {
+        match ity {
+            #array(et) -> {
+                ex = s1_expand_alias(me.aliases, et);
+                if ex is #any || ex is #tvar(_) || !(s1_unboxed_elem_layout(me, ex) is #none)
+                    || s1_ty_refs_unboxed(me, ex) { #none } else { canon_ret(et) }
+            },
+            #tuple(ts) -> if ts.len == 2 && ts[0] is #int && ts[1] is #int then #int else #none,
+            _ -> #none,
+        }
+    }
+}
+
+/// Infers the concrete non-unboxed body return type of a `par for` / auto-par `for`, failing closed.
+infer_par_for_body_ret_checked(
+    ro: LowerRo, env: Map(Str, LowerVal), pnm: Str, ety: S1Type, body: ExprId,
+) -> S1Type | #none {
+    me = ro.mod_env;
+    t1 = canon_ret(infer_loop_expr_ty(ro, env, lam_env_bind(lam_env_empty(), pnm, ety, -1), body));
+    if s1_ty_has_fail_atom(me, t1) { return #none; }
+    if s1_ty_auto_par_ret_ok(me, t1) { return t1; }
+    t2 = canon_ret(infer_lambda_ret_ty(ro, env, [pnm], [ety], body));
+    if s1_ty_has_fail_atom(me, t2) { return #none; }
+    if s1_ty_auto_par_ret_ok(me, t2) { return t2; }
+    match auto_par_for_static_ret(ro.arena, ro.it, me, body) {
+        #none -> #none,
+        t3 -> if s1_ty_auto_par_ret_ok(me, t3) then canon_ret(t3) else #none,
+    }
+}
+
+local par_workers_vreg(fc: int, em: Emit, opt_w: LowerVal | #none, ctx: Str) -> (Emit, int) | CompileErr =
+    match opt_w {
+        #none -> emit_rt_call(fc, em, "s1_par_default_workers", []),
+        wv_lv -> match expect_int_vreg(wv_lv, ctx) { #err(e) -> #err(e), wv -> (em, wv) },
+    };
+
+local ty_is_unboxed_par(me: ModuleEnv, ty: S1Type) -> bool =
+    !(s1_unboxed_elem_layout(me, ty) is #none) || s1_ty_refs_unboxed(me, ty);
+
+/// Unpacks an array or integer range sequence argument into `(emit, arr_ptr, elem_ty)`.
+unpack_par_seq_ty(fc: int, em: Emit, seq: LowerVal, ctx: Str) -> (Emit, int, S1Type) | CompileErr =
+    match seq {
+        #arr(ptr, ety, _) -> (em, ptr, ety),
+        #val(ptr, #array(ety)) -> (em, ptr, ety),
+        #boxed(ptr, #tuple([#int, #int])) -> {
+            (em1, ap) = emit_rt_call(fc, em, "s1_range_to_arr", [ptr]);
+            (em1, ap, #int)
+        },
+        _ -> err_check("`" ++ ctx ++ "` expects an array or integer range as first argument"),
+    };
+
+/// Lowers `parMap` with `@fuel`, `@cryptosafe`, `#secret`, `@unboxed`, and closure soundness checks.
+emit_par_map_call_checked(
+    me: ModuleEnv, fc: int, em: Emit, ptr: int, ety: S1Type, clo: LowerVal, opt_w: LowerVal | #none,
+    has_fuel: bool,
+) -> (Emit, LowerVal) | CompileErr {
+    if has_fuel { return err_check("E_FUEL_CONCURRENCY: `parMap` is not allowed inside `@fuel` functions"); }
+    if em.b.cryptosafe || em.b.secret_arr_vregs.contains(ptr) {
+        return err_check("E_CRYPTOSAFE: `parMap` is not allowed in `@cryptosafe` or on `#secret` arrays");
+    }
+    if ty_is_unboxed_par(me, ety) {
+        return err_check("E_UNBOXED_PAR: `parMap` is not supported on `@unboxed` struct arrays");
+    }
+    cty = s1_expand_alias(me.aliases, val_type_of(clo));
+    match cty {
+        #fn(pts, rty) -> {
+            if pts.len != 1 { return err_check("`parMap` closure expects 1 parameter"); }
+            match check_call_arg_sound(me, "parMap", 0, cty, #fn([ety], #any)) {
+                #err(e) -> { return #err(e); }, #ok -> {},
+            };
+            r_ex = s1_expand_alias(me.aliases, rty);
+            if r_ex is #any || r_ex is #tvar(_) {
+                return err_check("E_TYPE_MISMATCH: lambda return type in `parMap` is unknown");
+            }
+            if ty_is_unboxed_par(me, rty) {
+                return err_check("E_UNBOXED_PAR: `parMap` cannot produce `@unboxed` struct arrays");
+            }
+            (em1, cw) = box_val_to_word_env(me, em, clo) else #err(e) -> { return #err(e); };
+            (em2, wv) = par_workers_vreg(fc, em1, opt_w, "parMap workers") else #err(e) -> {
+                return #err(e);
+            };
+            (b1, orc) = irb_const_i64(em2.b, if s1_type_word_is_rc(me, rty) then 1 else 0);
+            (em3, np) = emit_rt_call(fc, em2 with { b = b1 }, "s1_par_map_rc", [ptr, cw, wv, orc]);
+            (em3, #arr(np, rty, -1))
+        },
+        _ -> err_check("`parMap` expects a function/closure argument"),
+    }
+}
+
+/// Lowers `parFold` via `s1_par_fold_rc` with `@fuel`, `@cryptosafe`, `@unboxed`, and `elem == acc` checks.
+emit_par_fold_call_checked(
+    me: ModuleEnv, fc: int, em: Emit, ptr: int, ety: S1Type, init_v: LowerVal, clo: LowerVal,
+    opt_w: LowerVal | #none, has_fuel: bool,
+) -> (Emit, LowerVal) | CompileErr {
+    if has_fuel { return err_check("E_FUEL_CONCURRENCY: `parFold` is not allowed inside `@fuel` functions"); }
+    if em.b.cryptosafe || em.b.secret_arr_vregs.contains(ptr) {
+        return err_check("E_CRYPTOSAFE: `parFold` is not allowed in `@cryptosafe` or on `#secret` arrays");
+    }
+    ity = val_type_of(init_v);
+    if ty_is_unboxed_par(me, ety) || ty_is_unboxed_par(me, ity) {
+        return err_check("E_UNBOXED_PAR: `parFold` is not supported on `@unboxed` struct arrays");
+    }
+    cty = s1_expand_alias(me.aliases, val_type_of(clo));
+    match cty {
+        #fn(pts, rty0) -> {
+            if pts.len != 2 { return err_check("`parFold` combine closure expects 2 parameters"); }
+            rty = if s1_expand_alias(me.aliases, rty0) is #any then ity else rty0;
+            r_ex = s1_expand_alias(me.aliases, rty);
+            if r_ex is #any || r_ex is #tvar(_) {
+                return err_check("E_TYPE_MISMATCH: `parFold` accumulator type is unknown");
+            }
+            if ty_is_unboxed_par(me, rty) {
+                return err_check("E_UNBOXED_PAR: `parFold` cannot use `@unboxed` struct accumulators");
+            }
+            if !s1_types_sound_compat(me, ety, rty) || !s1_types_sound_compat(me, rty, ety) {
+                return err_check(
+                    "E_TYPE_MISMATCH: `parFold` requires element and accumulator types to match");
+            }
+            match check_call_arg_sound(me, "parFold", 0, ity, rty) {
+                #err(e) -> { return #err(e); }, #ok -> {},
+            };
+            match check_call_arg_sound(me, "parFold", 1, cty, #fn([rty, rty], rty)) {
+                #err(e) -> { return #err(e); }, #ok -> {},
+            };
+            (em1, iw) = box_val_to_word_env(me, em, init_v) else #err(e) -> { return #err(e); };
+            (em2, cw) = box_val_to_word_env(me, em1, clo) else #err(e) -> { return #err(e); };
+            (em3, wv) = par_workers_vreg(fc, em2, opt_w, "parFold workers") else #err(e) -> {
+                return #err(e);
+            };
+            acc_rc = if s1_type_word_is_rc(me, rty) { 1 } else if s1_type_word_is_int(me, rty) { 2 }
+                else { 0 };
+            (b1, acc_rc_v) = irb_const_i64(em3.b, acc_rc);
+            (em4, rw) = emit_rt_call(
+                fc, em3 with { b = b1 }, "s1_par_fold_rc", [ptr, iw, cw, wv, acc_rc_v]);
+            unbox_word_to_val(me, em4 with { b = emit_mark_word_ty(me, em4.b, rw, rty) }, rw, rty)
+        },
+        _ -> err_check("`parFold` expects a 2-argument combine closure"),
+    }
+}
