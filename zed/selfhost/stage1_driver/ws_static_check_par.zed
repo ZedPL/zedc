@@ -1,14 +1,10 @@
-//! Fine-grained per-unit multi-core static-check dispatcher (`PortCaps = []`, backend-free) for
+//! Fine-grained streaming per-unit multi-core static-check dispatcher (`PortCaps = []`, backend-free) for
 //! `stage1_driver.ws_static_check`.
 //!
-//! Splits the 6 heavyweight workspace AST checks into:
-//! 1. **Step 1 (Phase A):** 5 concurrent decl/topo table prebuilders (`parMap`, zero nested `s1_par_*`).
-//! 2. **Step 2 (Phase B):** ONE flat LPT-balanced parallel dispatch over ALL `ws.units.len` units across up
-//!    to 64 cores (`parMap` -> `s1_par_map_rc`), executing all per-unit body checks (#0, #1, #2a, #2b, #3,
-//!    #4, #6, #7, #9, #11) plus #14's per-unit `PortCaps` AST scan.
-//! 3. **Step 3 (Deterministic Canonical Merge + Global Checks):** Merges errors in exact
-//!    `(check_id 0..14, unit_idx 0..<U)` priority and runs remaining global checks (#5, #8, #10, #12, #13,
-//!    #14 topo closure) so diagnostics are 100% bit-identical to `ZED_JOBS=1`.
+//! Streams the heavyweight workspace AST checks in memory-bounded canonical-order waves so ONLY ONE heavy
+//! Phase A prep bundle (`taint`, `nested`, `ranges+div`, `arr_lens`) is ever live at once and Perceus frees
+//! each prep immediately before the next wave starts, with `<= 16` capped heavy-wave concurrency and
+//! alternating forward/reverse bucket traversal so peak-RSS units do not allocate simultaneously.
 
 PortCaps = [];
 
@@ -19,13 +15,15 @@ import stage1_driver.fuel_callgraph.{check_workspace_const_cycles};
 import stage1_driver.mod_graph.{ParsedUnit, WorkspaceEnv};
 import stage1_driver.s5_div_check.{check_unit_div_mod, prep_workspace_div_mod};
 import stage1_driver.s5_div_check_ext.{DivRo};
-import stage1_driver.static_arr_len_check.{ArrLenPrep, check_unit_arr_lens_prep, prep_workspace_arr_lens};
+import stage1_driver.static_arr_len_check.{ArrLenPrep, check_unit_arr_lens_prep};
+import stage1_driver.static_arr_len_check_env.{LenCtx};
+import stage1_driver.static_arr_len_check_tbl.{
+    LenUnitExport, build_unit_len_tables, merge_len_mths_bn, seed_len_imports_bn,
+};
+import stage1_driver.static_arr_len_check_ty.{LenFnSig, LenTy};
 import stage1_driver.static_blocking_prop.{solve_blocking_fixpoint};
 import stage1_driver.static_blocking_prop_scan.{
-    DirectFnBlocking,
-    annots_has_nonblocking,
-    collect_module_nb_ports,
-    scan_decl_direct_blocking,
+    DirectFnBlocking, annots_has_nonblocking, collect_module_nb_ports, scan_decl_direct_blocking,
 };
 import stage1_driver.static_calm_wire.{CalmUnitInput, check_units_calm_monotonicity};
 import stage1_driver.static_cli_args.{check_cli_unit_view};
@@ -37,23 +35,21 @@ import stage1_driver.static_holes_theories_wire.{check_unit_holes_and_theories};
 import stage1_driver.static_must_consume.{check_workspace_must_consume};
 import stage1_driver.static_portcaps_enforce.{check_workspace_portcaps_from_summaries, scan_ws_unit_portcaps};
 import stage1_driver.static_portcaps_enforce_ext.{PortCapUnitSummary, empty_portcap_unit_summary};
-import stage1_driver.static_range_nested_walk.{NestedUnitPrep, check_unit_nested_prep, prep_ws_nested_ranges};
-import stage1_driver.static_taint_pure_ws.{
-    TaintPurePrep,
-    check_unit_taint_pure_body,
-    prep_workspace_taint_pure,
-};
+import stage1_driver.static_range_nested_tbl.{prep_ws_nested_tables_fast};
+import stage1_driver.static_range_nested_walk.{NestedUnitPrep, check_unit_nested_prep};
+import stage1_driver.static_taint_pure_ws.{check_unit_taint_pure_body, prep_workspace_taint_pure};
 import stage1_driver.static_ws_ranges.{WsRangePrep, check_unit_ws_ranges_prep, prep_ws_imported_ranges};
 import stage1_driver.types.{CompileErr, err_check};
 
+local type Str = Utf8String;
+local HEAVY_WAVE_MAX_JOBS = 16;
+
 /// Runs CALM monotonicity verification across all units in [ws].
 check_workspace_calm(ws: WorkspaceEnv) -> #ok | CompileErr = check_units_calm_monotonicity(
-    loop ui {
-        initial .out: [CalmUnitInput] = [];
-        while ui < ws.units.len;
+    for ui in 0..<ws.units.len {
         u = ws.units[ui];
-        .out' = .out.push(CalmUnitInput(name: u.name, it: u.it, arena: u.arena, top_decls: u.top_decls));
-    }.out,
+        CalmUnitInput(name: u.name, it: u.it, arena: u.arena, top_decls: u.top_decls)
+    },
 );
 
 /// Fail-closed workspace check: validates all `@nonblocking` functions across [ws].
@@ -66,9 +62,7 @@ check_workspace_blocking(ws: WorkspaceEnv) -> #ok | CompileErr {
             initial .f = false;
             while di < u.top_decls.len && !.f;
             match arena_decl(u.arena, u.top_decls[di]) {
-                #annotated(an) -> {
-                    .f' = annots_has_nonblocking(u.it, an.annots);
-                },
+                #annotated(an) -> { .f' = annots_has_nonblocking(u.it, an.annots); },
                 _ -> {},
             };
         }.f;
@@ -84,9 +78,7 @@ check_workspace_blocking(ws: WorkspaceEnv) -> #ok | CompileErr {
                 while di < u.top_decls.len;
                 match scan_decl_direct_blocking(u.arena, u.it, u.top_decls[di], nb_ports) {
                     #none -> {},
-                    d -> {
-                        .a' = .a.push(d);
-                    },
+                    d -> { .a' = .a.push(d); },
                 };
             }.a;
         }.acc;
@@ -97,38 +89,16 @@ check_workspace_blocking(ws: WorkspaceEnv) -> #ok | CompileErr {
 
 /// Backend-free CSR LPT bucket schedule mapping `0..<ws.units.len` into `nb <= 4 * w` stealable buckets.
 local struct LptUnitPlan {
-    w: int,
-    nb: int,
-    b_offs: [int],
-    b_uids: [int],
-    task_buckets: [int],
-    u_task: [int],
-    u_pos: [int],
+    w: int, nb: int, b_offs: [int], b_uids: [int], task_buckets: [int], u_task: [int], u_pos: [int],
 }
 
-local type PhaseAVal = #taint(TaintPurePrep)
-    | #nested([NestedUnitPrep])
-    | #ranges(WsRangePrep)
-    | #div([DivRo])
-    | #arrLen(ArrLenPrep);
-
-local struct PhaseABox { val: PhaseAVal }
-
-local struct PhaseABundle {
-    taint: TaintPurePrep,
-    nested: [NestedUnitPrep],
-    ranges: WsRangePrep,
-    div_ros: [DivRo],
-    arr_lens: ArrLenPrep,
-}
-
+local type RdPrepVal = #ranges(WsRangePrep) | #div([DivRo]);
+local struct RdPrepBox { val: RdPrepVal }
+local struct WaveOut { best_cid: int, best_u: int, best_err: CompileErr | #none }
 local struct UnitCheckRes { cid: int, err: CompileErr | #none }
 
 local struct BucketCheckOut {
-    best_cid: int,
-    best_u: int,
-    best_err: CompileErr | #none,
-    pc_sums: [PortCapUnitSummary],
+    best_cid: int, best_u: int, best_err: CompileErr | #none, pc_sums: [PortCapUnitSummary],
 }
 
 local struct GlobalCheckBox { res: #ok | CompileErr }
@@ -143,13 +113,10 @@ local merge_desc_run(weights: [int], src: [int], dst: [int], lo: int, mid: int, 
     initial l = lo;
     initial r = mid;
     while k < hi - lo;
-    pos = lo + k;
     if l < mid && (r >= hi || desc_before(weights, gi(src, l, 0), gi(src, r, 0))) {
-        .out' = si(.out, pos, gi(src, l, 0));
-        l' = l + 1;
+        (.out', l') = (si(.out, lo + k, gi(src, l, 0)), l + 1);
     } else {
-        .out' = si(.out, pos, gi(src, r, 0));
-        r' = r + 1;
+        (.out', r') = (si(.out, lo + k, gi(src, r, 0)), r + 1);
     }
 }.out;
 
@@ -173,8 +140,7 @@ local sort_desc_indices(weights: [int]) -> [int] {
                     while lo < n;
                     mid = if lo + width < n then lo + width else n;
                     hi = if lo + width + width < n then lo + width + width else n;
-                    .dst' = merge_desc_run(weights, .cur, .dst, lo, mid, hi);
-                    lo' = hi;
+                    (.dst', lo') = (merge_desc_run(weights, .cur, .dst, lo, mid, hi), hi);
                 }.dst;
                 (.cur', .tmp', width') = (merged, .cur, width + width);
             }.cur
@@ -194,19 +160,17 @@ local build_lpt_unit_plan(ws: WorkspaceEnv, jobs: int) -> LptUnitPlan {
         initial .b_of_u = fill_ints(n, 0);
         while i < n;
         u = gi(sorted, i, 0);
-        wu = gi(weights, u, 0);
         best_b = loop b {
             initial .bb = 0;
             initial .bl = gi(.loads, 0, 0);
             while b < nb;
             lb = gi(.loads, b, 0);
-            if lb < .bl {
-                (.bb', .bl') = (b, lb);
-            }
+            if lb < .bl { (.bb', .bl') = (b, lb); }
         }.bb;
-        .loads' = si(.loads, best_b, gi(.loads, best_b, 0) + wu);
-        .cnts' = si(.cnts, best_b, gi(.cnts, best_b, 0) + 1);
-        .b_of_u' = si(.b_of_u, u, best_b);
+        (.loads', .cnts', .b_of_u') = (
+            si(.loads, best_b, gi(.loads, best_b, 0) + gi(weights, u, 0)),
+            si(.cnts, best_b, gi(.cnts, best_b, 0) + 1), si(.b_of_u, u, best_b),
+        );
     };
     b_offs = loop b {
         initial .offs = fill_ints(nb + 1, 0);
@@ -223,9 +187,7 @@ local build_lpt_unit_plan(ws: WorkspaceEnv, jobs: int) -> LptUnitPlan {
         u = gi(sorted, i, 0);
         b = gi(pack.b_of_u, u, 0);
         p = gi(.cur, b, 0);
-        .cur' = si(.cur, b, p + 1);
-        .uids' = si(.uids, p, u);
-        .u_pos' = si(.u_pos, u, p - gi(b_offs, b, 0));
+        (.cur', .uids', .u_pos') = (si(.cur, b, p + 1), si(.uids, p, u), si(.u_pos, u, p - gi(b_offs, b, 0)));
     };
     b_sorted = sort_desc_indices(pack.loads);
     inter = loop r {
@@ -241,9 +203,8 @@ local build_lpt_unit_plan(ws: WorkspaceEnv, jobs: int) -> LptUnitPlan {
             lo_k = k * nb / w else #divByZero -> 0;
             hi_k = (k + 1) * nb / w else #divByZero -> nb;
             if r < hi_k - lo_k {
-                t = lo_k + r;
                 b = gi(b_sorted, .i2, 0);
-                (.tb2', .b2t2', .i2') = (si(.tb2, t, b), si(.b2t2, b, t), .i2 + 1);
+                (.tb2', .b2t2', .i2') = (si(.tb2, lo_k + r, b), si(.b2t2, b, lo_k + r), .i2 + 1);
             }
         };
         (.tb', .b2t', .idx') = (row.tb2, row.b2t2, row.i2);
@@ -252,130 +213,208 @@ local build_lpt_unit_plan(ws: WorkspaceEnv, jobs: int) -> LptUnitPlan {
     LptUnitPlan(w:, nb:, b_offs:, b_uids: scat.uids, task_buckets: inter.tb, u_task:, u_pos: scat.u_pos)
 }
 
-local empty_taint_prep() -> TaintPurePrep = TaintPurePrep(
-    seed_ts: [],
-    need_s23: [],
-    has_cs: [],
-    has_any_pure: false,
-    stop_u: -1,
-    imp_ps: [],
-    pure_errs: [],
-    views: [],
-);
+local better_err(c1: int, u1: int, c2: int, u2: int) -> bool = c1 < c2 || c1 == c2 && u1 < u2;
 
-local run_phase_a_slot(ws: WorkspaceEnv, slot: int) -> PhaseABox = match slot {
-    0 -> PhaseABox(val: #taint(prep_workspace_taint_pure(ws))),
-    1 -> PhaseABox(val: #nested(prep_ws_nested_ranges(ws))),
-    2 -> PhaseABox(val: #ranges(prep_ws_imported_ranges(ws))),
-    3 -> PhaseABox(val: #div(prep_workspace_div_mod(ws))),
-    _ -> PhaseABox(val: #arrLen(prep_workspace_arr_lens(ws))),
-};
+local bucket_uid_stagger(plan: LptUnitPlan, b: int, lo: int, hi: int, k: int) -> int =
+    if (b mod 2 else #divByZero -> 0) == 1 then gi(plan.b_uids, hi - 1 - k, 0) else gi(
+        plan.b_uids, lo + k, 0,
+    );
 
-local run_phase_a(ws: WorkspaceEnv, jobs: int) -> PhaseABundle {
-    w_a = if jobs < 5 then jobs else 5;
-    boxes = parMap([0, 1, 2, 3, 4], (k: int) -> run_phase_a_slot(ws, k), w_a);
-    taint = match (boxes[0] else #outOfBounds -> @sentinel PhaseABox(val: #taint(empty_taint_prep()))).val {
-        #taint(p) -> p,
-        _ -> empty_taint_prep(),
+local merge_wave_outs(outs: [WaveOut], n: int) -> #ok | CompileErr {
+    best = loop i {
+        initial .bc = 99;
+        initial .bu = n;
+        initial .be: CompileErr | #none = #none;
+        while i < outs.len;
+        o = outs[i];
+        if o.best_cid < 99 && better_err(o.best_cid, o.best_u, .bc, .bu) {
+            (.bc', .bu', .be') = (o.best_cid, o.best_u, o.best_err);
+        }
     };
-    nested = match (boxes[1] else #outOfBounds -> @sentinel PhaseABox(val: #nested([]))).val {
-        #nested(p) -> p,
-        _ -> [],
-    };
-    ranges = match (boxes[2]
-        else #outOfBounds -> @sentinel PhaseABox(
-            val: #ranges(WsRangePrep(units: [], err_u: -1, err: #none)),
-        )).val {
-        #ranges(p) -> p,
-        _ -> WsRangePrep(units: [], err_u: -1, err: #none),
-    };
-    div_ros = match (boxes[3] else #outOfBounds -> @sentinel PhaseABox(val: #div([]))).val {
-        #div(p) -> p,
-        _ -> [],
-    };
-    arr_lens = match (boxes[4]
-        else #outOfBounds -> @sentinel PhaseABox(
-            val: #arrLen(ArrLenPrep(cxs: [], err_u: -1, err: #none)),
-        )).val {
-        #arrLen(p) -> p,
-        _ -> ArrLenPrep(cxs: [], err_u: -1, err: #none),
-    };
-    PhaseABundle(taint:, nested:, ranges:, div_ros:, arr_lens:)
+    if best.bc < 99 { match best.be { #err(e) -> #err(e), #none -> #ok } } else { #ok }
 }
 
-local better_err(c1: int, u1: int, c2: int, u2: int) -> bool = c1 < c2 || c1 == c2 && u1 < u2;
+local run_bkt_1(plan: LptUnitPlan, n: int, cid: int, chk: int -> #ok | CompileErr, b: int) -> WaveOut {
+    (lo, hi) = (gi(plan.b_offs, b, 0), gi(plan.b_offs, b + 1, gi(plan.b_offs, b, 0)));
+    st = loop k {
+        initial .bc = 99; initial .bu = n; initial .be: CompileErr | #none = #none; while k < hi - lo;
+        u = bucket_uid_stagger(plan, b, lo, hi, k);
+        if better_err(cid, u, .bc, .bu) {
+            match chk(u) { #err(e) -> { (.bc', .bu', .be') = (cid, u, #err(e)); }, #ok -> {} };
+        }
+    };
+    WaveOut(best_cid: st.bc, best_u: st.bu, best_err: st.be)
+}
+
+local run_bkt_2(
+    plan: LptUnitPlan, n: int, c1: int, c2: int,
+    chk1: int -> #ok | CompileErr, chk2: int -> #ok | CompileErr, b: int,
+) -> WaveOut {
+    (lo, hi) = (gi(plan.b_offs, b, 0), gi(plan.b_offs, b + 1, gi(plan.b_offs, b, 0)));
+    st = loop k {
+        initial .bc = 99; initial .bu = n; initial .be: CompileErr | #none = #none; while k < hi - lo;
+        u = bucket_uid_stagger(plan, b, lo, hi, k);
+        if better_err(c1, u, .bc, .bu) {
+            match chk1(u) {
+                #err(e) -> { (.bc', .bu', .be') = (c1, u, #err(e)); },
+                #ok -> if better_err(c2, u, .bc, .bu) {
+                    match chk2(u) { #err(e) -> { (.bc', .bu', .be') = (c2, u, #err(e)); }, #ok -> {} };
+                },
+            };
+        }
+    };
+    WaveOut(best_cid: st.bc, best_u: st.bu, best_err: st.be)
+}
+
+local prep_ws_arr_lens_fast(ws: WorkspaceEnv) -> ArrLenPrep {
+    st = loop u_idx {
+        initial .exps: Map(Str, LenUnitExport) = Map();
+        initial .all_sts: Map(Str, Map(Str, LenTy)) = Map();
+        initial .all_sord: Map(Str, [Str]) = Map();
+        initial .all_mth: Map(Str, LenFnSig) = Map();
+        initial .all_bn: Map(Str, [LenFnSig]) = Map();
+        initial .all_st_nc: Map(Str, bool) = Map();
+        initial .all_st_hl: Map(Str, bool) = Map();
+        initial .cxs: [LenCtx] = [];
+        initial .err_u = -1;
+        initial .err: CompileErr | #none = #none;
+        while u_idx < ws.units.len && .err is #none;
+        u = ws.units[u_idx];
+        t0 = seed_len_imports_bn(
+            u.imports, .exps, .all_sts, .all_sord, .all_mth, .all_bn, .all_st_nc, .all_st_hl,
+        );
+        match build_unit_len_tables(u, t0) {
+            #err(e) -> { (.err_u', .err') = (u_idx, #err(e)); },
+            (tbl, exp, local_al) -> {
+                (m2, bn2) = merge_len_mths_bn(.all_mth, .all_bn, exp.methods);
+                cx = LenCtx(a: u.arena, it: u.it, cm: u.scope.consts, local_al:, tbl:);
+                (.cxs', .exps', .all_sts', .all_sord', .all_st_nc', .all_st_hl', .all_mth', .all_bn') = (
+                    .cxs.push(cx), .exps.set(u.name, exp), exp.structs, exp.struct_order,
+                    exp.st_nc, exp.st_hl, m2, bn2,
+                );
+            },
+        };
+    };
+    ArrLenPrep(cxs: st.cxs, err_u: st.err_u, err: st.err)
+}
+
+local run_wave_dup_taint(ws: WorkspaceEnv, plan: LptUnitPlan) -> #ok | CompileErr {
+    (taint, n) = (prep_workspace_taint_pure(ws), ws.units.len);
+    merge_wave_outs(
+        parMap(
+            plan.task_buckets,
+            (b: int) -> run_bkt_2(
+                plan, n, 0, 1, (u: int) -> check_unit_dup_and_loop_mut(ws, u),
+                (u: int) -> check_unit_taint_pure_body(ws, taint, u), b,
+            ),
+            plan.w,
+        ),
+        n,
+    )
+}
+
+local run_wave_nested(ws: WorkspaceEnv, plan: LptUnitPlan) -> #ok | CompileErr {
+    raw = prep_ws_nested_tables_fast(ws);
+    nested = for i in 0..<raw.len { NestedUnitPrep(tbl: raw[i][0], local_al: raw[i][1]) };
+    n = ws.units.len;
+    merge_wave_outs(
+        parMap(
+            plan.task_buckets,
+            (b: int) -> run_bkt_1(plan, n, 2, (u: int) -> check_unit_nested_prep(ws, nested, u), b),
+            plan.w,
+        ),
+        n,
+    )
+}
+
+local run_wave_ranges_div(ws: WorkspaceEnv, plan: LptUnitPlan, jobs: int) -> #ok | CompileErr {
+    boxes = parMap(
+        [0, 1],
+        (k: int) -> if k == 0 then RdPrepBox(val: #ranges(prep_ws_imported_ranges(ws))) else RdPrepBox(
+            val: #div(prep_workspace_div_mod(ws)),
+        ),
+        if jobs < 2 then jobs else 2,
+    );
+    empty_r = WsRangePrep(units: [], err_u: -1, err: #none);
+    ranges = match (boxes[0] else #outOfBounds -> @sentinel RdPrepBox(val: #ranges(empty_r))).val {
+        #ranges(p) -> p, _ -> empty_r,
+    };
+    div_ros = match (boxes[1] else #outOfBounds -> @sentinel RdPrepBox(val: #div([]))).val {
+        #div(p) -> p, _ -> [],
+    };
+    n = ws.units.len;
+    merge_wave_outs(
+        parMap(
+            plan.task_buckets,
+            (b: int) -> run_bkt_2(
+                plan, n, 3, 4, (u: int) -> check_unit_ws_ranges_prep(ws, ranges, u),
+                (u: int) -> check_unit_div_mod(ws, div_ros, u), b,
+            ),
+            plan.w,
+        ),
+        n,
+    )
+}
+
+local run_wave_arr_lens(ws: WorkspaceEnv, plan: LptUnitPlan) -> #ok | CompileErr {
+    (arr_lens, n) = (prep_ws_arr_lens_fast(ws), ws.units.len);
+    merge_wave_outs(
+        parMap(
+            plan.task_buckets,
+            (b: int) -> run_bkt_1(plan, n, 5, (u: int) -> check_unit_arr_lens_prep(ws, arr_lens, u), b),
+            plan.w,
+        ),
+        n,
+    )
+}
 
 local check_unit_cli_ws(u: ParsedUnit) -> #ok | CompileErr = check_cli_unit_view(
     CliUnitView(name: u.name, arena: u.arena, it: u.it, top_decls: u.top_decls, scope: u.scope),
 );
 
 local check_unit_bf_ws(u: ParsedUnit) -> #ok | CompileErr = match check_unit_borrowed_ffi(
-    u.arena,
-    u.it,
-    u.top_decls,
-) {
-    #ok -> #ok,
-    #err(e) -> #err(e with { msg = "[" ++ u.name ++ "] " ++ e.msg }),
-};
+    u.arena, u.it, u.top_decls,
+) { #ok -> #ok, #err(e) -> #err(e with { msg = "[" ++ u.name ++ "] " ++ e.msg }) };
 
-local run_unit_rank_check(ws: WorkspaceEnv, pa: PhaseABundle, u: int, rank: int) -> #ok | CompileErr = if u
-    < 0
-    || u >= ws.units.len { #ok } else {
-    unit = ws.units[u];
-    match rank {
-        0 -> check_unit_dup_and_loop_mut(ws, u),
-        1 -> check_unit_taint_pure_body(ws, pa.taint, u),
-        2 -> check_unit_nested_prep(ws, pa.nested, u),
-        3 -> check_unit_ws_ranges_prep(ws, pa.ranges, u),
-        4 -> check_unit_div_mod(ws, pa.div_ros, u),
-        5 -> check_unit_arr_lens_prep(ws, pa.arr_lens, u),
-        7 -> check_unit_holes_and_theories(unit.name, unit.it, unit.arena, unit.top_decls),
-        8 -> check_unit_cli_ws(unit),
-        10 -> check_unit_cost_fip_err(unit.name, unit.arena, unit.top_decls, unit.it),
-        _ -> check_unit_bf_ws(unit),
-    }
-};
+local run_light_rank_check(ws: WorkspaceEnv, u: int, rank: int) -> #ok | CompileErr =
+    if u < 0 || u >= ws.units.len { #ok } else {
+        unit = ws.units[u];
+        match rank {
+            7 -> check_unit_holes_and_theories(unit.name, unit.it, unit.arena, unit.top_decls),
+            8 -> check_unit_cli_ws(unit),
+            10 -> check_unit_cost_fip_err(unit.name, unit.arena, unit.top_decls, unit.it),
+            _ -> check_unit_bf_ws(unit),
+        }
+    };
 
-local run_one_unit_checks(
-    ws: WorkspaceEnv,
-    pa: PhaseABundle,
-    u: int,
-    lim_cid: int,
-    lim_u: int,
-) -> UnitCheckRes {
-    ranks = [0, 1, 2, 3, 4, 5, 7, 8, 10, 12];
+local run_light_unit_checks(ws: WorkspaceEnv, u: int, lim_cid: int, lim_u: int) -> UnitCheckRes {
+    ranks = [7, 8, 10, 12];
     st = loop i {
         initial .cid = 99;
         initial .err: CompileErr | #none = #none;
         initial .done = false;
         while i < ranks.len && !.done;
         r = gi(ranks, i, 99);
-        if !better_err(r, u, lim_cid, lim_u) {
-            .done' = true;
-        } else {
-            match run_unit_rank_check(ws, pa, u, r) {
+        if !better_err(r, u, lim_cid, lim_u) { .done' = true; } else {
+            match run_light_rank_check(ws, u, r) {
                 #ok -> {},
-                #err(e) -> {
-                    (.cid', .err', .done') = (r, #err(e), true);
-                },
+                #err(e) -> { (.cid', .err', .done') = (r, #err(e), true); },
             };
         }
     };
     UnitCheckRes(cid: st.cid, err: st.err)
 }
 
-local run_unit_bucket(ws: WorkspaceEnv, pa: PhaseABundle, plan: LptUnitPlan, b: int) -> BucketCheckOut {
-    lo = gi(plan.b_offs, b, 0);
-    hi = gi(plan.b_offs, b + 1, lo);
-    n_u = ws.units.len;
+local run_light_bucket(ws: WorkspaceEnv, plan: LptUnitPlan, b: int) -> BucketCheckOut {
+    (lo, hi) = (gi(plan.b_offs, b, 0), gi(plan.b_offs, b + 1, gi(plan.b_offs, b, 0)));
     st = loop k {
         initial .bc = 99;
-        initial .bu = n_u;
+        initial .bu = ws.units.len;
         initial .be: CompileErr | #none = #none;
         initial .pcs: [PortCapUnitSummary] = [];
         while k < hi - lo;
         u = gi(plan.b_uids, lo + k, 0);
-        r = run_one_unit_checks(ws, pa, u, .bc, .bu);
+        r = run_light_unit_checks(ws, u, .bc, .bu);
         if r.cid < 99 && better_err(r.cid, u, .bc, .bu) {
             (.bc', .bu', .be') = (r.cid, u, r.err);
         } else if .bc == 99 && r.cid == 99 {
@@ -385,74 +424,77 @@ local run_unit_bucket(ws: WorkspaceEnv, pa: PhaseABundle, plan: LptUnitPlan, b: 
     BucketCheckOut(best_cid: st.bc, best_u: st.bu, best_err: st.be, pc_sums: st.pcs)
 }
 
-local run_global_slot(
-    ws: WorkspaceEnv,
-    pc_sums: [PortCapUnitSummary],
-    slot: int,
-) -> GlobalCheckBox = match slot {
-    0 -> GlobalCheckBox(res: check_workspace_const_cycles(ws)),
-    1 -> GlobalCheckBox(res: check_workspace_calm(ws)),
-    2 -> GlobalCheckBox(res: check_workspace_blocking(ws)),
-    3 -> GlobalCheckBox(res: check_workspace_must_consume(ws)),
-    4 -> GlobalCheckBox(res: check_workspace_contracts(ws)),
-    _ -> GlobalCheckBox(res: check_workspace_portcaps_from_summaries(ws, pc_sums)),
-};
+local run_global_slot(ws: WorkspaceEnv, pc_sums: [PortCapUnitSummary], slot: int) -> GlobalCheckBox =
+    match slot {
+        0 -> GlobalCheckBox(res: check_workspace_const_cycles(ws)),
+        1 -> GlobalCheckBox(res: check_workspace_calm(ws)),
+        2 -> GlobalCheckBox(res: check_workspace_blocking(ws)),
+        3 -> GlobalCheckBox(res: check_workspace_must_consume(ws)),
+        4 -> GlobalCheckBox(res: check_workspace_contracts(ws)),
+        _ -> GlobalCheckBox(res: check_workspace_portcaps_from_summaries(ws, pc_sums)),
+    };
 
 local finish_with_unit_err(ws: WorkspaceEnv, best_cid: int, best_err: CompileErr | #none) -> #ok
-    | CompileErr {
-    g5: #ok | CompileErr = if best_cid > 6 then check_workspace_const_cycles(ws) else #ok;
-    match g5 {
+    | CompileErr = match if best_cid > 6 then check_workspace_const_cycles(ws) else #ok {
+    #err(e) -> #err(e),
+    #ok -> match if best_cid > 9 then check_workspace_calm(ws) else #ok {
         #err(e) -> #err(e),
-        #ok -> {
-            g8: #ok | CompileErr = if best_cid > 9 then check_workspace_calm(ws) else #ok;
-            match g8 {
-                #err(e) -> #err(e),
-                #ok -> {
-                    g10: #ok | CompileErr = if best_cid > 11 then check_workspace_blocking(ws) else #ok;
-                    match g10 {
-                        #err(e) -> #err(e),
-                        #ok -> match best_err { #err(e) -> #err(e), #none -> #ok },
-                    }
-                },
-            }
+        #ok -> match if best_cid > 11 then check_workspace_blocking(ws) else #ok {
+            #err(e) -> #err(e),
+            #ok -> match best_err { #err(e) -> #err(e), #none -> #ok },
         },
+    },
+};
+
+local run_wave_light_and_globals(ws: WorkspaceEnv, plan: LptUnitPlan, jobs: int) -> #ok | CompileErr {
+    n = ws.units.len;
+    outs = parMap(plan.task_buckets, (b: int) -> run_light_bucket(ws, plan, b), plan.w);
+    best = loop i {
+        initial .bc = 99; initial .bu = n; initial .be: CompileErr | #none = #none; while i < outs.len;
+        o = outs[i];
+        if o.best_cid < 99 && better_err(o.best_cid, o.best_u, .bc, .bu) {
+            (.bc', .bu', .be') = (o.best_cid, o.best_u, o.best_err);
+        }
+    };
+    if best.bc < 99 { finish_with_unit_err(ws, best.bc, best.be) } else {
+        pc_sums = for u in 0..<n {
+            (ti, pi) = (gi(plan.u_task, u, 0), gi(plan.u_pos, u, 0));
+            if ti >= 0 && ti < outs.len {
+                ot = outs[ti];
+                if pi >= 0 && pi < ot.pc_sums.len { ot.pc_sums[pi] } else { empty_portcap_unit_summary() }
+            } else { empty_portcap_unit_summary() }
+        };
+        g_boxes = parMap(
+            [0, 1, 2, 3, 4, 5], (k: int) -> run_global_slot(ws, pc_sums, k), if jobs < 6 then jobs else 6,
+        );
+        loop i {
+            initial .res: #ok | CompileErr = #ok;
+            while i < g_boxes.len && .res is #ok;
+            .res' = g_boxes[i].res;
+        }.res
     }
 }
 
-/// Runs all 15 static checks on [ws] using flat per-unit LPT parallelism across [jobs] OS threads with 100%
-/// bit-identical `(check_id 0..14, unit_idx 0..<U)` diagnostic priority.
-run_workspace_static_checks_par(ws: WorkspaceEnv, jobs: int) -> #ok | CompileErr {
-    n = ws.units.len;
-    if n == 0 { #ok } else {
-        pa = run_phase_a(ws, jobs);
-        plan = build_lpt_unit_plan(ws, jobs);
-        outs = parMap(plan.task_buckets, (b: int) -> run_unit_bucket(ws, pa, plan, b), plan.w);
-        best = loop i {
-            initial .bc = 99;
-            initial .bu = n;
-            initial .be: CompileErr | #none = #none;
-            while i < outs.len;
-            o = outs[i];
-            if o.best_cid < 99 && better_err(o.best_cid, o.best_u, .bc, .bu) {
-                (.bc', .bu', .be') = (o.best_cid, o.best_u, o.best_err);
-            }
-        };
-        if best.bc < 99 { finish_with_unit_err(ws, best.bc, best.be) } else {
-            pc_sums = for u in 0..<n {
-                ti = gi(plan.u_task, u, 0);
-                pi = gi(plan.u_pos, u, 0);
-                if ti >= 0 && ti < outs.len {
-                    ot = outs[ti];
-                    if pi >= 0 && pi < ot.pc_sums.len { ot.pc_sums[pi] } else { empty_portcap_unit_summary() }
-                } else { empty_portcap_unit_summary() }
-            };
-            w_g = if jobs < 6 then jobs else 6;
-            g_boxes = parMap([0, 1, 2, 3, 4, 5], (k: int) -> run_global_slot(ws, pc_sums, k), w_g);
-            loop i {
-                initial .res: #ok | CompileErr = #ok;
-                while i < g_boxes.len && .res is #ok;
-                .res' = g_boxes[i].res;
-            }.res
-        }
+/// Runs all 15 static checks on [ws] using streaming memory-bounded per-unit LPT waves across [jobs] OS
+/// threads with 100% bit-identical `(check_id 0..14, unit_idx 0..<U)` diagnostic priority.
+run_workspace_static_checks_par(ws: WorkspaceEnv, jobs: int) -> #ok | CompileErr = if ws.units.len == 0 {
+    #ok
+} else {
+    plan_h = build_lpt_unit_plan(ws, if jobs > HEAVY_WAVE_MAX_JOBS then HEAVY_WAVE_MAX_JOBS else jobs);
+    match run_wave_dup_taint(ws, plan_h) {
+        #err(e) -> #err(e),
+        #ok -> match run_wave_nested(ws, plan_h) {
+            #err(e) -> #err(e),
+            #ok -> match run_wave_ranges_div(ws, plan_h, jobs) {
+                #err(e) -> #err(e),
+                #ok -> match run_wave_arr_lens(ws, plan_h) {
+                    #err(e) -> #err(e),
+                    #ok -> {
+                        pf = if jobs <= HEAVY_WAVE_MAX_JOBS then plan_h else build_lpt_unit_plan(ws, jobs);
+                        run_wave_light_and_globals(ws, pf, jobs)
+                    },
+                },
+            },
+        },
     }
-}
+};

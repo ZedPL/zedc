@@ -1,0 +1,488 @@
+//! Parallel parameter-reclaim screening, conflict-free batch rewriting, and diamond-CFG drop insertion for
+//! `stage1_driver.ir_opt_field_steal` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_RC_DROP_INLINE};
+import stage1_driver.ir_opt_field_steal_helpers.{
+    fs_emit_raw, fs_insert_drop0, fs_reclaim_pos, fs_scan_reclaim_callers,
+};
+import stage1_driver.ir_opt_field_steal_par.{fs_build_callers_csr_par, fs_collect_unreclaimable_par};
+import stage1_driver.ir_opt_rc_coalesce.{
+    rc_arg0, rc_bfs_succs_avoiding, rc_build_dep, rc_clear_ops, rc_has_uncounted_alias,
+    rc_inst_uses_vreg, rc_op_kind, rc_push_inst, rc_rebuild_delete, rc_uses_dep,
+};
+import stage1_driver.ir_opt_sroa_fip_helpers.{fs_can_reach_exit_avoid, fs_local_box_alloc_info};
+import stage1_driver.s1_incr_cache_io.{ws_par_resolve_jobs};
+
+local FS_PAR_MIN = 256;
+
+local struct ReclaimCandShard { cands: [int] }
+local struct ReclaimBatchRes { fi: int, changed: bool, new_fi: IrFunc, mod_cs: [int], mod_fs: [IrFunc] }
+
+local chunk_lo(c: int, n: int, nc: int) -> int = (c * n) div nc else #divByZero -> @sentinel 0;
+
+local diamond_blk_ins(f: IrFunc, fc: int, en: [Utf8String], dep: [int], db: int) -> int {
+    (bs, bl) = (gi(f.block_start, db, 0), gi(f.block_len, db, 0));
+    post_dom = bl >= 1
+        && gi(rc_bfs_succs_avoiding(f, db, -1), db, 0) == 0
+        && !fs_can_reach_exit_avoid(f, 0, si(fill_ints(f.num_blocks, 0), db, 1));
+    if !post_dom { -1 } else {
+        vis = rc_bfs_succs_avoiding(f, db, -1);
+        post_b = loop cb {
+            initial .u = false;
+            while cb < f.num_blocks && !.u;
+            if gi(vis, cb, 0) != 0 {
+                (cs, cl) = (gi(f.block_start, cb, 0), gi(f.block_len, cb, 0));
+                .u' = loop k {
+                    initial .h = false;
+                    while k < cl && !.h;
+                    .h' = rc_uses_dep(f, cs + k, dep);
+                }.h;
+            }
+        }.u;
+        if post_b { -1 } else {
+            bp_end = loop k {
+                initial .p = bs;
+                while bs + k < bs + bl - 1
+                    && (gi(f.ops, bs + k, -1) == IR[#block_param] || gi(f.ops, bs + k, -1) == IR[#param]);
+                .p' = bs + k + 1;
+            }.p;
+            last_u = loop k {
+                initial .lu = -1;
+                while k < bl;
+                ci = bs + k;
+                if rc_uses_dep(f, ci, dep) {
+                    nk = if ci + 1 < bs + bl - 1 && rc_arg0(f, ci + 1) == ci then rc_op_kind(
+                        f, fc, en, ci + 1,
+                    ) else 0;
+                    end_i = if nk == 1 || nk == 3
+                        || ci + 1 < bs + bl - 1 && gi(f.ops, ci + 1, -1) == IR[#word_hi] then ci + 1 else ci;
+                    .lu' = if end_i > .lu then end_i else .lu;
+                }
+            }.lu;
+            ins = if last_u >= 0 then last_u + 1 else bp_end;
+            if ins >= bp_end && ins <= bs + bl - 1 then ins else -1
+        }
+    }
+}
+
+local diamond_reclaim_pos(f: IrFunc, fc: int, en: [Utf8String], pv: int) -> (int, int) {
+    if pv < 0 || gi(f.secret, pv, 0) != 0 || rc_has_uncounted_alias(f, pv) { (-1, -1) } else {
+        match ir_build_block_map(f) {
+            #invalidIr -> (-1, -1),
+            vb -> {
+                chk = loop i {
+                    initial .ok = true;
+                    initial .rc_ld = false;
+                    while i < f.ops.len && .ok;
+                    if rc_inst_uses_vreg(f, i, pv) {
+                        op = gi(f.ops, i, -1);
+                        if (op == IR[#load_i64] || op == IR[#load_f64]) && gi(f.a0, i, -1) == pv {
+                            b = gi(vb, i, 0);
+                            bend = gi(f.block_start, b, 0) + gi(f.block_len, b, 0) - 1;
+                            if op == IR[#load_i64] && i + 1 < bend && rc_arg0(f, i + 1) == i
+                                && rc_op_kind(f, fc, en, i + 1) == 1 { .rc_ld' = true; }
+                        } else { .ok' = false; }
+                    } else if gi(f.ops, i, -1) == IR[#call] {
+                        (nw_a, _) = fs_local_box_alloc_info(f, en, fc, i);
+                        if nw_a >= 1 { .rc_ld' = true; }
+                    }
+                };
+                if !chk.ok || !chk.rc_ld { (-1, -1) } else {
+                    dep = rc_build_dep(f, fc, en, pv);
+                    res = loop db {
+                        initial .fb = -1;
+                        initial .fi = -1;
+                        while db < f.num_blocks && .fb < 0;
+                        ins = diamond_blk_ins(f, fc, en, dep, db);
+                        if ins >= 0 { (.fb', .fi') = (db, ins); }
+                    };
+                    (res.fb, res.fi)
+                }
+            },
+        }
+    }
+}
+
+local insert_drop_blk(f: IrFunc, drp: int, pv: int, db: int, ins: int) -> IrFunc {
+    n = f.ops.len;
+    vm = for i in 0..<n { if i >= ins then i + 1 else i };
+    f1 = loop i {
+        initial .a = rc_clear_ops(f);
+        while i < n;
+        a2 = if i == ins {
+            (a1, _) = fs_emit_raw(
+                .a with { call_args = .a.call_args.push(gi(vm, pv, pv)) },
+                IR[#call], drp, .a.call_args.len, 1, IR_RC_DROP_INLINE,
+            );
+            a1
+        } else { .a };
+        .a' = rc_push_inst(f, vm, a2, i);
+    }.a;
+    p = loop b {
+        initial .bs: [int] = [];
+        initial .bl: [int] = [];
+        while b < f.num_blocks;
+        (s0, l0) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+        (.bs', .bl') = (.bs.push(if b > db then s0 + 1 else s0), .bl.push(if b == db then l0 + 1 else l0));
+    };
+    f1 with { block_start = p.bs, block_len = p.bl }
+}
+
+local vreg_unused(cf: IrFunc, v: int) -> bool = !loop k {
+    initial .u = false;
+    while k < cf.ops.len && !.u;
+    .u' = rc_inst_uses_vreg(cf, k, v);
+}.u;
+
+local scan_reclaim_one_caller(cf: IrFunc, fc: int, en: [Utf8String], f: int, fi: int, pi: int) -> (
+    bool, [int],
+) {
+    cs = loop b {
+        initial .bok = true;
+        initial .dis: [int] = [];
+        while b < cf.num_blocks && .bok;
+        (bs, bl) = (gi(cf.block_start, b, 0), gi(cf.block_len, b, 0));
+        st = loop j {
+            initial .jok = .bok;
+            initial .ji = .dis;
+            while j < bl && .jok;
+            ci = bs + j;
+            if gi(cf.ops, ci, -1) == IR[#call] && gi(cf.a0, ci, -1) == fi {
+                (as0, al) = (gi(cf.a1, ci, 0), gi(cf.a2, ci, 0));
+                u = if pi < al then gi(cf.call_args, as0 + pi, -1) else -1;
+                ac = loop m {
+                    initial .k = 0;
+                    while m < al;
+                    .k' = .k + (if gi(cf.call_args, as0 + m, -1) == u then 1 else 0);
+                }.k;
+                di = if cf.cryptosafe || f == fi || u < 0 || ac != 1 { -1 } else {
+                    loop t {
+                        initial .h = -1;
+                        initial .sp = false;
+                        while ci + 1 + t < bs + bl - 1 && !.sp;
+                        jj = ci + 1 + t;
+                        rk = rc_op_kind(cf, fc, en, jj);
+                        opj = gi(cf.ops, jj, -1);
+                        if rk == 2 && rc_arg0(cf, jj) == u && vreg_unused(cf, jj) {
+                            (.h', .sp') = (jj, true);
+                        } else if rc_inst_uses_vreg(cf, jj, u) { .sp' = true; } else if rk >= 1
+                            || opj == IR[#const_i64] || opj == IR[#const_f64]
+                            || opj >= IR[#add] && opj <= IR[#tzcnt]
+                            || opj >= IR[#fadd] && opj <= IR[#fcmp] { .sp' = false; } else { .sp' = true; }
+                    }.h
+                };
+                (.jok', .ji') = if di < 0 then (false, .ji) else (.jok, .ji.push(di));
+            }
+        };
+        (.bok', .dis') = (st.jok, st.ji);
+    };
+    (cs.bok, cs.dis)
+}
+
+local fn_has_reclaim_cand(f: IrFunc, fc: int, en: [Utf8String]) -> bool {
+    (bs0, bl0) = (gi(f.block_start, 0, 0), gi(f.block_len, 0, 0));
+    loop k {
+        initial .h = false;
+        while k < bl0 && gi(f.ops, bs0 + k, -1) == IR[#param] && !.h;
+        pi = gi(f.imm, bs0 + k, -1);
+        if pi >= 0 {
+            ins0 = fs_reclaim_pos(f, fc, en, bs0 + k);
+            .h' = ins0 >= 0 || diamond_reclaim_pos(f, fc, en, bs0 + k)[0] >= 0;
+        }
+    }.h
+}
+
+local screen_reclaim_shard(
+    irs: [IrFunc], bad: [int], off: [int], fc: int, en: [Utf8String], lo: int, hi: int,
+) -> ReclaimCandShard {
+    cs = loop {
+        initial fi = lo;
+        initial .out: [int] = [];
+        while fi >= 0 && fi < hi && fi < irs.len;
+        if gi(bad, fi, 1) == 0 && gi(off, fi, 0) < gi(off, fi + 1, 0)
+            && fn_has_reclaim_cand(irs[fi], fc, en) { .out' = .out.push(fi); }
+        fi' = fi + 1;
+    }.out;
+    ReclaimCandShard(cands: cs)
+}
+
+local reclaim_callee_isolated(
+    irs: [IrFunc], fi: int, fc: int, en: [Utf8String], drp: int, callers: [int], rg: (int, int),
+) -> ReclaimBatchRes {
+    (lo, hi) = rg;
+    nc = hi - lo;
+    cids = for idx in 0..<nc { gi(callers, lo + idx, -1) };
+    f_init = irs[fi] else #outOfBounds -> @sentinel IrFunc(
+        ops: [], types: [], a0: [], a1: [], a2: [], imm: [], secret: [],
+        call_args: [], phi_dsts: [], phi_srcs: [], block_start: [], block_len: [],
+        num_blocks: 0, cryptosafe: true, host_features: 0,
+    );
+    lc0 = for idx in 0..<nc {
+        m = gi(cids, idx, -1);
+        if m >= 0 && m < irs.len then irs[m] else f_init
+    };
+    (bs0, bl0) = (gi(f_init.block_start, 0, 0), gi(f_init.block_len, 0, 0));
+    fin = loop k {
+        initial .lf = f_init;
+        initial .lc = lc0;
+        initial .cd = fill_ints(nc, 0);
+        initial .chg = false;
+        while k < bl0 && gi(.lf.ops, bs0 + k, -1) == IR[#param];
+        (pv, pi) = (bs0 + k, gi(.lf.imm, bs0 + k, -1));
+        ins0 = if pi >= 0 then fs_reclaim_pos(.lf, fc, en, pv) else -1;
+        (db, ins) = if ins0 >= 0 { (0, ins0) } else if pi >= 0 {
+            diamond_reclaim_pos(.lf, fc, en, pv)
+        } else { (-1, -1) };
+        if db >= 0 && ins >= 0 {
+            cfi = if ins0 >= 0 then fs_insert_drop0(.lf, drp, pv, ins0) else insert_drop_blk(
+                .lf, drp, pv, db, ins,
+            );
+            if ir_validate(cfi) is [int] {
+                up = loop idx {
+                    initial .ok = true;
+                    initial .tlc = .lc;
+                    initial .tcd = .cd;
+                    initial .tot = 0;
+                    while idx < nc && idx < .tlc.len && .ok;
+                    m = gi(cids, idx, -1);
+                    if m >= 0 && m < fc && m < irs.len {
+                        (cok, dis) = scan_reclaim_one_caller(.tlc[idx], fc, en, m, fi, pi);
+                        if !cok { .ok' = false; } else if dis.len > 0 {
+                            if m == fi { .ok' = false; } else {
+                                dm = loop j {
+                                    initial .x = fill_ints(.tlc[idx].ops.len, 0);
+                                    while j < dis.len;
+                                    .x' = si(.x, gi(dis, j, 0), 1);
+                                }.x;
+                                ncf = rc_rebuild_delete(.tlc[idx], dm);
+                                if ir_validate(ncf) is [int] {
+                                    tlc2 = .tlc.set(idx, ncf) else #outOfBounds -> @sentinel .tlc;
+                                    (.tlc', .tcd', .tot') = (tlc2, si(.tcd, idx, 1), .tot + dis.len);
+                                } else { .ok' = false; }
+                            }
+                        }
+                    }
+                };
+                if up.ok && up.tot > 0 { (.lf', .lc', .cd', .chg') = (cfi, up.tlc, up.tcd, true); }
+            }
+        }
+    };
+    mods = loop idx {
+        initial .cs: [int] = [];
+        initial .fs: [IrFunc] = [];
+        while idx < nc && idx < fin.lc.len;
+        if gi(fin.cd, idx, 0) != 0 { (.cs', .fs') = (.cs.push(gi(cids, idx, -1)), .fs.push(fin.lc[idx])); }
+    };
+    ReclaimBatchRes(fi:, changed: fin.chg, new_fi: fin.lf, mod_cs: mods.cs, mod_fs: mods.fs)
+}
+
+local apply_reclaim_one_serial(
+    c: [IrFunc], fc: int, en: [Utf8String], drp: int, tg: (int, int, int), callers: [int], rg: (int, int),
+) -> [IrFunc] {
+    (fi, pv, pi) = tg;
+    if fi < 0 || fi >= c.len { c } else {
+        ins0 = if pi >= 0 then fs_reclaim_pos(c[fi], fc, en, pv) else -1;
+        (db, ins) = if ins0 >= 0 { (0, ins0) } else if pi >= 0 {
+            diamond_reclaim_pos(c[fi], fc, en, pv)
+        } else { (-1, -1) };
+        if db < 0 || ins < 0 { c } else {
+            (ok, dfs, dis) = fs_scan_reclaim_callers(c, fc, en, fi, pi, callers, rg);
+            cfi = if !ok { c[fi] } else if ins0 >= 0 { fs_insert_drop0(c[fi], drp, pv, ins0) } else {
+                insert_drop_blk(c[fi], drp, pv, db, ins)
+            };
+            if !ok || !(ir_validate(cfi) is [int]) { c } else {
+                c1 = c.set(fi, cfi) else #outOfBounds -> @sentinel c;
+                upd = loop {
+                    initial .arr = c1;
+                    initial .k = 0;
+                    initial .uok = true;
+                    while .k < dfs.len && .uok;
+                    m = gi(dfs, .k, -1);
+                    if m < 0 || m >= .arr.len || m == fi { (.k', .uok') = (.k + 1, false); } else {
+                        gr = loop {
+                            initial .j = .k;
+                            initial .dm = fill_ints(.arr[m].ops.len, 0);
+                            while .j < dfs.len && gi(dfs, .j, -1) == m;
+                            .dm' = si(.dm, gi(dis, .j, 0), 1);
+                            .j' = .j + 1;
+                        };
+                        ncf = rc_rebuild_delete(.arr[m], gr.dm);
+                        (.arr', .k', .uok') = if ir_validate(ncf) is [int] {
+                            (.arr.set(m, ncf) else #outOfBounds -> @sentinel .arr, gr.j, true)
+                        } else { (.arr, gr.j, false) };
+                    }
+                };
+                if upd.uok then upd.arr else c
+            }
+        }
+    }
+}
+
+local run_reclaim_serial_fn(
+    cur: [IrFunc], fi: int, fc: int, en: [Utf8String], drp: int, callers: [int], rg: (int, int),
+) -> [IrFunc] {
+    if fi < 0 || fi >= cur.len { cur } else {
+        (bs0, bl0) = (gi(cur[fi].block_start, 0, 0), gi(cur[fi].block_len, 0, 0));
+        loop k {
+            initial .c = cur;
+            while k < bl0 && fi < .c.len && gi(.c[fi].ops, bs0 + k, -1) == IR[#param];
+            pi = gi(.c[fi].imm, bs0 + k, -1);
+            .c' = apply_reclaim_one_serial(.c, fc, en, drp, (fi, bs0 + k, pi), callers, rg);
+        }.c
+    }
+}
+
+local mark_reclaim_dirty(
+    need: [int], dirty: [int], bad: [int], off: [int], callers: [int], fi: int, fc: int, lo: int, hi: int,
+) -> ([int], [int]) {
+    mk = loop j {
+        initial .nd = need;
+        initial .dt = si(dirty, fi, 1);
+        while lo + j < hi;
+        m = gi(callers, lo + j, -1);
+        dt2 = if m >= 0 && m < fc then si(.dt, m, 1) else .dt;
+        nd2 = if m > fi && m < fc && gi(bad, m, 1) == 0 && gi(off, m, 0) < gi(off, m + 1, 0) {
+            si(.nd, m, 1)
+        } else { .nd };
+        (.nd', .dt') = (nd2, dt2);
+    };
+    (mk.nd, mk.dt)
+}
+
+/// Runs parameter ownership reclaim across [irs] using parallel read-only screening, conflict-free batch
+/// rewriting, and deterministic ascending commit (100% bit-identical to serial).
+fs_reclaim_workspace_par(irs: [IrFunc], en: [Utf8String], fc: int, drp: int) -> [IrFunc] {
+    if irs.len != fc || fc <= 0 || drp < 0 { irs } else {
+        jobs = ws_par_resolve_jobs();
+        bad = fs_collect_unreclaimable_par(irs, fc, jobs);
+        (off, callers) = fs_build_callers_csr_par(irs, fc);
+        if jobs <= 1 || fc < FS_PAR_MIN {
+            loop fi {
+                initial .cur = irs;
+                while fi < fc && fi < .cur.len;
+                (lo, hi) = (gi(off, fi, 0), gi(off, fi + 1, 0));
+                if gi(bad, fi, 1) == 0 && lo < hi {
+                    .cur' = run_reclaim_serial_fn(.cur, fi, fc, en, drp, callers, (lo, hi));
+                }
+            }.cur
+        } else {
+            (w, nc) = (min(jobs, fc), min(min(jobs, fc) * 4, fc));
+            csh = (for c in 0..<nc { c }).parMap(
+                (c: int) -> screen_reclaim_shard(
+                    irs, bad, off, fc, en, chunk_lo(c, fc, nc), chunk_lo(c + 1, fc, nc),
+                ),
+                w,
+            );
+            all_cands = loop s {
+                initial .a: [int] = [];
+                while s < csh.len;
+                cs = csh[s].cands;
+                .a' = loop k { initial .x = .a; while k < cs.len; .x' = .x.push(gi(cs, k, -1)); }.x;
+            }.a;
+            if all_cands.len == 0 { irs } else {
+                sel = loop k {
+                    initial .blk = fill_ints(fc, 0);
+                    initial .batch: [int] = [];
+                    initial .need = fill_ints(fc, 0);
+                    while k < all_cands.len;
+                    fi = gi(all_cands, k, -1);
+                    (lo, hi) = (gi(off, fi, 0), gi(off, fi + 1, 0));
+                    hit = gi(.blk, fi, 0) != 0
+                        || loop j {
+                            initial .h = false;
+                            while lo + j < hi && !.h;
+                            m = gi(callers, lo + j, -1);
+                            .h' = m >= 0 && m < fc && gi(.blk, m, 0) != 0;
+                        }.h;
+                    b2 = loop j {
+                        initial .b = si(.blk, fi, 1);
+                        while lo + j < hi;
+                        m = gi(callers, lo + j, -1);
+                        .b' = if m >= 0 && m < fc then si(.b, m, 1) else .b;
+                    }.b;
+                    if !hit { (.blk', .batch') = (b2, .batch.push(fi)); } else {
+                        (.blk', .need') = (b2, si(.need, fi, 1));
+                    }
+                };
+                b_res = if sel.batch.len == 0 { [] } else if sel.batch.len == 1 {
+                    fi0 = gi(sel.batch, 0, 0);
+                    [reclaim_callee_isolated(
+                        irs, fi0, fc, en, drp, callers, (gi(off, fi0, 0), gi(off, fi0 + 1, 0)),
+                    )]
+                } else {
+                    sel.batch.parMap(
+                        (fi: int) -> reclaim_callee_isolated(
+                            irs, fi, fc, en, drp, callers, (gi(off, fi, 0), gi(off, fi + 1, 0)),
+                        ),
+                        min(jobs, sel.batch.len),
+                    )
+                };
+                loop fi {
+                    initial .cur = irs;
+                    initial .need = sel.need;
+                    initial .dirty = fill_ints(fc, 0);
+                    initial .bk = 0;
+                    while fi < fc && fi < .cur.len;
+                    (lo, hi) = (gi(off, fi, 0), gi(off, fi + 1, 0));
+                    if .bk < b_res.len && b_res[.bk].fi == fi {
+                        r = b_res[.bk];
+                        .bk' = .bk + 1;
+                        clean = gi(.dirty, fi, 0) == 0
+                            && !loop j {
+                                initial .h = false;
+                                while lo + j < hi && !.h;
+                                m = gi(callers, lo + j, -1);
+                                .h' = m >= 0 && m < fc && gi(.dirty, m, 0) != 0;
+                            }.h;
+                        if clean {
+                            if r.changed {
+                                c0 = if fi >= 0 && fi < .cur.len {
+                                    .cur.set(fi, r.new_fi) else #outOfBounds -> @sentinel .cur
+                                } else { .cur };
+                                up = loop j {
+                                    initial .ca = c0;
+                                    initial .nd = .need;
+                                    initial .dt = si(.dirty, fi, 1);
+                                    while j < r.mod_cs.len && j < r.mod_fs.len;
+                                    m = gi(r.mod_cs, j, -1);
+                                    mf = r.mod_fs[j];
+                                    ca2 = if m >= 0 && m < .ca.len {
+                                        .ca.set(m, mf) else #outOfBounds -> @sentinel .ca
+                                    } else { .ca };
+                                    dt2 = if m >= 0 && m < fc then si(.dt, m, 1) else .dt;
+                                    nd2 = if m > fi && m < fc && gi(bad, m, 1) == 0
+                                        && gi(off, m, 0) < gi(off, m + 1, 0) then si(.nd, m, 1) else .nd;
+                                    (.ca', .nd', .dt') = (ca2, nd2, dt2);
+                                };
+                                (.cur', .need', .dirty') = (up.ca, up.nd, up.dt);
+                            }
+                        } else if gi(bad, fi, 1) == 0 && lo < hi {
+                            old_n = .cur[fi].ops.len;
+                            nxt = run_reclaim_serial_fn(.cur, fi, fc, en, drp, callers, (lo, hi));
+                            .cur' = nxt;
+                            if fi < nxt.len && nxt[fi].ops.len != old_n {
+                                (.need', .dirty') = mark_reclaim_dirty(
+                                    .need, .dirty, bad, off, callers, fi, fc, lo, hi,
+                                );
+                            }
+                        }
+                    } else if gi(.need, fi, 0) != 0 && gi(bad, fi, 1) == 0 && lo < hi {
+                        old_n = .cur[fi].ops.len;
+                        nxt = run_reclaim_serial_fn(.cur, fi, fc, en, drp, callers, (lo, hi));
+                        .cur' = nxt;
+                        if fi < nxt.len && nxt[fi].ops.len != old_n {
+                            (.need', .dirty') = mark_reclaim_dirty(
+                                .need, .dirty, bad, off, callers, fi, fc, lo, hi,
+                            );
+                        }
+                    }
+                }.cur
+            }
+        }
+    }
+}

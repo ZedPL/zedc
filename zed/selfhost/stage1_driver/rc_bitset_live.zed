@@ -1,0 +1,462 @@
+//! Flat 62-bit-word intra-block RC liveness, bitset difference emission, and dead-owner borrow extension
+//! (`PortCaps = []`) for `rc_pass_live`, `rc_pass_emit`, and `rc_zero_alias_pass`.
+//!
+//! Operates directly on flat `[bl * nw]` and `[nb * nw]` bitset rows (with a single-word `int` fastpath
+//! when `nw == 1`) so hot-path Perceus emission and multi-block load elision allocate zero `Set(int)` trees.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{
+    IR, IR_ADD, IR_BLOCK_PARAM, IR_BR_IF, IR_CALL, IR_CALL_INDIRECT, IR_CALL_WORD, IR_CMP, IR_JMP,
+    IR_LOAD_I64, IR_NEG, IR_RET, IR_RET_WORD, IR_SELECT, IR_STORE_F64, IR_STORE_I64, IR_TAIL_CALL,
+    IR_TAIL_CALL_INDIRECT,
+};
+import stage1_driver.ir_build.{IrBuilder};
+import stage1_driver.rc_bitset.{
+    BS_BITS, RcFlatLive, bs_clear, bs_ctz62, bs_mat_set, bs_new, bs_push_word_bits, bs_set,
+};
+import stage1_driver.rc_interior_borrow.{rc_inst_mem_owners};
+import stage1_driver.rc_live_steps_v4_ext.{vreg_non_bi_pure};
+import stage1_driver.rc_meta.{RC_KIND};
+import stage1_driver.rc_pass.{RcAnalysis};
+
+/// Non-negative bitwise `a & ~e` keeping all 62-bit words strictly below `S1_BI_TAG_VAL`.
+local word_diff(aw: int, ew: int) -> int = if aw == 0 { 0 } else if ew == 0 { aw } else {
+    bitXor(bitOr(aw, ew), ew)
+};
+
+/// Tests compact RC bit [r] in row [row] of flat `[rows * nw]` matrix [mat].
+bs_flat_row_has_bit(nw: int, mat: [int], row: int, r: int) -> bool = if nw <= 0 || r < 0 || row < 0 {
+    false
+} else if nw == 1 { bitAnd(shr(gi(mat, row, 0), r), 1) != 0 } else {
+    bitAnd(shr(gi(mat, row * nw + r div BS_BITS, 0), r mod BS_BITS), 1) != 0
+};
+
+/// Tests whether vreg [v] is set in row [row] of flat `[rows * fl.nw]` matrix [mat].
+bs_flat_row_has(fl: RcFlatLive, mat: [int], row: int, v: int) -> bool {
+    r = if v >= 0 then gi(fl.v2rc, v, -1) else -1;
+    bs_flat_row_has_bit(fl.nw, mat, row, r)
+}
+
+/// Tests compact RC bit [r] in `fl.lin_m` for block [blk].
+bs_flat_lin_has_bit(fl: RcFlatLive, blk: int, r: int) -> bool = blk >= 0
+    && blk < fl.nb
+    && bs_flat_row_has_bit(fl.nw, fl.lin_m, blk, r);
+
+/// Tests whether vreg [v] is in `live_in[blk]` of [fl].
+bs_flat_lin_has(fl: RcFlatLive, blk: int, v: int) -> bool = blk >= 0
+    && blk < fl.nb
+    && bs_flat_row_has(fl, fl.lin_m, blk, v);
+
+/// Tests compact RC bit [r] in `fl.lout_m` for block [blk].
+bs_flat_lout_has_bit(fl: RcFlatLive, blk: int, r: int) -> bool = blk >= 0
+    && blk < fl.nb
+    && bs_flat_row_has_bit(fl.nw, fl.lout_m, blk, r);
+
+/// Tests whether vreg [v] is in `live_out[blk]` of [fl].
+bs_flat_lout_has(fl: RcFlatLive, blk: int, v: int) -> bool = blk >= 0
+    && blk < fl.nb
+    && bs_flat_row_has(fl, fl.lout_m, blk, v);
+
+/// Emits ascending vregs in `(a[a_off..] & ~(excl[e_off..] | elided_bs))` mapped via [all_rc].
+bs_mat_diff_excl(
+    a: [int], a_off: int, excl: [int], e_off: int, elided_bs: [int], nw: int, all_rc: [int],
+) -> [int] {
+    if nw <= 0 || a_off < 0 || all_rc.len == 0 { [] } else if nw == 1 {
+        aw = gi(a, a_off, 0);
+        if aw == 0 { [] } else {
+            ew0 = if e_off >= 0 then gi(excl, e_off, 0) else 0;
+            el = if elided_bs.len > 0 then gi(elided_bs, 0, 0) else 0;
+            dw = word_diff(aw, if el != 0 then bitOr(ew0, el) else ew0);
+            if dw == 0 then [] else bs_push_word_bits([], dw, 0, all_rc)
+        }
+    } else {
+        loop w {
+            initial .out: [int] = [];
+            while w < nw;
+            aw = gi(a, a_off + w, 0);
+            if aw != 0 {
+                ew0 = if e_off >= 0 then gi(excl, e_off + w, 0) else 0;
+                el = if elided_bs.len > 0 then gi(elided_bs, w, 0) else 0;
+                dw = word_diff(aw, if el != 0 then bitOr(ew0, el) else ew0);
+                if dw != 0 {
+                    .out' = bs_push_word_bits(.out, dw, w * BS_BITS, all_rc);
+                }
+            }
+        }.out
+    }
+}
+
+/// Emits ascending vregs in `buf[row] & ~({r1, r2} | elided_bs)` with zero intermediate allocations.
+bs_row_diff_excl2(fl: RcFlatLive, buf: [int], row: int, r1: int, r2: int, elided_bs: [int]) -> [int] {
+    nw = fl.nw;
+    if nw <= 0 || row < 0 || buf.len == 0 { [] } else if nw == 1 {
+        aw = gi(buf, row, 0);
+        if aw == 0 { [] } else {
+            m1 = if r1 >= 0 then shl(1, r1) else 0;
+            m2 = if r2 >= 0 then shl(1, r2) else 0;
+            el = if elided_bs.len > 0 then gi(elided_bs, 0, 0) else 0;
+            dw = word_diff(aw, bitOr(bitOr(m1, m2), el));
+            if dw == 0 then [] else bs_push_word_bits([], dw, 0, fl.all_rc)
+        }
+    } else {
+        (w1, b1) = if r1 >= 0 then (r1 div BS_BITS, shl(1, r1 mod BS_BITS)) else (-1, 0);
+        (w2, b2) = if r2 >= 0 then (r2 div BS_BITS, shl(1, r2 mod BS_BITS)) else (-1, 0);
+        off = row * nw;
+        loop w {
+            initial .out: [int] = [];
+            while w < nw;
+            aw = gi(buf, off + w, 0);
+            if aw != 0 {
+                el = if elided_bs.len > 0 then gi(elided_bs, w, 0) else 0;
+                e1 = if w == w1 then bitOr(el, b1) else el;
+                ew = if w == w2 then bitOr(e1, b2) else e1;
+                dw = word_diff(aw, ew);
+                if dw != 0 {
+                    .out' = bs_push_word_bits(.out, dw, w * BS_BITS, fl.all_rc);
+                }
+            }
+        }.out
+    }
+}
+
+/// Emits ascending vregs in `buf[row] & ~(keep_vs | elided_bs)` (used for tail calls).
+bs_row_diff_excl_vregs(fl: RcFlatLive, buf: [int], row: int, keep_vs: [int], elided_bs: [int]) -> [int] {
+    nw = fl.nw;
+    if nw <= 0 || row < 0 || buf.len == 0 { [] } else if nw == 1 {
+        aw = gi(buf, row, 0);
+        if aw == 0 { [] } else {
+            kw = loop k {
+                initial .w = if elided_bs.len > 0 then gi(elided_bs, 0, 0) else 0;
+                while k < keep_vs.len;
+                r = gi(fl.v2rc, gi(keep_vs, k, -1), -1);
+                if r >= 0 { .w' = bitOr(.w, shl(1, r)); }
+            }.w;
+            dw = word_diff(aw, kw);
+            if dw == 0 then [] else bs_push_word_bits([], dw, 0, fl.all_rc)
+        }
+    } else {
+        excl = loop k {
+            initial .ex = bs_new(nw);
+            while k < keep_vs.len;
+            r = gi(fl.v2rc, gi(keep_vs, k, -1), -1);
+            if r >= 0 { .ex' = bs_set(.ex, r); }
+        }.ex;
+        bs_mat_diff_excl(buf, row * nw, excl, 0, elided_bs, nw, fl.all_rc)
+    }
+}
+
+/// Emits ascending vregs in `buf[row] & ~(live_out[blk] | phi_rc | elided_bs)` for `IR_JMP`.
+bs_jmp_drops(fl: RcFlatLive, buf: [int], row: int, blk: int, phi_rc: [int], elided_bs: [int]) -> [int] {
+    nw = fl.nw;
+    if nw <= 0 || row < 0 || buf.len == 0 { [] } else if nw == 1 {
+        aw = gi(buf, row, 0);
+        if aw == 0 { [] } else {
+            lo0 = if blk >= 0 && blk < fl.nb then gi(fl.lout_m, blk, 0) else 0;
+            el = if elided_bs.len > 0 then gi(elided_bs, 0, 0) else 0;
+            kw = loop k {
+                initial .w = bitOr(lo0, el);
+                while k < phi_rc.len;
+                r = gi(fl.v2rc, gi(phi_rc, k, -1), -1);
+                if r >= 0 { .w' = bitOr(.w, shl(1, r)); }
+            }.w;
+            dw = word_diff(aw, kw);
+            if dw == 0 then [] else bs_push_word_bits([], dw, 0, fl.all_rc)
+        }
+    } else {
+        off_lo = if blk >= 0 && blk < fl.nb then blk * nw else -1;
+        keep0 = for w in 0..<nw { if off_lo >= 0 then gi(fl.lout_m, off_lo + w, 0) else 0 };
+        keep = loop k {
+            initial .kp = keep0;
+            while k < phi_rc.len;
+            r = gi(fl.v2rc, gi(phi_rc, k, -1), -1);
+            if r >= 0 { .kp' = bs_set(.kp, r); }
+        }.kp;
+        bs_mat_diff_excl(buf, row * nw, keep, 0, elided_bs, nw, fl.all_rc)
+    }
+}
+
+/// Computes `(drops_before_br, dead_on_t1, dead_on_t2)` for `IR_BR_IF` in one wordwise pass.
+bs_br_if_all_drops(
+    fl: RcFlatLive, buf: [int], row: int, t1: int, t2: int, elided_bs: [int],
+) -> ([int], [int], [int]) {
+    nw = fl.nw;
+    if nw <= 0 { ([], [], []) } else {
+        o1 = if t1 >= 0 && t1 < fl.nb then t1 * nw else -1;
+        o2 = if t2 >= 0 && t2 < fl.nb then t2 * nw else -1;
+        oa = if row >= 0 && buf.len > 0 then row * nw else -1;
+        st = loop w {
+            initial .pre: [int] = [];
+            initial .d1: [int] = [];
+            initial .d2: [int] = [];
+            while w < nw;
+            w1 = if o1 >= 0 then gi(fl.lin_m, o1 + w, 0) else 0;
+            w2 = if o2 >= 0 then gi(fl.lin_m, o2 + w, 0) else 0;
+            el = if elided_bs.len > 0 then gi(elided_bs, w, 0) else 0;
+            aw = if oa >= 0 then gi(buf, oa + w, 0) else 0;
+            base = w * BS_BITS;
+            dp = word_diff(aw, bitOr(bitOr(w1, w2), el));
+            e1 = word_diff(w2, bitOr(w1, el));
+            e2 = word_diff(w1, bitOr(w2, el));
+            if dp != 0 { .pre' = bs_push_word_bits(.pre, dp, base, fl.all_rc); }
+            if e1 != 0 { .d1' = bs_push_word_bits(.d1, e1, base, fl.all_rc); }
+            if e2 != 0 { .d2' = bs_push_word_bits(.d2, e2, base, fl.all_rc); }
+        };
+        (st.pre, st.d1, st.d2)
+    }
+}
+
+/// Returns `(has_dead_on_t1, has_dead_on_t2)` for `IR_BR_IF` with zero array allocations.
+bs_br_if_any_edge_drops(fl: RcFlatLive, t1: int, t2: int, elided_bs: [int]) -> (bool, bool) {
+    nw = fl.nw;
+    if nw <= 0 { (false, false) } else {
+        o1 = if t1 >= 0 && t1 < fl.nb then t1 * nw else -1;
+        o2 = if t2 >= 0 && t2 < fl.nb then t2 * nw else -1;
+        st = loop w {
+            initial .h1 = false;
+            initial .h2 = false;
+            while w < nw && (!.h1 || !.h2);
+            w1 = if o1 >= 0 then gi(fl.lin_m, o1 + w, 0) else 0;
+            w2 = if o2 >= 0 then gi(fl.lin_m, o2 + w, 0) else 0;
+            el = if elided_bs.len > 0 then gi(elided_bs, w, 0) else 0;
+            if !.h1 && word_diff(w2, bitOr(w1, el)) != 0 { .h1' = true; }
+            if !.h2 && word_diff(w1, bitOr(w2, el)) != 0 { .h2' = true; }
+        };
+        (st.h1, st.h2)
+    }
+}
+
+/// Precomputes RPO-preserving new block IDs reserving trampoline slots using flat bitsets.
+bs_plan_blk_map(b: IrBuilder, an: RcAnalysis, fl: RcFlatLive, elided_bs: [int]) -> [int] = loop blk {
+    initial .bm: [int] = [];
+    initial cur = 0;
+    while blk < b.block_start.len;
+    .bm*.push(cur);
+    (bs, bl) = (gi(b.block_start, blk, 0), gi(b.block_len, blk, 0));
+    extra = if bl > 0 && gi(b.ops, bs + bl - 1, 0) == IR_BR_IF {
+        ti = bs + bl - 1;
+        (t1, t2) = (gi(b.a1, ti, 0), gi(b.a2, ti, 0));
+        (h1, h2) = bs_br_if_any_edge_drops(fl, t1, t2, elided_bs);
+        (if h1 && gi(an.pred_cnt, t1, 0) > 1 then 1 else 0)
+            + (if h2 && gi(an.pred_cnt, t2, 0) > 1 then 1 else 0)
+    } else { 0 };
+    cur' = cur + 1 + extra;
+}.bm;
+
+local set_w1(w: int, v2rc: [int], u: int) -> int {
+    r = if u >= 0 then gi(v2rc, u, -1) else -1;
+    if r >= 0 then bitOr(w, shl(1, r)) else w
+}
+
+local set_wn(cur: [int], v2rc: [int], u: int) -> [int] {
+    r = if u >= 0 then gi(v2rc, u, -1) else -1;
+    if r >= 0 then bs_set(cur, r) else cur
+}
+
+local step_back_w1(b: IrBuilder, an: RcAnalysis, v2rc: [int], idx: int, cur0: int) -> int {
+    r_def = gi(v2rc, idx, -1);
+    c0 = if r_def >= 0 then word_diff(cur0, shl(1, r_def)) else cur0;
+    mows = rc_inst_mem_owners(b, an.vrc, idx);
+    c1 = loop m {
+        initial .w = c0;
+        while m < mows.len;
+        .w' = set_w1(.w, v2rc, gi(mows, m, -1));
+    }.w;
+    op = gi(b.ops, idx, 0);
+    if op == IR_LOAD_I64 || op == IR_RET { set_w1(c1, v2rc, gi(b.a0, idx, -1)) } else if op
+        == IR_STORE_I64 || op == IR_RET_WORD {
+        set_w1(set_w1(c1, v2rc, gi(b.a0, idx, -1)), v2rc, gi(b.a1, idx, -1))
+    } else if op == IR_SELECT {
+        set_w1(set_w1(c1, v2rc, gi(b.a1, idx, -1)), v2rc, gi(b.a2, idx, -1))
+    } else if op == IR_CALL || op == IR_CALL_INDIRECT || op == IR_CALL_WORD
+        || op == IR_TAIL_CALL || op == IR_TAIL_CALL_INDIRECT {
+        (cs, cl) = (gi(b.a1, idx, 0), gi(b.a2, idx, 0));
+        loop m { initial .w = c1; while m < cl; .w' = set_w1(.w, v2rc, gi(b.call_args, cs + m, -1)); }.w
+    } else if op == IR_JMP {
+        (ps, pl) = (gi(b.a1, idx, 0), gi(b.a2, idx, 0));
+        loop m { initial .w = c1; while m < pl; .w' = set_w1(.w, v2rc, gi(b.phi_srcs, ps + m, -1)); }.w
+    } else if op >= IR_ADD && op <= IR_CMP {
+        ca = set_w1(c1, v2rc, gi(b.a0, idx, -1));
+        if op == IR_NEG then ca else set_w1(ca, v2rc, gi(b.a1, idx, -1))
+    } else { c1 }
+}
+
+local step_back_wn(b: IrBuilder, an: RcAnalysis, v2rc: [int], idx: int, cur0: [int]) -> [int] {
+    r_def = gi(v2rc, idx, -1);
+    c0 = if r_def >= 0 then bs_clear(cur0, r_def) else cur0;
+    mows = rc_inst_mem_owners(b, an.vrc, idx);
+    c1 = loop m {
+        initial .s = c0;
+        while m < mows.len;
+        .s' = set_wn(.s, v2rc, gi(mows, m, -1));
+    }.s;
+    op = gi(b.ops, idx, 0);
+    if op == IR_LOAD_I64 || op == IR_RET { set_wn(c1, v2rc, gi(b.a0, idx, -1)) } else if op
+        == IR_STORE_I64 || op == IR_RET_WORD {
+        set_wn(set_wn(c1, v2rc, gi(b.a0, idx, -1)), v2rc, gi(b.a1, idx, -1))
+    } else if op == IR_SELECT {
+        set_wn(set_wn(c1, v2rc, gi(b.a1, idx, -1)), v2rc, gi(b.a2, idx, -1))
+    } else if op == IR_CALL || op == IR_CALL_INDIRECT || op == IR_CALL_WORD
+        || op == IR_TAIL_CALL || op == IR_TAIL_CALL_INDIRECT {
+        (cs, cl) = (gi(b.a1, idx, 0), gi(b.a2, idx, 0));
+        loop m { initial .s = c1; while m < cl; .s' = set_wn(.s, v2rc, gi(b.call_args, cs + m, -1)); }.s
+    } else if op == IR_JMP {
+        (ps, pl) = (gi(b.a1, idx, 0), gi(b.a2, idx, 0));
+        loop m { initial .s = c1; while m < pl; .s' = set_wn(.s, v2rc, gi(b.phi_srcs, ps + m, -1)); }.s
+    } else if op >= IR_ADD && op <= IR_CMP {
+        ca = set_wn(c1, v2rc, gi(b.a0, idx, -1));
+        if op == IR_NEG then ca else set_wn(ca, v2rc, gi(b.a1, idx, -1))
+    } else { c1 }
+}
+
+local inst_has_non_borrow_use(b: IrBuilder, u_idx: int, v: int) -> bool {
+    op = gi(b.ops, u_idx, 0);
+    if op == IR_CALL || op == IR_CALL_WORD || op == IR_CALL_INDIRECT {
+        c_hit = op == IR_CALL_INDIRECT && gi(b.a0, u_idx, -1) == v;
+        (cs, cl) = (gi(b.a1, u_idx, 0), gi(b.a2, u_idx, 0));
+        c_hit || loop k {
+            initial .h = false;
+            while k < cl && !.h;
+            if gi(b.call_args, cs + k, -1) == v { .h' = true; }
+        }.h
+    } else if op == IR_STORE_I64 { gi(b.a0, u_idx, -1) == v || gi(b.a1, u_idx, -1) == v } else if op
+        == IR_STORE_F64 { gi(b.a0, u_idx, -1) == v } else if op == IR[#i2f] || op == IR[#f2i]
+        || op >= IR[#popcnt] && op <= IR[#tzcnt] { gi(b.a0, u_idx, -1) == v } else { false }
+}
+
+local inst_has_pure_borrow_use(b: IrBuilder, u_idx: int, v: int) -> bool {
+    op = gi(b.ops, u_idx, 0);
+    if op == IR_LOAD_I64 { gi(b.a0, u_idx, -1) == v } else if op == IR_SELECT {
+        gi(b.a1, u_idx, -1) == v || gi(b.a2, u_idx, -1) == v
+    } else if op >= IR_ADD && op <= IR_CMP {
+        gi(b.a0, u_idx, -1) == v || op != IR_NEG && gi(b.a1, u_idx, -1) == v
+    } else { false }
+}
+
+local dead_load_owner_flat(b: IrBuilder, an: RcAnalysis, fl: RcFlatLive, blk: int, la: [int], j: int) -> int {
+    (bs, bl) = (gi(b.block_start, blk, 0), gi(b.block_len, blk, 0));
+    idx = bs + j;
+    vk = gi(an.vrc, idx, 0);
+    ok_vk = vk == RC_KIND[#ptr] || vk == RC_KIND[#int] || vk >= RC_KIND[#tagZero];
+    if gi(b.ops, idx, 0) != IR_LOAD_I64 || !ok_vk || gi(b.secret, idx, 0) != 0 || j < 0 || j >= bl - 2
+        || !bs_flat_row_has(fl, la, j, idx) || bs_flat_row_has(fl, la, bl - 2, idx) { -1 } else {
+        base = gi(b.a0, idx, -1);
+        bop = if base >= 0 then gi(b.ops, base, -1) else -1;
+        is_own_base = base >= 0 && gi(an.vrc, base, 0) == RC_KIND[#ptr]
+            && !bs_flat_row_has(fl, la, j, base) && bop != IR_BLOCK_PARAM
+            && (base < bs || bop != IR_LOAD_I64 && bop != IR_SELECT);
+        live_in_base = if j > 0 { bs_flat_row_has(fl, la, j - 1, base) } else {
+            bs_flat_lin_has(fl, blk, base)
+        };
+        if !is_own_base || !live_in_base { -1 } else {
+            sc = loop {
+                initial m = j + 1;
+                initial .ok = true;
+                initial .used = false;
+                while m < bl - 1 && .ok;
+                u_idx = bs + m;
+                uop = gi(b.ops, u_idx, 0);
+                bad = uop == IR_CALL || uop == IR_CALL_WORD || uop == IR_CALL_INDIRECT
+                    || uop == IR_STORE_I64 || uop == IR_STORE_F64 || uop == IR[#wipe]
+                    || inst_has_non_borrow_use(b, u_idx, idx);
+                (.ok', .used') = if bad { (false, .used) } else if inst_has_pure_borrow_use(b, u_idx, idx) {
+                    (.ok, true)
+                } else { (.ok, .used) };
+                m' = m + 1;
+            };
+            if sc.ok && sc.used then base else -1
+        }
+    }
+}
+
+local strip_term_non_bi_flat(b: IrBuilder, an: RcAnalysis, fl: RcFlatLive, blk: int, la0: [int]) -> [int] {
+    (bs, bl, nw) = (gi(b.block_start, blk, 0), gi(b.block_len, blk, 0), fl.nw);
+    if b.cryptosafe || bl < 2 || nw <= 0 { la0 } else {
+        last_j = bl - 2;
+        last_idx = bs + last_j;
+        off = last_j * nw;
+        loop w {
+            initial .la = la0;
+            while w < nw;
+            dw0 = gi(.la, off + w, 0);
+            if dw0 != 0 {
+                nw_v = loop {
+                    initial .cur = dw0;
+                    initial rem = dw0;
+                    while rem != 0;
+                    bit = bs_ctz62(rem);
+                    v = gi(fl.all_rc, w * BS_BITS + bit, -1);
+                    if v >= 0 && v != last_idx && gi(an.vrc, v, 0) == RC_KIND[#int]
+                        && vreg_non_bi_pure(b, v, 4) {
+                        .cur' = bitXor(.cur, shl(1, bit));
+                    }
+                    rem' = bitAnd(rem, rem - 1);
+                }.cur;
+                if nw_v != dw0 { .la' = si(.la, off + w, nw_v); }
+            }
+        }.la
+    }
+}
+
+local extend_dead_borrow_owners_flat(
+    b: IrBuilder, an: RcAnalysis, fl: RcFlatLive, blk: int, la0: [int],
+) -> [int] {
+    (bl, nw) = (gi(b.block_len, blk, 0), fl.nw);
+    if b.cryptosafe || bl == 0 || nw <= 0 { la0 } else {
+        la1 = if bl < 3 { la0 } else {
+            loop j {
+                initial .la = la0;
+                while j < bl - 2;
+                o1 = dead_load_owner_flat(b, an, fl, blk, .la, j);
+                if o1 >= 0 {
+                    r1 = gi(fl.v2rc, o1, -1);
+                    if r1 >= 0 {
+                        .la' = loop {
+                            initial k = j;
+                            initial .cur = .la;
+                            while k < bl - 1;
+                            .cur' = bs_mat_set(.cur, k * nw, r1);
+                            k' = k + 1;
+                        }.cur;
+                    }
+                }
+            }.la
+        };
+        strip_term_non_bi_flat(b, an, fl, blk, la1)
+    }
+}
+
+/// Computes flat `[bl * fl.nw]` `live_after` rows for block [blk] with `nw == 1` single-word fastpath.
+bs_compute_block_live_after(b: IrBuilder, an: RcAnalysis, fl: RcFlatLive, blk: int) -> [int] {
+    (bs, bl, nw) = (gi(b.block_start, blk, 0), gi(b.block_len, blk, 0), fl.nw);
+    if bl == 0 || nw <= 0 { [] } else if nw == 1 {
+        la0 = loop k {
+            initial .cur = if blk >= 0 && blk < fl.nb then gi(fl.lout_m, blk, 0) else 0;
+            initial .la = fill_ints(bl, 0);
+            while k < bl;
+            j = bl - 1 - k;
+            .la' = si(.la, j, .cur);
+            .cur' = step_back_w1(b, an, fl.v2rc, bs + j, .cur);
+        }.la;
+        extend_dead_borrow_owners_flat(b, an, fl, blk, la0)
+    } else {
+        off_lo = if blk >= 0 && blk < fl.nb then blk * nw else -1;
+        cur0 = for w in 0..<nw { if off_lo >= 0 then gi(fl.lout_m, off_lo + w, 0) else 0 };
+        la0 = loop k {
+            initial .cur = cur0;
+            initial .la = bs_new(bl * nw);
+            while k < bl;
+            j = bl - 1 - k;
+            row_off = j * nw;
+            .la' = loop w {
+                initial .m = .la;
+                while w < nw;
+                cw = gi(.cur, w, 0);
+                if cw != 0 { .m' = si(.m, row_off + w, cw); }
+            }.m;
+            .cur' = step_back_wn(b, an, fl.v2rc, bs + j, .cur);
+        }.la;
+        extend_dead_borrow_owners_flat(b, an, fl, blk, la0)
+    }
+}

@@ -1,0 +1,283 @@
+//! Unified `MachStream` post-RA pipeline orchestrator (`zed/backend/x64_full/`, `PortCaps = []`).
+//!
+//! Runs Phase B (schedule, STLF, V7+SIB, V4, spill coalesce), Phase C (V11 loop promote, loop mach opt,
+//! LEA strength reduce, V11 BSCM, CMOV, V11 ambitious peep 4x3, cold split, subc post-RA + TCO, LEA/zero
+//! fold, hot-loop Stage 1+2, loop rotate, shared epilogue), and Phase D (final CMOV+SIB + relaxed aligned
+//! encode + single `verify_machine_code`) on ONE shared [MachStream], with fail-closed rollback/fallback to
+//! the legacy verified per-pass chain on any unexpected decode, encode, or verification error.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import ir.{IR, IrFunc};
+import lower.{UnitImage};
+import mop_verify.{VerifyReport, verify_machine_code};
+import pipeline_opt_stages.{x64_post_sched_stlf_unit};
+import x64_cmov_branchless_opt.{x64_cmov_branchless_opt};
+import x64_cold_path_split.{x64_split_cold_mach};
+import x64_hot_loop_peep_opt.{x64_hot_loop_opt_stream};
+import x64_hot_loop_spill_emit.{hlp_lea_chain_zero_fold_stream};
+import x64_inst_sched.{schedule_unit_blocks};
+import x64_lea_strength_reduce.{x64_lea_strength_reduce_stream};
+import x64_loop_mach_opt.{x64_loop_mach_opt};
+import x64_loop_rotate.{x64_loop_rotate_unit};
+import x64_mach_adapters.{
+    mach_adapt_inst_sched,
+    mach_adapt_lea_strength_reduce,
+    mach_adapt_loop_mach_opt,
+    mach_adapt_sib_peep,
+    mach_adapt_spill_coalesce,
+    mach_adapt_stlf,
+    mach_adapt_v11_loop_spill_promote,
+    mach_adapt_v4_post_sched,
+    mach_adapt_v7_opt,
+};
+import x64_mach_adapters_ext.{
+    mach_adapt_cmov,
+    mach_adapt_cold_split,
+    mach_adapt_hot_loop_opt,
+    mach_adapt_lea_chain_zero_fold,
+    mach_adapt_loop_rotate,
+    mach_adapt_shared_epilogue,
+    mach_adapt_subc_post_ra,
+    mach_adapt_v11_ambitious_peep,
+    mach_adapt_v11_bscm,
+};
+import x64_mach_stream.{
+    MachStream,
+    mach_stream_decode,
+    mach_stream_encode_relaxed_aligned,
+    mach_stream_find_loop_headers,
+    mach_stream_has_tco_hazard,
+};
+import x64_regalloc_spill_coalesce.{x64_spill_coalesce_unit};
+import x64_shared_epilogue.{x64_shared_epilogue_stream};
+import x64_subc_live_hooks.{ir_has_loop_backedge, x64_subc_post_unit};
+import x64_subc_post_ra_opt.{subc_post_ra_cfg_default, x64_subc_post_ra_opt_cfg};
+import x64_v11_ambitious_peep.{x64_v11_ambitious_peep_unit};
+import x64_v11_branchless_search_cmov.{x64_v11_branchless_search_cmov_unit};
+import x64_v11_loop_spill_promote.{x64_v11_promote_loop_spills};
+import x64_v4_mop_encode_ext.{x64_v4_post_sched_opt_unit};
+
+local P_K = { #cold_lo -> -15, #cold_hi -> -4 };
+
+local beq(a: [int], b: [int]) -> bool = a.len == b.len
+    && loop i {
+        initial .eq = true;
+        while i < a.len && .eq;
+        .eq' = gi(a, i, -1) == gi(b, i, -2);
+    }.eq;
+
+local has_indirect_call_ir(fn: IrFunc) -> bool = fn.ops.len == 0
+    || loop i {
+        initial .h = false;
+        while i < fn.ops.len && !.h;
+        o = gi(fn.ops, i, -1);
+        .h' = o == IR[#call_indirect] || o == IR[#tail_call_indirect];
+    }.h;
+
+local has_two_rets(code: [int]) -> bool = loop i {
+    initial .c = 0;
+    while i < code.len && .c < 2;
+    if gi(code, i, 0) == 195 {
+        .c' = .c + 1;
+    }
+}.c
+    >= 2;
+
+local accept_leg(prev: UnitImage, cand: UnitImage) -> UnitImage = if cand.code.len == 0
+    || cand.reloc_offs.len != prev.reloc_offs.len
+    || beq(prev.code, cand.code) { prev } else if verify_machine_code(
+    cand.code,
+    cand.reloc_offs,
+    cand.host_features,
+    cand.cryptosafe,
+    0,
+    0,
+) is VerifyReport { cand } else { prev };
+
+// --- 1. Legacy Fail-Closed Per-Pass Fallback Chain ---
+
+local legacy_subc_post_chain(fn: IrFunc, u: UnitImage, align_bytes: int) -> UnitImage {
+    has_loop = fn.ops.len == 0 || ir_has_loop_backedge(fn);
+    has_diamond = fn.ops.len == 0 || fn.num_blocks >= 3;
+    u2 = if !has_loop { u } else {
+        (p1, _) = x64_v11_promote_loop_spills(u);
+        u1 = accept_leg(u, p1);
+        accept_leg(u1, x64_loop_mach_opt(u1))
+    };
+    lr = x64_lea_strength_reduce_stream(u2.code, u2.reloc_offs, u2.host_features, false);
+    u3 = if lr.changed && lr.verified && lr.code.len > 0 && lr.reloc_offs.len == u2.reloc_offs.len {
+        u2 with { code = lr.code, reloc_offs = lr.reloc_offs }
+    } else { u2 };
+    u5 = if !has_diamond { u3 } else {
+        (p4, _) = x64_v11_branchless_search_cmov_unit(u3);
+        u4 = accept_leg(u3, p4);
+        cr = x64_cmov_branchless_opt(u4.code, u4.reloc_offs, false);
+        if cr.changed then accept_leg(u4, u4 with { code = cr.code, reloc_offs = cr.relocs }) else u4
+    };
+    (p6, _) = x64_v11_ambitious_peep_unit(u5);
+    u6 = accept_leg(u5, p6);
+    u7 = if u6.reloc_offs.len == 0 { u6 } else {
+        rcold = for r in 0..<u6.reloc_offs.len {
+            sym = gi(u6.reloc_syms, r, 0);
+            if sym >= P_K[#cold_lo] && sym <= P_K[#cold_hi] then 1 else 0
+        };
+        cs = x64_split_cold_mach(u6.code, u6.reloc_offs, rcold, false);
+        if cs.changed && cs.cfg_valid && cs.reloc_offs.len == u6.reloc_offs.len {
+            accept_leg(u6, u6 with { code = cs.code, reloc_offs = cs.reloc_offs })
+        } else { u6 }
+    };
+    ms7 = mach_stream_decode(
+        u7.code, u7.reloc_offs, u7.reloc_kinds, u7.reloc_syms, u7.reloc_addends, u7.host_features, false,
+    );
+    tco_blk = if u7.reloc_offs.len == 0 && !has_indirect_call_ir(fn)
+        || mach_stream_has_tco_hazard(fn, ms7) { 1 } else { 0 };
+    cfg = subc_post_ra_cfg_default(u7.host_features) with {
+        pending_post_drops = tco_blk,
+        skip_unchanged_verify = true,
+    };
+    pr = x64_subc_post_ra_opt_cfg(u7.code, u7.reloc_offs, cfg);
+    u8 = if pr.changed && pr.metrics.verified_ok && !pr.metrics.rolled_back && pr.code.len > 0
+        && pr.reloc_offs.len == u7.reloc_offs.len {
+        u7 with { code = pr.code, reloc_offs = pr.reloc_offs }
+    } else { u7 };
+    (nb9, nr9, ch9) = hlp_lea_chain_zero_fold_stream(u8.code, u8.reloc_offs);
+    u9 = if ch9 then accept_leg(u8, u8 with { code = nb9, reloc_offs = nr9 }) else u8;
+    u10 = if !has_loop { u9 } else {
+        hl = x64_hot_loop_opt_stream(
+            u9.code, u9.reloc_offs, u9.reloc_kinds, u9.reloc_syms, u9.reloc_addends, u9.host_features, false,
+        );
+        u10a = if hl.changed && hl.stats.verified_ok && hl.reloc_offs.len <= u9.reloc_offs.len {
+            u9 with {
+                code = hl.code, reloc_offs = hl.reloc_offs, reloc_kinds = hl.reloc_kinds,
+                reloc_syms = hl.reloc_syms, reloc_addends = hl.reloc_addends,
+            }
+        } else { u9 };
+        (rot_u, rot_st) = x64_loop_rotate_unit(u10a);
+        if rot_st.loops_rotated > 0 then accept_leg(u10a, rot_u) else u10a
+    };
+    u11 = if u10.code.len < 32 || !has_two_rets(u10.code) { u10 } else {
+        ep = x64_shared_epilogue_stream(u10.code, u10.reloc_offs, false);
+        if ep.stats.folded_sites > 0 && ep.code.len < u10.code.len {
+            accept_leg(u10, u10 with { code = ep.code, reloc_offs = ep.reloc_offs })
+        } else { u10 }
+    };
+    if align_bytes > 0 {
+        x64_subc_post_unit(fn, u11, align_bytes) else #invalidIr -> @sentinel u11
+    } else { u11 }
+}
+
+local legacy_full_post_ra(fn: IrFunc, u: UnitImage, align_bytes: int) -> UnitImage {
+    (su, _) = schedule_unit_blocks(u);
+    su2 = x64_spill_coalesce_unit(x64_v4_post_sched_opt_unit(x64_post_sched_stlf_unit(su)));
+    legacy_subc_post_chain(fn, su2, align_bytes)
+}
+
+// --- 2. Unified Shared-`MachStream` Phase B + C + D Drivers ---
+
+local run_phase_b(ms0: MachStream) -> MachStream {
+    m1 = mach_adapt_inst_sched(ms0);
+    m2 = mach_adapt_stlf(m1);
+    m3 = mach_adapt_v7_opt(m2);
+    m4 = mach_adapt_v4_post_sched(m3);
+    mach_adapt_spill_coalesce(m4)
+}
+
+local run_phase_c(fn: IrFunc, ms0: MachStream, has_loop: bool, has_diamond: bool) -> MachStream {
+    m2 = if !has_loop { ms0 } else {
+        mach_adapt_loop_mach_opt(mach_adapt_v11_loop_spill_promote(ms0))
+    };
+    m3 = mach_adapt_lea_strength_reduce(m2);
+    m5 = if !has_diamond { m3 } else {
+        m4 = mach_adapt_v11_bscm(m3);
+        mach_adapt_cmov(m4)[0]
+    };
+    m6 = mach_adapt_v11_ambitious_peep(m5);
+    m7 = mach_adapt_cold_split(m6);
+    tco_blk = if m7.rel_inst.len == 0 && !has_indirect_call_ir(fn)
+        || mach_stream_has_tco_hazard(fn, m7) { 1 } else { 0 };
+    m8 = mach_adapt_subc_post_ra(m7, tco_blk, -1);
+    m9 = mach_adapt_lea_chain_zero_fold(m8);
+    m10 = if !has_loop { m9 } else {
+        mach_adapt_loop_rotate(mach_adapt_hot_loop_opt(m9))
+    };
+    mach_adapt_shared_epilogue(m10)
+}
+
+local run_phase_d(ms0: MachStream) -> MachStream {
+    (m1, chg) = mach_adapt_cmov(ms0);
+    if chg then mach_adapt_sib_peep(m1, false) else m1
+}
+
+local has_nonzero(a: [int]) -> bool = loop i {
+    initial .h = false;
+    while i < a.len && !.h;
+    .h' = gi(a, i, 0) != 0;
+}.h;
+
+local finish_mach_stream(
+    ms: MachStream,
+    u_meta: UnitImage,
+    eff_align: int,
+) -> (UnitImage, bool) {
+    if !ms.ok { (u_meta, false) } else {
+        has_hdr = eff_align > 1 && has_nonzero(mach_stream_find_loop_headers(ms));
+        if !ms.changed && !has_hdr && u_meta.code.len > 0 { (u_meta, true) } else {
+            (nc, nr, eok) = mach_stream_encode_relaxed_aligned(ms, if has_hdr then eff_align else 0);
+            if !eok || nc.len == 0 { (u_meta, false) } else {
+                vok = verify_machine_code(nc, nr, u_meta.host_features, false, 0, 0) is VerifyReport;
+                if !vok { (u_meta, false) } else {
+                    out = u_meta with {
+                        code = nc,
+                        reloc_offs = nr,
+                        reloc_kinds = ms.rel_kinds,
+                        reloc_syms = ms.rel_syms,
+                        reloc_addends = ms.rel_adds,
+                    };
+                    (out, true)
+                }
+            }
+        }
+    }
+}
+
+/// Runs Phase C + Phase D on one shared [MachStream] decoded ONCE from [u], finishing with ONE
+/// `mach_stream_encode_relaxed_aligned` and ONE `verify_machine_code` (fail-closed fallback on error).
+x64_mach_run_subc_post_only(fn: IrFunc, u: UnitImage, align_bytes: int) -> UnitImage = if fn.cryptosafe
+    || u.cryptosafe || u.code.len == 0 { u } else {
+    ms0 = mach_stream_decode(
+        u.code, u.reloc_offs, u.reloc_kinds, u.reloc_syms, u.reloc_addends, u.host_features, false,
+    );
+    if !ms0.ok { legacy_subc_post_chain(fn, u, align_bytes) } else {
+        has_loop = fn.ops.len == 0 || ir_has_loop_backedge(fn);
+        has_diamond = fn.ops.len == 0 || fn.num_blocks >= 3;
+        ms_c = run_phase_c(fn, ms0, has_loop, has_diamond);
+        ms_d = if align_bytes > 0 then run_phase_d(ms_c) else ms_c;
+        eff_align = if align_bytes > 1 && has_loop then align_bytes else 0;
+        (out, ok) = finish_mach_stream(ms_d, u, eff_align);
+        if ok then out else legacy_subc_post_chain(fn, u, align_bytes)
+    }
+};
+
+/// Runs Phase B + Phase C + Phase D on one shared [MachStream] [ms0], finishing with ONE
+/// `mach_stream_encode_relaxed_aligned` and ONE `verify_machine_code` (fail-closed fallback on error).
+x64_mach_run_full_post_ra(
+    fn: IrFunc,
+    ms0: MachStream,
+    u_meta: UnitImage,
+    align_bytes: int,
+) -> UnitImage = if fn.cryptosafe || u_meta.cryptosafe || !ms0.ok && u_meta.code.len == 0 {
+    u_meta
+} else if !ms0.ok {
+    legacy_full_post_ra(fn, u_meta, align_bytes)
+} else {
+    has_loop = fn.ops.len == 0 || ir_has_loop_backedge(fn);
+    has_diamond = fn.ops.len == 0 || fn.num_blocks >= 3;
+    ms_b = run_phase_b(ms0);
+    ms_c = run_phase_c(fn, ms_b, has_loop, has_diamond);
+    ms_d = run_phase_d(ms_c);
+    eff_align = if align_bytes > 1 && has_loop then align_bytes else 0;
+    (out, ok) = finish_mach_stream(ms_d, u_meta, eff_align);
+    if ok then out else legacy_full_post_ra(fn, u_meta, align_bytes)
+};

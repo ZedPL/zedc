@@ -43,10 +43,11 @@ import stage1_driver.ir_build.{
     irb_push_call_args,
 };
 import stage1_driver.lower_frames.{ExtPool, ext_pool_new};
+import stage1_driver.rc_bitset.{RcFlatLive, bs_new, bs_set};
+import stage1_driver.rc_bitset_live.{bs_compute_block_live_after};
 import stage1_driver.rc_meta.{RC_KIND};
 import stage1_driver.rc_meta_syms.{rc_ext_nm};
-import stage1_driver.rc_pass.{RcAnalysis};
-import stage1_driver.rc_pass_live.{compute_block_live_after};
+import stage1_driver.rc_pass.{RcAnalysis, rc_solve_liveness_flat};
 import stage1_driver.rc_zero_alias_pass_helpers.{
     rza_build_load_scan_meta,
     rza_no_conflict_while_live,
@@ -56,34 +57,35 @@ import stage1_driver.rc_zero_alias_pass_helpers.{
 
 local RC_HDR_OFF = -16;
 
-local collect_tag_refs(b: IrBuilder) -> Set(int) = loop v {
-    initial .s: Set(int) = Set();
+local collect_tag_refs(b: IrBuilder) -> [int] = loop v {
+    initial .a = fill_ints(b.ops.len, 0);
     while v < b.ops.len;
     t = gi(b.vreg_rc_tag, v, -1);
-    if t >= 0 {
-        .s*.insert(t);
-    }
-}.s;
+    if t >= 0 && t < b.ops.len { .a' = si(.a, t, 1); }
+}.a;
 
 /// Collects pointer vregs pinned as ownership boundaries (`load [v - 16]` or `s1_box_take_field` arg).
-local collect_pinned_own_phis(b: IrBuilder, fn_cnt: int, exts: ExtPool) -> Set(int) = loop i {
-    initial .s: Set(int) = Set();
-    while i < b.ops.len;
-    op = gi(b.ops, i, -1);
-    if op == IR_LOAD_I64 && gi(b.imm, i, 0) == RC_HDR_OFF {
-        u0 = gi(b.a0, i, -1);
-        .s' = if u0 >= 0 then .s.insert(u0) else .s;
-    } else if (op == IR_CALL || op == IR_CALL_WORD)
-        && rc_ext_nm(exts, fn_cnt, gi(b.a0, i, -1)) == "s1_box_take_field" {
-        (cs, cl) = (gi(b.a1, i, 0), gi(b.a2, i, 0));
-        .s' = loop k {
-            initial .cur = .s;
-            while k < cl;
-            arg = gi(b.call_args, cs + k, -1);
-            .cur' = if arg >= 0 then .cur.insert(arg) else .cur;
-        }.cur;
-    }
-}.s;
+local collect_pinned_own_phis(b: IrBuilder, fn_cnt: int, exts: ExtPool) -> [int] {
+    n = b.ops.len;
+    loop i {
+        initial .a = fill_ints(n, 0);
+        while i < n;
+        op = gi(b.ops, i, -1);
+        if op == IR_LOAD_I64 && gi(b.imm, i, 0) == RC_HDR_OFF {
+            u0 = gi(b.a0, i, -1);
+            if u0 >= 0 && u0 < n { .a' = si(.a, u0, 1); }
+        } else if (op == IR_CALL || op == IR_CALL_WORD)
+            && rc_ext_nm(exts, fn_cnt, gi(b.a0, i, -1)) == "s1_box_take_field" {
+            (cs, cl) = (gi(b.a1, i, 0), gi(b.a2, i, 0));
+            .a' = loop k {
+                initial .cur = .a;
+                while k < cl;
+                arg = gi(b.call_args, cs + k, -1);
+                if arg >= 0 && arg < n { .cur' = si(.cur, arg, 1); }
+            }.cur;
+        }
+    }.a
+}
 
 /// Marks vregs inspected for RC header metadata (`imm < 0`, e.g. `-16` unique-owner checks) or mutated in
 /// place (`store_i64`/`store_f64`/`wipe`), whose ownership barrier phis must never be folded (`B209`).
@@ -139,8 +141,8 @@ local find_inv_phi_repl(b: IrBuilder, vb: [int], dom: DomTree, fn_cnt: int, exts
             && s < v
             && gi(b.secret, v, 0) == 0
             && gi(b.secret, s, 0) == 0
-            && !tag_refs.contains(v)
-            && !pinned.contains(v)
+            && gi(tag_refs, v, 0) == 0
+            && gi(pinned, v, 0) == 0
             && gi(b.types, v, TY_I64) == gi(b.types, s, TY_I64) {
             (bv, bs) = (gi(vb, v, -1), gi(vb, s, -1));
             (kv, ks) = (gi(b.vreg_rc, v, 0), gi(b.vreg_rc, s, 0));
@@ -277,65 +279,80 @@ rza_simplify_inv_rc_phis_ext(b0: IrBuilder, fn_cnt: int, exts: ExtPool) -> IrBui
 /// Simplifies trivial dominating loop-invariant `IR_BLOCK_PARAM`s in [b0] without an external symbol table.
 rza_simplify_inv_rc_phis(b0: IrBuilder) -> IrBuilder = rza_simplify_inv_rc_phis_ext(b0, 0, ext_pool_new());
 
-/// Whole-function multi-block borrowed-load RC elision wired into `rc_finish_fn`. Marks provably
-/// non-escaping, owner-covered `IR_LOAD_I64` vregs in `skip_rc` and filters them from `all_rc` (preventing
-/// empty critical-edge trampolines). Skips `@cryptosafe` functions verbatim.
-rza_elide_multiblock_loads(
-    b: IrBuilder,
-    an: RcAnalysis,
-    fn_cnt: int,
-    exts: ExtPool,
-    all_rc0: [int],
-    skip_rc0: [int],
+/// Whole-function multi-block borrowed-load RC elision operating directly on flat [RcFlatLive] bitsets.
+/// Returns `(skip_rc, elided_bs)` where `elided_bs` is empty `[]` when no loads were elided.
+rza_elide_multiblock_loads_flat(
+    b: IrBuilder, an: RcAnalysis, fl: RcFlatLive, fn_cnt: int, exts: ExtPool, skip_rc0: [int],
 ) -> ([int], [int]) {
-    if b.cryptosafe || b.ops.len == 0 || b.block_start.len == 0 {
-        return (all_rc0, skip_rc0);
+    if b.cryptosafe || b.ops.len == 0 || b.block_start.len == 0 || fl.nw == 0 {
+        return (skip_rc0, []);
     }
     meta = rza_build_load_scan_meta(b, an, fn_cnt, exts, skip_rc0);
-    if meta.use_map.len == 0 {
-        return (all_rc0, skip_rc0);
+    if meta.use_map.val.len == 0 {
+        return (skip_rc0, []);
     }
-    la_blks = for blk in 0..<b.block_start.len { compute_block_live_after(b, an, blk) };
+    n = b.ops.len;
+    la_blks = for blk in 0..<b.block_start.len { bs_compute_block_live_after(b, an, fl, blk) };
     fin = loop rd {
         initial .sk = skip_rc0;
-        initial .roots: Map(int, int) = Map();
-        initial .elided: Set(int) = Set();
+        initial .roots = fill_ints(n, -1);
+        initial .elided = fill_ints(n, 0);
+        initial .el_cnt = 0;
         initial .ch = true;
         while rd < 4 && .ch;
         st = loop k {
             initial .s = .sk;
             initial .r = .roots;
             initial .el = .elided;
+            initial .ec = .el_cnt;
             initial .c = false;
             while k < meta.cands.len;
             v = gi(meta.cands, k, -1);
-            if v >= 0 && gi(.s, v, 0) == 0 && !meta.bad_v.contains(v) {
-                uses = match meta.use_map.get(v) { #notFound -> [], xs -> xs };
+            if v >= 0 && gi(.s, v, 0) == 0 && gi(meta.bad_v, v, 0) == 0
+                && gi(meta.use_map.head, v, -1) >= 0 {
                 base = gi(b.a0, v, -1);
                 (owner, is_der) = rza_resolve_load_owner(b, an, base, .r);
-                if uses.len > 0
-                    && owner >= 0
+                if owner >= 0
                     && owner != v
-                    && rza_owner_covers_v_liveness(b, an, la_blks, meta.vb, v, owner, uses)
-                    && rza_no_conflict_while_live(b, an, la_blks, meta, v, base, owner, is_der) {
-                    (.s', .el', .c') = (si(.s, v, 1), .el.insert(v), true);
-                    if !is_der {
-                        .r' = .r.set(v, owner);
-                    }
+                    && rza_owner_covers_v_liveness(b, fl, la_blks, meta, v, owner)
+                    && rza_no_conflict_while_live(b, fl, la_blks, meta, v, base, owner, is_der) {
+                    (.s', .el', .ec', .c') = (si(.s, v, 1), si(.el, v, 1), .ec + 1, true);
+                    if !is_der { .r' = si(.r, v, owner); }
                 }
             }
         };
-        (.sk', .roots', .elided', .ch') = (st.s, st.r, st.el, st.c);
+        (.sk', .roots', .elided', .el_cnt', .ch') = (st.s, st.r, st.el, st.ec, st.c);
     };
-    if fin.elided.len == 0 { (all_rc0, skip_rc0) } else {
+    if fin.el_cnt == 0 { (skip_rc0, []) } else {
+        el_bs = loop k {
+            initial .bs = bs_new(fl.nw);
+            while k < meta.cands.len;
+            v = gi(meta.cands, k, -1);
+            if v >= 0 && gi(fin.elided, v, 0) != 0 {
+                r = gi(fl.v2rc, v, -1);
+                if r >= 0 { .bs' = bs_set(.bs, r); }
+            }
+        }.bs;
+        (fin.sk, el_bs)
+    }
+}
+
+/// Whole-function multi-block borrowed-load RC elision compatibility wrapper for external callers.
+rza_elide_multiblock_loads(
+    b: IrBuilder, an: RcAnalysis, fn_cnt: int, exts: ExtPool, all_rc0: [int], skip_rc0: [int],
+) -> ([int], [int]) {
+    if b.cryptosafe || b.ops.len == 0 || b.block_start.len == 0 {
+        return (all_rc0, skip_rc0);
+    }
+    (fl, _, _) = rc_solve_liveness_flat(b, an.vrc);
+    (sk1, el_bs) = rza_elide_multiblock_loads_flat(b, an, fl, fn_cnt, exts, skip_rc0);
+    if el_bs.len == 0 { (all_rc0, skip_rc0) } else {
         all_rc1 = loop k {
             initial .out: [int] = [];
             while k < all_rc0.len;
             v = gi(all_rc0, k, -1);
-            if !fin.elided.contains(v) {
-                .out*.push(v);
-            }
+            if gi(sk1, v, 0) == 0 || gi(skip_rc0, v, 0) != 0 { .out*.push(v); }
         }.out;
-        (all_rc1, fin.sk)
+        (all_rc1, sk1)
     }
 }

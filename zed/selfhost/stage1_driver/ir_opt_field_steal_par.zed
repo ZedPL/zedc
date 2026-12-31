@@ -1,0 +1,343 @@
+//! Parallel whole-workspace CSR, unreclaimable scan, packed bitsets, and unique-box return analysis helpers
+//! for `stage1_driver.ir_opt_field_steal` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, inc_i, si};
+import ir.{IR, IrFunc};
+import stage1_driver.s1_incr_cache_io.{ws_par_resolve_jobs};
+import stage1_driver.ir_opt_rc_coalesce.{rc_has_uncounted_alias, rc_inst_uses_vreg};
+import stage1_driver.ir_opt_sroa_fip_helpers.{
+    UniqueRetSummary,
+    fs_analyze_unique_box_returns,
+    fs_empty_ret_summary,
+    fs_local_box_alloc_info,
+};
+
+local FS_PAR_MIN = 256;
+
+local struct CsrShard { ecal: [int], efn: [int] }
+local struct BitsShard { bits: [int] }
+local struct UboxShard { idxs: [int], nws: [int], pms: [int] }
+
+local chunk_lo(c: int, n: int, nc: int) -> int = (c * n) div nc else #divByZero -> @sentinel 0;
+
+/// Returns the number of 60-bit words required to hold [n] bit flags.
+fs_bitset_words(n: int) -> int = if n <= 0 then 0 else (n + 59) div 60;
+
+/// Sets bit [idx] in 60-bit-per-word packed bitset [bs].
+fs_bitset_set(bs: [int], idx: int) -> [int] = if idx < 0 { bs } else {
+    w = idx div 60;
+    si(bs, w, bitOr(gi(bs, w, 0), shl(1, idx mod 60)))
+};
+
+/// Returns `true` iff bit [idx] is set in packed bitset [bs].
+fs_bitset_has(bs: [int], idx: int) -> bool = idx >= 0
+    && bitAnd(shr(gi(bs, idx div 60, 0), idx mod 60), 1) != 0;
+
+/// Bitwise-ORs packed bitset [b] into [a].
+fs_bitset_or(a: [int], b: [int]) -> [int] = loop k {
+    initial .x = a;
+    while k < a.len && k < b.len;
+    .x' = si(.x, k, bitOr(gi(.x, k, 0), gi(b, k, 0)));
+}.x;
+
+/// Expands packed bitset [bs] into an `[int]` 0/1 flag array of length [n].
+fs_bitset_expand(bs: [int], n: int) -> [int] = for i in 0..<n { if fs_bitset_has(bs, i) then 1 else 0 };
+
+local build_csr_serial(irs: [IrFunc], fc: int) -> ([int], [int]) {
+    p1 = loop f {
+        initial .deg = fill_ints(fc, 0);
+        initial .mk = fill_ints(fc, -1);
+        while f < fc && f < irs.len;
+        irf = irs[f];
+        st = loop i {
+            initial .d = .deg;
+            initial .m = .mk;
+            while i < irf.ops.len;
+            if gi(irf.ops, i, -1) == IR[#call] {
+                cal = gi(irf.a0, i, -1);
+                if cal >= 0 && cal < fc && gi(.m, cal, -1) != f {
+                    (.d', .m') = (inc_i(.d, cal), si(.m, cal, f));
+                }
+            }
+        };
+        (.deg', .mk') = (st.d, st.m);
+    };
+    pf = loop cal {
+        initial .off = fill_ints(fc + 1, 0);
+        initial .acc = 0;
+        while cal < fc;
+        nxt = .acc + gi(p1.deg, cal, 0);
+        (.off', .acc') = (si(.off, cal + 1, nxt), nxt);
+    };
+    p2 = loop f {
+        initial .cs = fill_ints(pf.acc, 0);
+        initial .cur = pf.off;
+        initial .mk = fill_ints(fc, -1);
+        while f < fc && f < irs.len;
+        irf = irs[f];
+        st = loop i {
+            initial .c = .cs;
+            initial .w = .cur;
+            initial .m = .mk;
+            while i < irf.ops.len;
+            if gi(irf.ops, i, -1) == IR[#call] {
+                cal = gi(irf.a0, i, -1);
+                if cal >= 0 && cal < fc && gi(.m, cal, -1) != f {
+                    pos = gi(.w, cal, 0);
+                    (.c', .w', .m') = (si(.c, pos, f), si(.w, cal, pos + 1), si(.m, cal, f));
+                }
+            }
+        };
+        (.cs', .cur', .mk') = (st.c, st.w, st.m);
+    };
+    (pf.off, p2.cs)
+}
+
+local csr_shard(irs: [IrFunc], fc: int, lo: int, hi: int) -> CsrShard {
+    r = loop {
+        initial f = lo;
+        initial .mk = fill_ints(fc, -1);
+        initial .ec: [int] = [];
+        initial .ef: [int] = [];
+        while f >= 0 && f < hi && f < irs.len;
+        irf = irs[f];
+        st = loop i {
+            initial .m = .mk;
+            initial .c = .ec;
+            initial .fn = .ef;
+            while i < irf.ops.len;
+            if gi(irf.ops, i, -1) == IR[#call] {
+                cal = gi(irf.a0, i, -1);
+                if cal >= 0 && cal < fc && gi(.m, cal, -1) != f {
+                    (.m', .c', .fn') = (si(.m, cal, f), .c.push(cal), .fn.push(f));
+                }
+            }
+        };
+        (.mk', .ec', .ef', f') = (st.m, st.c, st.fn, f + 1);
+    };
+    CsrShard(ecal: r.ec, efn: r.ef)
+}
+
+/// Builds a deduplicated CSR caller index `(off, callers)` in parallel when `jobs > 1 && min(fc, irs.len) >=
+/// 256`, matching serial order bit-for-bit.
+fs_build_callers_csr_par(irs: [IrFunc], fc: int) -> ([int], [int]) {
+    (n_lim, jobs) = (min(fc, irs.len), ws_par_resolve_jobs());
+    if jobs <= 1 || n_lim < FS_PAR_MIN { build_csr_serial(irs, fc) } else {
+        (w, nc) = (min(jobs, n_lim), min(min(jobs, n_lim) * 2, n_lim));
+        shards = (for c in 0..<nc { c }).parMap(
+            (c: int) -> csr_shard(irs, fc, chunk_lo(c, n_lim, nc), chunk_lo(c + 1, n_lim, nc)),
+            w,
+        );
+        deg = loop s {
+            initial .d = fill_ints(fc, 0);
+            while s < shards.len;
+            ec = shards[s].ecal;
+            .d' = loop k {
+                initial .a = .d;
+                while k < ec.len;
+                .a' = inc_i(.a, gi(ec, k, 0));
+            }.a;
+        }.d;
+        pf = loop cal {
+            initial .off = fill_ints(fc + 1, 0);
+            initial .acc = 0;
+            while cal < fc;
+            nxt = .acc + gi(deg, cal, 0);
+            (.off', .acc') = (si(.off, cal + 1, nxt), nxt);
+        };
+        cs = loop s {
+            initial .c = fill_ints(pf.acc, 0);
+            initial .cur = pf.off;
+            while s < shards.len;
+            (ec, ef) = (shards[s].ecal, shards[s].efn);
+            st = loop k {
+                initial .ca = .c;
+                initial .wa = .cur;
+                while k < ec.len && k < ef.len;
+                cal = gi(ec, k, 0);
+                pos = gi(.wa, cal, 0);
+                (.ca', .wa') = (si(.ca, pos, gi(ef, k, 0)), si(.wa, cal, pos + 1));
+            };
+            (.c', .cur') = (st.ca, st.wa);
+        }.c;
+        (pf.off, cs)
+    }
+}
+
+local unreclaim_shard(irs: [IrFunc], fc: int, nw: int, lo: int, hi: int) -> BitsShard {
+    bs = loop {
+        initial f = lo;
+        initial .b = fill_ints(nw, 0);
+        while f >= 0 && f < hi && f < irs.len;
+        irf = irs[f];
+        b0 = if irf.cryptosafe || irf.ops.len == 0 then fs_bitset_set(.b, f) else .b;
+        .b' = loop i {
+            initial .x = b0;
+            while i < irf.ops.len;
+            op = gi(irf.ops, i, -1);
+            t = if op == IR[#sym_addr_pc32] || op == IR[#sym_addr_abs64] {
+                gi(irf.imm, i, -1)
+            } else if op == IR[#tail_call] || op == IR[#call_word] || irf.cryptosafe && op == IR[#call] {
+                gi(irf.a0, i, -1)
+            } else { -1 };
+            .x' = if t >= 0 && t < fc then fs_bitset_set(.x, t) else .x;
+        }.x;
+        f' = f + 1;
+    }.b;
+    BitsShard(bits: bs)
+}
+
+/// Scans [irs] for functions ineligible for parameter ownership reclaim (parallel when `jobs > 1 && lim >=
+/// 256`).
+fs_collect_unreclaimable_par(irs: [IrFunc], fc: int, jobs: int) -> [int] {
+    n_lim = min(fc, irs.len);
+    if jobs <= 1 || n_lim < FS_PAR_MIN {
+        loop f {
+            initial .b = fill_ints(fc, 0);
+            while f < fc && f < irs.len;
+            irf = irs[f];
+            b0 = if irf.cryptosafe || irf.ops.len == 0 then si(.b, f, 1) else .b;
+            .b' = loop i {
+                initial .x = b0;
+                while i < irf.ops.len;
+                op = gi(irf.ops, i, -1);
+                t = if op == IR[#sym_addr_pc32] || op == IR[#sym_addr_abs64] {
+                    gi(irf.imm, i, -1)
+                } else if op == IR[#tail_call] || op == IR[#call_word] || irf.cryptosafe && op == IR[#call] {
+                    gi(irf.a0, i, -1)
+                } else { -1 };
+                .x' = if t >= 0 && t < fc then si(.x, t, 1) else .x;
+            }.x;
+        }.b
+    } else {
+        (w, nc, nw) = (min(jobs, n_lim), min(min(jobs, n_lim) * 4, n_lim), fs_bitset_words(fc));
+        shards = (for c in 0..<nc { c }).parMap(
+            (c: int) -> unreclaim_shard(irs, fc, nw, chunk_lo(c, n_lim, nc), chunk_lo(c + 1, n_lim, nc)),
+            w,
+        );
+        merged = loop s {
+            initial .acc = fill_ints(nw, 0);
+            while s < shards.len;
+            .acc' = fs_bitset_or(.acc, shards[s].bits);
+        }.acc;
+        fs_bitset_expand(merged, fc)
+    }
+}
+
+local is_fresh_box_for_ret(f: IrFunc, v: int) -> bool = !rc_has_uncounted_alias(f, v)
+    && loop j {
+        initial .ok = true;
+        while j < f.ops.len && .ok;
+        if rc_inst_uses_vreg(f, j, v) {
+            op = gi(f.ops, j, -1);
+            .ok' = (op == IR[#store_i64] || op == IR[#store_f64])
+                && gi(f.a0, j, -1) == v
+                && gi(f.a1, j, -1) != v
+                || (op == IR[#load_i64] || op == IR[#load_f64]) && gi(f.a0, j, -1) == v
+                || op == IR[#ret] && gi(f.a0, j, -1) == v;
+        }
+    }.ok;
+
+local analyze_one_unique_ret(
+    f: IrFunc, en: [Utf8String], fc: int, fi: int, nw: [int], pm: [int], uq: [int],
+) -> (bool, int, int) {
+    if f.cryptosafe || f.ops.len == 0 || f.num_blocks <= 0 { (false, -1, -1) } else {
+        ex = loop b {
+            initial .ok = true;
+            initial .cnt = 0;
+            initial .fw = -1;
+            initial .fp = -2;
+            while b < f.num_blocks && .ok;
+            (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+            ti = bs + bl - 1;
+            op = if bl > 0 then gi(f.ops, ti, -1) else -1;
+            if op == IR[#ret] {
+                rv = gi(f.a0, ti, -1);
+                (bw0, bp0) = fs_local_box_alloc_info(f, en, fc, rv);
+                (bw, bp) = if bw0 >= 1 && is_fresh_box_for_ret(f, rv) then (bw0, bp0) else (-1, -1);
+                if bw < 1 || .fw >= 1 && .fw != bw { .ok' = false; } else {
+                    (.cnt', .fw', .fp') = (.cnt + 1, bw,
+                        if .fp == -2 then bp else if .fp == bp then .fp else -1);
+                }
+            } else if op == IR[#tail_call] {
+                cal = gi(f.a0, ti, -1);
+                if cal != fi {
+                    (bw, bp) = if cal >= 0 && cal < fc && gi(uq, cal, 0) == 1 then (
+                        gi(nw, cal, -1), gi(pm, cal, -1),
+                    ) else (-1, -1);
+                    if bw < 1 || .fw >= 1 && .fw != bw { .ok' = false; } else {
+                        (.cnt', .fw', .fp') = (.cnt + 1, bw,
+                            if .fp == -2 then bp else if .fp == bp then .fp else -1);
+                    }
+                }
+            } else if op == IR[#ret_word] || op == IR[#tail_call_indirect] { .ok' = false; }
+        };
+        (ex.ok && ex.cnt > 0 && ex.fw >= 1, ex.fw, ex.fp)
+    }
+}
+
+local ubox_shard(
+    irs: [IrFunc], en: [Utf8String], fc: int, nw: [int], pm: [int], uq: [int], lo: int, hi: int,
+) -> UboxShard {
+    r = loop {
+        initial fi = lo;
+        initial .idxs: [int] = [];
+        initial .nws: [int] = [];
+        initial .pms: [int] = [];
+        while fi >= 0 && fi < hi && fi < irs.len;
+        if gi(uq, fi, 0) == 0 {
+            (ok, fw, fp) = analyze_one_unique_ret(irs[fi], en, fc, fi, nw, pm, uq);
+            if ok { (.idxs', .nws', .pms') = (.idxs.push(fi), .nws.push(fw), .pms.push(fp)); }
+        }
+        fi' = fi + 1;
+    };
+    UboxShard(idxs: r.idxs, nws: r.nws, pms: r.pms)
+}
+
+/// Computes whole-program unique `S1_KIND_BOX` return metadata in parallel when `jobs > 1 && fc >= 256`,
+/// producing bit-identical results to [fs_analyze_unique_box_returns].
+fs_analyze_unique_box_returns_par(irs: [IrFunc], en: [Utf8String], fc: int) -> UniqueRetSummary {
+    jobs = ws_par_resolve_jobs();
+    if irs.len != fc || fc <= 0 { fs_empty_ret_summary() } else if jobs <= 1 || fc < FS_PAR_MIN {
+        fs_analyze_unique_box_returns(irs, en, fc)
+    } else {
+        (w, nc) = (min(jobs, fc), min(min(jobs, fc) * 4, fc));
+        cidxs = for c in 0..<nc { c };
+        fin = loop rd {
+            initial .nw = fill_ints(fc, -1);
+            initial .pm = fill_ints(fc, -1);
+            initial .uq = fill_ints(fc, 0);
+            initial .go = true;
+            while rd < 4 && .go;
+            (cnw, cpm, cuq) = (.nw, .pm, .uq);
+            shards = cidxs.parMap(
+                (c: int) -> ubox_shard(
+                    irs, en, fc, cnw, cpm, cuq, chunk_lo(c, fc, nc), chunk_lo(c + 1, fc, nc),
+                ),
+                w,
+            );
+            mg = loop s {
+                initial .nnw = cnw;
+                initial .npm = cpm;
+                initial .nuq = cuq;
+                initial .ch = false;
+                while s < shards.len;
+                sh = shards[s];
+                p = loop k {
+                    initial .a = .nnw;
+                    initial .b = .npm;
+                    initial .u = .nuq;
+                    while k < sh.idxs.len;
+                    fi = gi(sh.idxs, k, -1);
+                    (.a', .b', .u') = (si(.a, fi, gi(sh.nws, k, -1)), si(.b, fi, gi(sh.pms, k, -1)),
+                        si(.u, fi, 1));
+                };
+                (.nnw', .npm', .nuq', .ch') = (p.a, p.b, p.u, .ch || sh.idxs.len > 0);
+            };
+            (.nw', .pm', .uq', .go') = (mg.nnw, mg.npm, mg.nuq, mg.ch);
+        };
+        UniqueRetSummary(nw: fin.nw, pm: fin.pm, uniq: fin.uq)
+    }
+}

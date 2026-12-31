@@ -1,0 +1,463 @@
+//! Pure per-shard Kleene summary delta accumulators and deterministic shard-order mergers (`PortCaps = []`)
+//! for `ir_opt_int_range_ws`, `ir_opt_bigint_elim`, and `v4_opt_pure`.
+//!
+//! Eliminates 39k-element `[V4AnalItem]` / `[FullRange]` wave materialization and micro-wave pin/unpin
+//! storms by folding each reachable function's call-argument bounds, return/box-field bounds, and sparse
+//! `[int]` array-write summaries immediately inside coarse parallel shards, then merging compact deltas in
+//! deterministic shard order.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc};
+import stage1_driver.ir_opt_bigint_elim_facts.{
+    BI_K, FullRange, WsSeed, eval_ret_box_field, in_safe_i62,
+};
+import stage1_driver.ir_opt_v2_helpers_ext.{ArrIntSummary, WRec};
+import stage1_driver.ir_opt_v3_licm_unroll_ext.{v3_arr_bucket};
+import stage1_driver.lower_frames.{ExtPool};
+
+local K_MAX_W = 256;
+
+/// Compact sparse per-shard direct-call argument bounds delta (zero dense `fc * 16` allocs per shard).
+struct KleeneParamDelta { p_sl: [int], p_fl: [int], p_lo: [int], p_hi: [int], a_u0: [int], a_u2: [int] }
+
+/// Compact sparse per-shard return/box-field bounds delta (`r0` and `r1` non-zero 4-int slot writes).
+struct KleeneRetDelta {
+    r0_b: [int], r0_k: [int], r0_lo: [int], r0_hi: [int], r0_nb: [int],
+    r1_b: [int], r1_k: [int], r1_lo: [int], r1_hi: [int], r1_nb: [int],
+}
+
+local struct V4FldAcc { seen: bool, ok: bool, nb: int, lo: int, hi: int }
+
+/// Returns an empty [KleeneParamDelta].
+kleene_param_delta_empty() -> KleeneParamDelta = KleeneParamDelta(
+    p_sl: [], p_fl: [], p_lo: [], p_hi: [], a_u0: [], a_u2: [],
+);
+
+/// Returns an empty [KleeneRetDelta].
+kleene_ret_delta_empty() -> KleeneRetDelta = KleeneRetDelta(
+    r0_b: [], r0_k: [], r0_lo: [], r0_hi: [], r0_nb: [],
+    r1_b: [], r1_k: [], r1_lo: [], r1_hi: [], r1_nb: [],
+);
+
+/// Collects ascending reachable function indices `f in 0..<fc` with `reach[f] == 1`.
+kleene_collect_active(fc: int, reach: [int]) -> [int] = loop f {
+    initial .out: [int] = [];
+    while f < fc;
+    if gi(reach, f, 0) == 1 {
+        .out' = .out.push(f);
+    }
+}.out;
+
+/// Computes contiguous shard boundary `(c * n) div nc` for shard index [c] in `0..=nc`.
+kleene_chunk_bound(c: int, n: int, nc: int) -> int = (c * n) div nc else #divByZero -> @sentinel 0;
+
+/// Records direct-call argument bounds of call `(u0, u1, u2)` into sparse shard delta [pd].
+kleene_record_call_args(
+    irf: IrFunc,
+    valid: bool,
+    st: FullRange,
+    u0: int,
+    u1: int,
+    u2: int,
+    pd: KleeneParamDelta,
+) -> KleeneParamDelta {
+    mp = BI_K[#mp];
+    lim = if u2 < mp then u2 else mp;
+    base = u0 * mp;
+    r = loop p {
+        initial .sl = pd.p_sl;
+        initial .fl = pd.p_fl;
+        initial .lo = pd.p_lo;
+        initial .hi = pd.p_hi;
+        while p < lim;
+        av = gi(irf.call_args, u1 + p, -1);
+        nb_ok = valid && av >= 0 && gi(st.nb, av, 0) != 0;
+        kn_ok = valid && av >= 0 && gi(st.known, av, 0) == 1;
+        flv = (if kn_ok then 1 else 0) + (if nb_ok then 2 else 0);
+        alo = if kn_ok then gi(st.lo, av, 0) else 0;
+        ahi = if kn_ok then gi(st.hi, av, 0) else 0;
+        (.sl', .fl', .lo', .hi') = (.sl.push(base + p), .fl.push(flv), .lo.push(alo), .hi.push(ahi));
+    };
+    if u2 < mp {
+        KleeneParamDelta(
+            p_sl: r.sl, p_fl: r.fl, p_lo: r.lo, p_hi: r.hi,
+            a_u0: pd.a_u0.push(u0), a_u2: pd.a_u2.push(u2),
+        )
+    } else {
+        KleeneParamDelta(
+            p_sl: r.sl, p_fl: r.fl, p_lo: r.lo, p_hi: r.hi, a_u0: pd.a_u0, a_u2: pd.a_u2,
+        )
+    }
+}
+
+/// Appends one non-zero `r0` 4-int slot `(b, good, lo, hi, nb)` into [rd] (no-op when all zero).
+kleene_push_ret_r0(rd: KleeneRetDelta, b: int, good: bool, lo: int, hi: int, nb: int) -> KleeneRetDelta = if
+    good {
+    rd with {
+        r0_b = rd.r0_b.push(b), r0_k = rd.r0_k.push(1), r0_lo = rd.r0_lo.push(lo),
+        r0_hi = rd.r0_hi.push(hi), r0_nb = rd.r0_nb.push(1),
+    }
+} else if nb == 1 {
+    rd with {
+        r0_b = rd.r0_b.push(b), r0_k = rd.r0_k.push(0), r0_lo = rd.r0_lo.push(0),
+        r0_hi = rd.r0_hi.push(0), r0_nb = rd.r0_nb.push(1),
+    }
+} else { rd };
+
+/// Appends one non-zero `r1` 4-int slot `(b, good, lo, hi, nb)` into [rd] (no-op when all zero).
+kleene_push_ret_r1(rd: KleeneRetDelta, b: int, good: bool, lo: int, hi: int, nb: int) -> KleeneRetDelta = if
+    good {
+    rd with {
+        r1_b = rd.r1_b.push(b), r1_k = rd.r1_k.push(1), r1_lo = rd.r1_lo.push(lo),
+        r1_hi = rd.r1_hi.push(hi), r1_nb = rd.r1_nb.push(1),
+    }
+} else if nb == 1 {
+    rd with {
+        r1_b = rd.r1_b.push(b), r1_k = rd.r1_k.push(0), r1_lo = rd.r1_lo.push(0),
+        r1_hi = rd.r1_hi.push(0), r1_nb = rd.r1_nb.push(1),
+    }
+} else { rd };
+
+/// Deterministically merges sparse per-shard [pds] into dense `(seen, ok, nlo, nhi, nnb)` arrays.
+kleene_merge_param_deltas(fc: int, pds: [KleeneParamDelta]) -> ([int], [int], [int], [int], [int]) {
+    (mp, safe) = (BI_K[#mp], BI_K[#safe]);
+    slots = fc * mp;
+    m = loop w {
+        initial .s = fill_ints(slots, 0);
+        initial .o = fill_ints(slots, 1);
+        initial .lo = fill_ints(slots, safe);
+        initial .hi = fill_ints(slots, 0 - safe);
+        initial .nb = fill_ints(slots, 1);
+        initial .ma = fill_ints(fc, mp);
+        while w < pds.len;
+        pd = pds[w];
+        st1 = loop k {
+            initial .s1 = .s;
+            initial .o1 = .o;
+            initial .lo1 = .lo;
+            initial .hi1 = .hi;
+            initial .nb1 = .nb;
+            while k < pd.p_sl.len;
+            sl = gi(pd.p_sl, k, -1);
+            if sl >= 0 && sl < slots {
+                fl = gi(pd.p_fl, k, 0);
+                kn_ok = bitAnd(fl, 1) != 0;
+                nb_ok = bitAnd(fl, 2) != 0;
+                .s1' = if gi(.s1, sl, 0) == 0 then si(.s1, sl, 1) else .s1;
+                .nb1' = if !nb_ok && gi(.nb1, sl, 0) != 0 then si(.nb1, sl, 0) else .nb1;
+                if gi(.o1, sl, 0) != 0 {
+                    if kn_ok {
+                        (alo, ahi) = (gi(pd.p_lo, k, 0), gi(pd.p_hi, k, 0));
+                        .lo1' = if alo < gi(.lo1, sl, safe) then si(.lo1, sl, alo) else .lo1;
+                        .hi1' = if ahi > gi(.hi1, sl, 0 - safe) then si(.hi1, sl, ahi) else .hi1;
+                    } else {
+                        .o1' = si(.o1, sl, 0);
+                    }
+                }
+            }
+        };
+        ma1 = loop k {
+            initial .ma2 = .ma;
+            while k < pd.a_u0.len;
+            (u0, u2) = (gi(pd.a_u0, k, -1), gi(pd.a_u2, k, mp));
+            if u0 >= 0 && u0 < fc && u2 < gi(.ma2, u0, mp) {
+                .ma2' = si(.ma2, u0, if u2 < 0 then 0 else u2);
+            }
+        }.ma2;
+        (.s', .o', .lo', .hi', .nb', .ma') = (st1.s1, st1.o1, st1.lo1, st1.hi1, st1.nb1, ma1);
+    };
+    fin = loop u0 {
+        initial .o = m.o;
+        initial .nb = m.nb;
+        while u0 < fc;
+        mu = gi(m.ma, u0, mp);
+        if mu < mp {
+            base = u0 * mp;
+            sub = loop {
+                initial p = mu;
+                initial .o2 = .o;
+                initial .nb2 = .nb;
+                while p < mp;
+                sl = base + p;
+                .o2' = if gi(.o2, sl, 0) != 0 then si(.o2, sl, 0) else .o2;
+                .nb2' = if gi(.nb2, sl, 0) != 0 then si(.nb2, sl, 0) else .nb2;
+                p' = p + 1;
+            };
+            (.o', .nb') = (sub.o2, sub.nb2);
+        }
+    };
+    (m.s, fin.o, m.lo, m.hi, fin.nb)
+}
+
+local apply_ret_slots(
+    dst0: [int],
+    bs: [int],
+    ks: [int],
+    los: [int],
+    his: [int],
+    nbs: [int],
+) -> [int] = loop k {
+    initial .a = dst0;
+    while k < bs.len;
+    b = gi(bs, k, -1);
+    if b >= 0 && b + 3 < .a.len {
+        kv = gi(ks, k, 0);
+        a1 = if kv != 0 then si(.a, b, kv) else .a;
+        lv = gi(los, k, 0);
+        a2 = if lv != 0 then si(a1, b + 1, lv) else a1;
+        hv = gi(his, k, 0);
+        a3 = if hv != 0 then si(a2, b + 2, hv) else a2;
+        .a' = si(a3, b + 3, gi(nbs, k, 0));
+    }
+}.a;
+
+/// Deterministically merges disjoint per-shard [rds] into dense `(r0, r1)` arrays.
+kleene_merge_ret_deltas(r0_len: int, r1_len: int, rds: [KleeneRetDelta]) -> ([int], [int]) {
+    m = loop w {
+        initial .r0 = fill_ints(r0_len, 0);
+        initial .r1 = fill_ints(r1_len, 0);
+        while w < rds.len;
+        rd = rds[w];
+        .r0' = apply_ret_slots(.r0, rd.r0_b, rd.r0_k, rd.r0_lo, rd.r0_hi, rd.r0_nb);
+        .r1' = apply_ret_slots(.r1, rd.r1_b, rd.r1_k, rd.r1_lo, rd.r1_hi, rd.r1_nb);
+    };
+    (m.r0, m.r1)
+}
+
+local join_wrec_k(a: WRec, k: int, lo: int, hi: int, nb: int) -> WRec {
+    ok = a.k == 1 && k == 1;
+    WRec(
+        ilo: a.ilo,
+        ihi: a.ihi,
+        k: if ok then 1 else 0,
+        lo: if ok then min(a.lo, lo) else 0,
+        hi: if ok then max(a.hi, hi) else 0,
+        nb: if ok || a.nb == 1 && nb == 1 then 1 else 0,
+    )
+}
+
+local upsert_ws_rec(
+    xs: [WRec],
+    ilo: int,
+    ihi: int,
+    k: int,
+    lo: int,
+    hi: int,
+    nb: int,
+    allow_bucket: bool,
+) -> [WRec] {
+    exact_h = loop j {
+        initial .h = -1;
+        while j < xs.len && .h < 0;
+        .h' = if xs[j].ilo == ilo && xs[j].ihi == ihi then j else .h;
+    }.h;
+    if exact_h >= 0 && exact_h < xs.len {
+        return xs.set(exact_h, join_wrec_k(xs[exact_h], k, lo, hi, nb)) else #outOfBounds -> @sentinel xs;
+    }
+    adj_h = if !allow_bucket { -1 } else {
+        bk = v3_arr_bucket(k, lo, hi);
+        loop j {
+            initial .h = -1;
+            while j < xs.len && .h < 0;
+            w = xs[j];
+            touch = w.ilo <= ihi + 1 && ilo <= w.ihi + 1;
+            same = w.k == k && w.lo == lo && w.hi == hi && w.nb == nb;
+            b_ok = bk > 0 && xs.len >= 48 && v3_arr_bucket(w.k, w.lo, w.hi) == bk;
+            .h' = if touch && (same || b_ok) then j else .h;
+        }.h
+    };
+    if adj_h >= 0 && adj_h < xs.len {
+        w = xs[adj_h];
+        nw = join_wrec_k(w, k, lo, hi, nb) with { ilo = min(w.ilo, ilo), ihi = max(w.ihi, ihi) };
+        xs.set(adj_h, nw) else #outOfBounds -> @sentinel xs
+    } else {
+        (l1, h1, n1) = (
+            if k == 1 then lo else 0,
+            if k == 1 then hi else 0,
+            if k == 1 || nb == 1 then 1 else 0,
+        );
+        xs.push(WRec(ilo:, ihi:, k:, lo: l1, hi: h1, nb: n1))
+    }
+}
+
+local collapse_ws_all(sums: [ArrIntSummary]) -> [WRec] {
+    r = loop s {
+        initial .cnt = 0;
+        initial .acc = WRec(ilo: 0, ihi: BI_K[#len], k: 0, lo: 0, hi: 0, nb: 0);
+        while s < sums.len;
+        ws = sums[s].ws;
+        sub = loop j {
+            initial .c = .cnt;
+            initial .a = .acc;
+            while j < ws.len;
+            w = ws[j];
+            na = if .c == 0 {
+                WRec(ilo: 0, ihi: BI_K[#len], k: w.k, lo: w.lo, hi: w.hi, nb: w.nb)
+            } else { join_wrec_k(.a, w.k, w.lo, w.hi, w.nb) };
+            (.c', .a') = (.c + 1, na);
+        };
+        (.cnt', .acc') = (sub.c, sub.a);
+    };
+    if r.cnt == 0 then [] else [r.acc]
+}
+
+local merge_ccs_shards(sums: [ArrIntSummary]) -> [WRec] = loop s {
+    initial .ccs: [WRec] = [];
+    initial .idx: Map(int, int) = Map();
+    while s < sums.len;
+    sc = sums[s].ccs;
+    sub = loop j {
+        initial .c = .ccs;
+        initial .m = .idx;
+        while j < sc.len;
+        w = sc[j];
+        match .m.get(w.ilo) {
+            #notFound -> {
+                pos0 = .c.len;
+                (.c', .m') = (.c.push(w), .m.set(w.ilo, pos0));
+            },
+            pos -> if pos >= 0 && pos < .c.len {
+                .c' = .c.set(pos, join_wrec_k(.c[pos], w.k, w.lo, w.hi, w.nb))
+                    else #outOfBounds -> @sentinel .c;
+            },
+        };
+    };
+    (.ccs', .idx') = (sub.c, sub.m);
+}.ccs;
+
+/// Deterministically merges shard-local [ArrIntSummary]s in shard order with canonical global collapse.
+kleene_merge_arr_summaries(
+    sums: [ArrIntSummary],
+    invs: [bool],
+    fn_cc: [int],
+    allow_bucket: bool,
+) -> ArrIntSummary {
+    ccs = merge_ccs_shards(sums);
+    any_inv = loop s {
+        initial .h = false;
+        while s < invs.len && !.h;
+        .h' = invs[s];
+    }.h;
+    if any_inv {
+        return ArrIntSummary(
+            global_only: true,
+            ws: [WRec(ilo: 0, ihi: BI_K[#len], k: 0, lo: 0, hi: 0, nb: 0)],
+            ccs:,
+            fn_cc:,
+        );
+    }
+    any_g = loop s {
+        initial .g = false;
+        while s < sums.len && !.g;
+        .g' = sums[s].global_only;
+    }.g;
+    if any_g {
+        return ArrIntSummary(global_only: true, ws: collapse_ws_all(sums), ccs:, fn_cc:);
+    }
+    m = loop s {
+        initial .g = false;
+        initial .ws: [WRec] = [];
+        while s < sums.len && !.g;
+        sws = sums[s].ws;
+        sub = loop j {
+            initial .g2 = .g;
+            initial .xs = .ws;
+            while j < sws.len && !.g2;
+            w = sws[j];
+            nx = upsert_ws_rec(.xs, w.ilo, w.ihi, w.k, w.lo, w.hi, w.nb, allow_bucket);
+            if nx.len > K_MAX_W {
+                .g2' = true;
+            } else {
+                .xs' = nx;
+            }
+        };
+        (.g', .ws') = (sub.g2, sub.xs);
+    };
+    if m.g {
+        ArrIntSummary(global_only: true, ws: collapse_ws_all(sums), ccs:, fn_cc:)
+    } else {
+        ArrIntSummary(global_only: false, ws: m.ws, ccs:, fn_cc:)
+    }
+}
+
+local mk_v4_fa(ok: bool) -> V4FldAcc = V4FldAcc(
+    seen: false, ok:, nb: if ok then 1 else 0, lo: BI_K[#safe], hi: 0 - BI_K[#safe],
+);
+
+local jfa_v4(fa: V4FldAcc, k: int, lo: int, hi: int, nb: int) -> V4FldAcc = if k == 1 {
+    fa with { seen = true, lo = min(fa.lo, lo), hi = max(fa.hi, hi) }
+} else { fa with { ok = false, nb = if nb == 0 then 0 else fa.nb } };
+
+local jfa_v4_slot(fa: V4FldAcc, arr: [int], b: int) -> V4FldAcc =
+    jfa_v4(fa, gi(arr, b, 0), gi(arr, b + 1, 0), gi(arr, b + 2, 0), gi(arr, b + 3, 0));
+
+local push_v4_r0(rd: KleeneRetDelta, b: int, fa: V4FldAcc) -> KleeneRetDelta =
+    kleene_push_ret_r0(rd, b, fa.seen && fa.ok && in_safe_i62(fa.lo, fa.hi), fa.lo, fa.hi, fa.nb);
+
+local push_v4_r1(rd: KleeneRetDelta, b: int, fa: V4FldAcc) -> KleeneRetDelta =
+    kleene_push_ret_r1(rd, b, fa.seen && fa.ok && in_safe_i62(fa.lo, fa.hi), fa.lo, fa.hi, fa.nb);
+
+/// Sparse shard-local fold matching `v4_fold_fn_calls_rets_flat` bit-for-bit without dense `fc * 16` allocs.
+kleene_v4_fold_fn_delta(
+    irf: IrFunc,
+    f: int,
+    fc: int,
+    exts: ExtPool,
+    elig: [int],
+    st: FullRange,
+    ws: WsSeed,
+    pd0: KleeneParamDelta,
+    rd0: KleeneRetDelta,
+) -> (KleeneParamDelta, KleeneRetDelta) {
+    (fa0, bad) = (mk_v4_fa(!irf.cryptosafe), mk_v4_fa(false));
+    res = loop i {
+        initial .pd = pd0;
+        initial .r0 = fa0;
+        initial .r1 = fa0;
+        initial .b0 = fa0;
+        initial .b1 = fa0;
+        initial .b2 = fa0;
+        while i < irf.ops.len;
+        (op, u0, u1, u2) = (gi(irf.ops, i, -1), gi(irf.a0, i, -1), gi(irf.a1, i, 0), gi(irf.a2, i, 0));
+        if (op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call]) && u0 >= 0 && u0 < fc {
+            if gi(elig, u0, 0) == 1 {
+                .pd' = kleene_record_call_args(irf, true, st, u0, u1, u2, .pd);
+            }
+            if op == IR[#tail_call] && u0 != f {
+                bb = fc * 4 + u0 * 12;
+                .r0' = jfa_v4_slot(.r0, ws.r0, u0 * 4);
+                .r1' = jfa_v4_slot(.r1, ws.r1, u0 * 4);
+                .b0' = jfa_v4_slot(.b0, ws.r0, bb);
+                .b1' = jfa_v4_slot(.b1, ws.r0, bb + 4);
+                .b2' = jfa_v4_slot(.b2, ws.r0, bb + 8);
+            }
+        } else if op == IR[#ret] || op == IR[#ret_word] {
+            .r0' = if u0 >= 0 {
+                jfa_v4(.r0, gi(st.known, u0, 0), gi(st.lo, u0, 0), gi(st.hi, u0, 0), gi(st.nb, u0, 0))
+            } else { bad };
+            if op == IR[#ret_word] {
+                .r1' = if u1 >= 0 {
+                    jfa_v4(.r1, gi(st.known, u1, 0), gi(st.lo, u1, 0), gi(st.hi, u1, 0), gi(st.nb, u1, 0))
+                } else { bad };
+                (.b0', .b1', .b2') = (bad, bad, bad);
+            } else {
+                (k0, l0_b, h0_b, n0_b) = eval_ret_box_field(irf, exts, fc, ws, st, u0, 0);
+                (k1, l1_b, h1_b, n1_b) = eval_ret_box_field(irf, exts, fc, ws, st, u0, 8);
+                (k2, l2_b, h2_b, n2_b) = eval_ret_box_field(irf, exts, fc, ws, st, u0, 16);
+                (.b0', .b1', .b2') = (
+                    jfa_v4(.b0, k0, l0_b, h0_b, n0_b),
+                    jfa_v4(.b1, k1, l1_b, h1_b, n1_b),
+                    jfa_v4(.b2, k2, l2_b, h2_b, n2_b),
+                );
+            }
+        } else if op == IR[#tail_call] || op == IR[#tail_call_indirect] {
+            (.r0', .r1', .b0', .b1', .b2') = (bad, bad, bad, bad, bad);
+        }
+    };
+    bb = fc * 4 + f * 12;
+    rd1 = push_v4_r0(push_v4_r0(rd0, f * 4, res.r0), bb, res.b0);
+    rd2 = push_v4_r0(push_v4_r0(rd1, bb + 4, res.b1), bb + 8, res.b2);
+    (res.pd, push_v4_r1(rd2, f * 4, res.r1))
+}

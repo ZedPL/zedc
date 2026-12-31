@@ -1,101 +1,42 @@
 //! Live sub-C x86-64 pipeline wiring (`zed/backend/x64_full/`, `PortCaps = []`). Composes pre-RA Low-ZIR
 //! (`branchless_search_cmov`, `cold_stub_spill_elim`, `split_cold`, `spill_remat`), fast-dispatch
-//! (`matmul_4x4_48`, `avx2_fma_unroll`, `avx2_reduction_vec`, `avx2_nc`), and `mop_verify`-gated post-RA
-//! passes (`promote_loop_spills`, `loop_mach_opt`, `lea_strength_reduce`, `cmov_branchless_opt`,
-//! `ambitious_peep`, `split_cold_mach`, `subc_post_ra_opt`, and `lea_sib+lea_mem`/`xor32+mov` folding).
+//! (`matmul_4x4_48`, `avx2_fma_unroll`, `avx2_reduction_vec`, `avx2_nc`), and unified `MachStream`
+//! single-verify post-RA passes (`x64_mach_run_subc_post_only`).
 
 PortCaps = [];
 
-import bytes_util.{EXT_OP, gi};
-import decode.{decode_stream};
-import inst.{OP, REG};
+import bytes_util.{gi};
 import ir.{IR, IrFunc, TY, ir_is_call, ir_is_rt_op};
 import ir_validate.{ir_validate};
 import isa_tiers.{FEAT, isa_has_features};
 import late_ir_prep.{late_ir_prep_x64};
 import lower.{UnitImage};
-import mop_verify.{VerifyReport, verify_machine_code};
 import pipeline_opt_stages.{x64_opt_scalar_ir, x64_try_idiom_fast_unit};
 import simd_avx2_match.{match_exact_avx2_kernel_ext};
-import x64_cmov_branchless_opt.{x64_cmov_branchless_opt};
-import x64_cold_path_split.{x64_split_cold_ir, x64_split_cold_mach};
+import x64_cold_path_split.{x64_split_cold_ir};
 import x64_cold_stub_spill_elim.{x64_cold_stub_spill_elim_fn};
-import x64_hot_loop_peep_opt.{x64_hot_loop_opt_stream};
-import x64_hot_loop_spill_emit.{hlp_lea_chain_zero_fold_stream};
-import x64_lea_strength_reduce.{x64_lea_strength_reduce_stream};
-import x64_loop_mach_opt.{x64_loop_mach_opt};
-import x64_loop_rotate.{x64_loop_rotate_unit};
+import x64_mach_post_ra_pipe.{x64_mach_run_subc_post_only};
 import x64_matmul_4x4_48_kernel as mm_kern;
 import x64_matmul_4x4_48_unroll as mm_unroll;
-import x64_shared_epilogue.{x64_shared_epilogue_stream};
 import x64_spill_remat.{x64_spill_remat_ir};
 import x64_subc_live_hooks.{
-    ir_has_loop_backedge,
-    x64_subc_has_tier3_ir,
+    x64_subc_has_tier3_unit,
     x64_subc_opt_ir,
     x64_subc_post_unit,
+    x64_subc_post_unit_opts,
     x64_subc_try_avx2_int_byte_unit,
     x64_subc_try_fast_unit,
 };
-import x64_subc_post_ra_opt.{subc_post_ra_cfg_default, x64_subc_post_ra_opt_cfg};
-import x64_v11_ambitious_peep.{x64_v11_ambitious_peep_unit};
 import x64_v11_avx2_fma_unroll.{Avx2UnrollResult, optimize_v11_avx2_fma_unroll_fn};
 import x64_v11_avx2_fma_unroll_helpers.{Avx2UnrollContract, V11_AVX2_FMA_MASK};
 import x64_v11_avx2_reduction_vec.{Avx2RedResult, optimize_v11_avx2_reduction_vec_fn};
 import x64_v11_avx2_reduction_vec_helpers.{Avx2RedPolicy};
-import x64_v11_branchless_search_cmov.{
-    x64_v11_branchless_search_cmov_ir,
-    x64_v11_branchless_search_cmov_unit,
-};
-import x64_v11_loop_spill_promote.{x64_v11_promote_loop_spills};
+import x64_v11_branchless_search_cmov.{x64_v11_branchless_search_cmov_ir};
 import x64_v7_avx2_sib_opt.{x64_try_avx2_nc_unit};
-
-local WIRE_K = { #cold_lo -> -15, #cold_hi -> -4, #max_reg_args -> 6, #strip_tile -> 64 };
-
-local bytes_eq(a: [int], b: [int]) -> bool = a.len == b.len
-    && loop i {
-        initial .eq = true;
-        while i < a.len && .eq;
-        .eq' = gi(a, i, -1) == gi(b, i, -2);
-    }.eq;
 
 local op_at(fn: IrFunc, v: int) -> int = if v >= 0 then gi(fn.ops, v, -1) else -1;
 
-local a0_at(fn: IrFunc, v: int) -> int = if v >= 0 then gi(fn.a0, v, -1) else -1;
-
-local a1_at(fn: IrFunc, v: int) -> int = if v >= 0 then gi(fn.a1, v, -1) else -1;
-
 local imm_at(fn: IrFunc, v: int) -> int = if v >= 0 then gi(fn.imm, v, 0) else 0;
-
-local is_fp_reg(r: int) -> bool = r == REG[#rbp] || r == REG[#rsp];
-
-local has_indirect_call_ir(fn: IrFunc) -> bool = fn.ops.len == 0
-    || loop i {
-        initial .h = false;
-        while i < fn.ops.len && !.h;
-        o = op_at(fn, i);
-        .h' = o == IR[#call_indirect] || o == IR[#tail_call_indirect];
-    }.h;
-
-local has_two_rets(code: [int]) -> bool = loop i {
-    initial .c = 0;
-    while i < code.len && .c < 2;
-    if gi(code, i, 0) == 195 {
-        .c' = .c + 1;
-    }
-}.c
-    >= 2;
-
-local accept_if_valid(prev: UnitImage, cand: UnitImage) -> UnitImage = if cand.code.len == 0
-    || cand.reloc_offs.len != prev.reloc_offs.len
-    || bytes_eq(prev.code, cand.code) { prev } else if verify_machine_code(
-    cand.code,
-    cand.reloc_offs,
-    cand.host_features,
-    cand.cryptosafe,
-    0,
-    0,
-) is VerifyReport { cand } else { prev };
 
 // --- 1. Pre-RA Low-ZIR Sub-C Pipeline Wiring ---
 
@@ -227,145 +168,19 @@ x64_subc_compile_matmul_4x4_48_wr1(fn: IrFunc, contract: mm_kern.Matmul48Contrac
     }
 };
 
-// --- 3. Post-Schedule / Post-RA Machine-Code Sub-C Pipeline Wiring ---
+// --- 3. Post-Schedule / Post-RA Machine-Code Sub-C Pipeline Wiring (`MachStream`) ---
 
-/// Returns `true` iff [fn] contains calls unsafe for blind machine-level sibling TCO (`> 6` args or
-/// `call_word`) or if [code] escapes a frame pointer (`lea`/`mov` from `rbp`/`rsp`).
-local has_tco_hazard(fn: IrFunc, code: [int]) -> bool {
-    ir_bad = loop i {
-        initial .h = false;
-        while i < fn.ops.len && !.h;
-        o = op_at(fn, i);
-        .h' = o == IR[#call_word] || ir_is_call(o) && gi(fn.a2, i, 0) > WIRE_K[#max_reg_args];
-    }.h;
-    if ir_bad { true } else {
-        match decode_stream(code) {
-            #decodeError -> true,
-            ins -> loop k {
-                initial .esc = false;
-                while k < ins.len && !.esc;
-                ci = ins[k];
-                op = ci.op;
-                sib = op == EXT_OP[#lea_sib] || op == OP[#load_sib];
-                .esc' = op == OP[#lea_mem] && is_fp_reg(ci.src)
-                    || sib && (is_fp_reg(ci.src) || is_fp_reg(ci.src2))
-                    || k >= 2 && op == OP[#mov_rr] && is_fp_reg(ci.src) && !is_fp_reg(ci.dst);
-            }.esc,
-        }
-    }
-}
+/// Runs the verified post-schedule / post-RA sub-C optimization chain on one shared [MachStream] with ONE
+/// relaxed encode and ONE `verify_machine_code` (skipping `@cryptosafe` verbatim, fail-closed fallback).
+x64_subc_wire_post_unit_only(fn: IrFunc, u: UnitImage) -> UnitImage = x64_mach_run_subc_post_only(fn, u, 0);
 
-local run_cold_mach_split(u: UnitImage) -> UnitImage {
-    if u.reloc_offs.len == 0 { u } else {
-        rcold = for r in 0..<u.reloc_offs.len {
-            sym = gi(u.reloc_syms, r, 0);
-            if sym >= WIRE_K[#cold_lo] && sym <= WIRE_K[#cold_hi] then 1 else 0
-        };
-        cs = x64_split_cold_mach(u.code, u.reloc_offs, rcold, false);
-        if cs.changed && cs.cfg_valid && cs.reloc_offs.len == u.reloc_offs.len {
-            accept_if_valid(u, u with { code = cs.code, reloc_offs = cs.reloc_offs })
-        } else { u }
-    }
-}
-
-local run_lea_chain_and_zero_fold(u: UnitImage) -> UnitImage {
-    (nb, nrel, chg) = hlp_lea_chain_zero_fold_stream(u.code, u.reloc_offs);
-    if chg then accept_if_valid(u, u with { code = nb, reloc_offs = nrel }) else u
-}
-
-/// Rotates eligible simple pure natural loops into guarded bottom-tested loops, skipping `@cryptosafe`
-/// verbatim and validating every rewrite fail-closed through `verify_machine_code`.
-local run_loop_rotate(u: UnitImage) -> UnitImage {
-    if u.cryptosafe || u.code.len == 0 { u } else {
-        (rot_u, rot_st) = x64_loop_rotate_unit(u);
-        if rot_st.loops_rotated > 0 then accept_if_valid(u, rot_u) else u
-    }
-}
-
-/// Folds repeated callee-saved return epilogues into one canonical shared epilogue (`jmp rel8`), skipping
-/// `@cryptosafe` verbatim and gating every rewrite fail-closed through `verify_machine_code`.
-local run_shared_epilogue(u: UnitImage) -> UnitImage {
-    if u.cryptosafe || u.code.len < 32 || !has_two_rets(u.code) { u } else {
-        ep = x64_shared_epilogue_stream(u.code, u.reloc_offs, false);
-        if ep.stats.folded_sites > 0 && ep.code.len < u.code.len {
-            accept_if_valid(u, u with { code = ep.code, reloc_offs = ep.reloc_offs })
-        } else { u }
-    }
-}
-
-/// Runs the verified post-schedule / post-RA sub-C optimization chain directly on [u] (zero-spill loop
-/// induction/accumulator promotion, CFG reload/SIB/SSE loop opt, 3-addr LEA strength reduction, branchless
-/// CMOV/SETcc fusion, V11 ambitious peephole, hot/cold block out-of-lining, and unified verified post-RA
-/// peephole + compact `rel8` re-encoding). Skips `@cryptosafe` verbatim; every pass is `mop_verify`-gated.
-x64_subc_wire_post_unit_only(fn: IrFunc, u: UnitImage) -> UnitImage = if fn.cryptosafe
-    || u.cryptosafe
-    || u.code.len == 0 { u } else {
-    has_loop = fn.ops.len == 0 || ir_has_loop_backedge(fn);
-    has_diamond = fn.ops.len == 0 || fn.num_blocks >= 3;
-    u2 = if !has_loop { u } else {
-        (p1, _) = x64_v11_promote_loop_spills(u);
-        u1 = accept_if_valid(u, p1);
-        accept_if_valid(u1, x64_loop_mach_opt(u1))
-    };
-    lr = x64_lea_strength_reduce_stream(u2.code, u2.reloc_offs, u2.host_features, false);
-    u3 = if lr.changed && lr.verified && lr.code.len > 0 && lr.reloc_offs.len == u2.reloc_offs.len {
-        u2 with { code = lr.code, reloc_offs = lr.reloc_offs }
-    } else { u2 };
-    u5 = if !has_diamond { u3 } else {
-        (p4, _) = x64_v11_branchless_search_cmov_unit(u3);
-        u4 = accept_if_valid(u3, p4);
-        cr = x64_cmov_branchless_opt(u4.code, u4.reloc_offs, false);
-        if cr.changed then accept_if_valid(u4, u4 with { code = cr.code, reloc_offs = cr.relocs }) else u4
-    };
-    (p6, _) = x64_v11_ambitious_peep_unit(u5);
-    u6 = accept_if_valid(u5, p6);
-    u7 = run_cold_mach_split(u6);
-    tco_blk = if u7.reloc_offs.len == 0 && !has_indirect_call_ir(fn) || has_tco_hazard(fn, u7.code) {
-        1
-    } else { 0 };
-    cfg = subc_post_ra_cfg_default(u7.host_features) with {
-        pending_post_drops = tco_blk,
-        skip_unchanged_verify = true,
-    };
-    pr = x64_subc_post_ra_opt_cfg(u7.code, u7.reloc_offs, cfg);
-    u8 = if pr.changed
-        && pr.metrics.verified_ok
-        && !pr.metrics.rolled_back
-        && pr.code.len > 0
-        && pr.reloc_offs.len == u7.reloc_offs.len {
-        u7 with { code = pr.code, reloc_offs = pr.reloc_offs }
-    } else { u7 };
-    u9 = run_lea_chain_and_zero_fold(u8);
-    u10 = if !has_loop { u9 } else {
-        hl = x64_hot_loop_opt_stream(
-            u9.code,
-            u9.reloc_offs,
-            u9.reloc_kinds,
-            u9.reloc_syms,
-            u9.reloc_addends,
-            u9.host_features,
-            false,
-        );
-        u10a = if hl.changed && hl.stats.verified_ok && hl.reloc_offs.len <= u9.reloc_offs.len {
-            u9 with {
-                code = hl.code,
-                reloc_offs = hl.reloc_offs,
-                reloc_kinds = hl.reloc_kinds,
-                reloc_syms = hl.reloc_syms,
-                reloc_addends = hl.reloc_addends,
-            }
-        } else { u9 };
-        run_loop_rotate(u10a)
-    };
-    run_shared_epilogue(u10)
-};
-
-/// Live `pipeline.zed` post-schedule hook: runs all verified post-RA sub-C optimizations (preserving
-/// `@cryptosafe` and Tier-3 `sret`/arena invariants) and finishes with Tier-3 lowering + loop alignment.
+/// Live `pipeline.zed` post-schedule hook: runs all verified post-RA sub-C optimizations + loop alignment on
+/// one shared [MachStream] (never double-running `cmov` or `align_unit_loop_headers`), preserving
+/// `@cryptosafe` and Tier-3 `sret`/arena invariants.
 x64_subc_wire_post_unit(fn: IrFunc, u: UnitImage, align_bytes: int) -> UnitImage
-    | #invalidIr = if fn.cryptosafe || u.cryptosafe || x64_subc_has_tier3_ir(fn, 0, []) {
+    | #invalidIr = if fn.cryptosafe || u.cryptosafe || x64_subc_has_tier3_unit(fn, u) {
     x64_subc_post_unit(fn, u, align_bytes)
 } else {
-    u_opt = x64_subc_wire_post_unit_only(fn, u);
-    x64_subc_post_unit(fn, u_opt, align_bytes)
+    u_opt = x64_mach_run_subc_post_only(fn, u, align_bytes);
+    x64_subc_post_unit_opts(fn, u_opt, 0, false)
 };

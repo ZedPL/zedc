@@ -1,0 +1,477 @@
+//! Unified Phase-A virtual `PeepState` driver for `zed/backend/x64_full/` (`PortCaps = []`).
+//!
+//! Runs the full Phase-A machine optimization pipeline (`x64_peephole` + `x64_peephole_ext` + 7 Round-2/3
+//! post-passes + `x64_peephole_v2` + conditional repeat + `x64_v6_pre_superopt` + conditional v2 +
+//! `x64_v6_leaf_callee_opt` + `run_post_superopt` + `x64_sink_cold_blocks`) on ONE `PeepState` (1 decode at
+//! entry, 0 intermediate encodes/decodes, 1 final materialize + zero-decode `mach_relax_peep`).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, fill_ints, gi, si};
+import inst.{OP, REG, X64Inst, inst_ri, inst_rr};
+import lower_ops.{patch_branch_fixups};
+import mach_relax.{
+    MachRelaxMeta,
+    mach_relax_fixups,
+    mach_relax_peep_meta,
+    mach_relax_remap_off,
+    run_post_superopt_virt,
+    x64_sink_cold_blocks_virt,
+};
+import x64_lower_opt_ext2.{x64_peephole_v2_pass_raw, x64_v6_leaf_callee_opt_raw};
+import x64_peephole.{PeepDecStream, PeepPinInfo, X64PeepOut};
+import x64_peephole_cache.{
+    PeepState,
+    peep_compact_virtual,
+    peep_empty_state,
+    peep_reencode_and_build_state,
+    peep_state_init,
+};
+import x64_peephole_ext.{x64_peephole_ext_virt};
+import x64_v6_superopt_avx_ext.{x64_v6_pre_superopt_virt};
+
+// --- 1. Pure Virtual Core Peephole Pass (exact `x64_peephole.zed` rules on `PeepState`) ---
+
+local has_op_bit(lo: int, hi: int, op: int) -> bool = if op >= 0 && op < 60 then bitAnd(shr(lo, op), 1)
+    != 0 else if op == EXT_OP[#bmi_rorx32] then bitAnd(shr(hi, EXT_OP[#bmi_rorx] - 60), 1) != 0 else op >= 60
+    && op < 81
+    && bitAnd(shr(hi, op - 60), 1) != 0;
+
+local si_x(a: [X64Inst], i: int, v: X64Inst) -> [X64Inst] = if i >= 0 && i < a.len then a.set(i, v) else a;
+
+local is_fp(r: int) -> bool = r == REG[#rbp] || r == REG[#rsp];
+
+local is_rbp_slot(base: int, disp: int) -> bool = base == REG[#rbp] && bitAnd(disp, 7) == 0;
+
+local flags_dead_after(insts: [X64Inst], is_lbl: [int], k: int) -> bool = loop step {
+    initial .done = false;
+    initial .dead = false;
+    while step < 4 && !.done;
+    j = k + 1 + step;
+    if j < 0 || j >= insts.len || gi(is_lbl, j, 0) != 0 {
+        .done' = true;
+    } else {
+        op = insts[j].op;
+        use_f = op == OP[#jcc_rel32] || op == OP[#setcc] || op == OP[#cmovcc] || op == OP[#jmp_rel32]
+            || op == OP[#jmp_reg];
+        kill_f = !use_f && has_op_bit(31529595438137087, 262576, op);
+        (.dead', .done') = (kill_f, use_f || kill_f);
+    }
+}.dead;
+
+local inst_reads_scratch(ins: X64Inst, r: int) -> bool = ins.op >= EXT_OP[#load_u8]
+    || !has_op_bit(35492200448, 394128, ins.op)
+        && (if has_op_bit(8816091529472, 96, ins.op) || ins.op == EXT_OP[#mov32_rr] then ins.src
+            == r else if ins.op == OP[#store_zero_mem] then ins.dst == r else if ins.op == OP[#load_sib]
+            || ins.op == EXT_OP[#lea_sib]
+            || ins.op == EXT_OP[#movsd_load_sib]
+            || ins.op == EXT_OP[#vmovsd_load_sib] then ins.src == r || ins.src2 == r else if ins.op
+            == EXT_OP[#movsd_store_sib]
+            || ins.op == EXT_OP[#vmovsd_store_sib] then ins.dst == r || ins.src2 == r else if ins.op
+            == EXT_OP[#mul1_r64]
+            || ins.op == EXT_OP[#imul1_r64] then r == REG[#rax] || ins.src == r else ins.dst == r
+            || ins.src == r
+            || ins.src2 == r);
+
+local scratch_dead_after(insts: [X64Inst], is_lbl: [int], k: int, r: int) -> bool = loop step {
+    initial .done = false;
+    initial .dead = false;
+    while step < 4 && !.done;
+    j = k + 1 + step;
+    if j < 0 || j >= insts.len || gi(is_lbl, j, 0) != 0 {
+        .done' = true;
+    } else {
+        (ins, op) = (insts[j], insts[j].op);
+        use_r = inst_reads_scratch(ins, r) || op == OP[#jmp_rel32] || op == OP[#jmp_reg]
+            || op == OP[#jcc_rel32];
+        mul1 = (op == EXT_OP[#mul1_r64] || op == EXT_OP[#imul1_r64]) && (r == REG[#rax] || r == REG[#rdx]);
+        k0 = op == OP[#ret] || op == OP[#call_rel32] || op == OP[#ud2] || mul1;
+        kill_r = !use_r
+            && (k0 || (has_op_bit(53712257280, 393216, op) || op == EXT_OP[#mov32_rr]) && ins.dst == r);
+        (.dead', .done') = (kill_r, use_r || kill_r);
+    }
+}.dead;
+
+local exact_pow2_i32(c: int) -> int = if c <= 1 || bitAnd(c, c - 1) != 0 { -1 } else {
+    loop k {
+        initial .v = c;
+        initial .sh = 0;
+        while k < 30 && .v > 1;
+        (.v', .sh') = (.v div 2, .sh + 1);
+    }.sh
+};
+
+local struct EbbCache { gs: [int], xs: [int], st_d: int, st_k: int }
+
+local struct PairEdit { kill0: bool, kill1: bool, set_i: int, inst: X64Inst, sav: int, step: int }
+
+local struct EbbEdit { c: EbbCache, kill_i: int, set_i: int, inst: X64Inst, sav: int, hit: bool }
+
+local no_pe(ins: X64Inst) -> PairEdit = PairEdit(
+    kill0: false, kill1: false, set_i: -1, inst: ins, sav: 0, step: 1,
+);
+
+local empty_cache() -> EbbCache = EbbCache(gs: fill_ints(16, 1), xs: fill_ints(16, 1), st_d: 1, st_k: -1);
+
+local find_slot_reg(arr: [int], d: int) -> int = loop r {
+    initial .hit = -1;
+    while r < 16 && .hit < 0;
+    .hit' = if gi(arr, r, 1) == d then r else .hit;
+}.hit;
+
+local inv_slot(arr: [int], d: int) -> [int] = for r in 0..<16 {
+    if gi(arr, r, 1) == d then 1 else gi(arr, r, 1)
+};
+
+local cache_step(c: EbbCache, ins: X64Inst, k: int, pinned: bool) -> EbbCache {
+    op = ins.op;
+    if has_op_bit(4398046513344, 512, op) { c } else if op == OP[#jcc_rel32] {
+        c with { st_d = 1, st_k = -1 }
+    } else if op == OP[#mov_rr] {
+        v = if is_fp(ins.src) then 1 else gi(c.gs, ins.src, 1);
+        if is_fp(ins.dst) then empty_cache() else c with { gs = si(c.gs, ins.dst, v) }
+    } else if op == OP[#movsd_rr] { c with { xs = si(c.xs, ins.dst, gi(c.xs, ins.src, 1)) } } else if op
+        == OP[#load_mem]
+        || op == OP[#load_sib] {
+        v = if op == OP[#load_mem] && is_rbp_slot(ins.src, ins.disp) then ins.disp else 1;
+        if is_fp(ins.dst) then empty_cache() else c with { gs = si(c.gs, ins.dst, v), st_d = 1, st_k = -1 }
+    } else if op == OP[#movsd_load] || op == EXT_OP[#movaps_load] {
+        v = if op == OP[#movsd_load] && is_rbp_slot(ins.src, ins.disp) then ins.disp else 1;
+        c with { xs = si(c.xs, ins.dst, v), st_d = 1, st_k = -1 }
+    } else if is_rbp_slot(ins.dst, ins.disp)
+        && (op == OP[#store_mem] && !is_fp(ins.src) || op == OP[#movsd_store] || op == OP[#store_zero_mem]) {
+        (g0, x0) = (inv_slot(c.gs, ins.disp), inv_slot(c.xs, ins.disp));
+        g1 = if op == OP[#store_mem] then si(g0, ins.src, ins.disp) else g0;
+        x1 = if op == OP[#movsd_store] then si(x0, ins.src, ins.disp) else x0;
+        EbbCache(gs: g1, xs: x1, st_d: if pinned then 1 else ins.disp, st_k: if pinned then -1 else k)
+    } else if op == OP[#cqo] { c with { gs = si(c.gs, REG[#rdx], 1) } } else if op == OP[#idiv_r] {
+        c with { gs = si(si(c.gs, REG[#rax], 1), REG[#rdx], 1) }
+    } else if has_op_bit(31613210398193215, 523264, op) {
+        if is_fp(ins.dst) then empty_cache() else c with { gs = si(c.gs, ins.dst, 1) }
+    } else if has_op_bit(1120318648381079552, 3, op) { c with { xs = si(c.xs, ins.dst, 1) } } else {
+        empty_cache()
+    }
+}
+
+local try_rewrite_pair(ds: PeepDecStream, pi: PeepPinInfo, k: int) -> PairEdit = if k < 0
+    || k + 1 >= ds.insts.len { no_pe(inst_rr(OP[#nop], 0, 0)) } else {
+    (cur, nxt) = (ds.insts[k], ds.insts[k + 1]);
+    same_mem = cur.dst == nxt.src && cur.disp == nxt.disp;
+    sl_g = cur.op == OP[#store_mem] && nxt.op == OP[#load_mem];
+    sl_x = cur.op == OP[#movsd_store] && nxt.op == OP[#movsd_load];
+    if same_mem && (sl_g || sl_x) && !is_rbp_slot(cur.dst, cur.disp) {
+        mv = inst_rr(if sl_g then OP[#mov_rr] else OP[#movsd_rr], nxt.dst, cur.src);
+        if nxt.dst == cur.src {
+            PairEdit(kill0: false, kill1: true, set_i: -1, inst: cur, sav: 1, step: 2)
+        } else { PairEdit(kill0: false, kill1: false, set_i: k + 1, inst: mv, sav: 1, step: 2) }
+    } else if same_mem
+        && cur.op == OP[#store_zero_mem]
+        && nxt.op == OP[#load_mem]
+        && !is_fp(nxt.dst)
+        && flags_dead_after(ds.insts, pi.is_lbl, k + 1) {
+        xr = inst_rr(EXT_OP[#xor32_rr], nxt.dst, nxt.dst);
+        PairEdit(kill0: false, kill1: false, set_i: k + 1, inst: xr, sav: 1, step: 2)
+    } else if cur.op == OP[#push_r] && nxt.op == OP[#pop_r] && !is_fp(cur.src) && !is_fp(nxt.dst) {
+        if cur.src == nxt.dst {
+            PairEdit(kill0: true, kill1: true, set_i: -1, inst: cur, sav: 2, step: 2)
+        } else {
+            mv = inst_rr(OP[#mov_rr], nxt.dst, cur.src);
+            PairEdit(kill0: false, kill1: true, set_i: k, inst: mv, sav: 1, step: 2)
+        }
+    } else if (cur.op == OP[#mov_rr] || cur.op == OP[#movsd_rr])
+        && nxt.op == cur.op && cur.dst == nxt.src && cur.src == nxt.dst {
+        PairEdit(kill0: false, kill1: true, set_i: -1, inst: cur, sav: 1, step: 2)
+    } else if cur.dst == nxt.dst
+        && (cur.op == OP[#movsd_rr] && nxt.op == OP[#movsd_rr] && cur.dst != nxt.src
+            || (cur.op == OP[#mov_rr] || cur.op >= OP[#movabs] && cur.op <= OP[#mov_eax_imm32])
+                && !is_fp(cur.dst)
+                && (nxt.op >= OP[#movabs] && nxt.op <= OP[#mov_eax_imm32]
+                    || (nxt.op == OP[#mov_rr] || nxt.op == OP[#load_mem]) && cur.dst != nxt.src)) {
+        PairEdit(kill0: true, kill1: false, set_i: -1, inst: cur, sav: 1, step: 1)
+    } else if cur.op == OP[#mov_ri32]
+        && nxt.op == OP[#imul_rr]
+        && cur.dst == nxt.src && nxt.dst != cur.dst
+        && (cur.dst == REG[#r10] || cur.dst == REG[#r11])
+        && exact_pow2_i32(cur.imm) >= 1
+        && flags_dead_after(ds.insts, pi.is_lbl, k + 1)
+        && scratch_dead_after(ds.insts, pi.is_lbl, k + 1, cur.dst) {
+        sh = inst_ri(OP[#shl_ri], nxt.dst, exact_pow2_i32(cur.imm));
+        PairEdit(kill0: true, kill1: false, set_i: k + 1, inst: sh, sav: 1, step: 2)
+    } else { no_pe(cur) }
+};
+
+local try_ebb_rbp(c: EbbCache, k: int, cur: X64Inst) -> EbbEdit {
+    (op, d) = (cur.op, cur.disp);
+    is_x = op == OP[#movsd_load] || op == OP[#movsd_store];
+    arr = if is_x then c.xs else c.gs;
+    if (op == OP[#load_mem] && !is_fp(cur.dst) || op == OP[#movsd_load]) && is_rbp_slot(cur.src, d) {
+        r = find_slot_reg(arr, d);
+        if gi(arr, cur.dst, 1) == d {
+            EbbEdit(c:, kill_i: k, set_i: -1, inst: cur, sav: 1, hit: true)
+        } else if r >= 0 {
+            mv = inst_rr(if is_x then OP[#movsd_rr] else OP[#mov_rr], cur.dst, r);
+            c1 = if is_x then c with { xs = si(c.xs, cur.dst, d) } else c with { gs = si(c.gs, cur.dst, d) };
+            EbbEdit(c: c1, kill_i: -1, set_i: k, inst: mv, sav: 1, hit: true)
+        } else {
+            EbbEdit(c: cache_step(c, cur, k, false), kill_i: -1, set_i: -1, inst: cur, sav: 0, hit: true)
+        }
+    } else if (op == OP[#store_mem] && !is_fp(cur.src) || op == OP[#movsd_store]) && is_rbp_slot(cur.dst, d) {
+        if gi(arr, cur.src, 1) == d { EbbEdit(c:, kill_i: k, set_i: -1, inst: cur, sav: 1, hit: true) } else {
+            kill = c.st_k >= 0 && c.st_d == d;
+            (cs, ki) = (cache_step(c, cur, k, false), if kill then c.st_k else -1);
+            EbbEdit(c: cs, kill_i: ki, set_i: -1, inst: cur, sav: if kill then 1 else 0, hit: true)
+        }
+    } else { EbbEdit(c:, kill_i: -1, set_i: -1, inst: cur, sav: 0, hit: false) }
+}
+
+/// Runs core post-emit x86-64 peephole (`x64_peephole.zed`) purely virtually on [ps0].
+peep_core_virt(ps0: PeepState) -> (PeepState, int) {
+    if !ps0.ok || ps0.ds.insts.len == 0 { (ps0, 0) } else {
+        (ds, pi, lbls, fblks) = (ps0.ds, ps0.pi, ps0.u.lbl_offs, ps0.u.fix_blks);
+        m = ds.insts.len;
+        st = loop {
+            initial k = 0;
+            initial .keep = fill_ints(m, 1);
+            initial .out = for x in ds.insts { x };
+            initial .c = empty_cache();
+            initial .saved = 0;
+            while k >= 0 && k < m;
+            c0 = if gi(pi.is_lbl, k, 0) != 0 then empty_cache() else .c;
+            (cur, pin0, fidx) = (ds.insts[k], gi(pi.pinned, k, 0) != 0, gi(pi.fix_inst, k, -1));
+            ft = cur.op == OP[#jmp_rel32]
+                && fidx >= 0 && k + 1 < m
+                && gi(ds.pc_to_idx, gi(lbls, gi(fblks, fidx, -1), -1), -1) == k + 1;
+            drop1 = !pin0
+                && ((cur.op == OP[#mov_rr] || cur.op == OP[#movsd_rr]) && cur.dst == cur.src
+                    || cur.op >= OP[#shl_ri] && cur.op <= OP[#shr_ri] && cur.imm == 0 && cur.dst != REG[#rsp]
+                    || (has_op_bit(9728, 0, cur.op) && cur.imm == 0 || cur.op == OP[#and_ri] && cur.imm == -1)
+                        && cur.dst != REG[#rsp] && flags_dead_after(ds.insts, pi.is_lbl, k));
+            z_op = !pin0 && cur.imm == 0 && !is_fp(cur.dst)
+                && (cur.op == OP[#cmp_ri]
+                    || (cur.op == OP[#mov_ri32] || cur.op == OP[#movabs] || cur.op == OP[#mov_eax_imm32])
+                        && flags_dead_after(ds.insts, pi.is_lbl, k));
+            if ft || drop1 {
+                (.keep', .c', .saved', k') = (si(.keep, k, 0), c0, .saved + 1, k + 1);
+            } else if z_op {
+                zop = if cur.op == OP[#cmp_ri] then OP[#test_rr] else EXT_OP[#xor32_rr];
+                ni = inst_rr(zop, cur.dst, cur.dst);
+                .out' = si_x(.out, k, ni);
+                (.c', .saved', k') = (cache_step(c0, ni, k, false), .saved + 1, k + 1);
+            } else if pin0 {
+                (.c', k') = (cache_step(c0, cur, k, true), k + 1);
+            } else {
+                eo = try_ebb_rbp(c0, k, cur);
+                if eo.hit {
+                    .keep' = if eo.kill_i >= 0 then si(.keep, eo.kill_i, 0) else .keep;
+                    .out' = if eo.set_i >= 0 then si_x(.out, eo.set_i, eo.inst) else .out;
+                    (.c', .saved', k') = (eo.c, .saved + eo.sav, k + 1);
+                } else {
+                    p_ok = k + 1 < m && gi(pi.is_lbl, k + 1, 0) == 0 && gi(pi.pinned, k + 1, 0) == 0;
+                    pr = if p_ok then try_rewrite_pair(ds, pi, k) else no_pe(cur);
+                    if pr.sav > 0 {
+                        kp1 = if pr.kill0 then si(.keep, k, 0) else .keep;
+                        kp2 = if pr.kill1 then si(kp1, k + 1, 0) else kp1;
+                        o1 = if pr.set_i >= 0 then si_x(.out, pr.set_i, pr.inst) else .out;
+                        c1 = if !pr.kill0 {
+                            cache_step(c0, if pr.set_i == k then pr.inst else cur, k, false)
+                        } else { c0 };
+                        n1 = if pr.set_i == k + 1 then pr.inst else (ds.insts[k + 1]
+                            else #outOfBounds -> @sentinel cur);
+                        c2 = if pr.step == 2 && !pr.kill1 then cache_step(c1, n1, k + 1, false) else c1;
+                        (.keep', .out', .c', .saved', k') = (kp2, o1, c2, .saved + pr.sav, k + pr.step);
+                    } else {
+                        (.c', k') = (cache_step(c0, cur, k, false), k + 1);
+                    }
+                }
+            }
+        };
+        if st.saved == 0 then (ps0, 0) else (peep_compact_virtual(ps0, st.keep, st.out), st.saved)
+    }
+}
+
+// --- 2. Post-Relax `PeepState` Sync (Zero-Decode Bridge for Phase B `MachStream`) ---
+
+local rebuild_relaxed_peep(st: PeepState, meta: MachRelaxMeta) -> PeepState = if !meta.relaxed || !st.ok {
+    st
+} else {
+    insts = st.ds.insts;
+    m = insts.len;
+    (sites, pref, rx) = (meta.sites, meta.pref, meta.rx);
+    site_k = loop fi {
+        initial .a = fill_ints(m, -1);
+        while fi < sites.len;
+        idx = gi(st.ds.pc_to_idx, sites[fi].s, -1);
+        .a' = if idx >= 0 then si(.a, idx, fi) else .a;
+    }.a;
+    rip_of = loop r {
+        initial .a = fill_ints(m, -1);
+        while r < meta.rip_k.len;
+        .a' = si(.a, gi(meta.rip_k, r, -1), r);
+    }.a;
+    b = loop k {
+        initial .ni: [X64Inst] = [];
+        initial .ns: [int] = [];
+        initial .nri: [int] = [];
+        initial .bt: [int] = [];
+        while k < insts.len;
+        fi = gi(site_k, k, -1);
+        is_drop = fi >= 0 && fi < sites.len && sites[fi].drop;
+        if !is_drop {
+            s_new = mach_relax_remap_off(sites, pref, gi(st.ds.starts, k, 0));
+            e_new = mach_relax_remap_off(sites, pref, gi(st.ds.starts, k + 1, 0));
+            ins0 = insts[k];
+            (ins1, tbo) = if fi >= 0 && fi < sites.len {
+                s = sites[fi];
+                lo = gi(meta.label_offs, s.b, -1);
+                (ins0 with { cc = if s.j != 0 then s.c else ins0.cc, disp = lo - e_new }, lo)
+            } else {
+                rk = gi(rip_of, k, -1);
+                if rk >= 0 {
+                    rt = mach_relax_remap_off(sites, pref, gi(meta.rip_t, rk, 0));
+                    rn = mach_relax_remap_off(sites, pref, gi(meta.rip_n, rk, 0));
+                    (ins0 with { disp = rt - rn }, -1)
+                } else { (ins0, -1) }
+            };
+            .ni*.push(ins1);
+            .ns*.push(s_new);
+            .nri*.push(gi(st.pi.rel_inst, k, -1));
+            .bt*.push(tbo);
+        }
+    };
+    m2 = b.ni.len;
+    starts = b.ns.push(rx.code.len);
+    p2i = loop j {
+        initial .p = fill_ints(rx.code.len + 1, -1);
+        while j <= m2;
+        .p' = si(.p, gi(starts, j, 0), j);
+    }.p;
+    mt = loop j {
+        initial .it = fill_ints(m2, -1);
+        initial .pin = fill_ints(m2, 0);
+        initial .lbl = si(si(fill_ints(m2 + 1, 0), 0, 1), m2, 1);
+        initial .ok = true;
+        while j < m2 && .ok;
+        tbo = gi(b.bt, j, -1);
+        if tbo >= 0 {
+            ti = gi(p2i, tbo, -1);
+            if ti >= 0 {
+                (.it', .pin', .lbl') = (si(.it, j, ti), si(.pin, j, 1), si(.lbl, ti, 1));
+            } else {
+                .ok' = false;
+            }
+        } else if gi(b.nri, j, -1) >= 0 {
+            .pin' = si(.pin, j, 1);
+        }
+    };
+    new_ds = PeepDecStream(ok: mt.ok, insts: b.ni, starts:, pc_to_idx: p2i);
+    new_pi = PeepPinInfo(
+        ok: mt.ok, is_lbl: mt.lbl, pinned: mt.pin, fix_inst: fill_ints(m2, -1),
+        rel_inst: b.nri, rel_delta: st.pi.rel_delta, inline_tgt: mt.it,
+    );
+    new_u = X64PeepOut(
+        code: rx.code, lbl_offs: [0], fix_offs: [], fix_blks: [],
+        rel_offs: rx.reloc_offs, insts_saved: st.u.insts_saved,
+    );
+    PeepState(ok: mt.ok, u: new_u, ds: new_ds, pi: new_pi)
+};
+
+// --- 3. Unified Phase-A Virtual Pipeline Orchestration ---
+
+/// Runs up to 3 iterations of `x64_peephole_v2_pass_raw` purely virtually on [st0].
+local run_v2_virt(st0: PeepState) -> (PeepState, int) {
+    if !st0.ok { (st0, 0) } else {
+        r = loop pass {
+            initial .ps = st0;
+            initial .sav = 0;
+            initial go = true;
+            while pass < 3 && go;
+            (pi1, kp, out, _, s1) = x64_peephole_v2_pass_raw(.ps.ds, .ps.pi, .ps.u);
+            if s1.insts_saved == 0 {
+                go' = false;
+            } else {
+                .ps' = peep_compact_virtual(.ps with { pi = pi1 }, kp, out);
+                .sav' = .sav + s1.insts_saved;
+            }
+        };
+        (r.ps, r.sav)
+    }
+}
+
+/// Runs the complete peephole sequence (`core` + `ext` + 7 post-passes + `v2` + repeat + `v6_pre_superopt` +
+/// repeat `v2` + `v6_leaf_callee_opt`) purely virtually on ONE [PeepState] (0 intermediate encodes/decodes).
+x64_peep_seq_virt(ps0: PeepState) -> (PeepState, int) {
+    if !ps0.ok { (ps0, 0) } else {
+        (p1, s1) = peep_core_virt(ps0);
+        (p2, st2) = x64_peephole_ext_virt(p1);
+        (p3, s3) = run_v2_virt(p2);
+        (p4, s4) = if s3 > 0 {
+            (pc, sc) = peep_core_virt(p3);
+            (pe, ste) = x64_peephole_ext_virt(pc);
+            (pe, sc + ste.insts_saved)
+        } else { (p3, 0) };
+        (p5, s5) = x64_v6_pre_superopt_virt(p4);
+        (p6, s6) = if s5 > 0 then run_v2_virt(p5) else (p5, 0);
+        (kp7, out7, s7) = x64_v6_leaf_callee_opt_raw(p6.ds, p6.pi, p6.u);
+        p7 = if s7 > 0 then peep_compact_virtual(p6, kp7, out7) else p6;
+        (p7, s1 + st2.insts_saved + s3 + s4 + s5 + s6 + s7)
+    }
+}
+
+/// Virtual single-decode/single-encode drop-in backing `lower_clever_helpers.x64_run_peephole_passes`.
+x64_peep_virt_peephole_passes(
+    enable_opt: bool, cryptosafe: bool, code: [int], lbl_offs: [int],
+    fix_offs: [int], fix_blks: [int], rel_offs: [int],
+) -> ([int], [int], [int], [int], [int]) = if enable_opt && !cryptosafe && code.len > 0 {
+    u0 = X64PeepOut(code:, lbl_offs:, fix_offs:, fix_blks:, rel_offs:, insts_saved: 0);
+    ps0 = peep_state_init(u0);
+    if !ps0.ok { (code, lbl_offs, fix_offs, fix_blks, rel_offs) } else {
+        (p7, tot) = x64_peep_seq_virt(ps0);
+        if tot == 0 { (code, lbl_offs, fix_offs, fix_blks, rel_offs) } else {
+            re = peep_reencode_and_build_state(p7, tot);
+            if re.ok { (re.u.code, re.u.lbl_offs, re.u.fix_offs, re.u.fix_blks, re.u.rel_offs) } else {
+                (code, lbl_offs, fix_offs, fix_blks, rel_offs)
+            }
+        }
+    }
+} else { (code, lbl_offs, fix_offs, fix_blks, rel_offs) };
+
+/// Runs the ENTIRE Phase-A pipeline (`x64_peephole` .. `x64_v6_leaf_callee_opt` + `run_post_superopt` +
+/// `x64_sink_cold_blocks` + zero-decode `mach_relax_peep_meta`) on ONE `PeepState` (1 decode at entry, 0
+/// intermediate encodes/decodes, 1 materialize), returning `(post_relax_peep, code, reloc_offs)`.
+x64_phase_a_run_virt(
+    enable_opt: bool, cryptosafe: bool, code: [int], lbl_offs: [int],
+    fix_offs: [int], fix_blks: [int], rel_offs: [int],
+) -> (PeepState, [int], [int]) | #invalidIr = if !enable_opt {
+    match patch_branch_fixups(code, lbl_offs, fix_offs, fix_blks) {
+        #invalidIr -> #invalidIr,
+        c -> (peep_empty_state(), c, rel_offs),
+    }
+} else {
+    u0 = X64PeepOut(code:, lbl_offs:, fix_offs:, fix_blks:, rel_offs:, insts_saved: 0);
+    ps0 = peep_state_init(u0);
+    if !ps0.ok {
+        match mach_relax_fixups(code, lbl_offs, fix_offs, fix_blks, rel_offs) {
+            #invalidIr -> #invalidIr,
+            rx -> (peep_empty_state(), rx.code, rx.reloc_offs),
+        }
+    } else {
+        (ps1, sv1) = if !cryptosafe then x64_peep_seq_virt(ps0) else (ps0, 0);
+        r = loop p {
+            initial .ps = ps1;
+            initial .sv = sv1;
+            initial .go = true;
+            while p < 5 && .go;
+            (nxt, ns) = run_post_superopt_virt(.ps);
+            (.ps', .sv', .go') = (nxt, .sv + ns, ns > 0);
+        };
+        (ps_sk, sunk) = x64_sink_cold_blocks_virt(r.ps);
+        ps_mat = if r.sv > 0 || sunk {
+            re = peep_reencode_and_build_state(ps_sk, r.sv + (if sunk then 1 else 0));
+            if re.ok then re else ps0
+        } else { ps0 };
+        match mach_relax_peep_meta(ps_mat) {
+            #invalidIr -> #invalidIr,
+            meta -> (rebuild_relaxed_peep(ps_mat, meta), meta.rx.code, meta.rx.reloc_offs),
+        }
+    }
+};

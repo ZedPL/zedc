@@ -1,0 +1,500 @@
+//! Structural in-memory x86-64 machine-instruction stream (`MachStream`) for single-decode, single-encode
+//! post-RA optimization (`zed/backend/x64_full/`, `PortCaps = []`, zero `lower.zed` import, zero `Map`s).
+
+PortCaps = [];
+
+import bytes_util.{
+    EXT_OP, append_ints, bsearch_pc, bsearch_sorted_bucket, fill_ints, fits_i32, fits_i8, gi, si,
+};
+import encode.{encode_branch_short_into, encode_inst_into};
+import inst.{OP, REG, X64Inst, inst_zero};
+import ir.{IR, IrFunc, ir_is_call};
+import mop_checks.{DecodedStream};
+import mop_lower.{mop_inst_liveness};
+import x64_enc_consts.{OPC};
+import x64_peephole_cache.{PeepState};
+import x64_pmu_opt_helpers.{MachCfg, x64_mach_build_cfg};
+import x64_sib_peep_core.{SibDecMeta};
+import x64_v11_loop_spill_promote_codec.{FP_EXT_OP, x64_v11_fp_decode_with_pcs, x64_v11_fp_encode_inst};
+
+/// Shared decoded in-memory machine instruction stream with exact branch, relocation, and frame metadata.
+struct MachStream {
+    ok: bool, insts: [X64Inst], bt: [int], is_t: [int], has_r: [int], inst_rel: [int],
+    rel_inst: [int], rel_delta: [int], rel_bytes: [[int]], rel_kinds: [int], rel_syms: [int],
+    rel_adds: [int], esc: bool, has_frame: bool, host_features: int, cryptosafe: bool, changed: bool,
+}
+
+local MS_K = { #max_reg_args -> 6, #max_relax_it -> 16, #max_align_it -> 8 };
+local is_fp(r: int) -> bool = r == REG[#rbp] || r == REG[#rsp];
+local is_br(op: int) -> bool = op == OP[#jmp_rel32] || op == OP[#jcc_rel32];
+local is_st_op(op: int) -> bool = op == OP[#store_mem] || op == OP[#store_zero_mem]
+    || op == OP[#movsd_store] || op == EXT_OP[#movaps_store] || op == EXT_OP[#store_sib]
+    || op == EXT_OP[#movsd_store_sib] || op == EXT_OP[#vmovsd_store_sib];
+local is_uncond_term(op: int) -> bool = op == OP[#ret] || op == OP[#jmp_rel32] || op == OP[#ud2]
+    || op == OP[#jmp_reg];
+local gi_x(xs: [X64Inst], k: int) -> X64Inst = if k >= 0 && k < xs.len then xs[k] else inst_zero(OP[#nop]);
+local gi_bs(xs: [[int]], i: int) -> [int] = if i >= 0 && i < xs.len then xs[i] else [];
+local si_bs(xs: [[int]], i: int, v: [int]) -> [[int]] = if i >= 0 && i < xs.len then xs.set(i, v) else xs;
+local slice_bytes(buf: [int], lo: int, hi: int) -> [int] = for j in lo..<hi { gi(buf, j, 0) };
+local encode_one(ci: X64Inst) -> [int] | #invalidInst = if ci.op >= FP_EXT_OP[#minsd]
+    && ci.op <= FP_EXT_OP[#psrlq_ri] then x64_v11_fp_encode_inst([], ci) else encode_inst_into([], ci);
+
+/// Returns a fail-closed empty [MachStream] with `ok = false`.
+mach_stream_fail(host_features: int, cryptosafe: bool) -> MachStream = MachStream(
+    ok: false, insts: [], bt: [], is_t: [], has_r: [], inst_rel: [], rel_inst: [], rel_delta: [],
+    rel_bytes: [], rel_kinds: [], rel_syms: [], rel_adds: [], esc: true, has_frame: false,
+    host_features:, cryptosafe:, changed: false,
+);
+
+local check_inst_esc(ci: X64Inst, k: int, nr: bool) -> bool {
+    (op, st) = (ci.op, is_st_op(ci.op));
+    sib = op == EXT_OP[#lea_sib] || op == OP[#load_sib]
+        || op >= EXT_OP[#store_sib] && op <= EXT_OP[#vmovsd_store_sib];
+    (_, wg, _, _, _, _, dk) = mop_inst_liveness(ci, !nr, false);
+    esc_bar = dk == 4 && op != OP[#ud2] && op != EXT_OP[#pause]
+        && op != EXT_OP[#rdtsc] && op != EXT_OP[#lfence];
+    op == OP[#lea_mem] && is_fp(ci.src)
+        || sib && (is_fp(if st then ci.dst else ci.src) || is_fp(ci.src2))
+        || op == OP[#mov_rr] && is_fp(ci.src) && !is_fp(ci.dst)
+        || esc_bar || k >= 2 && op != OP[#pop_r] && bitAnd(wg, shl(1, REG[#rbp])) != 0
+}
+
+local check_has_frame(insts: [X64Inst]) -> bool = insts.len >= 2 && insts[0].op == OP[#push_r]
+    && insts[0].src == REG[#rbp] && insts[1].op == OP[#mov_rr]
+    && insts[1].dst == REG[#rbp] && insts[1].src == REG[#rsp];
+
+local is_disallowed_op(op: int, nr: bool) -> bool = op == OP[#jmp_reg] || !nr && op == OP[#jcc_rel32]
+    || nr && (op == OP[#lea_rip] || op == EXT_OP[#load_rip]
+        || op == OP[#movsd_rip] || op == OP[#call_rel32]);
+
+/// Decodes raw x86-64 bytes [code] and parallel relocation tables ONCE into a verified [MachStream].
+mach_stream_decode(
+    code: [int],
+    reloc_offs: [int],
+    reloc_kinds: [int],
+    reloc_syms: [int],
+    reloc_adds: [int],
+    host_features: int,
+    cryptosafe: bool,
+) -> MachStream = if code.len == 0 { mach_stream_fail(host_features, cryptosafe) } else {
+    match x64_v11_fp_decode_with_pcs(code) {
+        #decodeError -> mach_stream_fail(host_features, cryptosafe),
+        ds -> {
+            (n, starts) = (ds.insts.len, ds.pcs.push(code.len));
+            rm = loop r {
+                initial .hr = fill_ints(n, 0);
+                initial .ir = fill_ints(n, -1);
+                initial .ri = fill_ints(reloc_offs.len, -1);
+                initial .rd = fill_ints(reloc_offs.len, 0);
+                initial .rb: [[int]] = [];
+                initial .ok = n > 0;
+                while .ok && r < reloc_offs.len;
+                ro = gi(reloc_offs, r, -1);
+                fi = bsearch_sorted_bucket(starts, n, 0, ro);
+                if fi < 0 { .ok' = false; } else {
+                    (p0, p1) = (gi(ds.pcs, fi, 0), gi(ds.next_pcs, fi, 0));
+                    .hr' = si(.hr, fi, 1);
+                    .ir' = if gi(.ir, fi, -1) < 0 then si(.ir, fi, r) else .ir;
+                    (.ri', .rd') = (si(.ri, r, fi), si(.rd, r, ro - p0));
+                    .rb*.push(slice_bytes(code, p0, p1));
+                }
+            };
+            tg = loop k {
+                initial .it = fill_ints(n + 1, 0);
+                initial .bt = fill_ints(n, -1);
+                initial .esc = false;
+                initial .ok = rm.ok;
+                while .ok && k < n;
+                (ci, nr) = (gi_x(ds.insts, k), gi(rm.hr, k, 0) == 0);
+                .esc' = .esc || check_inst_esc(ci, k, nr);
+                if is_br(ci.op) && nr {
+                    t = bsearch_pc(ds.pcs, code.len, gi(ds.next_pcs, k, 0) + ci.disp);
+                    if t >= 0 { (.it', .bt') = (si(.it, t, 1), si(.bt, k, t)); } else { .ok' = false; }
+                } else if is_disallowed_op(ci.op, nr) { .ok' = false; }
+            };
+            if !tg.ok { mach_stream_fail(host_features, cryptosafe) } else {
+                MachStream(
+                    ok: true, insts: ds.insts, bt: tg.bt, is_t: tg.it, has_r: rm.hr, inst_rel: rm.ir,
+                    rel_inst: rm.ri, rel_delta: rm.rd, rel_bytes: rm.rb, rel_kinds: reloc_kinds,
+                    rel_syms: reloc_syms, rel_adds: reloc_adds, esc: tg.esc,
+                    has_frame: check_has_frame(ds.insts), host_features:, cryptosafe:, changed: false,
+                )
+            }
+        },
+    }
+};
+
+/// Zero-decode bridge converting an already-decoded [PeepState] directly into a [MachStream].
+mach_stream_from_peep(
+    st: PeepState,
+    reloc_kinds: [int],
+    reloc_syms: [int],
+    reloc_adds: [int],
+    host_features: int,
+    cryptosafe: bool,
+) -> MachStream = if !st.ok || !st.ds.ok || !st.pi.ok || st.ds.insts.len == 0 {
+    mach_stream_fail(host_features, cryptosafe)
+} else {
+    (ins, n, nr_tot) = (st.ds.insts, st.ds.insts.len, st.u.rel_offs.len);
+    has_starts = st.ds.starts.len == n + 1;
+    rm = loop k {
+        initial .hr = fill_ints(n, 0);
+        initial .ir = fill_ints(n, -1);
+        initial .ri = fill_ints(nr_tot, -1);
+        initial .rd = fill_ints(nr_tot, 0);
+        initial .rb: [[int]] = for _ in 0..<nr_tot { [] };
+        initial .rc = 0;
+        initial .ok = true;
+        while .ok && k < n;
+        r = gi(st.pi.rel_inst, k, -1);
+        if r >= 0 && r < nr_tot {
+            (p0, p1) = (gi(st.ds.starts, k, 0), gi(st.ds.starts, k + 1, 0));
+            bs = if has_starts && p1 - p0 >= 2 && p1 <= st.u.code.len {
+                slice_bytes(st.u.code, p0, p1)
+            } else { encode_one(gi_x(ins, k)) else #invalidInst -> @sentinel [] };
+            if bs.len == 0 { .ok' = false; } else {
+                (.hr', .ir', .ri') = (si(.hr, k, 1), si(.ir, k, r), si(.ri, r, k));
+                (.rd', .rb', .rc') = (si(.rd, r, gi(st.pi.rel_delta, r, 0)), si_bs(.rb, r, bs), .rc + 1);
+            }
+        }
+    };
+    tg = loop k {
+        initial .it = fill_ints(n + 1, 0);
+        initial .bt = fill_ints(n, -1);
+        initial .esc = false;
+        initial .ok = rm.ok && rm.rc == nr_tot;
+        while .ok && k < n;
+        (ci, nr) = (gi_x(ins, k), gi(rm.hr, k, 0) == 0);
+        .esc' = .esc || check_inst_esc(ci, k, nr);
+        if is_br(ci.op) && nr {
+            fi = gi(st.pi.fix_inst, k, -1);
+            t = if fi >= 0 {
+                lo = gi(st.u.lbl_offs, gi(st.u.fix_blks, fi, -1), -1);
+                if lo >= 0 then gi(st.ds.pc_to_idx, lo, -1) else -1
+            } else { gi(st.pi.inline_tgt, k, -1) };
+            if t >= 0 && t <= n { (.it', .bt') = (si(.it, t, 1), si(.bt, k, t)); } else { .ok' = false; }
+        } else if is_disallowed_op(ci.op, nr) { .ok' = false; }
+    };
+    is_real_code = has_starts && st.u.code.len > 0 && gi(st.ds.starts, n, -1) == st.u.code.len
+        && (st.u.code.len != n || st.u.insts_saved == 0);
+    if !tg.ok { mach_stream_fail(host_features, cryptosafe) } else {
+        MachStream(
+            ok: true, insts: ins, bt: tg.bt, is_t: tg.it, has_r: rm.hr, inst_rel: rm.ir,
+            rel_inst: rm.ri, rel_delta: rm.rd, rel_bytes: rm.rb, rel_kinds: reloc_kinds,
+            rel_syms: reloc_syms, rel_adds: reloc_adds, esc: tg.esc, has_frame: check_has_frame(ins),
+            host_features:, cryptosafe:, changed: !is_real_code,
+        )
+    }
+};
+
+local remap_relocs_by_o2n(ms: MachStream, o2n: [int], m: int, drop_dead: bool) -> (
+    [int], [int], [int], [int], [[int]], [int], [int], [int], bool,
+) {
+    rk = loop r {
+        initial .hr = fill_ints(m, 0);
+        initial .ir = fill_ints(m, -1);
+        initial .ri: [int] = [];
+        initial .rd: [int] = [];
+        initial .rb: [[int]] = [];
+        initial .rk: [int] = [];
+        initial .rs: [int] = [];
+        initial .ra: [int] = [];
+        initial .ok = true;
+        while .ok && r < ms.rel_inst.len;
+        oi = gi(ms.rel_inst, r, -1);
+        nj = if oi >= 0 && oi < o2n.len then gi(o2n, oi, -1) else -1;
+        if nj >= 0 && nj < m {
+            nr = .ri.len;
+            .hr' = si(.hr, nj, 1);
+            .ir' = if gi(.ir, nj, -1) < 0 then si(.ir, nj, nr) else .ir;
+            (.ri', .rd') = (.ri.push(nj), .rd.push(gi(ms.rel_delta, r, 0)));
+            .rb*.push(gi_bs(ms.rel_bytes, r));
+            .rk' = if r < ms.rel_kinds.len then .rk.push(gi(ms.rel_kinds, r, 0)) else .rk;
+            .rs' = if r < ms.rel_syms.len then .rs.push(gi(ms.rel_syms, r, 0)) else .rs;
+            .ra' = if r < ms.rel_adds.len then .ra.push(gi(ms.rel_adds, r, 0)) else .ra;
+        } else if !drop_dead { .ok' = false; }
+    };
+    (rk.hr, rk.ir, rk.ri, rk.rd, rk.rb, rk.rk, rk.rs, rk.ra, rk.ok)
+}
+
+local rebuild_bt_and_stream(
+    ms: MachStream, ni: [X64Inst], raw_bt: [int], o2n_br: [int], o2n_r: [int], map_br: bool, drop_dead: bool,
+) -> MachStream {
+    (n, m) = (ms.insts.len, ni.len);
+    (hr, ir, ri, rd, rb, rk, rs, ra, rok) = remap_relocs_by_o2n(ms, o2n_r, m, drop_dead);
+    bm = loop j {
+        initial .bt = fill_ints(m, -1);
+        initial .it = fill_ints(m + 1, 0);
+        initial .ok = rok;
+        while .ok && j < m;
+        if is_br(gi_x(ni, j).op) && gi(hr, j, 0) == 0 {
+            ot = gi(raw_bt, j, -1);
+            nt = if map_br then (if ot >= 0 && ot <= n then gi(o2n_br, ot, -1) else -1) else ot;
+            if nt >= 0 && nt <= m { (.bt', .it') = (si(.bt, j, nt), si(.it, nt, 1)); } else { .ok' = false; }
+        }
+    };
+    if !bm.ok { ms with { ok = false } } else {
+        ms with {
+            ok = true, insts = ni, bt = bm.bt, is_t = bm.it, has_r = hr, inst_rel = ir,
+            rel_inst = ri, rel_delta = rd, rel_bytes = rb, rel_kinds = rk, rel_syms = rs,
+            rel_adds = ra, changed = true,
+        }
+    }
+}
+
+/// Compacts kept instructions in-memory, remapping all branch targets and relocations (optionally dropping
+/// relocations owned by deleted instructions when [drop_dead_relocs] is `true`).
+mach_stream_compact(
+    ms: MachStream, new_insts: [X64Inst], keep: [int], new_bt: [int], drop_dead_relocs: bool,
+) -> MachStream = if !ms.ok || new_insts.len != ms.insts.len { ms with { ok = false } } else {
+    n = new_insts.len;
+    cp = loop k {
+        initial .o2n = fill_ints(n + 1, 0);
+        initial .o2n_r = fill_ints(n, -1);
+        initial .ni: [X64Inst] = [];
+        initial .raw_bt: [int] = [];
+        while k < n;
+        .o2n' = si(.o2n, k, .ni.len);
+        if gi(keep, k, 1) != 0 {
+            (.o2n_r', .ni', .raw_bt') = (si(.o2n_r, k, .ni.len), .ni.push(gi_x(new_insts, k)),
+                .raw_bt.push(gi(new_bt, k, -1)));
+        }
+    };
+    rebuild_bt_and_stream(ms, cp.ni, cp.raw_bt, si(cp.o2n, n, cp.ni.len), cp.o2n_r, true, drop_dead_relocs)
+};
+
+/// Splices an expanded or reordered instruction stream [new_insts] with resolved [new_bt] and [old_of_new]
+/// provenance map into [ms], preserving relocation bytes/metadata and verifying all branch targets.
+mach_stream_splice(
+    ms: MachStream, new_insts: [X64Inst], new_bt: [int], old_of_new: [int], drop_dead_relocs: bool,
+) -> MachStream = if !ms.ok || new_insts.len == 0 || new_bt.len != new_insts.len {
+    ms with { ok = false }
+} else {
+    (n, m) = (ms.insts.len, new_insts.len);
+    mp = loop j {
+        initial .o2n_r = fill_ints(n, -1);
+        initial .ok = true;
+        while .ok && j < m;
+        oi = gi(old_of_new, j, -1);
+        if oi >= 0 && oi < n && gi(ms.has_r, oi, 0) != 0 {
+            if gi(.o2n_r, oi, -1) >= 0 { .ok' = false; } else { .o2n_r' = si(.o2n_r, oi, j); }
+        }
+    };
+    if !mp.ok { ms with { ok = false } } else {
+        rebuild_bt_and_stream(ms, new_insts, new_bt, [], mp.o2n_r, false, drop_dead_relocs)
+    }
+};
+
+/// Zero-copy view wrapping [ms] as a [SibDecMeta] (`pcs`/`next_pcs` empty for in-memory passes).
+mach_stream_to_sib_meta(ms: MachStream) -> SibDecMeta = SibDecMeta(
+    ds: DecodedStream(insts: ms.insts, pcs: [], next_pcs: [], pc_set: Map()),
+    hr: ms.has_r, ri: ms.rel_inst, it: ms.is_t, bt: ms.bt, esc: ms.esc, hf: ms.has_frame, ok: ms.ok,
+);
+
+/// Returns `true` iff [fn]/[ms] has a sibling-TCO hazard (`> 6` args, `call_word`, or FP escape).
+mach_stream_has_tco_hazard(fn: IrFunc, ms: MachStream) -> bool {
+    ir_bad = loop i {
+        initial .h = false;
+        while i < fn.ops.len && !.h;
+        o = gi(fn.ops, i, -1);
+        .h' = o == IR[#call_word] || ir_is_call(o) && gi(fn.a2, i, 0) > MS_K[#max_reg_args];
+    }.h;
+    ir_bad || !ms.ok || loop k {
+        initial .e = false;
+        while k < ms.insts.len && !.e;
+        (ci, op) = (ms.insts[k], ms.insts[k].op);
+        sib = op == EXT_OP[#lea_sib] || op == OP[#load_sib];
+        .e' = op == OP[#lea_mem] && is_fp(ci.src) || sib && (is_fp(ci.src) || is_fp(ci.src2))
+            || k >= 2 && op == OP[#mov_rr] && is_fp(ci.src) && !is_fp(ci.dst);
+    }.e
+}
+
+local bfs_avoid_cfg(cfg: MachCfg, forbid: int) -> [int] = if cfg.nb <= 0 || forbid == 0 {
+    fill_ints(cfg.nb, 0)
+} else {
+    loop {
+        initial .vis = si(fill_ints(cfg.nb, 0), 0, 1);
+        initial .q = [0];
+        initial .qh = 0;
+        while .qh < .q.len;
+        (cur, .qh') = (gi(.q, .qh, 0), .qh + 1);
+        (t0, t1) = (gi(cfg.s0, cur, -1), gi(cfg.s1, cur, -1));
+        (v1, q1) = if t0 >= 0 && t0 != forbid && gi(.vis, t0, 0) == 0 then (
+            si(.vis, t0, 1), .q.push(t0),
+        ) else (.vis, .q);
+        (.vis', .q') = if t1 >= 0 && t1 != forbid && gi(v1, t1, 0) == 0 then (
+            si(v1, t1, 1), q1.push(t1),
+        ) else (v1, q1);
+    }.vis
+};
+
+/// Returns a dense `[int]` mask (`len == ms.insts.len`, `1` at reducible natural loop headers `> 0`),
+/// zero `Map` allocations, matching `loop_align_nat_helpers` CFG dominance semantics.
+mach_stream_find_loop_headers(ms: MachStream) -> [int] {
+    (n, z) = (ms.insts.len, fill_ints(ms.insts.len, 0));
+    has_bwd = ms.ok && loop k {
+        initial .h = false;
+        while k < n && !.h;
+        t = gi(ms.bt, k, -1);
+        .h' = gi(ms.has_r, k, 0) == 0 && t > 0 && t < k;
+    }.h;
+    if !has_bwd { z } else {
+        cfg = x64_mach_build_cfg(ms.insts, ms.has_r, ms.is_t, ms.bt);
+        if cfg.nb <= 1 { z } else {
+            reach = bfs_avoid_cfg(cfg, -1);
+            be = loop b {
+                initial .bs: [int] = [];
+                initial .bh: [int] = [];
+                initial .cm = fill_ints(cfg.nb, 0);
+                initial .cs: [int] = [];
+                while b < cfg.nb;
+                last = gi(cfg.b_en, b, 1) - 1;
+                tk = gi(ms.bt, last, -1);
+                if gi(reach, b, 0) != 0 && tk > 0 && tk < last {
+                    h = gi(cfg.blk_of, tk, -1);
+                    if h > 0 && h <= b {
+                        (.bs', .bh') = (.bs.push(b), .bh.push(h));
+                        if gi(.cm, h, 0) == 0 { (.cm', .cs') = (si(.cm, h, 1), .cs.push(h)); }
+                    }
+                }
+            };
+            loop j {
+                initial .hdrs = z;
+                while j < be.cs.len;
+                h = gi(be.cs, j, 0);
+                vis = bfs_avoid_cfg(cfg, h);
+                dom_ok = loop e {
+                    initial .ok = false;
+                    while e < be.bs.len && !.ok;
+                    .ok' = gi(be.bh, e, -1) == h && gi(vis, gi(be.bs, e, 0), 1) == 0;
+                }.ok;
+                prev_op = gi_x(ms.insts, gi(cfg.b_en, h - 1, 1) - 1).op;
+                ft_in = !is_uncond_term(prev_op) && gi(reach, h - 1, 0) != 0 && gi(vis, h - 1, 0) == 0;
+                (hs, he) = (gi(cfg.b_st, h, 0), gi(cfg.b_en, h, 0));
+                triv = he - hs <= 1 && is_uncond_term(gi_x(ms.insts, hs).op);
+                if dom_ok && !ft_in && !triv { .hdrs' = si(.hdrs, hs, 1); }
+            }.hdrs
+        }
+    }
+}
+
+local prefix_offs(sz: [int]) -> [int] {
+    po = loop k {
+        initial .o = fill_ints(sz.len + 1, 0);
+        initial .cur = 0;
+        while k < sz.len;
+        (.o', .cur') = (si(.o, k, .cur), .cur + gi(sz, k, 0));
+    };
+    si(po.o, sz.len, po.cur)
+}
+
+local relax_sizes(ms: MachStream, sz0: [int]) -> ([int], [int]) {
+    n = ms.insts.len;
+    r = loop pass {
+        initial .sz = sz0;
+        initial .no = fill_ints(n + 1, 0);
+        initial .go = true;
+        while .go && pass < MS_K[#max_relax_it];
+        no1 = prefix_offs(.sz);
+        sh = loop k {
+            initial .s = .sz;
+            initial .ch = false;
+            while k < n;
+            t = gi(ms.bt, k, -1);
+            dist = if t > k then gi(no1, t, 0) - (gi(no1, k, 0) + gi(.sz, k, 0))
+                else gi(no1, t, 0) - (gi(no1, k, 0) + 2);
+            if gi(ms.has_r, k, 0) == 0 && t >= 0 && gi(.s, k, 0) > 2 && fits_i8(dist) {
+                (.s', .ch') = (si(.s, k, 2), true);
+            }
+        };
+        (.sz', .no', .go') = (sh.s, no1, sh.ch);
+    };
+    (r.sz, if r.go then prefix_offs(r.sz) else r.no)
+}
+
+local align_and_widen(ms: MachStream, sz_in: [int], offs_in: [int], ab: int) -> ([int], [int], [int]) {
+    (n, z) = (ms.insts.len, fill_ints(ms.insts.len, 0));
+    if ms.cryptosafe || ab <= 1 { (sz_in, offs_in, z) } else {
+        hdr_k = mach_stream_find_loop_headers(ms);
+        has_h = loop k { initial .h = false; while k < n && !.h; .h' = gi(hdr_k, k, 0) != 0; }.h;
+        if !has_h { (sz_in, offs_in, z) } else {
+            st = loop rd {
+                initial .sz = sz_in;
+                initial .offs = offs_in;
+                initial .pads = z;
+                initial .wid = true;
+                while .wid && rd < MS_K[#max_align_it];
+                pl = loop k {
+                    initial .cur = 0;
+                    initial .o = fill_ints(n + 1, 0);
+                    initial .p = fill_ints(n, 0);
+                    while k < n;
+                    rem = .cur mod ab else #divByZero -> @sentinel 0;
+                    pad = if gi(hdr_k, k, 0) != 0 && rem != 0 then ab - rem else 0;
+                    ap = .cur + pad;
+                    (.o', .p', .cur') = (si(.o, k, ap), si(.p, k, pad), ap + gi(.sz, k, 0));
+                };
+                o1 = si(pl.o, n, pl.cur);
+                wd = loop k {
+                    initial .s = .sz;
+                    initial .w = false;
+                    while k < n;
+                    t = gi(ms.bt, k, -1);
+                    if gi(ms.has_r, k, 0) == 0 && t >= 0 && gi(.s, k, 0) == 2
+                        && !fits_i8(gi(o1, t, 0) - (gi(o1, k, 0) + 2)) {
+                        nw = if gi_x(ms.insts, k).op == OP[#jcc_rel32] then 6 else 5;
+                        (.s', .w') = (si(.s, k, nw), true);
+                    }
+                };
+                (.sz', .offs', .pads', .wid') = (wd.s, o1, pl.p, wd.w);
+            };
+            if st.wid then (sz_in, offs_in, z) else (st.sz, st.offs, st.pads)
+        }
+    }
+}
+
+/// Encodes [ms] ONCE: caches non-branch bytes, relaxes `rel32 -> rel8`, inserts 1-byte `0x90` loop-header
+/// alignment pads when `align_bytes > 1` (with monotonic widen-on-overflow `<= 8` rounds), dispatches
+/// `FP_EXT_OP` `93..=97`, preserves exact `rel_bytes`, and returns `(code, reloc_offs, ok)`.
+mach_stream_encode_relaxed_aligned(ms: MachStream, align_bytes: int) -> ([int], [int], bool) = if !ms.ok
+    || ms.insts.len == 0 { ([], [], false) } else {
+    n = ms.insts.len;
+    ch = loop k {
+        initial .raw: [[int]] = [];
+        initial .sz0 = fill_ints(n, 0);
+        initial .ok = true;
+        while .ok && k < n;
+        ci = gi_x(ms.insts, k);
+        if gi(ms.has_r, k, 0) != 0 {
+            bs = gi_bs(ms.rel_bytes, gi(ms.inst_rel, k, -1));
+            if bs.len == 0 { .ok' = false; } else { (.raw', .sz0') = (.raw.push(bs), si(.sz0, k, bs.len)); }
+        } else if is_br(ci.op) && gi(ms.bt, k, -1) >= 0 {
+            (.raw', .sz0') = (.raw.push([]), si(.sz0, k, if ci.op == OP[#jcc_rel32] then 6 else 5));
+        } else {
+            match encode_one(ci) {
+                #invalidInst -> { .ok' = false; },
+                bs -> { (.raw', .sz0') = (.raw.push(bs), si(.sz0, k, bs.len)); },
+            };
+        }
+    };
+    if !ch.ok { ([], [], false) } else {
+        (sz1, o1) = relax_sizes(ms, ch.sz0);
+        (sz, offs, pads) = align_and_widen(ms, sz1, o1, align_bytes);
+        em = loop k {
+            initial .buf: [int] = [];
+            initial .ok = true;
+            while .ok && k < n;
+            b0 = loop p { initial .b = .buf; while p < gi(pads, k, 0); .b*.push(OPC[#nop]); }.b;
+            if gi(ms.has_r, k, 0) == 0 && gi(ms.bt, k, -1) >= 0 {
+                (t, w) = (gi(ms.bt, k, 0), gi(sz, k, 0));
+                d = gi(offs, t, 0) - (gi(offs, k, 0) + w);
+                bi = gi_x(ms.insts, k) with { disp = d };
+                res = if w == 2 && fits_i8(d) then encode_branch_short_into(b0, bi) else if w > 2
+                    && fits_i32(d) then encode_inst_into(b0, bi) else #invalidInst;
+                match res { #invalidInst -> { .ok' = false; }, b1 -> { .buf' = b1; } };
+            } else { .buf' = append_ints(b0, gi_bs(ch.raw, k)); }
+        };
+        relocs = for r in 0..<ms.rel_inst.len { gi(offs, gi(ms.rel_inst, r, 0), 0) + gi(ms.rel_delta, r, 0) };
+        (em.buf, relocs, em.ok && em.buf.len == gi(offs, n, -1))
+    }
+};

@@ -1,0 +1,339 @@
+//! Parallel whole-workspace interprocedural closure-parameter analysis helpers for
+//! `stage1_driver.ir_opt_closure_devirt` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc};
+import stage1_driver.ir_opt_closure_devirt_helpers.{
+    CloSyms,
+    clo_is_box_call,
+    clo_is_dir_call,
+    clo_is_pair_call,
+    clo_join_sym,
+    clo_local_box_syms,
+    clo_raw_param_cnt,
+};
+import stage1_driver.ir_opt_field_steal_par.{
+    fs_bitset_has,
+    fs_bitset_or,
+    fs_bitset_set,
+    fs_bitset_words,
+};
+import stage1_driver.s1_incr_cache_io.{ws_par_resolve_jobs};
+
+local IP_K = { #top -> -2, #max_fp -> 4 };
+local CLO_PAR_MIN = 256;
+
+local struct CloInitShard { at_bits: [int], cc_bits: [int], has_src: [int], pcnts: [int] }
+local struct CloCallsShard { vals: [int] }
+local struct CloUpdShard { tgts: [int], ks: [int], incs: [int] }
+
+local chunk_lo(c: int, n: int, nc: int) -> int = (c * n) div nc else #divByZero -> @sentinel 0;
+
+local find_addr_taken(irs: [IrFunc], fn_cnt: int) -> [int] = loop u {
+    initial .at = fill_ints(fn_cnt, 0);
+    while u < irs.len;
+    f = irs[u];
+    .at' = loop i {
+        initial .a = .at;
+        while i < f.ops.len;
+        op = gi(f.ops, i, -1);
+        if op == IR[#sym_addr_pc32] || op == IR[#sym_addr_abs64] {
+            sym = gi(f.imm, i, -1);
+            if sym >= 0 && sym < fn_cnt { .a' = si(.a, sym, 1); }
+        }
+    }.a;
+}.at;
+
+local count_direct_callers(irs: [IrFunc], fn_cnt: int) -> [int] = loop u {
+    initial .cc = fill_ints(fn_cnt, 0);
+    while u < irs.len;
+    f = irs[u];
+    .cc' = loop i {
+        initial .c = .cc;
+        while i < f.ops.len;
+        if clo_is_dir_call(gi(f.ops, i, -1)) {
+            sym = gi(f.a0, i, -1);
+            if sym >= 0 && sym < fn_cnt { .c' = si(.c, sym, gi(.c, sym, 0) + 1); }
+        }
+    }.c;
+}.cc;
+
+local fn_has_clo_src(f: IrFunc, syms: CloSyms, fn_cnt: int) -> int = if f.cryptosafe { 0 } else {
+    r = loop i {
+        initial .sa = false;
+        initial .bx = false;
+        while i < f.ops.len && !(.sa && .bx);
+        op = gi(f.ops, i, -1);
+        if !.sa && (op == IR[#sym_addr_pc32] || op == IR[#sym_addr_abs64]) {
+            sym = gi(f.imm, i, -1);
+            .sa' = sym >= 0 && sym < fn_cnt;
+        }
+        if !.bx {
+            .bx' = clo_is_pair_call(f, syms, i)
+                || op == IR[#store_i64] && gi(f.imm, i, 1) == 0 && clo_is_box_call(f, syms, gi(f.a0, i, -1));
+        }
+    };
+    if r.sa && r.bx then 1 else 0
+};
+
+local fn_calls_closed(f: IrFunc, closed: [int]) -> int = loop i {
+    initial .h = 0;
+    while i < f.ops.len && .h == 0;
+    if clo_is_dir_call(gi(f.ops, i, -1)) {
+        tgt = gi(f.a0, i, -1);
+        if tgt >= 0 && tgt < closed.len && gi(closed, tgt, 0) == 1 { .h' = 1; }
+    }
+}.h;
+
+local row_has_sym(row: [int]) -> bool = loop k {
+    initial .h = false;
+    while k < row.len && !.h;
+    .h' = gi(row, k, -1) >= 0;
+}.h;
+
+local analyze_ip_serial(irs: [IrFunc], syms: CloSyms, fn_cnt: int) -> [[int]] {
+    (at, cc) = (find_addr_taken(irs, fn_cnt), count_direct_callers(irs, fn_cnt));
+    closed = for u in 0..<irs.len {
+        if !irs[u].cryptosafe && gi(at, u, 1) == 0 && gi(cc, u, 0) > 0 then 1 else 0
+    };
+    has_clo_src = for u in 0..<irs.len { fn_has_clo_src(irs[u], syms, fn_cnt) };
+    calls_cl = for u in 0..<irs.len { fn_calls_closed(irs[u], closed) };
+    init_p: [[int]] = for u in 0..<irs.len {
+        fill_ints(clo_raw_param_cnt(irs[u]), if gi(closed, u, 0) == 1 then -1 else IP_K[#top])
+    };
+    loop rd {
+        initial .ps = init_p;
+        initial .chg = true;
+        while rd < IP_K[#max_fp] && .chg;
+        step = loop u {
+            initial .nxt = .ps;
+            initial .c = false;
+            while u < irs.len && u < .ps.len;
+            if gi(calls_cl, u, 0) != 0 {
+                f = irs[u];
+                lmap = if f.cryptosafe || gi(has_clo_src, u, 0) == 0 && !row_has_sym(.ps[u]) { [] } else {
+                    clo_local_box_syms(f, syms, fn_cnt, .ps[u])
+                };
+                upd = loop i {
+                    initial .np = .nxt;
+                    initial .uc = .c;
+                    while i < f.ops.len;
+                    if clo_is_dir_call(gi(f.ops, i, -1)) {
+                        tgt = gi(f.a0, i, -1);
+                        if tgt >= 0 && tgt < irs.len && tgt < .np.len && gi(closed, tgt, 0) == 1 {
+                            (cs, cl, trow) = (gi(f.a1, i, 0), gi(f.a2, i, 0), .np[tgt]);
+                            op_q = f.cryptosafe || gi(f.imm, i, 0) != 0;
+                            arg_r = loop k {
+                                initial .row = trow;
+                                initial .rc = false;
+                                while k < .row.len;
+                                asym = if op_q || k >= cl { -1 } else {
+                                    gi(lmap, gi(f.call_args, cs + k, -1), -1)
+                                };
+                                inc = if asym >= 0 then asym else IP_K[#top];
+                                old = gi(.row, k, IP_K[#top]);
+                                jn = clo_join_sym(old, inc);
+                                if jn != old { (.row', .rc') = (si(.row, k, jn), true); }
+                            };
+                            if arg_r.rc {
+                                (.np', .uc') = (
+                                    .np.set(tgt, arg_r.row) else #outOfBounds -> @sentinel .np, true,
+                                );
+                            }
+                        }
+                    }
+                };
+                (.nxt', .c') = (upd.np, upd.uc);
+            }
+        };
+        (.ps', .chg') = (step.nxt, step.c);
+    }.ps
+}
+
+local clo_init_shard(
+    irs: [IrFunc], syms: CloSyms, fn_cnt: int, nw: int, lo: int, hi: int,
+) -> CloInitShard {
+    r = loop {
+        initial u = lo;
+        initial .at = fill_ints(nw, 0);
+        initial .cc = fill_ints(nw, 0);
+        initial .hs: [int] = [];
+        initial .pc: [int] = [];
+        while u >= 0 && u < hi && u < irs.len;
+        f = irs[u];
+        sc = loop i {
+            initial .a = .at;
+            initial .c = .cc;
+            while i < f.ops.len;
+            op = gi(f.ops, i, -1);
+            if op == IR[#sym_addr_pc32] || op == IR[#sym_addr_abs64] {
+                sym = gi(f.imm, i, -1);
+                if sym >= 0 && sym < fn_cnt { .a' = fs_bitset_set(.a, sym); }
+            }
+            if clo_is_dir_call(op) {
+                sym = gi(f.a0, i, -1);
+                if sym >= 0 && sym < fn_cnt { .c' = fs_bitset_set(.c, sym); }
+            }
+        };
+        (.at', .cc', .hs', .pc', u') = (
+            sc.a, sc.c, .hs.push(fn_has_clo_src(f, syms, fn_cnt)), .pc.push(clo_raw_param_cnt(f)), u + 1,
+        );
+    };
+    CloInitShard(at_bits: r.at, cc_bits: r.cc, has_src: r.hs, pcnts: r.pc)
+}
+
+local clo_calls_shard(irs: [IrFunc], closed: [int], lo: int, hi: int) -> CloCallsShard {
+    vs = loop {
+        initial u = lo;
+        initial .out: [int] = [];
+        while u >= 0 && u < hi && u < irs.len;
+        .out' = .out.push(fn_calls_closed(irs[u], closed));
+        u' = u + 1;
+    }.out;
+    CloCallsShard(vals: vs)
+}
+
+local clo_fp_shard(
+    irs: [IrFunc], syms: CloSyms, fn_cnt: int, closed: [int], has_clo_src: [int],
+    calls_cl: [int], ps: [[int]], lo: int, hi: int,
+) -> CloUpdShard {
+    n = irs.len;
+    r = loop {
+        initial u = lo;
+        initial .ts: [int] = [];
+        initial .ks: [int] = [];
+        initial .vs: [int] = [];
+        while u >= 0 && u < hi && u < irs.len && u < ps.len;
+        if gi(calls_cl, u, 0) != 0 {
+            f = irs[u];
+            lmap = if f.cryptosafe || gi(has_clo_src, u, 0) == 0 && !row_has_sym(ps[u]) { [] } else {
+                clo_local_box_syms(f, syms, fn_cnt, ps[u])
+            };
+            sc = loop i {
+                initial .t = .ts;
+                initial .k = .ks;
+                initial .v = .vs;
+                while i < f.ops.len;
+                if clo_is_dir_call(gi(f.ops, i, -1)) {
+                    tgt = gi(f.a0, i, -1);
+                    if tgt >= 0 && tgt < n && tgt < ps.len && gi(closed, tgt, 0) == 1 {
+                        (cs, cl, trow) = (gi(f.a1, i, 0), gi(f.a2, i, 0), ps[tgt]);
+                        op_q = f.cryptosafe || gi(f.imm, i, 0) != 0;
+                        ar = loop k {
+                            initial .at = .t;
+                            initial .ak = .k;
+                            initial .av = .v;
+                            while k < trow.len;
+                            old = gi(trow, k, IP_K[#top]);
+                            if old != IP_K[#top] {
+                                asym = if op_q || k >= cl { -1 } else {
+                                    gi(lmap, gi(f.call_args, cs + k, -1), -1)
+                                };
+                                inc = if asym >= 0 then asym else IP_K[#top];
+                                if clo_join_sym(old, inc) != old {
+                                    (.at', .ak', .av') = (.at.push(tgt), .ak.push(k), .av.push(inc));
+                                }
+                            }
+                        };
+                        (.t', .k', .v') = (ar.at, ar.ak, ar.av);
+                    }
+                }
+            };
+            (.ts', .ks', .vs') = (sc.t, sc.k, sc.v);
+        }
+        u' = u + 1;
+    };
+    CloUpdShard(tgts: r.ts, ks: r.ks, incs: r.vs)
+}
+
+/// Runs interprocedural monomorphic closure-parameter analysis across [irs] in parallel shards when
+/// `jobs > 1 && irs.len >= 256`, merging deterministically in index order (bit-identical to serial).
+clo_analyze_interproc_params_par(irs: [IrFunc], syms: CloSyms, fn_cnt: int) -> [[int]] {
+    (n, jobs) = (irs.len, ws_par_resolve_jobs());
+    if jobs <= 1 || n < CLO_PAR_MIN { analyze_ip_serial(irs, syms, fn_cnt) } else {
+        (w, nc, nw) = (min(jobs, n), min(min(jobs, n) * 4, n), fs_bitset_words(fn_cnt));
+        cidxs = for c in 0..<nc { c };
+        ish = cidxs.parMap(
+            (c: int) -> clo_init_shard(irs, syms, fn_cnt, nw, chunk_lo(c, n, nc), chunk_lo(c + 1, n, nc)),
+            w,
+        );
+        im = loop s {
+            initial .at = fill_ints(nw, 0);
+            initial .cc = fill_ints(nw, 0);
+            initial .hs: [int] = [];
+            initial .pc: [int] = [];
+            while s < ish.len;
+            sh = ish[s];
+            hs2 = loop k {
+                initial .a = .hs;
+                while k < sh.has_src.len;
+                .a' = .a.push(gi(sh.has_src, k, 0));
+            }.a;
+            pc2 = loop k {
+                initial .a = .pc;
+                while k < sh.pcnts.len;
+                .a' = .a.push(gi(sh.pcnts, k, 0));
+            }.a;
+            (.at', .cc', .hs', .pc') = (fs_bitset_or(.at, sh.at_bits), fs_bitset_or(.cc, sh.cc_bits),
+                hs2, pc2);
+        };
+        closed = for u in 0..<irs.len {
+            if u < fn_cnt && !irs[u].cryptosafe && !fs_bitset_has(im.at, u) && fs_bitset_has(im.cc, u) {
+                1
+            } else { 0 }
+        };
+        csh = cidxs.parMap(
+            (c: int) -> clo_calls_shard(irs, closed, chunk_lo(c, n, nc), chunk_lo(c + 1, n, nc)),
+            w,
+        );
+        calls_cl = loop s {
+            initial .out: [int] = [];
+            while s < csh.len;
+            vs = csh[s].vals;
+            .out' = loop k { initial .a = .out; while k < vs.len; .a' = .a.push(gi(vs, k, 0)); }.a;
+        }.out;
+        init_p: [[int]] = for u in 0..<n {
+            fill_ints(gi(im.pc, u, 0), if gi(closed, u, 0) == 1 then -1 else IP_K[#top])
+        };
+        has_src = im.hs;
+        loop rd {
+            initial .ps = init_p;
+            initial .chg = true;
+            while rd < IP_K[#max_fp] && .chg;
+            cur_ps = .ps;
+            ush = cidxs.parMap(
+                (c: int) -> clo_fp_shard(
+                    irs, syms, fn_cnt, closed, has_src, calls_cl, cur_ps,
+                    chunk_lo(c, n, nc), chunk_lo(c + 1, n, nc),
+                ),
+                w,
+            );
+            mg = loop s {
+                initial .nxt = cur_ps;
+                initial .c = false;
+                while s < ush.len;
+                sh = ush[s];
+                up = loop j {
+                    initial .np = .nxt;
+                    initial .uc = .c;
+                    while j < sh.tgts.len && j < sh.ks.len && j < sh.incs.len;
+                    (tgt, k, inc) = (gi(sh.tgts, j, -1), gi(sh.ks, j, -1), gi(sh.incs, j, IP_K[#top]));
+                    if tgt >= 0 && tgt < .np.len {
+                        trow = .np[tgt];
+                        old = gi(trow, k, IP_K[#top]);
+                        jn = clo_join_sym(old, inc);
+                        if jn != old {
+                            (.np', .uc') = (
+                                .np.set(tgt, si(trow, k, jn)) else #outOfBounds -> @sentinel .np, true,
+                            );
+                        }
+                    }
+                };
+                (.nxt', .c') = (up.np, up.uc);
+            };
+            (.ps', .chg') = (mg.nxt, mg.c);
+        }.ps
+    }
+}
