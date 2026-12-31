@@ -1,10 +1,9 @@
-//! Non-circular pure-Zed (`PortCaps = []`) zero-syscall lock-free heap & readable-word pointer probe
-//! (`zed/prelude/rt_exports_s1_abi/s1_abi_heap_probe.zed`).
+//! Non-circular pure-Zed (`PortCaps = [#foreign]`) zero-syscall lock-free 64 GiB 1-MiB-chunk bitmap heap &
+//! readable-word pointer probe (`zed/prelude/rt_exports_s1_abi/s1_abi_heap_probe.zed`).
 //!
-//! Uses a lazily allocated 128 KiB (`16384 * 8` bytes) raw-`SYS_mmap` direct-mapped page table at `st + 2792`
-//! plus a cached PID at `st + 2744` and atomic unmap epoch at `st + 3560`. Fast path is 0 syscalls and 0
-//! locks (~4 ns). Slow path acquires `cc_lock` (`st + 2736`) to serialize `st + 3568` `iovec` scratch access
-//! across OS threads and skips caching mutable pages while `par_active || mt_threads > 0`.
+//! Uses a lazily allocated demand-paged 16 MiB (`65536 * 256B`) lock-free open-addressed 1-MiB-chunk table
+//! at `st + 2792` (`+0` chunk tag, `+64..+127` 256-bit `slab_bmp`, `+128..+191` 256-bit `ro_bmp`, 32 bits
+//! per u64 word -> all bit masks positive `i64`). Zero evictions and zero syscalls up to 64 GiB of heap.
 
 PortCaps = [#foreign];
 
@@ -48,36 +47,22 @@ local hp_empty_str: () -> int;
 local hp_empty_arr: () -> int;
 
 local HP_HDR_MAGIC = 6499034978852458307;
-
 local HP_USER_MAX = 140737488355328;
-
 local HP_CC_LOCK_OFF = 2736;
-
 local HP_PID_OFF = 2744;
-
 local HP_PAR_ACTIVE_OFF = 2752;
-
 local HP_TBL_OFF = 2792;
-
 local HP_LOCK_TBL_OFF = 2896;
-
 local HP_RETIRE_PG_OFF = 504;
-
 local HP_MT_THREADS_OFF = 3552;
-
 local HP_UNMAP_EPOCH = 3560;
-
 local HP_SCRATCH_OFF = 3568;
+local HP_TBL_BYTES = 16777216;
+local HP_CHUNK_SLOTS = 65536;
+local HP_CHUNK_MASK = 65535;
+local HP_PROBE_LIM = 64;
 
-local HP_TBL_BYTES = 131072;
-
-local HP_TBL_SLOTS = 16384;
-
-local HP_TBL_MASK = 16383;
-
-local hp_slot(pg: int) -> int = bitAnd(bitXor(shr(pg, 12), shr(pg, 26)), HP_TBL_MASK);
-
-local hp_par_active(st: int) -> bool = hp_ld64_acq(st + HP_PAR_ACTIVE_OFF) != 0
+local hp_workers_busy(st: int) -> bool = hp_ld64_acq(st + HP_PAR_ACTIVE_OFF) >= 2
     || hp_ld64_acq(st + HP_MT_THREADS_OFF) != 0;
 
 /// Acquires spinlock [lk] using acquire-load test-and-CAS with `__rt_pause` / `__rt_sched_yield` backoff.
@@ -153,7 +138,6 @@ hp_retire_push(st: int, ptr: int, nb: int, is_pool: int) -> int = if ptr == 0 ||
 };
 
 local hp_cc_lock(st: int) -> int = hp_spin_lock(st + HP_CC_LOCK_OFF);
-
 local hp_cc_unlock(st: int) -> int = hp_spin_unlock(st + HP_CC_LOCK_OFF);
 
 local hp_ensure_tbl(st: int) -> int {
@@ -176,13 +160,93 @@ local hp_pid_locked(st: int) -> int {
     }
 }
 
-local hp_cache_page(st: int, pg: int) -> int {
-    tbl = hp_ensure_tbl(st);
-    if tbl == 0 { 0 } else { hp_st64(tbl + shl(hp_slot(pg), 3), bitOr(pg, 1)) }
+local hp_chunk_hash(ctag: int) -> int = bitAnd(bitXor(ctag, shr(ctag, 16)), HP_CHUNK_MASK);
+
+local hp_find_chunk(tbl: int, ctag: int) -> int {
+    h0 = hp_chunk_hash(ctag);
+    loop step {
+        initial .out = 0;
+        initial .done = 0;
+        while step < HP_PROBE_LIM && .done == 0;
+        ent = tbl + shl(bitAnd(h0 + step, HP_CHUNK_MASK), 8);
+        cur = hp_ld64_acq(ent);
+        if cur == ctag {
+            (.out', .done') = (ent, 1);
+        } else if cur == 0 {
+            .done' = 1;
+        }
+    }.out
 }
 
+local hp_get_or_ins_chunk(tbl: int, ctag: int) -> int {
+    h0 = hp_chunk_hash(ctag);
+    loop step {
+        initial .out = 0;
+        while step < HP_PROBE_LIM && .out == 0;
+        ent = tbl + shl(bitAnd(h0 + step, HP_CHUNK_MASK), 8);
+        cur = hp_ld64_acq(ent);
+        if cur == ctag {
+            .out' = ent;
+        } else if cur == 0 {
+            prev = hp_cas64(ent, 0, ctag);
+            if prev == 0 || prev == ctag {
+                .out' = ent;
+            }
+        }
+    }.out
+}
+
+local hp_atomic_or64(wa: int, mask: int) -> int = loop {
+    initial .done = 0;
+    while .done == 0;
+    old = hp_ld64_acq(wa);
+    nw = bitOr(old, mask);
+    if nw == old || hp_cas64(wa, old, nw) == old {
+        .done' = 1;
+    }
+}.done;
+
+local hp_atomic_clr64(wa: int, mask: int) -> int {
+    inv = bitXor(mask, -1);
+    loop {
+        initial .done = 0;
+        while .done == 0;
+        old = hp_ld64_acq(wa);
+        nw = bitAnd(old, inv);
+        if nw == old || hp_cas64(wa, old, nw) == old {
+            .done' = 1;
+        }
+    }.done
+}
+
+/// Returns bitmask of cached page status (`bit 0` = live slab/mmap page, `bit 1` = cached ro/ext page).
+local hp_page_flags(tbl: int, pg: int) -> int = if tbl == 0 { 0 } else {
+    ent = hp_find_chunk(tbl, shr(pg, 20) + 1);
+    if ent == 0 { 0 } else {
+        pidx = bitAnd(shr(pg, 12), 255);
+        woff = shl(shr(pidx, 5), 3);
+        bit = bitAnd(pidx, 31);
+        sh = bitAnd(shr(hp_ld64_acq(ent + 64 + woff), bit), 1);
+        rh = bitAnd(shr(hp_ld64_acq(ent + 128 + woff), bit), 1);
+        bitOr(sh, shl(rh, 1))
+    }
+};
+
+local hp_cache_ro_page(st: int, pg: int) -> int {
+    tbl = hp_ensure_tbl(st);
+    if tbl == 0 { 0 } else {
+        ent = hp_get_or_ins_chunk(tbl, shr(pg, 20) + 1);
+        if ent == 0 { 0 } else {
+            pidx = bitAnd(shr(pg, 12), 255);
+            hp_atomic_or64(ent + 128 + shl(shr(pidx, 5), 3), shl(1, bitAnd(pidx, 31)))
+        }
+    }
+}
+
+local hp_is_rodata_hdr(rc: int, mt: int) -> bool = rc == -1 && (mt == 0 || mt == 32768 || mt == 16385);
+
 local hp_hdr_ok(mg: int, rc: int, mt: int) -> bool = mg == HP_HDR_MAGIC && (rc == -1 || rc > 0)
-    || rc == -1 && (mt == 0 || mt == 32768 || mt == 16385);
+    || hp_is_rodata_hdr(rc, mt);
 
 local hp_is_ptr_shape(p: int) -> bool = p >= 65536
     && p < HP_USER_MAX
@@ -190,58 +254,60 @@ local hp_is_ptr_shape(p: int) -> bool = p >= 65536
     && hp_bi_tag(p) == 0
     && hp_bi_z13(p) == 0;
 
-/// Registers up to 1024 4 KiB pages starting at [base] (`len` bytes) into `st + 2792` after `SYS_mmap`.
+/// Registers all 4 KiB pages in `[base, base + len)` into `slab_bmp` (up to 64 GiB, 0 evictions).
 heap_probe_reg_pages(st: int, base: int, len: int) -> int = if base <= 0 || len <= 0 { 0 } else {
     tbl = hp_ensure_tbl(st);
     if tbl == 0 { 0 } else {
         np = shr(len + 4095, 12);
-        lim = if np > 1024 { 1024 } else { np };
         bpg = bitAnd(base, -4096);
-        loop i {
-            initial .c = 0;
-            while i < lim;
-            pg = bpg + shl(i, 12);
-            _s = hp_st64(tbl + shl(hp_slot(pg), 3), pg);
-            .c' = .c + 1;
-        }.c
+        loop {
+            initial .pg = bpg;
+            initial .rem = np;
+            initial .done = 0;
+            while .rem > 0;
+            pidx = bitAnd(shr(.pg, 12), 255);
+            bit = bitAnd(pidx, 31);
+            avail = 32 - bit;
+            take = if .rem < avail { .rem } else { avail };
+            ent = hp_get_or_ins_chunk(tbl, shr(.pg, 20) + 1);
+            _s = if ent != 0 {
+                hp_atomic_or64(ent + 64 + shl(shr(pidx, 5), 3), shl(shl(1, take) - 1, bit))
+            } else { 0 };
+            (.pg', .rem', .done') = (.pg + shl(take, 12), .rem - take, .done + take);
+        }.done
     }
 };
 
-/// Unregisters all 4 KiB pages in `[base, base + len)` from `st + 2792` BEFORE `SYS_munmap`, bumping epoch.
+/// Unregisters all 4 KiB pages in `[base, base + len)` from both `slab_bmp` and `ro_bmp` BEFORE `munmap`.
 heap_probe_unreg_pages(st: int, base: int, len: int) -> int = if base <= 0 || len <= 0 { 0 } else {
     _e0 = hp_xadd64(st + HP_UNMAP_EPOCH, 1);
     tbl = hp_ld64_acq(st + HP_TBL_OFF);
     cnt = if tbl == 0 { 0 } else {
         np = shr(len + 4095, 12);
         bpg = bitAnd(base, -4096);
-        if np <= HP_TBL_SLOTS {
-            loop i {
-                initial .c = 0;
-                while i < np;
-                pg = bpg + shl(i, 12);
-                sa = tbl + shl(hp_slot(pg), 3);
-                v = hp_ld64_acq(sa);
-                _z = if bitAnd(v, -2) == pg { hp_cas64(sa, v, 0) } else { 0 };
-                .c' = .c + 1;
-            }.c
-        } else {
-            epg = bpg + shl(np, 12);
-            loop i {
-                initial .c = 0;
-                while i < HP_TBL_SLOTS;
-                sa = tbl + shl(i, 3);
-                v = hp_ld64_acq(sa);
-                vp = bitAnd(v, -2);
-                _z = if vp >= bpg && vp < epg { hp_cas64(sa, v, 0) } else { 0 };
-                .c' = .c + 1;
-            }.c
-        }
+        loop {
+            initial .pg = bpg;
+            initial .rem = np;
+            initial .done = 0;
+            while .rem > 0;
+            pidx = bitAnd(shr(.pg, 12), 255);
+            bit = bitAnd(pidx, 31);
+            avail = 32 - bit;
+            take = if .rem < avail { .rem } else { avail };
+            ent = hp_find_chunk(tbl, shr(.pg, 20) + 1);
+            _c = if ent != 0 {
+                mask = shl(shl(1, take) - 1, bit);
+                woff = shl(shr(pidx, 5), 3);
+                hp_atomic_clr64(ent + 64 + woff, mask) + hp_atomic_clr64(ent + 128 + woff, mask)
+            } else { 0 };
+            (.pg', .rem', .done') = (.pg + shl(take, 12), .rem - take, .done + take);
+        }.done
     };
     _e1 = hp_xadd64(st + HP_UNMAP_EPOCH, 1);
     cnt
 };
 
-/// Unmaps the 128 KiB page probe table at `st + 2792` during `s1_verify_live_zero` (`0` leaks).
+/// Unmaps the 16 MiB chunk bitmap table at `st + 2792` during `s1_verify_live_zero` (`0` leaks).
 heap_probe_free_table(st: int) -> int {
     tbl = hp_ld64_acq(st + HP_TBL_OFF);
     if tbl == 0 { 0 } else {
@@ -256,20 +322,16 @@ local hp_is_heap_raw(st: int, p: int, need_lk: bool) -> int = if !hp_is_ptr_shap
     || p == hp_empty_arr() { 1 } else {
     tbl = hp_ld64_acq(st + HP_TBL_OFF);
     (pg0, pg1) = (bitAnd(p - 24, -4096), bitAnd(p - 1, -4096));
-    e0 = if tbl != 0 { hp_ld64_acq(tbl + shl(hp_slot(pg0), 3)) } else { 0 };
-    e1 = if tbl != 0 && pg1 != pg0 { hp_ld64_acq(tbl + shl(hp_slot(pg1), 3)) } else { e0 };
-    if tbl != 0 && bitAnd(e0, -2) == pg0 && bitAnd(e1, -2) == pg1 {
+    f0 = hp_page_flags(tbl, pg0);
+    f1 = if pg1 != pg0 { hp_page_flags(tbl, pg1) } else { f0 };
+    if f0 != 0 && f1 != 0 {
         mg = hp_ld64(p - 24);
         if mg == HP_HDR_MAGIC {
             rc = hp_ld64_acq(p - 16);
             if rc == -1 || rc > 0 { 1 } else { 0 }
-        } else if bitAnd(e0, 1) != 0 {
-            rc = hp_ld64_acq(p - 16);
-            if rc == -1 {
-                mt = hp_ld64(p - 8);
-                if mt == 0 || mt == 32768 || mt == 16385 { 1 } else { 0 }
-            } else { 0 }
-        } else { 0 }
+        } else if bitAnd(f0, 2) != 0 && hp_is_rodata_hdr(hp_ld64_acq(p - 16), hp_ld64(p - 8)) { 1 } else {
+            0
+        }
     } else {
         _lk = if need_lk { hp_cc_lock(st) } else { 0 };
         ep0 = hp_ld64_acq(st + HP_UNMAP_EPOCH);
@@ -277,25 +339,30 @@ local hp_is_heap_raw(st: int, p: int, need_lk: bool) -> int = if !hp_is_ptr_shap
         _0 = hp_st64(buf, buf + 32) + hp_st64(buf + 8, 24);
         _1 = hp_st64(buf + 16, p - 24) + hp_st64(buf + 24, 24);
         n = hp_sys6(310, pid, buf, 1, buf + 16, 1, 0);
-        ok = if n == 24 { hp_hdr_ok(hp_ld64(buf + 32), hp_ld64(buf + 40), hp_ld64(buf + 48)) } else if n
-            == -38
-            || n == -1 {
+        (ok, is_ro) = if n == 24 {
+            mg = hp_ld64(buf + 32);
+            rc = hp_ld64(buf + 40);
+            mt = hp_ld64(buf + 48);
+            (hp_hdr_ok(mg, rc, mt), hp_is_rodata_hdr(rc, mt))
+        } else if n == -38 || n == -1 {
             ml = if pg1 > pg0 { 8192 } else { 4096 };
             if hp_sys6(27, pg0, ml, buf + 32, 0, 0, 0) == 0 {
-                hp_hdr_ok(hp_ld64(p - 24), hp_ld64_acq(p - 16), hp_ld64(p - 8))
-            } else { false }
-        } else { false };
-        can_c = ok && !hp_par_active(st) && hp_ld64_acq(st + HP_UNMAP_EPOCH) == ep0;
-        _c = if can_c { hp_cache_page(st, pg0) + if pg1 != pg0 { hp_cache_page(st, pg1) } else { 0 } } else {
-            0
-        };
+                mg = hp_ld64(p - 24);
+                rc = hp_ld64_acq(p - 16);
+                mt = hp_ld64(p - 8);
+                (hp_hdr_ok(mg, rc, mt), hp_is_rodata_hdr(rc, mt))
+            } else { (false, false) }
+        } else { (false, false) };
+        can_c = ok && (is_ro || !hp_workers_busy(st) && hp_ld64_acq(st + HP_UNMAP_EPOCH) == ep0);
+        _c = if can_c {
+            hp_cache_ro_page(st, pg0) + if pg1 != pg0 { hp_cache_ro_page(st, pg1) } else { 0 }
+        } else { 0 };
         _ul = if need_lk { hp_cc_unlock(st) } else { 0 };
         if ok { 1 } else { 0 }
     }
 };
 
-/// Returns `1` iff [p] is a valid Perceus heap object or static immortal string/array (`0` syscalls fast
-/// path).
+/// Returns `1` iff [p] is a valid Perceus heap object or static immortal string/array (`0` syscalls fast).
 heap_probe_is_heap_ptr(p: int) -> int = hp_is_heap_raw(hp_state(), p, true);
 
 /// Variant of `heap_probe_is_heap_ptr` for callers already holding `cc_lock` (`st + 2736`).
@@ -307,8 +374,7 @@ local hp_is_readable_raw(st: int, addr: int, need_lk: bool) -> int = if addr < 6
     || hp_bi_z13(addr) != 0 { 0 } else {
     a = bitAnd(addr, -8);
     pg = bitAnd(a, -4096);
-    tbl = hp_ld64_acq(st + HP_TBL_OFF);
-    if tbl != 0 && bitAnd(hp_ld64_acq(tbl + shl(hp_slot(pg), 3)), -2) == pg { 1 } else {
+    if hp_page_flags(hp_ld64_acq(st + HP_TBL_OFF), pg) != 0 { 1 } else {
         _lk = if need_lk { hp_cc_lock(st) } else { 0 };
         ep0 = hp_ld64_acq(st + HP_UNMAP_EPOCH);
         (pid, buf) = (hp_pid_locked(st), st + HP_SCRATCH_OFF);
@@ -318,10 +384,26 @@ local hp_is_readable_raw(st: int, addr: int, need_lk: bool) -> int = if addr < 6
         ok = if n == 8 { true } else if n == -38 || n == -1 {
             hp_sys6(27, pg, 4096, buf + 32, 0, 0, 0) == 0
         } else { false };
-        can_c = ok && !hp_par_active(st) && hp_ld64_acq(st + HP_UNMAP_EPOCH) == ep0;
-        _c = if can_c { hp_cache_page(st, pg) } else { 0 };
+        can_c = ok && !hp_workers_busy(st) && hp_ld64_acq(st + HP_UNMAP_EPOCH) == ep0;
+        _c = if can_c { hp_cache_ro_page(st, pg) } else { 0 };
         _ul = if need_lk { hp_cc_unlock(st) } else { 0 };
         if ok { 1 } else { 0 }
+    }
+};
+
+/// Fast non-immortal Perceus header probe (`p - 16 != -1 && p - 24 == MAGIC`) for `s1_abi_graph_pin`.
+/// Checks `p - 16` before `p - 24` (zero OOB reads before `.rodata`); 0 syscalls on all slab & cached pages.
+heap_probe_is_mortal_hdr(st: int, p: int, cc_held: bool) -> int = if !hp_is_ptr_shape(p) { 0 } else {
+    tbl = hp_ld64_acq(st + HP_TBL_OFF);
+    pg_rc = bitAnd(p - 16, -4096);
+    f_rc = hp_page_flags(tbl, pg_rc);
+    ok_rc = f_rc != 0 || hp_is_readable_raw(st, p - 16, !cc_held) != 0;
+    if !ok_rc || hp_ld64_acq(p - 16) == -1 { 0 } else {
+        pg_mg = bitAnd(p - 24, -4096);
+        ok_mg = pg_mg == pg_rc
+            || hp_page_flags(tbl, pg_mg) != 0
+            || hp_is_readable_raw(st, p - 24, !cc_held) != 0;
+        if ok_mg && hp_ld64(p - 24) == HP_HDR_MAGIC { 1 } else { 0 }
     }
 };
 
