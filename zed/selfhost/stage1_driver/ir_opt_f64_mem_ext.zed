@@ -1,0 +1,323 @@
+//! Interprocedural raw-bits analysis (`O(I + |phi|)` `f64_compute_raw`), parallel IP propagation, and
+//! fast per-function work-flag pre-scan (`PortCaps = []`) for `stage1_driver.ir_opt_f64_mem`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc, TY};
+import stage1_driver.ir_opt_pipeline_par.{opt_resolve_jobs};
+import stage1_driver.lower_frames.{ExtPool};
+
+local IP_PAR_MIN_FNS = 128;
+
+/// Interprocedural raw-bits parameter/return summary table for `s1_int_to_u64_bits` elision.
+struct IpF64 { po: [int], pc: [int], rp: [int], rr0: [int] }
+
+/// Per-function `O(I + B)` pre-scan flags enabling integer-only fast-skip in `ir_opt_f64_mem`.
+struct F64FnFlags {
+    has_call: bool,
+    has_u64: bool,
+    has_tcall: bool,
+    has_i2f: bool,
+    has_bits: bool,
+    has_ld: bool,
+    has_be: bool,
+}
+
+local struct IpInitChunk { pcs: [int], at_hits: [int], cc_hits: [int] }
+local struct IpPropChunk { crp: [int], cr0: [int] }
+
+/// Returns an empty [IpF64] summary table (used when `s1_int_to_u64_bits` is absent).
+f64_empty_ip() -> IpF64 = IpF64(po: [], pc: [], rp: [], rr0: []);
+
+/// Resolves external symbol name [sym] from [ex] at function base [fc].
+f64_ext_name(ex: ExtPool, fc: int, sym: int) -> Utf8String =
+    ex.names[sym - fc] else #outOfBounds -> @sentinel "";
+
+local is_raw_ext(s: Utf8String) -> bool = s == "s1_farr_get"
+    || s == "s1_farr_get_unchecked"
+    || s == "s1_f64_to_bits"
+    || s == "s1_int_to_u64_bits";
+
+local is_dcall(op: int) -> bool = op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call];
+
+local fn_has_backedge(f: IrFunc) -> bool = loop b {
+    initial .hit = false;
+    while b < f.num_blocks && !.hit;
+    (bs, bl) = (gi(f.block_start, b, 0), gi(f.block_len, b, 0));
+    (end, op) = (bs + bl - 1, if bl > 0 then gi(f.ops, bs + bl - 1, -1) else -1);
+    .hit' = op == IR[#jmp] && gi(f.a0, end, -1) >= 0 && gi(f.a0, end, -1) <= b
+        || op == IR[#br_if]
+            && (gi(f.a1, end, -1) >= 0 && gi(f.a1, end, -1) <= b
+                || gi(f.a2, end, -1) >= 0 && gi(f.a2, end, -1) <= b);
+}.hit;
+
+/// Scans [f] in a single `O(I + B)` pass to determine which `ir_opt_f64_mem` subpasses have work.
+f64_scan_fn_flags(f: IrFunc, ex: ExtPool, fc: int, has_i2f_ext: bool) -> F64FnFlags {
+    r = loop i {
+        initial .hc = false;
+        initial .hu = false;
+        initial .ht = false;
+        initial .hi = false;
+        initial .hb = false;
+        initial .hl = false;
+        while i < f.ops.len;
+        op = gi(f.ops, i, -1);
+        if op == IR[#f64_from_bits] || op == IR[#f64_to_bits] {
+            .hb' = true;
+        } else if op == IR[#load_i64] || op == IR[#load_f64] {
+            .hl' = true;
+        } else if op == IR[#call] {
+            u0 = gi(f.a0, i, -1);
+            if u0 >= fc {
+                (nm, a2) = (f64_ext_name(ex, fc, u0), gi(f.a2, i, 0));
+                if a2 == 1 {
+                    if nm == "s1_f64_from_bits" || nm == "s1_f64_to_bits" {
+                        .hc' = true;
+                    } else if nm == "s1_int_to_u64_bits" {
+                        (.hc', .hu') = (true, true);
+                    }
+                } else if a2 == 2 {
+                    if has_i2f_ext && nm == "s1_int_to_lowfloat" {
+                        .hi' = true;
+                    } else if gi(f.imm, i, 0) == 0 && gi(f.secret, i, 0) == 0
+                        && (nm == "s1_f64_bits_unary" || nm == "s1_f64_bits_round_i64") {
+                        .hc' = true;
+                    }
+                }
+            }
+        } else if op == IR[#tail_call] && gi(f.imm, i, 0) == 0 && gi(f.a2, i, 0) == 1 {
+            u0 = gi(f.a0, i, -1);
+            if u0 >= fc {
+                nm = f64_ext_name(ex, fc, u0);
+                if nm == "s1_f64_from_bits" || nm == "s1_f64_to_bits" { .ht' = true; }
+            }
+        }
+    };
+    F64FnFlags(
+        has_call: r.hc, has_u64: r.hu, has_tcall: r.ht, has_i2f: r.hi, has_bits: r.hb,
+        has_ld: r.hl, has_be: f.num_blocks >= 2 && fn_has_backedge(f),
+    )
+}
+
+/// Computes raw-bits (non-BigInt `u64`-safe) mask for [f] in linear `O(I + |phi|)` per fixpoint pass.
+f64_compute_raw(f: IrFunc, ex: ExtPool, fc: int, ip: IpF64, fi: int) -> [int] {
+    n = f.ops.len;
+    (po, pc) = if fi >= 0 && fi < ip.po.len then (gi(ip.po, fi, 0), gi(ip.pc, fi, 0)) else (0, 0);
+    phi_cnt = loop k {
+        initial .c = fill_ints(n, 0);
+        while k < f.phi_dsts.len;
+        d = gi(f.phi_dsts, k, -1);
+        .c' = if d >= 0 && d < n then si(.c, d, gi(.c, d, 0) + 1) else .c;
+    }.c;
+    ini = loop i {
+        initial .r = fill_ints(n, 0);
+        initial .sels: [int] = [];
+        initial .hbp = false;
+        while i < n;
+        (op, ty, u0) = (gi(f.ops, i, -1), gi(f.types, i, -1), gi(f.a0, i, -1));
+        p_ok = op == IR[#param] && i < pc && ty == TY[#i64] && gi(ip.rp, po + i, 0) == 1;
+        b_ok = op == IR[#f64_to_bits] || op == IR[#const_i64] && shr(gi(f.imm, i, 0), 24) != 387709157961;
+        c_ok = op == IR[#call] && is_raw_ext(f64_ext_name(ex, fc, u0))
+            || (op == IR[#call] || op == IR[#call_word]) && u0 >= 0 && u0 < ip.rr0.len && u0 < fc
+                && ty == TY[#i64] && gi(ip.rr0, u0, 0) == 1;
+        bp_ok = op == IR[#block_param] && ty != TY[#f64] && gi(phi_cnt, i, 0) > 0;
+        sl_ok = op == IR[#select] && ty != TY[#f64];
+        if p_ok || b_ok || c_ok || bp_ok || sl_ok {
+            .r' = si(.r, i, 1);
+            if sl_ok { .sels' = .sels.push(i); }
+            if bp_ok { .hbp' = true; }
+        }
+    };
+    if ini.sels.len == 0 && !ini.hbp { return ini.r; }
+    loop pass {
+        initial .raw = ini.r;
+        initial .go = true;
+        while pass < n + 1 && .go;
+        s1 = loop si0 {
+            initial .cur = .raw;
+            initial .chg = false;
+            while si0 < ini.sels.len;
+            i = gi(ini.sels, si0, -1);
+            if gi(.cur, i, 0) == 1
+                && (gi(.cur, gi(f.a1, i, -1), 0) == 0 || gi(.cur, gi(f.a2, i, -1), 0) == 0) {
+                (.cur', .chg') = (si(.cur, i, 0), true);
+            }
+        };
+        s2 = if !ini.hbp { s1 } else {
+            loop k {
+                initial .cur = s1.cur;
+                initial .chg = s1.chg;
+                while k < f.phi_dsts.len;
+                d = gi(f.phi_dsts, k, -1);
+                if d >= 0 && gi(.cur, d, 0) == 1 && gi(f.ops, d, -1) == IR[#block_param]
+                    && gi(.cur, gi(f.phi_srcs, k, -1), 0) == 0 {
+                    (.cur', .chg') = (si(.cur, d, 0), true);
+                }
+            }
+        };
+        (.raw', .go') = (s2.cur, s2.chg);
+    }.raw
+}
+
+local init_ip_chunk(irs: [IrFunc], lim: int, lo: int, hi: int) -> IpInitChunk {
+    r = loop {
+        initial f = lo; initial .pcs: [int] = []; initial .at: [int] = []; initial .cc: [int] = [];
+        while f >= 0 && f < hi && f < irs.len;
+        g = irs[f];
+        sc = loop i {
+            initial .a = .at; initial .q = .cc;
+            while i < g.ops.len;
+            (op, as0, ds0) = (gi(g.ops, i, -1), gi(g.imm, i, -1), gi(g.a0, i, -1));
+            is_a = (op == IR[#sym_addr_abs64] || op == IR[#sym_addr_pc32]) && as0 >= 0 && as0 < lim;
+            .a' = if is_a then .a.push(as0) else .a;
+            .q' = if is_dcall(op) && ds0 >= 0 && ds0 < lim then .q.push(ds0) else .q;
+        };
+        c = loop j {
+            initial .c0 = 0;
+            while j < gi(g.block_len, 0, 0) && gi(g.ops, j, -1) == IR[#param];
+            .c0' = .c0 + 1;
+        }.c0;
+        (.pcs', .at', .cc', f') = (.pcs.push(c), sc.a, sc.q, f + 1);
+    };
+    IpInitChunk(pcs: r.pcs, at_hits: r.at, cc_hits: r.cc)
+}
+
+local par_chunk_hi(c: int, n: int, nc: int) -> int = (c * n) div nc else #divByZero -> @sentinel 0;
+
+/// Initializes optimistic interprocedural raw-bits parameter/return lattice across [irs].
+f64_init_ip(irs: [IrFunc], fc: int) -> IpF64 {
+    (nf, lim, jobs) = (irs.len, min(irs.len, fc), opt_resolve_jobs());
+    chunks = if jobs <= 1 || nf < IP_PAR_MIN_FNS { [init_ip_chunk(irs, lim, 0, nf)] } else {
+        (w, nc) = (min(jobs, nf), min(min(jobs, nf) * 4, nf));
+        (for c in 0..<nc { c }).parMap(
+            (c: int) -> init_ip_chunk(irs, lim, par_chunk_hi(c, nf, nc), par_chunk_hi(c + 1, nf, nc)), w,
+        )
+    };
+    m = loop c {
+        initial .po: [int] = []; initial .pc: [int] = []; initial .tot = 0;
+        initial .at = fill_ints(nf, 0); initial .cc = fill_ints(nf, 0);
+        while c < chunks.len;
+        sh = chunks[c];
+        p = loop k {
+            initial .po0 = .po; initial .pc0 = .pc; initial .t0 = .tot;
+            while k < sh.pcs.len;
+            cnt = gi(sh.pcs, k, 0);
+            (.po0', .pc0', .t0') = (.po0.push(.t0), .pc0.push(cnt), .t0 + cnt);
+        };
+        .at' = loop k {
+            initial .a = .at; while k < sh.at_hits.len; .a' = si(.a, gi(sh.at_hits, k, 0), 1);
+        }.a;
+        .cc' = loop k {
+            initial .q = .cc; while k < sh.cc_hits.len; .q' = si(.q, gi(sh.cc_hits, k, 0), 1);
+        }.q;
+        (.po', .pc', .tot') = (p.po0, p.pc0, p.t0);
+    };
+    ip0 = loop f {
+        initial .rp: [int] = []; initial .rr0 = fill_ints(nf, 0);
+        while f < irs.len;
+        (g, cnt) = (irs[f], gi(m.pc, f, 0));
+        cr = !g.cryptosafe && g.ops.len > 0 && gi(m.at, f, 0) == 0 && gi(m.cc, f, 0) > 0;
+        .rp' = loop k {
+            initial .r = .rp; while k < cnt;
+            .r' = .r.push(if cr && gi(g.types, k, -1) == TY[#i64] then 1 else 0);
+        }.r;
+        if cr { .rr0' = si(.rr0, f, 1); }
+    };
+    IpF64(po: m.po, pc: m.pc, rp: ip0.rp, rr0: ip0.rr0)
+}
+
+local has_act_dcall(g: IrFunc, lim: int, act_rp: [int]) -> bool = loop i {
+    initial .hit = false;
+    while i < g.ops.len && !.hit;
+    sym = gi(g.a0, i, -1);
+    .hit' = is_dcall(gi(g.ops, i, -1)) && sym >= 0 && sym < lim && gi(act_rp, sym, 0) != 0;
+}.hit;
+
+local prop_ip_chunk(
+    irs: [IrFunc], ex: ExtPool, fc: int, ip: IpF64, act_rp: [int], lim: int, lo: int, hi: int,
+) -> IpPropChunk {
+    r = loop {
+        initial f = lo; initial .crp: [int] = []; initial .cr0: [int] = [];
+        while f >= 0 && f < hi && f < irs.len;
+        (g, f_live) = (irs[f], gi(ip.rr0, f, 0) == 1);
+        if f_live || has_act_dcall(g, lim, act_rp) {
+            rv = if g.cryptosafe then fill_ints(g.ops.len, 0) else f64_compute_raw(g, ex, fc, ip, f);
+            sc = loop i {
+                initial .cr = .crp; initial .cf = false;
+                while i < g.ops.len;
+                (op, sym) = (gi(g.ops, i, -1), gi(g.a0, i, -1));
+                if is_dcall(op) && sym >= 0 && sym < lim {
+                    cr2 = if gi(act_rp, sym, 0) == 0 { .cr } else {
+                        (as0, al0) = (gi(g.a1, i, 0), gi(g.a2, i, 0));
+                        (po, pc) = (gi(ip.po, sym, 0), gi(ip.pc, sym, 0));
+                        bad = al0 != pc || as0 < 0 || as0 + al0 > g.call_args.len;
+                        loop j {
+                            initial .kr = .cr;
+                            while j < pc;
+                            if gi(ip.rp, po + j, 0) == 1 {
+                                av = if bad then -1 else gi(g.call_args, as0 + j, -1);
+                                ok = !bad && av >= 0 && gi(g.types, av, -1) == TY[#i64] && gi(rv, av, 0) == 1;
+                                if !ok { .kr' = .kr.push(po + j); }
+                            }
+                        }.kr
+                    };
+                    cf2 = .cf || f_live && op == IR[#tail_call] && gi(ip.rr0, sym, 0) == 0;
+                    (.cr', .cf') = (cr2, cf2);
+                } else if f_live && !.cf && (op == IR[#ret] || op == IR[#ret_word] || op == IR[#tail_call]
+                    || op == IR[#tail_call_indirect]) {
+                    if op == IR[#tail_call] || op == IR[#tail_call_indirect] || g.cryptosafe || sym < 0
+                        || gi(g.types, sym, -1) != TY[#i64] || gi(rv, sym, 0) == 0 { .cf' = true; }
+                }
+            };
+            (.crp', .cr0') = (sc.cr, if sc.cf then .cr0.push(f) else .cr0);
+        }
+        f' = f + 1;
+    };
+    IpPropChunk(crp: r.crp, cr0: r.cr0)
+}
+
+local clear_idxs(a0: [int], idxs: [int], ch0: bool) -> ([int], bool) {
+    r = loop k {
+        initial .a = a0; initial .ch = ch0;
+        while k < idxs.len;
+        idx = gi(idxs, k, -1);
+        if gi(.a, idx, 0) == 1 { (.a', .ch') = (si(.a, idx, 0), true); }
+    };
+    (r.a, r.ch)
+}
+
+local slice_has1(a: [int], off: int, cnt: int) -> int = loop j {
+    initial .h = 0;
+    while j < cnt && .h == 0;
+    if gi(a, off + j, 0) == 1 { .h' = 1; }
+}.h;
+
+/// Runs parallel monotone greatest-fixpoint interprocedural raw-bits propagation over [irs].
+f64_prop_ip(irs: [IrFunc], ex: ExtPool, fc: int, ip0: IpF64) -> IpF64 {
+    (nf, lim, jobs) = (irs.len, min(irs.len, fc), opt_resolve_jobs());
+    par_ok = jobs > 1 && nf >= IP_PAR_MIN_FNS;
+    (w, nc) = if par_ok then (min(jobs, nf), min(min(jobs, nf) * 4, nf)) else (1, 1);
+    cidxs = if par_ok then for c in 0..<nc { c } else [];
+    res = loop rd {
+        initial .ip = ip0; initial .go = true;
+        while rd < 32 && .go;
+        cur_ip = .ip;
+        act_rp = for s in 0..<lim { slice_has1(cur_ip.rp, gi(cur_ip.po, s, 0), gi(cur_ip.pc, s, 0)) };
+        chunks = if !par_ok { [prop_ip_chunk(irs, ex, fc, cur_ip, act_rp, lim, 0, nf)] } else {
+            cidxs.parMap((c: int) -> prop_ip_chunk(
+                irs, ex, fc, cur_ip, act_rp, lim, par_chunk_hi(c, nf, nc), par_chunk_hi(c + 1, nf, nc),
+            ), w)
+        };
+        mg = loop c {
+            initial .rp = cur_ip.rp; initial .rr0 = cur_ip.rr0; initial .ch = false;
+            while c < chunks.len;
+            sh = chunks[c];
+            (rp1, c1) = clear_idxs(.rp, sh.crp, .ch);
+            (r01, c2) = clear_idxs(.rr0, sh.cr0, c1);
+            (.rp', .rr0', .ch') = (rp1, r01, c2);
+        };
+        (.ip', .go') = (cur_ip with { rp = mg.rp, rr0 = mg.rr0 }, mg.ch);
+    };
+    if res.go then ip0 with { rp = fill_ints(ip0.rp.len, 0), rr0 = fill_ints(nf, 0) } else res.ip
+}

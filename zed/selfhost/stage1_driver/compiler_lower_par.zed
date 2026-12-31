@@ -1,10 +1,10 @@
 //! Multi-core parallel workspace user-function & fnref-thunk IR lowering (`PortCaps = []`) for
 //! `stage1_driver.compiler_static_gate`, `stage1_driver.compiler`, and `zedc_host.host_x64_emit`.
 //!
-//! Splits work into `w_cnt` (large workspaces) or `min(w_cnt * 2, N)` weight-balanced shards across up to
-//! `W = min(ZED_JOBS, 64)` OS threads via `parMap`, merges `ExtPool`/`RodataPool` in canonical shard &
-//! byte-offset order, drops `shards` immediately after parallel pool remapping, and scatters directly into a
-//! flat pre-allocated `[IrFunc]` array (zero `Map(int, IrFunc)` AVL tree) — bit-identical to `JOBS=1`.
+//! Splits work into `min(w_cnt * 4, N)` stealable weight-balanced shards across up to `W = min(ZED_JOBS, 64)`
+//! OS threads via `parMap`, merges `ExtPool`/`RodataPool` in canonical shard & byte-offset order, extracts
+//! `sh_irs` and drops `shards` BEFORE parallel pool remapping, and scatters directly into a flat `[IrFunc]`
+//! array (zero `Map(int, IrFunc)` AVL tree) — bit-identical to `JOBS=1`.
 
 PortCaps = [];
 
@@ -37,19 +37,16 @@ ir_func_empty_slot() -> IrFunc = IrFunc(
 /// Pre-allocates a flat `[IrFunc]` array of length [n] sharing one sentinel element.
 fill_ir_slots(n: int) -> [IrFunc] { s = ir_func_empty_slot(); for _ in 0..<n { s } }
 
-/// Picks shard count (`w_cnt` for large workspaces, else `min(w_cnt * 2, item_cnt)`) to bound pool copies.
-pick_lower_shards(w_cnt: int, item_cnt: int) -> int =
-    if item_cnt >= w_cnt * 32 then w_cnt else min(w_cnt * 2, item_cnt);
+/// Picks stealable shard count (`min(w_cnt * 4, item_cnt)`, e.g. 128 shards for 32 workers).
+pick_lower_shards(w_cnt: int, item_cnt: int) -> int = min(w_cnt * 4, item_cnt);
 
 /// Returns `true` iff every unit in [ws] shares the final function-table count [fc].
 all_units_match_fc(ws: WorkspaceEnv, fc: int) -> bool = loop i {
     initial .ok = true; while i < ws.units.len && .ok; .ok' = ws.units[i].scope.fns.len == fc;
 }.ok;
 
-local push_closures(dst: [PendingClosure], src: [PendingClosure]) -> [PendingClosure] =
-    if src.len == 0 { dst } else {
-        loop k { initial .q = dst; while k < src.len; .q' = .q.push(src[k]); }.q
-    };
+local push_closures(dst: [PendingClosure], src: [PendingClosure]) -> [PendingClosure] = if src.len == 0
+    then dst else loop k { initial .q = dst; while k < src.len; .q' = .q.push(src[k]); }.q;
 
 local wrap_fn_err(uname: Str, fnm: Str, e: CompileErr) -> CompileErr = match e {
     #err(d) -> #err(d with { msg = "[" ++ uname ++ "::" ++ fnm ++ "] " ++ d.msg }),
@@ -269,18 +266,18 @@ local build_shard_bounds(ws: WorkspaceEnv, orig_fn_cnt: int, n_shards: int) -> [
     st.b.push(orig_fn_cnt)
 }
 
-local remap_one_shard(shards: [LowerShard], plans: [RemapPlan], fc: int, w: int) -> RemapShardOut =
-    if w >= 0 && w < shards.len && w < plans.len {
-        (sh, pl) = (shards[w], plans[w]);
-        if !pl.need_ext && !pl.need_rd { RemapShardOut(irs: sh.irs) } else {
+local remap_one_shard_irs(sh_irs: [[IrFunc]], plans: [RemapPlan], fc: int, w: int) -> RemapShardOut =
+    if w >= 0 && w < sh_irs.len && w < plans.len {
+        (irs, pl) = (sh_irs[w], plans[w]);
+        if !pl.need_ext && !pl.need_rd { RemapShardOut(irs:) } else {
             (em, rm) = (if pl.need_ext then pl.ext_map else [], if pl.need_rd then pl.rd_map else Map());
-            RemapShardOut(irs: for k in 0..<sh.irs.len { remap_ir_func_pools(sh.irs[k], fc, em, rm) })
+            RemapShardOut(irs: for k in 0..<irs.len { remap_ir_func_pools(irs[k], fc, em, rm) })
         }
     } else { RemapShardOut(irs: []) };
 
-local merge_pools_and_remap(
-    shards: [LowerShard], fc: int, w_cnt: int, exts0: ExtPool, rd0: RodataPool,
-) -> ([[int]], [RemapShardOut], [PendingClosure], ExtPool, RodataPool) | CompileErr {
+local extract_and_merge_shards(
+    shards: [LowerShard], fc: int, exts0: ExtPool, rd0: RodataPool,
+) -> ([[int]], [[IrFunc]], [RemapPlan], [PendingClosure], ExtPool, RodataPool, bool) | CompileErr {
     first_err = loop w {
         initial .e: CompileErr | #none = #none; while w < shards.len && .e is #none; .e' = shards[w].err;
     }.e;
@@ -289,26 +286,36 @@ local merge_pools_and_remap(
         #none -> {
             mg = loop w {
                 initial .ex = exts0; initial .rd = rd0; initial .plans: [RemapPlan] = [];
-                initial .q: [PendingClosure] = []; initial .any_rem = false;
+                initial .q: [PendingClosure] = []; initial .syms_all: [[int]] = [];
+                initial .sh_irs: [[IrFunc]] = []; initial .any_rem = false;
                 while w < shards.len;
                 sh = shards[w];
                 (ex1, em, ne) = merge_shard_exts(.ex, sh.exts, fc);
                 (rd1, rm, nr) = merge_shard_rd(.rd, sh.rd);
-                (.ex', .rd', .plans', .q', .any_rem') = (
+                (.ex', .rd', .plans', .q', .syms_all', .sh_irs', .any_rem') = (
                     ex1, rd1, .plans.push(RemapPlan(ext_map: em, rd_map: rm, need_ext: ne, need_rd: nr)),
-                    push_closures(.q, sh.closures), .any_rem || ne || nr,
+                    push_closures(.q, sh.closures), .syms_all.push(sh.syms), .sh_irs.push(sh.irs),
+                    .any_rem || ne || nr,
                 );
             };
-            syms_all = for w in 0..<shards.len { shards[w].syms };
-            rem = if !mg.any_rem {
-                for w in 0..<shards.len { RemapShardOut(irs: shards[w].irs) }
-            } else {
-                par_remap_shards(shards.len, w_cnt, (w: int) -> remap_one_shard(shards, mg.plans, fc, w))
-            };
-            (syms_all, rem, mg.q, mg.ex, mg.rd)
+            (mg.syms_all, mg.sh_irs, mg.plans, mg.q, mg.ex, mg.rd, mg.any_rem)
         },
     }
 }
+
+local merge_pools_and_remap(
+    shards: [LowerShard], fc: int, w_cnt: int, exts0: ExtPool, rd0: RodataPool,
+) -> ([[int]], [RemapShardOut], [PendingClosure], ExtPool, RodataPool) | CompileErr =
+    match extract_and_merge_shards(shards, fc, exts0, rd0) {
+        #err(e) -> #err(e),
+        (syms_all, sh_irs, plans, q, ex, rd, any_rem) -> (
+            syms_all,
+            if !any_rem then for w in 0..<sh_irs.len { RemapShardOut(irs: sh_irs[w]) } else par_remap_shards(
+                sh_irs.len, w_cnt, (w: int) -> remap_one_shard_irs(sh_irs, plans, fc, w),
+            ),
+            q, ex, rd,
+        ),
+    };
 
 local scatter_remapped_flat(
     syms_all: [[int]], rem: [RemapShardOut], irs0: [IrFunc], pres0: [int],
@@ -401,20 +408,13 @@ try_lower_workspace_user_fns_par_fuel(
 try_lower_workspace_user_fns_par(
     ws: WorkspaceEnv, uviews: [UnitView], orig_fn_cnt: int, exts0: ExtPool, rd0: RodataPool,
 ) -> (Map(int, IrFunc), [PendingClosure], ExtPool, RodataPool) | #useSeq | CompileErr =
-    try_lower_workspace_user_fns_par_fuel(
-        ws,
-        FuelPlan(
-            ws:, has_fuel: false, limits: Map(), worker_of: Map(),
-            scc_workers: Map(), scc_fnrefs: Map(), fuel_fnref_thunks: [],
-        ),
-        uviews, orig_fn_cnt, exts0, rd0,
-    );
+    try_lower_workspace_user_fns_par_fuel(ws, FuelPlan(ws:, has_fuel: false, limits: Map(),
+        worker_of: Map(), scc_workers: Map(), scc_fnrefs: Map(), fuel_fnref_thunks: []),
+        uviews, orig_fn_cnt, exts0, rd0);
 
 local emit_one_fnref(ws: WorkspaceEnv, fp: FnRefPlan, ex: ExtPool, rd: RodataPool) -> ThunkOut
     | CompileErr = match ws.fns[fp.orig_fidx] {
-    #outOfBounds -> err_lower(
-        "missing function signature #" ++ span_int_to_dec(fp.orig_fidx) ++ " in function-ref thunk",
-    ),
+    #outOfBounds -> err_lower("missing fn sig #" ++ span_int_to_dec(fp.orig_fidx) ++ " in fnref thunk"),
     os -> match ws.units[os.unit_idx] {
         #outOfBounds -> err_backend("missing unit for function-ref thunk `" ++ os.name ++ "`"),
         u -> match emit_fnref_thunk_ir(u.scope, os, ex, rd) {

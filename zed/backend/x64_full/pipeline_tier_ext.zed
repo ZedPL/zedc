@@ -1,0 +1,157 @@
+//! Optimization-tier (`-O0`/`-O1`/`-O2`/`-O3`) x86-64 codegen dispatch and verified-flag propagation
+//! helper (`zed/backend/x64_full/`, `PortCaps = []`) backing `pipeline.zed`.
+
+PortCaps = [];
+
+import ir.{IrFunc};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower.{UnitImage, lower_plan_policy_peep, lower_plan_unopt};
+import mop_verify.{VerifyReport, verify_machine_code};
+import pipeline_opt_stages.{x64_post_sched_stlf_unit};
+import regalloc.{regalloc_fn};
+import stage1_driver.ir_opt_slp_wire.{x64_try_slp_f64_unit};
+import x64_avx2_fma_autovec.{x64_try_avx2_autovec_unit};
+import x64_branchless_cmov.{x64_branchless_cmov_ir};
+import x64_const_div_magic.{x64_try_const_div_leaf};
+import x64_inst_sched.{schedule_unit_blocks};
+import x64_mach_post_ra_pipe.{x64_mach_run_full_post_ra_verified};
+import x64_mach_stream.{mach_stream_decode, mach_stream_from_peep};
+import x64_regalloc_spill_coalesce.{x64_ir_split_and_remat_with_plan, x64_spill_coalesce_unit};
+import x64_subc_live_hooks.{x64_subc_has_tier3_unit, x64_subc_post_unit_opts};
+import x64_subc_pipeline_wire.{x64_subc_wire_opt_ir, x64_subc_wire_post_unit, x64_subc_wire_try_fast_unit};
+import x64_v4_mop_encode_ext.{x64_v4_post_sched_opt_unit};
+
+local LOOP_ALIGN_BYTES = 32;
+
+local lower_tier3_if_needed(f: IrFunc, unit: UnitImage) -> (UnitImage, bool) | #invalidIr = if !f.cryptosafe
+    && !unit.cryptosafe
+    && x64_subc_has_tier3_unit(f, unit) {
+    match x64_subc_post_unit_opts(f, unit, 0, false) { #invalidIr -> #invalidIr, u3 -> (u3, false) }
+} else { (unit, false) };
+
+/// Fast `-O0` scalar codegen: single `regalloc_fn` (with `k_cal = 0` so constants are never elided) +
+/// unoptimized lowering with direct branch patching only (skips Phase-A peephole, Phase-B/C/D `MachStream`,
+/// loop alignment, and pre-RA backend rewrites; keeps full callee regs on `@cryptosafe`).
+local compile_scalar_tier0(f: IrFunc, mc: int, mr: int, mx: int) -> (UnitImage, bool) | #invalidIr =
+    match ir_build_block_map(f) {
+        #invalidIr -> #invalidIr,
+        vblk -> if f.cryptosafe {
+            ra = regalloc_fn(f, vblk, mc, mr, mx);
+            match lower_plan_policy_peep(f, vblk, ra, false) {
+                #invalidIr -> #invalidIr,
+                (_, unit) -> (unit, false),
+            }
+        } else {
+            ra = regalloc_fn(f, vblk, 0, mr, mx);
+            match lower_plan_unopt(f, vblk, ra) {
+                #invalidIr -> #invalidIr,
+                unit -> lower_tier3_if_needed(f, unit),
+            }
+        },
+    };
+
+/// Fast `-O1` scalar codegen: single `regalloc_fn` + Phase-A peephole/branch-relax lowering (skips
+/// `x64_ir_split_and_remat` and heavy Phase-B/C/D `MachStream` passes).
+local compile_scalar_tier1(f: IrFunc, mc: int, mr: int, mx: int, ap: bool) -> (UnitImage, bool) | #invalidIr =
+    match ir_build_block_map(f) {
+        #invalidIr -> #invalidIr,
+        vblk -> {
+            ra = regalloc_fn(f, vblk, mc, mr, mx);
+            match lower_plan_policy_peep(f, vblk, ra, if f.cryptosafe then false else ap) {
+                #invalidIr -> #invalidIr,
+                (_, unit) -> lower_tier3_if_needed(f, unit),
+            }
+        },
+    };
+
+/// Full `-O2`/`-O3` scalar codegen reusing `(opt_fn, vblk, plan)` directly from
+/// `x64_ir_split_and_remat_with_plan` and propagating `verified` from `x64_mach_run_full_post_ra_verified`.
+local compile_scalar_unit_verified(f: IrFunc, mc: int, mr: int, mx: int, al: bool, ap: bool) -> (
+    UnitImage,
+    bool,
+)
+    | #invalidIr {
+    pre_fn = x64_branchless_cmov_ir(x64_subc_wire_opt_ir(f));
+    match x64_ir_split_and_remat_with_plan(pre_fn, mc, mr, mx) {
+        #invalidIr -> #invalidIr,
+        (opt_fn, vblk, plan, _) -> match lower_plan_policy_peep(opt_fn, vblk, plan, ap) {
+            #invalidIr -> #invalidIr,
+            (ps, unit) -> {
+                ab = if al then LOOP_ALIGN_BYTES else 0;
+                if opt_fn.cryptosafe || unit.cryptosafe || x64_subc_has_tier3_unit(opt_fn, unit) {
+                    (su, _) = schedule_unit_blocks(unit);
+                    su2 = x64_spill_coalesce_unit(x64_v4_post_sched_opt_unit(x64_post_sched_stlf_unit(su)));
+                    match x64_subc_wire_post_unit(opt_fn, su2, ab) {
+                        #invalidIr -> #invalidIr,
+                        u3 -> (u3, false),
+                    }
+                } else {
+                    ms1 = if ps.ok && ps.ds.ok && ps.pi.ok then mach_stream_from_peep(
+                        ps, unit.reloc_kinds, unit.reloc_syms, unit.reloc_addends, unit.host_features, false,
+                    ) else mach_stream_decode(
+                        unit.code, unit.reloc_offs, unit.reloc_kinds, unit.reloc_syms,
+                        unit.reloc_addends, unit.host_features, false,
+                    );
+                    ms0 = if ms1.ok then ms1 else mach_stream_decode(
+                        unit.code, unit.reloc_offs, unit.reloc_kinds, unit.reloc_syms,
+                        unit.reloc_addends, unit.host_features, false,
+                    );
+                    x64_mach_run_full_post_ra_verified(opt_fn, ms0, unit, ab)
+                }
+            },
+        },
+    }
+}
+
+/// Attempts branchless constant-division leaf emission, verified inline via `verify_machine_code`.
+local pipe_try_const_div_unit(f: IrFunc) -> UnitImage | #none {
+    bs = x64_try_const_div_leaf(f);
+    if bs.len == 0 { #none } else {
+        match verify_machine_code(bs, [], f.host_features, f.cryptosafe, 0, 0) {
+            (r is VerifyReport) -> if r.idiv_count == 0 && r.branch_count == 0 {
+                UnitImage(
+                    code: bs, reloc_offs: [], reloc_kinds: [], reloc_syms: [], reloc_addends: [],
+                    callee_count: 0, spill_slots: 0, sub_rsp: 0,
+                    cryptosafe: f.cryptosafe, host_features: f.host_features,
+                )
+            } else { #none },
+            _ -> #none,
+        }
+    }
+}
+
+/// Tier-dispatched Low-ZIR x86-64 compiler returning `(unit, verified)` where `verified == true` iff
+/// `verify_machine_code` already succeeded on the exact final `(unit.code, unit.reloc_offs)` bytes.
+compile_ir_func_policy_tier_verified(
+    f: IrFunc,
+    mc: int,
+    mr: int,
+    mx: int,
+    al: bool,
+    ap: bool,
+    opt_tier: int,
+) -> (UnitImage, bool) | #invalidIr | #cryptoViolation = match ir_validate(f) {
+    #invalidIr -> #invalidIr,
+    #cryptoViolation -> if f.cryptosafe {
+        match pipe_try_const_div_unit(f) { (u is UnitImage) -> (u, true), #none -> #cryptoViolation }
+    } else { #cryptoViolation },
+    _taint -> if opt_tier <= 0 {
+        compile_scalar_tier0(f, mc, mr, mx)
+    } else if opt_tier == 1 {
+        compile_scalar_tier1(f, mc, mr, mx, ap)
+    } else if !f.cryptosafe {
+        match x64_subc_wire_try_fast_unit(f, ap) {
+            (u is UnitImage) -> (u, false),
+            #none -> match x64_try_avx2_autovec_unit(f, ap) {
+                (av is UnitImage) -> (av, false),
+                #none -> match x64_try_slp_f64_unit(f) {
+                    (su is UnitImage) -> (su, false),
+                    #none -> match pipe_try_const_div_unit(f) {
+                        (du is UnitImage) -> (du, true),
+                        #none -> @sentinel compile_scalar_unit_verified(f, mc, mr, mx, al, ap),
+                    },
+                },
+            },
+        }
+    } else { compile_scalar_unit_verified(f, mc, mr, mx, al, false) },
+};

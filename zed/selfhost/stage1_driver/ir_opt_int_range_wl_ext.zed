@@ -1,0 +1,443 @@
+//! Dirty-worklist whole-program Kleene interprocedural param, return, and `[int]` array-element inference
+//! (`PortCaps = []`) for `stage1_driver.ir_opt_int_range`.
+//!
+//! Builds CSR `callers` + static min-arity + array dependency lists ONCE before the fixpoint loop, analyzes
+//! all active functions in round 0, and on rounds `1..15` ONLY re-analyzes functions whose param seed,
+//! direct callee return summary, global array-element summary, or `sk` flag changed.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi, si};
+import ir.{IR, IrFunc};
+import lower_bigint.{IR_INT_RC_GUARD};
+import stage1_driver.ir_opt_bigint_elim_facts.{
+    BI_K, FullRange, RangeState, WsSeed, const_of, ext_name, in_safe_i62, str_has_prefix,
+};
+import stage1_driver.ir_opt_int_range_loops.{analyze_int_ranges_ext};
+import stage1_driver.ir_opt_kleene_shard.{
+    KleeneParamDelta, kleene_chunk_bound, kleene_collect_active, kleene_param_delta_empty,
+    kleene_record_call_args,
+};
+import stage1_driver.ir_opt_kleene_wl_ext.{
+    KleeneCallGraph, wl_build_call_graph, wl_build_next_dirty, wl_pd_diff_callees,
+    wl_rejoin_affected_params,
+};
+import stage1_driver.ir_opt_pipeline_par.{opt_resolve_jobs};
+import stage1_driver.lower_frames.{ExtPool};
+
+local PAR_MIN_ACT = 32;
+
+local struct ArrAcc { aseen: bool, aok: bool, alo: int, ahi: int }
+
+local struct RetAcc {
+    r0s: bool, r0ok: bool, r0nb: int, r0lo: int, r0hi: int,
+    r1s: bool, r1ok: bool, r1nb: int, r1lo: int, r1hi: int,
+}
+
+local struct WlRangeShard { fids: [int], pds: [KleeneParamDelta], rdat: [int], adat: [int] }
+
+local is_non_int(irf: IrFunc, exts: ExtPool, fc: int, v: int) -> bool {
+    op = gi(irf.ops, v, -1);
+    op == IR[#f64_to_bits]
+        || op == IR[#rodata_addr]
+        || op == IR[#sym_addr_pc32]
+        || op == IR[#sym_addr_abs64]
+        || op == IR[#call] && ext_name(exts, fc, gi(irf.a0, v, -1)) == "s1_f64_to_bits"
+}
+
+local fold_aw(
+    irf: IrFunc, exts: ExtPool, fc: int, st: FullRange, v: int, sk: bool, aa: ArrAcc,
+) -> ArrAcc = if v < 0 || is_non_int(irf, exts, fc, v) { aa } else if gi(st.known, v, 0) == 1 {
+    aa with { aseen = true, alo = min(aa.alo, gi(st.lo, v, 0)), ahi = max(aa.ahi, gi(st.hi, v, 0)) }
+} else if sk { aa } else { aa with { aok = false } };
+
+local is_buf_store_addr(irf: IrFunc, addr: int, bv: int) -> bool = addr == bv
+    || addr >= 0
+        && gi(irf.ops, addr, -1) == IR[#add]
+        && (gi(irf.a0, addr, -1) == bv || gi(irf.a1, addr, -1) == bv);
+
+local fold_ext_arr(
+    irf: IrFunc, exts: ExtPool, fc: int, st: FullRange, nm: Utf8String, u1: int, u2: int,
+    sk: bool, aa: ArrAcc,
+) -> ArrAcc = if nm == "s1_str_bytes" {
+    aa with { aseen = true, alo = min(aa.alo, 0), ahi = max(aa.ahi, 255) }
+} else if nm == "s1_str_codepoints" {
+    aa with { aseen = true, alo = min(aa.alo, 0), ahi = max(aa.ahi, 1114111) }
+} else if nm == "s1_arr_domain" {
+    aa with { aseen = true, alo = min(aa.alo, 0), ahi = max(aa.ahi, BI_K[#len]) }
+} else if nm == "s1_arr_push"
+    || nm == "s1_arr_push_rc"
+    || nm == "s1_arr_set"
+    || nm == "s1_arr_set_checked"
+    || nm == "s1_arr_set_checked_rc"
+    || nm == "s1_arr_repeat"
+    || nm == "s1_arr_repeat_rc" {
+    ei = if nm == "s1_arr_push_rc" || nm == "s1_arr_repeat_rc" { 2 } else if nm == "s1_arr_set_checked_rc" {
+        4
+    } else { -1 };
+    (ek, ev) = if ei >= 0 && ei < u2 then const_of(irf, gi(irf.call_args, u1 + ei, -1)) else (false, 0);
+    if ek && ev != 0 { aa } else {
+        vi = if str_has_prefix(nm, "s1_arr_set") { 2 } else if str_has_prefix(nm, "s1_arr_repeat") {
+            0
+        } else { 1 };
+        fold_aw(irf, exts, fc, st, if vi < u2 then gi(irf.call_args, u1 + vi, -1) else -1, sk, aa)
+    }
+} else if nm == "s1_arr_from_words" || nm == "s1_arr_from_words_rc" {
+    (ek, ev) = if nm == "s1_arr_from_words_rc" && u2 >= 3 then const_of(
+        irf, gi(irf.call_args, u1 + 2, -1),
+    ) else (false, 0);
+    if ek && ev != 0 { aa } else {
+        bv = if u2 >= 1 then gi(irf.call_args, u1, -1) else -1;
+        loop s {
+            initial .a = aa;
+            while s < irf.ops.len;
+            .a' = if gi(irf.ops, s, -1) == IR[#store_i64] && is_buf_store_addr(irf, gi(irf.a0, s, -1), bv) {
+                fold_aw(irf, exts, fc, st, gi(irf.a1, s, -1), sk, .a)
+            } else { .a };
+        }.a
+    }
+} else { aa };
+
+local fold_tail_ret(ws: WsSeed, u0: int, ra: RetAcc) -> RetAcc {
+    b = u0 * 4;
+    ra1 = if gi(ws.r0, b, 0) == 1 {
+        ra with {
+            r0s = true, r0lo = min(ra.r0lo, gi(ws.r0, b + 1, 0)), r0hi = max(ra.r0hi, gi(ws.r0, b + 2, 0)),
+        }
+    } else { ra with { r0ok = false, r0nb = if gi(ws.r0, b + 3, 0) == 0 then 0 else ra.r0nb } };
+    if gi(ws.r1, b, 0) == 1 {
+        ra1 with {
+            r1s = true, r1lo = min(ra1.r1lo, gi(ws.r1, b + 1, 0)), r1hi = max(ra1.r1hi, gi(ws.r1, b + 2, 0)),
+        }
+    } else { ra1 with { r1ok = false, r1nb = if gi(ws.r1, b + 3, 0) == 0 then 0 else ra1.r1nb } }
+}
+
+local fold_ret_inst(op: int, u0: int, u1: int, st: FullRange, ra: RetAcc) -> RetAcc {
+    ra1 = if u0 >= 0 && gi(st.known, u0, 0) == 1 {
+        ra with { r0s = true, r0lo = min(ra.r0lo, gi(st.lo, u0, 0)), r0hi = max(ra.r0hi, gi(st.hi, u0, 0)) }
+    } else { ra with { r0ok = false, r0nb = if u0 < 0 || gi(st.nb, u0, 0) == 0 then 0 else ra.r0nb } };
+    if op != IR[#ret_word] { ra1 } else if u1 >= 0 && gi(st.known, u1, 0) == 1 {
+        ra1 with {
+            r1s = true, r1lo = min(ra1.r1lo, gi(st.lo, u1, 0)), r1hi = max(ra1.r1hi, gi(st.hi, u1, 0)),
+        }
+    } else { ra1 with { r1ok = false, r1nb = if u1 < 0 || gi(st.nb, u1, 0) == 0 then 0 else ra1.r1nb } }
+}
+
+local eval_fn_one(
+    irf: IrFunc, f: int, fc: int, exts: ExtPool, elig: [int],
+    valid: bool, st: FullRange, ws: WsSeed, use_arr: bool, sk: bool,
+) -> (KleeneParamDelta, RetAcc, ArrAcc) {
+    ok0 = valid && !irf.cryptosafe;
+    sf = BI_K[#safe];
+    ra0 = RetAcc(
+        r0s: false, r0ok: ok0, r0nb: if ok0 then 1 else 0, r0lo: sf, r0hi: 0 - sf,
+        r1s: false, r1ok: ok0, r1nb: if ok0 then 1 else 0, r1lo: sf, r1hi: 0 - sf,
+    );
+    aa0 = ArrAcc(aseen: false, aok: use_arr, alo: sf, ahi: 0 - sf);
+    r = loop i {
+        initial .pd = kleene_param_delta_empty();
+        initial .aa = aa0;
+        initial .ra = ra0;
+        while i < irf.ops.len;
+        (op, u0, u1, u2) = (gi(irf.ops, i, -1), gi(irf.a0, i, -1), gi(irf.a1, i, 0), gi(irf.a2, i, 0));
+        if op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call] {
+            if u0 >= 0 && u0 < fc {
+                if gi(elig, u0, 0) == 1 {
+                    .pd' = kleene_record_call_args(irf, valid, st, u0, u1, u2, .pd);
+                }
+                .ra' = if op == IR[#tail_call] && u0 != f then fold_tail_ret(ws, u0, .ra) else .ra;
+            } else {
+                .ra' = if op == IR[#tail_call] {
+                    .ra with { r0ok = false, r0nb = 0, r1ok = false, r1nb = 0 }
+                } else { .ra };
+                .aa' = if .aa.aok {
+                    fold_ext_arr(irf, exts, fc, st, ext_name(exts, fc, u0), u1, u2, sk, .aa)
+                } else { .aa };
+            }
+        } else if op == IR[#store_i64]
+            && .aa.aok
+            && gi(irf.imm, i, -1) == 0
+            && i + 1 < irf.ops.len
+            && gi(irf.ops, i + 1, -1) == IR[#call]
+            && gi(irf.imm, i + 1, 0) == IR_INT_RC_GUARD
+            && ext_name(exts, fc, gi(irf.a0, i + 1, -1)) == "s1_int_drop" {
+            .aa' = fold_aw(irf, exts, fc, st, u1, sk, .aa);
+        } else if op == IR[#ret] || op == IR[#ret_word] {
+            .ra' = fold_ret_inst(op, u0, u1, st, .ra);
+        } else if op == IR[#tail_call_indirect] {
+            .ra' = .ra with { r0ok = false, r0nb = 0, r1ok = false, r1nb = 0 };
+        }
+    };
+    (r.pd, r.ra, r.aa)
+}
+
+local push_ret4(rd: [int], good: bool, lo: int, hi: int, nb: int) -> [int] = if good {
+    rd.push(1).push(lo).push(hi).push(1)
+} else if nb == 1 {
+    rd.push(0).push(0).push(0).push(1)
+} else {
+    rd.push(0).push(0).push(0).push(0)
+};
+
+local run_wl_shard(
+    irs: [IrFunc], exts: ExtPool, dirty: [int], lo: int, hi: int, elig: [int],
+    pk: [int], plo: [int], phi: [int], pnb: [int], ws: WsSeed,
+    use_arr: bool, sk: bool, has_seed: bool,
+) -> WlRangeShard {
+    (fc, mp) = (irs.len, BI_K[#mp]);
+    empty_rs = RangeState(known: [], lo: [], hi: []);
+    empty_pnb: [int] = [];
+    r = loop {
+        initial k = lo;
+        initial .fids: [int] = [];
+        initial .pds: [KleeneParamDelta] = [];
+        initial .rdat: [int] = [];
+        initial .adat: [int] = [];
+        while k < hi && k < dirty.len;
+        f = gi(dirty, k, -1);
+        if f >= 0 && f < irs.len {
+            (ps, pnb_f) = if has_seed && gi(elig, f, 0) == 1 {
+                b = f * mp;
+                (
+                    RangeState(
+                        known: pk.slice(b, b + mp), lo: plo.slice(b, b + mp), hi: phi.slice(b, b + mp),
+                    ),
+                    pnb.slice(b, b + mp),
+                )
+            } else { (empty_rs, empty_pnb) };
+            (v, st, _) = analyze_int_ranges_ext(irs[f], exts, fc, ps, pnb_f, ws);
+            (pd_f, ra, aa) = eval_fn_one(irs[f], f, fc, exts, elig, v, st, ws, use_arr, sk);
+            g0 = ra.r0s && ra.r0ok && in_safe_i62(ra.r0lo, ra.r0hi);
+            g1 = ra.r1s && ra.r1ok && in_safe_i62(ra.r1lo, ra.r1hi);
+            rd1 = push_ret4(push_ret4(.rdat, g0, ra.r0lo, ra.r0hi, ra.r0nb), g1, ra.r1lo, ra.r1hi, ra.r1nb);
+            ad1 = .adat
+                .push(if aa.aseen then 1 else 0)
+                .push(if aa.aok then 1 else 0)
+                .push(aa.alo)
+                .push(aa.ahi);
+            (.fids', .pds', .rdat', .adat') = (.fids.push(f), .pds.push(pd_f), rd1, ad1);
+        }
+        k' = k + 1;
+    };
+    WlRangeShard(fids: r.fids, pds: r.pds, rdat: r.rdat, adat: r.adat)
+}
+
+local widen_arr_bounds(it: int, ws: WsSeed, cj_lo: int, cj_hi: int) -> (int, int) {
+    (l0, h0) = if ws.ak == 1 then (min(ws.alo, cj_lo), max(ws.ahi, cj_hi)) else (cj_lo, cj_hi);
+    if ws.ak != 1 || it < 6 { (l0, h0) } else {
+        lim = if it >= 9 then BI_K[#len] else 4294967295;
+        nl = if l0 < ws.alo then min(l0, 0 - lim) else l0;
+        nh = if h0 > ws.ahi then max(h0, lim) else h0;
+        if in_safe_i62(nl, nh) then (nl, nh) else (l0, h0)
+    }
+}
+
+local fold_arr_cache(arr_wr_fns: [int], fn_aa: [int], use_arr: bool) -> ArrAcc {
+    sf = BI_K[#safe];
+    if !use_arr { return ArrAcc(aseen: false, aok: false, alo: sf, ahi: 0 - sf); }
+    loop k {
+        initial .a = ArrAcc(aseen: false, aok: true, alo: sf, ahi: 0 - sf);
+        while k < arr_wr_fns.len;
+        b = gi(arr_wr_fns, k, 0) * 4;
+        seen = gi(fn_aa, b, 0) != 0;
+        ok = gi(fn_aa, b + 1, 1) != 0;
+        .a' = ArrAcc(
+            aseen: .a.aseen || seen,
+            aok: .a.aok && ok,
+            alo: if seen then min(.a.alo, gi(fn_aa, b + 2, sf)) else .a.alo,
+            ahi: if seen then max(.a.ahi, gi(fn_aa, b + 3, 0 - sf)) else .a.ahi,
+        );
+    }.a
+}
+
+local struct WlCommitOut {
+    fn_pd: [KleeneParamDelta],
+    fn_aa: [int],
+    r0: [int],
+    r1: [int],
+    stamp: [int],
+    u_pos: [int],
+    u_aff: [int],
+    chg_ret: [int],
+    aa_dirty: bool,
+}
+
+local write4_chg(a: [int], off: int, v0: int, v1: int, v2: int, v3: int) -> ([int], bool) {
+    if v0 == gi(a, off, 0) && v1 == gi(a, off + 1, 0)
+        && v2 == gi(a, off + 2, 0) && v3 == gi(a, off + 3, 0) {
+        (a, false)
+    } else { (si(si(si(si(a, off, v0), off + 1, v1), off + 2, v2), off + 3, v3), true) }
+}
+
+local commit_wl_shards(
+    shards: [WlRangeShard],
+    fn_pd0: [KleeneParamDelta],
+    fn_aa0: [int],
+    r0_in: [int],
+    r1_in: [int],
+    writes_arr: [int],
+    stamp0: [int],
+    u_pos0: [int],
+    tag_u: int,
+) -> WlCommitOut {
+    m = loop s {
+        initial .fpd = fn_pd0;
+        initial .faa = fn_aa0;
+        initial .r0 = r0_in;
+        initial .r1 = r1_in;
+        initial .st = stamp0;
+        initial .up = u_pos0;
+        initial .ua: [int] = [];
+        initial .cr: [int] = [];
+        initial .aad = false;
+        while s < shards.len;
+        sh = shards[s];
+        inn = loop k {
+            initial .fp = .fpd;
+            initial .fa = .faa;
+            initial .x0 = .r0;
+            initial .x1 = .r1;
+            initial .st1 = .st;
+            initial .up1 = .up;
+            initial .ua1 = .ua;
+            initial .cr1 = .cr;
+            initial .ad1 = .aad;
+            while k < sh.fids.len && k < sh.pds.len;
+            f = gi(sh.fids, k, -1);
+            if f >= 0 && f < .fp.len {
+                npd = sh.pds[k];
+                (st2, up2, ua2) = wl_pd_diff_callees(.fp[f], npd, .st1, .up1, .ua1, tag_u);
+                .fp' = .fp.set(f, npd) else #outOfBounds -> @sentinel .fp;
+                (.st1', .up1', .ua1') = (st2, up2, ua2);
+                (rb, fb) = (k * 8, f * 4);
+                (x0a, d0) = write4_chg(
+                    .x0, fb, gi(sh.rdat, rb, 0), gi(sh.rdat, rb + 1, 0),
+                    gi(sh.rdat, rb + 2, 0), gi(sh.rdat, rb + 3, 0),
+                );
+                (x1a, d1) = write4_chg(
+                    .x1, fb, gi(sh.rdat, rb + 4, 0), gi(sh.rdat, rb + 5, 0),
+                    gi(sh.rdat, rb + 6, 0), gi(sh.rdat, rb + 7, 0),
+                );
+                (.x0', .x1') = (x0a, x1a);
+                if d0 || d1 { .cr1' = .cr1.push(f); }
+                if gi(writes_arr, f, 0) != 0 {
+                    ab = k * 4;
+                    (fa1, da) = write4_chg(
+                        .fa, fb, gi(sh.adat, ab, 0), gi(sh.adat, ab + 1, 1),
+                        gi(sh.adat, ab + 2, 0), gi(sh.adat, ab + 3, 0),
+                    );
+                    if da { (.fa', .ad1') = (fa1, true); }
+                }
+            }
+        };
+        (.fpd', .faa', .r0', .r1', .st', .up', .ua', .cr', .aad') = (
+            inn.fp, inn.fa, inn.x0, inn.x1, inn.st1, inn.up1, inn.ua1, inn.cr1, inn.ad1,
+        );
+    };
+    WlCommitOut(
+        fn_pd: m.fpd, fn_aa: m.faa, r0: m.r0, r1: m.r1, stamp: m.st, u_pos: m.up,
+        u_aff: m.ua, chg_ret: m.cr, aa_dirty: m.aad,
+    )
+}
+
+local dispatch_wl_shards(
+    irs: [IrFunc], exts: ExtPool, dirty: [int], jobs: int, elig: [int],
+    pk: [int], plo: [int], phi: [int], pnb: [int], ws: WsSeed,
+    use_arr: bool, sk: bool, has_seed: bool,
+) -> [WlRangeShard] {
+    nd = dirty.len;
+    if nd == 0 { [] } else if jobs <= 1 || nd < PAR_MIN_ACT {
+        [run_wl_shard(irs, exts, dirty, 0, nd, elig, pk, plo, phi, pnb, ws, use_arr, sk, has_seed)]
+    } else {
+        (w, nc) = (min(jobs, nd), min(nd, max(min(jobs, nd) * 4, 1)));
+        (for c in 0..<nc { c }).parMap(
+            (c: int) -> run_wl_shard(
+                irs, exts, dirty, kleene_chunk_bound(c, nd, nc), kleene_chunk_bound(c + 1, nd, nc),
+                elig, pk, plo, phi, pnb, ws, use_arr, sk, has_seed,
+            ),
+            w,
+        )
+    }
+}
+
+/// Runs dirty-worklist Kleene fixed-point reusing prebuilt call graph [cg].
+run_ws_kleene_wl_cg(
+    irs: [IrFunc], exts: ExtPool, reach: [int], elig: [int], use_arr: bool, cg: KleeneCallGraph,
+) -> ([int], [int], [int], [int], WsSeed, bool) {
+    (fc, slots, jobs) = (irs.len, irs.len * BI_K[#mp], opt_resolve_jobs());
+    (active, emp_pd, sf) = (kleene_collect_active(fc, reach), kleene_param_delta_empty(), BI_K[#safe]);
+    emp_ds: ([int], [int], [int], [int]) = ([], [], [], []);
+    fix = loop it {
+        initial .pk = fill_ints(slots, 0);
+        initial .plo = fill_ints(slots, 0);
+        initial .phi = fill_ints(slots, 0);
+        initial .pnb = fill_ints(slots, 0);
+        initial .r0 = fill_ints(fc * 4, 0);
+        initial .r1 = fill_ints(fc * 4, 0);
+        initial .ak = 0;
+        initial .alo = 0;
+        initial .ahi = 0;
+        initial .fn_pd = for _ in 0..<fc { emp_pd };
+        initial .fn_aa = fill_ints(fc * 4, 0);
+        initial .aa = ArrAcc(aseen: false, aok: use_arr, alo: sf, ahi: 0 - sf);
+        initial .dirty = active;
+        initial .ust = fill_ints(fc, 0);
+        initial .cst = fill_ints(fc, 0);
+        initial .u_pos = fill_ints(fc, 0);
+        initial .verifying = false;
+        initial .done = false;
+        initial .a_ok = false;
+        initial .ever_ak = false;
+        while it < 16 && !.done;
+        shards = dispatch_wl_shards(
+            irs, exts, .dirty, jobs, elig, .pk, .plo, .phi, .pnb,
+            WsSeed(r0: .r0, r1: .r1, ak: .ak, alo: .alo, ahi: .ahi), use_arr, use_arr && !.verifying, it > 0,
+        );
+        (t_u, t_c, t_d) = (it * 4 + 1, it * 4 + 2, it * 4 + 3);
+        cm = commit_wl_shards(shards, .fn_pd, .fn_aa, .r0, .r1, cg.writes_arr, .ust, .u_pos, t_u);
+        (nk, nl, nh, nnb, chg_p, cst2) = wl_rejoin_affected_params(
+            cg, cm.fn_pd, elig, emp_ds, cm.u_aff, cm.stamp, .cst, cm.u_pos, t_u, t_c, .pk, .plo, .phi, .pnb,
+        );
+        rchg = chg_p.len > 0 || cm.chg_ret.len > 0;
+        aa1 = if it == 0 || cm.aa_dirty then fold_arr_cache(cg.arr_wr_fns, cm.fn_aa, use_arr) else .aa;
+        ag = use_arr && aa1.aseen && aa1.aok && in_safe_i62(aa1.alo, aa1.ahi);
+        (ak1, al1, ah1) = if ag {
+            (wl, wh) = if .verifying then (min(.alo, aa1.alo), max(.ahi, aa1.ahi)) else {
+                widen_arr_bounds(it, WsSeed(r0: [], r1: [], ak: .ak, alo: .alo, ahi: .ahi), aa1.alo, aa1.ahi),
+            };
+            (1, wl, wh)
+        } else { (0, 0, 0) };
+        achg = ak1 != .ak || al1 != .alo || ah1 != .ahi;
+        used_ak = .ever_ak || .ak == 1 || ak1 == 1;
+        if .verifying {
+            (.a_ok', .done') = (ag && .ak == 1 && aa1.alo >= .alo && aa1.ahi <= .ahi && !rchg, true);
+        } else if !rchg && !achg && !(use_arr && ak1 == 1) {
+            (.pk', .plo', .phi', .pnb', .r0', .r1', .ak', .alo', .ahi', .a_ok', .done') = (
+                nk, nl, nh, nnb, cm.r0, cm.r1, ak1, al1, ah1, !used_ak, true,
+            );
+        } else {
+            nv = !rchg && !achg && use_arr && ak1 == 1 || use_arr && it == 14 && ak1 == 1;
+            (cst3, ndir) = wl_build_next_dirty(
+                cg, reach, chg_p, cm.chg_ret, achg, false, nv != .verifying, cst2, t_d,
+            );
+            (.pk', .plo', .phi', .pnb', .r0', .r1', .ak', .alo', .ahi') = (
+                nk, nl, nh, nnb, cm.r0, cm.r1, ak1, al1, ah1,
+            );
+            (.fn_pd', .fn_aa', .aa', .dirty', .ust', .cst', .u_pos', .verifying', .ever_ak') = (
+                cm.fn_pd, cm.fn_aa, aa1, ndir, cm.stamp, cst3, cm.u_pos, nv, used_ak,
+            );
+        }
+    };
+    ws_out = WsSeed(r0: fix.r0, r1: fix.r1, ak: fix.ak, alo: fix.alo, ahi: fix.ahi);
+    (fix.pk, fix.plo, fix.phi, fix.pnb, ws_out, fix.a_ok)
+}
+
+/// Runs dirty-worklist Kleene fixed-point and returns `(pk, plo, phi, pnb, ws, a_ok, cg)`.
+run_ws_kleene_wl(irs: [IrFunc], exts: ExtPool, reach: [int], elig: [int], use_arr: bool) -> (
+    [int], [int], [int], [int], WsSeed, bool, KleeneCallGraph,
+) {
+    active = kleene_collect_active(irs.len, reach);
+    cg = wl_build_call_graph(irs, exts, active, opt_resolve_jobs());
+    (pk, plo, phi, pnb, ws, a_ok) = run_ws_kleene_wl_cg(irs, exts, reach, elig, use_arr, cg);
+    (pk, plo, phi, pnb, ws, a_ok, cg)
+}

@@ -1,0 +1,235 @@
+//! Permanent `v33` red-then-green regression suite (`PortCaps = []`):
+//! 1. Extended `lower_with` patterns (`#is`/`#else`/`#match`/`#with`/`#block`/`#record`/`#loop`/`#for`
+//!    + Kahn sibling pure-read reordering) with shared-alias & `@cryptosafe` negative controls.
+//! 2. `ov_hoist_pre_rc_reads` hoisting `s1_arr_len` ahead of `s1_arr_push_rc` + `@cryptosafe` skip.
+//! 3. `compile_ir_func_tier_verified` at `-O0`/`-O1`/`-O3` (plus `@cryptosafe`) + `verify_machine_code`.
+//! 4. `optimize_string_hash_inline_fn` sorted-`RODATA` `ro_bsearch` constant folding & miss negative control.
+//! 5. `ws_par_with_pinned_check` RAII pin/unpin across `#ok` and `#err` heap-capturing closures (`live=0`).
+//! 6. Linear `encode_inst_into_ok`/`encode_inst_into_or_ud` + `optimize_bounds_niche_elim_fn` `clob_prefix`.
+
+PortCaps = [];
+
+import bytes_util.{fill_ints, gi};
+import encode.{encode_inst_into_ok, encode_inst_into_or_ud};
+import inst.{CC, OP, REG, inst_mem, inst_ri, inst_rr, inst_zero};
+import ir.{IR, IrFunc, TY};
+import ir_validate.{ir_validate};
+import isa_tiers.{TIER_BASELINE_MASK};
+import mop_verify.{VerifyReport, verify_machine_code};
+import opt.lowzir_peep.string_hash_inline.{
+    RodataStrEntry, StringHashConfig, optimize_string_hash_inline_fn, sh_compute_str_hash,
+};
+import opt.lowzir_prims.bounds_niche_elim.{run_lowzir_bounds_niche_elim};
+import pipeline.{compile_ir_func_tier_verified};
+import stage1_driver.ir_build.{
+    IrBuilder, irb_emit, irb_emit_ret_checked, irb_finish, irb_new, irb_param, irb_push_call_args,
+};
+import stage1_driver.ir_opt_cow_overlay_view_ext.{ov_hoist_pre_rc_reads};
+import stage1_driver.lower_frames.{ExtPool, ext_pool_intern, ext_pool_new};
+import stage1_driver.types.{err_check};
+import stage1_driver.ws_par_pool.{ws_par_with_pinned_check};
+import x64_abi_consts.{ABI};
+
+local struct W325Bag { xs: [int], tag: Utf8String, n: int, sum: int }
+
+local type W325Val = #num(int) | #none;
+
+@cryptosafe
+local cs_with_update(b: W325Bag, k: int) -> W325Bag = b with { n = b.n + k, sum = b.sum + b.xs.len };
+
+local step_bag(b: W325Bag, k: int, v: W325Val) -> W325Bag {
+    // Tests sibling pure-read (`b.xs.len`) + `#is`/`#else`/`#match`/`#block` inside `with`.
+    b1 = b with {
+        xs = match v { #num(x) -> b.xs.push(x + k), #none -> b.xs.push(k) },
+        n = b.xs.len + (if v is #none then 1 else 1),
+        sum = b.sum + match v { #num(x) -> x, #none -> 0 },
+        tag = {
+            pfx = if k mod 2 == 0 then "e" else "o";
+            pfx ++ "_" ++ b.tag.slice(0, if b.tag.len > 4 then 4 else b.tag.len)
+        },
+    };
+    b1 with {
+        xs = b1.xs.set(0, b1.n) else #outOfBounds -> @sentinel b1.xs,
+        sum = b1.sum + b1.xs.len,
+    }
+}
+
+local test_lower_with_zero_cow_patterns() -> bool {
+    res = loop k {
+        initial .b = W325Bag(xs: [0], tag: "seed", n: 0, sum: 0);
+        while k < 32;
+        v: W325Val = if k mod 3 == 0 then #none else #num(k * 2);
+        .b' = step_bag(.b, k, v);
+    }.b;
+    // Shared alias must stay completely immutable (negative control).
+    sh0 = W325Bag(xs: [10, 20], tag: "orig", n: 2, sum: 30);
+    sh1 = step_bag(sh0, 5, #num(7));
+    cs1 = cs_with_update(sh0, 9);
+    ok_res = res.xs.len == 33 && res.n == 33 && gi(res.xs, 0, -1) == 33 && res.sum == 1222;
+    ok_sh = sh0.xs.len == 2 && gi(sh0.xs, 0, -1) == 10 && sh0.tag == "orig" && sh1.xs.len == 3;
+    ok_cs = cs1.n == 11 && cs1.sum == 32 && sh0.n == 2;
+    ok_res && ok_sh && ok_cs
+}
+
+local build_hoist_builder(cs: bool) -> (IrBuilder, ExtPool) {
+    (ep0, push_id) = ext_pool_intern(ext_pool_new(), 1, "s1_arr_push_rc");
+    (ep1, len_id) = ext_pool_intern(ep0, 1, "s1_arr_len");
+    b0 = irb_new(cs);
+    (b1, p_arr) = irb_param(b0, 0, 0);
+    (b2, p_val) = irb_param(b1, 1, 0);
+    (b3, cs1, cl1) = irb_push_call_args(b2, [p_arr, p_val]);
+    (b4, pushed) = irb_emit(b3, IR[#call], TY[#i64], push_id, cs1, cl1, 0, 0);
+    (b5, cs2, cl2) = irb_push_call_args(b4, [p_arr]);
+    (b6, ln) = irb_emit(b5, IR[#call], TY[#i64], len_id, cs2, cl2, 0, 0);
+    (b7, sm) = irb_emit(b6, IR[#add], TY[#i64], pushed, ln, 0, 0, 0);
+    b8 = irb_emit_ret_checked(b7, sm, []);
+    (b8, ep1)
+}
+
+local find_push_len_idx(b: IrBuilder) -> (int, int) {
+    r = loop i {
+        initial .ip = -1;
+        initial .il = -1;
+        while i < b.ops.len;
+        if gi(b.ops, i, -1) == IR[#call] {
+            t = gi(b.a0, i, -1);
+            if t == 1 { .ip' = i; } else if t == 2 { .il' = i; }
+        }
+    };
+    (r.ip, r.il)
+}
+
+local test_ov_hoist_pre_rc_reads() -> bool {
+    (b0, ep) = build_hoist_builder(false);
+    b1 = ov_hoist_pre_rc_reads(b0, 1, ep);
+    // Hoist must move `s1_arr_len` (call target `2`) ahead of `s1_arr_push_rc` (call target `1`).
+    (i_push, i_len) = find_push_len_idx(b1);
+    ok_pos = i_len >= 0 && i_push >= 0 && i_len < i_push && ir_validate(irb_finish(b1)) is [int];
+    // `@cryptosafe` negative control: order must remain untouched (`push` before `len`).
+    (bc0, epc) = build_hoist_builder(true);
+    bc1 = ov_hoist_pre_rc_reads(bc0, 1, epc);
+    (cp, cl) = find_push_len_idx(bc1);
+    ok_pos && cp >= 0 && cl >= 0 && cp < cl
+}
+
+local build_tier_ir(cs: bool) -> IrFunc {
+    ops = [
+        IR[#param], IR[#param], IR[#const_i64], IR[#jmp],
+        IR[#block_param], IR[#block_param], IR[#cmp], IR[#br_if],
+        IR[#add], IR[#add], IR[#jmp],
+        IR[#ret],
+    ];
+    IrFunc(
+        cryptosafe: cs,
+        host_features: TIER_BASELINE_MASK,
+        num_blocks: 4,
+        block_start: [0, 4, 8, 11],
+        block_len: [4, 4, 3, 1],
+        ops:,
+        types: fill_ints(ops.len, TY[#i64]),
+        a0: [0, 0, 0, 1, 0, 0, 4, 6, 5, 4, 1, 5],
+        a1: [0, 0, 0, 0, 0, 0, 0, 2, 4, 1, 2, 0],
+        a2: [0, 0, 0, 2, 0, 0, CC[#l], 3, 0, 0, 2, 0],
+        imm: [0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+        secret: fill_ints(ops.len, 0),
+        call_args: [],
+        phi_dsts: [4, 5, 4, 5],
+        phi_srcs: [2, 2, 9, 8],
+    )
+}
+
+local tier_ok(f: IrFunc, tier: int) -> bool = match compile_ir_func_tier_verified(f, 2, 2, 4, tier) {
+    (u, ver) -> u.code.len > 0 && (ver || verify_machine_code(
+        u.code, u.reloc_offs, TIER_BASELINE_MASK, f.cryptosafe, 0, 0,
+    ) is VerifyReport),
+    _ -> false,
+};
+
+local test_x64_tier_gating_and_verified() -> bool {
+    f = build_tier_ir(false);
+    cs_f = build_tier_ir(true);
+    tier_ok(f, 0) && tier_ok(f, 1) && tier_ok(f, 3) && tier_ok(cs_f, 0) && tier_ok(cs_f, 3)
+}
+
+local test_ro_bsearch_and_string_hash_inline() -> bool {
+    ro = for i in 0..<32 {
+        RodataStrEntry(
+            rodata_id: i * 3 + 10, text: if i == 17 then "alpha" else "kx", safe_8b_read: true,
+        )
+    };
+    // Build `s1_val_hash(rodata(61), 1)` (index 17 -> `"alpha"`).
+    f_hit = IrFunc(
+        cryptosafe: false,
+        host_features: TIER_BASELINE_MASK,
+        num_blocks: 1,
+        block_start: [0],
+        block_len: [4],
+        ops: [IR[#rodata_addr], IR[#const_i64], IR[#call], IR[#ret]],
+        types: [TY[#i64], TY[#i64], TY[#i64], TY[#i64]],
+        a0: [0, 0, 1, 2],
+        a1: [0, 0, 0, 0],
+        a2: [0, 0, 2, 0],
+        imm: [61, 1, 0, 0],
+        secret: [0, 0, 0, 0],
+        call_args: [0, 1],
+        phi_dsts: [],
+        phi_srcs: [],
+    );
+    (f1, st1) = optimize_string_hash_inline_fn(f_hit, 1, ["s1_val_hash"], ro, StringHashConfig());
+    want_h = sh_compute_str_hash("alpha");
+    hit_ok = st1.hash_folded == 1 && gi(f1.ops, 2, -1) == IR[#const_i64] && gi(f1.imm, 2, 0) == want_h;
+    // Miss negative control: `rodata_id = 62` is absent from `ro`.
+    f_miss = f_hit with { imm = [62, 1, 0, 0] };
+    (_, st2) = optimize_string_hash_inline_fn(f_miss, 1, ["s1_val_hash"], ro, StringHashConfig());
+    hit_ok && st2.hash_folded == 0
+}
+
+local test_ws_par_with_pinned_check() -> bool {
+    xs = for i in 0..<64 { "item_" ++ (if i mod 2 == 0 then "a" else "b") };
+    r_ok = ws_par_with_pinned_check(() -> if xs.len == 64 then #ok else err_check("bad"));
+    r_err = ws_par_with_pinned_check(
+        () -> err_check("pinned_err:" ++ (xs[0] else #outOfBounds -> @sentinel "")),
+    );
+    err_ok = match r_err {
+        #err(e) -> e.msg == "pinned_err:item_a",
+        #ok -> false,
+    };
+    r_ok is #ok && err_ok && xs.len == 64
+}
+
+local test_encode_linear_and_bounds_niche() -> bool {
+    (b1, ok1) = encode_inst_into_ok([], inst_rr(OP[#mov_rr], REG[#rax], REG[#rdi]));
+    (b2, ok2) = encode_inst_into_ok(b1, inst_mem(OP[#load_mem], REG[#rcx], REG[#rax], 16));
+    (b3, ok3) = encode_inst_into_ok(b2, inst_zero(OP[#ret]));
+    (_, bad_ok) = encode_inst_into_ok([], inst_ri(OP[#add_ri], 99, 1));
+    ud = encode_inst_into_or_ud([], inst_ri(OP[#add_ri], 99, 1));
+    enc_ok = ok1 && ok2 && ok3 && b3.len > 6 && !bad_ok && ud.len == 1
+        && gi(ud, 0, -1) == ABI[#invalid_opc_64];
+    // Exercise `bounds_niche_elim` (`clob_prefix`) on a clean 1-block function.
+    f0 = IrFunc(
+        cryptosafe: false,
+        host_features: TIER_BASELINE_MASK,
+        num_blocks: 1,
+        block_start: [0],
+        block_len: [3],
+        ops: [IR[#param], IR[#const_i64], IR[#ret]],
+        types: [TY[#i64], TY[#i64], TY[#i64]],
+        a0: [0, 0, 0],
+        a1: [0, 0, 0],
+        a2: [0, 0, 0],
+        imm: [0, 7, 0],
+        secret: [0, 0, 0],
+        call_args: [],
+        phi_dsts: [],
+        phi_srcs: [],
+    );
+    f1 = run_lowzir_bounds_niche_elim(f0);
+    enc_ok && ir_validate(f1) is [int]
+}
+
+main() -> int = (if test_lower_with_zero_cow_patterns() then 0 else 1)
+    + (if test_ov_hoist_pre_rc_reads() then 0 else 2)
+    + (if test_x64_tier_gating_and_verified() then 0 else 4)
+    + (if test_ro_bsearch_and_string_hash_inline() then 0 else 8)
+    + (if test_ws_par_with_pinned_check() then 0 else 16)
+    + (if test_encode_linear_and_bounds_niche() then 0 else 32);

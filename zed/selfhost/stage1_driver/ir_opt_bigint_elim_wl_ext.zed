@@ -1,0 +1,425 @@
+//! Dirty-worklist shard evaluation & commit helpers (`PortCaps = []`) for
+//! `stage1_driver.ir_opt_bigint_elim`.
+
+PortCaps = [];
+
+import bytes_util.{gi, si};
+import ir.{IR, IrFunc};
+import stage1_driver.ir_opt_bigint_elim_facts.{
+    BI_K, FullRange, WsSeed, eval_ret_box_field, ext_name, in_safe_i62,
+};
+import stage1_driver.ir_opt_bigint_elim_param_seed.{
+    BiParamSeeds, bi_analyze_fn_seeded_full, bi_fn_param_bounds, bi_slice_fn_pseed,
+};
+import stage1_driver.ir_opt_bigint_elim_range.{BiRetGuardCtx, bi_guarded_ret_r4_cached};
+import stage1_driver.ir_opt_bigint_elim_refine_seed.{bi_fn_struct_field_bounds};
+import stage1_driver.ir_opt_kleene_shard.{
+    KleeneParamDelta, kleene_chunk_bound, kleene_merge_arr_summaries, kleene_param_delta_empty,
+    kleene_record_call_args,
+};
+import stage1_driver.ir_opt_kleene_wl_ext.{KleeneCallGraph, wl_build_next_dirty, wl_pd_diff_callees};
+import stage1_driver.ir_opt_v2_helpers_ext.{
+    ArrIntSummary, arr_sum_eq, arr_summary_empty, fold_arr_summary_fn,
+};
+import stage1_driver.ir_opt_v3_licm_unroll_ext2.{v5_weaken_params, v5_weaken_ret_slots};
+import stage1_driver.ir_opt_v5_sroa_unroll_ext.{v5_fold_aw_nb, v5_fold_ext_nb};
+import stage1_driver.ir_opt_words_buf.{words_idx};
+import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.types.{FnSig};
+
+local BI_PAR_MIN_ACT = 32;
+
+/// Workspace context shared across dirty-worklist BigInt Kleene rounds.
+struct BiWlCtx {
+    irs: [IrFunc],
+    exts: ExtPool,
+    fns: [FnSig],
+    reach: [int],
+    elig: [int],
+    fn_cc: [int],
+    ds: BiParamSeeds,
+}
+
+/// Per-shard outputs from one dirty-worklist BigInt Kleene round.
+struct BiWlShard {
+    fids: [int], pds: [KleeneParamDelta], rdat: [int], anb: [int], sums: [ArrIntSummary], has_inv: bool,
+}
+
+/// Committed per-round state deltas produced by [bi_commit_wl_shards].
+struct BiCommitOut {
+    fn_pd: [KleeneParamDelta],
+    fn_anb: [int],
+    fn_sum: [ArrIntSummary],
+    sr0: [int],
+    r1: [int],
+    stamp: [int],
+    u_pos: [int],
+    u_aff: [int],
+    chg_ret: [int],
+    sum_dirty: bool,
+    anb_dirty: bool,
+    any_inv: bool,
+}
+
+local struct FldAcc { seen: bool, ok: bool, nb: int, lo: int, hi: int }
+local struct RetAcc { r0: FldAcc, r1: FldAcc, b0: FldAcc, b1: FldAcc, b2: FldAcc }
+
+local mk_fa(ok: bool) -> FldAcc = FldAcc(
+    seen: false, ok:, nb: if ok then 1 else 0, lo: BI_K[#safe], hi: 0 - BI_K[#safe],
+);
+
+local join_fa(fa: FldAcc, k: int, lo: int, hi: int, nb: int) -> FldAcc = if k == 1 {
+    fa with { seen = true, lo = min(fa.lo, lo), hi = max(fa.hi, hi) }
+} else { fa with { ok = false, nb = if nb == 0 then 0 else fa.nb } };
+
+local join_slot(fa: FldAcc, a: [int], b: int) -> FldAcc = join_fa(
+    fa, gi(a, b, 0), gi(a, b + 1, 0), gi(a, b + 2, 0), gi(a, b + 3, 0),
+);
+
+local join_v(fa: FldAcc, st: FullRange, v: int) -> FldAcc = if v >= 0 {
+    join_fa(fa, gi(st.known, v, 0), gi(st.lo, v, 0), gi(st.hi, v, 0), gi(st.nb, v, 0))
+} else { join_fa(fa, 0, 0, 0, 0) };
+
+local push_fa4(rd: [int], fa: FldAcc) -> [int] = if fa.seen && fa.ok && in_safe_i62(fa.lo, fa.hi) {
+    rd.push(1).push(fa.lo).push(fa.hi).push(1)
+} else if fa.nb == 1 {
+    rd.push(0).push(0).push(0).push(1)
+} else {
+    rd.push(0).push(0).push(0).push(0)
+};
+
+local eval_fn_bi_one(
+    irf: IrFunc, f: int, fc: int, exts: ExtPool, elig: [int],
+    valid: bool, f64r: [int], st: FullRange, ws: WsSeed, sk: bool,
+) -> (KleeneParamDelta, RetAcc, bool, bool) {
+    (fa0, bad) = (mk_fa(valid && !irf.cryptosafe), mk_fa(false));
+    bad_r = RetAcc(r0: bad, r1: bad, b0: bad, b1: bad, b2: bad);
+    wx = words_idx(irf, exts, fc);
+    r = loop i {
+        initial .pd = kleene_param_delta_empty();
+        initial .aseen = false;
+        initial .anb_ok = true;
+        initial .rgc: BiRetGuardCtx | #unset | #bad = #unset;
+        initial .ra = RetAcc(r0: fa0, r1: fa0, b0: fa0, b1: fa0, b2: fa0);
+        while i < irf.ops.len;
+        (op, u0, u1, u2) = (gi(irf.ops, i, -1), gi(irf.a0, i, -1), gi(irf.a1, i, 0), gi(irf.a2, i, 0));
+        if op == IR[#call] || op == IR[#call_word] || op == IR[#tail_call] {
+            if u0 >= 0 && u0 < fc {
+                if gi(elig, u0, 0) == 1 {
+                    .pd' = kleene_record_call_args(irf, valid, st, u0, u1, u2, .pd);
+                }
+                if op == IR[#tail_call] && u0 != f {
+                    bb = fc * 4 + u0 * 12;
+                    .ra' = RetAcc(
+                        r0: join_slot(.ra.r0, ws.r0, u0 * 4), r1: join_slot(.ra.r1, ws.r1, u0 * 4),
+                        b0: join_slot(.ra.b0, ws.r0, bb), b1: join_slot(.ra.b1, ws.r0, bb + 4),
+                        b2: join_slot(.ra.b2, ws.r0, bb + 8),
+                    );
+                }
+            } else {
+                if op == IR[#tail_call] { .ra' = bad_r; }
+                nm = ext_name(exts, fc, u0);
+                ao = v5_fold_ext_nb(irf, exts, fc, f64r, st, nm, u1, u2, i, wx, sk, .aseen, .anb_ok);
+                (.aseen', .anb_ok') = (ao[0], ao[1]);
+            }
+        } else if op == IR[#store_i64] {
+            ao = v5_fold_aw_nb(irf, exts, fc, f64r, st, u1, sk, .aseen, .anb_ok);
+            (.aseen', .anb_ok') = (ao[0], ao[1]);
+        } else if op == IR[#ret] || op == IR[#ret_word] {
+            (r4, rgc1) = if valid then bi_guarded_ret_r4_cached(irf, exts, fc, st, .rgc, i, u0) else (
+                (0, 0, 0, 0), .rgc,
+            );
+            .rgc' = rgc1;
+            r0a = join_fa(.ra.r0, r4[0], r4[1], r4[2], r4[3]);
+            if op == IR[#ret_word] {
+                .ra' = RetAcc(r0: r0a, r1: join_v(.ra.r1, st, u1), b0: bad, b1: bad, b2: bad);
+            } else {
+                (k0, l0, h0, n0) = eval_ret_box_field(irf, exts, fc, ws, st, u0, 0);
+                (k1, l1, h1, n1) = eval_ret_box_field(irf, exts, fc, ws, st, u0, 8);
+                (k2, l2, h2, n2) = eval_ret_box_field(irf, exts, fc, ws, st, u0, 16);
+                .ra' = .ra with {
+                    r0 = r0a, b0 = join_fa(.ra.b0, k0, l0, h0, n0),
+                    b1 = join_fa(.ra.b1, k1, l1, h1, n1), b2 = join_fa(.ra.b2, k2, l2, h2, n2),
+                };
+            }
+        } else if op == IR[#tail_call_indirect] { .ra' = bad_r; }
+    };
+    (r.pd, r.ra, r.aseen, r.anb_ok)
+}
+
+local run_bi_wl_shard(
+    bc: BiWlCtx, dirty: [int], lo: int, hi: int, ps0: BiParamSeeds, ws: WsSeed,
+    sum: ArrIntSummary, writes_arr: [int], only_cc: bool, sk: bool,
+) -> BiWlShard {
+    fc = bc.irs.len;
+    emp_s = arr_summary_empty(false);
+    sc = loop {
+        initial k = lo;
+        initial .fids: [int] = [];
+        initial .pds: [KleeneParamDelta] = [];
+        initial .rdat: [int] = [];
+        initial .anb: [int] = [];
+        initial .sums: [ArrIntSummary] = [];
+        initial .has_inv = false;
+        while k < hi && k < dirty.len;
+        f = gi(dirty, k, -1);
+        if f >= 0 && f < bc.irs.len {
+            (ps, pnb_f) = bi_slice_fn_pseed(ps0[0], ps0[1], ps0[2], ps0[3], f);
+            (v, st, fb, f64r) = bi_analyze_fn_seeded_full(
+                bc.irs[f], bc.exts, fc, ps, pnb_f, ws, sum,
+                bi_fn_param_bounds(bc.fns, f), bi_fn_struct_field_bounds(bc.fns, f),
+            );
+            (pd_f, ra, aseen, anb_ok) = eval_fn_bi_one(
+                bc.irs[f], f, fc, bc.exts, bc.elig, v, f64r, st, ws, sk,
+            );
+            rd1 = push_fa4(push_fa4(push_fa4(push_fa4(push_fa4(.rdat, ra.r0), ra.r1), ra.b0), ra.b1), ra.b2);
+            fsum = if v && gi(writes_arr, f, 0) != 0 {
+                fold_arr_summary_fn(bc.irs[f], bc.exts, fc, fb, f64r, st, sk, only_cc, emp_s)
+            } else { emp_s };
+            if !v { .has_inv' = true; }
+            (.fids', .pds', .rdat', .anb', .sums') = (
+                .fids.push(f), .pds.push(pd_f), rd1,
+                .anb.push(if aseen then 1 else 0).push(if anb_ok then 1 else 0),
+                .sums.push(fsum),
+            );
+        }
+        k' = k + 1;
+    };
+    BiWlShard(fids: sc.fids, pds: sc.pds, rdat: sc.rdat, anb: sc.anb, sums: sc.sums, has_inv: sc.has_inv)
+}
+
+/// Evaluates all functions in [dirty] across up to [jobs] threads for one BigInt Kleene round.
+bi_dispatch_wl_shards(
+    bc: BiWlCtx, dirty: [int], jobs: int, ps: BiParamSeeds, ws: WsSeed,
+    sum: ArrIntSummary, writes_arr: [int], only_cc: bool, sk: bool,
+) -> [BiWlShard] {
+    nd = dirty.len;
+    if nd == 0 { [] } else if jobs <= 1 || nd < BI_PAR_MIN_ACT {
+        [run_bi_wl_shard(bc, dirty, 0, nd, ps, ws, sum, writes_arr, only_cc, sk)]
+    } else {
+        (w, nc) = (min(jobs, nd), min(nd, max(min(jobs, nd) * 4, 1)));
+        (for c in 0..<nc { c }).parMap(
+            (c: int) -> run_bi_wl_shard(
+                bc, dirty, kleene_chunk_bound(c, nd, nc), kleene_chunk_bound(c + 1, nd, nc),
+                ps, ws, sum, writes_arr, only_cc, sk,
+            ),
+            w,
+        )
+    }
+}
+
+local seed_ret_one(fns: [FnSig], f: int, ck: int, clo: int, chi: int, cnb: int) -> (int, int, int, int) {
+    if f < 0 { return (ck, clo, chi, cnb); }
+    match fns[f] {
+        #outOfBounds -> (ck, clo, chi, cnb),
+        sig -> {
+            rib = sig.ret_int_bound;
+            if sig.is_cryptosafe || rib.len < 4 { (ck, clo, chi, cnb) } else {
+                (tg, dlo, dhi, dnb) = (gi(rib, 0, 0), gi(rib, 1, 0), gi(rib, 2, 0), gi(rib, 3, 0));
+                if tg == 1 && in_safe_i62(dlo, dhi) {
+                    (nk, nlo, nhi) = if ck == 1 && in_safe_i62(clo, chi) {
+                        (il, ih) = (max(clo, dlo), min(chi, dhi));
+                        if il <= ih && in_safe_i62(il, ih) then (1, il, ih) else (1, dlo, dhi)
+                    } else { (1, dlo, dhi) };
+                    (nk, nlo, nhi, 1)
+                } else if tg == 2 && dnb != 0 && cnb == 0 { (ck, clo, chi, 1) } else { (ck, clo, chi, cnb) }
+            }
+        },
+    }
+}
+
+local write4_diff(a: [int], off: int, v0: int, v1: int, v2: int, v3: int) -> ([int], bool) {
+    if v0 == gi(a, off, 0) && v1 == gi(a, off + 1, 0)
+        && v2 == gi(a, off + 2, 0) && v3 == gi(a, off + 3, 0) {
+        (a, false)
+    } else { (si(si(si(si(a, off, v0), off + 1, v1), off + 2, v2), off + 3, v3), true) }
+}
+
+local update_ret_20(
+    fns: [FnSig], fc: int, f: int, rdat: [int], rb: int, x0: [int], x1: [int],
+) -> ([int], [int], bool) {
+    (s0, s1, s2, s3) = seed_ret_one(
+        fns, f, gi(rdat, rb, 0), gi(rdat, rb + 1, 0), gi(rdat, rb + 2, 0), gi(rdat, rb + 3, 0),
+    );
+    (x0a, d0) = write4_diff(x0, f * 4, s0, s1, s2, s3);
+    (x1a, d1) = write4_diff(
+        x1, f * 4, gi(rdat, rb + 4, 0), gi(rdat, rb + 5, 0), gi(rdat, rb + 6, 0), gi(rdat, rb + 7, 0),
+    );
+    bb = fc * 4 + f * 12;
+    (x0b, d2) = write4_diff(
+        x0a, bb, gi(rdat, rb + 8, 0), gi(rdat, rb + 9, 0), gi(rdat, rb + 10, 0), gi(rdat, rb + 11, 0),
+    );
+    (x0c, d3) = write4_diff(
+        x0b, bb + 4, gi(rdat, rb + 12, 0), gi(rdat, rb + 13, 0), gi(rdat, rb + 14, 0), gi(rdat, rb + 15, 0),
+    );
+    (x0d, d4) = write4_diff(
+        x0c, bb + 8, gi(rdat, rb + 16, 0), gi(rdat, rb + 17, 0), gi(rdat, rb + 18, 0), gi(rdat, rb + 19, 0),
+    );
+    (x0d, x1a, d0 || d1 || d2 || d3 || d4)
+}
+
+/// Commits dirty-shard outputs into per-function caches and dense `(sr0, r1)` in-place.
+bi_commit_wl_shards(
+    shards: [BiWlShard], fns: [FnSig], fc: int, writes_arr: [int],
+    fn_pd0: [KleeneParamDelta], fn_anb0: [int], fn_sum0: [ArrIntSummary],
+    sr0_in: [int], r1_in: [int], stamp0: [int], u_pos0: [int], tag_u: int, inv0: bool,
+) -> BiCommitOut {
+    m = loop s {
+        initial .fpd = fn_pd0;
+        initial .fan = fn_anb0;
+        initial .fsm = fn_sum0;
+        initial .r0 = sr0_in;
+        initial .r1 = r1_in;
+        initial .st = stamp0;
+        initial .up = u_pos0;
+        initial .ua: [int] = [];
+        initial .cr: [int] = [];
+        initial .sd = false;
+        initial .ad = false;
+        initial .inv = inv0;
+        while s < shards.len;
+        sh = shards[s];
+        inn = loop k {
+            initial .fp = .fpd;
+            initial .fa = .fan;
+            initial .fs = .fsm;
+            initial .x0 = .r0;
+            initial .x1 = .r1;
+            initial .st1 = .st;
+            initial .up1 = .up;
+            initial .ua1 = .ua;
+            initial .cr1 = .cr;
+            initial .sd1 = .sd;
+            initial .ad1 = .ad;
+            while k < sh.fids.len && k < sh.pds.len && k < sh.sums.len;
+            f = gi(sh.fids, k, -1);
+            if f >= 0 && f < fc && f < .fp.len && f < .fs.len {
+                npd = sh.pds[k];
+                (st2, up2, ua2) = wl_pd_diff_callees(.fp[f], npd, .st1, .up1, .ua1, tag_u);
+                .fp' = .fp.set(f, npd) else #outOfBounds -> @sentinel .fp;
+                (.st1', .up1', .ua1') = (st2, up2, ua2);
+                (x0n, x1n, rd_ch) = update_ret_20(fns, fc, f, sh.rdat, k * 20, .x0, .x1);
+                (.x0', .x1') = (x0n, x1n);
+                if rd_ch { .cr1' = .cr1.push(f); }
+                if gi(writes_arr, f, 0) != 0 {
+                    (as_v, ok_v) = (gi(sh.anb, k * 2, 0), gi(sh.anb, k * 2 + 1, 1));
+                    if as_v != gi(.fa, f * 2, 0) || ok_v != gi(.fa, f * 2 + 1, 1) {
+                        (.fa', .ad1') = (si(si(.fa, f * 2, as_v), f * 2 + 1, ok_v), true);
+                    }
+                    ns_f = sh.sums[k];
+                    if !arr_sum_eq(ns_f, .fs[f]) {
+                        .fs' = .fs.set(f, ns_f) else #outOfBounds -> @sentinel .fs;
+                        .sd1' = true;
+                    }
+                }
+            }
+        };
+        (.fpd', .fan', .fsm', .r0', .r1', .st', .up', .ua', .cr', .sd', .ad', .inv') = (
+            inn.fp, inn.fa, inn.fs, inn.x0, inn.x1, inn.st1, inn.up1, inn.ua1,
+            inn.cr1, inn.sd1, inn.ad1, .inv || sh.has_inv,
+        );
+    };
+    BiCommitOut(
+        fn_pd: m.fpd, fn_anb: m.fan, fn_sum: m.fsm, sr0: m.r0, r1: m.r1, stamp: m.st, u_pos: m.up,
+        u_aff: m.ua, chg_ret: m.cr, sum_dirty: m.sd, anb_dirty: m.ad, any_inv: m.inv,
+    )
+}
+
+/// Folds `(aseen, anb_ok)` over array-writing functions [arr_wr_fns].
+bi_fold_anb(arr_wr_fns: [int], fn_anb: [int], init_ok: bool) -> (bool, bool) {
+    r = loop k {
+        initial .aseen = false;
+        initial .anb_ok = init_ok;
+        while k < arr_wr_fns.len;
+        f = gi(arr_wr_fns, k, 0);
+        (.aseen', .anb_ok') = (.aseen || gi(fn_anb, f * 2, 0) != 0, .anb_ok && gi(fn_anb, f * 2 + 1, 1) != 0);
+    };
+    (r.aseen, r.anb_ok)
+}
+
+/// Merges non-empty per-function [ArrIntSummary] entries in ascending `arr_wr_fns` order.
+bi_merge_fn_sums(
+    arr_wr_fns: [int], fn_sum: [ArrIntSummary], fn_cc: [int], any_inv: bool,
+) -> ArrIntSummary {
+    nz = loop k {
+        initial .xs: [ArrIntSummary] = [];
+        while k < arr_wr_fns.len;
+        f = gi(arr_wr_fns, k, -1);
+        if f >= 0 && f < fn_sum.len {
+            s = fn_sum[f];
+            if s.global_only || s.ws.len > 0 || s.ccs.len > 0 { .xs' = .xs.push(s); }
+        }
+    }.xs;
+    kleene_merge_arr_summaries(nz, if any_inv then [true] else [], fn_cc, true)
+}
+
+local diff_weaken_dirty(
+    fc: int, ps0: BiParamSeeds, ps1: BiParamSeeds, ws0: WsSeed, ws1: WsSeed,
+) -> ([int], [int]) {
+    mp = BI_K[#mp];
+    (ok0, ol0, oh0, on0) = ps0;
+    (nk0, nl0, nh0, nn0) = ps1;
+    cp = loop f {
+        initial .xs: [int] = [];
+        while f < fc;
+        b = f * mp;
+        d = loop p {
+            initial .h = false;
+            while p < mp && !.h;
+            sl = b + p;
+            .h' = gi(nk0, sl, 0) != gi(ok0, sl, 0) || gi(nl0, sl, 0) != gi(ol0, sl, 0)
+                || gi(nh0, sl, 0) != gi(oh0, sl, 0) || gi(nn0, sl, 0) != gi(on0, sl, 0);
+        }.h;
+        if d { .xs' = .xs.push(f); }
+    }.xs;
+    cr = loop u {
+        initial .xs: [int] = [];
+        while u < fc;
+        (b, bb) = (u * 4, fc * 4 + u * 12);
+        d0 = loop j {
+            initial .h = false;
+            while j < 4 && !.h;
+            .h' = gi(ws1.r0, b + j, 0) != gi(ws0.r0, b + j, 0)
+                || gi(ws1.r1, b + j, 0) != gi(ws0.r1, b + j, 0);
+        }.h;
+        d1 = d0 || loop j {
+            initial .h = false;
+            while j < 12 && !.h;
+            .h' = gi(ws1.r0, bb + j, 0) != gi(ws0.r0, bb + j, 0);
+        }.h;
+        if d1 { .xs' = .xs.push(u); }
+    }.xs;
+    (cp, cr)
+}
+
+/// Checks whether verified Kleene outputs `(raw_p, sr0_new, r1_new)` differ from current `(ps, r0, r1)`.
+bi_ver_has_diff(
+    fc: int, ps: BiParamSeeds, raw_p: BiParamSeeds,
+    r0_old: [int], r1_old: [int], sr0_new: [int], r1_new: [int],
+) -> bool {
+    (dp, dr) = diff_weaken_dirty(
+        fc, ps, raw_p,
+        WsSeed(r0: r0_old, r1: r1_old, ak: 0, alo: 0, ahi: 0),
+        WsSeed(r0: sr0_new, r1: r1_new, ak: 0, alo: 0, ahi: 0),
+    );
+    dp.len > 0 || dr.len > 0
+}
+
+/// Applies one monotone weakening step during `.ver` and builds the exact next dirty worklist.
+bi_weaken_step(
+    cg: KleeneCallGraph, reach: [int], fc: int,
+    ps0: BiParamSeeds, raw_p: BiParamSeeds,
+    r0_old: [int], r1_old: [int], sr0_new: [int], r1_new: [int],
+    ak_chg: bool, sum_chg: bool, cst: [int], tag_d: int,
+) -> (BiParamSeeds, [int], [int], [int], [int]) {
+    (pk, plo, phi, pnb) = ps0;
+    (rk, rl, rh, rn) = raw_p;
+    (wk, wl, wh, wn) = v5_weaken_params(pk, plo, phi, pnb, rk, rl, rh, rn);
+    (wr0, wr1) = (v5_weaken_ret_slots(r0_old, sr0_new), v5_weaken_ret_slots(r1_old, r1_new));
+    ps1 = (wk, wl, wh, wn);
+    ws0 = WsSeed(r0: r0_old, r1: r1_old, ak: 0, alo: 0, ahi: 0);
+    ws1 = WsSeed(r0: wr0, r1: wr1, ak: 0, alo: 0, ahi: 0);
+    (wp, wr) = diff_weaken_dirty(fc, ps0, ps1, ws0, ws1);
+    (cst2, ndir) = wl_build_next_dirty(cg, reach, wp, wr, ak_chg, sum_chg, false, cst, tag_d);
+    (ps1, wr0, wr1, cst2, ndir)
+}

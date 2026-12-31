@@ -1,0 +1,294 @@
+//! Bounded, budget-threaded CFG forward deadness helpers for `x64_lower_opt_ext3.zed` (`v2_sdead`) and
+//! `x64_peephole_ext.zed` (`!cl.ok` fallback `scan_gpr_dead` / `flags_dead_scan`) (`PortCaps = []`).
+//!
+//! Eliminates exponential `2^dp * lim` lookahead blowup by threading a single unboxed remaining step budget
+//! across branches with cycle detection and diamond merge shortcuts (strictly fail-closed).
+
+PortCaps = [];
+
+import bytes_util.{EXT_OP, gi};
+import inst.{CC, OP, REG, X64Inst};
+import x64_peephole.{PeepDecStream, PeepPinInfo, X64PeepOut};
+import x64_v2_opt_helpers.{v2_get_x, v2_is_fp, v2_resolve_br_tgt};
+
+// 93-opcode `(lo, hi)` masks: 0:fk 2:sd 4:wg 6:rn 8:rd 10:rs 12:rs2 14:xow 16:xrn 18:xrs 20:xrds.
+local M = [
+    4398046543611, 3221488048, 31613281995063552, 4295490560, 31613282338895679, 4295490560,
+    1120507799940366336, 131999, 562958550728192, 1048576, 31850672831856896, 4295585888,
+    68719476736, 62950400, 1594291860275200, 21495808, 32976690179211263, 7540310012,
+    793847395254272, 1048576, 110344650501390336, 0,
+];
+
+local seen4(j: int, v0: int, v1: int, v2: int, v3: int) -> bool = j == v0
+    || j == v1
+    || j == v2
+    || j == v3;
+
+local has_bit(lo: int, hi: int, op: int) -> bool {
+    o = if op == EXT_OP[#bmi_rorx32] then EXT_OP[#bmi_rorx] else op;
+    if o >= 0 && o < 60 { bitAnd(shr(lo, o), 1) != 0 } else {
+        sh = o - 60;
+        sh >= 0 && sh < 21 && bitAnd(shr(hi, sh), 1) != 0
+    }
+}
+
+/// Opcode bitmask lookup shared by `x64_lower_opt_ext3.zed` and `v2_sdead_bounded`.
+v2_hm_impl(idx: int, op: int) -> bool = if op >= 0 && op < 60 then bitAnd(shr(gi(M, idx, 0), op), 1)
+    != 0 else if op == EXT_OP[#bmi_rorx32] then bitAnd(shr(gi(M, idx + 1, 0), EXT_OP[#bmi_rorx] - 60), 1)
+    != 0 else op >= 60 && op <= 92 && bitAnd(shr(gi(M, idx + 1, 0), op - 60), 1) != 0;
+
+/// Returns `true` iff [ins] may read GPR [r] (`x64_lower_opt_ext3` semantics).
+v2_rgpr_impl(ins: X64Inst, r: int) -> bool = ins.op >= EXT_OP[#load_u8]
+    || !((ins.op == EXT_OP[#xor32_rr] || ins.op == OP[#xor_rr]) && ins.dst == ins.src
+        || v2_hm_impl(6, ins.op))
+        && if v2_hm_impl(8, ins.op) { ins.dst == r } else if v2_hm_impl(10, ins.op) {
+            ins.src == r
+        } else if v2_hm_impl(12, ins.op) { ins.src == r || ins.src2 == r } else if ins.op == OP[#cqo] {
+            r == REG[#rax]
+        } else if ins.op == OP[#idiv_r] {
+            r == REG[#rax] || r == REG[#rdx] || ins.src == r
+        } else if ins.op == EXT_OP[#mul1_r64] || ins.op == EXT_OP[#imul1_r64] {
+            r == REG[#rax] || ins.src == r
+        } else if ins.op == EXT_OP[#store_sib] {
+            ins.dst == r || ins.src == r || ins.src2 == r
+        } else if ins.op >= OP[#shl_cl] && ins.op <= OP[#shr_cl] {
+            r == REG[#rcx] || ins.dst == r
+        } else { ins.dst == r || ins.src == r };
+
+/// Returns `true` iff [ins] may read XMM register [x] (`x64_lower_opt_ext3` semantics).
+v2_rxmm_impl(ins: X64Inst, x: int) -> bool {
+    op = ins.op;
+    if op == OP[#xorpd] && ins.dst == ins.src || v2_hm_impl(16, op) { false } else if v2_hm_impl(18, op) {
+        ins.src == x
+    } else if v2_hm_impl(20, op) { ins.dst == x || ins.src == x } else if op == OP[#vxorpd] {
+        ins.src != ins.src2 && (ins.src == x || ins.src2 == x)
+    } else { ins.dst == x || ins.src == x || ins.src2 == x }
+}
+
+local eval_dead(pi: PeepPinInfo, kp: [int], out: [X64Inst], j: int, kd: int, arg: int) -> int {
+    (ins, op) = (v2_get_x(out, j), v2_get_x(out, j).op);
+    is_c = op == OP[#call_rel32] || op == OP[#call_reg];
+    if op >= EXT_OP[#load_u8] { -1 } else if kd == 0 {
+        if op == OP[#setcc] || op == OP[#cmovcc] || op == OP[#jcc_rel32] || op == OP[#jmp_reg] {
+            -1
+        } else if v2_hm_impl(0, op) { 1 } else { 0 }
+    } else if kd == 1 || kd == 2 {
+        if op == OP[#ud2] { 1 } else if op == OP[#ret] || is_c {
+            in_m = arg >= 0 && arg < 16 && bitAnd(shr(if op == OP[#ret] then 4034 else 3072, arg), 1) != 0;
+            c_ok = !(op == OP[#call_reg] && ins.src == arg)
+                && (if kd == 2 then in_m else arg == 10 || arg == 11);
+            if op == OP[#ret] && in_m || is_c && c_ok then 1 else -1
+        } else if op == OP[#setcc] && ins.dst == arg {
+            nx = v2_get_x(out, j + 1);
+            ok_s = j + 1 < out.len && gi(kp, j + 1, 1) != 0 && gi(pi.is_lbl, j + 1, 0) == 0;
+            if ok_s && nx.op == OP[#movzx_r64_r8] && nx.dst == arg && nx.src == arg then 1 else -1
+        } else if v2_rgpr_impl(ins, arg) || op == OP[#jmp_reg] { -1 } else if v2_hm_impl(2, op)
+            && ins.dst == arg
+            || op == OP[#xor_rr] && ins.dst == arg && ins.src == arg { 1 } else { 0 }
+    } else if kd == 3 {
+        if op == OP[#ud2] { 1 } else if op == OP[#ret] { if arg != 0 then 1 else -1 } else if is_c {
+            if arg >= 8 then 1 else -1
+        } else if v2_rxmm_impl(ins, arg) || op == OP[#jmp_reg] { -1 } else if (v2_hm_impl(14, op)
+            || op == OP[#xorpd]
+            || op == OP[#vxorpd])
+            && ins.dst == arg { 1 } else { 0 }
+    } else {
+        is_ld = op == OP[#load_mem] || op == OP[#movsd_load] || op == EXT_OP[#movaps_load];
+        is_st = op == OP[#store_mem] || op == OP[#movsd_store] || op == OP[#store_zero_mem];
+        if op == OP[#ret] || op == OP[#ud2] { 1 } else if is_c || op == OP[#jmp_reg] { -1 } else if is_ld
+            && ins.src == REG[#rbp]
+            && ins.disp < arg + 8
+            && arg < ins.disp + (if op == EXT_OP[#movaps_load] then 16 else 8) { -1 } else if is_st
+            && ins.dst == REG[#rbp]
+            && ins.disp == arg { 1 } else { 0 }
+    }
+}
+
+local sdead_rec(
+    ds: PeepDecStream, pi: PeepPinInfo, u: X64PeepOut, kp: [int], out: [X64Inst],
+    st0: int, rem: int, kd: int, arg: int, dp: int, ok_j: int, v0: int, v1: int, v2: int, v3: int,
+) -> int = if ok_j >= 0 && st0 == ok_j { rem } else {
+    m = out.len;
+    loop {
+        initial j = st0;
+        initial .r = rem;
+        initial .done = false;
+        initial .res = -1;
+        while .r > 0 && !.done;
+        if j < 0 || j >= m {
+            .done' = true;
+        } else if ok_j >= 0 && j == ok_j {
+            (.res', .done') = (.r, true);
+        } else if gi(kp, j, 1) == 0 {
+            j' = j + 1;
+        } else {
+            op = v2_get_x(out, j).op;
+            if op == OP[#jmp_rel32] {
+                t = if dp > 0 then v2_resolve_br_tgt(ds, pi, u, j) else -1;
+                ok_t = t >= 0 && t < m && !seen4(t, v0, v1, v2, v3);
+                .res' = if ok_t then sdead_rec(
+                    ds, pi, u, kp, out, t, .r - 1, kd, arg, dp - 1, ok_j, t, v0, v1, v2,
+                ) else -1;
+                .done' = true;
+            } else if op == OP[#jcc_rel32] && kd != 0 {
+                t = if dp > 0 && kd != 2 then v2_resolve_br_tgt(ds, pi, u, j) else -1;
+                ok_t = t >= 0 && t < m && !seen4(t, v0, v1, v2, v3);
+                r1 = if ok_t then sdead_rec(
+                    ds, pi, u, kp, out, t, .r - 1, kd, arg, dp - 1, ok_j, t, v0, v1, v2,
+                ) else -1;
+                ok_f = r1 >= 0 && j + 1 < m && !seen4(j + 1, v0, v1, v2, v3);
+                .res' = if !ok_f { -1 } else if j + 1 == t { r1 } else {
+                    sdead_rec(ds, pi, u, kp, out, j + 1, r1, kd, arg, dp - 1, t, j + 1, v0, v1, v2)
+                };
+                .done' = true;
+            } else {
+                rv = eval_dead(pi, kp, out, j, kd, arg);
+                if rv != 0 {
+                    (.res', .done') = (if rv > 0 then .r - 1 else -1, true);
+                } else {
+                    (j', .r') = (j + 1, .r - 1);
+                }
+            }
+        }
+    }.res
+};
+
+/// Budget-threaded fail-closed implementation of `v2_sdead` (total inspected insts `<= lim`).
+v2_sdead_bounded(
+    ds: PeepDecStream, pi: PeepPinInfo, u: X64PeepOut, kp: [int], out: [X64Inst],
+    st0: int, lim: int, kd: int, arg: int, dp: int,
+) -> bool = !(kd == 1 && v2_is_fp(arg))
+    && sdead_rec(ds, pi, u, kp, out, st0, lim, kd, arg, dp, -1, st0, -1, -1, -1) >= 0;
+
+local inst_reads_gpr(ins: X64Inst, r: int) -> bool {
+    op = ins.op;
+    if (op == EXT_OP[#xor32_rr] || op == OP[#xor_rr]) && ins.dst == ins.src then false else if has_bit(
+        1120507799873257472, 131999, op,
+    ) then false else if has_bit(562958617837056, 1048576, op) then ins.dst == r else if has_bit(
+        31850672831856896, 618592, op,
+    ) || op == EXT_OP[#mov32_rr] then ins.src == r else if has_bit(68719476736, 35840, op)
+        || op == EXT_OP[#movsd_load_sib] || op == EXT_OP[#vmovsd_load_sib] then ins.src == r
+        || ins.src2 == r else if op == EXT_OP[#movsd_store_sib]
+        || op == EXT_OP[#vmovsd_store_sib] then ins.dst == r || ins.src2 == r else if op
+        == EXT_OP[#store_sib] then ins.dst == r || ins.src == r || ins.src2 == r else if op
+        == OP[#cqo] then r == REG[#rax] else if op == EXT_OP[#mul1_r64]
+        || op == EXT_OP[#imul1_r64] then r == REG[#rax] || ins.src == r else if op == OP[#idiv_r] then r
+        == REG[#rax] || r == REG[#rdx] || ins.src == r else if op >= OP[#shl_cl]
+        && op <= OP[#shr_cl] then r == REG[#rcx] || ins.dst == r else if op >= OP[#add_rr]
+        && op <= OP[#test_rr] || op == OP[#cmovcc] || op == OP[#store_mem]
+        || op == EXT_OP[#xor32_rr] then ins.dst == r || ins.src == r else true
+}
+
+local cold_guard_tgt(ds: PeepDecStream, pi: PeepPinInfo, u: X64PeepOut, j: int, d: int, r: int) -> int {
+    (t, b) = (v2_get_x(ds.insts, j + 1), v2_get_x(ds.insts, j + 2));
+    ok = (d == REG[#r10] || d == REG[#r11]) && r != d && j + 2 < ds.insts.len;
+    ok2 = ok && t.op == OP[#test_rr] && t.dst == d && t.src == d && b.op == OP[#jcc_rel32] && b.cc == CC[#ne];
+    if !ok2 then -2 else v2_resolve_br_tgt(ds, pi, u, j + 2)
+}
+
+/// Bounded fallback RFLAGS forward deadness scan when CFG liveness did not converge.
+peep_ext_flags_dead_scan(ds: PeepDecStream, pi: PeepPinInfo, u: X64PeepOut, start: int, depth: int) -> bool {
+    m = ds.insts.len;
+    loop step {
+        initial .done = false;
+        initial .dead = false;
+        while step < 16 && !.done;
+        j = start + step;
+        if j < 0 || j >= m {
+            .done' = true;
+        } else {
+            op = v2_get_x(ds.insts, j).op;
+            if op == OP[#setcc] || op == OP[#cmovcc] || op == OP[#jcc_rel32] || op == OP[#jmp_reg] {
+                .done' = true;
+            } else if op == OP[#jmp_rel32] {
+                t = if depth > 0 then v2_resolve_br_tgt(ds, pi, u, j) else -1;
+                ok_t = t >= 0 && t < m && peep_ext_flags_dead_scan(ds, pi, u, t, depth - 1);
+                (.dead', .done') = (ok_t, true);
+            } else if has_bit(31529595438137087, 262576, op) {
+                (.dead', .done') = (true, true);
+            }
+        }
+    }.dead
+}
+
+local gpr_dead_b(
+    ds: PeepDecStream, pi: PeepPinInfo, u: X64PeepOut, start: int, rem: int, r: int, cold: bool,
+    depth: int, ok_j: int, v0: int, v1: int, v2: int, v3: int,
+) -> int = if v2_is_fp(r) { -1 } else if ok_j >= 0 && start == ok_j { rem } else {
+    m = ds.insts.len;
+    loop {
+        initial j = start;
+        initial .rem = rem;
+        initial .done = false;
+        initial .res = -1;
+        while .rem > 0 && !.done;
+        if j < 0 || j >= m {
+            .done' = true;
+        } else if ok_j >= 0 && j == ok_j {
+            (.res', .done') = (.rem, true);
+        } else {
+            ins = v2_get_x(ds.insts, j);
+            op = ins.op;
+            if op == OP[#ud2] || op == OP[#ret] || op == OP[#call_rel32] || op == OP[#call_reg] {
+                m_r = if op == OP[#ret] then 4034 else 3072;
+                in_m = r >= 0 && r < 16 && bitAnd(shr(m_r, r), 1) != 0;
+                c_ok = !(op == OP[#call_reg] && ins.src == r)
+                    && (if cold then in_m else r == REG[#r10] || r == REG[#r11]);
+                ok = if op == OP[#ud2] then true else if op == OP[#ret] then in_m else c_ok;
+                (.res', .done') = (if ok then .rem - 1 else -1, true);
+            } else if !cold && op == EXT_OP[#load_rip] {
+                if ins.dst == r {
+                    (.res', .done') = (.rem - 1, true);
+                } else {
+                    tidx = cold_guard_tgt(ds, pi, u, j, ins.dst, r);
+                    if tidx == -2 {
+                        (j', .rem') = (j + 1, .rem - 1);
+                    } else if tidx < 0 || seen4(tidx, v0, v1, v2, v3) {
+                        .done' = true;
+                    } else {
+                        sb = if .rem - 1 < 10 then .rem - 1 else 10;
+                        rc = gpr_dead_b(ds, pi, u, tidx, sb, r, true, 1, ok_j, tidx, v0, v1, v2);
+                        if rc < 0 { .done' = true; } else {
+                            (j', .rem') = (j + 3, .rem - 1 - (sb - rc));
+                        }
+                    }
+                }
+            } else if op == OP[#jmp_rel32] {
+                t = if depth > 0 then v2_resolve_br_tgt(ds, pi, u, j) else -1;
+                ok_t = t >= 0 && t < m && !seen4(t, v0, v1, v2, v3);
+                .res' = if ok_t then gpr_dead_b(
+                    ds, pi, u, t, .rem - 1, r, cold, depth - 1, ok_j, t, v0, v1, v2,
+                ) else -1;
+                .done' = true;
+            } else if op == OP[#jcc_rel32] {
+                t = if depth > 0 && !cold then v2_resolve_br_tgt(ds, pi, u, j) else -1;
+                ok_t = t >= 0 && t < m && !seen4(t, v0, v1, v2, v3);
+                r1 = if ok_t then gpr_dead_b(
+                    ds, pi, u, t, .rem - 1, r, false, depth - 1, ok_j, t, v0, v1, v2,
+                ) else -1;
+                ok_f = r1 >= 0 && j + 1 < m && !seen4(j + 1, v0, v1, v2, v3);
+                .res' = if !ok_f { -1 } else if j + 1 == t { r1 } else {
+                    gpr_dead_b(ds, pi, u, j + 1, r1, r, false, depth - 1, t, j + 1, v0, v1, v2)
+                };
+                .done' = true;
+            } else if op == OP[#setcc] && ins.dst == r {
+                nx = v2_get_x(ds.insts, j + 1);
+                ok_s = j + 1 < m && gi(pi.is_lbl, j + 1, 0) == 0 && nx.op == OP[#movzx_r64_r8]
+                    && nx.dst == r && nx.src == r;
+                (.res', .done') = (if ok_s then .rem - 1 else -1, true);
+            } else if inst_reads_gpr(ins, r) || op == OP[#jmp_reg] {
+                .done' = true;
+            } else if has_bit(31613281995063552, 523264, op) && ins.dst == r
+                || op == OP[#xor_rr] && ins.dst == r && ins.src == r {
+                (.res', .done') = (.rem - 1, true);
+            } else {
+                (j', .rem') = (j + 1, .rem - 1);
+            }
+        }
+    }.res
+};
+
+/// Budget-threaded fallback GPR deadness scan when CFG liveness did not converge (total steps `<= lim`).
+peep_ext_gpr_dead_scan(
+    ds: PeepDecStream, pi: PeepPinInfo, u: X64PeepOut, start: int, lim: int, r: int, cold: bool, depth: int,
+) -> bool = gpr_dead_b(ds, pi, u, start, lim, r, cold, depth, -1, start, -1, -1, -1) >= 0;

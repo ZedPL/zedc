@@ -6,27 +6,23 @@ PortCaps = [];
 
 import bytes_util.{fill_ints, gi, si};
 import ir.{IR, IrFunc};
-import ir_validate.{ir_validate};
+import ir_validate.{ir_build_block_map, ir_validate};
+import lower_bigint.{IR_INT_CHECKED, IR_INT_RC_GUARD};
 import stage1_driver.ir_opt_bigint_elim_facts.{
-    BI_K,
-    RangeState,
-    WsSeed,
-    ext_name,
-    str_has_prefix,
-    ws_seed_empty,
+    BI_K, RangeState, WsSeed, ext_name, str_has_prefix, ws_seed_empty,
 };
 import stage1_driver.ir_opt_bigint_elim_rewrite.{
-    compact_ir_func,
-    scan_ws_reach_bi_exported,
-    strip_and_mark_dead_ext,
-    strip_ws_bigint_free_fn,
-    workspace_is_bigint_free_exported,
+    compact_ir_func, scan_ws_reach_bi_exported, strip_and_mark_dead_ext,
+    strip_ws_bigint_free_fn, workspace_is_bigint_free_exported,
 };
 import stage1_driver.ir_opt_int_range_guards.{fold_static_cmps_with_fr, optimize_branch_guards_fn};
 import stage1_driver.ir_opt_int_range_loops.{analyze_int_ranges_ext};
-import stage1_driver.ir_opt_int_range_ws.{run_ws_kleene};
-import stage1_driver.ir_opt_pipeline_par.{run_par_ir_fn_transform};
+import stage1_driver.ir_opt_int_range_wl_ext.{run_ws_kleene_wl, run_ws_kleene_wl_cg};
+import stage1_driver.ir_opt_pipeline_par.{
+    opt_resolve_jobs, plan_ir_funcs_for_jobs, run_par_ir_fn_transform_plan,
+};
 import stage1_driver.lower_frames.{ExtPool};
+import stage1_driver.s1_par_codegen_worker.{LptShardPlan};
 
 /// Summary statistics returned by integer range optimization.
 struct IntRangeStats {
@@ -189,9 +185,40 @@ optimize_int_checks_fn(irf: IrFunc, exts: ExtPool) -> (IrFunc, IntRangeStats) = 
     [],
 );
 
+local fn_has_guard_work(irf: IrFunc) -> bool = !irf.cryptosafe && loop i {
+    initial .hit = false;
+    while i < irf.ops.len && !.hit;
+    (op, im) = (gi(irf.ops, i, -1), gi(irf.imm, i, 0));
+    .hit' = im == IR_INT_CHECKED || im == IR_INT_RC_GUARD || op == IR[#cmp] && im == 0;
+}.hit;
+
+local fn_strip_flags(irf: IrFunc, exts: ExtPool, fc: int) -> (bool, bool, bool) {
+    r = loop i {
+        initial .bi = false;
+        initial .cm = false;
+        initial .bp = false;
+        while i < irf.ops.len && !(.bi && .cm && .bp);
+        (op, im) = (gi(irf.ops, i, -1), gi(irf.imm, i, 0));
+        if im == IR_INT_CHECKED || im == IR_INT_RC_GUARD {
+            .bi' = true;
+        } else if op == IR[#cmp] && im == 0 {
+            .cm' = true;
+        } else if op == IR[#block_param] {
+            .bp' = true;
+        } else if !.bi && op == IR[#call] && gi(irf.a2, i, 0) == 1 && gi(irf.a0, i, -1) >= fc {
+            nm = ext_name(exts, fc, gi(irf.a0, i, -1));
+            if nm == "s1_int_dup" || nm == "s1_int_drop" || nm == "s1_int_from_lit_str" {
+                .bi' = true;
+            }
+        }
+    };
+    (r.bi, r.cm, r.bp)
+}
+
 local apply_ws_strip(
     irs: [IrFunc],
     exts: ExtPool,
+    pl: LptShardPlan,
     pk: [int],
     plo: [int],
     phi: [int],
@@ -201,57 +228,69 @@ local apply_ws_strip(
     rc0: int,
 ) -> ([IrFunc], int, int, int, int, int) {
     (fc, mp) = (irs.len, BI_K[#mp]);
-    (out, an_sk, st_d, rc_d, ivs) = run_par_ir_fn_transform(
+    (out, an_sk, st_d, rc_d, ivs) = run_par_ir_fn_transform_plan(
         irs,
+        pl,
         (f: int, irf: IrFunc) -> if irf.cryptosafe { (irf, 1000000, 0, 0, 0) } else {
-            b = f * mp;
-            ps = RangeState(known: pk.slice(b, b + mp), lo: plo.slice(b, b + mp), hi: phi.slice(b, b + mp));
-            (ok, fr, iv) = analyze_int_ranges_ext(irf, exts, fc, ps, pnb.slice(b, b + mp), ws);
-            if !ok { (irf, 0, 0, 0, 0) } else {
-                (nimm, dead, ds, dr) = strip_and_mark_dead_ext(irf, exts, fc, fr);
-                cand0 = if ds == 0 && dr == 0 { irf } else if dr > 0 {
-                    compact_ir_func(irf, nimm, dead)
-                } else { irf with { imm = nimm } };
-                (cand1, ok1) = if (ds > 0 || dr > 0) && ir_validate(cand0) is [int] then (cand0, true) else (
-                    irf,
-                    false,
+            (has_bi, has_cmp, has_bp) = fn_strip_flags(irf, exts, fc);
+            if !has_bi && !has_cmp && !has_bp {
+                ok_m = irf.num_blocks > 0 && ir_build_block_map(irf) is [int];
+                (irf, if ok_m then 1 else 0, 0, 0, 0)
+            } else {
+                b = f * mp;
+                ps = RangeState(
+                    known: pk.slice(b, b + mp), lo: plo.slice(b, b + mp), hi: phi.slice(b, b + mp),
                 );
-                (cand, fc1) = if cand1.ops.len == irf.ops.len then fold_static_cmps_with_fr(cand1, fr) else (
-                    cand1,
-                    0,
-                );
-                (cand, 1, (if ok1 then ds else 0) + fc1, if ok1 then dr else 0, iv)
+                (ok, fr, iv) = analyze_int_ranges_ext(irf, exts, fc, ps, pnb.slice(b, b + mp), ws);
+                if !ok { (irf, 0, 0, 0, 0) } else {
+                    (nimm, dead, ds, dr) = if has_bi then strip_and_mark_dead_ext(irf, exts, fc, fr) else (
+                        irf.imm, [], 0, 0,
+                    );
+                    cand0 = if ds == 0 && dr == 0 { irf } else if dr > 0 {
+                        compact_ir_func(irf, nimm, dead)
+                    } else { irf with { imm = nimm } };
+                    (cand1, ok1) = if (ds > 0 || dr > 0) && ir_validate(cand0) is [int] then (cand0, true)
+                    else (irf, false);
+                    (cand, fc1) = if has_cmp && cand1.ops.len == irf.ops.len then fold_static_cmps_with_fr(
+                        cand1, fr,
+                    ) else (cand1, 0);
+                    (cand, 1, (if ok1 then ds else 0) + fc1, if ok1 then dr else 0, iv)
+                }
             }
         },
     );
     (out, an_sk mod 1000000, an_sk div 1000000, st0 + st_d, rc0 + rc_d, ivs)
 }
 
-local run_ws_once(irs: [IrFunc], exts: ExtPool, exported: [int]) -> ([IrFunc], IntRangeStats) {
+local run_ws_once(
+    irs: [IrFunc], exts: ExtPool, exported: [int], pl: LptShardPlan,
+) -> ([IrFunc], IntRangeStats) {
     fc = irs.len;
     if fc == 0 {
         return (irs, int_range_stats_zero());
     }
-    (g1_out, g1_st, g1_rc, _, _) = run_par_ir_fn_transform(
+    (g1_out, g1_st, g1_rc, _, _) = run_par_ir_fn_transform_plan(
         irs,
-        (_i: int, cur_f: IrFunc) -> {
+        pl,
+        (_i: int, cur_f: IrFunc) -> if !fn_has_guard_work(cur_f) { (cur_f, 0, 0, 0, 0) } else {
             (f1, ds, dr) = optimize_branch_guards_fn(cur_f, exts, fc);
             (f1, ds, dr, 0, 0)
         },
     );
     (reach, elig, arr_ok) = collect_reach_elig(g1_out, exts, exported);
-    (pk0, plo0, phi0, pnb0, ws0, a_ok) = run_ws_kleene(g1_out, exts, reach, elig, arr_ok);
+    (pk0, plo0, phi0, pnb0, ws0, a_ok, cg) = run_ws_kleene_wl(g1_out, exts, reach, elig, arr_ok);
     (pk, plo, phi, pnb, ws) = if !arr_ok || a_ok {
         (pk0, plo0, phi0, pnb0, if a_ok then ws0 else ws0 with { ak = 0, alo = 0, ahi = 0 })
     } else {
-        (pk1, plo1, phi1, pnb1, ws1, _) = run_ws_kleene(g1_out, exts, reach, elig, false);
+        (pk1, plo1, phi1, pnb1, ws1, _) = run_ws_kleene_wl_cg(g1_out, exts, reach, elig, false, cg);
         (pk1, plo1, phi1, pnb1, ws1)
     };
-    (out1, an, sk, st1, rc1, ivs) = apply_ws_strip(g1_out, exts, pk, plo, phi, pnb, ws, g1_st, g1_rc);
+    (out1, an, sk, st1, rc1, ivs) = apply_ws_strip(g1_out, exts, pl, pk, plo, phi, pnb, ws, g1_st, g1_rc);
     ws_free = workspace_is_bigint_free_exported(out1, exts, reach, exported);
     (out2, st2, rc2) = if ws_free {
-        (r_out, r_ds, r_dr, _, _) = run_par_ir_fn_transform(
+        (r_out, r_ds, r_dr, _, _) = run_par_ir_fn_transform_plan(
             out1,
+            pl,
             (_f: int, cur_f: IrFunc) -> {
                 (f2, ds, dr) = strip_ws_bigint_free_fn(cur_f, exts, fc);
                 (f2, ds, dr, 0, 0)
@@ -263,14 +302,17 @@ local run_ws_once(irs: [IrFunc], exts: ExtPool, exported: [int]) -> ([IrFunc], I
 }
 
 /// Runs branch-guard narrowing + reachability-aware interprocedural BigInt/array-element elimination across
-/// [irs], treating externally exported functions in [exported] as address-taken (`B256`).
-optimize_int_checks_workspace_exported(irs: [IrFunc], exts: ExtPool, exported: [int]) -> (
-    [IrFunc],
-    IntRangeStats,
-) {
-    (o1, s1) = run_ws_once(irs, exts, exported);
+/// [irs] reusing precomputed [plan] and treating [exported] as address-taken (`B256`).
+optimize_int_checks_workspace_exported_plan(
+    irs: [IrFunc], exts: ExtPool, exported: [int], plan: LptShardPlan,
+) -> ([IrFunc], IntRangeStats) {
+    fc = irs.len;
+    pl_ok = plan.shard_indices.len == fc
+        || plan.jobs == 1 && plan.shard_offs.len == 2 && gi(plan.shard_offs, 1, -1) == fc;
+    pl = if pl_ok then plan else plan_ir_funcs_for_jobs(irs, opt_resolve_jobs());
+    (o1, s1) = run_ws_once(irs, exts, exported, pl);
     if s1.checks_stripped == 0 && s1.rc_calls_removed == 0 { (o1, s1) } else {
-        (o2, s2) = run_ws_once(o1, exts, exported);
+        (o2, s2) = run_ws_once(o1, exts, exported, pl);
         (
             o2,
             mk_stats(
@@ -283,6 +325,13 @@ optimize_int_checks_workspace_exported(irs: [IrFunc], exts: ExtPool, exported: [
         )
     }
 }
+
+/// Runs branch-guard narrowing + reachability-aware interprocedural BigInt/array-element elimination across
+/// [irs], treating externally exported functions in [exported] as address-taken (`B256`).
+optimize_int_checks_workspace_exported(irs: [IrFunc], exts: ExtPool, exported: [int]) -> (
+    [IrFunc],
+    IntRangeStats,
+) = optimize_int_checks_workspace_exported_plan(irs, exts, exported, plan_ir_funcs_for_jobs([], 1));
 
 /// Runs branch-guard narrowing + reachability-aware interprocedural BigInt/array-element elimination across
 /// [irs].
