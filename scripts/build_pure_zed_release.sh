@@ -3205,6 +3205,7 @@ async function runPool(tasks, concurrency) {
       oname === "z13_slab_rc.o" ||
       oname === "z20a_bigint_abi.o" ||
       oname === "z20a_bigint_bit_abi.o" ||
+      oname === "z20d_gap_s1_gap_map_borrow.o" ||
       oname === "z20d_gap_s1_gap_par_pool.o"
     ) {
       const uOut = await run(["nm", "-u", outO]);
