@@ -4211,16 +4211,22 @@ package_release_archive() {
   out_dir="$(cd "$out_dir" && pwd)"
 
   dylib_ext="$(dylib_ext_for_target "$target_id")"
+  local -a tools=(zedc zedc-cross zedi zedsh)
+  local tool tool_path
   if is_wasi_target "$target_id"; then
-    [ -s "$stage_dir/bin/zedc.wasm" ] || die "missing bin/zedc.wasm in ${stage_dir}"
-    [ -s "$stage_dir/bin/zedc-cross.wasm" ] || die "missing bin/zedc-cross.wasm in ${stage_dir}"
+    ext=".wasm"
+    tools=(zedc zedc-cross)
+  elif is_windows_target "$target_id"; then
+    ext=".exe"
+  fi
+  for tool in "${tools[@]}"; do
+    tool_path="$stage_dir/bin/${tool}${ext}"
+    [ -f "$tool_path" ] && [ ! -L "$tool_path" ] && [ -s "$tool_path" ] \
+      || die "missing or invalid standalone bin/${tool}${ext} in ${stage_dir}"
+  done
+  if is_wasi_target "$target_id"; then
     verify_canonical_backends_staged "$stage_dir/lib/zed/backends" ".wasm"
   else
-    if is_windows_target "$target_id"; then ext=".exe"; fi
-    [ -s "$stage_dir/bin/zedc${ext}" ] || die "missing bin/zedc${ext} in ${stage_dir}"
-    [ -s "$stage_dir/bin/zedc-cross${ext}" ] || die "missing bin/zedc-cross${ext} in ${stage_dir}"
-    [ -e "$stage_dir/bin/zedi${ext}" ] || die "missing bin/zedi${ext} in ${stage_dir}"
-    [ -e "$stage_dir/bin/zedsh${ext}" ] || die "missing bin/zedsh${ext} in ${stage_dir}"
     [ -s "$stage_dir/lib/zed/rt/libzed_rt_pure.a" ] || die "missing lib/zed/rt/libzed_rt_pure.a in ${stage_dir} (--zero-c-shim)"
     [ -s "$stage_dir/lib/zed/rt/zed_start.o" ] || die "missing lib/zed/rt/zed_start.o in ${stage_dir} (--zero-c-shim)"
     if find "$stage_dir" -maxdepth 4 \( -name 'rt_shim.o' -o -name 'rt_shim.c' -o -name 'rt_shim_ecs_v091.h' -o -name 'mcp_tty_bridge.c' \) | grep -q .; then # forbidden legacy C-shim guard
