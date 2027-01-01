@@ -1,7 +1,7 @@
 # Claude audit, round started 2026-12-31
 
 Branch: `claude/polish-20261231`, created from `main` at `0632822d3`, with `main` (v35) merged in at
-`052313651`. I have not pushed anything or merged it into `main`. Commits from this branch have since been
+`052313651` and again (`7df9009cd`) at `f52b42583`. I have not pushed anything or merged it into `main`. Commits from this branch have since been
 brought into `main` by someone else, so some fixes appear there under other hashes.
 The previous log (45,766 lines, all items fixed) is at `git show 0632822d3:CLAUDE_AUDIT.md`.
 
@@ -336,15 +336,25 @@ Found on v34, and fixed independently in `main` by v35. The commit adds only the
 - Test: `zed/tests/claude_p45_remap_rtg_tests.zed` does not build before the fix; passes at O0-O3 with strict
   reference counting and no leaks.
 - Limit: `>< (++)` is still rejected ("unsupported operator closure"); `>< ((a, b) -> a ++ b)` works. A lambda
-  reducer is allocated once per entry. The compiler calls the failure atom `#keyCollision`, the design
-  documents call it `#collision`.
+  reducer is allocated once per entry.
+
+### 34. The remap collision atom had the wrong name (P3) - `b386d7c43`
+
+- Location: `lower_remap_exec.zed`.
+- Cause: a remap whose keys collide failed with `#keyCollision`. The specification (rule P3 in
+  `design/01-philosophy-and-overview/01-design-philosophy.md`, the collections chapter and error code 19) calls the
+  atom `#collision`, so a handler written from the documentation did not compile.
+- Fix: use `#collision`. No remap could be compiled before item 40, so no working program used the old name.
+- Test: `zed/tests/claude_p45_remap_rtg_tests.zed` (before: build error, unhandled `#keyCollision`).
+
+### 4, 18. Fixed on `main` in `44cfb81c6`
+
+- 4: `main` with a `Utf8String`, `bool`, `f64`, `u128`, list or tuple result was accepted and exited with an unrelated
+  status. I checked 16 result types on the merged compiler: the unsupported ones are now build errors.
+- 18: the unguarded `popcnt` rewrite in `ir_opt_v9_bitwise_idioms*.zed` now requires proof that the operand is not a
+  BigInt (read in the source, not run).
 
 ## Open
-
-### 4. `main` with an unsupported result type is accepted (P2)
-
-`main` returning `Utf8String`, a tuple, `f64` or `bool` compiles and exits with an unrelated status (112, 86, 1, 0).
-Proposed fix: reject these result types in `check.zed`.
 
 ### 8. A `main` result of 2^63 or more prints a number and exits 0 (P2)
 
@@ -369,21 +379,10 @@ Other tests that fail or do not build on `0632822d3` as well: `w231_19_cli_main_
 `audit_cli_d2_d7` (12), `audit_claude_d2_d7_cli_driver` (26), `audit_claude_d1_d6_stage1_cli` (40);
 `w_o4_bigint_elim_tests`, `w314_stage1_cli_rtg_tests` and `w282_cli_attr_e2e` do not build.
 
-### 18. Unguarded `popcnt` rewrite in a pass with no caller (P3)
-
-`ir_opt_v9_bitwise_idioms*.zed` contains the same mistake as item 15. No production caller was found, so it has no
-effect today. Proposed fix: delete the pass, or add the same proof before it is used.
-
 ### 19. `main` can be called or used as a value (P3)
 
 The specification rejects both; the compiler accepts both, and about 20 tests in the repository call `main()`.
 Proposed fix: decide which one is right, then change the compiler or the specification.
-
-### 34. Collision atom has two names (P3)
-
-The compiler fails a remap with `#keyCollision`; `design/01-philosophy-and-overview/01-design-philosophy.md` and
-`design/03-core-calculus-and-semantics/03-collections-and-remapping.md` call it `#collision`. Proposed fix: use
-the name from the specification, since no remap could be compiled before item 40.
 
 ### 35. Specified list methods are missing from the native compiler (P2)
 
