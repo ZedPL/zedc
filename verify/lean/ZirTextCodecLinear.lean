@@ -17,13 +17,19 @@ def concatSep (sep : Bytes) : List Bytes → Bytes
   | [p]     => p
   | p :: ps => p ++ sep ++ concatSep sep ps
 
-def formatZirTypeSinglePass (name : Bytes) (args : List Bytes) : Bytes :=
-  if args.isEmpty then name
-  else concatEmpty [name, [60], concatSep [44, 32] args, [62]]
+/-- Render a scalar or an S-expression constructor whose child fragments are already formatted.
+An empty constructor (such as an empty tuple) retains its parentheses. -/
+def formatZirTypeSinglePass (name : Bytes) (args : Option (List Bytes)) : Bytes :=
+  match args with
+  | none => name
+  | some xs => concatEmpty ([[40], name] ++ xs.map (fun x => 32 :: x) ++ [[41]])
 
-def formatZirTypeIter (name : Bytes) (args : List Bytes) : Bytes :=
-  if args.isEmpty then name
-  else iterAccum [name, [60], concatSep [44, 32] args, [62]]
+/-- Render a scalar or an S-expression constructor whose child fragments are already formatted.
+An empty constructor (such as an empty tuple) retains its parentheses. -/
+def formatZirTypeIter (name : Bytes) (args : Option (List Bytes)) : Bytes :=
+  match args with
+  | none => name
+  | some xs => iterAccum ([[40], name] ++ xs.map (fun x => 32 :: x) ++ [[41]])
 
 def keypathShowSinglePass (segs : List Bytes) : Bytes :=
   concatEmpty [[91], concatSep [44, 32] segs, [93]]
@@ -98,13 +104,19 @@ info: 'ZedVerify.ZirTextCodecLinear.concat_empty_append' depends on axioms: [pro
 #guard_msgs in
 #print axioms ZedVerify.ZirTextCodecLinear.concat_empty_append
 
-/-- Theorem 5: `format_zir_type` single-pass equals iterative formatting for all inputs. -/
-theorem format_zir_type_equiv (name : Bytes) (args : List Bytes) :
+example : formatZirTypeSinglePass "int".toUTF8.data.toList none = "int".toUTF8.data.toList := rfl
+example : formatZirTypeSinglePass "tuple".toUTF8.data.toList (some []) =
+    "(tuple)".toUTF8.data.toList := by decide
+example : formatZirTypeSinglePass "map".toUTF8.data.toList
+    (some ["int".toUTF8.data.toList, "(array str)".toUTF8.data.toList]) =
+    "(map int (array str))".toUTF8.data.toList := by decide
+
+/-- Theorem 5: Both accumulation strategies agree for scalar and compound ZIR type fragments. -/
+theorem format_zir_type_equiv (name : Bytes) (args : Option (List Bytes)) :
     formatZirTypeSinglePass name args = formatZirTypeIter name args := by
-  unfold formatZirTypeSinglePass formatZirTypeIter
-  split
-  · rfl
-  · exact concat_empty_equiv_iter _
+  cases args with
+  | none => rfl
+  | some xs => exact concat_empty_equiv_iter _
 
 /--
 info: 'ZedVerify.ZirTextCodecLinear.format_zir_type_equiv' depends on axioms: [propext]
