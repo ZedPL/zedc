@@ -1110,9 +1110,8 @@ parse_perf_csv_val() {
     # Returns "<value>|<pct_running>" or "ERR|0"
     awk -F, -v pat="$pat" '
         $3 ~ pat {
-            if ($1 ~ /^[0-9]+$/) {
-                pct = ($5 == "" ? "100.00" : $5)
-                print $1 "|" pct
+            if ($1 ~ /^[0-9]+$/ && $5 ~ /^100\.00$/) {
+                print $1 "|" $5
                 found = 1
                 exit
             }
@@ -1142,7 +1141,7 @@ run_perf_stat_strict() {
         fi
         # Verify every event is numeric AND 100.00% active (zero kernel multiplexing)
         if awk -F, -v need="$need_count" '
-            $1 ~ /^[0-9]+$/ && ($5 == "100.00" || $5 == "") { ok++ }
+            $1 ~ /^[0-9]+$/ && $5 ~ /^100\.00$/ { ok++ }
             END { exit !(ok == need) }
         ' "$csv_out"; then
             return 0

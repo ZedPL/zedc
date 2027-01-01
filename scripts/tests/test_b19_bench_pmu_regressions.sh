@@ -203,7 +203,11 @@ if [[ "$sub" == "stat" ]]; then
     fi
 
     emit_line() {
-        if [[ -n "$out_file" ]]; then printf '%s\n' "$1" >> "$out_file"; else printf '%s\n' "$1" >&2; fi
+        local line="$1"
+        if [[ "$mode" == missing_pct && -n "$out_file" ]]; then
+            line="${line/,100.00,/,,}"
+        fi
+        if [[ -n "$out_file" ]]; then printf '%s\n' "$line" >> "$out_file"; else printf '%s\n' "$line" >&2; fi
     }
     [[ -n "$out_file" ]] && : > "$out_file"
     IFS=',' read -r -a ev_arr <<< "$evs"
@@ -410,6 +414,13 @@ PYTEST
     else fail "T2: $mode scales incorrectly qualified for a scaling result"
     fi
 done
+
+t2_pct_log="$TMP_ROOT/t2_pct.log"
+rc=0; PATH="$MOCK_PERF_DIR:$PATH" MOCK_PERF_MODE=missing_pct \
+    bash "$BENCH_SCRIPT" --bench-dir "$t1_dir" --compiler "$MOCK_ZEDC" \
+    --samples 1 --warmup 0 --no-profile >"$t2_pct_log" 2>&1 || rc=$?
+assert_rc_ne "T2: counters with no active-time percentage fail closed" 0 "$rc" "$t2_pct_log"
+assert_contains "T2: unverifiable samples are excluded" "$t2_pct_log" "measured_pairs=0/2"
 
 # T2e: Partial PMU coverage where 2nd bench emits 0 counters (hard_failures==0, measured_pairs=2/4 < 4)
 # Closes CLAUDE_AUDIT.md 6c4c4d1b Low bug where --fail-on-zed-slower only checked measured==0.
