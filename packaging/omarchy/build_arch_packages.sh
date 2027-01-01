@@ -429,19 +429,19 @@ NODE
     pkg_list="$(zstd -dc "$tmp_pkg" | tar -tf -)"
   fi
   local top3
-  top3="$(printf '%s\n' "$pkg_list" | head -n 3 | tr '\n' ',')"
+  top3="$(head -n 3 <<< "$pkg_list" | tr '\n' ',')"
   [ "$top3" = ".PKGINFO,.MTREE,.INSTALL," ] \
     || die "unexpected metadata header order in ${tmp_pkg}: ${top3}"
-  if printf '%s\n' "$pkg_list" | grep -Eq '^(\./|/)'; then
+  if grep -Eq '^(\./|/)' <<< "$pkg_list"; then
     die "archive contains forbidden leading './' or '/' entry in ${tmp_pkg}"
   fi
-  if printf '%s\n' "$pkg_list" | grep -Eq '^usr/bin/lib(64)?(/|$)'; then
+  if grep -Eq '^usr/bin/lib(64)?(/|$)' <<< "$pkg_list"; then
     die "archive contains forbidden usr/bin/lib or usr/bin/lib64 entry in ${tmp_pkg}"
   fi
   if [ "$has_libzed" -eq 1 ]; then
-    printf '%s\n' "$pkg_list" | grep -Fxq 'usr/lib/libzed/.zed_meta' \
+    grep -Fxq 'usr/lib/libzed/.zed_meta' <<< "$pkg_list" \
       || die "archive missing usr/lib/libzed/.zed_meta in ${tmp_pkg}"
-    printf '%s\n' "$pkg_list" | grep -Fxq 'usr/lib/libzed/libzed.so' \
+    grep -Fxq 'usr/lib/libzed/libzed.so' <<< "$pkg_list" \
       || die "archive missing usr/lib/libzed/libzed.so in ${tmp_pkg}"
   fi
 
