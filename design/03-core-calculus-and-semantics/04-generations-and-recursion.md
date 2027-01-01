@@ -162,21 +162,36 @@ stats(n: <b>int</b>) -&gt; <b>int</b> {
 
 ### Mutating Method Calls (`inst*.method(...)`) and Pure-Method Desugaring
 
-**Normative.** Zed has **no `mut` keyword and no in-place mutation inside
-methods**. A method invoked via `inst*.method(args...)` is an ordinary pure
-method on the receiver type `S` that reads immutable `this` and returns the
-updated value (typically via functional update `this with { field = ... }`, or
-by constructing `S(...)`).
+> **Deprecation notice (scheduled for removal in release 0.9.2):** The `inst*.method(...)` /
+> `.inst*.method(...)` shorthand is **deprecated and scheduled to be removed in release 0.9.2**
+> in favor of explicit primed updates (`inst' = inst.method(...)`, `.inst' = .inst.method(...)`,
+> or `(inst', val) = inst.method(...)`). New code should write explicit primed updates directly.
 
-Two return signatures are supported for `inst*.method(args...)`:
+**Normative.** Zed has **no `mut` keyword and no in-place mutation inside
+methods**. A method invoked via `inst*.method(args...)` is **strictly syntactic
+sugar** for a primed generation update calling an ordinary pure method on the
+receiver type `S` that reads immutable `this` and returns the updated value
+(typically via functional update `this with { field = ... }`, or by constructing
+`S(...)`):
 
 1. **State-only (`-> S`):** Returns the updated receiver value. At the call
-   site, `inst*.m(a);` desugars identically to `inst' = inst.m(a);`.
+   site, `inst*.m(a);` (or `.inst*.m(a);`) desugars **identically** to
+   `inst' = inst.m(a);` (`.inst' = .inst.m(a);`).
 2. **State + return value (`-> (S, R)`):** When a method on carrier `S`
    returns a 2-tuple `(S', R)` whose first element matches `S` (and `S` itself
-   is not that 2-tuple), `val = inst*.m(a);` desugars identically to
+   is not that 2-tuple), `val = inst*.m(a);` desugars **identically** to
    `(inst', val) = inst.m(a);` — committing `result.0` as the next generation
    `inst'` and yielding `result.1` as the expression value.
+3. **Strict generation-read rule (bare `x` vs. primed `x'`):** Because
+   `x*.m(a)` is strictly sugar for `x' = x.m(a)`, it binds **only** the primed
+   next-generation name `x'` (never rebinding bare `x`). Any subsequent bare
+   `x` / `.x` in the same loop iteration **MUST** still read the **previous
+   generation's value** (`t - 1`); to read the updated value within the same
+   iteration, the program **MUST** write `x'` / `.x'`. For example, over 3
+   steps, `.xs*.push(.acc); .acc' = 100 + .xs.len;` produces
+   `{ xs: [0, 100, 101], acc: 102 }` (identical to `.xs' = .xs.push(.acc);`),
+   whereas `.xs*.push(.acc); .acc' = 100 + .xs'.len;` produces
+   `{ xs: [0, 101, 102], acc: 103 }`.
 
 <pre><code><b>struct</b> Counter { n: <b>int</b>, step: <b>int</b> }
 
