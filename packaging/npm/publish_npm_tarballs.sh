@@ -66,6 +66,11 @@ node -e '
       throw new Error("cli tarball version skew: " + p.name + "@" + p.version + " != " + expectedVer);
     }
     const opt = p.optionalDependencies || {};
+    for (const depName of Object.keys(opt)) {
+      if (!platPkgs.has(depName)) {
+        throw new Error("missing platform tarball for " + depName);
+      }
+    }
     for (const [depName, depVer] of platPkgs.entries()) {
       if (opt[depName] !== depVer) {
         throw new Error(p.name + " optionalDependencies[" + depName + "] = " + opt[depName] + " != " + depVer);
