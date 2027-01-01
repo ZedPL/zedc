@@ -1,8 +1,9 @@
 # Claude audit, round started 2026-12-31
 
 Branch: `claude/polish-20261231`, created from `main` at `0632822d3`, with `main` (v35) merged in at
-`052313651` and again (`7df9009cd`) at `f52b42583`. I have not pushed anything or merged it into `main`. Commits from this branch have since been
-brought into `main` by someone else, so some fixes appear there under other hashes.
+`052313651` and again (`7df9009cd`) at `f52b42583`. I have not pushed anything or merged it into `main`. Commits
+from this branch have since been brought into `main` by someone else, so some fixes appear there under other
+hashes.
 The previous log (45,766 lines, all items fixed) is at `git show 0632822d3:CLAUDE_AUDIT.md`.
 
 Each bug fix is one commit with a regression test that failed before the fix and passes after it.
@@ -346,6 +347,159 @@ Found on v34, and fixed independently in `main` by v35. The commit adds only the
   atom `#collision`, so a handler written from the documentation did not compile.
 - Fix: use `#collision`. No remap could be compiled before item 40, so no working program used the old name.
 - Test: `zed/tests/claude_p45_remap_rtg_tests.zed` (before: build error, unhandled `#keyCollision`).
+
+### 41. Reject a primed write to a per-step loop binding (P1) - `391ce922d`
+
+- Location: assign_primed_var in zed/selfhost/stage1_driver/lower_util.zed.
+- Cause: `.r = 1;` in a loop body binds a new value in every step. Such bindings are added to the list of loop
+  variables so that the loop result can expose them, and `.r' = ...` was then accepted as a state update. The
+  written value was lost, so the program gave a wrong answer without a message.
+- Fix: a per-step binding is not loop state. Writing to it is now the error "unknown loop state variable".
+- Test: scripts/tests/test_claude_p46_primed_step_binding_rtg.sh, failed before, passes now.
+- Effect on callers: programs with such a write no longer compile. They need `initial .r = ...`.
+
+### 42. Type a constant `[..].concat([..])` as a list (P2) - `5f600dce9`
+
+- Location: ct_infer_mcall in check_consts_ty_ext.zed and the #ctConcat rule in check_consts_ty.zed
+  (zed/selfhost/stage1_driver).
+- Cause: the constant type table knew `concat` only for strings, so `WORDS: [u32] = [1].concat([2])` was rejected
+  with "expected `[u32]`, got `Utf8String`".
+- Fix: `concat` on a list constant has the list type, and joining two values of unknown type stays unknown.
+- Test: zed/tests/claude_p47_const_list_concat_rtg_tests.zed, did not build before, passes now at O0 and O3.
+- Overlap: `e25abdd48` on `main` also changes the type of a constant list `concat`. I have not compared the two.
+
+### 43. Infer results of unannotated functions, methods and constants (P0) - `3621235d0`
+
+- Location: new zed/selfhost/stage1_driver/check_ret_refine.zed, called from check.zed and check_discard_fail.zed.
+- Cause: the signature pass gives an unannotated function the type "unknown" when it cannot type the body, for
+  example because the body calls a function declared later. Nothing revisited that answer, and methods were
+  assumed to return `int`. Floats printed as their raw bits, strings lost their quotes in serializeText, and
+  failure atoms were not reported to the caller.
+- Fix: after all signatures are known, the unknown result types are inferred again with the complete lambda body
+  typing until nothing changes.
+- Test: zed/tests/claude_p48_unannotated_result_rtg_tests.zed, failed before, passes now at O0 and O3.
+- Effect on callers: a failure atom that was hidden before must now be handled.
+
+### 44. Accept module constants the constant evaluator cannot fold (P2) - `9105da66a`
+
+- Location: register_scalar_or_fallback_const in zed/selfhost/stage1_driver/check_consts.zed.
+- Cause: a string constant, and some integer constants, whose initializer the evaluator does not support were
+  rejected with "unsupported string constant initializer". Constants of other types already fell back to a value
+  computed by a getter function.
+- Fix: string and integer constants use the same fallback.
+- Test: zed/tests/claude_p49_const_getter_fallback_rtg_tests.zed, did not build before, passes now at O0 and O3.
+
+### 45. Type untyped lambdas from every position with a declared type (P0) - `1782091c8`
+
+- Location: extract_lam_ctx_expect in zed/selfhost/stage1_driver/lam_ret_ctx.zed; new lam_ret_want.zed.
+- Cause: the declared function type was used only for a lambda passed directly as a call argument. In a binding,
+  an `if`, `match` or block result, a struct field, `with`, a list, map or tuple element, a comprehension or loop
+  state, the parameters had no type and the body was compiled as integer code, so `f: (f64) -> f64 = (x) -> x + x`
+  gave `inf` for 1.5.
+- Fix: the expected type is passed down through these positions.
+- Test: zed/tests/claude_p50_lambda_position_types_rtg_tests.zed, failed before, passes now at O0 and O3.
+- Limit: a lambda in a position without any declared type is not covered.
+
+### 47. Keep the parentheses of a lambda that is a whole block (P2) - `cb48bf590`
+
+- Location: zed/selfhost/syntax/format/prec.zed, canon_expr_ext.zed and expr.zed.
+- Cause: `{ ((x) -> x + x) }` was printed as `{ x -> x + x }`, which does not parse. The formatter checks its own
+  output, so it refused the file with "internal formatter check failed"; no file was damaged.
+- Fix: parentheses are printed when a block consists of a single lambda.
+- Test: scripts/tests/test_claude_p52_fmt_lone_lambda_block_rtg.sh, 2 of 3 checks failed before, all pass now.
+  455 files sampled from the repository format the same as before.
+
+### 46. Give untyped lambda parameters a type instead of compiling them as integers (P0) - `4764791cd`
+
+- Location: plan_lambda_sig_params in zed/selfhost/stage1_driver/lam_ret_plan.zed, want_ty_at in lam_ret_want.zed,
+  step_ops in lower_ops.zed; new lam_ret_param.zed.
+- Cause: a lambda or local function parameter with no annotation and no declared type from its position kept the
+  type "any". Its body was compiled as integer code and every argument was accepted, so `f = (x) -> x + x; f(1.5)`
+  gave 9218868437227405312 and `((a, n) -> a + n)(1.5, 2.5)` gave 9222246136947933184. The payload type of an atom
+  was not used either, so `#ready(x -> x + x)` with a declared `f64 -> f64` payload gave `inf`.
+- Fix: a parameter takes its type from, in this order: the declared type at its position, now including atom
+  payloads, `else` fallbacks and the result type of an enclosing lambda (new field LowerRo.clo_ret_ty); the
+  arguments, for a lambda called where it is written; the other operand in the body; `int`, as for top-level
+  functions. Arithmetic or an ordering comparison on an operand whose type is still unknown is now an error.
+- Test: scripts/tests/test_claude_p53_untyped_param_rtg.sh, 19 of 32 checks failed before, all pass now.
+- Limit: a parameter that is never used in arithmetic or a comparison, such as `f = (x) -> x`, stays untyped, and
+  `f(1.5)` still prints the bits of the number.
+- Effect on callers: `f = (x) -> x + x; f(1.5)` is now an error; write `(x: f64) -> x + x`.
+
+### 48. Reject `++` on operands that are not text, bytes or lists (P0) - `e01a30ede`
+
+- Location: step_bin_concat_em in zed/selfhost/stage1_driver/lower_ops_ext.zed.
+- Cause: when neither operand was a list, both were passed to the string runtime function without looking at their
+  types. `n ++ "a"` with `n: int` compiled, and the program read the integer as a string pointer and crashed. The
+  same happened with floats, booleans, u8 and unions such as `Utf8String | int`; a set gave a wrong string.
+- Fix: both operands must be `Utf8String` or both `Bytes`, apart from failure atoms. A value whose type the
+  compiler does not know is still accepted.
+- Test: scripts/tests/test_claude_p51_concat_operand_types_rtg.sh, 10 checks failed before, all pass now.
+- Effect on callers: `Utf8String ++ Bytes` is now an error; it could build a string that is not valid UTF-8.
+
+### 49. Reject comparisons between values of unrelated types (P0) - `e3963ec8f`
+
+- Location: step_ops in zed/selfhost/stage1_driver/lower_ops.zed; new lower_cmp_types.zed.
+- Cause: a comparison chose its machine code from the type of one operand and did not look at the other. With
+  `n: int`, `"s" == n` and `n < "s"` read the integer as a string pointer and crashed; a struct compared with an
+  int, a bool or a tuple, a map compared with a set, and `()` compared with an int all gave `true`.
+- Fix: the two types must be comparable with each other, member by member for unions. A value whose type the
+  compiler does not know is still accepted.
+- Test: scripts/tests/test_claude_p54_comparison_types_rtg.sh, 13 of 24 checks failed before, all pass now.
+- Effect on callers: a comparison of unrelated types, always wrong before, is now an error.
+
+### 50. Reject union, intersect and diff of sets with different element types (P0) - `4d49368df`
+
+- Location: lower_set_method in zed/selfhost/stage1_driver/lower_rt.zed.
+- Cause: the argument was passed to the runtime without comparing its type with the receiver, which picks how
+  elements are compared. `{"a"}.union({1})` read an integer as a string pointer and crashed, `{1}.union({"a"})`
+  held an address as an integer, and a list argument gave a wrong set.
+- Fix: the argument must be a set with the receiver's element type. A value whose type the compiler does not know
+  is still accepted.
+- Test: scripts/tests/test_claude_p55_set_operand_types_rtg.sh, 7 of 14 checks failed before, all pass now.
+
+### 51. Check and convert the arguments of builtins that call the runtime (P0) - `34dfca32f`
+
+- Location: try_lower_ext_builtin_call_cap in zed/selfhost/stage1_driver/lower_builtins_ext.zed; new
+  lower_builtin_args.zed. Some helpers moved to lower_iset_ctor.zed to stay below 500 lines per file.
+- Cause: the word of each argument was passed on, whatever its type was, and extra arguments were dropped.
+  `gcd("abc1", 12)` gave 12, `int_to_dec("ab1")` printed an address, `bytes_to_hex(1)` and `writeStdout(1)`
+  crashed, `gcd(12, 18, 5)` gave 6. A u128 was cut to its low word (`isqrt` of 2^65 + 3 gave 1) and a u64 from
+  2^63 on was read as a negative number (`isqrt` gave 0, `sign` gave -1).
+- Fix: a table gives the number and types of the arguments. 64-bit and 128-bit machine integers are converted to
+  `int` first. In `@cryptosafe` code, which must not call the runtime on a secret, a 64-bit word is still passed
+  unchanged and a 128-bit integer is an error.
+- Test: scripts/tests/test_claude_p56_builtin_arg_types_rtg.sh, 23 of 30 checks failed before, all pass now.
+- Effect on callers: a wrong number or type of arguments is now an error.
+
+### 52. Do not mix Utf8String and Bytes in concat, replace and split (P1) - `da398f865`
+
+- Location: zed/selfhost/stage1_driver/lower_rt_str.zed.
+- Cause: any text or bytes argument was accepted for either receiver and the result took the receiver's type, so
+  `s.concat(b)` with `b: Bytes` could build a `Utf8String` that is not valid UTF-8.
+- Fix: the argument must have the type of the receiver.
+- Test: scripts/tests/test_claude_p57_text_method_args_rtg.sh, 5 of 9 checks failed before, all pass now.
+- Effect on callers: convert explicitly, for example `s.bytes.concat(b)`.
+
+### 53. Compute iroot and ilog exactly for integers of more than 64 bits (P1) - `a438f1d9b`
+
+- Location: s1_math_iroot and s1_math_ilog in zed/prelude/rt_exports_s1_gap/s1_gap_int_math.zed.
+- Cause: the loops stopped after 63 or 64 steps, the square root started at bit 62, and every root with k >= 63
+  was taken to be 1. So `ilog(2, 2^65)` gave 64, `iroot(2, 2^65)` gave 4294967295 and `iroot(70, 2^140)` gave 1.
+- Fix: no step limits (each loop ends by its own condition); the square root uses the exact s1_math_isqrt; the
+  root is 1 only when k > ilog2(n).
+- Test: scripts/tests/test_claude_p58_big_iroot_ilog_rtg.sh, 9 of 20 checks failed before, all pass now. The
+  runtime archive must be rebuilt for the fix to take effect.
+
+### 55. Keep sat_mul inside the 64-bit range when one operand is negative (P2) - `e701b8838`
+
+- Location: s1_math_sat_mul in zed/prelude/rt_exports_s1_gap/s1_gap_int_math.zed.
+- Cause: the overflow test compared an operand with `limit div other`. For a positive divisor `div` rounds down,
+  so with a negative limit the test missed the products just past it: `sat_mul(3, -3074457345618258603)` gave
+  -9223372036854775809.
+- Fix: the exact product is computed and then limited to the range, as s1_math_sat_add does.
+- Test: scripts/tests/test_claude_p59_sat_mul_range_rtg.sh, 2 of 14 checks failed before, all pass now. The
+  runtime archive must be rebuilt for the fix to take effect.
 
 ### 4, 18. Fixed on `main` in `44cfb81c6`
 
