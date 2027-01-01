@@ -349,6 +349,9 @@ class SketchbookNotebookController {
 
       try {
         const reply = await this._evaluateCode(code);
+        if (reply && reply.status === "error") {
+          throw new Error(reply.error || "Zed kernel evaluation failed");
+        }
         const valueStr =
           reply && typeof reply.output === "string"
             ? reply.output
@@ -378,6 +381,7 @@ class SketchbookNotebookController {
         }
         results.push(payload);
       } catch (err) {
+        this.lastDigests.delete(cellKey);
         const msg = err && err.message ? err.message : String(err);
         if (exec && this.vscode && this.vscode.NotebookCellOutput && this.vscode.NotebookCellOutputItem) {
           exec.replaceOutput([
@@ -390,7 +394,8 @@ class SketchbookNotebookController {
         results.push({ cellId: resolvedId, status: "error", error: msg, earlyCutoff: false });
       }
     }
-    return { ok: true, err: null, results, missingDeps, warning };
+    const failure = results.find((result) => result.status === "error");
+    return { ok: !failure, err: failure ? failure.error : null, results, missingDeps, warning };
   }
 
   dispose() {

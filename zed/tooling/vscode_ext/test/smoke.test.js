@@ -270,6 +270,11 @@ assert.strictEqual(mcpLines.remainder, '{"partial":');
   assert.strictEqual(run2.results[0].earlyCutoff, true);
   assert.strictEqual(run2.results[1].earlyCutoff, true);
 
+  nbCtrl.evaluator = async () => ({ msg_type: "execute_reply", status: "error", error: "unknown identifier" });
+  const failed = await nbCtrl.executeCells([cells[1]], { uri: { toString: () => "file:///s.znb" } });
+  assert.strictEqual(failed.results[0].error, "unknown identifier");
+  assert.strictEqual(failed.results[0].earlyCutoff, false);
+  assert.strictEqual(failed.ok, false);
   nbCtrl.dispose();
   await ext.deactivate();
 
