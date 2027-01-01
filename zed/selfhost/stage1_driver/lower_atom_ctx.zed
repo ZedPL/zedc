@@ -1,0 +1,447 @@
+//! Contextual expected-type extraction and schema-aware argument reordering for named-atom constructors
+//! (`PortCaps = []`, strictly iterative, zero recursion).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import syntax.ast.{AstArena, arena_decl};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.gen.{primed_base_of};
+import syntax.ast.ids.{TypeId};
+import stage1_driver.atom_field_meta.{
+    atom_schema_eq,
+    extract_top_atom_layouts_for_tag,
+    resolve_atom_ctor_layout,
+};
+import stage1_driver.lower_box.{lookup_struct_layout, val_type_of};
+import stage1_driver.lower_compat.{def_decl_params_in_arena};
+import stage1_driver.lower_frames.{LowerFrame, LowerRo, LowerVal};
+import stage1_driver.s1_type_res.{resolve_s1_type};
+import stage1_driver.s1_types.{S1Type, s1_expand_alias, s1_union_members_env};
+import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, err_check};
+
+local type Str = Utf8String;
+
+/// Contextual expectation extracted from enclosing lowering frames for an atom constructor `#cname(...)`.
+struct AtomCtorCtx { want_ty: S1Type, ast_layouts: [[Str]] }
+
+/// Empty expectation (no enclosing type constraint).
+empty_atom_ctor_ctx() -> AtomCtorCtx = AtomCtorCtx(want_ty: #any, ast_layouts: []);
+
+local type CtxProj = #arrElem
+    | #tupElem(int)
+    | #recField(Str)
+    | #mapKey
+    | #mapVal
+    | #setElem
+    | #atomArg(Str, [Str], int, int);
+
+local merge_layouts(dst: [[Str]], src: [[Str]]) -> [[Str]] = loop i {
+    initial .out = dst;
+    while i < src.len;
+    lay = src[i];
+    has = loop j {
+        initial .h = false;
+        while j < .out.len && !.h;
+        .h' = atom_schema_eq(.out[j], lay);
+    }.h;
+    if lay.len > 0 && !has { .out' = .out.push(lay); }
+}.out;
+
+local extract_call_labels(it: StringInterner, args: [CallArg]) -> [Str] = for k in 0..<args.len {
+    match args[k].label { #none -> "", s -> interner_resolve_or_empty(it, s) }
+};
+
+local resolve_arg_pidx(it: StringInterner, args: [CallArg], arg_idx: int, pnames: [Str], off: int) -> int =
+    if arg_idx < 0 || arg_idx >= args.len { -1 } else {
+        match args[arg_idx].label {
+            #none -> arg_idx + off,
+            lsym -> {
+                lnm = interner_resolve_or_empty(it, lsym);
+                hit = loop j {
+                    initial .f = -1;
+                    while j < pnames.len && .f < 0;
+                    .f' = if pnames[j] == lnm then j else .f;
+                }.f;
+                if hit >= 0 then hit else arg_idx + off
+            },
+        }
+    };
+
+local sig_arena_it(ro: LowerRo, unit_idx: int) -> (AstArena, StringInterner) = if unit_idx == ro.unit_idx {
+    (ro.arena, ro.it)
+} else {
+    match ro.unit_views[unit_idx] {
+        #outOfBounds -> (ro.arena, ro.it),
+        uv -> (uv.arena, uv.it),
+    }
+};
+
+local extract_sig_param_ast_layouts(ro: LowerRo, sig: FnSig, pidx: int, cname: Str) -> [[Str]] {
+    (ar, it) = sig_arena_it(ro, sig.unit_idx);
+    (ps, off) = def_decl_params_in_arena(ar, sig);
+    pi = pidx - off;
+    if pi < 0 || pi >= ps.len { [] } else {
+        match ps[pi].ty { #none -> [], tid -> extract_top_atom_layouts_for_tag(ar, it, tid, cname) }
+    }
+}
+
+local extract_fn_ret_ast_layouts(ro: LowerRo, cname: Str) -> [[Str]] = if ro.is_closure
+    || ro.cur_fn_idx < 0
+    || ro.cur_fn_idx >= ro.mod_env.fns.len { [] } else {
+    sig = ro.mod_env.fns[ro.cur_fn_idx];
+    if sig.decl_id < 0 { [] } else {
+        rt_opt: TypeId | #none = match arena_decl(ro.arena, sig.decl_id) {
+            #function(f) -> f.ret_ty,
+            #method(m) -> m.ret_ty,
+            _ -> #none,
+        };
+        match rt_opt { #none -> [], tid -> extract_top_atom_layouts_for_tag(ro.arena, ro.it, tid, cname) }
+    }
+};
+
+local collect_sig_param_expect(
+    ro: LowerRo,
+    sig: FnSig,
+    args: [CallArg],
+    arg_idx: int,
+    off: int,
+    want_ast: bool,
+    cname: Str,
+) -> AtomCtorCtx {
+    pidx = resolve_arg_pidx(ro.it, args, arg_idx, sig.param_names, off);
+    if pidx < 0 || pidx >= sig.param_types.len { empty_atom_ctor_ctx() } else {
+        wt = sig.param_types[pidx];
+        lays = if want_ast then extract_sig_param_ast_layouts(ro, sig, pidx, cname) else [];
+        AtomCtorCtx(want_ty: wt, ast_layouts: lays)
+    }
+}
+
+local combine_ctx_list(tys: [S1Type], lays: [[Str]]) -> AtomCtorCtx = if tys.len == 0 {
+    AtomCtorCtx(want_ty: #any, ast_layouts: lays)
+} else if tys.len == 1 { AtomCtorCtx(want_ty: tys[0], ast_layouts: lays) } else {
+    AtomCtorCtx(want_ty: #union(tys), ast_layouts: lays)
+};
+
+local expect_from_fn_cands(
+    ro: LowerRo,
+    cname_fn: Str,
+    args: [CallArg],
+    arg_idx: int,
+    off: int,
+    want_ast: bool,
+    atom_nm: Str,
+) -> AtomCtorCtx {
+    me = ro.mod_env;
+    ovs0 = me.fn_overloads.get(cname_fn) else #notFound -> [];
+    cands = if ovs0.len > 0 { ovs0 } else {
+        match me.fn_by_name.get(cname_fn) { #notFound -> [], fi -> [fi] }
+    };
+    need_a = args.len + off;
+    st = loop k {
+        initial .ex_t: [S1Type] = [];
+        initial .ex_l: [[Str]] = [];
+        initial .ge_t: [S1Type] = [];
+        initial .ge_l: [[Str]] = [];
+        while k < cands.len;
+        fi = gi(cands, k, -1);
+        if fi >= 0 && fi < me.fns.len {
+            sig = me.fns[fi];
+            if sig.arity == need_a {
+                c = collect_sig_param_expect(ro, sig, args, arg_idx, off, want_ast, atom_nm);
+                if !(c.want_ty is #any) { .ex_t' = .ex_t.push(c.want_ty); }
+                .ex_l' = merge_layouts(.ex_l, c.ast_layouts);
+            } else if sig.arity > need_a {
+                c = collect_sig_param_expect(ro, sig, args, arg_idx, off, want_ast, atom_nm);
+                if !(c.want_ty is #any) { .ge_t' = .ge_t.push(c.want_ty); }
+                .ge_l' = merge_layouts(.ge_l, c.ast_layouts);
+            }
+        }
+    };
+    if st.ex_t.len > 0 || st.ex_l.len > 0 { combine_ctx_list(st.ex_t, st.ex_l) } else {
+        combine_ctx_list(st.ge_t, st.ge_l)
+    }
+}
+
+local expect_from_direct_call(
+    ro: LowerRo,
+    fn_nm: Str,
+    args: [CallArg],
+    arg_idx: int,
+    want_ast: bool,
+    atom_nm: Str,
+) -> AtomCtorCtx {
+    me = ro.mod_env;
+    fc = expect_from_fn_cands(ro, fn_nm, args, arg_idx, 0, want_ast, atom_nm);
+    if !(fc.want_ty is #any) || fc.ast_layouts.len > 0 { fc } else {
+        match me.foreigns.get(fn_nm) {
+            #notFound -> {
+                sn = me.struct_canon.get(fn_nm) else #notFound -> fn_nm;
+                sidx = me.struct_by_name.get(sn) else #notFound -> -1;
+                if sidx >= 0 && sidx < me.structs.len {
+                    sl = me.structs[sidx];
+                    pidx = resolve_arg_pidx(ro.it, args, arg_idx, sl.fields, 0);
+                    if pidx >= 0 && pidx < sl.field_types.len {
+                        AtomCtorCtx(want_ty: sl.field_types[pidx], ast_layouts: [])
+                    } else { empty_atom_ctor_ctx() }
+                } else { empty_atom_ctor_ctx() }
+            },
+            fsig -> collect_sig_param_expect(ro, fsig, args, arg_idx, 0, false, atom_nm),
+        }
+    }
+}
+
+local expect_from_method_call(
+    ro: LowerRo,
+    recv: LowerVal,
+    method: Str,
+    args: [CallArg],
+    arg_idx: int,
+    want_ast: bool,
+    atom_nm: Str,
+) -> AtomCtorCtx {
+    me = ro.mod_env;
+    rty0 = val_type_of(recv);
+    rty = s1_expand_alias(me.aliases, rty0);
+    coll_ty: S1Type = match rty {
+        #array(et) -> if method == "push" && arg_idx == 0 || method == "set" && arg_idx == 1 { et } else {
+            #any
+        },
+        #set(et) -> if method == "insert" && arg_idx == 0 { et } else { #any },
+        #map(kt, vt) -> if method == "set" { if arg_idx == 0 then kt else if arg_idx == 1 then vt else #any }
+            else { #any },
+        _ -> #any,
+    };
+    if !(coll_ty is #any) { AtomCtorCtx(want_ty: coll_ty, ast_layouts: []) } else {
+        mkey = match rty0 {
+            #alias(an) -> an ++ "." ++ method,
+            #struct(sn) -> sn ++ "." ++ method,
+            _ -> match rty { #struct(sn) -> sn ++ "." ++ method, _ -> "" },
+        };
+        mfi = if mkey != "" then (me.methods.get(mkey) else #notFound -> -1) else -1;
+        if mfi >= 0 && mfi < me.fns.len {
+            collect_sig_param_expect(ro, me.fns[mfi], args, arg_idx, 1, want_ast, atom_nm)
+        } else { expect_from_fn_cands(ro, method, args, arg_idx, 1, want_ast, atom_nm) }
+    }
+}
+
+local field_ty_of(me: ModuleEnv, ty: S1Type, fnm: Str) -> S1Type = match s1_expand_alias(me.aliases, ty) {
+    #struct(sn) -> {
+        sl = lookup_struct_layout(me, sn);
+        match sl.field_index.get(fnm) {
+            #notFound -> #any,
+            fp -> if fp >= 0 && fp < sl.field_types.len then sl.field_types[fp] else #any,
+        }
+    },
+    #record(fns, fts) -> {
+        hit = loop k {
+            initial .p = -1;
+            while k < fns.len && .p < 0;
+            if fns[k] == fnm { .p' = k; }
+        }.p;
+        if hit >= 0 && hit < fts.len then fts[hit] else #any
+    },
+    _ -> #any,
+};
+
+local follow_with_path_ty(me: ModuleEnv, base: S1Type, path: [Str]) -> S1Type = loop k {
+    initial .t = base;
+    while k < path.len && !(.t is #any);
+    .t' = field_ty_of(me, .t, path[k]);
+}.t;
+
+local apply_one_proj(me: ModuleEnv, cur: S1Type, p: CtxProj) -> S1Type = if cur is #any { #any } else {
+    ce = s1_expand_alias(me.aliases, cur);
+    match p {
+        #arrElem -> match ce { (#array(e) | #dense(e, _, _)) -> e, _ -> #any },
+        #tupElem(i) -> match ce { #tuple(ts) -> if i >= 0 && i < ts.len then ts[i] else #any, _ -> #any },
+        #recField(fnm) -> field_ty_of(me, cur, fnm),
+        #mapKey -> match ce { #map(kt, _) -> kt, _ -> #any },
+        #mapVal -> match ce { #map(_, vt) -> vt, _ -> #any },
+        #setElem -> match ce { #set(et) -> et, _ -> #any },
+        #atomArg(onm, olbls, aidx, arity) -> {
+            ms = s1_union_members_env(me.aliases, cur);
+            pty = loop k {
+                initial .f: S1Type = #any;
+                while k < ms.len && .f is #any;
+                .f' = match ms[k] { #atomVal(nm, pt) -> if nm == onm then pt else .f, _ -> .f };
+            }.f;
+            if arity == 1 { pty } else {
+                match s1_expand_alias(me.aliases, pty) {
+                    #tuple(ts) -> {
+                        slot = if aidx >= 0 && aidx < olbls.len && olbls[aidx] != "" {
+                            match resolve_atom_ctor_layout(me, cur, [], onm, olbls, arity) {
+                                #badField(_) -> aidx,
+                                fns -> {
+                                    pos = loop j {
+                                        initial .h = -1;
+                                        while j < fns.len && .h < 0;
+                                        if fns[j] == olbls[aidx] { .h' = j; }
+                                    }.h;
+                                    if pos >= 0 then pos else aidx
+                                },
+                            }
+                        } else { aidx };
+                        if slot >= 0 && slot < ts.len then ts[slot] else #any
+                    },
+                    _ -> #any,
+                }
+            }
+        },
+    }
+};
+
+local resolve_tid_ctx(ro: LowerRo, tid: TypeId, want_ast: bool, cname: Str) -> AtomCtorCtx {
+    me = ro.mod_env;
+    wt = match resolve_s1_type(ro.arena, ro.it, me.struct_canon, me.aliases, me.alias_canon, tid) {
+        #unknownType(_) -> #any,
+        t -> t,
+    };
+    lays = if want_ast then extract_top_atom_layouts_for_tag(ro.arena, ro.it, tid, cname) else [];
+    AtomCtorCtx(want_ty: wt, ast_layouts: lays)
+}
+
+/// Extracts contextual expected type and inline AST layouts for `#cname(...)` from active [frames].
+extract_atom_ctor_ctx(
+    ro: LowerRo,
+    env: Map(Str, LowerVal),
+    frames: [LowerFrame],
+    cname: Str,
+) -> AtomCtorCtx {
+    me = ro.mod_env;
+    st = loop {
+        initial .i = frames.len - 1;
+        initial .projs: [CtxProj] = [];
+        initial .done = false;
+        initial .ctx = empty_atom_ctor_ctx();
+        while !.done;
+        wa = .projs.len == 0;
+        if .i < 0 {
+            rt = if ro.is_closure && !(ro.closure_ret_ty is #any) then ro.closure_ret_ty else ro.ret_type;
+            lays = if wa then extract_fn_ret_ast_layouts(ro, cname) else [];
+            (.done', .ctx') = (true, AtomCtorCtx(want_ty: rt, ast_layouts: lays));
+        } else {
+            match frames[.i] {
+                (#ifThen(_)
+                | #ifElse(_)
+                | #matchArmDone(_)
+                | #elseFbDone(_)
+                | #restoreEnv(_)
+                | #restoreFacts(_, _)
+                | #ctSelDone(_, _)
+                | #withLockBodyDone(_)
+                | #stmAtomicDone(_, _)) -> { .i' = .i - 1; },
+                #tupPush(tf) -> {
+                    p = if tf.is_array then #arrElem else #tupElem(tf.idx - 1);
+                    (.projs', .i') = (.projs.push(p), .i - 1);
+                },
+                #recPush(_, fnm) -> { (.projs', .i') = (.projs.push(#recField(fnm)), .i - 1); },
+                #displayPush(df) -> {
+                    p = if df.is_map then (if df.eval_val then #mapVal else #mapKey) else #setElem;
+                    (.projs', .i') = (.projs.push(p), .i - 1);
+                },
+                #forBodyDone(_) -> { (.projs', .i') = (.projs.push(#arrElem), .i - 1); },
+                #afterRet -> {
+                    rt = if ro.is_closure && !(ro.closure_ret_ty is #any) then ro.closure_ret_ty
+                        else ro.ret_type;
+                    lays = if wa then extract_fn_ret_ast_layouts(ro, cname) else [];
+                    (.done', .ctx') = (true, AtomCtorCtx(want_ty: rt, ast_layouts: lays));
+                },
+                #callPush(cf) -> if cf.is_atom_ctor {
+                    olbls = extract_call_labels(ro.it, cf.args);
+                    p = #atomArg(cf.callee_name, olbls, cf.idx - 1, cf.args.len);
+                    (.projs', .i') = (.projs.push(p), .i - 1);
+                } else if cf.callee_name.starts_with(".") {
+                    ai = cf.idx - 1;
+                    c = if ai >= 1 && cf.acc_vals.len >= 1 && cf.args.len >= 1 {
+                        m_nm = cf.callee_name.slice(1, cf.callee_name.byte_len);
+                        expect_from_method_call(
+                            ro, cf.acc_vals[0], m_nm, cf.args.slice(1, cf.args.len), ai - 1, wa, cname,
+                        )
+                    } else { empty_atom_ctor_ctx() };
+                    (.done', .ctx') = (true, c);
+                } else {
+                    c = expect_from_direct_call(ro, cf.callee_name, cf.args, cf.idx - 1, wa, cname);
+                    (.done', .ctx') = (true, c);
+                },
+                #mcallPush(mf) -> {
+                    c = expect_from_method_call(ro, mf.recv, mf.method, mf.args, mf.idx - 1, wa, cname);
+                    (.done', .ctx') = (true, c);
+                },
+                #indCallPush(icf) -> {
+                    wt = match s1_expand_alias(me.aliases, val_type_of(icf.callee)) {
+                        #fn(cpts, _) -> {
+                            ai = icf.idx - 1;
+                            if ai >= 0 && ai < cpts.len then cpts[ai] else #any
+                        },
+                        _ -> #any,
+                    };
+                    (.done', .ctx') = (true, AtomCtorCtx(want_ty: wt, ast_layouts: []));
+                },
+                #afterBind(ab) -> {
+                    c = if ab.targets.len == 1 {
+                        match ab.ty {
+                            #none -> match ab.targets[0] {
+                                #name(sym) -> match primed_base_of(interner_resolve_or_empty(ro.it, sym)) {
+                                    #none -> empty_atom_ctor_ctx(),
+                                    bnm -> match env.get(bnm) {
+                                        #notFound -> empty_atom_ctor_ctx(),
+                                        lv -> AtomCtorCtx(want_ty: val_type_of(lv), ast_layouts: []),
+                                    },
+                                },
+                                _ -> empty_atom_ctor_ctx(),
+                            },
+                            tid -> resolve_tid_ctx(ro, tid, wa, cname),
+                        }
+                    } else { empty_atom_ctor_ctx() };
+                    (.done', .ctx') = (true, c);
+                },
+                #loopInitPush(_, _, _, ty_opt) -> {
+                    c = match ty_opt {
+                        #none -> empty_atom_ctor_ctx(),
+                        tid -> resolve_tid_ctx(ro, tid, wa, cname),
+                    };
+                    (.done', .ctx') = (true, c);
+                },
+                #withPush(wf, path) -> {
+                    wt = follow_with_path_ty(me, val_type_of(wf.base_val), path);
+                    (.done', .ctx') = (true, AtomCtorCtx(want_ty: wt, ast_layouts: []));
+                },
+                _ -> { .done' = true; },
+            };
+        }
+    };
+    if st.projs.len == 0 { st.ctx } else {
+        fin_ty = loop k {
+            initial .cur = st.ctx.want_ty;
+            while k < st.projs.len && !(.cur is #any);
+            .cur' = apply_one_proj(me, .cur, st.projs[st.projs.len - 1 - k]);
+        }.cur;
+        AtomCtorCtx(want_ty: fin_ty, ast_layouts: [])
+    }
+}
+
+/// Validates and reorders named atom constructor arguments [avs] using contextual expectation [ctx].
+reorder_atom_args_ctx(
+    ro: LowerRo,
+    cname: Str,
+    args: [CallArg],
+    avs: [LowerVal],
+    ctx: AtomCtorCtx,
+) -> [LowerVal] | CompileErr {
+    lbls = extract_call_labels(ro.it, args);
+    match resolve_atom_ctor_layout(ro.mod_env, ctx.want_ty, ctx.ast_layouts, cname, lbls, avs.len) {
+        #badField(bad) -> err_check(
+            "E_UNKNOWN_FIELD: unknown field `" ++ bad ++ "` on atom `#" ++ cname ++ "`",
+        ),
+        fnames -> if fnames.len != avs.len { avs } else {
+            by_lbl = loop k {
+                initial .m: Map(Str, LowerVal) = Map();
+                while k < lbls.len && k < avs.len;
+                .m' = if lbls[k] != "" then .m.set(lbls[k], avs[k]) else .m;
+            }.m;
+            for k in 0..<fnames.len { by_lbl.get(fnames[k]) else #notFound -> @sentinel #void }
+        },
+    }
+}
