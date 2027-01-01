@@ -225,6 +225,7 @@ link_native() {
   local bin="$2"
   if [ "$USE_PURE_RT" -eq 1 ]; then
     run_timed "$LD_BIN" -static -nostdlib --build-id=none -e _start \
+      --wrap=__rt_sys_mmap --wrap=__rt_sys_munmap \
       "$PURE_START_OBJ" "$obj" \
       --start-group "$PURE_RT_ARCHIVE" --end-group \
       -o "$bin"

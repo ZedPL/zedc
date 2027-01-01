@@ -830,12 +830,13 @@ detect_emit_obj_mode() {
   probe_obj="$probe_dir/probe.o"
   printf 'main() -> int = 0;\n' > "$probe_src"
 
-  local -a emit_args=() build_args=() build_tgt_args=() direct_isa_args=()
+  local -a host_emit_args=() host_build_args=() emit_args=() build_args=() build_tgt_args=() direct_isa_args=()
   local direct_isa_mode=""
-  if [ "$eff_target" = "$host_tgt" ] && [ "$eff_target" = "x86_64-linux" ]; then
-    emit_args=(emit-obj "$probe_src" "$probe_obj")
-    build_args=(build --emit-obj "$probe_src" -o "$probe_obj")
-  else
+  if [ "$eff_target" = "$host_tgt" ]; then
+    host_emit_args=(emit-obj "$probe_src" "$probe_obj")
+    host_build_args=(build --emit-obj "$probe_src" -o "$probe_obj")
+  fi
+  if [ "$eff_target" != "x86_64-linux" ] || [ "$eff_target" != "$host_tgt" ]; then
     emit_args=(emit-obj --target "$eff_target" "$probe_src" "$probe_obj")
     build_args=(build --emit-obj --target "$eff_target" "$probe_src" -o "$probe_obj")
     build_tgt_args=(build --target "$eff_target" "$probe_src" -o "$probe_obj")
@@ -845,19 +846,44 @@ detect_emit_obj_mode() {
     esac
   fi
 
-  if "$compiler_bin" "${emit_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
-    if verify_probe_object_abi "$probe_obj" "$eff_target"; then
-      mode="emit-obj"
-    else
-      abi_mismatch=1
+  if [ -z "$mode" ] && [ "${#host_emit_args[@]}" -gt 0 ]; then
+    rm -f "$probe_obj"
+    if "$compiler_bin" "${host_emit_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
+      if verify_probe_object_abi "$probe_obj" "$eff_target"; then
+        mode="emit-obj"
+      else
+        abi_mismatch=1
+      fi
     fi
   fi
 
-  if [ -z "$mode" ]; then
+  if [ -z "$mode" ] && [ "${#host_build_args[@]}" -gt 0 ]; then
+    rm -f "$probe_obj"
+    if "$compiler_bin" "${host_build_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
+      if verify_probe_object_abi "$probe_obj" "$eff_target"; then
+        mode="build-emit-obj"
+      else
+        abi_mismatch=1
+      fi
+    fi
+  fi
+
+  if [ -z "$mode" ] && [ "${#emit_args[@]}" -gt 0 ]; then
+    rm -f "$probe_obj"
+    if "$compiler_bin" "${emit_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
+      if verify_probe_object_abi "$probe_obj" "$eff_target"; then
+        mode="emit-obj-target"
+      else
+        abi_mismatch=1
+      fi
+    fi
+  fi
+
+  if [ -z "$mode" ] && [ "${#build_args[@]}" -gt 0 ]; then
     rm -f "$probe_obj"
     if "$compiler_bin" "${build_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
       if verify_probe_object_abi "$probe_obj" "$eff_target"; then
-        mode="build-emit-obj"
+        mode="build-emit-obj-target"
       else
         abi_mismatch=1
       fi
@@ -2165,7 +2191,7 @@ link_stage_binary_zero_c_shim() {
         ld_args+=(/usr/lib/libSystem.B.dylib)
       else
         mac_stub_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_macos_tbd.XXXXXX")"
-        bash "$REPO_ROOT/scripts/lib_zed_repo_gate.sh" run emit-cross-rt -- --target "$target_id" --out-dir "$mac_stub_dir" --emit-sys-stubs >/dev/null
+        ZED_COMPILER="${ZED_COMPILER:-${bootstrap_bin:-}}" bash "$REPO_ROOT/scripts/lib_zed_repo_gate.sh" run emit-cross-rt -- --target "$target_id" --out-dir "$mac_stub_dir" --emit-sys-stubs >/dev/null
         ld_args+=("${mac_stub_dir}/libSystem.B.tbd")
       fi
       ld_args+=(-o "$out_exe")
@@ -2194,7 +2220,7 @@ link_stage_binary_zero_c_shim() {
       fi
       if [ "$have_sdk_libs" -eq 0 ]; then
         win_stub_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_win_implibs.XXXXXX")"
-        bash "$REPO_ROOT/scripts/lib_zed_repo_gate.sh" run emit-cross-rt -- --target "$target_id" --out-dir "$win_stub_dir" --emit-sys-stubs >/dev/null
+        ZED_COMPILER="${ZED_COMPILER:-${bootstrap_bin:-}}" bash "$REPO_ROOT/scripts/lib_zed_repo_gate.sh" run emit-cross-rt -- --target "$target_id" --out-dir "$win_stub_dir" --emit-sys-stubs >/dev/null
         local _stem
         for _stem in kernel32 ws2_32 bcrypt; do
           "$ld_bin" "/def:${win_stub_dir}/${_stem}.def" "/machine:${win_mach}" "/out:${win_stub_dir}/${_stem}.lib" >/dev/null
@@ -2209,6 +2235,380 @@ link_stage_binary_zero_c_shim() {
       verify_zero_c_shim_release_pe "$out_exe" "$target_id"
       ;;
   esac
+}
+
+# Emits pure-Zed relocatable object z20d_rt_ctx.o defining __rt_zabi_ctx_v1_ptr() -> &g_zed_rt_ctx_v1
+# (immutable 160-byte ZedRtContextV1 struct with relocated pointers to all 14 real host s1_* callbacks)
+# for ELF64 (x86_64/aarch64/riscv64), Mach-O 64 (x86_64/aarch64), and COFF64 (x86_64/aarch64).
+emit_zabi_rt_ctx_v1_obj() {
+  local target_id="$1"
+  local out_path="$2"
+  command -v node >/dev/null 2>&1 || die "node required to emit z20d_rt_ctx.o"
+  node - "$target_id" "$out_path" <<'NODE'
+const fs = require("node:fs");
+
+const [targetId, outPath] = process.argv.slice(2);
+const CB_NAMES = [
+  "s1_box_alloc",
+  "s1_box_alloc_big",
+  "s1_heap_alloc",
+  "s1_rc_inc",
+  "s1_rc_dup",
+  "s1_rc_drop",
+  "s1_str_from_bytes",
+  "s1_str_from_raw",
+  "s1_bytes_from_raw",
+  "s1_str_concat",
+  "s1_arr_new",
+  "s1_arr_push_rc",
+  "s1_arr_len",
+  "s1_live_objects",
+];
+
+function alignUp(v, a) {
+  const r = v % a;
+  return r === 0 ? v : v + (a - r);
+}
+
+function wordsToBuf(ws) {
+  const b = Buffer.alloc(ws.length * 4);
+  for (let i = 0; i < ws.length; i += 1) b.writeUInt32LE(ws[i] >>> 0, i * 4);
+  return b;
+}
+
+// 160-byte ZedRtContextV1 image (header populated; 14 callback slots at +48..+152 filled by linker relocs).
+const ctxData = Buffer.alloc(160);
+ctxData.writeBigUInt64LE(0x5a41424931000001n, 0);  // ZED_RT_CTX_V1_MAGIC
+ctxData.writeBigUInt64LE(1n, 8);                    // version = 1
+ctxData.writeBigUInt64LE(160n, 16);                 // struct_size = 160
+ctxData.writeBigUInt64LE(1n, 24);                   // rc_layout_version = 1
+ctxData.writeBigUInt64LE(16n, 32);                  // rc_hdr_bytes = 16
+ctxData.writeBigUInt64LE(0n, 40);                   // flags = 0
+
+if (targetId.endsWith("-linux")) {
+  const arch = targetId.startsWith("aarch64") ? "arm64" : targetId.startsWith("riscv64") ? "riscv64" : "x86_64";
+  const eMachine = arch === "x86_64" ? 62 : arch === "arm64" ? 183 : 243;
+  const eFlags = arch === "riscv64" ? 4 : 0;
+  const text = arch === "x86_64"
+    ? Buffer.from([0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3])
+    : arch === "arm64"
+      ? wordsToBuf([0x90000000, 0x91000000, 0xd65f03c0])
+      : wordsToBuf([0x00000517, 0x00050513, 0x00008067]);
+
+  function packSym(noff, info, other, shndx, val, sz) {
+    const b = Buffer.alloc(24);
+    b.writeUInt32LE(noff, 0);
+    b.writeUInt8(info, 4);
+    b.writeUInt8(other, 5);
+    b.writeUInt16LE(shndx, 6);
+    b.writeBigUInt64LE(BigInt(val), 8);
+    b.writeBigUInt64LE(BigInt(sz), 16);
+    return b;
+  }
+  function packRela(offset, symIdx, rType, addend) {
+    const b = Buffer.alloc(24);
+    b.writeBigUInt64LE(BigInt(offset), 0);
+    b.writeBigUInt64LE((BigInt(symIdx) << 32n) | BigInt(rType >>> 0), 8);
+    b.writeBigInt64LE(BigInt(addend), 16);
+    return b;
+  }
+
+  const strParts = [Buffer.from([0])];
+  let strLen = 1;
+  function addStr(s) {
+    const off = strLen;
+    const nb = Buffer.concat([Buffer.from(s, "ascii"), Buffer.from([0])]);
+    strParts.push(nb);
+    strLen += nb.length;
+    return off;
+  }
+
+  // Local syms: [0]=NULL, [1]=SECTION .data.rel.ro (sec 2), optional [2]=.Lctx (riscv64)
+  const localSyms = [
+    packSym(0, 0, 0, 0, 0, 0),
+    packSym(0, 3, 0, 2, 0, 0),
+  ];
+  if (arch === "riscv64") {
+    localSyms.push(packSym(addStr(".Lctx"), 0, 0, 1, 0, 0));
+  }
+  const firstGlobal = localSyms.length;
+  const gSyms = [
+    packSym(addStr("__rt_zabi_ctx_v1_ptr"), 18, 0, 1, 0, text.length),
+  ];
+  const cbSymStart = firstGlobal + gSyms.length;
+  for (const cb of CB_NAMES) {
+    gSyms.push(packSym(addStr(cb), 16, 0, 0, 0, 0)); // STB_GLOBAL, STT_NOTYPE, SHN_UNDEF
+  }
+  const symtab = Buffer.concat([...localSyms, ...gSyms]);
+  const strtab = Buffer.concat(strParts);
+
+  const relaText = arch === "x86_64"
+    ? packRela(3, 1, 2, -4)
+    : arch === "arm64"
+      ? Buffer.concat([packRela(0, 1, 275, 0), packRela(4, 1, 277, 0)])
+      : Buffer.concat([packRela(0, 1, 23, 0), packRela(4, 2, 24, 0)]);
+  const abs64Type = arch === "x86_64" ? 1 : arch === "arm64" ? 257 : 2;
+  const relaData = Buffer.concat(
+    CB_NAMES.map((_, i) => packRela(48 + i * 8, cbSymStart + i, abs64Type, 0)),
+  );
+
+  const shnames = ["", ".text", ".data.rel.ro", ".rela.text", ".rela.data.rel.ro", ".symtab", ".strtab", ".shstrtab", ".note.GNU-stack"];
+  const shstrParts = [];
+  const shOffs = [];
+  let shstrLen = 0;
+  for (const nm of shnames) {
+    shOffs.push(shstrLen);
+    const nb = Buffer.concat([Buffer.from(nm, "ascii"), Buffer.from([0])]);
+    shstrParts.push(nb);
+    shstrLen += nb.length;
+  }
+  const shstrtab = Buffer.concat(shstrParts);
+
+  const parts = [Buffer.alloc(64)];
+  let cur = 64;
+  function app(b) { parts.push(b); cur += b.length; }
+  function pad(a) { const r = cur % a; if (r !== 0) app(Buffer.alloc(a - r)); }
+  pad(16); const textOff = cur; app(text);
+  pad(16); const dataOff = cur; app(ctxData);
+  pad(8);  const rtOff = cur; app(relaText);
+  pad(8);  const rdOff = cur; app(relaData);
+  pad(8);  const symOff = cur; app(symtab);
+  const strOff = cur; app(strtab);
+  const shstrOff = cur; app(shstrtab);
+  pad(8);  const shOff = cur;
+
+  const eh = parts[0];
+  Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]).copy(eh, 0);
+  eh.writeUInt16LE(1, 16);
+  eh.writeUInt16LE(eMachine, 18);
+  eh.writeUInt32LE(1, 20);
+  eh.writeBigUInt64LE(BigInt(shOff), 40);
+  eh.writeUInt32LE(eFlags, 48);
+  eh.writeUInt16LE(64, 52);
+  eh.writeUInt16LE(64, 58);
+  eh.writeUInt16LE(9, 60);
+  eh.writeUInt16LE(7, 62);
+
+  function shdr(noff, typ, flg, off, sz, lnk, inf, alg, esz) {
+    const b = Buffer.alloc(64);
+    b.writeUInt32LE(noff, 0);
+    b.writeUInt32LE(typ, 4);
+    b.writeBigUInt64LE(BigInt(flg), 8);
+    b.writeBigUInt64LE(BigInt(off), 24);
+    b.writeBigUInt64LE(BigInt(sz), 32);
+    b.writeUInt32LE(lnk, 40);
+    b.writeUInt32LE(inf, 44);
+    b.writeBigUInt64LE(BigInt(alg), 48);
+    b.writeBigUInt64LE(BigInt(esz), 56);
+    return b;
+  }
+  const shdrs = Buffer.concat([
+    shdr(shOffs[0], 0, 0, 0, 0, 0, 0, 0, 0),
+    shdr(shOffs[1], 1, 6, textOff, text.length, 0, 0, 16, 0),
+    shdr(shOffs[2], 1, 3, dataOff, ctxData.length, 0, 0, 16, 0),
+    shdr(shOffs[3], 4, 64, rtOff, relaText.length, 5, 1, 8, 24),
+    shdr(shOffs[4], 4, 64, rdOff, relaData.length, 5, 2, 8, 24),
+    shdr(shOffs[5], 2, 0, symOff, symtab.length, 6, firstGlobal, 8, 24),
+    shdr(shOffs[6], 3, 0, strOff, strtab.length, 0, 0, 1, 0),
+    shdr(shOffs[7], 3, 0, shstrOff, shstrtab.length, 0, 0, 1, 0),
+    shdr(shOffs[8], 1, 0, shOff, 0, 0, 0, 1, 0),
+  ]);
+  fs.writeFileSync(outPath, Buffer.concat([...parts, shdrs]));
+  process.exit(0);
+}
+
+if (targetId.endsWith("-macos")) {
+  const isArm = targetId.startsWith("aarch64");
+  const cputype = isArm ? 0x0100000c : 0x01000007;
+  const cpusubtype = isArm ? 0 : 3;
+  const text = isArm
+    ? wordsToBuf([0x90000000, 0x91000000, 0xd65f03c0])
+    : Buffer.from([0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3]);
+
+  const nsects = 2; // (__TEXT,__text), (__DATA_CONST,__const)
+  const segCmdSize = 72 + nsects * 80;
+  const sizeofcmds = segCmdSize + 24 + 24;
+  const textOff = alignUp(32 + sizeofcmds, 16);
+  const dataOff = alignUp(textOff + text.length, 16);
+  const fileEnd = dataOff + ctxData.length;
+  const filesize = fileEnd - textOff;
+  const dataVm = dataOff - textOff;
+
+  // Syms: [0]=___rt_zabi_ctx_v1_ptr (0x0f, sec=1, 0), [1]=_g_zed_rt_ctx_v1 (0x1f PEXT, sec=2, dataVm), [2..15]=_s1_* (0x01 UNDEF)
+  const syms = [
+    ["___rt_zabi_ctx_v1_ptr", 0x0f, 1, 0],
+    ["_g_zed_rt_ctx_v1",      0x1f, 2, dataVm],
+    ...CB_NAMES.map((cb) => ["_" + cb, 0x01, 0, 0]),
+  ];
+
+  function packRel(off, symIdx, pcrel, rlen, rtype) {
+    const b = Buffer.alloc(8);
+    b.writeInt32LE(off, 0);
+    const info = (symIdx & 0xffffff) | ((pcrel ? 1 : 0) << 24) | ((rlen & 3) << 25) | (1 << 27) | ((rtype & 0xf) << 28);
+    b.writeUInt32LE(info >>> 0, 4);
+    return b;
+  }
+  const textRel = isArm
+    ? Buffer.concat([packRel(0, 1, 1, 2, 3), packRel(4, 1, 0, 2, 4)])
+    : packRel(3, 1, 1, 2, 1);
+  const nTextRel = isArm ? 2 : 1;
+  const dataRel = Buffer.concat(
+    CB_NAMES.map((_, i) => packRel(48 + i * 8, 2 + i, 0, 3, 0)), // UNSIGNED 8-byte ptr reloc
+  );
+
+  const textRelOff = alignUp(fileEnd, 8);
+  const dataRelOff = alignUp(textRelOff + textRel.length, 8);
+  const symOff = alignUp(dataRelOff + dataRel.length, 8);
+
+  const strParts = [Buffer.from([0])];
+  let strLen = 1;
+  const nlParts = [];
+  for (const [nm, nt, ns, nv] of syms) {
+    const noff = strLen;
+    const nb = Buffer.concat([Buffer.from(nm, "ascii"), Buffer.from([0])]);
+    strParts.push(nb);
+    strLen += nb.length;
+    const nl = Buffer.alloc(16);
+    nl.writeUInt32LE(noff, 0);
+    nl.writeUInt8(nt, 4);
+    nl.writeUInt8(ns, 5);
+    nl.writeBigUInt64LE(BigInt(nv), 8);
+    nlParts.push(nl);
+  }
+  const nlBs = Buffer.concat(nlParts);
+  const strBs = Buffer.concat(strParts);
+  const strOff = symOff + nlBs.length;
+
+  function f16(s) { const b = Buffer.alloc(16); Buffer.from(s, "ascii").copy(b, 0, 0, Math.min(16, s.length)); return b; }
+  function sect64(sn, sg, addr, sz, off, al, roff, nrel, flg) {
+    const b = Buffer.alloc(80);
+    f16(sn).copy(b, 0); f16(sg).copy(b, 16);
+    b.writeBigUInt64LE(BigInt(addr), 32); b.writeBigUInt64LE(BigInt(sz), 40);
+    b.writeUInt32LE(off, 48); b.writeUInt32LE(al, 52);
+    b.writeUInt32LE(roff, 56); b.writeUInt32LE(nrel, 60); b.writeUInt32LE(flg >>> 0, 64);
+    return b;
+  }
+
+  const hdr = Buffer.alloc(32);
+  hdr.writeUInt32LE(0xfeedfacf, 0); hdr.writeUInt32LE(cputype >>> 0, 4);
+  hdr.writeUInt32LE(cpusubtype >>> 0, 8); hdr.writeUInt32LE(1, 12);
+  hdr.writeUInt32LE(3, 16); hdr.writeUInt32LE(sizeofcmds, 20);
+
+  const seg = Buffer.alloc(72);
+  seg.writeUInt32LE(0x19, 0); seg.writeUInt32LE(segCmdSize, 4);
+  seg.writeBigUInt64LE(BigInt(filesize), 32);
+  seg.writeBigUInt64LE(BigInt(textOff), 40); seg.writeBigUInt64LE(BigInt(filesize), 48);
+  seg.writeUInt32LE(7, 56); seg.writeUInt32LE(7, 60); seg.writeUInt32LE(nsects, 64);
+
+  const sText = sect64("__text", "__TEXT", 0, text.length, textOff, 4, textRelOff, nTextRel, 0x80000400);
+  const sData = sect64("__const", "__DATA_CONST", dataVm, ctxData.length, dataOff, 4, dataRelOff, CB_NAMES.length, 0);
+
+  const bv = Buffer.alloc(24);
+  bv.writeUInt32LE(0x32, 0); bv.writeUInt32LE(24, 4); bv.writeUInt32LE(1, 8);
+  bv.writeUInt32LE(0x000d0000, 12); bv.writeUInt32LE(0x000e0000, 16);
+
+  const st = Buffer.alloc(24);
+  st.writeUInt32LE(0x02, 0); st.writeUInt32LE(24, 4);
+  st.writeUInt32LE(symOff, 8); st.writeUInt32LE(syms.length, 12);
+  st.writeUInt32LE(strOff, 16); st.writeUInt32LE(strBs.length, 20);
+
+  const parts = [hdr, seg, sText, sData, bv, st];
+  let cur = 32 + sizeofcmds;
+  function padTo(t) { if (t > cur) { parts.push(Buffer.alloc(t - cur)); cur = t; } }
+  padTo(textOff); parts.push(text); cur += text.length;
+  padTo(dataOff); parts.push(ctxData); cur += ctxData.length;
+  padTo(textRelOff); parts.push(textRel); cur += textRel.length;
+  padTo(dataRelOff); parts.push(dataRel); cur += dataRel.length;
+  padTo(symOff); parts.push(nlBs); cur += nlBs.length;
+  parts.push(strBs);
+  fs.writeFileSync(outPath, Buffer.concat(parts));
+  process.exit(0);
+}
+
+if (targetId.endsWith("-windows")) {
+  const isArm = targetId.startsWith("aarch64");
+  const machine = isArm ? 0xaa64 : 0x8664;
+  const text = isArm
+    ? wordsToBuf([0x90000000, 0x91000000, 0xd65f03c0])
+    : Buffer.from([0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3]);
+
+  const syms = [
+    ["__rt_zabi_ctx_v1_ptr", 1, 0, true],
+    ["g_zed_rt_ctx_v1",      2, 0, false],
+    ...CB_NAMES.map((cb) => [cb, 0, 0, false]),
+  ];
+  function packRel(off, symIdx, rt) {
+    const b = Buffer.alloc(10);
+    b.writeUInt32LE(off, 0); b.writeUInt32LE(symIdx, 4); b.writeUInt16LE(rt, 8);
+    return b;
+  }
+  const textRel = isArm
+    ? Buffer.concat([packRel(0, 1, 4), packRel(4, 1, 6)])
+    : packRel(3, 1, 4);
+  const nTextRel = isArm ? 2 : 1;
+  const dataRel = Buffer.concat(
+    CB_NAMES.map((_, i) => packRel(48 + i * 8, 2 + i, 1)), // IMAGE_REL_{AMD64,ARM64}_ADDR64 = 1
+  );
+
+  const nsects = 2; // .text, .rdata
+  const textOff = alignUp(20 + nsects * 40, 16);
+  const textRelOff = alignUp(textOff + text.length, 4);
+  const dataOff = alignUp(textRelOff + textRel.length, 16);
+  const dataRelOff = alignUp(dataOff + ctxData.length, 4);
+  const symOff = alignUp(dataRelOff + dataRel.length, 4);
+
+  const strParts = [Buffer.alloc(4)];
+  let strLen = 4;
+  const symParts = [];
+  for (const [nm, sec, val, isFn] of syms) {
+    const s = Buffer.alloc(18);
+    const nb = Buffer.from(nm, "ascii");
+    if (nb.length <= 8) {
+      nb.copy(s, 0);
+    } else {
+      s.writeUInt32LE(0, 0); s.writeUInt32LE(strLen, 4);
+      const nul = Buffer.concat([nb, Buffer.from([0])]);
+      strParts.push(nul); strLen += nul.length;
+    }
+    s.writeUInt32LE(val, 8); s.writeUInt16LE(sec, 12);
+    s.writeUInt16LE(isFn ? 0x20 : 0, 14);
+    s.writeUInt8(2, 16);
+    symParts.push(s);
+  }
+  strParts[0].writeUInt32LE(strLen, 0);
+  const symBs = Buffer.concat(symParts);
+  const strBs = Buffer.concat(strParts);
+
+  const hdr = Buffer.alloc(20);
+  hdr.writeUInt16LE(machine, 0); hdr.writeUInt16LE(nsects, 2);
+  hdr.writeUInt32LE(symOff, 8); hdr.writeUInt32LE(syms.length, 12);
+
+  function coffSec(nm, sz, off, roff, nrel, chars) {
+    const b = Buffer.alloc(40);
+    Buffer.from(nm, "ascii").copy(b, 0, 0, Math.min(8, nm.length));
+    b.writeUInt32LE(sz, 16); b.writeUInt32LE(off, 20);
+    b.writeUInt32LE(roff, 24); b.writeUInt16LE(nrel, 32);
+    b.writeUInt32LE(chars >>> 0, 36);
+    return b;
+  }
+  const sText = coffSec(".text", text.length, textOff, textRelOff, nTextRel, 0x60500020);
+  const sRdata = coffSec(".rdata", ctxData.length, dataOff, dataRelOff, CB_NAMES.length, 0x40500040);
+
+  const parts = [hdr, sText, sRdata];
+  let cur = 20 + nsects * 40;
+  function padTo(t) { if (t > cur) { parts.push(Buffer.alloc(t - cur)); cur = t; } }
+  padTo(textOff); parts.push(text); cur += text.length;
+  padTo(textRelOff); parts.push(textRel); cur += textRel.length;
+  padTo(dataOff); parts.push(ctxData); cur += ctxData.length;
+  padTo(dataRelOff); parts.push(dataRel); cur += dataRel.length;
+  padTo(symOff); parts.push(symBs); cur += symBs.length;
+  parts.push(strBs);
+  fs.writeFileSync(outPath, Buffer.concat(parts));
+  process.exit(0);
+}
+
+throw new Error(`emit_zabi_rt_ctx_v1_obj: unsupported target ${targetId}`);
+NODE
 }
 
 stage_pure_rt_bundle_cross_target() {
@@ -2499,6 +2899,7 @@ async function mapPool(items, concurrency, fn) {
   await run(
     ["bash", path.join(repoRoot, "scripts/lib_zed_repo_gate.sh"), "run", "emit-cross-rt", "--", "--target", targetId, "--out-dir", tier0Dir],
     repoRoot,
+    { ...process.env, ZED_COMPILER: compiler },
   );
   fs.copyFileSync(path.join(tier0Dir, "zed_start.o"), startO);
   const primsO = path.join(objDir, "z20a_prims.o");
@@ -2557,13 +2958,17 @@ async function mapPool(items, concurrency, fn) {
     const outO = path.join(objDir, oname);
     const unitEnv = RAW_I64_RT_UNITS.has(oname) ? { ...compEnv, ZED_RT_RAW_I64: "1" } : compEnv;
     if (emitMode === "build-emit-obj") {
+      await run([compiler, "build", "--emit-obj", zpath, "-o", outO], repoRoot, unitEnv);
+    } else if (emitMode === "build-emit-obj-target") {
       await run([compiler, "build", "--emit-obj", "--target", targetId, zpath, "-o", outO], repoRoot, unitEnv);
     } else if (emitMode === "build-target-obj") {
       await run([compiler, "build", "--target", targetId, zpath, "-o", outO], repoRoot, unitEnv);
     } else if (emitMode === "emit-arm64" || emitMode === "emit-riscv64") {
       await run([compiler, emitMode, zpath, outO], repoRoot, unitEnv);
-    } else {
+    } else if (emitMode === "emit-obj-target") {
       await run([compiler, "emit-obj", "--target", targetId, zpath, outO], repoRoot, unitEnv);
+    } else {
+      await run([compiler, "emit-obj", zpath, outO], repoRoot, unitEnv);
     }
 
     const defs = await nmDefined(outO);
@@ -2677,7 +3082,12 @@ async function mapPool(items, concurrency, fn) {
 
   const maxWorkers = requestedJobs > 0 ? requestedJobs : Math.min(8, (os.cpus() || []).length || 4);
   const compiledMembers = await mapPool(jobs, maxWorkers, compileOne);
-  const allMembers = [...compiledMembers, path.basename(primsO), path.basename(trampO)];
+  const rtCtxO = path.join(objDir, "z20d_rt_ctx.o");
+  await run(
+    ["bash", "-c", 'ZED_BUILD_RELEASE_SOURCE_ONLY=1 source "$1" && emit_zabi_rt_ctx_v1_obj "$2" "$3"', "_", path.join(repoRoot, "scripts/build_pure_zed_release.sh"), targetId, rtCtxO],
+    repoRoot,
+  );
+  const allMembers = [...compiledMembers, path.basename(primsO), path.basename(trampO), path.basename(rtCtxO)];
   await run([arBin, "rcs", finalAr, ...allMembers], objDir);
   console.log(
     `==> Built cross-target unified pure-Zed archive (${targetId}): ` +
@@ -2920,8 +3330,18 @@ const compEnv = makeCompilerEnv();
 async function emitPackedElf64(zedRel, fnName, exactLen, runnerZed, outObj) {
   const src = fs.readFileSync(path.join(repoRoot, zedRel), "utf8");
   fs.writeFileSync(runnerZed, `${src}\nmain() -> int = ${fnName}();\n`, "utf8");
-  const out = (await run([compiler, "run", runnerZed], repoRoot, compEnv)).trim();
-  const mRes = out.match(/(?:ok:\s*(?:main\(\)\s*=>\s*|run\s+result=)|^)(-?\d+)$/m);
+  let out = "";
+  const voOut = await new Promise((resolve) => {
+    execFile(compiler, ["run", "--verified-only", runnerZed], { cwd: repoRoot, env: compEnv, maxBuffer: 64 * 1024 * 1024 }, (_err, stdout) => {
+      resolve((stdout || "").trim());
+    });
+  });
+  if (/(?:ok:\s*(?:main\(\)\s*=>\s*|run\s+result=)|^)(-?\d+)(?:\s+engine=\S+)?$/m.test(voOut)) {
+    out = voOut;
+  } else {
+    out = (await run([compiler, "run", runnerZed], repoRoot, compEnv)).trim();
+  }
+  const mRes = out.match(/(?:ok:\s*(?:main\(\)\s*=>\s*|run\s+result=)|^)(-?\d+)(?:\s+engine=\S+)?$/m);
   if (!mRes) throw new Error(`unexpected pure-Zed emitter output for ${zedRel}: ${JSON.stringify(out)}`);
   const packedVal = BigInt(mRes[1]);
   const raw = bigIntToLittleEndianBytes(packedVal);
@@ -3280,7 +3700,12 @@ async function runPool(tasks, concurrency) {
   const maxWorkers = requestedJobs > 0 ? requestedJobs : Math.min(8, (os.cpus() || []).length || 4);
   const res = await runPool(tasks, maxWorkers);
   const compiledMembers = res.slice(0, jobs.length);
-  const allMembers = [...compiledMembers, path.basename(ttyO), path.basename(primsO), path.basename(trampO)];
+  const rtCtxO = path.join(objDir, "z20d_rt_ctx.o");
+  await run(
+    ["bash", "-c", 'ZED_BUILD_RELEASE_SOURCE_ONLY=1 source "$1" && emit_zabi_rt_ctx_v1_obj "x86_64-linux" "$2"', "_", path.join(repoRoot, "scripts/build_pure_zed_release.sh"), rtCtxO],
+    repoRoot,
+  );
+  const allMembers = [...compiledMembers, path.basename(ttyO), path.basename(primsO), path.basename(trampO), path.basename(rtCtxO)];
   if (valgrindSlab) allMembers.push(path.basename(vgReqO));
 
   await run(["ar", "rcs", finalAr, ...allMembers], objDir);
@@ -3338,18 +3763,24 @@ emit_boot_obj() {
   local -a emit_args=()
   case "$emit_mode" in
     emit-obj)
-      if [ "$target_id" = "$host_tgt" ] && { [ "$target_id" = "x86_64-linux" ] || [ "$hermetic" = "1" ]; }; then
+      if [ "$target_id" = "$host_tgt" ] || [ "$hermetic" = "1" ]; then
         emit_args=(emit-obj "$boot_main_path" "$out_obj")
       else
         emit_args=(emit-obj --target "$target_id" "$boot_main_path" "$out_obj")
       fi
       ;;
+    emit-obj-target)
+      emit_args=(emit-obj --target "$target_id" "$boot_main_path" "$out_obj")
+      ;;
     build-emit-obj)
-      if [ "$target_id" = "$host_tgt" ] && { [ "$target_id" = "x86_64-linux" ] || [ "$hermetic" = "1" ]; }; then
+      if [ "$target_id" = "$host_tgt" ] || [ "$hermetic" = "1" ]; then
         emit_args=(build --emit-obj "$boot_main_path" -o "$out_obj")
       else
         emit_args=(build --emit-obj --target "$target_id" "$boot_main_path" -o "$out_obj")
       fi
+      ;;
+    build-emit-obj-target)
+      emit_args=(build --emit-obj --target "$target_id" "$boot_main_path" -o "$out_obj")
       ;;
     build-target-obj)
       emit_args=(build --target "$target_id" "$boot_main_path" -o "$out_obj")
@@ -3535,10 +3966,337 @@ detect_cpu_jobs() {
   fi
 }
 
+stamp_staged_host_profile_and_backend() {
+  local target_id="$1"
+  local stage_zedc_full="$2"
+  local stage_bins="$3"
+  local profile_var="" emit_import="" emit_call="" is_x64_opt="false" elf_mach=""
+
+  case "$target_id" in
+    x86_64-linux) return 0 ;;
+    aarch64-linux)
+      profile_var="#aarch64Linux"
+      emit_import="import stage1_driver.arm64_elf64_emit.{emit_units_arm64_elf64};"
+      emit_call="emit_units_arm64_elf64(all_fns, opt, exts, rd)"
+      elf_mach="183"
+      ;;
+    riscv64-linux)
+      profile_var=""
+      emit_import="import stage1_driver.riscv64_elf64_emit.{emit_units_riscv64_elf64};"
+      emit_call="emit_units_riscv64_elf64(all_fns, opt, exts, rd)"
+      elf_mach="243"
+      ;;
+    x86_64-macos)
+      profile_var="#x86_64Macos"
+      emit_import="import stage1_driver.target_obj_router.{route_ir_to_target_obj};"
+      emit_call="route_ir_to_target_obj(#x64MacosMacho, all_fns, opt, exts, rd)"
+      is_x64_opt="true"
+      ;;
+    aarch64-macos)
+      profile_var="#aarch64Macos"
+      emit_import="import stage1_driver.target_obj_router_emit.{emit_arm64_macho64_units};"
+      emit_call="emit_arm64_macho64_units(all_fns, opt, exts, rd)"
+      ;;
+    x86_64-windows)
+      profile_var="#x86_64Windows"
+      emit_import="import stage1_driver.target_obj_router.{route_ir_to_target_obj};"
+      emit_call="route_ir_to_target_obj(#x64WindowsCoff, all_fns, opt, exts, rd)"
+      is_x64_opt="false"
+      ;;
+    aarch64-windows)
+      profile_var="#aarch64Windows"
+      emit_import="import stage1_driver.target_obj_router_emit.{emit_arm64_coff64_units};"
+      emit_call="emit_arm64_coff64_units(all_fns, opt, exts, rd)"
+      ;;
+    wasm32-wasi|wasm32-wasip1|wasm32-standalone|wasm32)
+      profile_var="#wasm32"
+      ;;
+    *) return 0 ;;
+  esac
+
+  if [ -n "$profile_var" ] && [ -f "$REPO_ROOT/zed/selfhost/zedc_full/host_only_dispatch.zed" ]; then
+    rm -f "$stage_zedc_full/host_only_dispatch.zed"
+    cp "$REPO_ROOT/zed/selfhost/zedc_full/host_only_dispatch.zed" "$stage_zedc_full/host_only_dispatch.zed"
+    sed -i.bak "s|^compiled_host_profile() -> HostProfile = #x86_64Linux;|compiled_host_profile() -> HostProfile = ${profile_var};|" \
+      "$stage_zedc_full/host_only_dispatch.zed"
+    rm -f "$stage_zedc_full/host_only_dispatch.zed.bak"
+  fi
+
+  if [ -z "$emit_import" ]; then
+    return 0
+  fi
+
+  if [ -d "$stage_bins/zedc_host" ] && [ -f "$REPO_ROOT/zed/selfhost/bins/zedc_host/host_x64_emit.zed" ]; then
+    rm -f "$stage_bins/zedc_host/host_x64_emit.zed"
+    cat > "$stage_bins/zedc_host/host_x64_emit.zed" <<EOF
+//! Staged single-target host backend for ${target_id} (100% statically tree-shaken).
+
+PortCaps = [];
+
+import bytes_util.{si};
+import ir.{IrFunc};
+import opt.lowzir_peep.bool_dag_synth.{bool_dag_build_table};
+import opt.lowzir_peep.string_hash_inline.{RodataStrEntry};
+import stage1_driver.check_infer_v4_ext.{v4_optimize_workspace};
+import stage1_driver.closure_plan.{FnRefPlan, plan_workspace_closures};
+import stage1_driver.compiler_lower_par.{emit_all_fnref_thunks_par_flat};
+import stage1_driver.compiler_static_gate as csg;
+import stage1_driver.ir_opt_lowzir_canon.{optimize_lowzir_canon_fn_no_outline};
+import stage1_driver.ir_opt_pipeline.{optimize_workspace_full_for_target_jobs};
+import stage1_driver.ir_opt_pipeline_par.{plan_ir_funcs_for_jobs, run_par_ir_fn_transform_plan};
+import stage1_driver.ir_opt_v4_inline_batch.{fast_opt_workspace_tier};
+import stage1_driver.ir_opt_wave_l3_peep.{optimize_wave_l3_peep_with_table, wave_l3_peep_config_default};
+import stage1_driver.lower_cli_args.{maybe_wrap_cli_main_ir};
+import stage1_driver.lower_expr.{lower_closure_to_ir_full_ws};
+import stage1_driver.lower_frames.{ExtPool, PendingClosure, UnitView, ext_pool_intern, ext_pool_new};
+import stage1_driver.lower_main_exit.{check_entry_main_ret_type};
+import stage1_driver.mod_graph.{WorkspaceEnv, build_workspace_env};
+import stage1_driver.rodata.{RodataPool, rodata_pool_new};
+import stage1_driver.s1_incr_cache.{IncrCacheStats, cache_resolve_jobs};
+import stage1_driver.s1_incr_cache_io as cio;
+import stage1_driver.types.{CheckSummary, CompileErr, FnSig, compile_err_message};
+${emit_import}
+
+local struct DrainOut { irs: [IrFunc], pres: [int], exts: ExtPool, rd: RodataPool }
+
+local drain_wave_seq(
+    ws: WorkspaceEnv, uviews: [UnitView], wave: [PendingClosure],
+    irs0: [IrFunc], pres0: [int], exts0: ExtPool, rd0: RodataPool,
+) -> ([IrFunc], [int], [PendingClosure], ExtPool, RodataPool) | CompileErr {
+    st = loop k {
+        initial .irs = irs0; initial .pres = pres0; initial .nxt: [PendingClosure] = [];
+        initial .exts = exts0; initial .rd = rd0; initial .err: CompileErr | #none = #none;
+        while k < wave.len && .err is #none;
+        pc = wave[k];
+        match csg.validate_pending_closure(ws, pc) {
+            #err(e) -> { .err' = #err(e); },
+            (unit, cs) -> match lower_closure_to_ir_full_ws(
+                unit.arena, unit.it, unit.scope, pc, uviews, .exts, .rd,
+            ) {
+                #err(e) -> { .err' = #err(e); },
+                out -> {
+                    (.irs', .pres') = (
+                        .irs.set(pc.sym_idx, out.irf) else #outOfBounds -> @sentinel .irs,
+                        si(.pres, pc.sym_idx, 1),
+                    );
+                    (.exts', .rd', .nxt') = (out.exts, out.rd, csg.push_pending_closures(.nxt, out.closures));
+                },
+            },
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> (st.irs, st.pres, st.nxt, st.exts, st.rd) }
+}
+
+local drain_pending_closures(
+    ws: WorkspaceEnv, uviews: [UnitView], irs0: [IrFunc], pres0: [int],
+    q0: [PendingClosure], exts0: ExtPool, rd0: RodataPool,
+) -> DrainOut | CompileErr {
+    st = loop {
+        initial .irs = irs0; initial .pres = pres0; initial .wave = q0;
+        initial .exts = exts0; initial .rd = rd0; initial .err: CompileErr | #none = #none;
+        while .wave.len > 0 && .err is #none;
+        match csg.lower_closure_wave_par_flat(ws, uviews, .wave, .irs, .pres, .exts, .rd) {
+            #err(e) -> { .err' = #err(e); },
+            (irs1, pres1, nxt, ex1, rd1) -> { (.irs', .pres', .wave', .exts', .rd') = (irs1, pres1, nxt, ex1, rd1); },
+            #useSeq -> match drain_wave_seq(ws, uviews, .wave, .irs, .pres, .exts, .rd) {
+                #err(e) -> { .err' = #err(e); },
+                (irs1, pres1, nxt, ex1, rd1) -> { (.irs', .pres', .wave', .exts', .rd') = (irs1, pres1, nxt, ex1, rd1); },
+            },
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> DrainOut(irs: st.irs, pres: st.pres, exts: st.exts, rd: st.rd) }
+}
+
+local emit_all_fnref_thunks(
+    ws: WorkspaceEnv, fnrefs: [FnRefPlan], irs0: [IrFunc], pres0: [int], exts0: ExtPool, rd0: RodataPool,
+) -> DrainOut | CompileErr = match emit_all_fnref_thunks_par_flat(ws, fnrefs, irs0, pres0, exts0, rd0) {
+    #err(e) -> #err(e),
+    (irs, pres, exts, rd) -> DrainOut(irs:, pres:, exts:, rd:),
+};
+
+lower_host_workspace_fns(ws0: WorkspaceEnv) -> ([FnSig], [IrFunc], ExtPool, RodataPool) | CompileErr {
+    orig_fc = ws0.fns.len;
+    plan = plan_workspace_closures(ws0);
+    match csg.lower_workspace_user_fns_flat(plan.ws, orig_fc, ext_pool_new(), rodata_pool_new()) {
+        #err(e) -> #err(e),
+        uf -> match drain_pending_closures(uf.ws, uf.uviews, uf.irs, uf.pres, uf.queue, uf.exts, uf.rd) {
+            #err(e) -> #err(e),
+            dr -> match emit_all_fnref_thunks(uf.ws, plan.fnrefs, dr.irs, dr.pres, dr.exts, dr.rd) {
+                #err(e) -> #err(e),
+                tk -> match csg.verify_ordered_irs_flat(uf.ws.fns, orig_fc, tk.irs, tk.pres) {
+                    #err(e) -> #err(e),
+                    ordered -> match maybe_wrap_cli_main_ir(uf.ws, uf.ws.fns, ordered, tk.exts, tk.rd) {
+                        #err(e) -> #err(e),
+                        (fns2, irs2, exts2, rd2) -> {
+                            fc2 = fns2.len;
+                            e1 = if exts2.by_name.contains("s1_arr_get_unchecked") {
+                                ext_pool_intern(exts2, fc2, "s1_arr_get_unchecked_borrowed")[0]
+                            } else { exts2 };
+                            e2 = if e1.by_name.contains("s1_arr_get_checked") {
+                                ext_pool_intern(e1, fc2, "s1_arr_get_checked_borrowed")[0]
+                            } else { e1 };
+                            (fns2, irs2, e2, rd2)
+                        },
+                    },
+                },
+            },
+        },
+    }
+}
+
+local rodata_entries_from_pool(rd: RodataPool) -> [RodataStrEntry] {
+    ks = rd.str_offs.keys();
+    raw = loop i {
+        initial .out: [RodataStrEntry] = [];
+        while i < ks.len;
+        k = ks[i];
+        .out' = match rd.str_offs.get(k) {
+            #notFound -> .out,
+            off -> .out.push(RodataStrEntry(rodata_id: off, text: k, safe_8b_read: true)),
+        };
+    }.out;
+    raw.sortWith((a, b) -> if a.rodata_id < b.rodata_id then -1 else if a.rodata_id > b.rodata_id then 1 else 0)
+}
+
+local opt_host_l2_l3_par(s2: [IrFunc], en: [Utf8String], rd: RodataPool, jobs: int) -> [IrFunc] {
+    fc = s2.len;
+    plan = plan_ir_funcs_for_jobs(s2, jobs);
+    cfg = wave_l3_peep_config_default() with { rodata_strs = rodata_entries_from_pool(rd) };
+    bdt = bool_dag_build_table();
+    run_par_ir_fn_transform_plan(
+        s2, plan,
+        (fi: int, f0: IrFunc) -> {
+            f1 = optimize_lowzir_canon_fn_no_outline(f0, fc, en)[0];
+            (optimize_wave_l3_peep_with_table(f1, fc, en, cfg, bdt)[0], fi * 0, 0, 0, 0)
+        },
+    )[0]
+}
+
+local compile_native_target_core(
+    sources: Map(Utf8String, Utf8String), entry_name: Utf8String,
+    jobs_in: int, opt_tier: int, exe_mode: bool,
+) -> ([int[0..=255]], IncrCacheStats) | CompileErr {
+    jobs = if jobs_in > 0 then jobs_in else cache_resolve_jobs();
+    match build_workspace_env(sources, entry_name) {
+        #err(e) -> #err(e),
+        ws -> match (if exe_mode then check_entry_main_ret_type(ws) else #ok) {
+            #err(e) -> #err(e),
+            #ok -> match csg.run_workspace_static_checks(ws) {
+                #err(e) -> #err(e),
+                #ok -> match lower_host_workspace_fns(ws) {
+                    #err(e) -> #err(e),
+                    (all_fns, irs, exts, rd) -> {
+                        opt = if opt_tier <= 1 {
+                            fast_opt_workspace_tier(irs, exts, opt_tier)
+                        } else {
+                            s1 = optimize_workspace_full_for_target_jobs(all_fns, irs, exts, ${is_x64_opt}, jobs);
+                            s2 = v4_optimize_workspace(all_fns, s1, exts);
+                            opt_host_l2_l3_par(s2, exts.names, rd, jobs)
+                        };
+                        match ${emit_call} {
+                            #err(e) -> #err(e),
+                            bs -> (bs, cio.IncrCacheStats(hits: 0, misses: 0, corrupt_recompiled: 0, bypassed: true, ws_fast_hit: false)),
+                        }
+                    },
+                },
+            },
+        },
+    }
+}
+
+compile_host_x64_elf64_at_root(
+    sources: Map(Utf8String, Utf8String), entry_name: Utf8String, _zfc_root: Utf8String,
+    jobs_in: int, opt_tier: int,
+) -> ([int[0..=255]], IncrCacheStats) | CompileErr = compile_native_target_core(sources, entry_name, jobs_in, opt_tier, false);
+
+compile_host_x64_exe_elf64_at_root(
+    sources: Map(Utf8String, Utf8String), entry_name: Utf8String, _zfc_root: Utf8String,
+    jobs_in: int, opt_tier: int,
+) -> ([int[0..=255]], IncrCacheStats) | CompileErr = compile_native_target_core(sources, entry_name, jobs_in, opt_tier, true);
+
+compile_host_x64_elf64_obj(
+    sources: Map(Utf8String, Utf8String), entry_name: Utf8String, _no_cache: bool,
+    jobs_in: int, opt_tier: int,
+) -> #ok([int[0..=255]]) | #err(Utf8String) = match compile_native_target_core(sources, entry_name, jobs_in, opt_tier, false) {
+    #err(d) -> #err(compile_err_message(#err(d))),
+    (bs, _) -> #ok(bs),
+};
+
+compile_host_x64_exe_elf64_obj(
+    sources: Map(Utf8String, Utf8String), entry_name: Utf8String, _no_cache: bool,
+    jobs_in: int, opt_tier: int,
+) -> #ok([int[0..=255]]) | #err(Utf8String) = match compile_native_target_core(sources, entry_name, jobs_in, opt_tier, true) {
+    #err(d) -> #err(compile_err_message(#err(d))),
+    (bs, _) -> #ok(bs),
+};
+
+validate_host_checked_ir(ws: WorkspaceEnv, all_fns: [FnSig], irs: [IrFunc]) -> CheckSummary
+    | CompileErr = csg.validate_checked_ir_par(ws, all_fns, irs);
+
+check_host_stage1_ir_ws(ws: WorkspaceEnv) -> CheckSummary | CompileErr =
+    match csg.run_workspace_static_checks(ws) {
+        #err(e) -> #err(e),
+        #ok -> match lower_host_workspace_fns(ws) {
+            #err(e) -> #err(e),
+            (all_fns, irs, _, _) -> validate_host_checked_ir(ws, all_fns, irs),
+        },
+    };
+
+check_host_stage1_ir(sources: Map(Utf8String, Utf8String), entry_name: Utf8String) -> CheckSummary
+    | CompileErr = match build_workspace_env(sources, entry_name) {
+    #err(e) -> #err(e),
+    ws -> check_host_stage1_ir_ws(ws),
+};
+EOF
+  fi
+
+  if [ -n "$elf_mach" ] && [ -f "$REPO_ROOT/zed/selfhost/bins/zedc_host/host_link_aux.zed" ]; then
+    rm -f "$stage_bins/zedc_host/host_link_aux.zed"
+    cp "$REPO_ROOT/zed/selfhost/bins/zedc_host/host_link_aux.zed" "$stage_bins/zedc_host/host_link_aux.zed"
+    sed -i.bak "s|zsle.audit_zero_shim_linked_elf64(bytes)|zsle.audit_zero_shim_linked_elf64_for_machine(bytes, ${elf_mach})|" \
+      "$stage_bins/zedc_host/host_link_aux.zed"
+    rm -f "$stage_bins/zedc_host/host_link_aux.zed.bak"
+  elif [ -z "$elf_mach" ] && [ -f "$REPO_ROOT/zed/selfhost/bins/zedc_host/host_build_run.zed" ]; then
+    rm -f "$stage_bins/zedc_host/host_build_run.zed"
+    cp "$REPO_ROOT/zed/selfhost/bins/zedc_host/host_build_run.zed" "$stage_bins/zedc_host/host_build_run.zed"
+    node - "$stage_bins/zedc_host/host_build_run.zed" "$target_id" <<'NODE'
+const fs = require("node:fs");
+const [file, tgt] = process.argv.slice(2);
+let txt = fs.readFileSync(file, "utf8");
+txt = txt.replace(
+  'import bins.zedc_host.host_link_aux as aux;',
+  'import bins.zedc_cross.cross_link_rt_io.{link_cross_exe_with_staged_rt};\nimport bins.zedc_host.host_link_aux as aux;',
+);
+const re = /local link_host_x64_exe\(opts: HostBuildOpts, obj_bytes: \[int\[0\.\.=255\]\], raw_argv: \[Str\]\) -> HostCliOut \{[\s\S]*?\n\}/;
+if (!re.test(txt)) { console.error("failed to patch link_host_x64_exe"); process.exit(1); }
+const repl = `local link_host_x64_exe(opts: HostBuildOpts, obj_bytes: [int[0..=255]], _raw_argv: [Str]) -> HostCliOut {
+    _ = hio.host_os_mkdir_parents(opts.out_path);
+    match link_cross_exe_with_staged_rt("${tgt}", obj_bytes, "org.zedpl.app") {
+        #err(d) -> host_out_fail(HB_ERR, "error: " ++ compile_err_message(#err(d)) ++ "\\n"),
+        eb -> if opts.size_budget > 0 && eb.len > opts.size_budget {
+            host_out_fail(HB_ERR, "error: emitted binary exceeds --max-size-bytes\\n")
+        } else {
+            match hio.host_os_write_bin_atomic(opts.out_path, eb) {
+                #err(wm) -> host_out_fail(HB_ERR, "error: " ++ wm ++ "\\n"),
+                #ok -> {
+                    _ = hio.host_os_chmod_exec(opts.out_path);
+                    emit_ok_msg(opts, "ok: built " ++ span_int_to_dec(eb.len) ++ " bytes to " ++ opts.out_path ++ "\\n")
+                },
+            }
+        },
+    }
+}`;
+txt = txt.replace(re, repl);
+fs.writeFileSync(file, txt, "utf8");
+NODE
+  fi
+}
+
 stage_versioned_source_tree() {
   local tag_name="$1"
   local parent_dir="$2"
   local commit_stamp="${3:-$(resolve_build_commit)}"
+  local target_id="${4:-x86_64-linux}"
   local stage_root="$parent_dir/src_stage"
   local stage_zed="$stage_root/zed"
   local stage_selfhost="$stage_zed/selfhost"
@@ -3604,6 +4362,7 @@ stage_versioned_source_tree() {
     cp "$CLI_PARSE_FLAGS_ZED" "$stage_zedc_full/cli_parse_flags.zed"
     sync_zedc_full_build_commit "$commit_stamp" "$stage_zedc_full/cli_parse_flags.zed"
   fi
+  stamp_staged_host_profile_and_backend "$target_id" "$stage_zedc_full" "$stage_bins"
   printf '%s\n' "$stage_root"
 }
 
@@ -4609,7 +5368,7 @@ cmd_build_native() {
   local expected_commit
   expected_commit="$(resolve_build_commit)"
   _CLEANUP_SRC_STAGE="$build_dir/src_stage"
-  staged_src="$(stage_versioned_source_tree "$tag_name" "$build_dir" "$expected_commit")"
+  staged_src="$(stage_versioned_source_tree "$tag_name" "$build_dir" "$expected_commit" "$target_id")"
   staged_boot_main="$staged_src/zed/selfhost/zedc_full/boot_main.zed"
   if [ "$build_mode" = "bins" ]; then
     staged_host_main="$staged_src/zed/selfhost/bins/zedc_host/main.zed"
@@ -6066,7 +6825,7 @@ cmd_build_stage1() {
   local staged_pure_start="$pure_rt_stage/lib/zed/rt/zed_start.o"
 
   local staged_src staged_s1_main
-  staged_src="$(stage_versioned_source_tree "$tag_name" "$build_dir" "$expected_commit")"
+  staged_src="$(stage_versioned_source_tree "$tag_name" "$build_dir" "$expected_commit" "$target_id")"
   staged_s1_main="$staged_src/zed/selfhost/stage1_driver/main.zed"
   check_zero_c_shim_precompile_symbols "$staged_pure_ar" "$staged_pure_start" --target "$target_id" "$staged_s1_main"
 

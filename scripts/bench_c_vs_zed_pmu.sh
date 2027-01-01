@@ -987,6 +987,7 @@ link_zed_obj_with_shim() {
     if [[ "$USE_LEGACY_RT_SHIM" -eq 0 ]]; then
         ensure_pure_rt_for_bench "$log_file" || return 1
         "$LD_BIN" -static -nostdlib --build-id=none -e _start \
+            --wrap=__rt_sys_mmap --wrap=__rt_sys_munmap \
             "$PURE_START_OBJ" "$obj_path" \
             --start-group "$PURE_RT_ARCHIVE" --end-group \
             -o "$out_bin" >>"$log_file" 2>&1 || return 1

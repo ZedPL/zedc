@@ -508,6 +508,7 @@ CEOF
     local obj_in="$1" bin_out="$2"
     if [ "$use_pure_rt" -eq 1 ]; then
       "$ld_bin" -static -nostdlib --build-id=none -e _start \
+        --wrap=__rt_sys_mmap --wrap=__rt_sys_munmap \
         "$pure_start_o" "$obj_in" --start-group "$pure_rt_ar" --end-group -o "$bin_out" \
         && chmod 0755 "$bin_out"
     else

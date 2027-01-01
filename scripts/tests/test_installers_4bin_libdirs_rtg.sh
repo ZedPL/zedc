@@ -343,4 +343,80 @@ for bad_lib in \
 done
 pass "mise-asdf/bin/install fails closed on forbidden bin/lib and bin//lib"
 
+# ---------------------------------------------------------------------------
+# 6. Automatic PATH registration RTG tests (install.sh, install.ps1, scoop)
+# ---------------------------------------------------------------------------
+# 6a: When install dir IS already in PATH (e.g. ~/.local/bin on Linux), install.sh must NOT modify rc files.
+HOME_IN_PATH="${TMP_DIR}/home_in_path"
+mkdir -p "$HOME_IN_PATH"
+HOME="$HOME_IN_PATH" \
+SHELL="/bin/bash" \
+PATH="${HOME_IN_PATH}/.local/bin:${PATH}" \
+ZED_VERSION="v0.9.1" \
+ZED_DOWNLOAD_BASE_URL="file://${SRV_GOOD}" \
+  sh "${REPO_ROOT}/packaging/install.sh" >/dev/null 2>&1
+[ ! -e "${HOME_IN_PATH}/.bashrc" ] || fail "install.sh modified ~/.bashrc even though ~/.local/bin was already in PATH"
+[ ! -e "${HOME_IN_PATH}/.profile" ] || fail "install.sh modified ~/.profile even though ~/.local/bin was already in PATH"
+pass "install.sh leaves shell profiles untouched when install dir is already in PATH"
+
+# 6b: When install dir is NOT in PATH (bash, preserving missing trailing newline, idempotent on 2nd run).
+HOME_BASH="${TMP_DIR}/home_bash_path"
+mkdir -p "$HOME_BASH"
+printf 'export FOO=bar' > "${HOME_BASH}/.bashrc" # intentionally no trailing newline
+HOME="$HOME_BASH" \
+SHELL="/bin/bash" \
+ZED_VERSION="v0.9.1" \
+ZED_DOWNLOAD_BASE_URL="file://${SRV_GOOD}" \
+  sh "${REPO_ROOT}/packaging/install.sh" >/dev/null 2>&1
+grep -Fxq 'export FOO=bar' "${HOME_BASH}/.bashrc" || fail "install.sh corrupted line without trailing newline in ~/.bashrc"
+grep -Fq "${HOME_BASH}/.local/bin" "${HOME_BASH}/.bashrc" || fail "install.sh did not add ~/.local/bin to ~/.bashrc"
+RC_LINES_1="$(wc -l < "${HOME_BASH}/.bashrc" | tr -d '[:space:]')"
+# Re-run: must be 100% idempotent (zero duplicate entries).
+HOME="$HOME_BASH" \
+SHELL="/bin/bash" \
+ZED_VERSION="v0.9.1" \
+ZED_DOWNLOAD_BASE_URL="file://${SRV_GOOD}" \
+  sh "${REPO_ROOT}/packaging/install.sh" >/dev/null 2>&1
+RC_LINES_2="$(wc -l < "${HOME_BASH}/.bashrc" | tr -d '[:space:]')"
+[ "$RC_LINES_1" -eq "$RC_LINES_2" ] || fail "install.sh duplicated PATH line in ~/.bashrc on re-run (${RC_LINES_1} -> ${RC_LINES_2})"
+pass "install.sh adds missing bin dir to ~/.bashrc (preserves missing LF, idempotent on re-run)"
+
+# 6c: zsh (~/.zshrc) and fish (~/.config/fish/config.fish) + ZED_NO_MODIFY_PATH=1 opt-out.
+HOME_ZSH="${TMP_DIR}/home_zsh_path"
+mkdir -p "$HOME_ZSH"
+HOME="$HOME_ZSH" \
+ZDOTDIR="" \
+SHELL="/bin/zsh" \
+ZED_VERSION="v0.9.1" \
+ZED_DOWNLOAD_BASE_URL="file://${SRV_GOOD}" \
+  sh "${REPO_ROOT}/packaging/install.sh" >/dev/null 2>&1
+grep -Fq "${HOME_ZSH}/.local/bin" "${HOME_ZSH}/.zshrc" || fail "install.sh did not add bin dir to ~/.zshrc"
+
+HOME_FISH="${TMP_DIR}/home_fish_path"
+mkdir -p "$HOME_FISH"
+HOME="$HOME_FISH" \
+XDG_CONFIG_HOME="${HOME_FISH}/.config" \
+SHELL="/usr/bin/fish" \
+ZED_VERSION="v0.9.1" \
+ZED_DOWNLOAD_BASE_URL="file://${SRV_GOOD}" \
+  sh "${REPO_ROOT}/packaging/install.sh" >/dev/null 2>&1
+grep -Fq "${HOME_FISH}/.local/bin" "${HOME_FISH}/.config/fish/config.fish" || fail "install.sh did not add bin dir to fish config"
+
+HOME_NOMOD="${TMP_DIR}/home_nomod"
+mkdir -p "$HOME_NOMOD"
+HOME="$HOME_NOMOD" \
+SHELL="/bin/bash" \
+ZED_NO_MODIFY_PATH=1 \
+ZED_VERSION="v0.9.1" \
+ZED_DOWNLOAD_BASE_URL="file://${SRV_GOOD}" \
+  sh "${REPO_ROOT}/packaging/install.sh" >/dev/null 2>&1
+[ ! -e "${HOME_NOMOD}/.bashrc" ] || fail "install.sh modified ~/.bashrc despite ZED_NO_MODIFY_PATH=1"
+pass "install.sh updates zsh/fish profiles when missing from PATH and honors ZED_NO_MODIFY_PATH=1"
+
+# 6d: Static verification of install.ps1 (Machine + User + process PATH) and Scoop env_add_path.
+grep -Fq 'AlreadyInMachinePath' "${REPO_ROOT}/packaging/install.ps1" || fail "install.ps1 missing Machine PATH check"
+grep -Fq 'InProcPath' "${REPO_ROOT}/packaging/install.ps1" || fail "install.ps1 missing current-session PATH update"
+grep -Fq '"env_add_path": "bin"' "${REPO_ROOT}/packaging/scoop/zedpl.json.tmpl" || fail "scoop manifest missing env_add_path: bin"
+pass "install.ps1 (Machine+User+session PATH) and Scoop (env_add_path: bin) verified"
+
 printf 'ALL_INSTALLERS_4BIN_LIBDIRS_RTG_PASSED (%d checks)\n' "$PASS_COUNT"

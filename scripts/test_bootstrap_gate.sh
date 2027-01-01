@@ -323,7 +323,7 @@ compile_and_run_both() {
 
   local -a link_cmd=()
   if [ "$USE_PURE_RT" -eq 1 ]; then
-    link_cmd=("$LD_BIN" -static -nostdlib --build-id=none -e _start "$PURE_START_OBJ" "$obj_path" --start-group "$PURE_RT_ARCHIVE" --end-group -o "$bin_path")
+    link_cmd=("$LD_BIN" -static -nostdlib --build-id=none -e _start --wrap=__rt_sys_mmap --wrap=__rt_sys_munmap "$PURE_START_OBJ" "$obj_path" --start-group "$PURE_RT_ARCHIVE" --end-group -o "$bin_path")
   else
     link_cmd=("$CC_BIN" -O2 -fno-strict-aliasing)
     if [ "$(uname -s)" = "Linux" ]; then
