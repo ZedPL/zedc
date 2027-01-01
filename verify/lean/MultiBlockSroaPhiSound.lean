@@ -9,7 +9,8 @@
     - zed/selfhost/stage1_driver/ir_opt_escape_sroa.zed
         (`optimize_escape_sroa_fn`, `run_sroa_step`, `compact_sroa`)
     - zed/selfhost/stage1_driver/ir_opt_escape_sroa_helpers.zed
-        (`sroa_match_alloc`, `step_use`, `sroa_analyze_box`)
+        (`sroa_match_alloc`, `match_store_use`, `match_rd_or_rc_use`,
+         `scan_box_uses_flat`, `sroa_analyze_box`)
     - zed/selfhost/stage1_driver/ir_opt_sroa_phi_analyze.zed
         (`PhiEdge`, `PhiPlan`, `sroa_slot_is_im`, `sroa_scan_local_edge`,
          `collect_phi_edges`, `sroa_match_phi_load`, `find_phi_load_dup`,

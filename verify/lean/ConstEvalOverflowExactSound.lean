@@ -9,9 +9,10 @@
   Module: verify/lean/ConstEvalOverflowExactSound.lean
   Mirrors:
     - `zed/selfhost/stage1_driver/const_eval.zed`
-        (`I64_MAX`, `I64_SHIFT_BITS`, `ConstFrame`, `ConstMach`,
-         `check_const_i64`, `eval_const_binop`, `step_ce_eval`,
-         `step_const_frame`, `eval_const_expr`)
+        (`I64_MAX`, `I64_MIN`, `I64_SHIFT_BITS`, `ConstFrame`, `ConstMach`,
+         `comptime_i64_ok`, `eval_const_add`, `eval_const_sub`, `eval_const_mul`,
+         `eval_const_div`, `eval_const_shl`, `eval_const_pow`, `eval_const_binop`,
+         `step_ce_eval`, `step_const_frame`, `eval_const_expr`)
     - `zed/selfhost/stage1_driver/types.zed`
         (`parse_int_lit_signed`, `parse_int_lit`)
     - `zed/selfhost/stage1_driver/ir_opt_sccp_eval.zed`
@@ -109,7 +110,7 @@ def inI62b (v : Int) : Bool :=
   decide (-I62_SAFE ≤ v) && decide (v ≤ I62_SAFE)
 
 /-- Enforces signed 64-bit integer bounds `[-2^63, 2^63 - 1]` for top-level
-    constant results. Mirrors `check_const_i64` in `const_eval.zed`. -/
+    constant results. Mirrors `comptime_i64_ok` and checked `eval_const_*` in `const_eval.zed`. -/
 def checkConstI64 (v : Int) : EvalRes Int :=
   if v < I64_MIN || v > I64_MAX then .err .overflow else .ok v
 
@@ -1173,7 +1174,7 @@ def evalConstBinop (op : BinOp) (a b : Int) : EvalRes Int :=
   | .unsupported => .err .unsupportedOp
 
 /-- Proof that `a % b` is ALWAYS in `inI64` whenever `inI64 b` and `b > 0`,
-    justifying the omission of `check_const_i64` on `#mod` in `const_eval.zed`! -/
+    justifying the omission of an overflow guard on `#mod` in `const_eval.zed`! -/
 theorem inI64_emod_of_pos_inI64 (a : Int) {b : Int} (hb : inI64 b) (hpos : 0 < b) :
     inI64 (a % b) := by
   unfold inI64 I64_MIN I64_MAX at hb ⊢

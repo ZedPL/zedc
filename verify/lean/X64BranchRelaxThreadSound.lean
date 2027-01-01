@@ -9,7 +9,8 @@
       `layout_and_validate_init`, `update_label_offsets`, `emit_relaxed`,
       `x64_relax_and_emit`, `verify_x64_relaxed`, `x64_prune_branch_sites`)
     - `zed/backend/x64_full/mach_relax.zed` (`classify_fixup`, `extract_sites`,
-      `discover_inline`, `emit_plan_relax`, `mach_relax_fixups`, relocation remapping)
+      `discover_inline_ds`, `mach_relax_remap_off`, `emit_plan_relax_meta`,
+      `mach_relax_fixups`, relocation remapping)
     - `thread_jump_sites` (jump-to-jump trampoline threading with visited-set cycle guard)
 
   Complete zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),
@@ -2085,8 +2086,8 @@ def ShrinksWf : List SiteShrink → Prop
   | [x] => x.s ≤ x.e ∧ x.delta ≤ x.e - x.s
   | x :: y :: rest => x.s ≤ x.e ∧ x.delta ≤ x.e - x.s ∧ x.e ≤ y.s ∧ ShrinksWf (y :: rest)
 
-/-- Total bytes saved strictly before relocation offset `r` (mirroring the `ro` loop
-    in `emit_plan_relax` in `zed/backend/x64_full/mach_relax.zed`). -/
+/-- Total bytes saved strictly before relocation offset `r` (mirroring `mach_relax_remap_off`
+    in `emit_plan_relax_meta` in `zed/backend/x64_full/mach_relax.zed`). -/
 def prefixSavedBefore (shrinks : List SiteShrink) (r : Nat) : Nat :=
   shrinks.foldl (fun acc sh => if sh.s < r then acc + sh.delta else acc) 0
 

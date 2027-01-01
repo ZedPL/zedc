@@ -9,7 +9,9 @@
       `BI_RELOC[#shift_lim] = 63`, `lower_bitop_alu`, `lower_checked_shift_body`,
       `lower_checked_alu_no_bi`, `lower_checked_alu_fast`)
     - zed/selfhost/stage1_driver/ir_opt_bigint_elim_facts.zed (`BI_K[#safe]`, `BI_K[#i64m]`,
-      `FullRange`, `in_safe_i62`, `eval_bitwise`, `eval_arith`)
+      `FullRange`, `in_safe_i62`, `eval_fwd_op_r6`)
+    - zed/selfhost/stage1_driver/ir_opt_bigint_elim_eval_aux.zed (`bi_eval_bitwise_i`,
+      `bi_eval_bitwise_r6`, `bi_eval_arith_i`, `bi_eval_arith_r6`)
     - zed/selfhost/stage1_driver/ir_opt_bigint_elim_rewrite.zed (`shl_i64_safe`,
       `strip_and_mark_dead_ext`)
     - zed/selfhost/stage1_driver/ir_opt_bigint_elim_mod64.zed (`is_safe_mask_val`,
@@ -1498,8 +1500,9 @@ theorem gammaVal_ofConst (H : BiHeap) {c : Int} (hc : inI64 c) :
 theorem gammaVal_heap_mono {H H' : BiHeap} {a : AbsVal} {v : Val}
     (h : GammaVal H a v) : GammaVal H' a v := h
 
-/-- Abstract transfer function mirroring `eval_bitwise` and `eval_arith` in
-    `ir_opt_bigint_elim_facts.zed`. -/
+/-- Abstract transfer function mirroring `bi_eval_bitwise_i` and `bi_eval_arith_i` in
+    `ir_opt_bigint_elim_eval_aux.zed` (dispatched from `eval_fwd_op_r6` in
+    `ir_opt_bigint_elim_facts.zed`). -/
 def absEvalOp (op : IntOp) (a b : AbsVal) : AbsVal :=
   match op with
   | .bitAnd =>

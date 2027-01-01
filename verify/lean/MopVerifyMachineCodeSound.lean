@@ -36,9 +36,13 @@ enforces:
   `bit_set`, `is_fp_reg`, `allow_rsp_mop`, `ct_fp_mop_ok`, `ct_inst_ok`,
   `step_rsp_delta`, `meets_inst_ok`, `verify_branch_targets`, `is_bad_frame_load`,
   `is_bad_frame_store`)
-- `zed/backend/x64_full/mop_verify.zed` (`VerifyReport`, `VerifySt`, `step_ct_load`,
-  `step_ct_store`, `step_ct_non_mem`, `step_ct_mop`,
-  `step_verify_inst`, `verify_machine_code`; former helper step_ct_set_reg was removed/refactored)
+- `zed/backend/x64_full/mop_verify_types.zed` (`VerifySt`, `FrameSt`, `SecretSt`,
+  `VerifyCounters`, `step_reg_mop_taint`)
+- `zed/backend/x64_full/mop_verify.zed` (`VerifyReport`, `step_ct_load_w`,
+  `step_ct_non_mem_w`, `step_cs_non_store`, `store_meta_w`, `run_meets_fast_loop`,
+  `run_cs_single_loop`, `verify_machine_code_diag`, `verify_machine_code`)
+- `zed/backend/x64_full/mop_verify_ct.zed` (`step_blk_load`, `step_blk_store`,
+  `step_blk_non_mem`, `step_blk_inst`, `verify_ct_cfg_decoded_diag`)
 - `zed/backend/mop_verify/{x64,check,ct,pipeline}.zed`
 
 ## Check with
@@ -629,7 +633,7 @@ def isaAllowsEvexInst (hostMask : Nat) (i : X64Inst) : Bool :=
   | some req => isaHasFeatures hostMask req
 
 /-- Unified ISA feature gate for any decoded x86-64 instruction.
-    Mirrors `mop_verify.zed::step_verify_inst` (`isa_ok`). -/
+    Mirrors `mop_verify_types.zed::inst_isa_ok` / `mop_verify.zed::eval_cs_pre`. -/
 def isaAllowsInst (hostMask : Nat) (i : X64Inst) : Bool :=
   if isEvexOp i.op then isaAllowsEvexInst hostMask i
   else isaHasFeatures hostMask (isaInstReqFeatures i.op)
@@ -1282,7 +1286,7 @@ structure InstFlags where
   deriving DecidableEq, Repr
 
 /-- Unified verifier state threaded through `stepVerifyInst` and `verifyMachineCode`.
-    Mirrors `zed/backend/x64_full/mop_verify.zed::VerifySt` plus explicit
+    Mirrors `zed/backend/x64_full/mop_verify_types.zed::VerifySt` plus explicit
     SysV callee-saved GPR tracking (`calleePushedMask`, `calleePoppedMask`,
     `calleeWrittenMask`). -/
 structure VerifySt where
@@ -1687,7 +1691,7 @@ def ctInstOk (st : VerifySt) (inst : X64Inst) (fl : InstFlags) (cryptosafe : Boo
       inst.op == .nop))
 
 /-- Updates `#secret` taint and saved-`RBP`/return-address read guards for one `load` `MOp`.
-    Mirrors `mop_verify.zed::step_ct_load`. -/
+    Mirrors `mop_verify.zed::step_ct_load_w` / `mop_verify_ct.zed::step_blk_load`. -/
 def stepCtLoad (st : VerifySt) (m : MOp) (badFpLd : Bool) : VerifySt :=
   let badAddr := optBitIsSet st.gprSec m.src1 || optBitIsSet st.gprSec m.src2
   let isSlot := m.src1 == some regRbp && m.src2.isNone && isSlotAligned m.disp
@@ -1700,7 +1704,7 @@ def stepCtLoad (st : VerifySt) (m : MOp) (badFpLd : Bool) : VerifySt :=
   else { st1 with gprSec := optBitSet st1.gprSec m.dst t }
 
 /-- Updates spill dirtiness and memory/slot `#secret` taint for one `store` `MOp`.
-    Mirrors `mop_verify.zed::step_ct_store`. -/
+    Mirrors `mop_verify.zed::store_meta_w` / `mop_verify_ct.zed::step_blk_store`. -/
 def stepCtStore (st : VerifySt) (op : X64Op) (m : MOp) : VerifySt :=
   let badAddr := optBitIsSet st.gprSec m.src1
   let isWipe := m.flag == .zeroWipe
@@ -1733,7 +1737,7 @@ def stepCtStore (st : VerifySt) (op : X64Op) (m : MOp) : VerifySt :=
         dirtyCount := newDirty }
 
 /-- Updates register `#secret` taint and variable-shift public-count rules for `setReg`.
-    Mirrors `mop_verify.zed::step_ct_set_reg`. -/
+    Mirrors `mop_verify_types.zed::step_reg_mop_taint` / `mop_verify.zed::step_ct_non_mem_w`. -/
 def stepCtSetReg (st : VerifySt) (m : MOp) : VerifySt :=
   if m.flag == .const then
     if m.isXmm then { st with xmmSec := optBitSet st.xmmSec m.dst false }
@@ -1758,7 +1762,7 @@ def stepCtSetReg (st : VerifySt) (m : MOp) : VerifySt :=
     else { st with gprSec := optBitSet st.gprSec m.dst t }
 
 /-- Updates 1-bit `#secret` CT taint for non-memory `MOp`s.
-    Mirrors `mop_verify.zed::step_ct_non_mem`. -/
+    Mirrors `mop_verify.zed::step_ct_non_mem_w` / `mop_verify_ct.zed::step_blk_non_mem`. -/
 def stepCtNonMem (stR : VerifySt) (m : MOp) (fl : InstFlags) : VerifySt :=
   match m.kind with
   | .branch =>
@@ -1812,7 +1816,7 @@ def stepCtNonMem (stR : VerifySt) (m : MOp) (fl : InstFlags) : VerifySt :=
   | _ => stR
 
 /-- Updates `Meets` `RSP`/`RBP`/callee-save write checks and 1-bit `#secret` CT taint
-    for one lowered `MOp`. Mirrors `mop_verify.zed::step_ct_mop`. -/
+    for one lowered `MOp`. Mirrors `mop_verify.zed::step_cs_non_store` / `mop_verify_ct.zed::step_blk_inst`. -/
 def stepCtMop (st : VerifySt) (op : X64Op) (instDst : RegId) (m : MOp) (fl : InstFlags)
     (cryptosafe allowRbpPopCt prevRbpSet prevRbpPopped : Bool) : VerifySt :=
   let writesGpr := m.kind == .setReg || m.kind == .load || m.kind == .ite || m.kind == .unmodeled
@@ -1915,7 +1919,7 @@ def computeInstFlags (st : VerifySt) (inst : X64Inst) (nextPc : Pc)
                inst.src == regRbp && st.rspDelta == 0 }
 
 /-- Processes one decoded instruction and its lowered `MOp`s against ISA, `Meets`,
-    and `@cryptosafe` rules. Mirrors `mop_verify.zed::step_verify_inst`. -/
+    and `@cryptosafe` rules. Mirrors `mop_verify.zed::run_cs_single_loop` / `mop_verify_ct.zed::step_blk_inst`. -/
 def stepVerifyInst (st : VerifySt) (di : DecodedInst) (ds : DecodedStream)
     (relocs : List Pc) (hostFeatures : Nat) (cryptosafe : Bool) : VerifySt :=
   let inst := di.inst

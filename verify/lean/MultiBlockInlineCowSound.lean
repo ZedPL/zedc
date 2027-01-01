@@ -10,7 +10,7 @@
     - zed/selfhost/stage1_driver/ir_opt_inline_multi.zed
       (`inline_multi_block_call`, `inline_callee_targets_blk0`, `emit_mapped_inst`)
     - zed/selfhost/stage1_driver/ir_opt_pgo_inline.zed
-      (`InlineBudgetConfig`, `score_callsite_pgo`, `rc_c`,
+      (`InlineBudgetConfig`, `score_callsite_pgo`, `compute_callee_meta`, `rc_caller`,
        `plan_workspace_inlines_with_exts`)
 
   Complete zero-import (`Init` only), zero-trust (`--trust=0 -DwarningAsError=true`),

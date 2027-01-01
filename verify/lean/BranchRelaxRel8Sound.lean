@@ -11,7 +11,7 @@
     - zed/backend/x64_full/mach_relax.zed
         (`MachRelaxOut`, relocation-offset remapping across shrunken branches)
     - zed/backend/x64_full/decode.zed
-        (`dec_rel8_branch`, `sign_extend_8`, `read_i32_le`)
+        (`dec_gpr_ctrl_hdr`, `decode_fast_build`, `sign_extend_8`, `read_i32_le`)
     - zed/backend/link/mach_buffer.zed
         (`fits_rel8`, `MACH_BR_KIND`, `MACH_BR_GEOM`)
 

@@ -6,10 +6,10 @@
   Module: verify/lean/RegallocSpillCoalesceSound.lean
   Mirrors:
     - `zed/backend/x64_full/regalloc.zed`
-        (`GPR_POOL_REG`, `ra_gpr_pool_reg`, `gpr_slot_of`, `ra_alloc_spill_slot`,
-         `slot_ok`, `dying_slot`, `expire_before`, `pick_victim`, `pick_gpr_slot`,
+        (`ra_gpr_pool_reg`, `gpr_slot_of`, `ra_alloc_spill_slot`,
+         `slot_ok`, `dying_slot`, `expire_slots`, `pick_victim`, `pick_gpr_slot`,
          `run_scan`, `run_scan_best`, `regalloc_fn`;
-         former helpers compute_imm_only, analyze_fused_cmps, commit_slot were removed/refactored)
+         former helpers GPR_POOL_REG, compute_imm_only, analyze_fused_cmps, commit_slot were removed/refactored)
     - `zed/backend/x64_full/regalloc_call_edge.zed` (`ra_alloc_spill_slot`)
     - `zed/backend/x64_full/par_copy.zed`
         (`spill_disp`, `vreg_loc_id`, `loc_rbp_disp`, `is_alias_reg`,
@@ -82,7 +82,7 @@ inductive RegClass where
   | xmm : RegClass
   deriving DecidableEq, Repr
 
-/-- Exact x64 GPR pool mapping mirroring `GPR_POOL_REG` in `zed/backend/x64_full/regalloc.zed`.
+/-- Exact x64 GPR pool mapping mirroring `ra_gpr_pool_reg` in `zed/backend/x64_full/regalloc.zed`.
     Slots `0..4` are callee-saved (`rbx=3, r12=12, r13=13, r14=14, r15=15`).
     Slots `5..8` are caller-saved (`rdi=7, rsi=6, r8=8, r9=9`). -/
 def gprPoolReg : Nat → Option Nat
@@ -894,7 +894,7 @@ theorem allocSpillSlot_reuses_when_expired {st : SpillAllocState} {sPos ePos : N
   simp [allocSpillSlot, htake]
 
 -- ----------------------------------------------------------------------------
--- Active Register Pool Expiration (`expire_before`) & Dying-Operand Reuse
+-- Active Register Pool Expiration (`expire_slots`) & Dying-Operand Reuse
 -- ----------------------------------------------------------------------------
 
 /-- Active register entry `(vreg, endPos, physReg)`. -/
@@ -904,7 +904,7 @@ structure ActiveReg where
   physReg : Nat
   deriving DecidableEq, Repr
 
-/-- Mirrors `expire_before(st, pos)` in `zed/backend/x64_full/regalloc.zed`:
+/-- Mirrors `expire_slots` in `zed/backend/x64_full/regalloc.zed`:
     removes all active entries with `endPos < pos`. -/
 def expireBefore (pos : Nat) (active : List ActiveReg) : List ActiveReg :=
   active.filter (fun a => !(a.endPos < pos))

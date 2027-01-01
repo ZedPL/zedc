@@ -6,9 +6,10 @@
   Module: verify/lean/LoopF64MemLicmSound.lean
   Mirrors:
     - `zed/selfhost/stage1_driver/ir_opt_f64_mem.zed`
-        (`compute_raw`, `rw_calls`, `cancel_rt`, `fuse_mem`,
-         `init_ip`, `prop_ip_fn`, `prop_ip`, `opt_fn_ip`, `optimize_f64_mem_fn`,
+        (`rw_calls`, `cancel_rt`, `fuse_mem`, `opt_fn_ip`, `optimize_f64_mem_fn`,
          `optimize_f64_mem_workspace`)
+    - `zed/selfhost/stage1_driver/ir_opt_f64_mem_ext.zed`
+        (`f64_compute_raw`, `f64_init_ip`, `prop_ip_chunk`, `f64_prop_ip`)
     - `zed/selfhost/stage1_driver/ir_opt_mem_licm_helpers.zed`
         (`licm_is_readonly`, `licm_prederef_max_off`, `licm_apply_hoist`,
          `find_ro_loops`, `hoist_ro_flat_and_loads`)
@@ -24,7 +25,7 @@
         subnormals, `±∞`, signaling NaN (`sNaN`), quiet NaN (`qNaN`), and arbitrary NaN payloads
       - Exact bitcast bijections (`f64ToBits`, `f64FromBits`) and roundtrip theorems
       - Tagged vs. raw value model (`Val`, `isRawVal`, `s1IntToU64Bits`, `s1F64FromBits`,
-        `s1F64ToBits`) matching `compute_raw` (with `s1_f64_to_bits`/`s1_f64_from_bits` inlined to `movq`)
+        `s1F64ToBits`) matching `f64_compute_raw` (with `s1_f64_to_bits`/`s1_f64_from_bits` inlined to `movq`)
       - Zero-value-aliasing multi-region flat `f64` array heap (`MemRegion`, `MemState`,
         `MemWf`, `ZeroAliasDisjoint`) with non-overlapping region bounds and 8-byte element stride
 
@@ -223,7 +224,7 @@ theorem f64_roundtrip_preserves_negZero :
     f64FromBits (f64ToBits F64_NEG_ZERO) ≠ F64_POS_ZERO := by
   decide
 
-/-! ### Tagged vs. Raw Values (`compute_raw` / `compute_safe` Semantics) -/
+/-! ### Tagged vs. Raw Values (`f64_compute_raw` / `compute_safe` Semantics) -/
 
 /-- Low-ZIR value type tag mirroring `TY[#i64]` and `TY[#f64]` in `ir_opt_f64_mem.zed`. -/
 inductive IrType where
@@ -236,8 +237,8 @@ inductive IrType where
     boxed/tagged integer handles (`.vBoxedInt`), unboxed IEEE-754 floats (`.vF64`),
     and heap pointers (`.vPtr`).
 
-    In `ir_opt_f64_mem.zed`:
-    - `compute_raw` tracks SSA values guaranteed to hold `.vRaw64 w` (raw unboxed 64-bit
+    In `ir_opt_f64_mem_ext.zed` / `ir_opt_f64_mem.zed`:
+    - `f64_compute_raw` tracks SSA values guaranteed to hold `.vRaw64 w` (raw unboxed 64-bit
       words from `load_i64`, `const_i64`, `f64_to_bits`, `s1_f64_to_bits`, `s1_arr_get`, etc.).
     - `compute_safe` tracks SSA values whose uses only ever inspect raw 64-bit bits
       (`f64_from_bits`, `store_i64`, `select`, raw-safe calls/returns), allowing
@@ -1000,7 +1001,7 @@ theorem regsEqExcept_set_tmp_left (tmp : Reg) (rf1 rf2 : RegFile) (v : Val)
 /-! ### 3.1 `rw_calls` Soundness (`s1_f64_from_bits`, `s1_int_to_u64_bits`, `s1_f64_to_bits`) -/
 
 /-- Rewriting `callS1F64FromBits dst src` to `f64FromBits dst src` is bit-exact and
-    trace-identical whenever `src` holds a raw 64-bit word (justified by `compute_raw`). -/
+    trace-identical whenever `src` holds a raw 64-bit word (justified by `f64_compute_raw`). -/
 theorem rw_s1_f64_from_bits_sound (alu : F64Alu) (env : ExtEnv)
     (dst src : Reg) (sec : SecretTag) (st : ExecState) (w : Word64)
     (hraw : st.regs.get src = .vRaw64 w) :
@@ -3002,7 +3003,7 @@ theorem neg_ctrl_intervening_wipe_breaks_load_f64_fusion :
   exact hne heq
 
 /-- **Negative Control 7.6 (Non-Raw Boxed Int Breaks `s1_f64_from_bits` Rewrite)**:
-    Dropping `compute_raw` (`isRawVal`) and rewriting `callS1F64FromBits` to `f64FromBits`
+    Dropping `f64_compute_raw` (`isRawVal`) and rewriting `callS1F64FromBits` to `f64FromBits`
     on a `.vBoxedInt` causes `.trap` while `callS1F64FromBits` succeeds! -/
 theorem neg_ctrl_non_raw_arg_breaks_s1_f64_from_bits_rewrite :
     let st0 : ExecState := {
