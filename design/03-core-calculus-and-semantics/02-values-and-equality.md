@@ -284,6 +284,23 @@ both `bf16` (`24 >= 18`) and `f16` (`24 >= 24`) for `+`, `-`, `*`, `/`, and
 | Reassociation | Forbidden on standard floats; reductions use the deterministic canonical balanced binary-decomposition tree ([Section 3.4](./03-collections-and-remapping.md#34-reductions-canonical-trees-and-scans)). |
 | Opt-in tradeoffs | Approximate math (`@approx`), fixed-point (`Fixed(m, n)`), and quantized (`Quant`) types are explicit opt-in annotations verified against error bounds in [Part IV](../04-type-system-and-verification/05-numerics-and-approx.md). |
 
+### Canonical Floating-Point Text Display (`f64` / `f32`)
+
+**Normative.** Every default text rendering of an IEEE 754 `f64` (and `f32` widened to `f64` in default display) — including string interpolation (`"${x}"`), `Utf8String(x)`, `.serializeText`, native pure-Zed runtime (`s1_f64_bits_to_str` / `s1_f64_to_str`), `ws_eval` / `zedi` interpreters, and the embedded Wasm32 runtime — **MUST** produce the identical canonical string defined below:
+
+1. **Special values:**
+   - Any `NaN` (quiet or signaling, regardless of sign or payload) formats as `"NaN"`.
+   - Positive infinity (`+Inf`) formats as `"Inf"`; negative infinity (`-Inf`) formats as `"-Inf"`.
+   - Positive zero (`+0.0`) formats as `"0.0"`; negative zero (`-0.0`) formats as `"-0.0"`.
+2. **Shortest round-trip significand:** Every finite non-zero value is converted to its shortest decimal digit sequence $d_0 d_1 \ldots d_{n-1}$ ($n \ge 1$, trailing zeros stripped so $d_{n-1} \ne \text{'0'}$ when $n > 1$) and decimal scale $k$ ($|x| = 0.d_0 \ldots d_{n-1} \times 10^k$, scientific exponent $e = k - 1$) that rounds back to the exact original IEEE 754 bit pattern under `roundTiesToEven` (Steele–White / Dragon4), prefixed with `"-"` iff the sign bit is `1`.
+3. **Fixed-point range (`-6 <= e <= 20`, i.e., `1e-6 <= |x| < 1e21`):**
+   - If $e < 0$ ($k \le 0$): `sign ++ "0." ++ ("0" * (-k)) ++ d_0...d_{n-1}` (e.g., `0.1` → `"0.1"`, `1e-5` → `"0.00001"`, `1e-6` → `"0.000001"`).
+   - If $k \ge n$ (exact integer value): `sign ++ d_0...d_{n-1} ++ ("0" * (k - n)) ++ ".0"` (whole numbers **MUST** include trailing `.0`, e.g., `2.0` → `"2.0"`, `-2.0` → `"-2.0"`, `1e16` → `"10000000000000000.0"`, `1e20` → `"100000000000000000000.0"`).
+   - If $0 < k < n$: `sign ++ d_0...d_{k-1} ++ "." ++ d_k...d_{n-1}` (e.g., `1.5` → `"1.5"`, `909090909090912.8` → `"909090909090912.8"`).
+4. **Scientific range (`e < -6` or `e >= 21`, i.e., `|x| < 1e-6` or `|x| >= 1e21`):**
+   - Format as `sign ++ d_0 ++ (if n > 1 then "." ++ d_1...d_{n-1} else "") ++ "e" ++ (if e < 0 then "-" else "") ++ dec(|e|)` using lowercase `"e"`, no `"+"` prefix on positive exponents, and no zero-padding on exponents (e.g., `1e-7` → `"1e-7"`, `5e-324` → `"5e-324"`, `1e21` → `"1e21"`, `8.26446280991735e30` → `"8.26446280991735e30"`).
+5. **Syntactic float distinction & exact round-trip:** Every finite fixed-point `f64` string contains `"."` (distinguishing `2.0` from integer `2`), every scientific string contains `"e"`, and parsing any formatted `f64` string back via `f64(s)` recovers the exact original IEEE 754 bit pattern (including `-0.0`, subnormals, `±Inf`, and canonical `NaN`).
+
 ---
 
 ## 2.5 Static Float Hazard Facts and `@checked` Float Types

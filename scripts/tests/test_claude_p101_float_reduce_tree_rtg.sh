@@ -102,7 +102,7 @@ expect() {
 
 YES='[true,true,true,true,true,true,true,true,true]'
 for name in sum plus lambda scan_plus scan_lambda f32 complex scan_complex map; do expect "$name" "$YES"; done
-expect other '1208924666693124567859200 20 a-b-c-d-e- 0 [] -1'
+expect other '1208924666693124567859200 20 a-b-c-d-e- 0.0 [] -1.0'
 
 echo "----"
 if [ "$FAILS" -ne 0 ]; then
