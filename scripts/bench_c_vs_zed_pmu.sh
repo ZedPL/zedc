@@ -841,14 +841,16 @@ fmt_int() {
 }
 
 json_escape() {
-    awk 'BEGIN { ORS="" } {
-        gsub(/\\/, "\\\\")
-        gsub(/"/, "\\\"")
-        gsub(/\t/, "\\t")
-        gsub(/\r/, "\\r")
-        if (NR > 1) printf "\\n"
-        printf "%s", $0
-    }' <<< "$1"
+    ZED_JSON_VALUE="$1" LC_ALL=C awk 'BEGIN {
+        for (i = 1; i < 32; i++) escape[sprintf("%c", i)] = sprintf("\\u%04x", i)
+        escape["\\"] = "\\\\"
+        escape["\""] = "\\\""
+        value = ENVIRON["ZED_JSON_VALUE"]
+        for (i = 1; i <= length(value); i++) {
+            ch = substr(value, i, 1)
+            printf "%s", (ch in escape ? escape[ch] : ch)
+        }
+    }'
 }
 
 # ---------------------------------------------------------------------------
