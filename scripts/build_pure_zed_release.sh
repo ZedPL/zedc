@@ -833,7 +833,7 @@ verify_probe_object_abi() {
 detect_emit_obj_mode() {
   local compiler_bin="$1"
   local target_id="${2:-}"
-  local host_tgt eff_target probe_dir probe_src probe_obj mode="" abi_mismatch=0
+  local host_tgt eff_target probe_dir probe_src probe_obj probe_log mode="" abi_mismatch=0 probe_rc=0
 
   [ -f "$compiler_bin" ] || die "bootstrap compiler not found: $compiler_bin"
   host_tgt="$(detect_host_target_id)"
@@ -841,6 +841,8 @@ detect_emit_obj_mode() {
   probe_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_emit_probe.XXXXXX")"
   probe_src="$probe_dir/probe.zed"
   probe_obj="$probe_dir/probe.o"
+  probe_log="$probe_dir/probe.log"
+  : > "$probe_log"
   printf 'main() -> int = 0;\n' > "$probe_src"
 
   local -a host_emit_args=() host_build_args=() emit_args=() build_args=() build_tgt_args=() direct_isa_args=()
@@ -861,77 +863,112 @@ detect_emit_obj_mode() {
 
   if [ -z "$mode" ] && [ "${#host_emit_args[@]}" -gt 0 ]; then
     rm -f "$probe_obj"
-    if "$compiler_bin" "${host_emit_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
+    printf '=== probe emit-obj: %s %s ===\n' "$compiler_bin" "${host_emit_args[*]}" >> "$probe_log"
+    probe_rc=0
+    "$compiler_bin" "${host_emit_args[@]}" >> "$probe_log" 2>&1 || probe_rc=$?
+    printf '[exit=%d obj_exists=%d]\n' "$probe_rc" "$([ -s "$probe_obj" ] && echo 1 || echo 0)" >> "$probe_log"
+    if [ "$probe_rc" -eq 0 ] && [ -s "$probe_obj" ]; then
       if verify_probe_object_abi "$probe_obj" "$eff_target"; then
         mode="emit-obj"
       else
         abi_mismatch=1
+        printf '[abi_mismatch target=%s]\n' "$eff_target" >> "$probe_log"
       fi
     fi
   fi
 
   if [ -z "$mode" ] && [ "${#host_build_args[@]}" -gt 0 ]; then
     rm -f "$probe_obj"
-    if "$compiler_bin" "${host_build_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
+    printf '=== probe build-emit-obj: %s %s ===\n' "$compiler_bin" "${host_build_args[*]}" >> "$probe_log"
+    probe_rc=0
+    "$compiler_bin" "${host_build_args[@]}" >> "$probe_log" 2>&1 || probe_rc=$?
+    printf '[exit=%d obj_exists=%d]\n' "$probe_rc" "$([ -s "$probe_obj" ] && echo 1 || echo 0)" >> "$probe_log"
+    if [ "$probe_rc" -eq 0 ] && [ -s "$probe_obj" ]; then
       if verify_probe_object_abi "$probe_obj" "$eff_target"; then
         mode="build-emit-obj"
       else
         abi_mismatch=1
+        printf '[abi_mismatch target=%s]\n' "$eff_target" >> "$probe_log"
       fi
     fi
   fi
 
   if [ -z "$mode" ] && [ "${#emit_args[@]}" -gt 0 ]; then
     rm -f "$probe_obj"
-    if "$compiler_bin" "${emit_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
+    printf '=== probe emit-obj-target: %s %s ===\n' "$compiler_bin" "${emit_args[*]}" >> "$probe_log"
+    probe_rc=0
+    "$compiler_bin" "${emit_args[@]}" >> "$probe_log" 2>&1 || probe_rc=$?
+    printf '[exit=%d obj_exists=%d]\n' "$probe_rc" "$([ -s "$probe_obj" ] && echo 1 || echo 0)" >> "$probe_log"
+    if [ "$probe_rc" -eq 0 ] && [ -s "$probe_obj" ]; then
       if verify_probe_object_abi "$probe_obj" "$eff_target"; then
         mode="emit-obj-target"
       else
         abi_mismatch=1
+        printf '[abi_mismatch target=%s]\n' "$eff_target" >> "$probe_log"
       fi
     fi
   fi
 
   if [ -z "$mode" ] && [ "${#build_args[@]}" -gt 0 ]; then
     rm -f "$probe_obj"
-    if "$compiler_bin" "${build_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
+    printf '=== probe build-emit-obj-target: %s %s ===\n' "$compiler_bin" "${build_args[*]}" >> "$probe_log"
+    probe_rc=0
+    "$compiler_bin" "${build_args[@]}" >> "$probe_log" 2>&1 || probe_rc=$?
+    printf '[exit=%d obj_exists=%d]\n' "$probe_rc" "$([ -s "$probe_obj" ] && echo 1 || echo 0)" >> "$probe_log"
+    if [ "$probe_rc" -eq 0 ] && [ -s "$probe_obj" ]; then
       if verify_probe_object_abi "$probe_obj" "$eff_target"; then
         mode="build-emit-obj-target"
       else
         abi_mismatch=1
+        printf '[abi_mismatch target=%s]\n' "$eff_target" >> "$probe_log"
       fi
     fi
   fi
 
   if [ -z "$mode" ] && [ "${#build_tgt_args[@]}" -gt 0 ]; then
     rm -f "$probe_obj"
-    if "$compiler_bin" "${build_tgt_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
+    printf '=== probe build-target-obj: %s %s ===\n' "$compiler_bin" "${build_tgt_args[*]}" >> "$probe_log"
+    probe_rc=0
+    "$compiler_bin" "${build_tgt_args[@]}" >> "$probe_log" 2>&1 || probe_rc=$?
+    printf '[exit=%d obj_exists=%d]\n' "$probe_rc" "$([ -s "$probe_obj" ] && echo 1 || echo 0)" >> "$probe_log"
+    if [ "$probe_rc" -eq 0 ] && [ -s "$probe_obj" ]; then
       if verify_probe_object_abi "$probe_obj" "$eff_target"; then
         mode="build-target-obj"
       else
         abi_mismatch=1
+        printf '[abi_mismatch target=%s]\n' "$eff_target" >> "$probe_log"
       fi
     fi
   fi
 
   if [ -z "$mode" ] && [ -n "$direct_isa_mode" ]; then
     rm -f "$probe_obj"
-    if "$compiler_bin" "${direct_isa_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
+    printf '=== probe %s: %s %s ===\n' "$direct_isa_mode" "$compiler_bin" "${direct_isa_args[*]}" >> "$probe_log"
+    probe_rc=0
+    "$compiler_bin" "${direct_isa_args[@]}" >> "$probe_log" 2>&1 || probe_rc=$?
+    printf '[exit=%d obj_exists=%d]\n' "$probe_rc" "$([ -s "$probe_obj" ] && echo 1 || echo 0)" >> "$probe_log"
+    if [ "$probe_rc" -eq 0 ] && [ -s "$probe_obj" ]; then
       if verify_probe_object_abi "$probe_obj" "$eff_target"; then
         mode="$direct_isa_mode"
       else
         abi_mismatch=1
+        printf '[abi_mismatch target=%s]\n' "$eff_target" >> "$probe_log"
       fi
     fi
   fi
 
-  rm -rf -- "$probe_dir"
   if [ -z "$mode" ]; then
+    if [ -s "$probe_log" ]; then
+      echo "==> detect_emit_obj_mode(${eff_target}) probe failure log (last 20 lines):" >&2
+      tail -n 20 "$probe_log" >&2 || true
+    fi
+    rm -rf -- "$probe_dir"
     if [ "$abi_mismatch" -eq 1 ]; then
       die "bootstrap compiler ($compiler_bin) emitted an object for ${eff_target} that failed relocatable object / zed_main ABI verification; aborting before multi-stage build"
     fi
     die "bootstrap compiler ($compiler_bin) supports neither 'emit-obj' nor 'build --emit-obj' for ${eff_target}; aborting before multi-stage build"
   fi
+  rm -rf -- "$probe_dir"
   echo "==> Verified bootstrap compiler object emission mode (${eff_target}, zed_main ABI): ${mode}" >&2
   echo "$mode"
 }
@@ -1674,20 +1711,28 @@ const FORBIDDEN_EXACT_NON_ELF = new Set([
 ]);
 const PURE_PREDICATES = new Set(["rt_kernel_ext_rtke_os_portable_raw__is_libc_crt"]);
 const MACOS_ALLOWED_LIBSYSTEM = new Set([
-  "__exit", "_mmap", "_munmap", "_mprotect", "_write", "_read", "_open", "_close",
-  "_ioctl", "_clock_gettime", "_pthread_jit_write_protect_np", "___error", "_fstat",
-  "_stat", "_mkdir", "_unlink", "_rename", "_getcwd", "_fork", "_execve", "_waitpid",
+  "__exit", "_mmap", "_munmap", "_mprotect", "_write", "_read", "_pread", "_open", "_openat",
+  "_close", "_ioctl", "_clock_gettime", "_pthread_jit_write_protect_np", "___error",
+  "_fstat", "_stat", "_lstat", "_fstatat",
+  "_stat$INODE64", "_lstat$INODE64", "_fstat$INODE64", "_fstatat$INODE64",
+  "_mkdir", "_unlink", "_rmdir", "_rename", "_getcwd", "_fork", "_execve", "_waitpid",
+  "_pipe", "_dup2", "_fcntl", "_access", "_getenv", "_poll", "__NSGetExecutablePath",
   "_getpid", "_nanosleep", "_sched_yield", "_mach_absolute_time", "_fsync", "_readlink",
-  "_chmod", "_dlopen", "_dlsym", "_dlclose", "_dlerror",
+  "_chmod", "_opendir", "_readdir", "_closedir", "_dlopen", "_dlsym", "_dlclose", "_dlerror",
 ]);
 const WIN_ALLOWED_OS_IMPORTS = new Set([
   "ExitProcess", "VirtualAlloc", "VirtualFree", "VirtualProtect", "WriteFile", "ReadFile",
   "GetStdHandle", "CreateFileA", "CloseHandle", "GetCurrentProcessId", "GetLastError",
   "Sleep", "SwitchToThread", "QueryPerformanceCounter", "QueryPerformanceFrequency",
-  "GetCommandLineW", "LoadLibraryA", "GetProcAddress", "FreeLibrary", "GetConsoleMode",
-  "SetConsoleMode", "GetConsoleScreenBufferInfo", "FlushFileBuffers", "GetCurrentDirectoryA",
-  "CreateDirectoryA", "DeleteFileA", "MoveFileExA", "WSAStartup", "WSACleanup", "socket",
-  "closesocket", "connect", "bind", "listen", "accept", "send", "recv", "BCryptGenRandom",
+  "GetCommandLineA", "GetCommandLineW", "GetEnvironmentVariableA", "GetModuleFileNameA",
+  "GetFileAttributesA", "GetFileAttributesExA", "GetFileSizeEx", "SetFilePointerEx",
+  "LoadLibraryA", "GetProcAddress", "FreeLibrary", "GetConsoleMode", "SetConsoleMode",
+  "GetConsoleScreenBufferInfo", "FlushFileBuffers", "GetCurrentDirectoryA",
+  "CreateDirectoryA", "DeleteFileA", "RemoveDirectoryA", "MoveFileExA",
+  "CreateProcessA", "WaitForSingleObject", "GetExitCodeProcess",
+  "FindFirstFileA", "FindNextFileA", "FindClose",
+  "WSAStartup", "WSACleanup", "socket", "closesocket", "connect", "bind", "listen",
+  "accept", "send", "recv", "BCryptGenRandom",
 ]);
 
 function run(cmd) {
@@ -2081,20 +2126,28 @@ const nmBin = which("llvm-nm", "nm");
 const DEF_TYPES = new Set(["T", "D", "R", "B", "W", "S"]);
 
 const MACOS_ALLOWED = [
-  "__exit", "_mmap", "_munmap", "_mprotect", "_write", "_read", "_open", "_close",
-  "_ioctl", "_clock_gettime", "_pthread_jit_write_protect_np", "___error", "_fstat",
-  "_stat", "_mkdir", "_unlink", "_rename", "_getcwd", "_fork", "_execve", "_waitpid",
-  "_getpid", "_nanosleep", "_fsync", "_readlink", "_chmod", "_dlopen", "_dlsym",
-  "_dlclose", "_dlerror",
+  "__exit", "_mmap", "_munmap", "_mprotect", "_write", "_read", "_pread", "_open", "_openat",
+  "_close", "_ioctl", "_clock_gettime", "_pthread_jit_write_protect_np", "___error",
+  "_fstat", "_stat", "_lstat", "_fstatat",
+  "_stat$INODE64", "_lstat$INODE64", "_fstat$INODE64", "_fstatat$INODE64",
+  "_mkdir", "_unlink", "_rmdir", "_rename", "_getcwd", "_fork", "_execve", "_waitpid",
+  "_pipe", "_dup2", "_fcntl", "_access", "_getenv", "_poll", "__NSGetExecutablePath",
+  "_getpid", "_nanosleep", "_sched_yield", "_mach_absolute_time", "_fsync", "_readlink",
+  "_chmod", "_opendir", "_readdir", "_closedir", "_dlopen", "_dlsym", "_dlclose", "_dlerror",
 ];
 const WIN_ALLOWED = [
   "ExitProcess", "VirtualAlloc", "VirtualFree", "VirtualProtect", "WriteFile", "ReadFile",
   "GetStdHandle", "CreateFileA", "CloseHandle", "GetCurrentProcessId", "GetLastError",
-  "Sleep", "QueryPerformanceCounter", "QueryPerformanceFrequency", "GetCommandLineW",
+  "Sleep", "SwitchToThread", "QueryPerformanceCounter", "QueryPerformanceFrequency",
+  "GetCommandLineA", "GetCommandLineW", "GetEnvironmentVariableA", "GetModuleFileNameA",
+  "GetFileAttributesA", "GetFileAttributesExA", "GetFileSizeEx", "SetFilePointerEx",
   "LoadLibraryA", "GetProcAddress", "FreeLibrary", "GetConsoleMode", "SetConsoleMode",
   "GetConsoleScreenBufferInfo", "FlushFileBuffers", "GetCurrentDirectoryA",
-  "CreateDirectoryA", "DeleteFileA", "MoveFileExA", "WSAStartup", "WSACleanup", "socket",
-  "closesocket", "connect", "bind", "listen", "accept", "send", "recv", "BCryptGenRandom",
+  "CreateDirectoryA", "DeleteFileA", "RemoveDirectoryA", "MoveFileExA",
+  "CreateProcessA", "WaitForSingleObject", "GetExitCodeProcess",
+  "FindFirstFileA", "FindNextFileA", "FindClose",
+  "WSAStartup", "WSACleanup", "socket", "closesocket", "connect", "bind", "listen",
+  "accept", "send", "recv", "BCryptGenRandom",
 ];
 
 function nmDefined(p) {
@@ -2214,6 +2267,95 @@ format_zero_c_shim_link_cmd() {
   esac
 }
 
+# Ensures a host pure-Zed runtime archive + startup object exist before invoking
+# `scripts/lib_zed_repo_gate.sh run emit-cross-rt`, breaking the clean-runner
+# chicken-and-egg where bare `dist/bootstrap/zedc` has no sibling `../lib/zed/rt/`
+# nor `~/.local/lib/zed/rt/` yet. Sets `_ENSURED_HOST_RT_ARCHIVE`, `_ENSURED_HOST_RT_START`,
+# and `_ENSURED_HOST_RT_COMPILER`.
+ensure_host_pure_rt_for_emit_cross_rt() {
+  local compiler_bin="${1:-}"
+  local target_id="${2:-}"
+  local fallback_ar="${3:-}"
+  local fallback_start="${4:-}"
+  local cand_ar="" cand_st="" sib_rt="" host_tgt="" host_rt_cache="" eff_comp=""
+
+  _ENSURED_HOST_RT_ARCHIVE=""
+  _ENSURED_HOST_RT_START=""
+  _ENSURED_HOST_RT_COMPILER=""
+
+  eff_comp="$compiler_bin"
+  if [ -z "$eff_comp" ]; then
+    eff_comp="${ZED_COMPILER:-${ZEDC:-${ZEDC_BIN:-$(command -v zedc 2>/dev/null || command -v zedc-cross 2>/dev/null || true)}}}"
+  fi
+  _ENSURED_HOST_RT_COMPILER="$eff_comp"
+
+  cand_ar="${ZED_PURE_RT_ARCHIVE:-${ZED_RT_PURE_ARCHIVE:-}}"
+  cand_st="${ZED_START_OBJ:-${ZED_PURE_RT_START:-}}"
+  if [ -n "$cand_ar" ] && [ -s "$cand_ar" ]; then
+    if [ -z "$cand_st" ] || [ ! -s "$cand_st" ]; then
+      cand_st="$(dirname "$cand_ar")/zed_start.o"
+    fi
+    if [ -s "$cand_st" ]; then
+      _ENSURED_HOST_RT_ARCHIVE="$cand_ar"
+      _ENSURED_HOST_RT_START="$cand_st"
+      return 0
+    fi
+  fi
+
+  if [ -n "$eff_comp" ] && [ -e "$eff_comp" ]; then
+    sib_rt="$(cd "$(dirname "$eff_comp")/.." 2>/dev/null && pwd)/lib/zed/rt"
+    if [ -s "${sib_rt}/libzed_rt_pure.a" ] && [ -s "${sib_rt}/zed_start.o" ]; then
+      _ENSURED_HOST_RT_ARCHIVE="${sib_rt}/libzed_rt_pure.a"
+      _ENSURED_HOST_RT_START="${sib_rt}/zed_start.o"
+      return 0
+    fi
+    if [ -s "${sib_rt}/libzed_rt_pure_full.a" ] && [ -s "${sib_rt}/zed_start.o" ]; then
+      _ENSURED_HOST_RT_ARCHIVE="${sib_rt}/libzed_rt_pure_full.a"
+      _ENSURED_HOST_RT_START="${sib_rt}/zed_start.o"
+      return 0
+    fi
+  fi
+
+  if [ -n "${HOME:-}" ] && [ -s "${HOME}/.local/lib/zed/rt/libzed_rt_pure.a" ] && [ -s "${HOME}/.local/lib/zed/rt/zed_start.o" ]; then
+    _ENSURED_HOST_RT_ARCHIVE="${HOME}/.local/lib/zed/rt/libzed_rt_pure.a"
+    _ENSURED_HOST_RT_START="${HOME}/.local/lib/zed/rt/zed_start.o"
+    return 0
+  fi
+
+  host_tgt="$(detect_host_target_id)"
+  host_rt_cache="${ZED_HOST_RT_CACHE_DIR:-$REPO_ROOT/dist/pure_zed_build/host_rt_cache}"
+  if [ -s "${host_rt_cache}/lib/zed/rt/libzed_rt_pure.a" ] && [ -s "${host_rt_cache}/lib/zed/rt/zed_start.o" ]; then
+    _ENSURED_HOST_RT_ARCHIVE="${host_rt_cache}/lib/zed/rt/libzed_rt_pure.a"
+    _ENSURED_HOST_RT_START="${host_rt_cache}/lib/zed/rt/zed_start.o"
+    return 0
+  fi
+
+  if [ "$target_id" = "$host_tgt" ] && [ -n "$fallback_ar" ] && [ -s "$fallback_ar" ] && [ -n "$fallback_start" ] && [ -s "$fallback_start" ]; then
+    _ENSURED_HOST_RT_ARCHIVE="$fallback_ar"
+    _ENSURED_HOST_RT_START="$fallback_start"
+    return 0
+  fi
+
+  if [ "${_ZED_BUILDING_HOST_RT_CACHE:-0}" = "1" ] || [ "$target_id" = "$host_tgt" ]; then
+    return 0
+  fi
+  if [ -z "$eff_comp" ] || [ ! -x "$eff_comp" ]; then
+    eff_comp="$(pick_pure_rt_compiler "")"
+    _ENSURED_HOST_RT_COMPILER="$eff_comp"
+  fi
+  echo "==> Clean runner detected (no host pure-Zed RT found); bootstrapping host ${host_tgt} pure-Zed RT into ${host_rt_cache}..." >&2
+  mkdir -p "$host_rt_cache"
+  (
+    export _ZED_BUILDING_HOST_RT_CACHE=1
+    stage_pure_rt_bundle "$host_rt_cache" "$eff_comp" "" "" "" 0 "$host_tgt" 0 0 "" 0
+  ) >&2
+  if [ -s "${host_rt_cache}/lib/zed/rt/libzed_rt_pure.a" ] && [ -s "${host_rt_cache}/lib/zed/rt/zed_start.o" ]; then
+    _ENSURED_HOST_RT_ARCHIVE="${host_rt_cache}/lib/zed/rt/libzed_rt_pure.a"
+    _ENSURED_HOST_RT_START="${host_rt_cache}/lib/zed/rt/zed_start.o"
+  fi
+  return 0
+}
+
 link_stage_binary_zero_c_shim() {
   local ld_bin="$1"
   local target_id="$2"
@@ -2279,7 +2421,19 @@ link_stage_binary_zero_c_shim() {
         ld_args+=(/usr/lib/libSystem.B.dylib)
       else
         mac_stub_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_macos_tbd.XXXXXX")"
-        ZED_COMPILER="${ZED_COMPILER:-${bootstrap_bin:-}}" bash "$REPO_ROOT/scripts/lib_zed_repo_gate.sh" run emit-cross-rt -- --target "$target_id" --out-dir "$mac_stub_dir" --emit-sys-stubs >/dev/null
+        local mac_gate_comp="${ZED_COMPILER:-${bootstrap_bin:-}}"
+        ensure_host_pure_rt_for_emit_cross_rt "$mac_gate_comp" "$target_id" "$pure_archive" "$start_obj"
+        local -a mac_gate_env=()
+        [ -n "${_ENSURED_HOST_RT_COMPILER:-}" ] && mac_gate_env+=(ZED_COMPILER="$_ENSURED_HOST_RT_COMPILER")
+        if [ -n "${_ENSURED_HOST_RT_ARCHIVE:-}" ] && [ -n "${_ENSURED_HOST_RT_START:-}" ]; then
+          mac_gate_env+=(
+            ZED_PURE_RT_ARCHIVE="$_ENSURED_HOST_RT_ARCHIVE"
+            ZED_RT_PURE_ARCHIVE="$_ENSURED_HOST_RT_ARCHIVE"
+            ZED_START_OBJ="$_ENSURED_HOST_RT_START"
+            ZED_PURE_RT_START="$_ENSURED_HOST_RT_START"
+          )
+        fi
+        env ${mac_gate_env[@]+"${mac_gate_env[@]}"} bash "$REPO_ROOT/scripts/lib_zed_repo_gate.sh" run emit-cross-rt -- --target "$target_id" --out-dir "$mac_stub_dir" --emit-sys-stubs >/dev/null
         ld_args+=("${mac_stub_dir}/libSystem.B.tbd")
       fi
       ld_args+=(-o "$out_exe")
@@ -2308,7 +2462,19 @@ link_stage_binary_zero_c_shim() {
       fi
       if [ "$have_sdk_libs" -eq 0 ]; then
         win_stub_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_win_implibs.XXXXXX")"
-        ZED_COMPILER="${ZED_COMPILER:-${bootstrap_bin:-}}" bash "$REPO_ROOT/scripts/lib_zed_repo_gate.sh" run emit-cross-rt -- --target "$target_id" --out-dir "$win_stub_dir" --emit-sys-stubs >/dev/null
+        local win_gate_comp="${ZED_COMPILER:-${bootstrap_bin:-}}"
+        ensure_host_pure_rt_for_emit_cross_rt "$win_gate_comp" "$target_id" "$pure_archive" "$start_obj"
+        local -a win_gate_env=()
+        [ -n "${_ENSURED_HOST_RT_COMPILER:-}" ] && win_gate_env+=(ZED_COMPILER="$_ENSURED_HOST_RT_COMPILER")
+        if [ -n "${_ENSURED_HOST_RT_ARCHIVE:-}" ] && [ -n "${_ENSURED_HOST_RT_START:-}" ]; then
+          win_gate_env+=(
+            ZED_PURE_RT_ARCHIVE="$_ENSURED_HOST_RT_ARCHIVE"
+            ZED_RT_PURE_ARCHIVE="$_ENSURED_HOST_RT_ARCHIVE"
+            ZED_START_OBJ="$_ENSURED_HOST_RT_START"
+            ZED_PURE_RT_START="$_ENSURED_HOST_RT_START"
+          )
+        fi
+        env ${win_gate_env[@]+"${win_gate_env[@]}"} bash "$REPO_ROOT/scripts/lib_zed_repo_gate.sh" run emit-cross-rt -- --target "$target_id" --out-dir "$win_stub_dir" --emit-sys-stubs >/dev/null
         local _stem
         for _stem in kernel32 ws2_32 bcrypt; do
           "$ld_bin" "/def:${win_stub_dir}/${_stem}.def" "/machine:${win_mach}" "/out:${win_stub_dir}/${_stem}.lib" >/dev/null
@@ -2708,11 +2874,13 @@ emit_cross_z20a_tramp_and_prims_ext_objs() {
   local target_id="$1"
   local tramp_out="$2"
   local prims_ext_out="${3:-}"
+  local skip_syscall6="${4:-0}"
   command -v node >/dev/null 2>&1 || die "node required to emit cross-target Z20a trampolines"
-  node - "$target_id" "$tramp_out" "$prims_ext_out" <<'NODE'
+  node - "$target_id" "$tramp_out" "$prims_ext_out" "$skip_syscall6" <<'NODE'
 const fs = require("node:fs");
 
-const [targetId, trampOut, primsExtOut] = process.argv.slice(2);
+const [targetId, trampOut, primsExtOut, skipSyscall6Str] = process.argv.slice(2);
+const skipSyscall6 = skipSyscall6Str === "1";
 const alignUp = (v, a) => (v + a - 1) & ~(a - 1);
 const wordsToBuf = (ws) => {
   const b = Buffer.alloc(ws.length * 4);
@@ -3167,7 +3335,7 @@ function buildArm64BiTramps(pfx, brRelType) {
   return a.finish();
 }
 
-function buildArm64PrimsExt(isMacos, pfx, brRelType, pgRelType, loRelType) {
+function buildArm64PrimsExt(isMacos, pfx, brRelType, pgRelType, loRelType, skipSyscall6 = false) {
   const a = makeA64Asm(pfx, brRelType, pgRelType, loRelType);
   {
     const f = a.fnStart("__rt_empty_arr_ptr");
@@ -3180,7 +3348,7 @@ function buildArm64PrimsExt(isMacos, pfx, brRelType, pgRelType, loRelType) {
   { const f = a.fnStart("s1_f64_to_bits"); a.emit(0x9E660000, a.RET); a.fnEnd(f); }
   { const f = a.fnStart("s1_f64_from_bits"); a.emit(0x9E670000, a.RET); a.fnEnd(f); }
   { const f = a.fnStart("__rt_i64_to_f64"); a.emit(0x9E620000, a.RET); a.fnEnd(f); }
-  {
+  if (!skipSyscall6) {
     const f = a.fnStart("__rt_syscall6");
     a.emit(a.movr(9, 0), a.movr(0, 1), a.movr(1, 2), a.movr(2, 3), a.movr(3, 4), a.movr(4, 5), a.movr(5, 6));
     a.emit(a.cmpi(9, 9)); a.bcond(1, "s_munmap");
@@ -3589,7 +3757,7 @@ function buildX64BiTramps(isWin64, pfx, brRelType) {
   return x.finish();
 }
 
-function buildX64PrimsExt(isWin64, pfx, brRelType, signedRelType) {
+function buildX64PrimsExt(isWin64, pfx, brRelType, signedRelType, skipSyscall6 = false) {
   const x = makeX64Asm(pfx, brRelType, signedRelType);
   {
     const f = x.fnStart("__rt_empty_arr_ptr");
@@ -3610,7 +3778,7 @@ function buildX64PrimsExt(isWin64, pfx, brRelType, signedRelType) {
     x.emit(...(isWin64 ? [0xf2, 0x48, 0x0f, 0x2a, 0xc1, 0xc3] : [0xf2, 0x48, 0x0f, 0x2a, 0xc7, 0xc3]));
     x.fnEnd(f);
   }
-  {
+  if (!skipSyscall6) {
     const f = x.fnStart("__rt_syscall6");
     if (isWin64) {
       // Win64: rcx=nr, rdx=a0, r8=a1, r9=a2, [rsp+40]=a3 -> rax=nr, rcx=a0, rdx=a1, r8=a2, r9=a3
@@ -3667,7 +3835,7 @@ if (targetId === "x86_64-macos") {
   const tr = buildX64BiTramps(false, "_", 2);
   writeMacho64TextObj(trampOut, 0x01000007, 3, tr.text, tr.defs, tr.relocs);
   if (primsExtOut) {
-    const pe = buildX64PrimsExt(false, "_", 2, 1);
+    const pe = buildX64PrimsExt(false, "_", 2, 1, skipSyscall6);
     writeMacho64TextObj(primsExtOut, 0x01000007, 3, pe.text, pe.defs, pe.relocs);
   }
   process.exit(0);
@@ -3676,7 +3844,7 @@ if (targetId === "aarch64-macos") {
   const tr = buildArm64BiTramps("_", 2);
   writeMacho64TextObj(trampOut, 0x0100000c, 0, tr.text, tr.defs, tr.relocs);
   if (primsExtOut) {
-    const pe = buildArm64PrimsExt(true, "_", 2, 3, 4);
+    const pe = buildArm64PrimsExt(true, "_", 2, 3, 4, skipSyscall6);
     writeMacho64TextObj(primsExtOut, 0x0100000c, 0, pe.text, pe.defs, pe.relocs);
   }
   process.exit(0);
@@ -3685,7 +3853,7 @@ if (targetId === "x86_64-windows") {
   const tr = buildX64BiTramps(true, "", 4);
   writeCoff64TextObj(trampOut, 0x8664, tr.text, tr.defs, tr.relocs);
   if (primsExtOut) {
-    const pe = buildX64PrimsExt(true, "", 4, 4);
+    const pe = buildX64PrimsExt(true, "", 4, 4, skipSyscall6);
     writeCoff64TextObj(primsExtOut, 0x8664, pe.text, pe.defs, pe.relocs);
   }
   process.exit(0);
@@ -3694,7 +3862,7 @@ if (targetId === "aarch64-windows") {
   const tr = buildArm64BiTramps("", 3);
   writeCoff64TextObj(trampOut, 0xaa64, tr.text, tr.defs, tr.relocs);
   if (primsExtOut) {
-    const pe = buildArm64PrimsExt(false, "", 3, 4, 6);
+    const pe = buildArm64PrimsExt(false, "", 3, 4, 6, skipSyscall6);
     writeCoff64TextObj(primsExtOut, 0xaa64, pe.text, pe.defs, pe.relocs);
   }
   process.exit(0);
@@ -3719,8 +3887,13 @@ stage_pure_rt_bundle_cross_target() {
     rt_emit_mode="$(detect_emit_obj_mode "$compiler_bin" "$target_id")"
   fi
 
+  ensure_host_pure_rt_for_emit_cross_rt "$compiler_bin" "$target_id"
+  local host_rt_ar="${_ENSURED_HOST_RT_ARCHIVE:-}"
+  local host_rt_start="${_ENSURED_HOST_RT_START:-}"
+  local host_gate_comp="${_ENSURED_HOST_RT_COMPILER:-$compiler_bin}"
+
   echo "==> Building cross-target pure-Zed runtime archive (${target_id}, tier0_only=${tier0_only}, emit=${rt_emit_mode:-tier0})..." >&2
-  node - "$REPO_ROOT" "$compiler_bin" "$final_ar" "$start_o" "$PURE_RT_GAP_DIR" "$PURE_RT_ECS_DIR" "$PURE_RT_TAIL_DIR" "$PURE_RT_OS_DIR" "$tmp_work" "$target_id" "$rt_emit_mode" "$tier0_only" "$jobs_override" "$strict_compiler_env" >&2 <<'NODE'
+  node - "$REPO_ROOT" "$compiler_bin" "$final_ar" "$start_o" "$PURE_RT_GAP_DIR" "$PURE_RT_ECS_DIR" "$PURE_RT_TAIL_DIR" "$PURE_RT_OS_DIR" "$tmp_work" "$target_id" "$rt_emit_mode" "$tier0_only" "$jobs_override" "$strict_compiler_env" "$host_rt_ar" "$host_rt_start" "$host_gate_comp" >&2 <<'NODE'
 const { execFile } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -3729,6 +3902,7 @@ const path = require("node:path");
 const [
   repoRoot, compiler, finalAr, startO, gapDir, ecsDir, tailDir, osDir,
   workDir, targetId, emitMode, tier0Str, jobsStr, strictEnvStr,
+  hostRtArchive, hostRtStart, hostGateCompiler,
 ] = process.argv.slice(2);
 const tier0Only = tier0Str === "1";
 const strictCompilerEnv = strictEnvStr === "1";
@@ -4124,19 +4298,37 @@ async function mapPool(items, concurrency, fn) {
   const objDir = path.join(workDir, "merged_objs");
   fs.mkdirSync(objDir, { recursive: true });
   const tier0Dir = path.join(workDir, "tier0_objs");
+  const gateEnv = { ...process.env, ZED_COMPILER: hostGateCompiler || compiler };
+  if (hostRtArchive && hostRtStart) {
+    gateEnv.ZED_PURE_RT_ARCHIVE = hostRtArchive;
+    gateEnv.ZED_RT_PURE_ARCHIVE = hostRtArchive;
+    gateEnv.ZED_START_OBJ = hostRtStart;
+    gateEnv.ZED_PURE_RT_START = hostRtStart;
+  }
   await run(
     ["bash", path.join(repoRoot, "scripts/lib_zed_repo_gate.sh"), "run", "emit-cross-rt", "--", "--target", targetId, "--out-dir", tier0Dir],
     repoRoot,
-    { ...process.env, ZED_COMPILER: compiler },
+    gateEnv,
   );
   fs.copyFileSync(path.join(tier0Dir, "zed_start.o"), startO);
   const primsO = path.join(objDir, "z20a_prims.o");
   const trampO = path.join(objDir, "z20a_bi_trampolines.o");
-  const needPrimsExt = targetId.endsWith("-macos") || targetId.endsWith("-windows");
+  const isMacos = targetId.endsWith("-macos");
+  const isWin = targetId.endsWith("-windows");
+  const needPrimsExt = isMacos || isWin;
   const primsExtO = needPrimsExt ? path.join(objDir, "z20a_prims_ext.o") : "";
+  const isFile = (p) => fs.existsSync(p) && fs.statSync(p).isFile();
+  const isDir = (p) => fs.existsSync(p) && fs.statSync(p).isDirectory();
+  const macosSyscall6Src = path.join(osDir, "s1_os_macos_syscall6.zed");
+  const winArgvSrc = path.join(osDir, "s1_os_windows_argv.zed");
+  const winSyscall6Src = path.join(osDir, "s1_os_windows_syscall6.zed");
+  const useMacosSyscall6 = !tier0Only && isMacos && isFile(macosSyscall6Src);
+  const useWinArgv = !tier0Only && isWin && isFile(winArgvSrc);
+  const useWinSyscall6 = !tier0Only && isWin && isFile(winSyscall6Src);
+  const skipPrimsExtSyscall6 = (useMacosSyscall6 || useWinSyscall6) ? "1" : "0";
   fs.copyFileSync(path.join(tier0Dir, "z20a_prims.o"), primsO);
   await run(
-    ["bash", "-c", 'ZED_BUILD_RELEASE_SOURCE_ONLY=1 source "$1" && emit_cross_z20a_tramp_and_prims_ext_objs "$2" "$3" "$4"', "_", path.join(repoRoot, "scripts/build_pure_zed_release.sh"), targetId, trampO, primsExtO],
+    ["bash", "-c", 'ZED_BUILD_RELEASE_SOURCE_ONLY=1 source "$1" && emit_cross_z20a_tramp_and_prims_ext_objs "$2" "$3" "$4" "$5"', "_", path.join(repoRoot, "scripts/build_pure_zed_release.sh"), targetId, trampO, primsExtO, skipPrimsExtSyscall6],
     repoRoot,
   );
 
@@ -4147,21 +4339,32 @@ async function mapPool(items, concurrency, fn) {
     return;
   }
 
-  const isCoff = targetId.endsWith("-windows");
+  const isCoff = isWin;
   if (!isCoff && !objcopyBin) throw new Error("missing llvm-objcopy/objcopy for cross-target pure-Zed runtime compilation");
 
-  const pfx = targetId.endsWith("-macos") ? "_" : "";
+  const pfx = isMacos ? "_" : "";
   const primsHasBiZero = (await nmDefined(primsO)).has(`${pfx}g_s1_bigint_zero`);
-  const isFile = (p) => fs.existsSync(p) && fs.statSync(p).isFile();
-  const isDir = (p) => fs.existsSync(p) && fs.statSync(p).isDirectory();
   const gapDiscovered = discoverOptionalRuntimeUnits(gapDir);
   const ecsPresent = isDir(ecsDir) ? ECS_UNITS.filter((u) => isFile(path.join(ecsDir, `${u}.zed`))) : [];
   const tailDiscovered = discoverOptionalRuntimeUnits(tailDir);
   const hasTailBytes = tailDiscovered.some((u) => u.stem === "s1_tail_bytes_abi");
 
+  function fileExportCSyms(zedPath) {
+    const cleaned = stripZedComments(fs.readFileSync(zedPath, "utf8"), false);
+    const out = new Set();
+    for (const m of cleaned.matchAll(EXPORT_C_FN_RE)) out.add(m[1]);
+    return out;
+  }
+  const macosOsExports = useMacosSyscall6 ? fileExportCSyms(macosSyscall6Src) : new Set();
+  const winArgvExports = useWinArgv ? fileExportCSyms(winArgvSrc) : new Set();
+
   const jobs = [];
-  for (const [oname, zrel, locM, baseRedefs, locEx] of Z20A_UNITS) {
+  for (const [oname, zrel, locM, baseRedefs, baseLocEx] of Z20A_UNITS) {
     let redefs = [...baseRedefs];
+    const locEx = [...baseLocEx];
+    if (oname === "z13_slab_rc.o" && useWinArgv && winArgvExports.has("s1_init_argv")) {
+      locEx.push("s1_init_argv");
+    }
     if (oname === "z14_coll_clo_io.o" && gapDiscovered.length > 0) {
       const seen = new Set(redefs.map((p) => p[0]));
       redefs = [...redefs, ...Z14_GAP_REDEFS.filter((p) => !seen.has(p[0]))];
@@ -4173,7 +4376,12 @@ async function mapPool(items, concurrency, fn) {
   }
   for (const u of gapDiscovered) {
     const redefs = u.stem === "s1_gap_misc" ? [["s1_box_pair_taglist", "s1_z20b_box_pair_taglist"]] : [];
-    jobs.push([`z20d_gap_${u.stem}.o`, u.fullPath, true, redefs, []]);
+    const locEx = [];
+    if (u.stem === "s1_gap_os_cli") {
+      if (macosOsExports.has("s1_os_getenv") || winArgvExports.has("s1_os_getenv")) locEx.push("s1_os_getenv");
+      if (macosOsExports.has("s1_getenv") || winArgvExports.has("s1_getenv")) locEx.push("s1_getenv");
+    }
+    jobs.push([`z20d_gap_${u.stem}.o`, u.fullPath, true, redefs, locEx]);
   }
   for (const u of ecsPresent) {
     jobs.push([`z17_${u}.o`, path.join(ecsDir, `${u}.zed`), true, [], []]);
@@ -4183,10 +4391,14 @@ async function mapPool(items, concurrency, fn) {
   }
   const ttyBridge = path.join(osDir, "s1_os_tty_bridge.zed");
   if (isFile(ttyBridge)) jobs.push(["z16_tty_bridge.o", ttyBridge, true, [], []]);
+  if (useMacosSyscall6) jobs.push(["z16_macos_syscall6.o", macosSyscall6Src, true, [], []]);
+  if (useWinArgv) jobs.push(["z16_win_argv.o", winArgvSrc, true, [], []]);
+  if (useWinSyscall6) jobs.push(["z16_win_syscall6.o", winSyscall6Src, true, [], []]);
 
   const compEnv = makeCompilerEnv();
   const RAW_I64_RT_UNITS = new Set([
     "z13_slab_rc.o", "z20d_gap_s1_gap_map_borrow.o", "z20d_gap_s1_gap_par_pool.o",
+    "z16_macos_syscall6.o", "z16_win_argv.o", "z16_win_syscall6.o",
   ]);
 
   async function compileOne([oname, zpath, locMangled, redefs, locExact]) {
@@ -4283,11 +4495,9 @@ async function mapPool(items, concurrency, fn) {
     }
     const bareRedefs = [...redefMap.entries()].filter(([oldS]) => postEntryDefs.has(oldS) && !toLoc.has(oldS));
     const needBiZeroPatch =
-      (oname === "z13_slab_rc.o" ||
+      (RAW_I64_RT_UNITS.has(oname) ||
         oname === "z20a_bigint_abi.o" ||
-        oname === "z20a_bigint_bit_abi.o" ||
-        oname === "z20d_gap_s1_gap_map_borrow.o" ||
-        oname === "z20d_gap_s1_gap_par_pool.o") &&
+        oname === "z20a_bigint_bit_abi.o") &&
       primsHasBiZero;
     const biAct = `${pfx}g_s1_bigint_active`;
     const biZero = `${pfx}g_s1_bigint_zero`;

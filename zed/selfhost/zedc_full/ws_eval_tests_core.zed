@@ -1,0 +1,471 @@
+//! Lean strictly iterative multi-module `zedc test` execution engine (`PortCaps = []`, zero `workspace_types`
+//! / `workspace_loader` / `stage1_driver` / backend dependency).
+//!
+//! Executes AST inline `test { arg -> expected }` blocks, zero-arg `test_*()` functions (`bool`, `()`, or
+//! exit-code `int` == 0), `prop_*` property tests (0-arg and scalar-parameterized), and standalone top-level
+//! `test "name" { body }` blocks via `zedc_full.ws_eval_run`, collecting all failures without stopping on the
+//! first error and enforcing fail-closed Q2 target-module non-zero test accounting.
+
+PortCaps = [];
+
+import codegen.s1_core.str_util.{fmt_int};
+import intern.interner.{interner_resolve_or_empty};
+import syntax.ast.{arena_expr};
+import syntax.ast.decl_item.{DeclFunction};
+import syntax.ast.ids.{ExprId};
+import zedc_full.ws_eval_mod_core.{
+    EvalModule,
+    EvalProgram,
+    build_eval_program_from_sources,
+    collect_module_inline_tests,
+};
+import zedc_full.ws_eval_ops.{WsVal, is_int_type_ref, render_ws_val, ws_val_eq};
+import zedc_full.ws_eval_run as run;
+import zedc_full.ws_eval_step.{EvState, EvalArgVal, invoke_func_decl};
+import zedc_full.ws_eval_test_disc.{
+    build_prop_case_args,
+    classify_prop_params,
+    collect_uncalled_test_fn_warnings,
+    is_prop_fn_name,
+    is_test_fn_name,
+    is_test_ret_ty,
+    prop_params_supported,
+    prop_test_case_count,
+};
+import zedc_full.ws_eval_top_tests as top;
+import zedc_full.ws_test_origin as wto;
+
+/// Re-exported standalone top-level test types and extractor from `ws_eval_top_tests`.
+type TopTestBlock = top.TopTestBlock;
+
+type StandaloneTopSuite = top.StandaloneTopSuite;
+
+extract_standalone_top_tests(src: Utf8String) -> StandaloneTopSuite
+    | #err(Utf8String) = top.extract_standalone_top_tests(src);
+
+/// Re-exported multi-failure record and detailed report types from `ws_test_origin`.
+type WsTestFailure = wto.WsTestFailure;
+
+type WsTestDetailedReport = wto.WsTestDetailedReport;
+
+/// Constructs a fail-closed error [WsTestDetailedReport].
+detailed_test_err_report(
+    entry_mod: Utf8String,
+    msg: Utf8String,
+) -> WsTestDetailedReport = wto.detailed_test_err_report(entry_mod, msg);
+
+/// Renders a [WsTestDetailedReport] as RFC-8259 JSON (`zedc_full.test.v1`) or plain text.
+render_detailed_test_report(
+    file_path: Utf8String,
+    rep: WsTestDetailedReport,
+    compile_only: bool,
+    json_mode: bool,
+    no_cache: bool,
+    denied: bool,
+) -> Utf8String = wto.render_detailed_test_report(file_path, rep, compile_only, json_mode, no_cache, denied);
+
+/// Checks if 0-arg inline test input [in_eid] is literally `()` (no-op) or `fn_nm()` (direct self-call).
+local classify_zero_arg_inline_input(
+    em: EvalModule,
+    fn_nm: Utf8String,
+    in_eid: ExprId,
+) -> int = match arena_expr(em.arena, in_eid) {
+    #tuple(xs) -> if xs.len == 0 then 1 else 0,
+    #call(c) -> if c.args.len == 0 {
+        match arena_expr(em.arena, c.callee) {
+            #name(sym) -> if interner_resolve_or_empty(em.interner, sym) == fn_nm then 2 else 0,
+            _ -> 0,
+        }
+    } else { 0 },
+    _ -> 0,
+};
+
+local compare_inline_actual(
+    prog: EvalProgram,
+    em: EvalModule,
+    fn_nm: Utf8String,
+    actual: WsVal,
+    exp_eid: ExprId,
+) -> #ok | #err(Utf8String) = match run.run_eval_machine(prog, em.mod_name, Map(), [#evalExpr(exp_eid)]) {
+    #err(e) -> #err("test `" ++ em.mod_name ++ "." ++ fn_nm ++ "` expected error: " ++ e),
+    #ok(exp_v) -> if ws_val_eq(actual, exp_v) { #ok } else {
+        #err(
+            "test `"
+                ++ em.mod_name
+                ++ "."
+                ++ fn_nm
+                ++ "` failed: got "
+                ++ render_ws_val(actual)
+                ++ ", expected "
+                ++ render_ws_val(exp_v),
+        )
+    },
+};
+
+local invoke_inline_fn(
+    prog: EvalProgram,
+    em: EvalModule,
+    fn_nm: Utf8String,
+    df: DeclFunction,
+    call_args: [EvalArgVal],
+    exp_eid: ExprId,
+) -> #ok | #err(Utf8String) {
+    s0 = invoke_func_decl(
+        em,
+        df,
+        call_args,
+        EvState(stack: [], val: #vUnit, cur_mod: em.mod_name, env: Map(), depth: 0, err: ""),
+        [],
+    );
+    if s0.err != "" { #err("test `" ++ em.mod_name ++ "." ++ fn_nm ++ "`: " ++ s0.err) } else {
+        match run.run_eval_machine(prog, s0.cur_mod, s0.env, s0.stack) {
+            #err(e) -> #err("test `" ++ em.mod_name ++ "." ++ fn_nm ++ "` runtime error: " ++ e),
+            #ok(actual) -> compare_inline_actual(prog, em, fn_nm, actual, exp_eid),
+        }
+    }
+}
+
+/// Evaluates one inline `test { input -> expected }` case for `(em, fn_nm, df)`.
+local run_one_inline_test(
+    prog: EvalProgram,
+    em: EvalModule,
+    fn_nm: Utf8String,
+    df: DeclFunction,
+    in_eid: ExprId,
+    exp_eid: ExprId,
+) -> #ok | #err(Utf8String) {
+    arity = df.params.len;
+    if arity == 0 {
+        kind = classify_zero_arg_inline_input(em, fn_nm, in_eid);
+        if kind == 1 { invoke_inline_fn(prog, em, fn_nm, df, [], exp_eid) } else if kind == 2 {
+            match run.run_eval_machine(prog, em.mod_name, Map(), [#evalExpr(in_eid)]) {
+                #err(e) -> #err("test `" ++ em.mod_name ++ "." ++ fn_nm ++ "` runtime error: " ++ e),
+                #ok(actual) -> compare_inline_actual(prog, em, fn_nm, actual, exp_eid),
+            }
+        } else {
+            match run.run_eval_machine(prog, em.mod_name, Map(), [#evalExpr(in_eid)]) {
+                #err(e) -> #err("test `" ++ em.mod_name ++ "." ++ fn_nm ++ "` input error: " ++ e),
+                #ok(_) -> invoke_inline_fn(prog, em, fn_nm, df, [], exp_eid),
+            }
+        }
+    } else {
+        match run.run_eval_machine(prog, em.mod_name, Map(), [#evalExpr(in_eid)]) {
+            #err(e) -> #err("test `" ++ em.mod_name ++ "." ++ fn_nm ++ "` input error: " ++ e),
+            #ok(in_v) -> {
+                arg_vals: [WsVal] = if arity == 1 { [in_v] } else {
+                    match in_v { #vTuple(vs) -> vs, single -> [single] }
+                };
+                call_args = loop k {
+                    initial .out: [EvalArgVal] = [];
+                    while k < arg_vals.len;
+                    .out*.push(EvalArgVal(label: "", val: arg_vals[k]));
+                }.out;
+                invoke_inline_fn(prog, em, fn_nm, df, call_args, exp_eid)
+            },
+        }
+    }
+}
+
+local test_prop_passed(v: WsVal) -> bool = match v { #vBool(true) -> true, #vUnit -> true, _ -> false };
+
+/// Returns `true` iff 0-arg `test_*` function return [v] passes (`true`, `()`, or `0` for `-> int` RTG fns).
+local test_fn_passed(em: EvalModule, df: DeclFunction, v: WsVal) -> bool = match v {
+    #vBool(true) -> true,
+    #vUnit -> true,
+    #vInt(0) -> is_int_type_ref(em.arena, em.interner, df.ret_ty),
+    _ -> false,
+};
+
+local run_one_prop_fn(prog: EvalProgram, em: EvalModule, fn_nm: Utf8String, df: DeclFunction) -> #ok
+    | #err(Utf8String) = if df.params.len == 0 {
+    match run.run_eval_machine(prog, em.mod_name, Map(), [#evalExpr(df.body)]) {
+        #err(e) -> #err("prop `" ++ em.mod_name ++ "." ++ fn_nm ++ "` error: " ++ e),
+        #ok(v) -> if test_prop_passed(v) { #ok } else {
+            #err("prop `" ++ em.mod_name ++ "." ++ fn_nm ++ "` returned " ++ render_ws_val(v))
+        },
+    }
+} else {
+    ks = classify_prop_params(em, df);
+    nc = prop_test_case_count();
+    st = loop c {
+        initial .err = "";
+        while c < nc && .err == "";
+        cargs = build_prop_case_args(ks, c);
+        s0 = invoke_func_decl(
+            em,
+            df,
+            cargs,
+            EvState(stack: [], val: #vUnit, cur_mod: em.mod_name, env: Map(), depth: 0, err: ""),
+            [],
+        );
+        if s0.err != "" {
+            .err' = "prop `" ++ em.mod_name ++ "." ++ fn_nm ++ "` case #" ++ fmt_int(c) ++ ": " ++ s0.err;
+        } else {
+            .err' = match run.run_eval_machine(prog, s0.cur_mod, s0.env, s0.stack) {
+                #err(e) -> "prop `"
+                    ++ em.mod_name
+                    ++ "."
+                    ++ fn_nm
+                    ++ "` case #"
+                    ++ fmt_int(c)
+                    ++ " error: "
+                    ++ e,
+                #ok(v) -> if test_prop_passed(v) { "" } else {
+                    "prop `"
+                        ++ em.mod_name
+                        ++ "."
+                        ++ fn_nm
+                        ++ "` case #"
+                        ++ fmt_int(c)
+                        ++ " returned "
+                        ++ render_ws_val(v)
+                },
+            };
+        }
+    };
+    if st.err != "" then #err(st.err) else #ok
+};
+
+local struct ModTestRun { inline_tot: int, fn_tot: int, prop_tot: int, passed: int, fails: [WsTestFailure] }
+
+local run_module_tests_all(prog: EvalProgram, em: EvalModule) -> ModTestRun {
+    itests = collect_module_inline_tests(em);
+    r_in = loop j {
+        initial .p = 0;
+        initial .fs: [WsTestFailure] = [];
+        initial .hit_cap = false;
+        while j < itests.len && !.hit_cap;
+        (fn_nm, df, tc) = itests[j];
+        match run_one_inline_test(prog, em, fn_nm, df, tc.input, tc.expected) {
+            #ok -> {
+                .p' = .p + 1;
+            },
+            #err(e) -> {
+                .fs*.push(wto.WsTestFailure(name: em.mod_name ++ "." ++ fn_nm, message: e));
+                if e.contains("evaluation step limit exceeded") {
+                    .hit_cap' = true;
+                }
+            },
+        };
+    };
+    r_fn = loop j {
+        initial .fc = 0;
+        initial .pc = 0;
+        initial .p = r_in.p;
+        initial .fs = r_in.fs;
+        initial .hit_cap = r_in.hit_cap;
+        while j < em.func_list.len && !.hit_cap;
+        (fn_nm, df) = em.func_list[j];
+        if is_test_fn_name(fn_nm) && df.params.len == 0 && is_test_ret_ty(em.arena, em.interner, df.ret_ty) {
+            .fc' = .fc + 1;
+            match run.run_eval_machine(prog, em.mod_name, Map(), [#evalExpr(df.body)]) {
+                #err(e) -> {
+                    .fs*.push(
+                        wto.WsTestFailure(
+                            name: fn_nm,
+                            message: "test `" ++ em.mod_name ++ "." ++ fn_nm ++ "` error: " ++ e,
+                        ),
+                    );
+                    if e.contains("evaluation step limit exceeded") {
+                        .hit_cap' = true;
+                    }
+                },
+                #ok(v) -> if test_fn_passed(em, df, v) {
+                    .p' = .p + 1;
+                } else {
+                    .fs*.push(
+                        wto.WsTestFailure(
+                            name: fn_nm,
+                            message: "test `"
+                                ++ em.mod_name
+                                ++ "."
+                                ++ fn_nm
+                                ++ "` returned "
+                                ++ render_ws_val(v),
+                        ),
+                    );
+                },
+            };
+        } else if is_prop_fn_name(fn_nm)
+            && (df.params.len == 0 || prop_params_supported(classify_prop_params(em, df))) {
+            .pc' = .pc + 1;
+            match run_one_prop_fn(prog, em, fn_nm, df) {
+                #ok -> {
+                    .p' = .p + 1;
+                },
+                #err(e) -> {
+                    .fs*.push(wto.WsTestFailure(name: fn_nm, message: e));
+                },
+            };
+        }
+    };
+    ModTestRun(inline_tot: itests.len, fn_tot: r_fn.fc, prop_tot: r_fn.pc, passed: r_fn.p, fails: r_fn.fs)
+}
+
+/// Counts statically discoverable tests in [em] without executing them (for instant Q2 0-test checks).
+local count_mod_tests_static(em: EvalModule, extra_top: int) -> int {
+    ic = collect_module_inline_tests(em).len;
+    fc = loop j {
+        initial .n = 0;
+        while j < em.func_list.len;
+        (fn_nm, df) = em.func_list[j];
+        if is_test_fn_name(fn_nm) && df.params.len == 0 && is_test_ret_ty(em.arena, em.interner, df.ret_ty) {
+            .n' = .n + 1;
+        } else if is_prop_fn_name(fn_nm)
+            && (df.params.len == 0 || prop_params_supported(classify_prop_params(em, df))) {
+            .n' = .n + 1;
+        }
+    }.n;
+    ic + fc + extra_top
+}
+
+local is_early_abort_err(msg: Utf8String) -> bool = msg.contains("evaluation step limit exceeded")
+    || msg.contains("unsupported expression kind")
+    || msg.contains("unsupported statement")
+    || msg.contains("unknown function or struct")
+    || msg.contains("unbound identifier");
+
+/// Evaluates all inline, `test_*`, `prop_*`, and standalone top-level `test "name" { ... }` cases across
+/// pre-indexed [prog0], collecting all failures and enforcing Q2 target-module non-zero accounting.
+eval_program_tests_detailed(
+    prog0: EvalProgram,
+    top_tests: [TopTestBlock],
+    compile_only: bool,
+) -> WsTestDetailedReport = match run.init_program_consts(prog0) {
+    #err(e) -> detailed_test_err_report(prog0.entry_mod, e),
+    #ok(prog) -> {
+        warns = collect_uncalled_test_fn_warnings(prog);
+        eng = run.ws_eval_engine_name();
+        if compile_only {
+            detailed_test_err_report(prog.entry_mod, "") with { ok = true, engine = eng, warnings = warns }
+        } else {
+            sc = loop i {
+                initial .ent = 0;
+                initial .imp = 0;
+                while i < prog.mod_list.len;
+                em = prog.mod_list[i];
+                if em.mod_name == prog.entry_mod {
+                    .ent' = .ent + count_mod_tests_static(em, top_tests.len);
+                } else {
+                    .imp' = .imp + count_mod_tests_static(em, 0);
+                }
+            };
+            if sc.ent == 0 {
+                err_s = if sc.imp == 0 {
+                    "no tests discovered in workspace (use --compile-only to allow 0 tests)"
+                } else {
+                    "no tests discovered in target module `"
+                        ++ prog.entry_mod
+                        ++ "` ("
+                        ++ fmt_int(sc.imp)
+                        ++ " tests found only in imported modules;"
+                        ++ " use --compile-only to allow 0 target tests)"
+                };
+                detailed_test_err_report(prog.entry_mod, err_s) with {
+                    imported_tests = sc.imp,
+                    total_tests = sc.imp,
+                    engine = eng,
+                    warnings = warns,
+                }
+            } else {
+                ord = loop i {
+                    initial .ent_ms: [EvalModule] = [];
+                    initial .oth_ms: [EvalModule] = [];
+                    while i < prog.mod_list.len;
+                    em = prog.mod_list[i];
+                    if em.mod_name == prog.entry_mod {
+                        .ent_ms*.push(em);
+                    } else {
+                        .oth_ms*.push(em);
+                    }
+                };
+                run_list = ord.ent_ms ++ ord.oth_ms;
+                st = loop i {
+                    initial .mods: [wto.ModuleTestOrigin] = [];
+                    initial .in_c = 0;
+                    initial .fn_c = 0;
+                    initial .pr_c = 0;
+                    initial .ent_c = 0;
+                    initial .imp_c = 0;
+                    initial .passed = 0;
+                    initial .fails: [WsTestFailure] = [];
+                    initial .hit_cap = false;
+                    while i < run_list.len && !.hit_cap;
+                    em = run_list[i];
+                    mr = run_module_tests_all(prog, em);
+                    if mr.fails.any(f -> is_early_abort_err(f.message)) {
+                        .hit_cap' = true;
+                    }
+                    is_ent = em.mod_name == prog.entry_mod;
+                    (tp, tfs) = if is_ent && top_tests.len > 0 && !.hit_cap {
+                        top.eval_top_tests_in_module(prog, em, top_tests)
+                    } else { (0, []) };
+                    t_cnt = if is_ent then top_tests.len else 0;
+                    mt = mr.inline_tot + mr.fn_tot + mr.prop_tot + t_cnt;
+                    .mods*.push(
+                        wto.ModuleTestOrigin(
+                            mod_name: em.mod_name,
+                            is_entry: is_ent,
+                            inline_tests: mr.inline_tot,
+                            fn_tests: mr.fn_tot + t_cnt,
+                            prop_tests: mr.prop_tot,
+                            total_tests: mt,
+                        ),
+                    );
+                    .in_c' = .in_c + mr.inline_tot;
+                    .fn_c' = .fn_c + mr.fn_tot;
+                    .pr_c' = .pr_c + mr.prop_tot;
+                    if is_ent {
+                        .ent_c' = .ent_c + mt;
+                    } else {
+                        .imp_c' = .imp_c + mt;
+                    }
+                    .passed' = .passed + mr.passed + tp;
+                    .fails' = .fails ++ mr.fails ++ tfs;
+                };
+                tot = st.in_c + st.fn_c + st.pr_c + top_tests.len;
+                wto.WsTestDetailedReport(
+                    ok: st.fails.len == 0,
+                    entry_mod: prog.entry_mod,
+                    entry_tests: st.ent_c,
+                    imported_tests: st.imp_c,
+                    total_tests: tot,
+                    inline_tests: st.in_c,
+                    fn_tests: st.fn_c,
+                    prop_tests: st.pr_c,
+                    top_tests: top_tests.len,
+                    passed: st.passed,
+                    failed: st.fails.len,
+                    engine: eng,
+                    modules: st.mods,
+                    failures: st.fails,
+                    warnings: warns,
+                    error: "",
+                )
+            }
+        }
+    },
+};
+
+/// Evaluates all tests across raw `(entry_mod, compile_order, sources_by_mod)` + optional [top_tests].
+eval_sources_tests_detailed(
+    entry_mod: Utf8String,
+    compile_order: [Utf8String],
+    sources_by_mod: Map(Utf8String, Utf8String),
+    top_tests: [TopTestBlock],
+    compile_only: bool,
+) -> WsTestDetailedReport = match build_eval_program_from_sources(entry_mod, compile_order, sources_by_mod) {
+    #err(e) -> detailed_test_err_report(entry_mod, e),
+    #ok(p0) -> eval_program_tests_detailed(p0, top_tests, compile_only),
+};
+
+/// Evaluates EVERY inline `test { ... }`, `test_*`, and `prop_*` test across raw module sources, returning
+/// per-module origin counts and failing closed on 0 workspace or target-module tests unless [compile_only].
+eval_sources_tests_with_origin(
+    entry_mod: Utf8String,
+    compile_order: [Utf8String],
+    sources_by_mod: Map(Utf8String, Utf8String),
+    compile_only: bool,
+) -> #ok(wto.WsTestOriginReport) | #err(Utf8String) = wto.detailed_to_origin_result(
+    eval_sources_tests_detailed(entry_mod, compile_order, sources_by_mod, [], compile_only),
+);

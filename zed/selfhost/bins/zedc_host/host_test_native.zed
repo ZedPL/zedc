@@ -1,0 +1,417 @@
+//! Pure native test-harness synthesizer and Tier-2 fallback classifier for host `zedc test`
+//! (`zed/selfhost/bins/zedc_host/host_test_native.zed`, `PortCaps = []`, zero OS/cross-backend imports).
+//!
+//! When Tier-1 in-memory `ws_eval` encounters a pure-interpreter limitation (compiler-lowered AD, 15-float
+//! formats, binary/text grammars, DBSP streams, 2D indexed families, unit conversions, `@foreign` FFI, or
+//! interpreter depth/step caps), this module synthesizes a clean zero-`PortCaps` native `main() -> int` test
+//! harness executing every entry-module inline `test { ... }`, 0-arg `test_*()`, `prop_*`, and top-level
+//! `test "name" { ... }` block natively while strictly preserving fail-closed 0-test and failure contracts.
+
+PortCaps = [];
+
+import intern.interner.{StringInterner, interner_new, interner_resolve_or_empty};
+import span.source_file.{utf8_byte_slice};
+import span.types.{file_id_new, span_int_to_dec};
+import syntax.ast.{AstArena, arena_decl, arena_decl_span, arena_expr, arena_ty};
+import syntax.ast.decl_item.{DeclFunction, TestCase};
+import syntax.ast.ids.{DeclId, TypeId};
+import syntax.format.{format_expr_with_mode};
+import syntax.lexer.{lex_recovering};
+import syntax.parser.{parse_module_with_mode};
+import zedc_full.ws_eval_mod_core.{index_eval_module_parsed, unwrap_eval_decl};
+import zedc_full.ws_eval_test_disc.{
+    PropParamKind,
+    classify_prop_params,
+    is_test_ret_ty,
+    prop_params_supported,
+};
+import zedc_full.ws_eval_top_tests.{TopTestBlock, extract_standalone_top_tests};
+import zedc_full.ws_eval_val.{join_eval_str};
+import zedc_full.ws_test_origin.{
+    ModuleTestOrigin,
+    WsTestDetailedReport,
+    WsTestFailure,
+    detailed_test_err_report,
+};
+
+local type Str = Utf8String;
+
+/// One synthesized native test check (`label`, boolean Zed check expression).
+struct NativeTestCase { label: Str, check_expr: Str }
+
+/// Complete synthesized native test-harness source and planned test inventory.
+struct NativeTestPlan {
+    harness_src: Str,
+    cases: [NativeTestCase],
+    inline_count: int,
+    fn_count: int,
+    prop_count: int,
+    top_count: int,
+}
+
+/// Returns `true` iff Tier-1 `ws_eval` failure output [msg] reflects a pure-interpreter limitation rather
+/// than a compile/check/warning/0-test error or pure assertion failure.
+should_fallback_to_native_test(msg: Str) -> bool {
+    is_hard = msg.contains("check error:")
+        || msg.contains("parse error")
+        || msg.contains("no tests discovered")
+        || msg.contains("warnings denied")
+        || msg.contains("E_TYPE_MISMATCH")
+        || msg.contains("E_PORT_CAP")
+        || msg.contains("E_RES_UNRESOLVED")
+        || msg.contains("E_UNIT_MISMATCH")
+        || msg.contains("E_CONTRACT_")
+        || msg.contains("@cryptosafe");
+    if is_hard { false } else {
+        msg.contains("unknown function or struct")
+            || msg.contains("unsupported method")
+            || msg.contains("unsupported statement")
+            || msg.contains("unsupported expression")
+            || msg.contains("unsupported record pattern")
+            || msg.contains("unsupported rational pattern")
+            || msg.contains("unsupported float pattern")
+            || msg.contains("call depth limit exceeded")
+            || msg.contains("loop iteration limit exceeded")
+            || msg.contains("evaluation step limit exceeded")
+            || msg.contains("unbound imported identifier")
+            || msg.contains("unknown record field")
+            || msg.contains("unknown array field")
+            || msg.contains("unknown string field")
+            || msg.contains("unknown Map field")
+            || msg.contains("unknown Set field")
+            || msg.contains("unknown IntervalSet field")
+            || msg.contains("unknown Bytes field")
+            || msg.contains("field access ")
+            || msg.contains("open range")
+            || msg.contains("range exceeds")
+            || msg.contains("requires real operands")
+            || msg.contains("binary arithmetic/comparison")
+            || msg.contains("cannot evaluate")
+            || msg.contains("indexing expects")
+            || msg.contains("sliceCodePoints")
+            || msg.contains("unbound identifier")
+            || msg.contains("expects ")
+    }
+}
+
+/// Renames every non-field `#ident("main")` token in [src] to `__zed_orig_user_main` so synthesized native
+/// runners neither collide with an existing `main` nor cause recursive `main()` calls inside tests.
+local rename_all_main_refs_in_src(src: Str) -> Str {
+    (it, lexed) = lex_recovering(file_id_new(0), src, interner_new());
+    st = loop i {
+        initial .pos: int[0..] = 0;
+        initial .parts: [Str] = [];
+        while i < lexed.tokens.len;
+        tk = lexed.tokens[i];
+        prev_dot = i > 0 && lexed.tokens[i - 1].kind is #dot;
+        is_main = !prev_dot
+            && match tk.kind { #ident(sym) -> interner_resolve_or_empty(it, sym) == "main", _ -> false };
+        if is_main && tk.span.start.raw >= .pos && tk.span.end.raw > tk.span.start.raw {
+            seg = utf8_byte_slice(src, .pos, tk.span.start.raw) else #none -> @sentinel "";
+            .parts' = .parts.push(seg).push("__zed_orig_user_main");
+            .pos' = tk.span.end.raw;
+        }
+    };
+    if st.parts.len == 0 { src } else {
+        tail = utf8_byte_slice(src, st.pos, src.byte_len) else #none -> @sentinel "";
+        st.parts.push(tail).concat("")
+    }
+}
+
+/// Collects bare `#atom` names from a `#or(...)` return union type [rty].
+local collect_ret_union_atoms(arena: AstArena, it: StringInterner, rty: TypeId | #none) -> [Str] = match rty {
+    #none -> [],
+    tid -> match arena_ty(arena, tid) {
+        #or(ts) -> loop i {
+            initial .outs: [Str] = [];
+            while i < ts.len;
+            match arena_ty(arena, ts[i]) {
+                #atom(sym) -> {
+                    .outs*.push("#" ++ interner_resolve_or_empty(it, sym));
+                },
+                _ -> {},
+            };
+        }.outs,
+        _ -> [],
+    },
+};
+
+/// Formats a type-safe native boolean check for inline test case `(call_s, tc.expected)` under [rty].
+local format_inline_check_expr(
+    arena: AstArena,
+    it: StringInterner,
+    rty: TypeId | #none,
+    call_s: Str,
+    tc: TestCase,
+) -> Str {
+    exp_s = format_expr_with_mode(arena, it, tc.expected, #dotAssign);
+    match arena_expr(arena, tc.expected) {
+        #atom(sym) -> "match ("
+            ++ call_s
+            ++ ") { #"
+            ++ interner_resolve_or_empty(it, sym)
+            ++ " -> true, _ -> false }",
+        _ -> {
+            atoms = collect_ret_union_atoms(arena, it, rty);
+            if atoms.len > 0 {
+                "match ("
+                    ++ call_s
+                    ++ ") { ("
+                    ++ join_eval_str(atoms, " | ")
+                    ++ ") -> false, __zv -> (__zv) == ("
+                    ++ exp_s
+                    ++ ") }"
+            } else { "(" ++ call_s ++ ") == (" ++ exp_s ++ ")" }
+        },
+    }
+}
+
+local ret_ty_kind(arena: AstArena, it: StringInterner, rty: TypeId | #none) -> #boolRet | #intRet | #unitRet {
+    match rty {
+        #none -> #boolRet,
+        tid -> match arena_ty(arena, tid) {
+            #tuple(ts) -> if ts.len == 0 then #unitRet else #boolRet,
+            #name(syms) -> if syms.len > 0 {
+                nm = interner_resolve_or_empty(it, syms[syms.len - 1]);
+                if nm == "int" || nm == "i64" || nm == "i32" then #intRet else #boolRet
+            } else { #boolRet },
+            #range(_) -> #intRet,
+            _ -> #boolRet,
+        },
+    }
+}
+
+local format_inline_call(arena: AstArena, it: StringInterner, fn_nm: Str, arity: int, tc: TestCase) -> Str {
+    is_direct_0 = arity == 0
+        && match arena_expr(arena, tc.input) {
+            #call(c) -> match arena_expr(arena, c.callee) {
+                #name(s) -> interner_resolve_or_empty(it, s) == fn_nm,
+                _ -> false,
+            },
+            _ -> false,
+        };
+    if is_direct_0 { format_expr_with_mode(arena, it, tc.input, #dotAssign) } else if arity == 0 {
+        fn_nm ++ "()"
+    } else {
+        args = match arena_expr(arena, tc.input) {
+            #tuple(items) -> if arity > 1 && items.len == arity {
+                for eid in items { format_expr_with_mode(arena, it, eid, #dotAssign) }
+            } else { [format_expr_with_mode(arena, it, tc.input, #dotAssign)] },
+            _ -> [format_expr_with_mode(arena, it, tc.input, #dotAssign)],
+        };
+        fn_nm ++ "(" ++ join_eval_str(args, ", ") ++ ")"
+    }
+}
+
+local prop_sample_lits(k: PropParamKind) -> [Str] = match k {
+    #pInt -> ["0", "1", "-1", "42"],
+    #pBool -> ["false", "true"],
+    #pStr -> ["\"\"", "\"a\"", "\"hello\""],
+    #pF64 -> ["0.0", "1.5", "-2.5"],
+    #pUnsupported -> [],
+};
+
+local expand_prop_native_cases(fn_nm: Str, kinds: [PropParamKind]) -> [NativeTestCase] {
+    if kinds.len == 0 { [NativeTestCase(label: fn_nm, check_expr: fn_nm ++ "()")] } else {
+        rows = loop p {
+            initial .acc: [[Str]] = [[]];
+            while p < kinds.len;
+            samps = prop_sample_lits(kinds[p]);
+            .acc' = loop r {
+                initial .nxt: [[Str]] = [];
+                while r < .acc.len && .nxt.len < 64;
+                .nxt' = loop s {
+                    initial .in_acc = .nxt;
+                    while s < samps.len && .in_acc.len < 64;
+                    .in_acc*.push(.acc[r].push(samps[s]));
+                }.in_acc;
+            }.nxt;
+        }.acc;
+        loop i {
+            initial .out: [NativeTestCase] = [];
+            while i < rows.len;
+            call_s = fn_nm ++ "(" ++ join_eval_str(rows[i], ", ") ++ ")";
+            .out*.push(NativeTestCase(label: fn_nm, check_expr: call_s));
+        }.out
+    }
+}
+
+/// Plans and synthesizes a self-contained native `main() -> int` test harness for [entry_src].
+build_native_test_plan(entry_src: Str, entry_name: Str) -> #ok(NativeTestPlan)
+    | #err(Str) = match extract_standalone_top_tests(entry_src) {
+    #err(msg) -> #err(msg),
+    suite -> {
+        base0 = suite.stripped;
+        (it, parsed) = parse_module_with_mode(file_id_new(0), base0, interner_new(), #dotAssign);
+        if parsed.errors.len > 0 {
+            #err("failed to parse entry module `" ++ entry_name ++ "` for native test")
+        } else {
+            arena = parsed.arena;
+            decls = parsed.top_decls;
+            em = index_eval_module_parsed(entry_name, arena, it, decls);
+            st = loop i {
+                initial .cases: [NativeTestCase] = [];
+                initial .inl = 0;
+                initial .fnc = 0;
+                initial .prc = 0;
+                initial .main_lo = -1;
+                initial .main_hi = -1;
+                while i < decls.len;
+                raw_did = decls[i];
+                did = unwrap_eval_decl(arena, raw_did);
+                match arena_decl(arena, did) {
+                    #function(df) -> {
+                        fn_nm = interner_resolve_or_empty(it, df.name);
+                        if fn_nm == "main" {
+                            match arena_decl_span(arena, raw_did) {
+                                #none -> {},
+                                sp -> {
+                                    .main_lo' = sp.start.raw;
+                                    .main_hi' = sp.end.raw;
+                                },
+                            };
+                        }
+                        c1 = loop j {
+                            initial .cs = .cases;
+                            while j < df.tests.len;
+                            tc = df.tests[j];
+                            call_s = format_inline_call(arena, it, fn_nm, df.params.len, tc);
+                            chk_s = format_inline_check_expr(arena, it, df.ret_ty, call_s, tc);
+                            lbl = entry_name ++ "." ++ fn_nm;
+                            .cs*.push(NativeTestCase(label: lbl, check_expr: chk_s));
+                        }.cs;
+                        .inl' = .inl + df.tests.len;
+                        if fn_nm.starts_with("test_")
+                            && df.params.len == 0
+                            && is_test_ret_ty(arena, it, df.ret_ty) {
+                            expr_s = match ret_ty_kind(arena, it, df.ret_ty) {
+                                #intRet -> "(" ++ fn_nm ++ "()) == 0",
+                                #unitRet -> "{ _ = " ++ fn_nm ++ "(); true }",
+                                #boolRet -> fn_nm ++ "()",
+                            };
+                            .cases' = c1.push(NativeTestCase(label: fn_nm, check_expr: expr_s));
+                            .fnc' = .fnc + 1;
+                        } else if fn_nm.starts_with("prop_") {
+                            kinds = classify_prop_params(em, df);
+                            if prop_params_supported(kinds) {
+                                pcs = expand_prop_native_cases(fn_nm, kinds);
+                                .cases' = c1.concat(pcs);
+                                .prc' = .prc + 1;
+                            } else {
+                                .cases' = c1;
+                            }
+                        } else {
+                            .cases' = c1;
+                        }
+                    },
+                    _ -> {},
+                };
+            };
+            top_st = loop i {
+                initial .defs = "";
+                initial .cs = st.cases;
+                while i < suite.tests.len;
+                tb = suite.tests[i];
+                tnm = "__zed_native_top_test_" ++ span_int_to_dec(i);
+                .defs' = .defs ++ "\nlocal " ++ tnm ++ "() -> bool {\n" ++ tb.body_src ++ "\n}\n";
+                .cs*.push(NativeTestCase(label: tb.name, check_expr: tnm ++ "()"));
+            };
+            if top_st.cs.len == 0 {
+                #err("no tests discovered in target module `" ++ entry_name ++ "`")
+            } else {
+                base1 = if st.main_lo >= 0 && st.main_hi > st.main_lo {
+                    rename_all_main_refs_in_src(base0)
+                } else { base0 };
+                runner_body = loop i {
+                    initial .b = "";
+                    while i < top_st.cs.len;
+                    code = if i + 1 <= 120 then i + 1 else 121;
+                    .b' = .b
+                        ++ "    if !("
+                        ++ top_st.cs[i].check_expr
+                        ++ ") { return "
+                        ++ span_int_to_dec(code)
+                        ++ "; }\n";
+                }.b;
+                harness_src = base1
+                    ++ "\n"
+                    ++ top_st.defs
+                    ++ "\nlocal __zed_native_test_runner() -> int {\n"
+                    ++ runner_body
+                    ++ "    0\n}\nmain() -> int = __zed_native_test_runner();\n";
+                #ok(
+                    NativeTestPlan(
+                        harness_src:,
+                        cases: top_st.cs,
+                        inline_count: st.inl,
+                        fn_count: st.fnc,
+                        prop_count: st.prc,
+                        top_count: suite.tests.len,
+                    ),
+                )
+            }
+        }
+    },
+};
+
+/// Builds a [WsTestDetailedReport] from a native test harness execution exit code [rc].
+build_native_test_report(
+    entry_name: Str,
+    plan: NativeTestPlan,
+    rc: int,
+    warns: [Str],
+) -> WsTestDetailedReport {
+    total = plan.cases.len;
+    if rc == 0 {
+        morig = ModuleTestOrigin(
+            mod_name: entry_name,
+            is_entry: true,
+            inline_tests: plan.inline_count,
+            fn_tests: plan.fn_count,
+            prop_tests: plan.prop_count,
+            total_tests: total,
+        );
+        WsTestDetailedReport(
+            ok: true,
+            entry_mod: entry_name,
+            entry_tests: total,
+            imported_tests: 0,
+            passed: total,
+            failed: 0,
+            total_tests: total,
+            inline_tests: plan.inline_count,
+            fn_tests: plan.fn_count,
+            prop_tests: plan.prop_count,
+            top_tests: plan.top_count,
+            engine: "native",
+            modules: [morig],
+            warnings: warns,
+            failures: [],
+            error: "",
+        )
+    } else {
+        idx = rc - 1;
+        flbl = if idx >= 0 && idx < plan.cases.len && rc <= 120 { plan.cases[idx].label } else {
+            entry_name ++ " (native test exit " ++ span_int_to_dec(rc) ++ ")"
+        };
+        fmsg = "test `" ++ flbl ++ "` failed during native execution (exit " ++ span_int_to_dec(rc) ++ ")";
+        WsTestDetailedReport(
+            ok: false,
+            entry_mod: entry_name,
+            entry_tests: total,
+            imported_tests: 0,
+            passed: if idx >= 0 && idx < total then idx else 0,
+            failed: 1,
+            total_tests: total,
+            inline_tests: plan.inline_count,
+            fn_tests: plan.fn_count,
+            prop_tests: plan.prop_count,
+            top_tests: plan.top_count,
+            engine: "native",
+            modules: [],
+            warnings: warns,
+            failures: [WsTestFailure(name: flbl, message: fmsg)],
+            error: "",
+        )
+    }
+}
