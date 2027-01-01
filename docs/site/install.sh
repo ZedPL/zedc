@@ -458,20 +458,18 @@ main() {
 
   for bin in $INSTALL_BINS; do
     [ -x "${STAGE_DIR}/${bin}" ] || die "staged binary is not executable: ${bin}"
-    if ! "${STAGE_DIR}/${bin}" --version >/dev/null 2>&1; then
+    if ! banner="$("${STAGE_DIR}/${bin}" --version)"; then
       if [ "$OS_TAG" = "linux" ]; then
         die "pre-install verification failed for ${bin} --version (Linux prebuilt binaries require glibc 2.34+); active installation untouched"
       fi
       die "pre-install verification failed for ${bin} --version; active installation untouched"
     fi
-  done
-
-  if ! ZEDC_VER_OUT="$("${STAGE_DIR}/zedc" --version)"; then
-    if [ "$OS_TAG" = "linux" ]; then
-      die "pre-install verification failed for zedc --version (Linux prebuilt binaries require glibc 2.34+); active installation untouched"
+    reported_version="$(printf '%s\n' "$banner" | awk 'NR==1 { sub(/\r$/, ""); print $2; exit }')"
+    if [ "${reported_version#v}" != "${VERSION#v}" ]; then
+      die "pre-install verification failed for ${bin} --version: expected ${VERSION#v}, got '${banner}'"
     fi
-    die "pre-install verification failed for zedc --version; active installation untouched"
-  fi
+    if [ "$bin" = "zedc" ]; then ZEDC_VER_OUT="$banner"; fi
+  done
 
   BACKUP_DIR="$(mktemp -d "${NORM_INSTALL_DIR}/.zedpl-backup.XXXXXX")"
   mkdir -p "${BACKUP_DIR}/bin"
