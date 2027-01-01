@@ -367,6 +367,8 @@ Found on v34, and fixed independently in `main` by v35. The commit adds only the
 - Fix: `concat` on a list constant has the list type, and joining two values of unknown type stays unknown.
 - Test: zed/tests/claude_p47_const_list_concat_rtg_tests.zed, did not build before, passes now at O0 and O3.
 - Overlap: `e25abdd48` on `main` also changes the type of a constant list `concat`. I have not compared the two.
+- `main` also changed how these constants are typed. The two versions conflict in `check_consts_ty_ext.zed` and
+  `lam_ret_want.zed`; this branch has not been merged with that change yet.
 
 ### 43. Infer results of unannotated functions, methods and constants (P0) - `3621235d0`
 
@@ -379,6 +381,8 @@ Found on v34, and fixed independently in `main` by v35. The commit adds only the
   typing until nothing changes.
 - Test: zed/tests/claude_p48_unannotated_result_rtg_tests.zed, failed before, passes now at O0 and O3.
 - Effect on callers: a failure atom that was hidden before must now be handled.
+- This commit had a fault: it rejected every unannotated function whose body only performs an effect,
+  including `main`. Item 62 fixes it. `main` has this commit as `8feb447f5` and needs item 62 as well.
 
 ### 44. Accept module constants the constant evaluator cannot fold (P2) - `9105da66a`
 
@@ -447,6 +451,7 @@ Found on v34, and fixed independently in `main` by v35. The commit adds only the
   compiler does not know is still accepted.
 - Test: scripts/tests/test_claude_p54_comparison_types_rtg.sh, 13 of 24 checks failed before, all pass now.
 - Effect on callers: a comparison of unrelated types, always wrong before, is now an error.
+- This commit had a fault: comparing values of a recursive type crashed the compiler. Item 58 fixes it.
 
 ### 50. Reject union, intersect and diff of sets with different element types (P0) - `4d49368df`
 
@@ -457,6 +462,8 @@ Found on v34, and fixed independently in `main` by v35. The commit adds only the
 - Fix: the argument must be a set with the receiver's element type. A value whose type the compiler does not know
   is still accepted.
 - Test: scripts/tests/test_claude_p55_set_operand_types_rtg.sh, 7 of 14 checks failed before, all pass now.
+- This commit had two faults: it rejected some valid set unions in the compiler itself (item 59) and all
+  operations on sets of different atoms (item 63).
 
 ### 51. Check and convert the arguments of builtins that call the runtime (P0) - `34dfca32f`
 
@@ -501,6 +508,137 @@ Found on v34, and fixed independently in `main` by v35. The commit adds only the
 - Test: scripts/tests/test_claude_p59_sat_mul_range_rtg.sh, 2 of 14 checks failed before, all pass now. The
   runtime archive must be rebuilt for the fix to take effect.
 
+### 57. Return Bytes pieces from Bytes.split (P2) - `bc77106b4`
+
+- Location: `lower_str_bytes_method` in `zed/selfhost/stage1_driver/lower_rt_str.zed`; the same type was given
+  in `lam_ret_methods.zed`, and `check_consts_ty_ext.zed` had no entry for it.
+- Cause: `split` returned `[Utf8String]` for both receivers. Splitting `"é".bytes` at its second byte gave a
+  `Utf8String` holding the single byte C3, which is not valid UTF-8.
+- Fix: `split` on `Bytes` returns `[Bytes]`. The runtime result does not change, only its type.
+- Test: `scripts/tests/test_claude_p60_bytes_split_type_rtg.sh`.
+- Limit: a program that used the pieces as text no longer compiles. No file in this repository did.
+
+### 58. Compare recursive types without endless recursion (P0) - `241b2f512`
+
+- Location: `cmp_types_overlap` in `zed/selfhost/stage1_driver/lower_cmp_types.zed`, added by item 49.
+- Cause: the check followed the payload of each atom that both types contain. With
+  `type Chain = #end | #wrap(Chain)`, `a == b` followed `Chain` into itself until the compiler crashed.
+  Four of the compiler's own test programs crashed it this way.
+- Fix: the pairs of types still to compare are kept in a list, and each pair is visited once.
+- Test: `scripts/tests/test_claude_p61_recursive_compare_rtg.sh`. Two of its three checks crashed the compiler
+  before; all pass now.
+
+### 59. Pass the alias set itself when merging unit tables (P2) - `a4e5e2793`
+
+- Location: `rescale_call_args_units_recv` in `zed/selfhost/stage1_driver/static_units_lower.zed`.
+- Cause: it passed `Set().union(unit_aliases.keys())`. `union` takes a set, and before item 50 it read a list
+  argument as if it were one, which gives a wrong set. After item 50 the compiler rejected this call, so it could
+  not compile itself.
+- Fix: `unit_aliases` already is the `Set(Utf8String)` that the function needs, so it is passed unchanged.
+- Test: `zedc check zed/selfhost/stage1_driver/static_units_lower.zed` failed before and passes now, and the
+  compiler compiles itself again.
+- Limit: no program was found in which the wrong set changed the result of a unit conversion.
+
+### 60. Stop the nested range check from rejecting Bytes values (P1) - `6a0bec121`
+
+The nested range checker modeled `Bytes` as the array type `[int[0..=255]]`
+and gave the property `.bytes` no type at all. Nearly every `Bytes` value
+passed to, returned from, bound to or stored in a `Bytes` slot was therefore
+rejected with "array expression violates nested ... range".
+
+RED: `g(s: Utf8String) -> Bytes = s.bytes` is rejected.
+
+Fix: `Bytes` is its own type in the checker, with elements 0..=255. `Bytes(..)`,
+`.bytes()` and `.bytes` produce it. A program's own `local type Bytes` or
+struct of that name still takes precedence (the compiler's own source has
+two). `nty_for_key` moved to `static_range_nested_ty_ast.zed` for the file
+length limit.
+
+Test: scripts/tests/test_claude_p62_bytes_range_check_rtg.sh (14 checks,
+8 RED before, 3 rejecting controls).
+
+Limits: the separate scalar range check still does not know the element range
+of a `Bytes` value read through the property `.bytes`, `++`, `.slice` or
+`.chunks`, so passing such an element to an `int[0..=255]` parameter is
+rejected, as before.
+
+### 61. Accept wave graphs whose outer scope reads an inner feedback loop (P1) - `17aa1b351`
+
+`wave_validate_graph` must reject a graph only if a cycle without a delay
+contains a node of the scope being checked. The exported runtime check
+(`s1_tail_wave_memo_abi.zed`) peeled off nodes with no remaining inputs and
+rejected every scope node left over. Nodes downstream of a legal inner loop
+are also left over, so a graph with an inner delayed loop feeding an outer
+node was always `#invalid`.
+
+RED: [0,1,1,0] with edges (0,1,2,0,0) (1,2,0,0,0) (2,1,1,1,0) (2,3,3,0,0)
+gives #invalid; w167_28 (C77) exits 1.
+
+Fix: find strongly connected components (iterative Tarjan over the same
+scratch mapping), as `rt_core/rt_dbsp_wave.zed` already does, and reject only
+a component of more than one node that has a node at the scope. Self-loops are
+still rejected while the edges are read.
+
+Test: scripts/tests/test_claude_p63_wave_graph_rtg.sh (12 checks, 4 RED
+before, 8 rejecting controls). 600 random graphs against a separate reference:
+7 wrong before, 0 after. 50k to 400k nodes: 8.0x instructions; about 8% more
+instructions than the old check.
+
+Limits: one pass per distinct scope level, and finding the distinct levels is
+quadratic in the number of nodes when every node has its own level (not
+changed). The runtime archive must be rebuilt.
+
+### 62. Let an effect-only body return () (P1) - `c1c4a3768`
+
+- Location: `ret_unit` in `zed/selfhost/stage1_driver/lower_ret.zed`, new `void_ret_as_unit` in
+  `lower_ret_check.zed`.
+- Cause: a body that only performs an effect (`m.stdout <- "a";`) has the internal type `#void`. The result check
+  compared it with the result type `()` and found a mismatch. Functions with an explicit `-> ()` were always
+  rejected. Since 3621235d0, which infers the result type of unannotated functions, those were rejected too,
+  including `main(m: MainArgs) { m.stdout <- "a"; }` and 15 programs in `zed/corpus`. That second part is a
+  regression I introduced.
+- Fix: when the result type admits `()`, an effect-only body returns `()`.
+- RED: 14 of 18 checks fail on the branch before this commit; 10 of 18 fail on the unmodified v35 compiler.
+- Test: `scripts/tests/test_claude_p64_effect_only_unit_result_rtg.sh` (18 checks, O0 and O3).
+- A tree that took 3621235d0 alone (on `main` it is 8feb447f5) needs this fix as well.
+
+### 63. Accept set operations on sets of different atoms (P0) - `11336cdf2`
+
+- Location: `lower_set_method` in `zed/selfhost/stage1_driver/lower_rt.zed` and
+  `resolve_set_bytes_method_ty` in `lam_ret_methods.zed`.
+- Cause: 4d49368df made set operations require equal element types. Every atom is its own type, so
+  `{#red}.union({#amber})` was rejected. Before that commit it was accepted with the wrong result type
+  `Set(#red)`, and a `match` on an element read `#amber` as `#red`.
+- Fix: sets whose element types differ only in atoms are accepted, and `union` has the merged element type.
+  Differing payloads of the same atom, and element types other than atoms, are still rejected.
+- RED: 14 of 24 checks fail before this commit; 14 of 24 fail on the unmodified v35 compiler.
+- Test: `scripts/tests/test_claude_p65_atom_set_operations_rtg.sh` (24 checks).
+- Consequence: a `match` over the elements of such a union must now cover the added atoms.
+
+### 64. Reject extra file arguments of zedc build and emit-obj (P2) - `fd1d35f7d`
+
+- Location: `parse_host_build_opts_for_host` in `zed/selfhost/bins/zedc_host/host_build_opts.zed`.
+- Cause: positional arguments after the last one used were ignored. `zedc build a.zed b.zed` built only `a.zed`
+  and exited 0.
+- Fix: usage error, exit 2, with the message `zedc-cross` already gives: "unexpected extra argument 'b.zed'".
+- RED: 3 of 5 checks fail before this commit.
+- Test: `scripts/tests/test_claude_p66_build_extra_argument_rtg.sh`.
+- No script in the repository passes an extra argument.
+
+### 65. Reject float literals outside the range of their type (P2) - `252323c71`
+
+- Location: new `zed/selfhost/stage1_driver/static_float_lit_range.zed`, called from `ws_static_check.zed` and
+  `ws_static_check_par.zed`.
+- Cause: `1.0e999` compiled to infinity and `1.0e-999` to zero. The specification
+  (04/02-domains-and-solvers.md, decimal literals) makes both a compile error.
+- Fix: one pass over the literals in expressions and patterns of each unit, for `f64`, `f32`, `f16` and `bf16`.
+  It adds 0.1% to the instruction count of `zedc check`.
+- RED: 12 of 19 checks fail before this commit.
+- Test: `scripts/tests/test_claude_p67_float_literal_range_rtg.sh`.
+- None of the 89081 float literals under `zed/` is rejected.
+- Limits: a literal without a suffix that takes a narrower type from its context (`x: f32 = 1.0e39`) is checked
+  against `f64` only. The 4, 6 and 8 bit formats, which saturate, and `f128`/`tf32` are not checked.
+
 ### 4, 18. Fixed on `main` in `44cfb81c6`
 
 - 4: `main` with a `Utf8String`, `bool`, `f64`, `u128`, list or tuple result was accepted and exited with an unrelated
@@ -544,3 +682,41 @@ Proposed fix: decide which one is right, then change the compiler or the specifi
 `isSorted`, `startsWith` and `reduce` on lists are rejected with a build error (specified in
 `03-collections-and-remapping.md:385-397`). `xs >< f` works in place of `reduce`. Proposed fix: implement them in
 Zed in the prelude.
+
+### 56. `serializeText` prints raw bits for a value whose type is unknown (P1)
+
+- Reproducer: `f = (x) -> x; m.stdout <- f(1.5).serializeText;` prints `4609434218613702656`; with
+  `f = (x) -> [x];` it prints `[4609434218613702656]`. `f("a").serializeText` prints `a`, while
+  `"a".serializeText` prints `"a"`. `"${f(1.5)}"` is rejected at compile time.
+- Location: the `#any` case of `emit_ser_leaf_word` in `lower_serialize_text_fn.zed` calls the runtime's
+  `s1_serialize_text`, which guesses the type from the bits.
+- Cause: a lambda bound to a name has no declared type, and nothing in `(x) -> x` says what `x` is.
+- Proposed fix: infer the parameter types of a bound lambda from its calls, and report an error when they
+  disagree. Rejecting `#any` in `serializeText` alone is not enough: the empty list `[]` also has the type
+  `[#any]` and must still print.
+
+### 66. The time `zedc check` needs grows with the square of the length of an operator chain (P2)
+
+- Measured (instructions): `n + n + ...` with 250, 500 and 1000 terms takes 14.5, 57 and 226 billion; `&&` is the
+  same; `++` takes 7.5, 28.8 and 113.6 billion; an `else if` chain of 250, 500, 1000 and 2000 branches takes 1.9,
+  7.2, 32.7 and 178 billion. The unmodified v35 compiler behaves the same way.
+- Cause (from reading the code): the range and unit checks compute facts about the whole left operand again at
+  every operator. See `eval_expr_iv_meta` in `static_range_eval.zed`, `proven_div` in
+  `s5_div_check_facts.zed` and `check_bin_ctx` in `static_check_aux.zed`.
+- Proposed fix: compute the facts of a chain once, from the innermost operand outward.
+
+### 67. Six programs in `zed/corpus` do not build (P2)
+
+They fail on v35 and on this branch. `variants/20-taint-error` is meant to fail and is not counted.
+
+- `17-sensor-pipeline`, `18-socket-wordfreq`, `29-late-dedup`: `window` has no `time:` option. Proposed fix:
+  implement it.
+- `07-json-parser`: the result type of a lambda passed to `map` is not inferred (`main.zed:13`).
+- `30-client-server`: a closure parameter without a type cannot be interpolated. Proposed fix: same as item 56.
+- `20-taint`: false `E_TAINT_RETURN_VIOLATION`. A comprehension or `.map` over a tainted list counts as tainted
+  even if every element of the result is sanitized or constant. Proposed fix: take the taint of the elements from
+  the body. This needs a decision on whether the length of a tainted list is itself tainted.
+
+### 68. `zedc fmt --check` prints the name of a missing file twice (P3)
+
+`zedc fmt --check nofile.zed`. Proposed fix: drop the name from one of the two messages.
