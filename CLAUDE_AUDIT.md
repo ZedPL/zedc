@@ -690,6 +690,45 @@ RED with a compiler from before that fix: 40047 and 40045 page faults. GREEN aft
   rejected with `E_FFI_BORROWED_NON_CONTIGUOUS`, because the elements are not 4 bytes apart.
   `lower_arr_packed.zed` is now used only by its own unit test.
 
+### 79. Do not take an integer for a reference because it is a small multiple of 8 (P0) - `16d80f1d8`
+
+- Location: `emit_is_heap_cond` in `wasm_rt_embed_v091.zed`, used by `s1_ptr_is_heap`, `s1_any_rc_dup` and
+  `s1_any_rc_drop`; the allocator in `wasm_rt_embed_alloc.zed`.
+- Cause: for a value of unknown type the wasm32 runtime took every multiple of 8 below the end of the heap for a
+  reference, and then changed the count word in front of that address, which can lie inside a live object.
+- Fix: the allocator stores `address xor constant` in the unused second header word of a live block and clears it
+  when the block is freed. `emit_is_live_ptr` accepts an address only if that word matches, or if it is static data.
+- RED: a closure holding `i * 8` in a loop trapped (exit 134) at O0 and O3; now it prints the right sums.
+- Test: `scripts/tests/test_claude_p79_wasm_int_taken_for_reference_rtg.sh`.
+- Limits: an integer equal to the address of an object that is alive is still taken for a reference to it. Wasm
+  addresses are small, so this can happen. A complete fix needs a tag in the unused upper half of a reference, or a
+  heap that starts at a high address.
+
+### 80. Pass the alias set, not a list of its keys, to the unit tables (P0) - `284e044e3`
+
+- Location: `mt_of_ro` in `zed/selfhost/stage1_driver/static_units_lower_wire.zed`.
+- Cause: `Set().union(unit_aliases.keys())` passes a list where `Set.union` needs a set. Older compilers accept
+  that and the runtime reads the list header as a set header, so the result contains arbitrary names or the
+  compiler crashes. Came in with `c70c206af`/`ab8019d25` on `main`.
+- Fix: `unit_aliases` already is the needed set; use it directly.
+- RED: a compiler with fix 50 refuses to build the compiler: `mt_of_ro] E_TYPE_MISMATCH: type mismatch in call to
+  union arg #0: expected Set(_), got [Utf8String]`. Compiled with v35, a small program with the same expression
+  prints `true` for a name that is not in the set and then ends with a segmentation fault. Now the compiler builds.
+- Test: building the compiler; the `union_list` case of `scripts/tests/test_claude_p55_set_operand_types_rtg.sh`
+  covers the rejected call. The commit message names a `p50` script, which does not exist.
+- Limits: the effect on the unit checker of `main`'s own v37f build was not measured.
+
+### 82. Count the reference when a field of a generic struct is read (P0) - `8ea76f126`
+
+- Location: `s1_box_get_rc_word` in `wasm_rt_embed_core.zed` and `wasm_rt_embed_box_take.zed`.
+- Cause: the native runtime adds a reference to the field it returns and reports whether the field is a counted
+  reference. The wasm32 version did neither, so the field was freed with the struct while still in use.
+- Fix: `emit_box_get_rc_word_rt` does what the native function does, using the field loader of `s1_box_take`.
+- RED: two BigInts read from temporary generic structs printed wrong numbers and then trapped (exit 134) at O0 and
+  O3; now they print correctly.
+- Test: `scripts/tests/test_claude_p82_wasm_box_field_retain_rtg.sh`.
+- Limits: none known.
+
 ### 4, 18. Fixed on `main` in `44cfb81c6`
 
 - 4: `main` with a `Utf8String`, `bool`, `f64`, `u128`, list or tuple result was accepted and exited with an unrelated
@@ -771,3 +810,11 @@ They fail on v35 and on this branch. `variants/20-taint-error` is meant to fail 
 ### 68. `zedc fmt --check` prints the name of a missing file twice (P3)
 
 `zedc fmt --check nofile.zed`. Proposed fix: drop the name from one of the two messages.
+
+### 81. `zedc_full/cross_main.zed` does not build (P3)
+
+- Location: `zed/selfhost/opt/string_builder_fuse/common.zed:392`, `(rid, _) = stack[last];`:
+  `E_UNHANDLED_FAILURE: unhandled failure atom #outOfBounds in discarded expression`. The unmodified v35 compiler
+  reports the same.
+- Releases are built from `zed/selfhost/bins/zedc_cross/main.zed`, which builds.
+- Proposed fix: delete `cross_main.zed` if nothing uses it; otherwise handle the failure in `common.zed`.
