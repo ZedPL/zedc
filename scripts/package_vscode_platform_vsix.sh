@@ -72,10 +72,30 @@ verify_binary_target() {
       const isMacho64 = (m === 0xfeedfacf);
       const isFat = (mbe === 0xcafebabe || mbe === 0xcafebabf);
       if (!isMacho64 && !isFat) throw new Error(`${target}: not Mach-O 64 (${p})`);
+      const want = target === "darwin-x64" ? 0x01000007 : 0x0100000c;
       if (isMacho64) {
         const cpu = u32(4);
-        const want = target === "darwin-x64" ? 0x01000007 : 0x0100000c;
         if (cpu !== want) throw new Error(`${target}: Mach-O cputype=0x${cpu.toString(16)}, expected 0x${want.toString(16)}`);
+      } else {
+        const wide = mbe === 0xcafebabf;
+        const entrySize = wide ? 32 : 20;
+        const count = u32be(4);
+        if (count > Math.floor((buf.length - 8) / entrySize)) {
+          throw new Error(`${target}: truncated Mach-O architecture table (${p})`);
+        }
+        let found = false;
+        for (let i = 0; i < count; i++) {
+          const entry = 8 + i * entrySize;
+          if (u32be(entry) !== want) continue;
+          const offset = wide ? Number(buf.readBigUInt64BE(entry + 8)) : u32be(entry + 8);
+          const size = wide ? Number(buf.readBigUInt64BE(entry + 16)) : u32be(entry + 12);
+          if (offset < 8 + count * entrySize || size < 32 || offset > buf.length - size ||
+              u32(offset) !== 0xfeedfacf || u32(offset + 4) !== want) {
+            throw new Error(`${target}: invalid Mach-O slice (${p})`);
+          }
+          found = true;
+        }
+        if (!found) throw new Error(`${target}: missing matching Mach-O slice (${p})`);
       }
     } else if (target === "win32-x64" || target === "win32-arm64") {
       if (buf[0] !== 0x4d || buf[1] !== 0x5a) throw new Error(`${target}: not PE/MZ (${p})`);
