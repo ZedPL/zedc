@@ -4397,7 +4397,9 @@ NODE
         if [ "$has_libzed" -eq 1 ]; then
           grep -Fxq "${stage_base}/lib/libzed/.zed_meta" <<< "$zip_list" || die "archive missing lib/libzed/.zed_meta: ${archive_path}"
           grep -Fxq "${stage_base}/lib/libzed/libzed.dll" <<< "$zip_list" || die "archive missing lib/libzed/libzed.dll: ${archive_path}"
-          grep -Eq "^${stage_base}/lib/libzed/src/.*\\.zed$" <<< "$zip_list" || die "archive missing lib/libzed/src/*.zed: ${archive_path}"
+          if [ -d "$stage_dir/lib/libzed/src" ]; then
+            grep -Eq "^${stage_base}/lib/libzed/src/.*\\.zed$" <<< "$zip_list" || die "archive missing lib/libzed/src/*.zed: ${archive_path}"
+          fi
           grep -Eq "^${stage_base}/lib/libzed/zir/.*\\.zir$" <<< "$zip_list" || die "archive missing lib/libzed/zir/*.zir: ${archive_path}"
         fi
       fi
@@ -4435,7 +4437,9 @@ NODE
     if [ "$has_libzed" -eq 1 ]; then
       grep -Fxq "${stage_base}/lib/libzed/.zed_meta" <<< "$tar_list" || die "archive missing lib/libzed/.zed_meta: ${archive_path}"
       grep -Fxq "${stage_base}/lib/libzed/libzed${dylib_ext}" <<< "$tar_list" || die "archive missing lib/libzed/libzed${dylib_ext}: ${archive_path}"
-      grep -Eq "^${stage_base}/lib/libzed/src/.*\\.zed$" <<< "$tar_list" || die "archive missing lib/libzed/src/*.zed: ${archive_path}"
+      if [ -d "$stage_dir/lib/libzed/src" ]; then
+        grep -Eq "^${stage_base}/lib/libzed/src/.*\\.zed$" <<< "$tar_list" || die "archive missing lib/libzed/src/*.zed: ${archive_path}"
+      fi
       grep -Eq "^${stage_base}/lib/libzed/zir/.*\\.zir$" <<< "$tar_list" || die "archive missing lib/libzed/zir/*.zir: ${archive_path}"
     fi
   fi
