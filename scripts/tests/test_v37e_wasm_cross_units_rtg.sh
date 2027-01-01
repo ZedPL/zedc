@@ -137,9 +137,36 @@ work(d: Vec2M) -> f64 with units("J") = (d.x * 1.0 with units("N")) with units("
 ZEOF
 cat > "$WORK/topo_ws/src/down/reexport.zed" << 'ZEOF'
 PortCaps = [];
-import src.up.vec as uv;
+import up.vec as uv;
 type Vec2M = uv.Vec2M;
 use_it() -> f64 with units("J") = uv.work(uv.mk(1.0 with units("m"), 2.0 with units("m")));
 ZEOF
 (cd "$WORK/topo_ws" && "$ZEDC" check --no-cache src/down/reexport.zed)
+
+echo "=== [5/5] Set.union non-Set type-soundness negative control ==="
+cat > "$WORK/bad_set_union_arr.zed" << 'ZEOF'
+main() -> int {
+    s = Set().union([1, 2, 3]);
+    s.len
+}
+ZEOF
+if "$ZEDC" check --no-cache "$WORK/bad_set_union_arr.zed" >/dev/null 2>&1; then
+    echo "FAIL: Set().union([1, 2, 3]) unexpectedly passed type-checking!" >&2
+    exit 1
+fi
+echo "SET_UNION_TYPE_NEG_CONTROL_OK"
+
+echo "=== [6/6] Statement-only unit/void function return compatibility (Hello World / MainArgs) ==="
+cat > "$WORK/hello_void_unit.zed" << 'ZEOF'
+PortCaps = [#ioStdout];
+helper(x: int) { _ = x; }
+main(m: MainArgs) {
+    helper(42);
+    m.stdout <- "HELLO_UNIT_VOID_OK\n";
+}
+ZEOF
+"$ZEDC" build -O2 --no-cache "$WORK/hello_void_unit.zed" -o "$WORK/hello_void_unit"
+hello_out="$("$WORK/hello_void_unit")"
+test "$hello_out" = "HELLO_UNIT_VOID_OK"
+echo "HELLO_UNIT_VOID_OK"
 echo "ALL_V37E_RTG_TESTS_PASS"
