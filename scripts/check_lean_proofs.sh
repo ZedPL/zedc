@@ -684,16 +684,18 @@ if [ "${SELF_TEST}" -eq 1 ]; then
   exit $?
 fi
 
-# If --check-baseline-lock was requested with no explicit files, run only the baseline lock check.
-if [ "${CHECK_BASELINE_LOCK}" -eq 1 ] && [ "${CHECK_CITATIONS}" -eq 0 ] && [ "${#EXPLICIT_FILES[@]}" -eq 0 ]; then
+if [ "${CHECK_BASELINE_LOCK}" -eq 1 ]; then
   run_baseline_lock_check "${BASELINE_LOCK_PATH}" "${BASELINE_FILE_OVERRIDE}"
-  exit 0
+fi
+if [ "${CHECK_CITATIONS}" -eq 1 ]; then
+  run_citation_check "${EXPLICIT_FILES[@]}"
 fi
 
-# If --check-citations was requested (standalone), run citation check and exit.
-if [ "${CHECK_CITATIONS}" -eq 1 ] && [ "${CHECK_BASELINE_LOCK}" -eq 0 ]; then
-  run_citation_check "${EXPLICIT_FILES[@]}"
-  exit 0
+# With explicit proofs, baseline verification also requests proof compilation.
+if [ "${CHECK_BASELINE_LOCK}" -eq 1 ] || [ "${CHECK_CITATIONS}" -eq 1 ]; then
+  if [ "${#EXPLICIT_FILES[@]}" -eq 0 ] || [ "${CHECK_BASELINE_LOCK}" -eq 0 ]; then
+    exit 0
+  fi
 fi
 
 if ! command -v lean >/dev/null 2>&1; then
@@ -721,9 +723,6 @@ node "${AUDIT_JS}" check-toolchain "${REPO_ROOT}" "${LEAN_VERSION_STR}"
 
 if [ "${#EXPLICIT_FILES[@]}" -gt 0 ]; then
   PROOF_FILES=("${EXPLICIT_FILES[@]}")
-  if [ "${CHECK_BASELINE_LOCK}" -eq 1 ]; then
-    run_baseline_lock_check "${BASELINE_LOCK_PATH}" "${BASELINE_FILE_OVERRIDE}"
-  fi
 else
   cd "${REPO_ROOT}"
   run_baseline_lock_check "${BASELINE_LOCK_PATH}" "${BASELINE_FILE_OVERRIDE}"
