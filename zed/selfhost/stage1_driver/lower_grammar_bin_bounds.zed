@@ -1,0 +1,437 @@
+//! Compile-time and runtime integer field range enforcement for binary `struct ... grammar` structs (Item
+//! 106, `PortCaps = []`): guarantees out-of-range values can never be silently truncated in constructors,
+//! `with` field updates, or `serializeBytes`.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC_E, CC_GE, CC_LE};
+import intern.interner.{interner_resolve_or_empty};
+import ir.{IR_AND, IR_CMP, IR_CONST_I64, TY_I64};
+import lower_bigint.{IR_INT_CHECKED};
+import span.types.{span_int_to_dec};
+import syntax.ast.{arena_expr};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.lower_box.{emit_rt_call};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal};
+import stage1_driver.lower_grammar_codec_bin_plan.{
+    BinExtNode,
+    BinExtPlan,
+    BinPlan,
+    BinStep,
+    BinTaggedAlt,
+    BitFieldSpec,
+    bin_ext_root,
+    try_parse_bin_ext_plan,
+};
+import stage1_driver.lower_grammar_codec_find.{find_struct_grammar};
+import stage1_driver.lower_grammar_codec_lex.{BinScalar};
+import stage1_driver.lower_int_prim.{emit_int_to_prim, emit_prim_to_int};
+import stage1_driver.lower_serialize_text_fn.{emit_str_lit};
+import stage1_driver.types.{CompileErr, err_check, parse_int_lit};
+
+local type Str = Utf8String;
+
+local I64_MAX = 9223372036854775807;
+
+local I64_MIN = 0 - I64_MAX - 1;
+
+local BI_TAG_HI = 387709157961;
+
+/// Exact integer range metadata for one binary grammar struct field slot.
+struct BinFieldBound { has_bound: bool, lo: int, hi: int, bits: int, is_signed: bool, is_u64: bool }
+
+/// Returns an unbounded [BinFieldBound] (used for non-integer fields).
+bin_bound_none() -> BinFieldBound = BinFieldBound(
+    has_bound: false,
+    lo: 0,
+    hi: 0,
+    bits: 0,
+    is_signed: false,
+    is_u64: false,
+);
+
+/// Computes exact [BinFieldBound] for binary scalar [sc] with optional bitfield width [nbits] (`0` = full).
+bin_scalar_field_bound(sc: BinScalar, nbits: int) -> BinFieldBound = if nbits > 0 && nbits <= 63 {
+    is_s = match sc { (#i8 | #i16 | #i32 | #i64 | #int) -> true, _ -> false };
+    if is_s {
+        h = shl(1, nbits - 1);
+        BinFieldBound(has_bound: true, lo: 0 - h, hi: h - 1, bits: nbits, is_signed: true, is_u64: false)
+    } else {
+        hi = if nbits >= 63 then I64_MAX else shl(1, nbits) - 1;
+        BinFieldBound(has_bound: true, lo: 0, hi:, bits: nbits, is_signed: false, is_u64: false)
+    }
+} else {
+    match sc {
+        #u8 -> BinFieldBound(has_bound: true, lo: 0, hi: 255, bits: 8, is_signed: false, is_u64: false),
+        #i8 -> BinFieldBound(has_bound: true, lo: -128, hi: 127, bits: 8, is_signed: true, is_u64: false),
+        #u16 -> BinFieldBound(has_bound: true, lo: 0, hi: 65535, bits: 16, is_signed: false, is_u64: false),
+        #i16 -> BinFieldBound(
+            has_bound: true,
+            lo: -32768,
+            hi: 32767,
+            bits: 16,
+            is_signed: true,
+            is_u64: false,
+        ),
+        #u32 -> BinFieldBound(
+            has_bound: true,
+            lo: 0,
+            hi: 4294967295,
+            bits: 32,
+            is_signed: false,
+            is_u64: false,
+        ),
+        #i32 -> BinFieldBound(
+            has_bound: true,
+            lo: -2147483648,
+            hi: 2147483647,
+            bits: 32,
+            is_signed: true,
+            is_u64: false,
+        ),
+        #i64 -> BinFieldBound(
+            has_bound: true,
+            lo: I64_MIN,
+            hi: I64_MAX,
+            bits: 64,
+            is_signed: true,
+            is_u64: false,
+        ),
+        #u64 -> BinFieldBound(has_bound: true, lo: 0, hi: I64_MAX, bits: 64, is_signed: false, is_u64: true),
+        _ -> bin_bound_none(),
+    }
+};
+
+/// Computes [BinFieldBound] for a single packed [BitFieldSpec].
+bitfield_bound(bf: BitFieldSpec) -> BinFieldBound {
+    sc: BinScalar = if bf.is_signed then #i64 else #u64;
+    bin_scalar_field_bound(sc, bf.nbits)
+}
+
+local join_bounds(a: BinFieldBound, b: BinFieldBound) -> BinFieldBound = if !a.has_bound || !b.has_bound {
+    bin_bound_none()
+} else {
+    BinFieldBound(
+        has_bound: true,
+        lo: if a.lo < b.lo then a.lo else b.lo,
+        hi: if a.hi > b.hi then a.hi else b.hi,
+        bits: if a.bits > b.bits then a.bits else b.bits,
+        is_signed: a.is_signed || b.is_signed,
+        is_u64: a.is_u64 || b.is_u64,
+    )
+};
+
+local tagged_alts_bound(alts: [BinTaggedAlt]) -> BinFieldBound = if alts.len == 0 { bin_bound_none() } else {
+    loop k {
+        initial .acc = bin_bound_none();
+        initial .ok = true;
+        while k < alts.len && .ok;
+        match alts[k] {
+            #btScalar(sc, _) -> {
+                b = bin_scalar_field_bound(sc, 0);
+                if !b.has_bound {
+                    (.acc', .ok') = (bin_bound_none(), false);
+                } else {
+                    .acc' = if k == 0 then b else join_bounds(.acc, b);
+                }
+            },
+            _ -> {
+                (.acc', .ok') = (bin_bound_none(), false);
+            },
+        };
+    }.acc
+};
+
+local set_bf_bounds(bds0: [BinFieldBound], bfs: [BitFieldSpec]) -> [BinFieldBound] = loop j {
+    initial .bs = bds0;
+    while j < bfs.len;
+    bf = bfs[j];
+    if bf.slot >= 0 && bf.slot < .bs.len {
+        .bs' = .bs.set(bf.slot, bitfield_bound(bf));
+    }
+}.bs;
+
+/// Extracts per-slot [BinFieldBound]s from a fixed-width [BinPlan].
+bin_plan_field_bounds(plan: BinPlan) -> [BinFieldBound] {
+    init = for _ in 0..<plan.fields.len { bin_bound_none() };
+    loop s {
+        initial .bs = init;
+        while s < plan.steps.len;
+        .bs' = match plan.steps[s] {
+            #scalar(_, sc, _, slot) -> if slot >= 0 && slot < .bs.len {
+                .bs.set(slot, bin_scalar_field_bound(sc, 0))
+            } else { .bs },
+            #bitRun(_, _, _, bfs) -> set_bf_bounds(.bs, bfs),
+            _ -> .bs,
+        };
+    }.bs
+}
+
+/// Extracts per-slot [BinFieldBound]s from an extended [BinExtNode].
+bin_ext_node_field_bounds(nd: BinExtNode) -> [BinFieldBound] {
+    init = for _ in 0..<nd.fields.len { bin_bound_none() };
+    loop s {
+        initial .bs = init;
+        while s < nd.steps.len;
+        .bs' = match nd.steps[s] {
+            #eScalar(sc, _, slot) -> if slot >= 0 && slot < .bs.len {
+                .bs.set(slot, bin_scalar_field_bound(sc, 0))
+            } else { .bs },
+            #eBitRun(_, _, bfs) -> set_bf_bounds(.bs, bfs),
+            #eTagged(_, _, alts, _, slot) -> if slot >= 0 && slot < .bs.len {
+                .bs.set(slot, tagged_alts_bound(alts))
+            } else { .bs },
+            _ -> .bs,
+        };
+    }.bs
+}
+
+local unwrap_ast(ro: LowerRo, eid0: ExprId) -> ExprId = loop depth {
+    initial .e = eid0;
+    initial .go = eid0 >= 0;
+    while .go && depth < 8;
+    (.e', .go') = match arena_expr(ro.arena, .e) {
+        #annotated(ea) -> (ea.expr, true),
+        #withFacet(wf) -> (wf.base, true),
+        #without(wo) -> (wo.base, true),
+        _ -> (.e, false),
+    };
+}.e;
+
+local strip_underscores(s: Str) -> Str {
+    n = s.byte_len;
+    loop i {
+        initial .out = "";
+        while i < n;
+        b = s.byte_at(i) else #outOfBounds -> @sentinel 0;
+        if b != 95 {
+            .out' = .out ++ s.slice(i, i + 1);
+        }
+    }.out
+}
+
+local dec_fits_u64(raw: Str) -> bool {
+    clean = strip_underscores(raw);
+    if clean.starts_with("0x") || clean.starts_with("0X") { clean.byte_len <= 18 } else if clean.starts_with(
+        "0b",
+    )
+        || clean.starts_with("0B") { clean.byte_len <= 66 } else if clean.byte_len < 20 {
+        true
+    } else if clean.byte_len > 20 { false } else { clean <= "18446744073709551615" }
+}
+
+local fmt_bound_desc(bd: BinFieldBound) -> Str = if bd.is_u64 { "int[0..=18446744073709551615]" } else {
+    "int[" ++ span_int_to_dec(bd.lo) ++ "..=" ++ span_int_to_dec(bd.hi) ++ "]"
+};
+
+local err_bin_oor(sn: Str, fnm: Str, val_s: Str, bd: BinFieldBound) -> CompileErr = err_check(
+    "E_TYPE_MISMATCH: value `"
+        ++ val_s
+        ++ "` outside binary grammar field `"
+        ++ fnm
+        ++ "` range "
+        ++ fmt_bound_desc(bd)
+        ++ " on `"
+        ++ sn
+        ++ "`",
+);
+
+/// Compile-time check rejecting constant out-of-range literals (including BigInt literals and negative
+/// literals) passed to binary grammar field [fnm] of struct [sn].
+check_bin_arg_const(
+    ro: LowerRo,
+    b: IrBuilder,
+    sn: Str,
+    fnm: Str,
+    arg_eid: ExprId,
+    wv: int,
+    bd: BinFieldBound,
+) -> #ok | CompileErr {
+    if !bd.has_bound {
+        return #ok;
+    }
+    if wv >= 0
+        && wv < b.ops.len
+        && gi(b.ops, wv, -1) == IR_CONST_I64
+        && shr(gi(b.imm, wv, 0), 24) != BI_TAG_HI {
+        v = gi(b.imm, wv, 0);
+        ok = if bd.is_u64 then v >= 0 else v >= bd.lo && v <= bd.hi;
+        if !ok {
+            return err_bin_oor(sn, fnm, span_int_to_dec(v), bd);
+        }
+        return #ok;
+    }
+    u = unwrap_ast(ro, arg_eid);
+    if u < 0 { #ok } else {
+        match arena_expr(ro.arena, u) {
+            #int(sym) -> {
+                raw = interner_resolve_or_empty(ro.it, sym);
+                match parse_int_lit(raw) {
+                    #badInt -> if bd.is_u64 && dec_fits_u64(raw) then #ok else err_bin_oor(sn, fnm, raw, bd),
+                    v -> if bd.is_u64 || v >= bd.lo && v <= bd.hi then #ok else err_bin_oor(sn, fnm, raw, bd),
+                }
+            },
+            #unary(un) -> if un.op is #neg {
+                match arena_expr(ro.arena, unwrap_ast(ro, un.operand)) {
+                    #int(sym) -> {
+                        raw = interner_resolve_or_empty(ro.it, sym);
+                        match parse_int_lit(raw) {
+                            #badInt -> if bd.bits == 64
+                                && bd.is_signed
+                                && strip_underscores(raw) == "9223372036854775808" then #ok else err_bin_oor(
+                                sn,
+                                fnm,
+                                "-" ++ raw,
+                                bd,
+                            ),
+                            v -> if v == 0
+                                || !bd.is_u64 && 0 - v >= bd.lo && 0 - v <= bd.hi then #ok else err_bin_oor(
+                                sn,
+                                fnm,
+                                "-" ++ raw,
+                                bd,
+                            ),
+                        }
+                    },
+                    _ -> #ok,
+                }
+            } else { #ok },
+            _ -> #ok,
+        }
+    }
+}
+
+/// Emits a fail-closed runtime trap block when boolean condition [ok_v] is false (zero heap alloc on fast
+/// path).
+emit_bin_trap_unless(fc: int, em: Emit, ok_v: int, msg: Str) -> Emit {
+    if em.b.cryptosafe {
+        return em;
+    }
+    (b1, br) = irb_emit_br_placeholder(em.b, ok_v, em.b.block_start.len);
+    (b2, j_ok) = irb_emit_jmp_placeholder(irb_open_block(b1)[0]);
+    (b3, trap_blk) = irb_open_block(b2);
+    b4 = irb_patch_br_else(b3, br, trap_blk);
+    (b5, ms_v) = emit_str_lit(b4, msg);
+    (em1, _) = emit_rt_call(fc, Emit(b: b5, exts: em.exts), "s1_stderr_write", [ms_v]);
+    (b6, code1) = irb_const_i64(em1.b, 1);
+    (em2, _) = emit_rt_call(fc, Emit(b: b6, exts: em1.exts), "s1_exit_group", [code1]);
+    (b7, j_trap) = irb_emit_jmp_placeholder(em2.b);
+    (b8, cont_blk) = irb_open_block(b7);
+    b9 = irb_patch_jmp_phi(irb_patch_jmp_phi(b8, j_ok, cont_blk, [], []), j_trap, cont_blk, [], []);
+    Emit(b: b9, exts: em2.exts)
+}
+
+/// Emits runtime range validation for binary grammar field word [wv] against [bd]. Elides completely when
+/// [wv] is a proven in-range constant i64.
+emit_bin_field_range_guard(fc: int, em: Emit, wv: int, bd: BinFieldBound, msg: Str) -> Emit {
+    if !bd.has_bound || em.b.cryptosafe {
+        return em;
+    }
+    if wv >= 0
+        && wv < em.b.ops.len
+        && gi(em.b.ops, wv, -1) == IR_CONST_I64
+        && shr(gi(em.b.imm, wv, 0), 24) != BI_TAG_HI {
+        v = gi(em.b.imm, wv, 0);
+        if bd.is_u64 && v >= 0 || !bd.is_u64 && v >= bd.lo && v <= bd.hi {
+            return em;
+        }
+    }
+    if bd.is_u64 || bd.bits == 64 {
+        (e1, plo, phi) = emit_int_to_prim(fc, em, wv, 64, bd.is_signed);
+        (e2, back) = emit_prim_to_int(fc, e1, plo, phi, 64, bd.is_signed);
+        (b3, cce) = irb_const_i64(e2.b, CC_E);
+        (e3, same) = emit_rt_call(fc, Emit(b: b3, exts: e2.exts), "s1_int_cmp_slow", [wv, back, cce]);
+        emit_bin_trap_unless(fc, e3, same, msg)
+    } else {
+        (b1, lov) = irb_const_i64(em.b, bd.lo);
+        (b2, hiv) = irb_const_i64(b1, bd.hi);
+        (b3, c_lo) = irb_emit(b2, IR_CMP, TY_I64, wv, lov, CC_GE, IR_INT_CHECKED, 0);
+        (b4, c_hi) = irb_emit(b3, IR_CMP, TY_I64, wv, hiv, CC_LE, IR_INT_CHECKED, 0);
+        (b5, ok_v) = irb_emit(b4, IR_AND, TY_I64, c_lo, c_hi, 0, 0, 0);
+        emit_bin_trap_unless(fc, Emit(b: b5, exts: em.exts), ok_v, msg)
+    }
+}
+
+/// Validates and runtime-guards a `with` update on field path [path] of struct [sname] if it is a binary
+/// grammar struct.
+check_and_guard_bin_with_field(
+    ro: LowerRo,
+    em: Emit,
+    sname: Str,
+    path: [Str],
+    veid: ExprId,
+    lv: LowerVal,
+) -> Emit | CompileErr {
+    if path.len == 0 {
+        return em;
+    }
+    (r, body) = find_struct_grammar(ro, sname);
+    if body == "" {
+        return em;
+    }
+    match try_parse_bin_ext_plan(r, sname, body) {
+        (#none | #err(_)) -> em,
+        ep -> {
+            // Walk path through nested BinExtNodes if path.len > 1.
+            nd_res = loop k {
+                initial .ni = ep.root_idx;
+                initial .ok = true;
+                while k + 1 < path.len && .ok;
+                cur = ep.nodes[.ni] else #outOfBounds -> @sentinel bin_ext_root(ep);
+                seg = path[k];
+                nxt_ni = loop s {
+                    initial .h = -1;
+                    while s < cur.steps.len && .h < 0;
+                    .h' = match cur.steps[s] {
+                        #eSubStruct(_, sidx, sl) -> if sl >= 0
+                            && sl < cur.fields.len
+                            && cur.fields[sl] == seg then sidx else -1,
+                        _ -> -1,
+                    };
+                }.h;
+                if nxt_ni >= 0 {
+                    .ni' = nxt_ni;
+                } else {
+                    .ok' = false;
+                }
+            };
+            if !nd_res.ok { em } else {
+                leaf_nd = ep.nodes[nd_res.ni] else #outOfBounds -> @sentinel bin_ext_root(ep);
+                fnm = path[path.len - 1] else #outOfBounds -> @sentinel "";
+                fidx = loop k {
+                    initial .h = -1;
+                    while k < leaf_nd.fields.len && .h < 0;
+                    .h' = if leaf_nd.fields[k] == fnm then k else -1;
+                }.h;
+                if fidx < 0 { em } else {
+                    bds = bin_ext_node_field_bounds(leaf_nd);
+                    bd = bds[fidx] else #outOfBounds -> @sentinel bin_bound_none();
+                    wv = match lv { #val(v, _) -> v, _ -> -1 };
+                    if !bd.has_bound || wv < 0 { em } else {
+                        match check_bin_arg_const(ro, em.b, leaf_nd.sname, fnm, veid, wv, bd) {
+                            #err(e) -> #err(e),
+                            #ok -> emit_bin_field_range_guard(
+                                ro.mod_env.fns.len,
+                                em,
+                                wv,
+                                bd,
+                                "binary grammar field `" ++ leaf_nd.sname ++ "." ++ fnm ++ "` out of range\n",
+                            ),
+                        }
+                    }
+                }
+            }
+        },
+    }
+}

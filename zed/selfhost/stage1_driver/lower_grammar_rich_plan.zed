@@ -1,0 +1,489 @@
+//! Rich text `struct ... grammar` & union grammar planner (`PortCaps = []`): supports direct and mutual
+//! recursion, `sep` lists (`* sep`, `+ sep`, `p sep q`, `(p sep q)?`), `?` optionals (`T | #none`), nested
+//! text structs, unions mixing structs and token aliases (e.g. `Json`), and general [TokArena] fields.
+
+PortCaps = [];
+
+import intern.interner.{interner_resolve_or_empty};
+import syntax.ast.{arena_decl, arena_ty};
+import syntax.ast.ids.{TypeId};
+import syntax.ast.side.{arena_type_matching_grammar};
+import stage1_driver.lower_frames.{LowerRo};
+import stage1_driver.lower_grammar_codec_bin_plan.{try_parse_bin_ext_plan};
+import stage1_driver.lower_grammar_codec_find.{
+    find_alias,
+    find_last_alias,
+    find_struct_grammar,
+    find_token_grammar,
+};
+import stage1_driver.lower_grammar_codec_lex.{
+    GTok,
+    TextRep,
+    gtok_at,
+    lex_grammar,
+    parse_char_class,
+    parse_rep,
+};
+import stage1_driver.lower_grammar_codec_names.{has_struct_grammar, resolve_sname};
+import stage1_driver.lower_grammar_codec_plan.{has_any_grammar};
+import stage1_driver.lower_grammar_codec_tok.{parse_text_scalar_pat, skip_text_paren_group};
+import stage1_driver.lower_grammar_tok_ir.{TokArena, parse_tok_arena, parse_tok_arena_toks, tok_pat_to_arena};
+import stage1_driver.s1_types.{
+    S1Type,
+    s1_expand_alias,
+    s1_type_describe,
+    s1_union_members_env,
+    s1_union_merge,
+};
+
+local type Str = Utf8String;
+
+/// Atomic phrase element inside a rich text grammar step.
+type PhraseAtom = #paLit(Str) | #paTok(TokArena, S1Type, Str) | #paStruct(Str) | #paUnion(Str, S1Type);
+
+/// Phrase-level step in a rich text `struct ... grammar` plan (`slot = -1` if unlabeled).
+type RichTextStep = #rsLit(Str)
+    | #rsOnce(int, PhraseAtom)
+    | #rsOpt(int, PhraseAtom)
+    | #rsRep(int, PhraseAtom, Str, int);
+
+/// Compiled rich text `struct ... grammar` plan.
+struct RichTextPlan { sname: Str, steps: [RichTextStep], fields: [Str], field_types: [S1Type] }
+
+/// One alternative in a text/token union grammar (preserving AST order even when members share `S1Type`).
+type UnionAlt = #uaStruct(Str) | #uaTok(Str, TokArena, S1Type, Str);
+
+/// Compiled rich text/token union grammar plan (`type Json = JsonObj | JsonArr | JsonStr | ...`).
+struct RichUnionPlan { uname: Str, uty: S1Type, alts: [UnionAlt] }
+
+/// Returns the static value [S1Type] produced by one [PhraseAtom].
+phrase_atom_ty(a: PhraseAtom) -> S1Type = match a {
+    #paLit(_) -> #str,
+    #paTok(_, ty, _) -> ty,
+    #paStruct(sn) -> #struct(sn),
+    #paUnion(_, uty) -> uty,
+};
+
+local scalar_s1_ty(nm: Str) -> S1Type = match nm {
+    ("f64" | "f32") -> #f64,
+    ("int" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64") -> #int,
+    "bool" -> #bool,
+    _ -> #str,
+};
+
+/// Resolves the value [S1Type] of token alias [nm] in [ro] (`#str` unless backed by a scalar type).
+resolve_rich_tok_s1_ty(ro: LowerRo, nm: Str) -> S1Type {
+    (r, tid) = find_last_alias(ro, nm);
+    if tid < 0 { #str } else {
+        bt = match arena_ty(r.arena, tid) { #range(rg) -> rg.base, _ -> tid };
+        match arena_ty(r.arena, bt) {
+            #name(segs) -> if segs.len > 0 {
+                scalar_s1_ty(interner_resolve_or_empty(r.it, segs[segs.len - 1]))
+            } else { #str },
+            _ -> #str,
+        }
+    }
+}
+
+local type_name_from_tid(ro: LowerRo, tid: TypeId) -> Str = match arena_ty(ro.arena, tid) {
+    #name(segs) -> if segs.len == 0 { "" } else {
+        parts = for s in segs { interner_resolve_or_empty(ro.it, s) };
+        full = parts.concat(".");
+        if ro.mod_env.struct_canon.contains(full) || ro.mod_env.alias_canon.contains(full) { full } else {
+            parts.last() else #none -> @sentinel ""
+        }
+    },
+    _ -> "",
+};
+
+local resolve_union_alt(r: LowerRo, mnm: Str) -> (UnionAlt, S1Type, bool) | #none {
+    sn = resolve_sname(r, mnm);
+    if sn != "" && has_struct_grammar(r, sn) { (#uaStruct(sn), #struct(sn), true) } else {
+        (tr, tbody) = find_token_grammar(r, mnm);
+        if tbody != "" {
+            match parse_tok_arena(tr, tbody, 0) {
+                #none -> #none,
+                arena -> {
+                    fty = resolve_rich_tok_s1_ty(r, mnm);
+                    (#uaTok(mnm, arena, fty, ""), fty, false)
+                },
+            }
+        } else {
+            match parse_text_scalar_pat(mnm) {
+                #none -> #none,
+                (tp, fty) -> (#uaTok(mnm, tok_pat_to_arena(tp), fty, mnm), fty, false),
+            }
+        }
+    }
+}
+
+/// Resolves a text/token union type alias [raw_nm] in [ro] into a [RichUnionPlan], preserving exact AST
+/// member order (even when multiple token aliases like `JsonStr | JsonNum | JsonLit` share `#str`).
+lookup_rich_union_plan(ro: LowerRo, raw_nm: Str) -> RichUnionPlan | #none {
+    (r, tid) = find_alias(ro, raw_nm);
+    if tid < 0 || !(arena_type_matching_grammar(r.arena, tid) is #none) { #none } else {
+        match arena_ty(r.arena, tid) {
+            #or(ms) -> if ms.len < 2 { #none } else {
+                st = loop k {
+                    initial .alts: [UnionAlt] = [];
+                    initial .uty: S1Type | #none = #none;
+                    initial .has_g = false;
+                    initial .ok = true;
+                    while k < ms.len && .ok;
+                    mnm = type_name_from_tid(r, ms[k]);
+                    if mnm == "" {
+                        .ok' = false;
+                    } else {
+                        match resolve_union_alt(r, mnm) {
+                            #none -> {
+                                .ok' = false;
+                            },
+                            (alt, mty, is_st) -> {
+                                u2 = match .uty { #none -> mty, prev -> s1_union_merge(prev, mty) };
+                                (.alts', .uty', .has_g') = (.alts.push(alt), u2, .has_g || is_st);
+                            },
+                        };
+                    }
+                };
+                if !st.ok || !st.has_g { #none } else {
+                    canon = match ro.mod_env.alias_canon.get(raw_nm) { #notFound -> raw_nm, c -> c };
+                    uty = match ro.mod_env.aliases.get(canon) {
+                        #notFound -> st.uty else #none -> #any,
+                        et -> s1_expand_alias(ro.mod_env.aliases, et),
+                    };
+                    RichUnionPlan(uname: canon, uty:, alts: st.alts)
+                }
+            },
+            _ -> #none,
+        }
+    }
+}
+
+local s1_union_same_members(ro: LowerRo, a: S1Type, b: S1Type) -> bool {
+    ma = s1_union_members_env(ro.mod_env.aliases, a);
+    mb = s1_union_members_env(ro.mod_env.aliases, b);
+    if ma.len != mb.len || ma.len < 2 { false } else {
+        loop i {
+            initial .all = true;
+            while i < ma.len && .all;
+            md = s1_type_describe(ma[i]);
+            .all' = loop j {
+                initial .h = false;
+                while j < mb.len && !.h;
+                .h' = md == s1_type_describe(mb[j]);
+            }.h;
+        }.all
+    }
+}
+
+local find_union_in_ro(ro: LowerRo, target_ty: S1Type) -> RichUnionPlan | #none = loop d {
+    initial .hit: RichUnionPlan | #none = #none;
+    while d < ro.arena.decls.len && .hit is #none;
+    dd = match arena_decl(ro.arena, d) { #annotated(da) -> arena_decl(ro.arena, da.decl), x -> x };
+    .hit' = match dd {
+        #typeAlias(ta) -> {
+            anm = interner_resolve_or_empty(ro.it, ta.name);
+            match lookup_rich_union_plan(ro, anm) {
+                #none -> #none,
+                up -> if s1_union_same_members(ro, up.uty, target_ty) then up else #none,
+            }
+        },
+        _ -> #none,
+    };
+}.hit;
+
+/// Finds a [RichUnionPlan] in [ro] or any imported unit view whose expanded union type matches [uty].
+find_rich_union_plan_by_ty(ro: LowerRo, uty: S1Type) -> RichUnionPlan | #none {
+    if !has_any_grammar(ro) {
+        return #none;
+    }
+    exp = s1_expand_alias(ro.mod_env.aliases, uty);
+    if !(exp is #union(_)) {
+        return #none;
+    }
+    match find_union_in_ro(ro, exp) {
+        #none -> loop u {
+            initial .hit: RichUnionPlan | #none = #none;
+            while u < ro.unit_views.len && .hit is #none;
+            uv = ro.unit_views[u];
+            r = ro with { arena = uv.arena, it = uv.it, mod_env = uv.scope };
+            .hit' = find_union_in_ro(r, exp);
+        }.hit,
+        up -> up,
+    }
+}
+
+local parse_opt_lbl_r(ts: [GTok], i: int) -> (Str, int) = match gtok_at(ts, i) {
+    #ident(n) -> if gtok_at(ts, i + 1) is #colon then (n, i + 2) else ("", i),
+    _ -> ("", i),
+};
+
+local skip_text_with_clauses(ts: [GTok], i0: int) -> (int, bool) {
+    st = loop {
+        initial .i = i0;
+        initial .ok = true;
+        initial .go = true;
+        while .i < ts.len && .go && .ok;
+        is_w = match gtok_at(ts, .i) { #ident(w) -> w == "with", #comma -> .i > i0, _ -> false };
+        if !is_w {
+            .go' = false;
+        } else {
+            fnm = match gtok_at(ts, .i + 1) { #ident(n) -> n, _ -> "" };
+            if !(gtok_at(ts, .i + 2) is #lParen) {
+                .ok' = false;
+            } else if fnm == "endian"
+                || fnm == "bits"
+                || fnm == "bitorder"
+                || fnm == "length"
+                || fnm == "tagged" {
+                .ok' = false;
+            } else {
+                (closed, nxt) = skip_text_paren_group(ts, .i + 2);
+                if !closed {
+                    .ok' = false;
+                } else {
+                    .i' = nxt;
+                }
+            }
+        }
+    };
+    (st.i, st.ok)
+}
+
+local parse_opt_sep(ts: [GTok], i: int) -> (bool, Str, int) = match gtok_at(ts, i) {
+    #ident(w) -> if w == "sep" {
+        match gtok_at(ts, i + 1) {
+            #str(s) -> if s.byte_len > 0 then (true, s, i + 2) else (false, "", i),
+            _ -> (false, "", i),
+        }
+    } else { (false, "", i) },
+    _ -> (false, "", i),
+};
+
+local resolve_phrase_ident(ro: LowerRo, nm: Str) -> PhraseAtom | #none {
+    sn = resolve_sname(ro, nm);
+    if sn != "" && has_struct_grammar(ro, sn) { #paStruct(sn) } else {
+        match lookup_rich_union_plan(ro, nm) {
+            #none -> match parse_text_scalar_pat(nm) {
+                #none -> {
+                    (tr, tbody) = find_token_grammar(ro, nm);
+                    if tbody == "" { #none } else {
+                        match parse_tok_arena(tr, tbody, 0) {
+                            #none -> #none,
+                            arena -> #paTok(arena, resolve_rich_tok_s1_ty(ro, nm), ""),
+                        }
+                    }
+                },
+                (tp, fty) -> #paTok(tok_pat_to_arena(tp), fty, nm),
+            },
+            up -> #paUnion(up.uname, up.uty),
+        }
+    }
+}
+
+/// Checks whether parenthesized slice `inner` is `<elem> sep "<lit>"` (`(p sep ",")?` or `(p sep ",")`).
+local try_parse_paren_sep(ro: LowerRo, inner: [GTok]) -> (PhraseAtom, Str) | #none {
+    sep_i = loop k {
+        initial .d = 0;
+        initial .hit = -1;
+        while k < inner.len && .hit < 0;
+        t = gtok_at(inner, k);
+        if .d == 0 && match t { #ident(w) -> w == "sep", _ -> false } {
+            .hit' = k;
+        } else {
+            .d' = if t is #lParen then .d + 1 else if t is #rParen then .d - 1 else .d;
+        }
+    }.hit;
+    if sep_i <= 0 || sep_i + 2 != inner.len { #none } else {
+        match gtok_at(inner, sep_i + 1) {
+            #str(slit) -> if slit.byte_len == 0 { #none } else {
+                lhs = inner.slice(0, sep_i);
+                if lhs.len == 1 {
+                    match gtok_at(lhs, 0) {
+                        #ident(nm) -> match resolve_phrase_ident(ro, nm) {
+                            #none -> match parse_tok_arena_toks(ro, lhs, 0) {
+                                #none -> #none,
+                                ta -> (#paTok(ta, #str, ""), slit),
+                            },
+                            pa -> (pa, slit),
+                        },
+                        _ -> #none,
+                    }
+                } else {
+                    match parse_tok_arena_toks(ro, lhs, 0) {
+                        #none -> #none,
+                        ta -> (#paTok(ta, #str, ""), slit),
+                    }
+                }
+            },
+            _ -> #none,
+        }
+    }
+}
+
+local make_step_from_atom(slot: int, atom: PhraseAtom, rep: TextRep, has_sep: bool, sep_lit: Str) -> (
+    RichTextStep,
+    S1Type,
+) {
+    aty = phrase_atom_ty(atom);
+    if has_sep {
+        mn = if rep is #zeroOrMore then 0 else 1;
+        (#rsRep(slot, atom, sep_lit, mn), #array(aty))
+    } else {
+        match rep {
+            #once -> (#rsOnce(slot, atom), aty),
+            #optional -> (#rsOpt(slot, atom), s1_union_merge(aty, #atom("none"))),
+            #zeroOrMore -> (#rsRep(slot, atom, "", 0), #array(aty)),
+            #oneOrMore -> (#rsRep(slot, atom, "", 1), #array(aty)),
+        }
+    }
+}
+
+local looks_text_grammar_ts(ts: [GTok]) -> bool = loop k {
+    initial .hit = false;
+    while k < ts.len && !.hit;
+    .hit' = match gtok_at(ts, k) {
+        (#str(_) | #qmark) -> true,
+        #ident(nm) -> nm == "sep" || !(parse_char_class(nm) is #none),
+        _ -> false,
+    };
+}.hit;
+
+/// Parses a rich text `struct ... grammar` body into a [RichTextPlan] (or `#none` if binary/unsupported).
+parse_rich_text_plan(ro: LowerRo, sname: Str, body: Str) -> RichTextPlan | #none {
+    ts = lex_grammar(body);
+    if ts.len == 0 {
+        return #none;
+    }
+    // Fail closed for binary grammars (binary plans take precedence).
+    if !looks_text_grammar_ts(ts) && !(try_parse_bin_ext_plan(ro, sname, body) is #none) {
+        return #none;
+    }
+    st = loop {
+        initial .i = 0;
+        initial .steps: [RichTextStep] = [];
+        initial .fields: [Str] = [];
+        initial .ftys: [S1Type] = [];
+        initial .seen: Set(Str) = Set();
+        initial .ok = true;
+        while .i < ts.len && .ok;
+        (lbl, i1) = parse_opt_lbl_r(ts, .i);
+        if lbl != "" && .seen.contains(lbl) {
+            .ok' = false;
+        } else {
+            slot = if lbl != "" then .fields.len else -1;
+            match gtok_at(ts, i1) {
+                #str(s) -> {
+                    (rep, i2) = parse_rep(ts, i1 + 1);
+                    (i3, wok) = skip_text_with_clauses(ts, i2);
+                    if !wok {
+                        .ok' = false;
+                    } else if rep is #once && lbl == "" {
+                        (.steps', .i') = (.steps.push(#rsLit(s)), i3);
+                    } else if rep is #once || rep is #optional {
+                        (step, fty) = make_step_from_atom(slot, #paLit(s), rep, false, "");
+                        (.fields', .ftys', .seen') = if lbl != "" {
+                            (.fields.push(lbl), .ftys.push(fty), .seen.insert(lbl))
+                        } else { (.fields, .ftys, .seen) };
+                        (.steps', .i') = (.steps.push(step), i3);
+                    } else {
+                        .ok' = false;
+                    }
+                },
+                #lParen -> {
+                    (closed, i2) = skip_text_paren_group(ts, i1);
+                    if !closed {
+                        .ok' = false;
+                    } else {
+                        inner = ts.slice(i1 + 1, i2 - 1);
+                        (rep, i3) = parse_rep(ts, i2);
+                        (has_sep, sep_lit, i4) = parse_opt_sep(ts, i3);
+                        (i5, wok) = skip_text_with_clauses(ts, i4);
+                        if !wok {
+                            .ok' = false;
+                        } else {
+                            match try_parse_paren_sep(ro, inner) {
+                                (pa, psep) -> if has_sep || rep is #zeroOrMore || rep is #oneOrMore {
+                                    .ok' = false;
+                                } else {
+                                    mn = if rep is #optional then 0 else 1;
+                                    fty: S1Type = #array(phrase_atom_ty(pa));
+                                    (.fields', .ftys', .seen') = if lbl != "" {
+                                        (.fields.push(lbl), .ftys.push(fty), .seen.insert(lbl))
+                                    } else { (.fields, .ftys, .seen) };
+                                    (.steps', .i') = (.steps.push(#rsRep(slot, pa, psep, mn)), i5);
+                                },
+                                #none -> match parse_tok_arena_toks(ro, ts.slice(i1, i3), 0) {
+                                    #none -> {
+                                        .ok' = false;
+                                    },
+                                    ta -> {
+                                        pa: PhraseAtom = #paTok(ta, #str, "");
+                                        (step, fty) = if has_sep {
+                                            (#rsRep(slot, pa, sep_lit, 1), #array(#str))
+                                        } else { (#rsOnce(slot, pa), #str) };
+                                        (.fields', .ftys', .seen') = if lbl != "" {
+                                            (.fields.push(lbl), .ftys.push(fty), .seen.insert(lbl))
+                                        } else { (.fields, .ftys, .seen) };
+                                        (.steps', .i') = (.steps.push(step), i5);
+                                    },
+                                },
+                            };
+                        }
+                    }
+                },
+                #ident(nm) -> if nm == "bytes" || nm == "Bytes" {
+                    .ok' = false;
+                } else {
+                    (rep, i2) = parse_rep(ts, i1 + 1);
+                    (has_sep, sep_lit, i3) = parse_opt_sep(ts, i2);
+                    (i4, wok) = skip_text_with_clauses(ts, i3);
+                    if !wok {
+                        .ok' = false;
+                    } else if !(parse_char_class(nm) is #none) {
+                        match parse_tok_arena_toks(ro, ts.slice(i1, i2), 0) {
+                            #none -> {
+                                .ok' = false;
+                            },
+                            ta -> {
+                                pa: PhraseAtom = #paTok(ta, #str, "");
+                                (step, fty) = if has_sep {
+                                    (#rsRep(slot, pa, sep_lit, 1), #array(#str))
+                                } else { (#rsOnce(slot, pa), #str) };
+                                (.fields', .ftys', .seen') = if lbl != "" {
+                                    (.fields.push(lbl), .ftys.push(fty), .seen.insert(lbl))
+                                } else { (.fields, .ftys, .seen) };
+                                (.steps', .i') = (.steps.push(step), i4);
+                            },
+                        };
+                    } else {
+                        match resolve_phrase_ident(ro, nm) {
+                            #none -> {
+                                .ok' = false;
+                            },
+                            pa -> {
+                                (step, fty) = make_step_from_atom(slot, pa, rep, has_sep, sep_lit);
+                                (.fields', .ftys', .seen') = if lbl != "" {
+                                    (.fields.push(lbl), .ftys.push(fty), .seen.insert(lbl))
+                                } else { (.fields, .ftys, .seen) };
+                                (.steps', .i') = (.steps.push(step), i4);
+                            },
+                        };
+                    }
+                },
+                _ -> {
+                    .ok' = false;
+                },
+            };
+        }
+    };
+    if st.ok && st.steps.len > 0 {
+        RichTextPlan(sname:, steps: st.steps, fields: st.fields, field_types: st.ftys)
+    } else { #none }
+}
+
+/// Resolves the [RichTextPlan] for struct [sname] in [ro], or `#none`.
+lookup_rich_text_plan(ro: LowerRo, sname: Str) -> RichTextPlan | #none {
+    (r, body) = find_struct_grammar(ro, sname);
+    if body == "" then #none else parse_rich_text_plan(r, sname, body)
+}

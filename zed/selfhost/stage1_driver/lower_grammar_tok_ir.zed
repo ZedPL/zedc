@@ -1,0 +1,450 @@
+//! General token-pattern AST/IR, longest-first literal alternation, char-class collapsing, and first-byte
+//! overlap analysis (`PortCaps = []`) for Item 107(g) backtracking token & phrase matching.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import stage1_driver.lower_frames.{LowerRo};
+import stage1_driver.lower_grammar_codec_find.{find_token_grammar};
+import stage1_driver.lower_grammar_codec_lex.{
+    CharClass,
+    GTok,
+    TextRep,
+    gtok_at,
+    lex_grammar,
+    parse_char_class,
+    parse_rep,
+};
+import stage1_driver.lower_grammar_codec_tok.{TokPat, TokStep, parse_text_scalar_pat, skip_text_paren_group};
+import stage1_driver.lower_grammar_tok_first.{
+    FirstBytes,
+    char_class_overlaps_fb,
+    fb_any,
+    fb_empty,
+    fb_merge,
+    first_bytes_overlap,
+};
+
+local type Str = Utf8String;
+
+local MAX_TOK_IR_DEPTH = 8;
+
+/// Flat arena node for a token matching-grammar expression (`max_r = -1` means unbounded repetition).
+type TokNode = #tnEmpty
+    | #tnLit(Str)
+    | #tnClass(CharClass)
+    | #tnSeq([int])
+    | #tnAlt([int])
+    | #tnRep(int, int, int);
+
+/// Compiled flat arena token-pattern IR with root node index [root].
+struct TokArena { nodes: [TokNode], root: int }
+
+local push_tn(ns: [TokNode], nd: TokNode) -> ([TokNode], int) = (ns.push(nd), ns.len);
+
+local tn_at(ns: [TokNode], id: int) -> TokNode = ns[id] else #outOfBounds -> @sentinel #tnEmpty;
+
+/// Returns `true` iff node [id] in [ns] can match the empty string.
+tok_node_nullable(ns: [TokNode], id: int, depth: int) -> bool = if depth > 48 { false } else {
+    match tn_at(ns, id) {
+        #tnEmpty -> true,
+        #tnLit(s) -> s.byte_len == 0,
+        #tnClass(_) -> false,
+        #tnRep(c, mn, _) -> mn == 0 || tok_node_nullable(ns, c, depth + 1),
+        #tnSeq(xs) -> loop k {
+            initial .all = true;
+            while k < xs.len && .all;
+            .all' = tok_node_nullable(ns, gi(xs, k, 0), depth + 1);
+        }.all,
+        #tnAlt(xs) -> loop k {
+            initial .any = false;
+            while k < xs.len && !.any;
+            .any' = tok_node_nullable(ns, gi(xs, k, 0), depth + 1);
+        }.any,
+    }
+};
+
+/// Computes [FirstBytes] of node [id] in [ns].
+tok_node_first(ns: [TokNode], id: int, depth: int) -> FirstBytes = if depth > 48 { fb_any() } else {
+    match tn_at(ns, id) {
+        #tnEmpty -> fb_empty(),
+        #tnLit(s) -> if s.byte_len == 0 { fb_empty() } else {
+            FirstBytes(any_byte: false, classes: [], bytes: [s.byte_at(0) else #outOfBounds -> @sentinel 0])
+        },
+        #tnClass(cc) -> if cc is #any then fb_any() else FirstBytes(
+            any_byte: false,
+            classes: [cc],
+            bytes: [],
+        ),
+        #tnRep(c, _, _) -> tok_node_first(ns, c, depth + 1),
+        #tnAlt(xs) -> loop k {
+            initial .acc = fb_empty();
+            while k < xs.len;
+            .acc' = fb_merge(.acc, tok_node_first(ns, gi(xs, k, 0), depth + 1));
+        }.acc,
+        #tnSeq(xs) -> loop k {
+            initial .acc = fb_empty();
+            initial .go = true;
+            while k < xs.len && .go;
+            cid = gi(xs, k, 0);
+            .acc' = fb_merge(.acc, tok_node_first(ns, cid, depth + 1));
+            .go' = tok_node_nullable(ns, cid, depth + 1);
+        }.acc,
+    }
+};
+
+/// Computes [FirstBytes] of sequence tail `items[idx..]`, plus optional stop literal [end_lit].
+tok_tail_first(ns: [TokNode], items: [int], idx: int, end_lit: Str, end_ws: bool) -> FirstBytes {
+    st = loop {
+        initial .k = idx;
+        initial .acc = fb_empty();
+        initial .go = true;
+        while .k < items.len && .go;
+        cid = gi(items, .k, 0);
+        .acc' = fb_merge(.acc, tok_node_first(ns, cid, 0));
+        .go' = tok_node_nullable(ns, cid, 0);
+        .k' = .k + 1;
+    };
+    if !st.go || end_lit.byte_len == 0 { st.acc } else {
+        b0 = end_lit.byte_at(0) else #outOfBounds -> @sentinel 0;
+        ef = FirstBytes(any_byte: false, classes: if end_ws then [#space] else [], bytes: [b0]);
+        fb_merge(st.acc, ef)
+    }
+}
+
+/// Returns `true` iff any pair of alternatives in [alts] share a possible starting byte (or any alt is
+/// nullable), meaning full continuation backtracking is required.
+tok_alts_overlap(ns: [TokNode], alts: [int]) -> bool {
+    fs = for k in 0..<alts.len { tok_node_first(ns, gi(alts, k, 0), 0) };
+    loop i {
+        initial .ov = false;
+        while i < fs.len && !.ov;
+        if tok_node_nullable(ns, gi(alts, i, 0), 0) {
+            .ov' = true;
+        } else {
+            fi = fs[i];
+            .ov' = loop j {
+                initial .m = false;
+                while j < fs.len && !.m;
+                if j > i {
+                    .m' = first_bytes_overlap(fi, fs[j]);
+                }
+            }.m;
+        }
+    }.ov
+}
+
+/// Imports nodes from sub-arena [sub] into [ns0], returning `(merged_nodes, remapped_root)`.
+local import_sub_arena(ns0: [TokNode], sub: TokArena) -> ([TokNode], int) {
+    base = ns0.len;
+    ns1 = loop k {
+        initial .ns = ns0;
+        while k < sub.nodes.len;
+        nd: TokNode = match sub.nodes[k] {
+            #tnSeq(xs) -> #tnSeq(for j in 0..<xs.len { gi(xs, j, 0) + base }),
+            #tnAlt(xs) -> #tnAlt(for j in 0..<xs.len { gi(xs, j, 0) + base }),
+            #tnRep(c, mn, mx) -> #tnRep(c + base, mn, mx),
+            other -> other,
+        };
+        .ns' = .ns.push(nd);
+    }.ns;
+    (ns1, sub.root + base)
+}
+
+/// Collapses pure single-byte literal / char-class alternations into one `#tnClass(#oneOf(...))`, and sorts
+/// pure string-literal alternations longest-first so `("a" | "ab")` tries `"ab"` before `"a"`.
+local build_alt_node(ns0: [TokNode], alts: [int]) -> ([TokNode], int) {
+    if alts.len == 0 {
+        return push_tn(ns0, #tnEmpty);
+    }
+    if alts.len == 1 {
+        return (ns0, gi(alts, 0, 0));
+    }
+    // Try collapsing all alternatives into one CharClass (`#oneOf`).
+    cs = loop k {
+        initial .ccs: [CharClass] = [];
+        initial .chs: [int] = [];
+        initial .ok = true;
+        while k < alts.len && .ok;
+        match tn_at(ns0, gi(alts, k, 0)) {
+            #tnClass(cc) -> {
+                .ccs' = .ccs.push(cc);
+            },
+            #tnLit(s) -> if s.byte_len == 1 {
+                c = s.byte_at(0) else #outOfBounds -> @sentinel -1;
+                if c >= 0 && c < 128 {
+                    .chs' = .chs.push(c);
+                } else {
+                    .ok' = false;
+                }
+            } else {
+                .ok' = false;
+            },
+            _ -> {
+                .ok' = false;
+            },
+        };
+    };
+    if cs.ok {
+        return push_tn(ns0, #tnClass(#oneOf(cs.ccs, cs.chs)));
+    }
+    // Check if all alternatives are string literals; if so, sort descending by byte_len (stable insertion).
+    all_lit = loop k {
+        initial .ok = true;
+        while k < alts.len && .ok;
+        .ok' = tn_at(ns0, gi(alts, k, 0)) is #tnLit(_);
+    }.ok;
+    ord = if !all_lit { alts } else {
+        loop i {
+            initial .arr = alts;
+            while i < alts.len;
+            cur = gi(.arr, i, 0);
+            clen = match tn_at(ns0, cur) { #tnLit(s) -> s.byte_len, _ -> 0 };
+            ins = loop {
+                initial .j = i;
+                initial .a = .arr;
+                initial .go = true;
+                while .j > 0 && .go;
+                prev = gi(.a, .j - 1, 0);
+                plen = match tn_at(ns0, prev) { #tnLit(s) -> s.byte_len, _ -> 0 };
+                if plen < clen {
+                    a1 = .a.set(.j, prev) else #outOfBounds -> @sentinel .a;
+                    a2 = a1.set(.j - 1, cur) else #outOfBounds -> @sentinel a1;
+                    (.a', .j') = (a2, .j - 1);
+                } else {
+                    .go' = false;
+                }
+            };
+            .arr' = ins.a;
+        }.arr
+    };
+    push_tn(ns0, #tnAlt(ord))
+}
+
+/// Converts a legacy [TokPat] into a [TokArena].
+tok_pat_to_arena(pat: TokPat) -> TokArena {
+    match pat {
+        #tokAlts(lits) -> {
+            st = loop k {
+                initial .ns: [TokNode] = [];
+                initial .ids: [int] = [];
+                while k < lits.len;
+                (ns1, id) = push_tn(.ns, #tnLit(lits[k]));
+                (.ns', .ids') = (ns1, .ids.push(id));
+            };
+            (ns2, root) = build_alt_node(st.ns, st.ids);
+            TokArena(nodes: ns2, root:)
+        },
+        #tokSeq(steps) -> {
+            (ns1, root) = tok_steps_to_nodes([], steps);
+            TokArena(nodes: ns1, root:)
+        },
+    }
+}
+
+local tok_steps_to_nodes(ns0: [TokNode], steps: [TokStep]) -> ([TokNode], int) {
+    st = loop k {
+        initial .ns = ns0;
+        initial .ids: [int] = [];
+        while k < steps.len;
+        (ns1, id) = match steps[k] {
+            #tLit(s) -> push_tn(.ns, #tnLit(s)),
+            #tLitOpt(s) -> {
+                (na, lid) = push_tn(.ns, #tnLit(s));
+                push_tn(na, #tnRep(lid, 0, 1))
+            },
+            #tClass(cc, rep) -> {
+                (na, cid) = push_tn(.ns, #tnClass(cc));
+                match rep {
+                    #once -> (na, cid),
+                    #optional -> push_tn(na, #tnRep(cid, 0, 1)),
+                    #zeroOrMore -> push_tn(na, #tnRep(cid, 0, -1)),
+                    #oneOrMore -> push_tn(na, #tnRep(cid, 1, -1)),
+                }
+            },
+            #tAlts(lits) -> {
+                al = loop j {
+                    initial .na = .ns;
+                    initial .aids: [int] = [];
+                    while j < lits.len;
+                    (nb, lid) = push_tn(.na, #tnLit(lits[j]));
+                    (.na', .aids') = (nb, .aids.push(lid));
+                };
+                build_alt_node(al.na, al.aids)
+            },
+            #tOpt(sub) -> {
+                (na, sid) = tok_steps_to_nodes(.ns, sub);
+                push_tn(na, #tnRep(sid, 0, 1))
+            },
+        };
+        (.ns', .ids') = (ns1, .ids.push(id));
+    };
+    if st.ids.len == 0 { push_tn(st.ns, #tnEmpty) } else if st.ids.len == 1 {
+        (st.ns, gi(st.ids, 0, 0))
+    } else { push_tn(st.ns, #tnSeq(st.ids)) }
+}
+
+local parse_ta_primary(ro: LowerRo, ts: [GTok], i: int, ns0: [TokNode], depth: int) -> ([TokNode], int, int)
+    | #none = match gtok_at(ts, i) {
+    #str(s) -> {
+        (ns1, id) = push_tn(ns0, #tnLit(s));
+        (ns1, id, i + 1)
+    },
+    #lParen -> {
+        (closed, n1) = skip_text_paren_group(ts, i);
+        if !closed { #none } else {
+            inner = ts.slice(i + 1, n1 - 1);
+            match parse_ta_alt(ro, inner, ns0, depth + 1) { #none -> #none, (ns1, id) -> (ns1, id, n1) }
+        }
+    },
+    #ident(nm) -> match parse_char_class(nm) {
+        #none -> match parse_text_scalar_pat(nm) {
+            #none -> {
+                (r, body) = find_token_grammar(ro, nm);
+                match parse_tok_arena(r, body, depth + 1) {
+                    #none -> #none,
+                    sub -> {
+                        (ns1, id) = import_sub_arena(ns0, sub);
+                        (ns1, id, i + 1)
+                    },
+                }
+            },
+            (tpat, _) -> {
+                (ns1, id) = import_sub_arena(ns0, tok_pat_to_arena(tpat));
+                (ns1, id, i + 1)
+            },
+        },
+        cc -> {
+            (ns1, id) = push_tn(ns0, #tnClass(cc));
+            (ns1, id, i + 1)
+        },
+    },
+    _ -> #none,
+};
+
+local parse_ta_seq(ro: LowerRo, ts: [GTok], ns0: [TokNode], depth: int) -> ([TokNode], int) | #none {
+    st = loop {
+        initial .i = 0;
+        initial .ns = ns0;
+        initial .ids: [int] = [];
+        initial .ok = ts.len > 0;
+        while .i < ts.len && .ok;
+        match parse_ta_primary(ro, ts, .i, .ns, depth) {
+            #none -> {
+                .ok' = false;
+            },
+            (ns1, base_id, i1) -> {
+                rep_st = loop {
+                    initial .j = i1;
+                    initial .rns = ns1;
+                    initial .cur = base_id;
+                    initial .rok = true;
+                    initial .go = true;
+                    while .j < ts.len && .go && .rok;
+                    (rep, j2) = parse_rep(ts, .j);
+                    match rep {
+                        #once -> {
+                            .go' = false;
+                        },
+                        #optional -> {
+                            (na, nid) = push_tn(.rns, #tnRep(.cur, 0, 1));
+                            (.rns', .cur', .j') = (na, nid, j2);
+                        },
+                        (#zeroOrMore | #oneOrMore) -> if tok_node_nullable(.rns, .cur, 0) {
+                            .rok' = false;
+                        } else {
+                            mn = if rep is #zeroOrMore then 0 else 1;
+                            (na, nid) = push_tn(.rns, #tnRep(.cur, mn, -1));
+                            (.rns', .cur', .j') = (na, nid, j2);
+                        },
+                    };
+                };
+                if !rep_st.rok {
+                    .ok' = false;
+                } else {
+                    (.ns', .ids', .i') = (rep_st.rns, .ids.push(rep_st.cur), rep_st.j);
+                }
+            },
+        };
+    };
+    if !st.ok || st.ids.len == 0 { #none } else if st.ids.len == 1 { (st.ns, gi(st.ids, 0, 0)) } else {
+        push_tn(st.ns, #tnSeq(st.ids))
+    }
+}
+
+local split_top_pipes(ts: [GTok]) -> [[GTok]] {
+    st = loop k {
+        initial .d = 0;
+        initial .cur: [GTok] = [];
+        initial .out: [[GTok]] = [];
+        while k < ts.len;
+        t = gtok_at(ts, k);
+        if .d == 0 && t is #pipe {
+            (.out', .cur') = (.out.push(.cur), []);
+        } else {
+            .d' = if t is #lParen then .d + 1 else if t is #rParen then .d - 1 else .d;
+            .cur' = .cur.push(t);
+        }
+    };
+    if st.cur.len > 0 || st.out.len > 0 then st.out.push(st.cur) else []
+}
+
+local parse_ta_alt(ro: LowerRo, ts: [GTok], ns0: [TokNode], depth: int) -> ([TokNode], int) | #none {
+    if depth > MAX_TOK_IR_DEPTH || ts.len == 0 {
+        return #none;
+    }
+    groups = split_top_pipes(ts);
+    if groups.len == 0 { #none } else if groups.len == 1 { parse_ta_seq(ro, groups[0], ns0, depth) } else {
+        st = loop k {
+            initial .ns = ns0;
+            initial .aids: [int] = [];
+            initial .ok = true;
+            while k < groups.len && .ok;
+            match parse_ta_seq(ro, groups[k], .ns, depth) {
+                #none -> {
+                    .ok' = false;
+                },
+                (ns1, id) -> {
+                    (.ns', .aids') = (ns1, .aids.push(id));
+                },
+            };
+        };
+        if !st.ok { #none } else { build_alt_node(st.ns, st.aids) }
+    }
+}
+
+/// Parses a token matching-grammar token slice [ts] into a [TokArena], or `#none`.
+parse_tok_arena_toks(ro: LowerRo, ts: [GTok], depth: int) -> TokArena | #none = match parse_ta_alt(
+    ro,
+    ts,
+    [],
+    depth,
+) {
+    #none -> #none,
+    (nodes, root) -> TokArena(nodes:, root:),
+};
+
+/// Parses a token matching-grammar body string [body] into a [TokArena], or `#none`.
+parse_tok_arena(ro: LowerRo, body: Str, depth: int) -> TokArena | #none = if body == "" { #none } else {
+    parse_tok_arena_toks(ro, lex_grammar(body), depth)
+};
+
+/// Returns `true` iff [arena] contains an unbounded repetition or overlapping alternation that could greedily
+/// consume or mis-commit past a following literal [stop_lit].
+tok_arena_needs_stop_lit(arena: TokArena, stop_lit: Str) -> bool = if stop_lit.byte_len == 0 { false } else {
+    b0 = stop_lit.byte_at(0) else #outOfBounds -> @sentinel 0;
+    sfb = FirstBytes(any_byte: false, classes: [], bytes: [b0]);
+    loop k {
+        initial .hit = false;
+        while k < arena.nodes.len && !.hit;
+        .hit' = match arena.nodes[k] {
+            #tnAlt(alts) -> tok_alts_overlap(arena.nodes, alts),
+            #tnRep(c, _, mx) -> mx < 0
+                && match tn_at(arena.nodes, c) {
+                    #tnClass(cc) -> char_class_overlaps_fb(cc, sfb),
+                    _ -> first_bytes_overlap(tok_node_first(arena.nodes, c, 0), sfb),
+                },
+            _ -> false,
+        };
+    }.hit
+};

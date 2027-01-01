@@ -1,0 +1,250 @@
+//! Internal helpers for `stage1_driver.compiler_static_gate` (`PortCaps = []`): workspace `mustConsume`
+//! registry construction, `@fuel(n)` pair/thunk lowering, and IR validation range worker.
+
+PortCaps = [];
+
+import bytes_util.{si};
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import ir.{IrFunc};
+import ir_validate.{ir_validate};
+import span.types.{span_int_to_dec};
+import syntax.ast.{arena_decl, arena_expr};
+import syntax.ast.decl_annot.{Annot};
+import stage1_driver.fuel_plan.{FuelPlan, emit_fuel_fnref_thunk_ir, emit_fuel_wrapper_ir};
+import stage1_driver.lower_expr.{lower_fn_to_ir_with_closures_ws};
+import stage1_driver.lower_frames.{ExtPool, PendingClosure, UnitView};
+import stage1_driver.mod_graph.{ParsedUnit, WorkspaceEnv};
+import stage1_driver.rodata.{RodataPool};
+import stage1_driver.static_must_consume_meta.{McRegistry, it_has_mc_tokens, mc_registry_empty};
+import stage1_driver.static_must_consume_reg.{collect_arena_mc_registry};
+import stage1_driver.types.{CompileErr, FnSig, err_backend, err_crypto, err_lower};
+
+/// Per-shard Low-ZIR validation summary returned by [validate_ir_range].
+struct ValShard { blks: int, insts: int, cs: int, err: CompileErr | #none }
+
+local is_mc_nm(it: StringInterner, s: SymId) -> bool {
+    nm = interner_resolve_or_empty(it, s);
+    nm == "mustConsume" || nm == "onAbort"
+}
+
+local annots_have_mc(it: StringInterner, ans: [Annot]) -> bool = loop k {
+    initial .h = false;
+    while k < ans.len && !.h;
+    .h' = is_mc_nm(it, ans[k].name);
+}.h;
+
+local unit_has_inline_mc(u: ParsedUnit) -> bool = it_has_mc_tokens(u.it)
+    && (loop i {
+        initial .h = false;
+        while i < u.arena.exprs.len && !.h;
+        .h' = match arena_expr(u.arena, i) { #withFacet(wf) -> is_mc_nm(u.it, wf.facet), _ -> false };
+    }.h
+        || {
+            tks = u.arena.type_facets.keys();
+            loop i {
+                initial .h = false;
+                while i < tks.len && !.h;
+                fs = u.arena.type_facets.get(tks[i]) else #notFound -> [];
+                .h' = loop j {
+                    initial .fh = false;
+                    while j < fs.len && !.fh;
+                    .fh' = is_mc_nm(u.it, fs[j].facet);
+                }.fh;
+            }.h
+        }
+        || loop i {
+            initial .h = false;
+            while i < u.arena.decls.len && !.h;
+            .h' = match arena_decl(u.arena, i) {
+                #annotated(an) -> annots_have_mc(u.it, an.annots),
+                _ -> false,
+            };
+        }.h);
+
+/// Builds the workspace-wide `mustConsume` / `onAbort` registry once across [us].
+build_ws_mc_reg_once(us: [ParsedUnit]) -> McRegistry {
+    any_tok = loop i {
+        initial .h = false;
+        while i < us.len && !.h;
+        .h' = it_has_mc_tokens(us[i].it);
+    }.h;
+    if !any_tok { mc_registry_empty() } else {
+        r0 = loop i {
+            initial .acc = mc_registry_empty();
+            while i < us.len;
+            .acc' = collect_arena_mc_registry(us[i].arena, us[i].it, .acc);
+        }.acc;
+        has_reg = r0.type_specs.len > 0 || r0.fn_ret_specs.len > 0 || r0.fn_param_specs.len > 0;
+        has_any = has_reg
+            || loop i {
+                initial .h = false;
+                while i < us.len && !.h;
+                .h' = unit_has_inline_mc(us[i]);
+            }.h;
+        r0 with { has_any = has_any }
+    }
+}
+
+/// Appends [add] onto [q] via Perceus FIP unique-owner push loop (avoiding quadratic `q ++ add`).
+push_pending_closures_aux(q: [PendingClosure], add: [PendingClosure]) -> [PendingClosure] = if add.len == 0 {
+    q
+} else {
+    loop k {
+        initial .o = q;
+        while k < add.len;
+        .o' = .o.push(add[k]);
+    }.o
+};
+
+/// Looks up function signature [idx] in [fns], failing closed with a descriptive `CompileErr`.
+lookup_fn_sig_checked_aux(fns: [FnSig], idx: int, ctx: Utf8String) -> FnSig | CompileErr = match fns[idx] {
+    #outOfBounds -> err_lower("missing function signature #" ++ span_int_to_dec(idx) ++ " in " ++ ctx),
+    sig -> sig,
+};
+
+/// Writes lowered function [f] at slot [idx] in flat `(irs, pres)`.
+set_ir_flat(irs: [IrFunc], pres: [int], idx: int, f: IrFunc) -> ([IrFunc], [int]) = (
+    irs.set(idx, f) else #outOfBounds -> @sentinel irs,
+    si(pres, idx, 1),
+);
+
+/// Lowers one `@fuel(n)` wrapper/public + worker pair into Low-ZIR.
+lower_one_fuel_pair_raw(
+    ws: WorkspaceEnv,
+    fplan: FuelPlan,
+    uviews: [UnitView],
+    unit: ParsedUnit,
+    sig: FnSig,
+    i: int,
+    q0: [PendingClosure],
+    exts0: ExtPool,
+    rd0: RodataPool,
+) -> (IrFunc, int, IrFunc, [PendingClosure], ExtPool, RodataPool) | CompileErr {
+    w_sym = fplan.worker_of.get(i) else #notFound -> @sentinel -1;
+    fw_m = fplan.scc_workers.get(i) else #notFound -> Map();
+    ffr_m = fplan.scc_fnrefs.get(i) else #notFound -> Map();
+    pub_res: (IrFunc, [PendingClosure], ExtPool, RodataPool) | CompileErr = if fplan.limits.contains(i) {
+        flim = fplan.limits.get(i) else #notFound -> @sentinel 1;
+        (w_irf, ex1, rd1) = emit_fuel_wrapper_ir(unit.scope, sig, w_sym, flim, exts0, rd0);
+        (w_irf, q0, ex1, rd1)
+    } else {
+        match lower_fn_to_ir_with_closures_ws(
+            unit.arena,
+            unit.it,
+            unit.scope,
+            sig,
+            Map(),
+            Map(),
+            uviews,
+            exts0,
+            rd0,
+        ) {
+            #err(e) -> #err(e with { msg = "[" ++ unit.name ++ "::" ++ sig.name ++ "] " ++ e.msg }),
+            out -> (out.irf, push_pending_closures_aux(q0, out.closures), out.exts, out.rd),
+        }
+    };
+    match pub_res {
+        #err(e) -> #err(e),
+        (p_irf, q1, ex1, rd1) -> match lookup_fn_sig_checked_aux(ws.fns, w_sym, "fuel worker") {
+            #err(e) -> #err(e),
+            sig_w -> match lower_fn_to_ir_with_closures_ws(
+                unit.arena,
+                unit.it,
+                unit.scope,
+                sig_w,
+                fw_m,
+                ffr_m,
+                uviews,
+                ex1,
+                rd1,
+            ) {
+                #err(e) -> #err(e with { msg = "[" ++ unit.name ++ "::" ++ sig.name ++ "] " ++ e.msg }),
+                out -> (p_irf, w_sym, out.irf, push_pending_closures_aux(q1, out.closures), out.exts, out.rd),
+            },
+        },
+    }
+}
+
+/// Emits all planned `@fuel(n)` fnref thunks into flat `(irs0, pres0)`.
+emit_all_fuel_fnref_thunks_flat(
+    ws: WorkspaceEnv,
+    fplan: FuelPlan,
+    irs0: [IrFunc],
+    pres0: [int],
+    exts0: ExtPool,
+    rd0: RodataPool,
+) -> ([IrFunc], [int], ExtPool, RodataPool) | CompileErr = if fplan.fuel_fnref_thunks.len == 0 {
+    (irs0, pres0, exts0, rd0)
+} else {
+    st = loop k {
+        initial .irs = irs0;
+        initial .pres = pres0;
+        initial .exts = exts0;
+        initial .rd = rd0;
+        initial .err: CompileErr | #none = #none;
+        while k < fplan.fuel_fnref_thunks.len && .err is #none;
+        (fidx, fr_sym) = fplan.fuel_fnref_thunks[k];
+        w_sym = fplan.worker_of.get(fidx) else #notFound -> @sentinel -1;
+        match lookup_fn_sig_checked_aux(ws.fns, fidx, "fuel fnref thunk") {
+            #err(e) -> {
+                .err' = #err(e);
+            },
+            osig -> match ws.units[osig.unit_idx] {
+                #outOfBounds -> {
+                    .err' = err_backend("missing unit for fuel fnref thunk `" ++ osig.name ++ "`");
+                },
+                unit -> match emit_fuel_fnref_thunk_ir(unit.scope, osig, w_sym, .exts, .rd) {
+                    #err(e) -> {
+                        .err' = #err(e with { msg = "[" ++ unit.name ++ "::" ++ osig.name ++ "] " ++ e.msg });
+                    },
+                    (irf, ex1, rd1) -> {
+                        (ia, pa) = set_ir_flat(.irs, .pres, fr_sym, irf);
+                        (.irs', .pres', .exts', .rd') = (ia, pa, ex1, rd1);
+                    },
+                },
+            },
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> (st.irs, st.pres, st.exts, st.rd) }
+};
+
+/// Validates Low-ZIR (`ir_validate`) over the slice `[lo, hi)` of [irs].
+validate_ir_range(all_fns: [FnSig], irs: [IrFunc], lo: int, hi: int) -> ValShard {
+    st = loop {
+        initial .i = max(0, lo);
+        initial .blks = 0;
+        initial .insts = 0;
+        initial .cs = 0;
+        initial .err: CompileErr | #none = #none;
+        while .i < hi && .i < irs.len && .err is #none;
+        idx = .i;
+        step = match lookup_fn_sig_checked_aux(all_fns, idx, "IR validation") {
+            #err(e) -> (.blks, .insts, .cs, #err(e)),
+            sig -> match irs[idx] {
+                #outOfBounds -> (.blks, .insts, .cs, .err),
+                irf -> match ir_validate(irf) {
+                    #invalidIr -> (
+                        .blks,
+                        .insts,
+                        .cs,
+                        err_backend("invalid Low-ZIR in `" ++ sig.name ++ "`"),
+                    ),
+                    #cryptoViolation -> (
+                        .blks,
+                        .insts,
+                        .cs,
+                        err_crypto("@cryptosafe violation in `" ++ sig.name ++ "`"),
+                    ),
+                    _ -> (
+                        .blks + irf.num_blocks,
+                        .insts + irf.ops.len,
+                        .cs + (if sig.is_cryptosafe then 1 else 0),
+                        .err,
+                    ),
+                },
+            },
+        };
+        (.blks', .insts', .cs', .err', .i') = (step[0], step[1], step[2], step[3], idx + 1);
+    };
+    ValShard(blks: st.blks, insts: st.insts, cs: st.cs, err: st.err)
+}
