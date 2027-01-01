@@ -46,13 +46,34 @@ The merged Lean proof module and the standalone ZIR codec proof both passed the 
 
 ## Review checkpoint
 
-All 16 reviewers saved their findings and outstanding work. The current project branch is `codex/language-polish-20261231` in `/tmp/zed-language-polish-20261231`. The separate library branch of the same name is at `b1c38e875` in `/tmp/zed-ext-polish-worktree`. Directly reviewed and outstanding line ranges are in [the coverage ledger](audit-evidence/COVERAGE.md). External library receipts cover 94 complete files and 23,073 lines, with 419 files outstanding.
+All 16 reviewers saved their findings and outstanding work. The last quota reading showed 99% used. The strict Lean gate saved 396 completed receipts before parking. The current project branch is `codex/language-polish-20261231` in `/tmp/zed-language-polish-20261231`. The separate library branch of the same name is at `b1c38e875` in `/tmp/zed-ext-polish-worktree`. Directly reviewed and outstanding line ranges are in [the coverage ledger](audit-evidence/COVERAGE.md). External library receipts cover 95 complete files and 23,089 lines, with 418 files outstanding.
 
-The corrected 0.9.1 MCP server completed 18,598 outline requests on source snapshot `adce0187d`. Of these, 18,558 succeeded, 39 returned parse errors and one timed out. Of the 39 errors, 32 paths are rejection fixtures. The other seven ordinary sources or runnable regressions now pass v34 checking. The matrix benchmark that timed out returned 81 symbols on retry. The rebased host at `/tmp/zed-audit-current-main.QwbTLfon/zedc`, built using sealed v34 from project snapshot `f926ffd48`, initialized as 0.9.1, listed 25 tools, and returned symbols from current source. It also ran the finite-float membership fixture including boxed f128, rejected six invalid type and constant fixtures, and passed the boolean and narrow-float constant fixtures. The global MCP configuration still selects 0.9.0.
+The corrected 0.9.1 MCP server completed 18,598 outline requests on source snapshot `adce0187d`. Of these, 18,558 succeeded, 39 returned parse errors and one timed out. Of the 39 errors, 32 paths are rejection fixtures. The other seven ordinary sources or runnable regressions now pass v34 checking. All eight follow-ups produced symbols on the rebased host, including 81 for the matrix benchmark that timed out. Exact blob IDs and counts are in [the MCP follow-up receipts](audit-evidence/mcp-v091-rechecks.tsv). The rebased host at `/tmp/zed-audit-current-main.QwbTLfon/zedc`, built using sealed v34 from project snapshot `f926ffd48`, initialized as 0.9.1, listed 25 tools, and returned symbols from current source. It also ran the finite-float membership fixture including boxed f128, rejected six invalid type and constant fixtures, and passed the boolean and narrow-float constant fixtures. The same host passed the integrated integer-constant range, property alias chain, comment-boundary discovery and declaration-order module-payload regressions. The global MCP configuration still selects 0.9.0.
 
 Outstanding compiler cases include reordered named atom fields at a cross-module call site (reproducer below), generic Arena inference, dynamic char32 inference and the native simplex suite. The checker experiment and restoration notes are in `/tmp/zed-v34-checker-recovery/RESTORE.md`, the backend candidate in `/tmp/zed-native-scalar-reload-remaining.patch`, and CLI experiments in `/tmp/zed-cli-park`. Resume the strict Lean sweep from this worktree with `python3 /tmp/zed-resume-lean-batch.py`. It checks the preserved snapshot and skips completed receipts. The MCP outline sweep has finished.
 
 ## Open investigations
+
+The cross-module named-field miscompile can be reproduced with these sibling files. Running `main.zed` should return zero. The integrated host at `f926ffd48` returned one.
+
+```zed
+// bounds.zed
+type Bounds = #some(lo:int, hi:int) | #none;
+width(b: Bounds) -> int = match b { #none -> 0, #some(lo:, hi:) -> hi - lo };
+```
+
+```zed
+// other.zed
+type Other = #some(left:int, right:int) | #none;
+sum(b: Other) -> int = match b { #none -> 0, #some(left:, right:) -> left + right };
+```
+
+```zed
+// main.zed
+import bounds.{width};
+import other.{sum};
+main() -> int = if width(#some(hi:3,lo:1)) == 2 && sum(#some(right:5,left:4)) == 9 then 0 else 1;
+```
 
 - The native IO sweep recorded 233 ordinary entry points. Its initial results were 194 successful runs, 28 compilation failures and 11 nonzero native runs. Individual follow-up fixes are recorded below. The raw first-pass results remain available in `audit-evidence/stdlib-io-native.tsv`.
 - Corpus 04's prefix floating-point reduction disagrees with the normative largest-power-of-two split. Corpus 15 computes the correct final spreadsheet but returns no completed frames. Corpus 17 and 29 use a provisional time-window argument that v34 rejects. Corpus 19 initially fails patch-argument type checking.
@@ -1353,7 +1374,7 @@ The callable outline fix is committed at `f3bf7a4e4`. Its regression in `zed/sel
 
 **Stage1 verification checkpoint, compiler snapshot d784ef6670a2b8be52db13b4b0ae27614ad441e0.** With the paired v34 archive and startup object, fixed-width integer match, or-list bindings, dense NF4 codebook, Thompson ERE, grep regex engine, sort/uniq and the byte-pattern probe each exited 0. The hexadecimal nibble fixture printed `digits=01af word=07ff3ca0`. This snapshot predates the dense float key, primitive type arguments, duplicate record fields, module-scoped atom payloads and constant-annotation fixes. Recheck them with the next integrated host. The individual source-level regressions passed under v34. Current-main host 0c449b0c4 passed the large-integer division combinations, ECS showcase and interpolation formatting against the paired runtime.
 
-**Stage1 follow-up cases.** Property-input alias chains and directly annotated disjoint 128-bit constant ranges have fixes and regression results below. The integrated v34-built host at source snapshot `f926ffd48` silently miscompiled reordered named fields at a call site importing two modules that each define `#some`. A bounds width call with `#some(hi:3,lo:1)` returned −2, while `#some(lo:1,hi:3)` returned the expected 2. The second module’s sum returned 9. The three-file runnable reproducer is in `/tmp/zed-stage1-tag-order.D3r7sBdD`. Sealed v34 rejects the same source while checking the imported module. Resolve constructor slots against the expected parameter declaration during checking and lowering, then rerun both argument orders. Named wide-range aliases require a separate check because the existing alias table stores signed 64-bit pairs. Both existing discovery integration suites, `genie_zed004_008_018_023_cli_rtg_tests` and `audit_claude_d19_cli_fmt_test_strip_rtg_tests`, passed with the updated comment scanners.
+**Stage1 follow-up cases.** Property-input alias chains and directly annotated disjoint 128-bit constant ranges have fixes and regression results below. The integrated v34-built host at source snapshot `f926ffd48` silently miscompiled reordered named fields at a call site importing two modules that each define `#some`. A bounds width call with `#some(hi:3,lo:1)` returned −2, while `#some(lo:1,hi:3)` returned the expected 2. The second module’s sum returned 9. The three-file runnable reproducer is in `/tmp/zed-stage1-tag-order.D3r7sBdD`. Sealed v34 rejects the same source while checking the imported module. In `mod_imports.zed`, the last import overwrites earlier field layouts for the same tag. The value-reordering helper in `lower_builtins_ext.zed` falls back to source argument order if the labels do not match. Resolve constructor slots against the expected parameter declaration during checking and lowering, then rerun both argument orders. Named wide-range aliases require a separate check because the existing alias table stores signed 64-bit pairs. Both existing discovery integration suites, `genie_zed004_008_018_023_cli_rtg_tests` and `audit_claude_d19_cli_fmt_test_strip_rtg_tests`, passed with the updated comment scanners.
 
 ### Checker review checkpoint, 2027-01-01
 
@@ -1511,3 +1532,196 @@ Subsequent runs resolved both timeouts. The 10,000-vertex flow fixture passed in
 664. **The IDNA regression could not run its Punycode checks.** Commit `86f6b00fd`. The 0.9.1 MCP outline and sealed v34 compiler both rejected unqualified loop state. The complete corrected native regression exited zero with sealed v34 and the paired runtime.
 
 665. **Unqualified state references disabled the regex NFA and DFA regression.** Commit `62308f77c`. Qualifying the visited vector in the NFA closure and the state map in DFA construction restored the complete native regex regression. Sealed v34 and its paired runtime returned zero.
+
+666. **The pure diff parser silently discarded the second path when given a third.** Commit `472d10059`. The parser now rejects the extra operand and a public dispatch regression covers the case. A sealed-v34 native probe compiled from the production parser and type definitions exited 2 before the repair and 0 afterward, preserving one-file and two-file usage and the impact option.
+
+667. **Region replay tree construction prevented dependent modules from checking on v34.** Commit `f1b4b34f5`. Checking build_region_tree reported an unhandled #outOfBounds. Handling the final root lookup directly preserves its existing empty-level sentinel. Sealed v34 now checks the full 820-function module dependency graph.
+
+668. **Out-of-range Fenwick updates inflated the cached total without updating a region.** Commit `b83e0ff6c`. Ignore indices below zero or outside the region count and assert that both the tree and the total are preserved. The production-module native probe returned 2 before the fix. The fixed update passed the boundary assertions in the extracted native probe.
+
+669. **A malformed Fenwick total could return a nonexistent region.** Commit `80d8351fe`. Binary lifting now verifies its final region index. Native regressions cover an empty tree, a cached total exceeding its sole real bucket and an ordinary successful lookup. The isolated sealed-v34 probe returned 3 before this fix and 0 afterward.
+
+670. **A cross-region replay edit mutated one region while updating the size of another.** Commit `bcb92317a`. The insertion and removal paths now confirm that the anchor leaf belongs to the requested root. The wrong-region regression exited 1 before and 0 after the fix and checks that rejected operations preserve the tree. Correct-region edits and all four existing replay B-tree suites passed under sealed v34.
+
+671. **Replay insertion admitted negative node IDs and duplicate owners.** Commit `ec255768f`. Reject a negative or already-live ID before mutating the leaf or its owner index. The native invalid-ID fixture exited 1 before and 0 after the change. Negative and duplicate insertions preserve the original tree, fresh IDs still work and the four existing B-tree suites passed.
+
+## Final reviewer notes at the quota checkpoint
+
+These notes record the final bounded reviews, proposed changes and tests still needed. Current project branch `codex/language-polish-20261231`.
+
+### Compiler lowering
+
+Imported named atom argument ordering — read-only checkpoint
+Revision ec255768f3f38b22dcdc2c9a90511e1f8e249eb0
+Each row is a directly inspected range for this trace.
+zed/selfhost/stage1_driver/lower_steps.zed	384de2726b1d744f31ca3e234f8bfd160c919e27	144-165,183-193,214-219
+zed/selfhost/stage1_driver/lam_ret_ctx.zed	434e7ea862b45c15f6c6e1526fb79669e36e808a	181-203,205-215
+zed/selfhost/stage1_driver/lower_call_defaults_aux.zed	abd53fc4bf12a23bceda49597c487840ce394787	37-64
+zed/selfhost/stage1_driver/lower_frames.zed	3bc1d11d6247e3e57bc9cc493caef556cd8b70f8	94-101,285-292
+zed/selfhost/stage1_driver/lower_compat.zed	dbc70bf409978c9b70e60192842b422552dfacdf	216-230
+zed/selfhost/stage1_driver/lower_builtins_ext.zed	b327ab8bfa340f5b3fa974fbbf56c048019ca3fb	435-465
+zed/selfhost/stage1_driver/lower_agg.zed	5dd66b1035a5ed5cab40e2a93d66e7d514cee0c7	467-495
+zed/selfhost/stage1_driver/lower_call.zed	fb6833a1dd522ccebd72ef82d144e0098baf9c86	102-132
+
+The last opportunity before payload construction is lower_steps.step_call_args_next lines 214–216. This pushes the outer #callPush continuation with idx increased, then evaluates the nested argument. When the nested atom call finishes, the outer continuation still identifies the consuming call and source argument index (idx - 1). lam_ret_ctx.extract_lam_ctx_expect lines 205–215 and expect_from_call lines 181–190 already use that exact frame and translate argument labels to parameter slots for function-valued arguments.
+For an ordinary unambiguous imported callee, recover FnSig from caller lookup, then take its unit_idx and decl_id. lower_call_defaults_aux lines 48–55 chooses the defining module arena correctly, and lower_compat.def_decl_params_in_arena lines 216–221 gives the original parameter list and method receiver adjustment. Read the chosen parameter type AST there, using the same module interner and alias scope (LowerRo.unit_views[unit_idx] supplies all three), resolve the named alias to its actual declared variant, and retain its ordered fields. Do not use the caller’s tag-only atom_fields map to derive this layout. If the parameter alias is imported again by the defining module, carry the alias owner into that further lookup.
+The current reorder_atom_args at lower_builtins_ext lines 441–463 only consults the caller tag and, on a label mismatch, emits source order. lower_agg lines 467–494 packs words and builds payload RC flags immediately afterward. The outer call_fn_sig (lower_call lines 102–132) already has the final FnSig, but by then the affected payload is allocated. The layout must precede this packing, or payload construction must be explicitly deferred for ambiguous overloads until the winning signature is available; the lambda context’s arity-based candidate selection must not silently select an overload layout. Keep the named-argument type reorderers aligned with physical word and RC-flag ordering.
+This is a source trace. No repository edits or compilation were performed in this follow-up.
+
+### Type checking
+
+Bounded read-only follow-up. Commit ec255768f3f38b22dcdc2c9a90511e1f8e249eb0. No builds or edits to the feature tree.
+Direct review receipts (path, blob, lines, observation)
+zed/selfhost/stage1_driver/check_ext.zed	9ec6f255a01ac29d9d85ab603bc860c1d0648677	84-114	Declaration scan keys label vectors by atom name alone. Every named declaration uses Map.set under that tag.
+zed/selfhost/stage1_driver/mod_imports.zed	fb18f5e4d2ed7d5a79cdf197431804a6f96d33f2	319-359	Each imported dependency exports one field-name vector per tag. The import loop calls merge_dep_atom_metadata before filtering selected names. A later unequal field list overwrites the earlier list.
+zed/selfhost/stage1_driver/lower_agg.zed	5dd66b1035a5ed5cab40e2a93d66e7d514cee0c7	442-452,465-489	Tuple constructor receives spelling, source arguments and values. It reorders using only the tag and the unit environment, then packs slots in that order. The signature carries no expected parameter alias.
+zed/selfhost/stage1_driver/lower_builtins_ext.zed	b327ab8bfa340f5b3fa974fbbf56c048019ca3fb	435-465	A complete label set matching the surviving schema is reordered. A mismatch returns the original input values in source order, even when the labels unambiguously fit a discarded imported schema.
+zed/selfhost/stage1_driver/lower_pat_bind.zed	36c91d80a8e11f3f687e50b7afb45e8ae7ab78c0	37-81	Pattern layout takes the payload type and can recover tuple element types; field names still come from the current unit’s atom_fields[tag]. A missing name falls back to the written pattern index.
+zed/selfhost/stage1_driver/lam_ret_ops.zed	f89156cb6caa3ef3bf526ef8d10500277c444f48	336-361,410-420	Lambda return inference consults the same single tag entry, but fills surviving schema slots by label and substitutes written-position argument types for missing labels. This differs from constructor lowering’s all-label-or-original rule on partial overlap.
+zed/selfhost/stage1_driver/lower_pat_typecheck.zed	1dd3db9245b0b8b27d1ccafe92b718e7035064b8	239-268	Named pattern checking prioritizes tag-level field names. It can reject a label using another imported layout, and uses record field types or positional tuple elements only when tag metadata is absent.
+The saved /tmp/misc-tag-probe/main.zed spells lo,hi in declaration order and uses a commutative second function, so its success alone cannot check operand reordering. A same-call-site guard is to write classify(#some(hi:3,lo:1)) while importing the other #some last; classify should yield 2. Current static dispatch predicts the input is packed as (3,1), yielding -2. This follow-up did not execute that probe.
+A complete fix must preserve possible layouts for each tag at module boundaries and select the schema using the expected alias or the complete label set before tuple packing. Patterns and lambda return inference need the same schema selection. Identical label sets with conflicting declaration orders require expected-type disambiguation or an ambiguity diagnostic.
+
+### Parser
+
+Path: zed/selfhost/syntax/parser/dot_destruct_init.zed
+Git blob (HEAD and worktree): 76fe3025246e2cbebac45c2dc7cc52e5be162087
+Reviewed lines: 1–45 (entire file).
+Finding: The public documentation at lines 28–30 tells maintainers to flip the parser default from false to true. The default already returns true in zed/selfhost/syntax/parser/core.zed:48. Lines 33 and 42 still describe strict checks as opt-in. Lines 37–45 correctly invoke the explicit strict parser and convert its errors to diagnostics.
+Proposed fix: Document v091_strict_mode_enabled as reporting the current default, remove the obsolete migration instruction, and describe the two verification helpers as explicitly enforcing v0.9.1 syntax. Preserve the implementations.
+
+### Optimization
+
+Path: zed/selfhost/opt/perceus_local_elide/lib.zed
+Git blob: afe85da5900639eca625892638d059ab91e1b653
+Direct review: lines 1–18 (complete file).
+Lines 1–8: module purpose and imports agree with the planning and verifier interfaces.
+Lines 10–18: the wrapper builds one candidate and passes that candidate, the same module, and the original RC plan into verification. It returns the candidate alongside ElideVerifyResult, including its ok flag and diagnostics.
+Finding: the description at line 10 says the wrapper verifies “fail-closed.” It returns the candidate unconditionally, and callers must gate its use on the verification result. The inspected soundness test does check vr.ok. No incorrect execution was established.
+Proposed fix: clarify line 10 to say that callers may apply the returned candidate only when the verifier reports ok. Keep the current return type so diagnostic callers can inspect rejected candidates.
+Verification: read-only source review. No builds or worktree edits.
+
+### Compiler CLI
+
+Read-only review of the uncommitted augmented CLI changes in /tmp/zed-language-polish-20261231. No builds or source edits.
+
+The new normalized entry point removes the second expansion. Raw parser callers still normalize format shorthand and expand equals options exactly once. Both representations of the cache directory in the added regression now receive the original value.
+
+Independent remaining defect (source traced): zedc test --only=--seed suite.zed has a valid selector value --seed. The core test parser consumes the value and records it in TestArgs.only. extract_cache_and_prop_opts skips --only without consuming its operand, interprets that operand as --seed and returns an invalid-integer error for suite.zed. Likewise --only=--no-cache changes the augmented cache policy. Construct cache and property options from the already parsed TestArgs, or honor every consuming option during supplemental parsing. Include selector operands that look like flags in tests. This predates the entry-point split.
+
+Reviewed working-tree blob IDs and one-based line ranges
+zed/selfhost/zedc/repl/cli.zed	e13260fd509c2070d8d20ae7e34b8d2b82b7adf8	18;83-168;180-222
+zed/selfhost/zedc/zedc_lib_parse.zed	abe6a8bb86a0f9a1db1ad368d1be8a43b78a58c6	27-80;85-165;350-357;399-435
+zed/selfhost/zedc/commands.zed	8b7cf0cd5589d03342dbf927e64d9d3ff0a86087	251-292
+zed/selfhost/zedc/zedc_lib_parse_tools.zed	3c26c1811c7573f2896a0d85fcd2c9a607983260	29-37;151-190
+zed/selfhost/zedc/tests/augmented_cli_eq_values.zed	532fd5018dd6d78d614539c47c497b7397bbd308	1-10
+
+### Binary64 formatting tests
+
+Path: zed/lib/coreutils/tests/audit_d48_z727_printf_a_rtg_tests.zed
+Git blob: e64c013fe71dcbf69d24dd09e18cae114658ce9b
+Manual review: physical lines 1–99 inclusive, entire file.
+Reviewed public and direct conversion cases, expected hexadecimal mantissas, normalized subnormal notation, signed zero, overflow, integer and decimal halfway ties, type-error dispatch and propagation in main.
+Finding (test coverage, lines 37–39 and 49–52): the decimal underflow cases bracket half the minimum positive binary64 subnormal, and the exact tie cases are near 1.0. The suite does not exercise the exact tie between zero and the minimum subnormal.
+Proposed regression: produce decimal strings (5^1075 + delta) * 10^-1075, with delta in {-1,0,1}. The expected positive outputs in this formatter are 0x0p+0, 0x0p+0, 0x1p-1074 respectively. A negative exact half should produce -0x0p+0. Independently checked the three positive IEEE-754 encodings with Python decimal-string-to-binary64 conversion. No runtime defect claimed; no source edits or builds performed.
+
+### Text parsing tests
+
+Path	zed/lib/text/tests/req54_parse_num_stdlib_rtg_tests.zed
+Git blob	90a9d297818101fd742c02ad3e615f8bf67b724e
+Direct review	1–291 inclusive, entire file
+Focus	Signed and unsigned radix limits, integer and duration error atoms, signed floating-point zero, matrix assertions and native runner status aggregation.
+Finding	Test coverage gap at lines 204, 251 and 254. When the row is "42abc", the short-circuit guard bypasses all three hexadecimal parser calls. This valid mixed decimal/letter hex input therefore passes the matrix even if a parser rejects it or returns an incorrect value.
+Proposed fix	Assert pn.parse_hex_int("42abc"), sc.parse_hex_int("42abc") and sc.parse_hex("42abc") each return 273084 for that row. Retain the negative hex assertions on the other rows.
+Verification	Source inspection and numeric expectation only. No compilation or worktree edits in this pass.
+
+### Numerical library
+
+Path: zed/lib/ml/jax/jax_pmu_neg.zed
+Git blob: b1f1e87453377c01a27988acf63accd3df7d8f7e
+Lines reviewed: 1-33 (entire file).
+Finding: No defect found by source inspection. Lines 17-27 visit each unordered pair i < j exactly once and make no iterations for n = 0 or 1. At n = 8, the matching pairs are (0,5), (1,4), (2,3), (3,7), and (4,6), agreeing with the test on line 33. The nested loops perform n(n-1)/2 pair checks, consistent with their role as a deliberately quadratic negative control.
+Proposed fix: None.
+Evidence limit: Read-only review. No compiler, runtime, or hardware PMU measurements were run for this checkpoint.
+
+### Graphics command buffer
+
+zed/lib/gfx/command_buffer_ring_aux.zed	7bb3be67a89fc6fe873b896c561a41db9e7c11fc	1-144	Read all lines. Inspected stage/access mask mappings, layout codes, render-pass stage ordering, packed barrier arguments, diff encoding, and command counters.
+Finding at lines 136-143: cbr_cmd_invariants_ok accepts an idle snapshot with pass_id=-1, sub=-1, subs=99 and zero counters, and an active snapshot with a valid sub index but 31 subpasses. cmd_begin_render_pass only permits 1..30 and cmd_end_render_pass resets subpasses to 0. cmd_verify_invariants passes all three fields from the public CmdBuffer to this helper. Enforce subs == 0 outside a render pass and subs <= 30 inside; retain current active index and recording checks. Add both corrupt-state cases alongside normal begin/end controls. Static source trace only, per read-only checkpoint request.
+
+### External standard library
+
+Repository: libzed
+Path: src/tensor/qr.zed
+Baseline: 74241440ef877de4df121cbeb95653ef2513828e
+Reviewed revision: b1c38e8757897f530d0d2fa6df012cbac0dcedda
+Git blob (both revisions): 19234772b729c42305951df648840290acf31ce0
+Reviewed lines: 1-16 (entire file)
+Finding: No independent defect found by source inspection. The result type aliases the canonical QrResult. Both wrappers forward their original tensor arguments in order and preserve the canonical return types and error atoms. The documented tall-matrix shape condition matches the canonical QR implementation.
+Proposed fix: None.
+Verification: Read-only source and signature comparison; no build or worktree edit.
+
+### Language test harness
+
+Branch codex/language-polish-20261231
+Path zed/tests/port_rust_suites/recursion_closures_sroa/t02_closure_defunctionalization.zed
+Git blob 5d42186670210f42756990a182c26aba029ea224
+Manually reviewed lines 1–102 inclusive, complete file. Checked closure captures, branch selection, fallible division, pipeline versus explicit-loop semantics, and hand-computed example outputs.
+
+Finding (lines 64–72 and 80–102): The native main entry executes the two-way switch but never calls the three-way match dispatch. Its summary can still return 235 if every branch of run_three_way_switch returns zero. The inline tests at line 72 already cover this function in modes that execute inline cases. The normal main provides no such check. Also, the two pipeline checks in verify_closure_defunc_suite use the same affine helpers for both sides, so common errors can go undetected there.
+Proposed fix: Include three-way results for mode 0, 1 and a fallback in verify_closure_defunc_suite alongside a pipeline result with the explicit expected value (n=10 yields 192). The existing summary remains 235 when these checks pass. Verify by changing one dispatch branch in an isolated copy and confirming main fails its expected-return contract.
+Verification level: read-only static inspection and arithmetic. No worktree edits or builds in this final pass.
+
+### String interner diagnostics
+
+Direct read-only review of zed/selfhost/intern/error.zed
+Git blob 0666d5679e8fb990f9fa994eba0aa79b2501918e
+Physical lines 1–69 inclusive, entire file
+Review HEAD ec255768f3f38b22dcdc2c9a90511e1f8e249eb0
+
+Finding (diagnostic correctness; source-confirmed). Lines 50–54 always explain #arenaOverflow(current_bytes, added_bytes) as a sum exceeding u32::MAX. The public checked_append_bounds(0, -1, 1) in zed/selfhost/intern/interner.zed:106–108 returns this same variant for a negative operand. Rendering that result yields “string arena overflow: -1 + 1 exceeds u32::MAX”, which is false. The existing core_interner_tests.zed exercises negative input rejection but only checks the payload, not the rendered diagnosis for that case.
+
+Proposed fix: keep the existing error variant and preserve the current display for over-limit nonnegative operands. For a negative operand, report that byte counts must be nonnegative and include both values. Extend the negative-current and negative-added tests to assert the actual diagnostic text, retaining the existing genuine-overflow display control. Adjust the variant documentation on lines 16–17 to describe both reasons.
+
+The constructors retain their payloads and the equality implementation distinguishes both variants and both operands. No builds or worktree edits were performed for this pass.
+
+### Native backend
+
+Path: zed/backend/link/stack_and_frames/inline_gap_split.zed
+Blob: 2ae23b8939483db909b40be2a3cf9d5fa835ce43
+Reviewed lines: 1–59 (entire file). Cross-checked its production caller in inline_frames.zed:451–485.
+Finding: No correctness defect identified on the production path. The matcher returns (-1,-1) when there is no match, and the caller checks before computing bounds. Half-open slice bounds cover empty and reversed spans. Sibling tasks preserve their original parent and depth and exclude the complete matched span.
+Proposed improvement: In slice_int_range (34–44), the test at line 41 duplicates facts established by lo >= 0, loop i >= 0, and lo + i < hi <= xs.len. Iterating directly over a bounded range could simplify the copy if the sealed checker accepts it. This is a readability observation. No change or build performed.
+
+### Release tooling
+
+Path: scripts/generate_unicode_norm_tables.sh
+Git blob: a740e5ce18b6eeed71586b417ddfd07f4fe517a2
+Lines reviewed: 1-71 (whole file).
+Static finding: A failed generation can replace previously valid compiler tables with a partial or mixed set. emit() opens the production files directly (lines 31-42), once per table in END (66-70). An output error after the first file has been written leaves previous files overwritten. In addition, gawk runs END after exit 1 from pack() (line 23), so a field overflow can start emitting partial tables. With the pinned inputs the overflow is a maintenance case; disk-write errors remain possible in ordinary use.
+Proposed fix: Render in a temporary sibling directory and check the generator's status and the presence of all four outputs before installing them. Preserve prior outputs if publication fails partway. Guard END against emitting after pack() reports an error.
+Verification: read-only review of the complete source, including UCD pin checks, fixed-width packing, exclusion and mapping logic, composition ordering, and emission. No builds or worktree changes. No failure injection was run in this pass.
+
+### Runtime vector tests
+
+Path: zed/selfhost/rt/tests/probe_vec_read.zed
+Git blob: 678143636cd47e9fec906fb45d2e754e23200ba4
+Reviewed physical lines: 1–23 (entire file). The existing coverage ledger credited 0/23 lines on this blob.
+Finding: The smoke assertion at line 23 covers four elements. All fit within one radix-32 tail, so this probe's sole in-tree invocation cannot detect a traversal ordering or reference-count regression at the leaf/tail boundary described at line 7. The successful path checks the returned payloads and post-release live count together; separate negative tags distinguish allocation, traversal and release errors.
+Proposed fix: Retain the four-element smoke control. Add a 33-element fixture comparing the result with the complete ordered range 0 through 32 followed by the zero-live-object count. The fixture should call probe_vec_read through a runnable test entry point.
+Validation: Read-only review and static cross-reference against rt/pvec.zed and repository call sites. No build, execution or worktree edit.
+
+### Allocation measurements
+
+Path: zed/tooling/zed_benchkit/alloc.zed
+Git blob: a1fc1f3b3b8ea1c759a9c4cf0765a4ab01223b24
+Reviewed physical lines: 1–54 (entire file).
+Finding: Line 7 describes AllocSnapshot as a point-in-time reading. Lines 50–54 obtain allocated bytes and live object count through separate runtime calls. Allocations or frees between those calls can leave the pair representing different instants. The zero-leak helper tests only the two observed live-object counts.
+Proposed fix: Document the two readings as sequential and remove the implication that a snapshot is atomic. Callers needing the pair from one instant would need an atomic runtime sampling operation.
+Validation: Static inspection of the full file, including clamped byte deltas, signed live-object deltas and propagation of unavailable readings. No build or worktree edit.
+
+A second integrated miscompile used the same two field names in opposite declaration orders across two imports. Both functions computed x minus y. With x=6 and y=2 the first returned −4 and the second returned 4. The case is in `/tmp/zed-stage1-overlapping-layout.pKRaxDAZ`. This rules out selecting a declaration by the set of field names alone.
+
+672. **The augmented CLI reparsed equals signs inside an option value.** Commit `efd217042`. The normalized parser now takes already-expanded tokens directly. The public raw parser still expands them once. A reviewer traced both cache directory representations in the regression for --cache-dir=--cache=work. Native validation of this change was in progress at the quota checkpoint.
+
+Additional open tree invariants found by source inspection: rank traversal assumes each parent references its child, and the rank, nth and collection traversals assume acyclic links. Existing malformed-parent tests accept rank results from disconnected children. Establish the malformed-tree contract, then return no result for broken owner or ancestor links and add controls for malformed shapes. Valid tree queries passed the native suite.
