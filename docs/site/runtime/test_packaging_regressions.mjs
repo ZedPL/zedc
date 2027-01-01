@@ -269,7 +269,7 @@ async function withServer(handler, fn) {
     }, async (baseUrl) => {
       // Good install succeeds and installs all 3
       const r1 = await runCmd(installer, [], {
-        env: { ...process.env, ZED_VERSION: ver, ZED_INSTALL_DIR: installDir, ZED_DOWNLOAD_BASE_URL: `${baseUrl}/good` },
+        env: { ...process.env, HOME: tmpDir, ZED_VERSION: ver, ZED_INSTALL_DIR: installDir, ZED_DOWNLOAD_BASE_URL: `${baseUrl}/good` },
         encoding: 'utf8',
       });
       assert.equal(r1.status, 0, `install.sh failed on good archive: ${r1.stderr}`);
@@ -278,7 +278,7 @@ async function withServer(handler, fn) {
 
       // Broken zedsh --version must FAIL and leave active_bin at 0.9.1 untouched!
       const r2 = await runCmd(installer, [], {
-        env: { ...process.env, ZED_VERSION: ver, ZED_INSTALL_DIR: installDir, ZED_DOWNLOAD_BASE_URL: `${baseUrl}/broken` },
+        env: { ...process.env, HOME: tmpDir, ZED_VERSION: ver, ZED_INSTALL_DIR: installDir, ZED_DOWNLOAD_BASE_URL: `${baseUrl}/broken` },
         encoding: 'utf8',
       });
       assert.notEqual(r2.status, 0, 'install.sh must fail when zedsh --version fails');

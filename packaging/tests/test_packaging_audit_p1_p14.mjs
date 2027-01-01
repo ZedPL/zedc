@@ -510,6 +510,7 @@ function parseYamlViaPython(filePath) {
       const rOk = await runCmd(path.join(repoRoot, "packaging/install.sh"), [], {
         env: {
           ...process.env,
+          HOME: tmpDir,
           ZED_VERSION: "0.9.1",
           ZED_INSTALL_DIR: installDir,
           ZED_DOWNLOAD_BASE_URL: `${baseUrl}/good`,
@@ -522,6 +523,7 @@ function parseYamlViaPython(filePath) {
       const rBad = await runCmd(path.join(repoRoot, "packaging/install.sh"), [], {
         env: {
           ...process.env,
+          HOME: tmpDir,
           ZED_VERSION: "0.9.1",
           ZED_INSTALL_DIR: installDir,
           ZED_DOWNLOAD_BASE_URL: `${baseUrl}/bad`,
@@ -741,13 +743,13 @@ function parseYamlViaPython(filePath) {
       const installDir = path.join(tmpDir, "active");
       const installer = path.join(repoRoot, "packaging/install.sh");
       const r1 = await runCmd(installer, [], {
-        env: { ...process.env, ZED_VERSION: ver, ZED_INSTALL_DIR: installDir, ZED_DOWNLOAD_BASE_URL: `${baseUrl}/v1` },
+        env: { ...process.env, HOME: tmpDir, ZED_VERSION: ver, ZED_INSTALL_DIR: installDir, ZED_DOWNLOAD_BASE_URL: `${baseUrl}/v1` },
       });
       assert.equal(r1.status, 0, `PK3: baseline install failed: ${r1.stderr}`);
 
       // Missing 3rd binary (zedsh) must fail before swapping zedc/zedi
       const rMiss = await runCmd(installer, [], {
-        env: { ...process.env, ZED_VERSION: ver, ZED_INSTALL_DIR: installDir, ZED_DOWNLOAD_BASE_URL: `${baseUrl}/missing` },
+        env: { ...process.env, HOME: tmpDir, ZED_VERSION: ver, ZED_INSTALL_DIR: installDir, ZED_DOWNLOAD_BASE_URL: `${baseUrl}/missing` },
       });
       assert.notEqual(rMiss.status, 0, "PK3: missing zedsh must fail closed");
       for (const bin of ["zedc", "zedi", "zedsh"]) {
@@ -760,7 +762,7 @@ function parseYamlViaPython(filePath) {
 
       // Failing staged zedsh --version must fail before swapping zedc/zedi
       const rBrok = await runCmd(installer, [], {
-        env: { ...process.env, ZED_VERSION: ver, ZED_INSTALL_DIR: installDir, ZED_DOWNLOAD_BASE_URL: `${baseUrl}/broken` },
+        env: { ...process.env, HOME: tmpDir, ZED_VERSION: ver, ZED_INSTALL_DIR: installDir, ZED_DOWNLOAD_BASE_URL: `${baseUrl}/broken` },
       });
       assert.notEqual(rBrok.status, 0, "PK3: broken staged zedsh --version must fail closed");
       for (const bin of ["zedc", "zedi", "zedsh"]) {

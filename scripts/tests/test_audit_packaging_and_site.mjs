@@ -173,6 +173,7 @@ test("PK3 & S4: install.{sh,ps1} byte-identical with docs/site, pre-swap --versi
     const res = spawnSync("sh", [path.join(REPO_ROOT, "packaging/install.sh")], {
       env: {
         ...process.env,
+        HOME: tmp,
         ZED_VERSION: "v0.9.9",
         ZED_INSTALL_DIR: installDir,
         ZED_DOWNLOAD_BASE_URL: `file://${serverDir}`,

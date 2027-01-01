@@ -236,6 +236,115 @@ rollback_update() {
   fi
 }
 
+shell_single_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
+append_path_to_profile() {
+  _prof_file="$1"
+  _prof_line="$2"
+  _prof_dir="$(dirname "$_prof_file")"
+  if [ ! -d "$_prof_dir" ]; then
+    mkdir -p "$_prof_dir" 2>/dev/null || return 1
+  fi
+  [ -w "$_prof_dir" ] || return 1
+  if [ -e "$_prof_file" ]; then
+    [ -f "$_prof_file" ] && [ -r "$_prof_file" ] && [ -w "$_prof_file" ] || return 1
+    if grep -Fq "$NORM_INSTALL_DIR" "$_prof_file" 2>/dev/null; then
+      return 2
+    fi
+  fi
+  _prof_tmp="$(mktemp "${_prof_dir}/.zedpl-rc.XXXXXX" 2>/dev/null)" || return 1
+  if [ -f "$_prof_file" ]; then
+    if ! cp -p "$_prof_file" "$_prof_tmp" 2>/dev/null && ! cat "$_prof_file" > "$_prof_tmp"; then
+      rm -f "$_prof_tmp" 2>/dev/null || true
+      return 1
+    fi
+    if [ -s "$_prof_tmp" ] && [ "$(tail -c 1 "$_prof_tmp" | wc -l | tr -d '[:space:]')" -eq 0 ]; then
+      printf '\n' >> "$_prof_tmp" || { rm -f "$_prof_tmp" 2>/dev/null || true; return 1; }
+    fi
+  else
+    chmod 0644 "$_prof_tmp" 2>/dev/null || true
+  fi
+  if ! printf '\n# Added by ZedPL installer\n%s\n' "$_prof_line" >> "$_prof_tmp"; then
+    rm -f "$_prof_tmp" 2>/dev/null || true
+    return 1
+  fi
+  if ! mv -f "$_prof_tmp" "$_prof_file"; then
+    rm -f "$_prof_tmp" 2>/dev/null || true
+    return 1
+  fi
+  return 0
+}
+
+ensure_install_dir_in_path() {
+  if [ "${ZED_NO_MODIFY_PATH:-0}" = "1" ] || [ -z "${HOME:-}" ] || [ ! -d "$HOME" ]; then
+    say "Add ${NORM_INSTALL_DIR} to your PATH: export PATH=\"${NORM_INSTALL_DIR}:\$PATH\""
+    return 0
+  fi
+  _q_dir="$(shell_single_quote "$NORM_INSTALL_DIR")"
+  _sh_line="export PATH=${_q_dir}:\"\$PATH\""
+  _fish_line="if not contains -- ${_q_dir} \$PATH; set -gx PATH ${_q_dir} \$PATH; end"
+  _shell_name="$(basename "${SHELL:-}")"
+  _updated=""
+  _already=""
+
+  _try_profile() {
+    _tp_file="$1"
+    _tp_line="$2"
+    _rc=0
+    append_path_to_profile "$_tp_file" "$_tp_line" || _rc=$?
+    if [ "$_rc" -eq 0 ]; then
+      _updated="${_updated} ${_tp_file}"
+    elif [ "$_rc" -eq 2 ]; then
+      _already="${_already} ${_tp_file}"
+    fi
+  }
+
+  case "$_shell_name" in
+    fish)
+      _fish_cfg="${XDG_CONFIG_HOME:-$HOME/.config}/fish/config.fish"
+      _try_profile "$_fish_cfg" "$_fish_line"
+      ;;
+    zsh)
+      _zsh_cfg="${ZDOTDIR:-$HOME}/.zshrc"
+      _try_profile "$_zsh_cfg" "$_sh_line"
+      ;;
+    bash)
+      if [ "$OS_TAG" = "macos" ]; then
+        _try_profile "${HOME}/.bash_profile" "$_sh_line"
+        if [ -f "${HOME}/.bashrc" ]; then
+          _try_profile "${HOME}/.bashrc" "$_sh_line"
+        fi
+      else
+        _try_profile "${HOME}/.bashrc" "$_sh_line"
+        if [ ! -f "${HOME}/.bashrc" ] || [ -f "${HOME}/.profile" ]; then
+          _try_profile "${HOME}/.profile" "$_sh_line"
+        fi
+      fi
+      ;;
+    *)
+      if [ "$OS_TAG" = "macos" ]; then
+        _try_profile "${ZDOTDIR:-$HOME}/.zshrc" "$_sh_line"
+      fi
+      _try_profile "${HOME}/.profile" "$_sh_line"
+      if [ -f "${HOME}/.bashrc" ]; then
+        _try_profile "${HOME}/.bashrc" "$_sh_line"
+      fi
+      ;;
+  esac
+
+  if [ -n "$_updated" ]; then
+    say "Added ${NORM_INSTALL_DIR} to PATH in:${_updated}"
+    say "Restart your shell or run: export PATH=\"${NORM_INSTALL_DIR}:\$PATH\""
+  elif [ -n "$_already" ]; then
+    say "${NORM_INSTALL_DIR} is already configured in:${_already}"
+    say "Restart your shell or run: export PATH=\"${NORM_INSTALL_DIR}:\$PATH\""
+  else
+    say "Add ${NORM_INSTALL_DIR} to your PATH: export PATH=\"${NORM_INSTALL_DIR}:\$PATH\""
+  fi
+}
+
 main() {
   VERSION="${ZED_VERSION:-latest}"
   INSTALL_DIR="${ZED_INSTALL_DIR:-$HOME/.local/bin}"
@@ -590,11 +699,11 @@ main() {
   set -f
   IFS=":"
   for entry in ${PATH:-}; do
-    norm_entry="$entry"
-    while [ "$norm_entry" != "/" ] && [ "${norm_entry%/}" != "$norm_entry" ]; do
-      norm_entry="${norm_entry%/}"
-    done
-    [ -n "$norm_entry" ] || norm_entry="/"
+    case "$entry" in
+      "~")   entry="${HOME:-$entry}" ;;
+      "~/"*) entry="${HOME:-~}/${entry#\~/}" ;;
+    esac
+    norm_entry="$(normalize_path_lexical "$entry")"
     if [ "$norm_entry" = "$NORM_INSTALL_DIR" ]; then
       IN_PATH=1
       break
@@ -603,7 +712,7 @@ main() {
   IFS="$OLD_IFS"
   set +f
   if [ "$IN_PATH" -eq 0 ]; then
-    say "Add ${NORM_INSTALL_DIR} to your PATH: export PATH=\"${NORM_INSTALL_DIR}:\$PATH\""
+    ensure_install_dir_in_path
   fi
   printf '%s\n' "$ZEDC_VER_OUT"
 }
