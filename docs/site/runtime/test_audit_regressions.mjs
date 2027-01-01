@@ -501,7 +501,9 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
       `highlightZed must highlight Option A / Hurwitz type '${h}'`,
     );
   }
+  assert.equal(highlightZed("s\n    .replace()"), 's\n    .<span class="tok-fn">replace</span>()');
   assert.ok(highlightZed(".acc' = .acc + 1;").includes('<span class="tok-primed">.acc\'</span>'));
+  assert.equal(highlightZed("s\n    .replace()"), 's\n    .<span class="tok-fn">replace</span>()');
   assert.ok(highlightZed(".acc' = .acc + 1;").includes('<span class="tok-dotfield">.acc</span>'));
   assert.ok(highlightZed('xs >< (+)').includes('<span class="tok-op">&gt;&lt;</span>'));
   assert.ok(highlightZed('x |> f').includes('<span class="tok-op">|&gt;</span>'));
