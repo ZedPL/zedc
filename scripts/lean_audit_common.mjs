@@ -1200,13 +1200,17 @@ function cmdCheckToolchainFiles(repoRoot, leanVersionStr) {
       console.error(`ERROR: invalid JSON in ${manifestPath}: ${exc.message}`);
       return 1;
     }
-    const pkgs = data && typeof data === "object" && !Array.isArray(data) ? data.packages ?? [] : [];
+    if (data === null || typeof data !== "object" || Array.isArray(data)) {
+      console.error(`ERROR: expected a Lake manifest object in ${manifestPath}`);
+      return 1;
+    }
+    const pkgs = data.packages === undefined ? [] : data.packages;
     if (!Array.isArray(pkgs)) {
       console.error(`ERROR: invalid packages field in ${manifestPath}`);
       return 1;
     }
     for (const pkg of pkgs) {
-      if (!pkg || typeof pkg !== "object" || Array.isArray(pkg) || !pkg.rev) {
+      if (!pkg || typeof pkg.rev !== "string" || !pkg.rev.trim()) {
         console.error(
           `ERROR: unpinned package entry in ${manifestPath}: ${JSON.stringify(pkg)}`,
         );
