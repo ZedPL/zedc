@@ -212,7 +212,9 @@ export function encodeZedStringLiteral(text) {
     .replaceAll('"', '\\"')
     .replaceAll('\n', '\\n')
     .replaceAll('\r', '\\r')
-    .replaceAll('\t', '\\t');
+    .replaceAll('\t', '\\t')
+    .replaceAll('\0', '\\0')
+    .replaceAll('${', '\\${');
   return `"${escaped}"`;
 }
 
@@ -224,7 +226,12 @@ export function decodeZedStringLiteral(expr) {
   if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
     return trimmed
       .slice(1, -1)
-      .replace(/\\([\\nrt"])/g, (_, ch) => {
+      .replace(/\\(?:u\{([\da-fA-F]{1,6})\}|([\\nrt0"$]))/g, (escape, hex, ch) => {
+        if (hex !== undefined) {
+          const cp = Number.parseInt(hex, 16);
+          return cp <= 0x10ffff && (cp < 0xd800 || cp > 0xdfff) ? String.fromCodePoint(cp) : escape;
+        }
+        if (ch === '0') return '\0';
         if (ch === 'n') return '\n';
         if (ch === 'r') return '\r';
         if (ch === 't') return '\t';

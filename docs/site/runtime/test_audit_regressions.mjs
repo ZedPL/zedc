@@ -216,6 +216,8 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   const encoded = encodeZedStringLiteral('Hi "Zed"\\ok');
   assert.equal(encoded, '"Hi \\"Zed\\"\\\\ok"');
   assert.equal(decodeZedStringLiteral(encoded), 'Hi "Zed"\\ok');
+  assert.equal(encodeZedStringLiteral('${label}'), '"\\${label}"');
+  assert.equal(decodeZedStringLiteral('"\\u{1F680}\\0\\$"'), '🚀\0$');
   const updated = writeBindingValue(parsed.visibleCode, 'greeting', encoded);
   assert.ok(updated.includes(`greeting = ${encoded};`));
   assert.equal(snapNumericLiteral(4.6, parsed.controls[1]), '5');
