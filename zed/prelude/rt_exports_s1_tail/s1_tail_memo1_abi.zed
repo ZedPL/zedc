@@ -28,8 +28,12 @@ local tme_int_retain: (v: int) -> bool;
 @foreign("c", "s1_int_drop")
 local tme_int_drop: (v: int) -> int;
 
-/// Bytes mapped for the 32 memo slots; `slab_tail_ext_release_all` unmaps the same size.
-local TME_TABLE_BYTES = 397312;
+/// Entries in a slot's first table, which is kept between outermost calls.
+local TME_MIN_CAP = 256;
+/// Above this size a table grows only while lookups hit, so calls that never repeat an argument stay cheap.
+local TME_FREE_CAP = 1024;
+/// Largest table: 2^20 entries, 40 MiB.
+local TME_MAX_CAP = 1048576;
 
 /// Cache lookup result: [hit] is the 1-based entry index or 0, [pos] the index slot where the probe stopped.
 struct TmeProbe { hit: int, pos: int }
@@ -50,53 +54,89 @@ local tme_lazy_map(slot_addr: int, nbytes: int) -> int {
     }
 }
 
-/// Returns the slot for [fn_id]: a 32-byte header (`depth`, `len`), a 512-word index, then 24-byte
-/// `(fn_id, arg, res)` entries.
+/// Returns the 40-byte slot header for [fn_id]: `depth`, `len`, `cap`, `buf`, `hits`.
+///
+/// A table `buf` of capacity `cap` holds `2 * cap` index words, then `cap` 24-byte
+/// `(fn_id, arg, res)` entries. `slab_tail_ext_release_all` reads the same layout.
 local tme_slot(fn_id: int) -> int {
     ext = tme_lazy_map(tme_state() + 56, 4096);
-    tbl = if ext == 0 { 0 } else { tme_lazy_map(ext + 16, TME_TABLE_BYTES) };
-    if tbl == 0 { 0 } else { tbl + bitAnd(fn_id, 31) * 12320 }
+    tbl = if ext == 0 { 0 } else { tme_lazy_map(ext + 16, 4096) };
+    if tbl == 0 { 0 } else { tbl + bitAnd(fn_id, 31) * 40 }
 }
 
-/// Leaves one call of depth [d]; the outermost one drops every cached reference and empties the index.
+/// Address of entry [i] in table [buf] of capacity [cap].
+local tme_entry(buf: int, cap: int, i: int) -> int = buf + cap * 16 + i * 24;
+
+/// Leaves one call of depth [d]; the outermost one drops every cached reference and empties the table.
 local tme_leave(sl: int, d: int) -> int = if d > 1 { tme_st64(sl, d - 1) } else {
-    len = tme_ld64(sl + 8);
-    _hdr = tme_st64(sl, 0) + tme_st64(sl + 8, 0);
+    (len, cap, buf) = (tme_ld64(sl + 8), tme_ld64(sl + 16), tme_ld64(sl + 24));
+    _hdr = tme_st64(sl, 0) + tme_st64(sl + 8, 0) + tme_st64(sl + 32, 0);
     _drop = loop i {
         initial .k = 0;
         while i < len;
-        eb = sl + 4128 + i * 24;
+        eb = tme_entry(buf, cap, i);
         .k' = .k + tme_int_drop(tme_ld64(eb + 8)) + tme_int_drop(tme_ld64(eb + 16));
     }.k;
-    if len == 0 { 0 } else {
+    if len == 0 { 0 } else if cap > TME_MIN_CAP {
+        _c = tme_st64(sl + 16, 0) + tme_st64(sl + 24, 0);
+        tme_munmap(buf, cap * 40)
+    } else {
         loop i {
             initial .k = 0;
-            while i < 512;
-            .k' = .k + tme_st64(sl + 32 + shl(i, 3), 0);
+            while i < cap * 2;
+            .k' = .k + tme_st64(buf + shl(i, 3), 0);
         }.k
     }
 };
 
-local tme_probe(sl: int, fn_id: int, arg: int) -> TmeProbe {
+/// Searches table [buf] of capacity [cap] for [fn_id] and [arg].
+local tme_probe(buf: int, cap: int, fn_id: int, arg: int) -> TmeProbe {
+    mask = cap * 2 - 1;
     x = bitXor(arg, bitAnd(fn_id, 1073741823) * 2654435761);
+    y = bitXor(x, shr(x, 32));
     st = loop step {
-        initial .pos = bitAnd(bitXor(x, shr(x, 16)), 511);
+        initial .pos = bitAnd(bitXor(y, shr(y, 16)), mask);
         initial .hit = 0;
         initial .done = false;
-        while !.done && step < 512;
-        idx1 = tme_ld64(sl + 32 + shl(.pos, 3));
+        while !.done && step <= mask;
+        idx1 = tme_ld64(buf + shl(.pos, 3));
         if idx1 == 0 {
             .done' = true;
         } else {
-            eb = sl + 4128 + (idx1 - 1) * 24;
+            eb = tme_entry(buf, cap, idx1 - 1);
             if tme_ld64(eb) == fn_id && tme_ld64_bi(eb + 8) == arg {
                 (.hit', .done') = (idx1, true);
             } else {
-                .pos' = bitAnd(.pos + 1, 511);
+                .pos' = bitAnd(.pos + 1, mask);
             }
         }
     };
     TmeProbe(hit: st.hit, pos: st.pos)
+}
+
+/// Makes room for one more entry in slot [sl]; returns false if the table is full and cannot grow.
+local tme_reserve(sl: int) -> bool {
+    (len, cap, buf) = (tme_ld64(sl + 8), tme_ld64(sl + 16), tme_ld64(sl + 24));
+    if len < cap { true } else if cap >= TME_MAX_CAP || cap >= TME_FREE_CAP && tme_ld64(sl + 32) * 8 < len {
+        false
+    } else {
+        cap2 = if cap == 0 { TME_MIN_CAP } else { cap * 2 };
+        buf2 = tme_mmap(0, cap2 * 40, 3, 34, -1, 0);
+        if buf2 <= 0 { false } else {
+            _mv = loop i {
+                initial .k = 0;
+                while i < len;
+                (eb, nb) = (tme_entry(buf, cap, i), tme_entry(buf2, cap2, i));
+                pr = tme_probe(buf2, cap2, tme_ld64(eb), tme_ld64_bi(eb + 8));
+                _c = tme_st64(nb, tme_ld64(eb)) + tme_st64(nb + 8, tme_ld64(eb + 8))
+                    + tme_st64(nb + 16, tme_ld64(eb + 16));
+                .k' = .k + tme_st64(buf2 + shl(pr.pos, 3), i + 1);
+            }.k;
+            _u = if cap == 0 { 0 } else { tme_munmap(buf, cap * 40) };
+            _h = tme_st64(sl + 16, cap2) + tme_st64(sl + 24, buf2);
+            true
+        }
+    }
 }
 
 /// Enters [fn_id] with borrowed [arg]; returns the 1-based entry index on a hit, else 0.
@@ -107,7 +147,9 @@ s1_memo1_enter(fn_id: int, arg: int) -> int {
         sl = tme_slot(fn_id);
         if sl == 0 { 0 } else {
             _d = tme_st64(sl, tme_ld64(sl) + 1);
-            if tme_ld64(sl + 8) == 0 { 0 } else { tme_probe(sl, fn_id, arg).hit }
+            if tme_ld64(sl + 8) == 0 { 0 } else {
+                tme_probe(tme_ld64(sl + 24), tme_ld64(sl + 16), fn_id, arg).hit
+            }
         }
     }
 }
@@ -117,7 +159,8 @@ s1_memo1_enter(fn_id: int, arg: int) -> int {
 s1_memo1_get_exit(fn_id: int, idx1: int) -> int = if tme_par_active() { 0 } else {
     sl = tme_slot(fn_id);
     if sl == 0 || idx1 <= 0 || idx1 > tme_ld64(sl + 8) { 0 } else {
-        eb = sl + 4128 + (idx1 - 1) * 24;
+        eb = tme_entry(tme_ld64(sl + 24), tme_ld64(sl + 16), idx1 - 1);
+        _h = tme_st64(sl + 32, tme_ld64(sl + 32) + 1);
         val = if tme_ld64(eb) == fn_id { tme_ld64_bi(eb + 16) } else { 0 };
         _c = tme_leave(sl, tme_ld64(sl));
         val
@@ -133,14 +176,15 @@ s1_memo1_store_exit(fn_id: int, arg: int, res: int) -> int {
         sl = tme_slot(fn_id);
         if sl == 0 { res } else {
             (depth, len) = (tme_ld64(sl), tme_ld64(sl + 8));
-            _ins = if depth > 1 && len < 340 {
-                pr = tme_probe(sl, fn_id, arg);
+            _ins = if depth > 1 && tme_reserve(sl) {
+                (cap, buf) = (tme_ld64(sl + 16), tme_ld64(sl + 24));
+                pr = tme_probe(buf, cap, fn_id, arg);
                 if pr.hit == 0 {
-                    eb = sl + 4128 + len * 24;
+                    eb = tme_entry(buf, cap, len);
                     _oa = tme_int_retain(arg);
                     _or = tme_int_retain(res);
                     _0 = tme_st64(eb, fn_id) + tme_st64(eb + 8, arg) + tme_st64(eb + 16, res);
-                    tme_st64(sl + 32 + shl(pr.pos, 3), len + 1) + tme_st64(sl + 8, len + 1)
+                    tme_st64(buf + shl(pr.pos, 3), len + 1) + tme_st64(sl + 8, len + 1)
                 } else { 0 }
             } else { 0 };
             _c = tme_leave(sl, depth);
