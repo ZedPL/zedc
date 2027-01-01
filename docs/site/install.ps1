@@ -94,9 +94,6 @@ function Test-Libzed3TierTree {
   if (-not (Test-Path -LiteralPath $LibPath -PathType Leaf) -or ((Get-Item -LiteralPath $LibPath -Force).Length -le 0)) {
     throw "3-tier libzed library missing or empty: $LibPath"
   }
-  if (-not (Test-Path -LiteralPath $SrcDir -PathType Container)) {
-    throw "3-tier libzed src directory missing: $SrcDir"
-  }
   if (-not (Test-Path -LiteralPath $ZirDir -PathType Container)) {
     throw "3-tier libzed zir directory missing: $ZirDir"
   }
@@ -116,9 +113,16 @@ function Test-Libzed3TierTree {
   if ($MetaMap["tier3_lib"] -ne "libzed.dll") {
     throw "Invalid .zed_meta tier3_lib '$($MetaMap['tier3_lib'])' in $MetaPath (expected libzed.dll)"
   }
-  $SrcFiles = @(Get-ChildItem -LiteralPath $SrcDir -Recurse -File -Filter "*.zed" -Force)
+  $ZeroSource = $MetaMap["tier_mode"] -eq "zero-source"
+  $SrcFiles = @()
+  if ($ZeroSource) {
+    if (Test-Path -LiteralPath $SrcDir) { throw "Unexpected src directory in zero-source library: $SrcDir" }
+  } else {
+    if (-not (Test-Path -LiteralPath $SrcDir -PathType Container)) { throw "3-tier libzed src directory missing: $SrcDir" }
+    $SrcFiles = @(Get-ChildItem -LiteralPath $SrcDir -Recurse -File -Filter "*.zed" -Force)
+  }
   $ZirFiles = @(Get-ChildItem -LiteralPath $ZirDir -Recurse -File -Filter "*.zir" -Force)
-  if (($MetaMap["profile"] -ne "zero-source") -and ($SrcFiles.Count -eq 0)) {
+  if (-not $ZeroSource -and ($MetaMap["profile"] -ne "zero-source") -and ($SrcFiles.Count -eq 0)) {
     throw "3-tier libzed src directory has no .zed files: $SrcDir"
   }
   if ($ZirFiles.Count -eq 0) {
