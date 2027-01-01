@@ -4380,34 +4380,32 @@ NODE
   if is_windows_target "$target_id"; then
     if command -v unzip >/dev/null 2>&1; then
       local zip_list
-      zip_list="$(unzip -Z1 "$archive_path" 2>/dev/null || true)"
-      if [ -n "$zip_list" ]; then
-        if grep -Eq '(^|/)bin/lib(64)?(/|$)' <<< "$zip_list"; then
-          die "archive contains forbidden bin/lib path: ${archive_path}"
+      zip_list="$(unzip -Z1 "$archive_path")" || die "cannot read release ZIP listing: ${archive_path}"
+      if grep -Eq '(^|/)bin/lib(64)?(/|$)' <<< "$zip_list"; then
+        die "archive contains forbidden bin/lib path: ${archive_path}"
+      fi
+      grep -Fxq "${stage_base}/bin/zedc.exe" <<< "$zip_list" || die "archive missing bin/zedc.exe: ${archive_path}"
+      grep -Fxq "${stage_base}/bin/zedc-cross.exe" <<< "$zip_list" || die "archive missing bin/zedc-cross.exe: ${archive_path}"
+      grep -Fxq "${stage_base}/bin/zedi.exe" <<< "$zip_list" || die "archive missing bin/zedi.exe: ${archive_path}"
+      grep -Fxq "${stage_base}/bin/zedsh.exe" <<< "$zip_list" || die "archive missing bin/zedsh.exe: ${archive_path}"
+      grep -Fxq "${stage_base}/lib/zed/rt/libzed_rt_pure.a" <<< "$zip_list" || die "archive missing lib/zed/rt/libzed_rt_pure.a: ${archive_path}"
+      grep -Fxq "${stage_base}/lib/zed/rt/zed_start.o" <<< "$zip_list" || die "archive missing lib/zed/rt/zed_start.o: ${archive_path}"
+      if grep -Eq '(^|/)(rt_shim\.(o|c)|rt_shim_ecs_v091\.h|mcp_tty_bridge\.c)$' <<< "$zip_list"; then
+        die "archive contains forbidden legacy C shim in --zero-c-shim mode: ${archive_path}"
+      fi
+      if [ "$skip_plugins" -eq 0 ]; then
+        for stem in "${CANONICAL_BACKEND_DYLIB_STEMS[@]}" "${CANONICAL_OS_DYLIB_STEMS[@]}"; do
+          grep -Fxq "${stage_base}/lib/zed/backends/${stem}.dll" <<< "$zip_list" \
+            || die "archive missing canonical backend/OS dylib ${stem}.dll: ${archive_path}"
+        done
+      fi
+      if [ "$has_libzed" -eq 1 ]; then
+        grep -Fxq "${stage_base}/lib/libzed/.zed_meta" <<< "$zip_list" || die "archive missing lib/libzed/.zed_meta: ${archive_path}"
+        grep -Fxq "${stage_base}/lib/libzed/libzed.dll" <<< "$zip_list" || die "archive missing lib/libzed/libzed.dll: ${archive_path}"
+        if [ -d "$stage_dir/lib/libzed/src" ]; then
+          grep -Eq "^${stage_base}/lib/libzed/src/.*\\.zed$" <<< "$zip_list" || die "archive missing lib/libzed/src/*.zed: ${archive_path}"
         fi
-        grep -Fxq "${stage_base}/bin/zedc.exe" <<< "$zip_list" || die "archive missing bin/zedc.exe: ${archive_path}"
-        grep -Fxq "${stage_base}/bin/zedc-cross.exe" <<< "$zip_list" || die "archive missing bin/zedc-cross.exe: ${archive_path}"
-        grep -Fxq "${stage_base}/bin/zedi.exe" <<< "$zip_list" || die "archive missing bin/zedi.exe: ${archive_path}"
-        grep -Fxq "${stage_base}/bin/zedsh.exe" <<< "$zip_list" || die "archive missing bin/zedsh.exe: ${archive_path}"
-        grep -Fxq "${stage_base}/lib/zed/rt/libzed_rt_pure.a" <<< "$zip_list" || die "archive missing lib/zed/rt/libzed_rt_pure.a: ${archive_path}"
-        grep -Fxq "${stage_base}/lib/zed/rt/zed_start.o" <<< "$zip_list" || die "archive missing lib/zed/rt/zed_start.o: ${archive_path}"
-        if grep -Eq '(^|/)(rt_shim\.(o|c)|rt_shim_ecs_v091\.h|mcp_tty_bridge\.c)$' <<< "$zip_list"; then
-          die "archive contains forbidden legacy C shim in --zero-c-shim mode: ${archive_path}"
-        fi
-        if [ "$skip_plugins" -eq 0 ]; then
-          for stem in "${CANONICAL_BACKEND_DYLIB_STEMS[@]}" "${CANONICAL_OS_DYLIB_STEMS[@]}"; do
-            grep -Fxq "${stage_base}/lib/zed/backends/${stem}.dll" <<< "$zip_list" \
-              || die "archive missing canonical backend/OS dylib ${stem}.dll: ${archive_path}"
-          done
-        fi
-        if [ "$has_libzed" -eq 1 ]; then
-          grep -Fxq "${stage_base}/lib/libzed/.zed_meta" <<< "$zip_list" || die "archive missing lib/libzed/.zed_meta: ${archive_path}"
-          grep -Fxq "${stage_base}/lib/libzed/libzed.dll" <<< "$zip_list" || die "archive missing lib/libzed/libzed.dll: ${archive_path}"
-          if [ -d "$stage_dir/lib/libzed/src" ]; then
-            grep -Eq "^${stage_base}/lib/libzed/src/.*\\.zed$" <<< "$zip_list" || die "archive missing lib/libzed/src/*.zed: ${archive_path}"
-          fi
-          grep -Eq "^${stage_base}/lib/libzed/zir/.*\\.zir$" <<< "$zip_list" || die "archive missing lib/libzed/zir/*.zir: ${archive_path}"
-        fi
+        grep -Eq "^${stage_base}/lib/libzed/zir/.*\\.zir$" <<< "$zip_list" || die "archive missing lib/libzed/zir/*.zir: ${archive_path}"
       fi
     fi
   else
