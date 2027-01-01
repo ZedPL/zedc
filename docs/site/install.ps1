@@ -364,6 +364,11 @@ try {
     if ($null -eq $ExitCode -or $ExitCode -ne 0) {
       throw "Pre-install verification failed for $Bin --version (exit $ExitCode); active installation untouched."
     }
+    $Banner = [string](@($VerOut)[0])
+    $Fields = $Banner.Trim() -split '\s+'
+    if ($Fields.Count -lt 2 -or ($Fields[1] -creplace '^v', '') -cne $Version.Substring(1)) {
+      throw "Pre-install verification failed for $Bin --version: expected $Version, got '$Banner'."
+    }
     if ($Bin -eq "zedc.exe") {
       $ZedcVerOut = $VerOut
     }
