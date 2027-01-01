@@ -87,11 +87,11 @@ for entry in "${SUITES[@]}"; do
         local obj="$1" base="$2"
         local syms
         syms="$(nm -g --defined-only "$obj" | awk '{print $3}')"
-        if printf '%s\n' "$syms" | grep -Fxq "zed\$entry\$${base}"; then
+        if grep -Fxq "zed\$entry\$${base}" <<< "$syms"; then
             printf 'zed$entry$%s' "$base"
-        elif printf '%s\n' "$syms" | grep -Fxq "${base}"; then
+        elif grep -Fxq "${base}" <<< "$syms"; then
             printf '%s' "$base"
-        elif printf '%s\n' "$syms" | grep -Fxq "zed_${base}"; then
+        elif grep -Fxq "zed_${base}" <<< "$syms"; then
             printf 'zed_%s' "$base"
         else
             echo "ERROR: symbol $base not found in $obj" >&2
