@@ -316,6 +316,13 @@ assert_exact_line_match() {
   return 0
 }
 
+# Compilers can leave a build/ tree beside any source file.
+find_suite_files() {
+  local root="$1"
+  shift
+  find "$root" -type d -name build -prune -o -type f "$@" -print
+}
+
 # B6: Fail-closed non-empty directory check for any expected suite directory.
 require_nonempty_zed_dir() {
   local dir="$1"
@@ -324,7 +331,7 @@ require_nonempty_zed_dir() {
   local n
   local -a depth=(-maxdepth 1)
   if [ "${3:-direct}" = "recursive" ]; then depth=(); fi
-  n="$(find "$dir" "${depth[@]}" -type f -name '*.zed' | wc -l | tr -d '[:space:]')"
+  n="$(find "$dir" "${depth[@]}" -type d -name build -prune -o -type f -name '*.zed' -print | wc -l | tr -d '[:space:]')"
   [ "$n" -gt 0 ] || die "expected test directory contains 0 .zed files (${label}): ${dir}"
   printf '%s\n' "$n"
 }
@@ -343,7 +350,7 @@ assert_no_singular_rtg_test_files() {
   local root="${1:-zed}"
   [ -d "$root" ] || return 0
   local bad
-  bad="$(find "$root" -type f -name '*_rtg_test.zed' | LC_ALL=C sort -u)"
+  bad="$(find_suite_files "$root" -name '*_rtg_test.zed' | LC_ALL=C sort -u)"
   if [ -n "$bad" ]; then
     die "singular '*_rtg_test.zed' file(s) found (must end in '_rtg_tests.zed' so CI executes them):"$'\n'"${bad}"
   fi
@@ -352,22 +359,22 @@ assert_no_singular_rtg_test_files() {
 assert_no_orphan_rtg_test_files() {
   local all_rtg covered orphans
   all_rtg="$({
-    if [ -d "zed" ]; then find zed -type f -name '*_rtg_tests.zed'; fi
-    if [ -d "benchmarks" ]; then find benchmarks -type f -name '*_rtg_tests.zed'; fi
+    if [ -d "zed" ]; then find_suite_files zed -name '*_rtg_tests.zed'; fi
+    if [ -d "benchmarks" ]; then find_suite_files benchmarks -name '*_rtg_tests.zed'; fi
   } | LC_ALL=C sort -u)"
   [ -n "$all_rtg" ] || return 0
   covered="$({
-    if [ -d "zed/selfhost" ]; then find zed/selfhost -type f -name '*_rtg_tests.zed'; fi
-    if [ -d "zed/backend" ]; then find zed/backend -type f -name '*_rtg_tests.zed'; fi
+    if [ -d "zed/selfhost" ]; then find_suite_files zed/selfhost -name '*_rtg_tests.zed'; fi
+    if [ -d "zed/backend" ]; then find_suite_files zed/backend -name '*_rtg_tests.zed'; fi
     if [ -d "zed/lib" ]; then
-      find zed/lib -type f -path '*/tests/*_tests.zed'
-      find zed/lib -type f -name '*_rtg_tests.zed'
+      find_suite_files zed/lib -path '*/tests/*_tests.zed'
+      find_suite_files zed/lib -name '*_rtg_tests.zed'
     fi
     if [ -d "zed" ]; then
-      find zed -type f -name '*_rtg_tests.zed' \
+      find_suite_files zed -name '*_rtg_tests.zed' \
         ! -path 'zed/selfhost/*' ! -path 'zed/backend/*' ! -path 'zed/lib/*'
     fi
-    if [ -d "benchmarks" ]; then find benchmarks -type f -name '*_rtg_tests.zed'; fi
+    if [ -d "benchmarks" ]; then find_suite_files benchmarks -name '*_rtg_tests.zed'; fi
   } | LC_ALL=C sort -u)"
   orphans="$(LC_ALL=C comm -23 <(printf '%s\n' "$all_rtg") <(if [ -n "$covered" ]; then printf '%s\n' "$covered"; fi))"
   if [ -n "$orphans" ]; then
@@ -408,6 +415,7 @@ if (allowlistPath) {
 function walkZed(dir, out = []) {
   if (!fs.existsSync(dir)) return out;
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (ent.isDirectory() && ent.name === "build") continue;
     const full = path.join(dir, ent.name);
     if (ent.isDirectory()) walkZed(full, out);
     else if (ent.isFile() && ent.name.endsWith(".zed")) out.push(full.split(path.sep).join("/"));
@@ -588,39 +596,39 @@ discover_suite_files() {
     case "$suite" in
       tests)
         [ -d "zed/tests" ] || die "expected suite root missing: zed/tests"
-        find zed/tests -type f -name '*.zed' | LC_ALL=C sort
+        find_suite_files zed/tests -name '*.zed' | LC_ALL=C sort
         ;;
       selfhost)
         [ -d "zed/selfhost" ] || die "expected suite root missing: zed/selfhost"
         {
-          find zed/selfhost -type f -path '*/tests/*.zed'
-          find zed/selfhost -type f -not -path '*/tests/*' \
+          find_suite_files zed/selfhost -path '*/tests/*.zed'
+          find_suite_files zed/selfhost -not -path '*/tests/*' \
             \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \)
         } | LC_ALL=C sort -u
         ;;
       backend)
         [ -d "zed/backend" ] || die "expected suite root missing: zed/backend"
         {
-          find zed/backend -type f -path '*/tests/*.zed'
-          find zed/backend -type f -not -path '*/tests/*' \
+          find_suite_files zed/backend -path '*/tests/*.zed'
+          find_suite_files zed/backend -not -path '*/tests/*' \
             \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \)
         } | LC_ALL=C sort -u
         ;;
       lib)
         [ -d "zed/lib" ] || die "expected suite root missing: zed/lib"
         {
-          find zed/lib -type f -path '*/tests/*.zed'
-          find zed/lib -type f -not -path '*/tests/*' \
+          find_suite_files zed/lib -path '*/tests/*.zed'
+          find_suite_files zed/lib -not -path '*/tests/*' \
             \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \)
         } | LC_ALL=C sort -u
         ;;
       corpus)
         [ -d "$corpus_root" ] || die "expected corpus root missing: $corpus_root"
-        find "$corpus_root" -type f -name '*.zed' | LC_ALL=C sort
+        find_suite_files "$corpus_root" -name '*.zed' | LC_ALL=C sort
         ;;
       apps|bootstrap|examples|prelude|tooling|verify)
         [ -d "zed/${suite}" ] || die "expected suite root missing: zed/${suite}"
-        find "zed/${suite}" -type f \
+        find_suite_files "zed/${suite}" \
           \( -path '*/tests/*.zed' -o -name '*_test*.zed' -o -name 'tests.zed' \) \
           | LC_ALL=C sort -u
         ;;
@@ -637,6 +645,7 @@ const testNameRe = /(?:_test[^/]*\.zed$|^tests\.zed$)/;
 
 function walk(dir) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (ent.isDirectory() && ent.name === "build") continue;
     const full = path.join(dir, ent.name);
     if (ent.isDirectory()) {
       walk(full);
@@ -673,37 +682,37 @@ NODEEXT
         ;;
       selfhost-rtg)
         [ -d "zed/selfhost" ] || die "expected suite root missing: zed/selfhost"
-        find zed/selfhost -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
+        find_suite_files zed/selfhost -name '*_rtg_tests.zed' | LC_ALL=C sort -u
         ;;
       backend-rtg)
         [ -d "zed/backend" ] || die "expected suite root missing: zed/backend"
-        find zed/backend -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
+        find_suite_files zed/backend -name '*_rtg_tests.zed' | LC_ALL=C sort -u
         ;;
       lib-tests)
         [ -d "zed/lib" ] || die "expected suite root missing: zed/lib"
-        find zed/lib -type f -path '*/tests/*_tests.zed' | LC_ALL=C sort -u
+        find_suite_files zed/lib -path '*/tests/*_tests.zed' | LC_ALL=C sort -u
         ;;
       lib-rtg)
         [ -d "zed/lib" ] || die "expected suite root missing: zed/lib"
-        find zed/lib -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
+        find_suite_files zed/lib -name '*_rtg_tests.zed' | LC_ALL=C sort -u
         ;;
       extended-rtg)
         [ -d "zed" ] || die "expected suite root missing: zed"
-        find zed -type f -name '*_rtg_tests.zed' \
+        find_suite_files zed -name '*_rtg_tests.zed' \
           ! -path 'zed/selfhost/*' ! -path 'zed/backend/*' ! -path 'zed/lib/*' \
           | LC_ALL=C sort -u
         ;;
       benchmarks-rtg)
         if [ -d "benchmarks" ]; then
-          find benchmarks -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
+          find_suite_files benchmarks -name '*_rtg_tests.zed' | LC_ALL=C sort -u
         fi
         ;;
       rtg)
         [ -d "zed" ] || die "expected suite root missing: zed"
         {
-          find zed -type f -name '*_rtg_tests.zed'
+          find_suite_files zed -name '*_rtg_tests.zed'
           if [ -d "benchmarks" ]; then
-              find benchmarks -type f -name '*_rtg_tests.zed'
+              find_suite_files benchmarks -name '*_rtg_tests.zed'
           fi
         } | LC_ALL=C sort -u
         ;;
@@ -806,7 +815,7 @@ run_list_counts() {
     [ -n "$d" ] || continue
     local sub_dirs direct_zed
     direct_zed="$(find "$d" -maxdepth 1 -type f -name '*.zed' | wc -l | tr -d '[:space:]')"
-    sub_dirs="$(find "$d" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d '[:space:]')"
+    sub_dirs="$(find "$d" -mindepth 1 -maxdepth 1 -type d ! -name build | wc -l | tr -d '[:space:]')"
     if [ "$direct_zed" -eq 0 ] && [ "$sub_dirs" -gt 0 ]; then
       continue
     fi
@@ -814,7 +823,7 @@ run_list_counts() {
     printf '  %4d  %s\n' "$n" "$d"
     suite_total=$((suite_total + n))
     dir_count=$((dir_count + 1))
-  done < <(find zed/tests -type d | LC_ALL=C sort)
+  done < <(find zed/tests -type d -name build -prune -o -type d -print | LC_ALL=C sort)
   [ "$suite_total" -gt 0 ] || die "discovered 0 test files under zed/tests/"
   printf '  SUBTOTAL zed/tests/: %d files across %d leaf directories\n' "$suite_total" "$dir_count"
   report_unrun_zed_tests_mains 0
@@ -831,7 +840,7 @@ run_list_counts() {
     dir_count=$((dir_count + 1))
   done < <(find zed/selfhost -path '*/build' -prune -o -type d -name tests -print -prune | LC_ALL=C sort)
   [ "$dir_count" -gt 0 ] || die "discovered 0 tests/ directories under zed/selfhost/"
-  pkg_tests="$(find zed/selfhost -type f -not -path '*/tests/*' \
+  pkg_tests="$(find_suite_files zed/selfhost -not -path '*/tests/*' \
     \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \) | wc -l | tr -d '[:space:]')"
   printf '  %4d  %s\n' "$pkg_tests" "zed/selfhost (package-level *_test.zed / *_tests.zed / tests.zed)"
   suite_total=$((suite_total + pkg_tests))
@@ -851,7 +860,7 @@ run_list_counts() {
     dir_count=$((dir_count + 1))
   done < <(find zed/backend -path '*/build' -prune -o -type d -name tests -print -prune | LC_ALL=C sort)
   [ "$dir_count" -gt 0 ] || die "discovered 0 tests/ directories under zed/backend/"
-  pkg_tests="$(find zed/backend -type f -not -path '*/tests/*' \
+  pkg_tests="$(find_suite_files zed/backend -not -path '*/tests/*' \
     \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \) | wc -l | tr -d '[:space:]')"
   printf '  %4d  %s\n' "$pkg_tests" "zed/backend (package-level *_test.zed / *_tests.zed / tests.zed)"
   suite_total=$((suite_total + pkg_tests))
@@ -871,7 +880,7 @@ run_list_counts() {
     dir_count=$((dir_count + 1))
   done < <(find zed/lib -path '*/build' -prune -o -type d -name tests -print -prune | LC_ALL=C sort)
   [ "$dir_count" -gt 0 ] || die "discovered 0 tests/ directories under zed/lib/"
-  pkg_tests="$(find zed/lib -type f -not -path '*/tests/*' \
+  pkg_tests="$(find_suite_files zed/lib -not -path '*/tests/*' \
     \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \) | wc -l | tr -d '[:space:]')"
   printf '  %4d  %s\n' "$pkg_tests" "zed/lib (package-level *_test.zed / *_tests.zed / tests.zed)"
   suite_total=$((suite_total + pkg_tests))
@@ -889,7 +898,7 @@ run_list_counts() {
     printf '  %4d  %s\n' "$n" "$d"
     suite_total=$((suite_total + n))
     dir_count=$((dir_count + 1))
-  done < <(find "$corpus_root" -type d | LC_ALL=C sort)
+  done < <(find "$corpus_root" -type d -name build -prune -o -type d -print | LC_ALL=C sort)
   [ "$suite_total" -gt 0 ] || die "discovered 0 .zed files under ${corpus_root}/"
   printf '  SUBTOTAL %s/: %d files across %d directories\n' "$corpus_root" "$suite_total" "$dir_count"
   grand_total=$((grand_total + suite_total))
@@ -930,6 +939,7 @@ const discovered = new Set(fs.readFileSync(0, "utf8").split("\n").filter(Boolean
 
 function walk(dir) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (ent.isDirectory() && ent.name === "build") continue;
     const full = path.join(dir, ent.name);
     if (ent.isDirectory()) {
       walk(full);
