@@ -281,7 +281,7 @@ export function initLandingShowcase(getPlayground) {
     if (!runner || typeof runner.evaluate !== 'function') return;
     try {
       const res = await runner.evaluate(ex.code);
-      if (ticket !== inspectSeq || !res?.ok) return;
+      if (ticket !== inspectSeq || ex !== SHOWCASE_EXAMPLES[activeIdx] || !res?.ok) return;
       const entry = {
         symbols: Array.isArray(res.symbols) ? res.symbols : [],
         lines: Array.isArray(res.lines) ? res.lines : [],

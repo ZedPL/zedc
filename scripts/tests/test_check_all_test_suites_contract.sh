@@ -143,6 +143,20 @@ if out="$(run_harness --run-tests --file "$F_ZERO_SYM" 2>&1)"; then
 fi
 printf '%s\n' "$out" | grep -q 'ZERO_TESTS_EXECUTED' || fail "(a) Q2: missing ZERO_TESTS_EXECUTED marker: $out"
 
+grep -q 'RUN_TESTS_SUMMARY:.*executed=0' <<< "$out" || fail "an unlinked test was counted as executed: $out"
+
+F_PARTIAL_SYMS="$TMP_ROOT/partial_exports.zed"
+cat > "$F_PARTIAL_SYMS" <<'EOF'
+PortCaps = [];
+// MOCK_TEST_FN=test_present:1
+test_present() -> bool = true;
+test_missing() -> bool = false;
+EOF
+if out="$(run_harness --run-tests --file "$F_PARTIAL_SYMS" 2>&1)"; then
+  fail "suite silently passed despite a missing test export"
+fi
+grep -q 'MISSING_TEST_EXPORT.*test_missing' <<< "$out" || fail "missing named export diagnostic: $out"
+
 if out="$(run_harness --check-only --fail-on-zero-tests --file "$F_EMPTY" 2>&1)"; then
   fail "(a) Q2: --check-only --fail-on-zero-tests on empty file unexpectedly exited 0: $out"
 fi
@@ -220,8 +234,9 @@ F_UNCALLED_FAIL="$TMP_ROOT/uncalled_test_fail.zed"
 cat > "$F_UNCALLED_FAIL" <<'EOF'
 PortCaps = [];
 // MOCK_MAIN_RC=0
-// MOCK_TEST_FN=test_forgotten_bug:0
+// MOCK_TEST_FN=zed$entry$test_forgotten_bug:0
 test_forgotten_bug() -> bool = false;
+local unused_helper() -> bool = test_forgotten_bug();
 main() -> int = 0;
 EOF
 if out="$(run_harness --run-tests --file "$F_UNCALLED_FAIL" 2>&1)"; then
@@ -353,6 +368,14 @@ rej_ok_out="$(run_harness --check-only \
   || fail "(d1-d5) T16: valid reject fixtures failed: $rej_ok_out"
 printf '%s\n' "$rej_ok_out" | grep -q 'CHECK_ONLY_SUMMARY:.*expected_fail=5 skipped=1.*wrong_error=0 missing_marker=0 empty_marker=0' \
   || fail "(d1-d5) T16: unexpected reject summary: $rej_ok_out"
+
+# A matching diagnostic must still fail when the compiler terminates abnormally.
+R_CRASH="$REJ_DIR/crash.zed"
+printf '//! expect-reject: E_TYPE_MISMATCH\n// MOCK_CHECK_RC=139\n// MOCK_CHECK_MSG=E_TYPE_MISMATCH\n' > "$R_CRASH"
+if out="$(run_harness --check-only --file "$R_CRASH" 2>&1)"; then
+  fail "a signalled compiler exit after a matching diagnostic was accepted"
+fi
+grep -q "compiler terminated abnormally.*139" <<< "$out" || fail "missing crash diagnostic: $out"
 
 # d6. Token-boundary guard: E_TYPE MUST NOT falsely match E_TYPE_MISMATCH!
 R_SUBSTR="$REJ_DIR/substr_trap.zed"

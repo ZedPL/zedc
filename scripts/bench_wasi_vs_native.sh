@@ -158,6 +158,7 @@ measure_runner() {
     local mode="$1"
     shift
     local out_file="$TMP_WORK/${mode}_stdout.txt"
+    local status_file="$TMP_WORK/${mode}_exit_codes.txt"
     local time_file="$TMP_WORK/${mode}_time.txt"
     local perf_file="$TMP_WORK/${mode}_perf.txt"
     local total_ns=0
@@ -170,14 +171,14 @@ measure_runner() {
         local t0 t1 dt
         t0="$(date +%s%N)"
         if [[ -x /usr/bin/time ]]; then
-            /usr/bin/time -v -o "$time_file" "$@" >"$out_file" 2>/dev/null
+            /usr/bin/time -v -o "$time_file" "$@" >"$out_file" 2>/dev/null 3>"$status_file"
             local rss
             rss="$(awk -F: '/Maximum resident set size/ {gsub(/[^0-9]/,"",$2); print $2}' "$time_file" | head -n1)"
             if [[ -n "$rss" && "$rss" -gt "$max_rss" ]]; then
                 max_rss="$rss"
             fi
         else
-            "$@" >"$out_file" 2>/dev/null
+            "$@" >"$out_file" 2>/dev/null 3>"$status_file"
         fi
         t1="$(date +%s%N)"
         dt=$((t1 - t0))
@@ -186,7 +187,7 @@ measure_runner() {
     done
 
     if [[ "$PMU_OK" -eq 1 ]]; then
-        if perf stat -x, -e instructions:u,cycles:u -o "$perf_file" -- "$@" >/dev/null 2>&1; then
+        if perf stat -x, -e instructions:u,cycles:u -o "$perf_file" -- "$@" >/dev/null 2>&1 3>/dev/null; then
             insns="$(awk -F, '$3 ~ /instructions/ && $1 ~ /^[0-9]+$/ {print $1; exit}' "$perf_file")"
             cycles="$(awk -F, '$3 ~ /cycles/ && $1 ~ /^[0-9]+$/ {print $1; exit}' "$perf_file")"
             insns="${insns:-n/a}"
@@ -201,36 +202,24 @@ measure_runner() {
     printf '%s %s %s %s %s\n' "$avg_ms" "$max_rss" "$insns" "$cycles" "$digest"
 }
 
-run_native_corpus() {
-    cd "$ROOT_DIR"
+run_corpus() {
+    cd "$ROOT_DIR" || return 1
+    local f fmt_status check_status
     while IFS= read -r f; do
-        "$NATIVE_BIN" fmt --check "$f"
-        "$NATIVE_BIN" check --deny-warnings --dot-assign "$f"
+        fmt_status=0
+        check_status=0
+        "$@" fmt --check "$f" || fmt_status=$?
+        "$@" check --deny-warnings --dot-assign "$f" || check_status=$?
+        printf '%s %s\n' "$fmt_status" "$check_status" >&3 || return 1
     done < "$CORPUS_LIST"
 }
 
-run_wasi_jit_corpus() {
-    cd "$ROOT_DIR"
-    while IFS= read -r f; do
-        wasmtime run --dir=. "$WASI_WASM" fmt --check "$f"
-        wasmtime run --dir=. "$WASI_WASM" check --deny-warnings --dot-assign "$f"
-    done < "$CORPUS_LIST"
-}
-
-run_wasi_aot_corpus() {
-    cd "$ROOT_DIR"
-    while IFS= read -r f; do
-        wasmtime run --allow-precompiled --dir=. "$WASI_CWASM" fmt --check "$f"
-        wasmtime run --allow-precompiled --dir=. "$WASI_CWASM" check --deny-warnings --dot-assign "$f"
-    done < "$CORPUS_LIST"
-}
-
-# Export helpers for /usr/bin/time and perf subshells
-export ROOT_DIR NATIVE_BIN WASI_WASM WASI_CWASM CORPUS_LIST
-export -f run_native_corpus run_wasi_jit_corpus run_wasi_aot_corpus
+# Export the workload for /usr/bin/time and perf subshells.
+export ROOT_DIR CORPUS_LIST
+export -f run_corpus
 
 NATIVE_BYTES="$(wc -c < "$NATIVE_BIN" | tr -d ' ')"
-read -r NAT_MS NAT_RSS NAT_INSNS NAT_CYC NAT_SHA < <(measure_runner native bash -c run_native_corpus)
+read -r NAT_MS NAT_RSS NAT_INSNS NAT_CYC NAT_SHA < <(measure_runner native bash -c 'run_corpus "$@"' bash "$NATIVE_BIN")
 
 WASI_JIT_ROW="| WASI JIT (\`wasmtime run\`) | skipped (provide \`--wasi\` + \`wasmtime\`) | - | - | - | - | - | - |"
 WASI_AOT_ROW="| WASI AOT (\`.cwasm\`) | skipped (provide \`--wasi\`/\`--cwasm\` + \`wasmtime\`) | - | - | - | - | - | - |"
@@ -238,8 +227,12 @@ PARITY_STATUS="native-only"
 
 if [[ "$HAVE_WASI" -eq 1 ]]; then
     WASM_BYTES="$(wc -c < "$WASI_WASM" | tr -d ' ')"
-    read -r JIT_MS JIT_RSS JIT_INSNS JIT_CYC JIT_SHA < <(measure_runner wasi_jit bash -c run_wasi_jit_corpus)
+    read -r JIT_MS JIT_RSS JIT_INSNS JIT_CYC JIT_SHA < <(measure_runner wasi_jit bash -c 'run_corpus "$@"' bash wasmtime run --dir=. "$WASI_WASM")
     JIT_RATIO="$(awk -v w="$JIT_MS" -v n="$NAT_MS" 'BEGIN { if (n > 0) printf "%.2fx", w / n; else print "n/a" }')"
+    if ! cmp -s "$TMP_WORK/native_exit_codes.txt" "$TMP_WORK/wasi_jit_exit_codes.txt"; then
+        echo "error: per-file exit-code parity mismatch between Native and WASI JIT" >&2
+        exit 1
+    fi
     if [[ "$JIT_SHA" != "$NAT_SHA" ]]; then
         echo "error: stdout parity mismatch between Native ($NAT_SHA) and WASI JIT ($JIT_SHA)" >&2
         exit 1
@@ -250,8 +243,12 @@ fi
 
 if [[ "$HAVE_CWASM" -eq 1 ]]; then
     CWASM_BYTES="$(wc -c < "$WASI_CWASM" | tr -d ' ')"
-    read -r AOT_MS AOT_RSS AOT_INSNS AOT_CYC AOT_SHA < <(measure_runner wasi_aot bash -c run_wasi_aot_corpus)
+    read -r AOT_MS AOT_RSS AOT_INSNS AOT_CYC AOT_SHA < <(measure_runner wasi_aot bash -c 'run_corpus "$@"' bash wasmtime run --allow-precompiled --dir=. "$WASI_CWASM")
     AOT_RATIO="$(awk -v w="$AOT_MS" -v n="$NAT_MS" 'BEGIN { if (n > 0) printf "%.2fx", w / n; else print "n/a" }')"
+    if ! cmp -s "$TMP_WORK/native_exit_codes.txt" "$TMP_WORK/wasi_aot_exit_codes.txt"; then
+        echo "error: per-file exit-code parity mismatch between Native and WASI AOT" >&2
+        exit 1
+    fi
     if [[ "$AOT_SHA" != "$NAT_SHA" ]]; then
         echo "error: stdout parity mismatch between Native ($NAT_SHA) and WASI AOT ($AOT_SHA)" >&2
         exit 1

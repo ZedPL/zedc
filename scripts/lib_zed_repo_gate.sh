@@ -6,9 +6,9 @@ set -euo pipefail
 
 _zed_gate_repo_root() {
   if [ -n "${REPO_ROOT:-}" ] && [ -d "${REPO_ROOT}/zed/selfhost/tooling" ]; then
-    printf '%s\n' "${REPO_ROOT}"
+    (cd "$REPO_ROOT" && pwd -P)
   else
-    cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd
+    cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P
   fi
 }
 
@@ -28,11 +28,15 @@ _zed_gate_build_cached() {
   local bin_name="$2"
   local repo_root comp cache_dir out_bin obj_file ld_bin rt_a start_o sib_rt
   repo_root="$(_zed_gate_repo_root)"
-  cache_dir="${ZED_REPO_GATE_CACHE:-${TMPDIR:-/tmp}/zed_repo_gate_cache}"
+  cache_dir="${ZED_REPO_GATE_CACHE:-${TMPDIR:-/tmp}/zed_repo_gate_cache}/${repo_root#/}"
   out_bin="${cache_dir}/${bin_name}"
 
-  if [ -x "$out_bin" ] && [ "$out_bin" -nt "$src_zed" ]; then
-    if [ "$bin_name" != "zed_repo_gate" ] || [ "$out_bin" -nt "${repo_root}/zed/selfhost/tooling/zed_repo_gate_core.zed" ]; then
+  if [ -x "$out_bin" ]; then
+    # Either gate can import helpers across the source tree. Directory mtimes
+    # also detect deletions and renames. Ignore generated compiler caches.
+    local changed
+    if changed="$(find "$repo_root/zed" -type d -name build -prune -o \
+        \( -type d -o -name '*.zed' -o -name zed.manifest \) -newer "$out_bin" -print -quit)" && [ -z "$changed" ]; then
       printf '%s\n' "$out_bin"
       return 0
     fi
@@ -55,7 +59,7 @@ _zed_gate_build_cached() {
     local tmp_bin="${cache_dir}/${bin_name}.$$.tmp"
     local -a wrap_flags=()
     if command -v nm >/dev/null 2>&1 && nm -g --defined-only "$rt_a" 2>/dev/null \
-      | awk '{print $3}' | grep -Fxq '__wrap___rt_sys_mmap'; then
+      | awk '$3 == "__wrap___rt_sys_mmap" { found = 1 } END { exit !found }'; then
       wrap_flags=(--wrap=__rt_sys_mmap --wrap=__rt_sys_munmap)
     fi
     if (cd "$repo_root" && "$comp" emit-obj "$src_zed" "$obj_file" >/dev/null); then

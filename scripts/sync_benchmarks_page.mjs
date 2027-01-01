@@ -97,7 +97,7 @@ function replaceBlock(src, startMarker, endMarker, replacement, label) {
   if (!re.test(src)) {
     throw new Error(`Missing sync markers ${startMarker} .. ${endMarker} in ${label}`);
   }
-  return src.replace(re, replacement);
+  return src.replace(re, () => replacement);
 }
 
 const rawData = JSON.parse(await fs.readFile(dataPath, 'utf8'));

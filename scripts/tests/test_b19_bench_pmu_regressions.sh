@@ -176,6 +176,13 @@ if [[ "$sub" == "stat" ]]; then
         "$bin" $arg_str >/dev/null 2>&1
     fi
 
+    if [[ "$mode" == split_cache_failure ]]; then
+        # Individual probes pass. The cache group cannot run together, and
+        # one individual counter then fails only during actual measurement.
+        if [[ "$evs" == L1-dcache-load-misses:u,* ]]; then exit 1; fi
+        if [[ "$evs" == "${MOCK_FAIL_CACHE_EVENT}" && -n "$out_file" ]]; then exit 1; fi
+    fi
+
     if [[ "$mode" == "partial_missing" && -n "${MOCK_PERF_DROP_PAT:-}" && "$bbase" == *"$MOCK_PERF_DROP_PAT"* ]]; then
         # Emit multiplexed/not-counted output to force missing counters on this target.
         emit_line() {
@@ -203,7 +210,11 @@ if [[ "$sub" == "stat" ]]; then
     fi
 
     emit_line() {
-        if [[ -n "$out_file" ]]; then printf '%s\n' "$1" >> "$out_file"; else printf '%s\n' "$1" >&2; fi
+        local line="$1"
+        if [[ "$mode" == missing_pct && -n "$out_file" ]]; then
+            line="${line/,100.00,/,,}"
+        fi
+        if [[ -n "$out_file" ]]; then printf '%s\n' "$line" >> "$out_file"; else printf '%s\n' "$line" >&2; fi
     }
     [[ -n "$out_file" ]] && : > "$out_file"
     IFS=',' read -r -a ev_arr <<< "$evs"
@@ -388,6 +399,44 @@ rc=0; PATH="$MOCK_PERF_DIR:$PATH" MOCK_PERF_MODE=partial_missing MOCK_PERF_DROP_
     bash "$BENCH_SCRIPT" --bench-dir "$t2d_dir" --compiler "$MOCK_ZEDC" \
     --fail-on-zed-slower --samples 1 --warmup 0 --no-profile >"$t2d_log" 2>&1 || rc=$?
 assert_rc_ne "T2d: partial PMU coverage (1 of 2 benches unmeasured) fails closed" 0 "$rc" "$t2d_log"
+
+# Benchmarks without a distinct configured workload pair get one baseline measurement.
+for mode in absent identical; do
+    dir="$TMP_ROOT/t2_scale_$mode"
+    make_bench "$dir/simple" simple 'O(n)' fixed "" 100 100
+    if [[ "$mode" == absent ]]; then rm "$dir/simple/simple.conf"; fi
+    log="$dir/report.log"
+    json="$dir/report.json"
+    PATH="$MOCK_PERF_DIR:$PATH" MOCK_PERF_MODE=table MOCK_PERF_TABLE="$t2d_tbl" \
+        bash "$BENCH_SCRIPT" --bench-dir "$dir" --compiler "$MOCK_ZEDC" \
+        --samples 1 --warmup 0 --no-profile --out-json "$json" >"$log" 2>&1
+    if python3 - "$json" <<'PYTEST'
+import json, sys
+with open(sys.argv[1]) as f:
+    report = json.load(f)
+assert [r["scale"] for r in report["results"]] == ["baseline"]
+assert [r["verdict"] for r in report["scaling"]] == ["NO DISTINCT DECLARED SCALE PAIR"]
+PYTEST
+    then pass "T2: $mode scales produce one baseline and no scaling result"
+    else fail "T2: $mode scales incorrectly qualified for a scaling result"
+    fi
+done
+
+t2_pct_log="$TMP_ROOT/t2_pct.log"
+rc=0; PATH="$MOCK_PERF_DIR:$PATH" MOCK_PERF_MODE=missing_pct \
+    bash "$BENCH_SCRIPT" --bench-dir "$t1_dir" --compiler "$MOCK_ZEDC" \
+    --samples 1 --warmup 0 --no-profile >"$t2_pct_log" 2>&1 || rc=$?
+assert_rc_ne "T2: counters with no active-time percentage fail closed" 0 "$rc" "$t2_pct_log"
+assert_contains "T2: unverifiable samples are excluded" "$t2_pct_log" "measured_pairs=0/2"
+
+for cache_event in L1-dcache-load-misses:u LLC-load-misses:u; do
+    log="$TMP_ROOT/t2_split_cache.log"
+    rc=0; PATH="$MOCK_PERF_DIR:$PATH" MOCK_PERF_MODE=split_cache_failure MOCK_FAIL_CACHE_EVENT="$cache_event" \
+        bash "$BENCH_SCRIPT" --bench-dir "$t1_dir" --compiler "$MOCK_ZEDC" --llc-event LLC-load-misses:u \
+        --samples 1 --warmup 0 --no-profile >"$log" 2>&1 || rc=$?
+    assert_rc_ne "T2: failed separate $cache_event pass is fatal" 0 "$rc" "$log"
+    assert_contains "T2: missing $cache_event invalidates the measurement" "$log" "measured_pairs=0/2"
+done
 
 # T2e: Partial PMU coverage where 2nd bench emits 0 counters (hard_failures==0, measured_pairs=2/4 < 4)
 # Closes CLAUDE_AUDIT.md 6c4c4d1b Low bug where --fail-on-zed-slower only checked measured==0.

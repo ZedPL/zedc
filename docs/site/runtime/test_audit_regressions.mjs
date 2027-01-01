@@ -216,6 +216,8 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   const encoded = encodeZedStringLiteral('Hi "Zed"\\ok');
   assert.equal(encoded, '"Hi \\"Zed\\"\\\\ok"');
   assert.equal(decodeZedStringLiteral(encoded), 'Hi "Zed"\\ok');
+  assert.equal(encodeZedStringLiteral('${label}'), '"\\${label}"');
+  assert.equal(decodeZedStringLiteral('"\\u{1F680}\\0\\$"'), '🚀\0$');
   const updated = writeBindingValue(parsed.visibleCode, 'greeting', encoded);
   assert.ok(updated.includes(`greeting = ${encoded};`));
   assert.equal(snapNumericLiteral(4.6, parsed.controls[1]), '5');
@@ -264,9 +266,12 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
       },
       setAttribute: (k, v) => attrs.set(k, String(v)),
       getAttribute: (k) => attrs.get(k) ?? null,
-      addEventListener: (ev, fn) => {
+      addEventListener: (ev, fn, opts) => {
         if (!listeners.has(ev)) listeners.set(ev, []);
         listeners.get(ev).push(fn);
+        opts?.signal?.addEventListener('abort', () => {
+          listeners.set(ev, listeners.get(ev).filter((listener) => listener !== fn));
+        }, { once: true });
       },
       dispatch: (ev, payload = {}) => {
         for (const fn of listeners.get(ev) || []) fn(payload);
@@ -321,6 +326,8 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   container.dispatch('mousemove', { target: container, clientX: 500, clientY: 500 });
   assert.equal(hover.isVisible(), false, 'tooltip must not stay stuck open after overTooltip reset');
   hover.destroy();
+  container.dispatch('mousemove', { target: symSpan, clientX: 20, clientY: 20 });
+  assert.equal(hover.isVisible(), false, 'destroyed inspector must ignore further pointer events');
 }
 
 // 5. Read-only unfolded "Show values" view (landing showcase) must ignore line clicks
@@ -351,6 +358,57 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   });
   view.focus();
   assert.equal(startEditCalled, false, 'readOnly unfolded view must not start inline editing on click or focus');
+}
+
+// Enter replaces the selected text in the unfolded editor, preserving indentation.
+{
+  let input;
+  const cell = { appendChild(el) { input = el; } };
+  const container = {
+    querySelector: () => cell,
+    ownerDocument: {
+      createElement: () => ({
+        setAttribute() {}, focus() {},
+        addEventListener(type, fn) { this[type] = fn; },
+      }),
+    },
+  };
+  const view = renderUnfoldedLinesView(container, { source: '  old value', onChange() {} });
+  view.focus();
+  input.selectionStart = 2;
+  input.selectionEnd = 6;
+  input.keydown({ key: 'Enter', preventDefault() {} });
+  assert.equal(view.getSource(), '  \n  value');
+}
+
+// Returning to a cached showcase tab must invalidate the inspection of the previous tab.
+{
+  const oldDocument = globalThis.document;
+  const keys = new Map();
+  const tabs = { querySelectorAll: () => [], addEventListener: (type, fn) => keys.set(type, fn) };
+  const code = {};
+  const panel = {
+    setAttribute() {},
+    querySelector: (selector) => selector === '[data-showcase-code]' ? code : null,
+  };
+  globalThis.document = { getElementById: (id) => id === 'showcase-tabs' ? tabs : panel };
+  try {
+    const pending = [];
+    initLandingShowcase(() => ({
+      evaluate: () => new Promise((resolve) => pending.push(resolve)),
+    }));
+    pending.shift()({ ok: true });
+    await Promise.resolve();
+    const firstTab = code.innerHTML;
+    keys.get('keydown')({ key: 'ArrowRight', preventDefault() {} });
+    keys.get('keydown')({ key: 'Home', preventDefault() {} });
+    pending.shift()({ ok: true });
+    await Promise.resolve();
+    assert.equal(code.innerHTML, firstTab);
+  } finally {
+    if (oldDocument === undefined) delete globalThis.document;
+    else globalThis.document = oldDocument;
+  }
 }
 
 // 6. D1: Shared playground WASM validator checks memory + all 5 functions with exact kinds
@@ -501,7 +559,9 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
       `highlightZed must highlight Option A / Hurwitz type '${h}'`,
     );
   }
+  assert.equal(highlightZed("s\n    .replace()"), 's\n    .<span class="tok-fn">replace</span>()');
   assert.ok(highlightZed(".acc' = .acc + 1;").includes('<span class="tok-primed">.acc\'</span>'));
+  assert.equal(highlightZed("s\n    .replace()"), 's\n    .<span class="tok-fn">replace</span>()');
   assert.ok(highlightZed(".acc' = .acc + 1;").includes('<span class="tok-dotfield">.acc</span>'));
   assert.ok(highlightZed('xs >< (+)').includes('<span class="tok-op">&gt;&lt;</span>'));
   assert.ok(highlightZed('x |> f').includes('<span class="tok-op">|&gt;</span>'));

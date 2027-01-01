@@ -588,8 +588,8 @@ verify_d19_variadic_fmt() {
   fi
   local rc=0
   run_timed "$ZEDC" fmt --check "$f_clean1" "$f_dirty" >"$fmt_log" 2>&1 || rc=$?
-  if [ "$rc" -eq 0 ]; then
-    fail_step "Gate 2j: D19 variadic 'fmt --check clean1 dirty' exited 0 (stopped after 1st file!)"
+  if [ "$rc" -ne 1 ] || ! grep -Fq "format drift in $f_dirty" "$fmt_log"; then
+    fail_step "Gate 2j: expected format drift on the second file, got rc=$rc: $(head -n 3 "$fmt_log")"
     return 1
   fi
   pass_step "Gate 2j: D19 variadic 'fmt --check' rejected drift on 2nd file fail-closed (rc=$rc)"

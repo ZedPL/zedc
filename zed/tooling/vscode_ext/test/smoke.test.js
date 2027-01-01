@@ -270,7 +270,33 @@ assert.strictEqual(mcpLines.remainder, '{"partial":');
   assert.strictEqual(run2.results[0].earlyCutoff, true);
   assert.strictEqual(run2.results[1].earlyCutoff, true);
 
+  nbCtrl.evaluator = async () => ({ msg_type: "execute_reply", status: "error", error: "unknown identifier" });
+  const failed = await nbCtrl.executeCells([cells[1]], { uri: { toString: () => "file:///s.znb" } });
+  assert.strictEqual(failed.results[0].error, "unknown identifier");
+  assert.strictEqual(failed.results[0].earlyCutoff, false);
+  assert.strictEqual(failed.ok, false);
   nbCtrl.dispose();
+
+  // A kernel can exit in the middle of a reply; a new child starts a fresh stream.
+  const { ZedKernelClient } = require("../src/notebookController");
+  const fixtureDir = fs.mkdtempSync(path.join(require("os").tmpdir(), "zed-kernel-"));
+  const originalDir = process.cwd();
+  try {
+    fs.writeFileSync(path.join(fixtureDir, "kernel"), `
+      process.stdin.once("data", (chunk) => {
+        const request = JSON.parse(chunk.toString());
+        process.stdout.write(request.code === "partial" ? '{"value":' : '{"value":"fresh"}\\n');
+        process.stdin.destroy();
+      });
+    `);
+    process.chdir(fixtureDir);
+    const kernel = new ZedKernelClient(process.execPath);
+    await assert.rejects(kernel.execute("partial"), /kernel exited/);
+    assert.deepStrictEqual(await kernel.execute("complete"), { value: "fresh" });
+  } finally {
+    process.chdir(originalDir);
+    fs.rmSync(fixtureDir, { recursive: true, force: true });
+  }
   await ext.deactivate();
 
   // 9. Verify standard LSP providers (hover, definition, completion, diagnostics).

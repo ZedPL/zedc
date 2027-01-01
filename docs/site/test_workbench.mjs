@@ -30,6 +30,21 @@ assert.ok(!spec.visibleCode.includes('//@output'));
 assert.equal(readBindingValue(spec.visibleCode, 'cutoff'), '4');
 assert.equal(readBindingValue(spec.visibleCode, 'bonus'), 'true');
 
+// Only standalone line comments can declare controls and outputs.
+const literalAndComment = [
+  'message = """',
+  '//@control inString text',
+  '""";',
+  '/* outer /* inner */',
+  '//@output inComment meter',
+  '*/',
+  'count = 1; // @output inline meter',
+].join('\r\n');
+const mixed = parseDirectives(`  //@control count slider\r\n\t// @output count meter\r\n${literalAndComment}`);
+assert.deepEqual(mixed.controls.map((control) => control.name), ['count']);
+assert.deepEqual(mixed.outputs.map((output) => output.name), ['count']);
+assert.equal(mixed.visibleCode, literalAndComment);
+
 // 2. Integer slider snaps cleanly to integer boundaries.
 assert.equal(snapNumericLiteral(4.6, spec.controls[0]), '5');
 assert.equal(snapNumericLiteral(4.2, spec.controls[0]), '4');

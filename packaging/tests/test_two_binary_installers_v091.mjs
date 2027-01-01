@@ -189,10 +189,10 @@ const CANONICAL_BACKEND_STEMS = [
 
     const brokenCrossArc = await makeReleaseArchive("broken_cross", {
       bins: {
-        zedc: '#!/usr/bin/env sh\necho "zedc 0.9.2"\n',
+        zedc: '#!/usr/bin/env sh\necho "zedc 0.9.1"\n',
         "zedc-cross": "#!/usr/bin/env sh\nexit 77\n",
-        zedi: '#!/usr/bin/env sh\necho "zedi 0.9.2"\n',
-        zedsh: '#!/usr/bin/env sh\necho "zedsh 0.9.2"\n',
+        zedi: '#!/usr/bin/env sh\necho "zedi 0.9.1"\n',
+        zedsh: '#!/usr/bin/env sh\necho "zedsh 0.9.1"\n',
       },
       pureRt: true,
       backends: {
@@ -213,15 +213,25 @@ const CANONICAL_BACKEND_STEMS = [
 
     const transitional3BinArc = await makeReleaseArchive("transitional_3bin", {
       bins: {
-        zedc: '#!/usr/bin/env sh\necho "zedc 0.9.0"\n',
-        zedi: '#!/usr/bin/env sh\necho "zedi 0.9.0"\n',
-        zedsh: '#!/usr/bin/env sh\necho "zedsh 0.9.0"\n',
+        zedc: '#!/usr/bin/env sh\necho "zedc 0.9.1"\n',
+        zedi: '#!/usr/bin/env sh\necho "zedi 0.9.1"\n',
+        zedsh: '#!/usr/bin/env sh\necho "zedsh 0.9.1"\n',
       },
       pureRt: true,
       backends: null,
     });
 
+    const mixedVersionArc = await makeReleaseArchive("mixed_versions", {
+      bins: {
+        zedc: '#!/usr/bin/env sh\necho "zedc 0.9.1"\n',
+        zedi: '#!/usr/bin/env sh\necho "zedi 0.9.0"\n',
+        zedsh: '#!/usr/bin/env sh\necho "zedsh 0.9.1"\n',
+      },
+    });
+
     const routes = {
+      [`/mixed/${archiveName}`]: mixedVersionArc,
+      "/mixed/SHA256SUMS.txt": `${sha256Hex(mixedVersionArc)}  ${archiveName}\n`,
       [`/full/${archiveName}`]: fullV091Arc,
       "/full/SHA256SUMS.txt": `${sha256Hex(fullV091Arc)}  ${archiveName}\n`,
       [`/broken-cross/${archiveName}`]: brokenCrossArc,
@@ -389,6 +399,17 @@ const CANONICAL_BACKEND_STEMS = [
           },
         });
         assert.notEqual(rNoCross.status, 0, "ZED_REQUIRE_CROSS=1 must fail closed when zedc-cross is absent");
+
+        const rMixed = await runCmd("sh", [installer], {
+          env: {
+            ...process.env,
+            ZED_VERSION: ver,
+            ZED_INSTALL_DIR: `${reqHome}/mixed/bin`,
+            ZED_DOWNLOAD_BASE_URL: `${baseUrl}/mixed`,
+          },
+        });
+        assert.notEqual(rMixed.status, 0, "mixed-version archives must fail before activation");
+        assert.match(rMixed.stderr, /zedi --version: expected 0\.9\.1/);
 
         const rTrans = await runCmd("sh", [installer], {
           env: {

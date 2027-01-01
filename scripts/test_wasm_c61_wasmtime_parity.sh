@@ -200,6 +200,10 @@ run_trap_case() {
     record_fail "$name" "wasmtime did NOT trap (rc=0, silently wrapped/printed '$got_wasm')"
     return 0
   fi
+  if ! grep -Fq "wasm trap:" "$w_err"; then
+    record_fail "$name" "wasmtime failed without a Wasm trap (rc=$w_rc): $(cat "$w_err")"
+    return 0
+  fi
   if [ -n "$got_wasm" ]; then
     record_fail "$name" "wasmtime printed unexpected output before trap: '$got_wasm' (rc=$w_rc)"
     return 0
@@ -246,7 +250,7 @@ run_f2i_nan_case() {
   got_wasm="$(tr -d '\r\n' <"$w_out")"
   local wbytes
   wbytes="$(wc -c <"$TMP_DIR/${name}.wasm")"
-  if [ "$w_rc" -ne 0 ] && [ -z "$got_wasm" ]; then
+  if [ "$w_rc" -ne 0 ] && [ -z "$got_wasm" ] && grep -Fq "wasm trap:" "$w_err"; then
     record_pass "$name" "wasm-validate=ok wasmtime=TRAP(rc=$w_rc) native='notFinite' (${wbytes}B)"
   elif [ "$w_rc" -eq 0 ] && cmp -s "$w_out" "$n_out"; then
     record_pass "$name" "wasm-validate=ok wasmtime=exact-parity('notFinite') (${wbytes}B)"

@@ -93,9 +93,10 @@ gcc -std=c11 -Wall -Werror -Wmissing-prototypes -c "${TMPDIR_T342}/t342_wrappers
 gcc -std=c11 -Wall -Werror -Wmissing-prototypes -c "${TMPDIR_T342}/t342_bridge.c" -o "${TMPDIR_T342}/t342_bridge.o"
 
 # Negative control: omitting the forward prototype must fail under -Werror -Wmissing-prototypes.
-grep -v '^t342__impl_t342_add(int32_t zed__p0, int32_t zed__p1);$' "${TMPDIR_T342}/t342_bridge.c" \
-  | sed '/__attribute__((visibility("hidden"))) struct t342_add_result/{N;/);$/d;}' \
-  > "${TMPDIR_T342}/t342_bridge_bad.c"
+sed '/__attribute__((visibility("hidden"))) struct t342_add_result/{N;/);$/d;}' \
+  "${TMPDIR_T342}/t342_bridge.c" > "${TMPDIR_T342}/t342_bridge_bad.c"
+# The control must still be valid C when missing prototypes are allowed.
+gcc -std=c11 -Wall -Werror -Wno-missing-prototypes -c "${TMPDIR_T342}/t342_bridge_bad.c" -o "${TMPDIR_T342}/valid_without_check.o"
 if gcc -std=c11 -Wall -Werror -Wmissing-prototypes -c "${TMPDIR_T342}/t342_bridge_bad.c" -o "${TMPDIR_T342}/bad.o" 2>/dev/null; then
   echo "FAIL: negative control unexpectedly compiled without prototype" >&2
   exit 1

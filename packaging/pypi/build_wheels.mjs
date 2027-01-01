@@ -6,6 +6,7 @@
 // zedpl.data/data/lib/libzed/{src,zir,libzed.{so,dylib,dll},.zed_meta} with monotonic ZIP mtimes.
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { wheelVersion } from "./wheel_version.mjs";
 import path from "node:path";
 import zlib from "node:zlib";
 
@@ -52,7 +53,7 @@ const CANONICAL_BACKEND_STEMS = [
   "libzed_os_wasi",
 ];
 
-const version = versionArg.replace(/^v/, "");
+const version = wheelVersion(versionArg);
 const WHEELS = [
   { dir: "x86_64-linux", tag: "manylinux_2_34_x86_64", ext: "", dylibExt: ".so" },
   { dir: "aarch64-linux", tag: "manylinux_2_34_aarch64", ext: "", dylibExt: ".so" },
@@ -171,7 +172,7 @@ const metadata = Buffer.from(
     "Home-page: https://zedpl.org/",
     "License: MIT",
     "Project-URL: Source, https://github.com/ZedPL/zedc",
-    `Project-URL: Changelog, https://github.com/ZedPL/zedc/releases/tag/v${version}`,
+    `Project-URL: Changelog, https://github.com/ZedPL/zedc/releases/tag/v${versionArg.replace(/^v/, "")}`,
     "Requires-Python: >=3.8",
     "Description-Content-Type: text/markdown",
     "",
@@ -391,14 +392,19 @@ for (const w of WHEELS) {
       console.error(`build_wheels: ERROR: invalid .zed_meta headers for ${w.dir}: ${metaPath}`);
       process.exit(1);
     }
-    const zeroSource = /^profile=zero-source\r?$/m.test(metaRawInit);
+    const noSourceDir = /^tier_mode=zero-source\r?$/m.test(metaRawInit);
+    const zeroSource = noSourceDir || /^profile=zero-source\r?$/m.test(metaRawInit);
     const srcDir = path.join(libzedSrcDir, "src");
     const zirDir = path.join(libzedSrcDir, "zir");
-    if (!fs.existsSync(srcDir) || !fs.statSync(srcDir).isDirectory() || !fs.existsSync(zirDir) || !fs.statSync(zirDir).isDirectory()) {
+    if (noSourceDir && fs.existsSync(srcDir)) {
+      console.error(`build_wheels: ERROR: unexpected src/ in zero-source package for ${w.dir}`);
+      process.exit(1);
+    }
+    if ((!noSourceDir && (!fs.existsSync(srcDir) || !fs.statSync(srcDir).isDirectory())) || !fs.existsSync(zirDir) || !fs.statSync(zirDir).isDirectory()) {
       console.error(`build_wheels: ERROR: missing src/ or zir/ under lib/libzed for ${w.dir}`);
       process.exit(1);
     }
-    const srcFiles = collectFilesNoSymlinks(srcDir, `lib/libzed/src for ${w.dir}`);
+    const srcFiles = noSourceDir ? [] : collectFilesNoSymlinks(srcDir, `lib/libzed/src for ${w.dir}`);
     const zirFiles = collectFilesNoSymlinks(zirDir, `lib/libzed/zir for ${w.dir}`);
     const srcZed = srcFiles.filter((f) => f.rel.endsWith(".zed"));
     const zirZir = zirFiles.filter((f) => f.rel.endsWith(".zir"));
@@ -435,7 +441,7 @@ for (const w of WHEELS) {
       });
     }
     const metaUpdated = metaRawInit
-      .replace(/^mtime_src_epoch=.*$/m, `mtime_src_epoch=${epochT0}`)
+      .replace(/^mtime_src_epoch=.*$/m, `mtime_src_epoch=${noSourceDir ? 0 : epochT0}`)
       .replace(/^mtime_zir_epoch=.*$/m, `mtime_zir_epoch=${epochT1}`)
       .replace(/^mtime_lib_epoch=.*$/m, `mtime_lib_epoch=${epochT2}`)
       .replace(/^mtime_meta_epoch=.*$/m, `mtime_meta_epoch=${epochT2}`);

@@ -36,7 +36,13 @@ function needSum(file) {
   return sum;
 }
 
+// RPM orders "~" prereleases before the final release and forbids hyphens in Version.
+const [rpmPublic, rpmBuild] = version.split("+");
+const rpmVersion = rpmPublic.replace("-", "~").replaceAll("-", ".") +
+  (rpmBuild === undefined ? "" : "+" + rpmBuild.replaceAll("-", "."));
+
 const vars = {
+  __RPM_VERSION__: rpmVersion,
   __VERSION__: version,
   __ICON_REF__: iconRef,
   __SHA256_X86_64_LINUX__: needSum(`zedpl-v${version}-x86_64-linux.tar.xz`),

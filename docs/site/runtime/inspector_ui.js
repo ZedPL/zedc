@@ -249,21 +249,24 @@ export function attachHoverInspector(container, { preEl, getSymbols, isShowValue
     }
   }
 
-  container.addEventListener('mousemove', onMove);
+  const EventController = doc.defaultView?.AbortController ?? AbortController;
+  const listeners = new EventController();
+  const { signal } = listeners;
+  container.addEventListener('mousemove', onMove, { signal });
   container.addEventListener('mouseleave', () => {
     if (!overTooltip) hide();
-  });
-  container.addEventListener('scroll', hide, true);
+  }, { signal });
+  container.addEventListener('scroll', hide, { capture: true, signal });
   container.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') hide();
-  });
+  }, { signal });
   tooltip.addEventListener('mouseenter', () => {
     overTooltip = true;
-  });
+  }, { signal });
   tooltip.addEventListener('mouseleave', () => {
     overTooltip = false;
     hide();
-  });
+  }, { signal });
 
   return {
     tooltipEl: tooltip,
@@ -276,6 +279,7 @@ export function attachHoverInspector(container, { preEl, getSymbols, isShowValue
       return !tooltip.hidden;
     },
     destroy() {
+      listeners.abort();
       hide();
       tooltip.remove();
     },
@@ -417,7 +421,7 @@ export function renderUnfoldedLinesView(
         ev.preventDefault();
         const pos = input.selectionStart ?? input.value.length;
         const before = input.value.slice(0, pos);
-        const after = input.value.slice(pos);
+        const after = input.value.slice(input.selectionEnd ?? pos);
         const indent = (before.match(/^\s*/) || [''])[0];
         const nextLines = curSource.split('\n');
         nextLines.splice(lineNo - 1, 1, before, indent + after);

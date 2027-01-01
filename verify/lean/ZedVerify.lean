@@ -26371,7 +26371,8 @@ def parFoldDispatch (tauFork : Nat) (xs : List Int) (init : Int) : Int :=
   else
     let mid := xs.length / 2
     let left := (xs.take mid).foldl (· + ·) init
-    (xs.drop mid).foldl (· + ·) left
+    let right := (xs.drop mid).foldl (· + ·) 0
+    left + right
 
 /-- Below-`tau_fork` adaptive dispatch for `ParBool` (`all`). -/
 def parBoolAllDispatch (tauFork : Nat) (xs : List Bool) : Bool :=
@@ -26459,7 +26460,15 @@ theorem par_fold_serial_equiv (tauFork : Nat) (xs : List Int) (init : Int) :
   unfold parFoldDispatch
   split
   · rfl
-  · rw [← List.foldl_append, List.take_append_drop]
+  · let mid := xs.length / 2
+    let left := (xs.take mid).foldl (· + ·) init
+    letI : Std.Associative ((· + ·) : Int → Int → Int) := ⟨Int.add_assoc⟩
+    have combine := List.foldl_assoc (op := (· + ·)) (l := xs.drop mid) (a₁ := left) (a₂ := (0 : Int))
+    rw [Int.add_zero] at combine
+    change left + (xs.drop mid).foldl (· + ·) 0 = _
+    rw [← combine]
+    change (xs.drop mid).foldl (· + ·) ((xs.take mid).foldl (· + ·) init) = _
+    rw [← List.foldl_append, List.take_append_drop]
 
 /-- info: 'ZedVerify.HeartbeatDequeWavefront.par_fold_serial_equiv' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
@@ -30412,7 +30421,7 @@ def matchFirstArm (scrutinee : List UInt8) : List (List UInt8 × Nat) → Nat �
   | (pat, tag) :: rest, dflt =>
     if eqLenShortCircuit scrutinee pat then tag else matchFirstArm scrutinee rest dflt
 
-/-- Theorem 1: `O(1)` byte-length short-circuit equality is exact wrt full byte equality. -/
+/-- Theorem 1: Testing byte length before equality preserves the Boolean result. -/
 theorem len_short_circuit_equiv_eq (a b : List UInt8) :
     eqLenShortCircuit a b = (a == b) := by
   unfold eqLenShortCircuit
@@ -30480,7 +30489,7 @@ info: 'ZedVerify.StaticStrEqRodata.rodata_eq_symm' depends on axioms: [propext, 
 #guard_msgs in
 #print axioms ZedVerify.StaticStrEqRodata.rodata_eq_symm
 
-/-- Theorem 6: `> 14 B` static rodata literals incur zero heap allocation. -/
+/-- Theorem 6: The allocation model assigns zero cost to a static rodata literal. Runtime allocation behavior requires separate validation. -/
 theorem rodata_zero_heap_alloc (lit : List UInt8) (_h : isRodataLit lit = true) :
     rodataHeapAlloc lit = 0 := by
   rfl
@@ -30515,7 +30524,7 @@ info: 'ZedVerify.StaticStrEqRodata.match_first_arm_skips_mismatch' depends on ax
 #guard_msgs in
 #print axioms ZedVerify.StaticStrEqRodata.match_first_arm_skips_mismatch
 
-/-- Theorem 9: `matchFirstArm` falls through to `dflt` when no arm matches. -/
+/-- Theorem 9: An empty list of match arms returns the default. -/
 theorem match_first_arm_empty_default (s : List UInt8) (dflt : Nat) :
     matchFirstArm s [] dflt = dflt := by
   rfl
@@ -31804,25 +31813,43 @@ def concatSep (sep : Bytes) : List Bytes → Bytes
   | [p]     => p
   | p :: ps => p ++ sep ++ concatSep sep ps
 
-def formatZirTypeSinglePass (name : Bytes) (args : List Bytes) : Bytes :=
-  if args.isEmpty then name
-  else concatEmpty [name, [60], concatSep [44, 32] args, [62]]
+/-- Render a scalar or an S-expression constructor whose child fragments are already formatted.
+An empty constructor (such as an empty tuple) retains its parentheses. -/
+def formatZirTypeSinglePass (name : Bytes) (args : Option (List Bytes)) : Bytes :=
+  match args with
+  | none => name
+  | some xs => concatEmpty ([[40], name] ++ xs.map (fun x => 32 :: x) ++ [[41]])
 
-def formatZirTypeIter (name : Bytes) (args : List Bytes) : Bytes :=
-  if args.isEmpty then name
-  else iterAccum [name, [60], concatSep [44, 32] args, [62]]
+/-- Render a scalar or an S-expression constructor whose child fragments are already formatted.
+An empty constructor (such as an empty tuple) retains its parentheses. -/
+def formatZirTypeIter (name : Bytes) (args : Option (List Bytes)) : Bytes :=
+  match args with
+  | none => name
+  | some xs => iterAccum ([[40], name] ++ xs.map (fun x => 32 :: x) ++ [[41]])
 
 def keypathShowSinglePass (segs : List Bytes) : Bytes :=
-  concatEmpty [[46], concatSep [46] segs]
+  concatEmpty [[91], concatSep [44, 32] segs, [93]]
 
 def keypathShowIter (segs : List Bytes) : Bytes :=
-  iterAccum [[46], concatSep [46] segs]
+  iterAccum [[91], concatSep [44, 32] segs, [93]]
 
-def writeElseHandleSinglePass (hdr body : Bytes) : Bytes :=
-  concatEmpty [hdr, [32, 123, 32], body, [32, 125]]
+/-- The body and optional handler are decimal region IDs. Each arm is the complete
+escaped arm fragment, including its initial space, produced by the arm writer. -/
+def writeElseHandleSinglePass (body : Bytes) (arms : List Bytes) (dflt : Option Bytes) : Bytes :=
+  let target := match dflt with
+    | none => "none".toUTF8.data.toList
+    | some id => [114] ++ id
+  concatEmpty (["(else-handle r".toUTF8.data.toList, body, " (arms".toUTF8.data.toList] ++
+    arms ++ [") (default ".toUTF8.data.toList, target, "))".toUTF8.data.toList])
 
-def writeElseHandleIter (hdr body : Bytes) : Bytes :=
-  iterAccum [hdr, [32, 123, 32], body, [32, 125]]
+/-- The body and optional handler are decimal region IDs. Each arm is the complete
+escaped arm fragment, including its initial space, produced by the arm writer. -/
+def writeElseHandleIter (body : Bytes) (arms : List Bytes) (dflt : Option Bytes) : Bytes :=
+  let target := match dflt with
+    | none => "none".toUTF8.data.toList
+    | some id => [114] ++ id
+  iterAccum (["(else-handle r".toUTF8.data.toList, body, " (arms".toUTF8.data.toList] ++
+    arms ++ [") (default ".toUTF8.data.toList, target, "))".toUTF8.data.toList])
 
 /-- Theorem 1: Left-fold accumulation with prefix `acc` equals `acc ++ parts.flatten`. -/
 theorem foldl_append_eq_flatten (acc : Bytes) (parts : List Bytes) :
@@ -31873,19 +31900,28 @@ info: 'ZedVerify.ZirTextCodecLinear.concat_empty_append' depends on axioms: [pro
 #guard_msgs in
 #print axioms ZedVerify.ZirTextCodecLinear.concat_empty_append
 
-/-- Theorem 5: `format_zir_type` single-pass equals iterative formatting for all inputs. -/
-theorem format_zir_type_equiv (name : Bytes) (args : List Bytes) :
+example : formatZirTypeSinglePass "int".toUTF8.data.toList none = "int".toUTF8.data.toList := rfl
+example : formatZirTypeSinglePass "tuple".toUTF8.data.toList (some []) =
+    "(tuple)".toUTF8.data.toList := by decide
+example : formatZirTypeSinglePass "map".toUTF8.data.toList
+    (some ["int".toUTF8.data.toList, "(array str)".toUTF8.data.toList]) =
+    "(map int (array str))".toUTF8.data.toList := by decide
+
+/-- Theorem 5: Both accumulation strategies agree for scalar and compound ZIR type fragments. -/
+theorem format_zir_type_equiv (name : Bytes) (args : Option (List Bytes)) :
     formatZirTypeSinglePass name args = formatZirTypeIter name args := by
-  unfold formatZirTypeSinglePass formatZirTypeIter
-  split
-  · rfl
-  · exact concat_empty_equiv_iter _
+  cases args with
+  | none => rfl
+  | some xs => exact concat_empty_equiv_iter _
 
 /--
 info: 'ZedVerify.ZirTextCodecLinear.format_zir_type_equiv' depends on axioms: [propext]
 -/
 #guard_msgs in
 #print axioms ZedVerify.ZirTextCodecLinear.format_zir_type_equiv
+
+example : keypathShowSinglePass [] = [91, 93] := rfl
+example : keypathShowSinglePass [[97], [98]] = [91, 97, 44, 32, 98, 93] := rfl
 
 /-- Theorem 6: `keypath_show` single-pass equals iterative formatting for all segment lists. -/
 theorem keypath_show_equiv (segs : List Bytes) :
@@ -31898,9 +31934,15 @@ info: 'ZedVerify.ZirTextCodecLinear.keypath_show_equiv' depends on axioms: [prop
 #guard_msgs in
 #print axioms ZedVerify.ZirTextCodecLinear.keypath_show_equiv
 
-/-- Theorem 7: `write_else_handle_text` single-pass equals iterative formatting. -/
-theorem write_else_handle_equiv (hdr body : Bytes) :
-    writeElseHandleSinglePass hdr body = writeElseHandleIter hdr body :=
+example : writeElseHandleSinglePass [48] [] none =
+    "(else-handle r0 (arms) (default none))".toUTF8.data.toList := by decide
+
+example : writeElseHandleSinglePass [48] [" (arm \"eTag\" r4)".toUTF8.data.toList] (some [53]) =
+    "(else-handle r0 (arms (arm \"eTag\" r4)) (default r5))".toUTF8.data.toList := by decide
+
+/-- Theorem 7: Joining the writer's body, arm fragments and default agrees with appending them in order. -/
+theorem write_else_handle_equiv (body : Bytes) (arms : List Bytes) (dflt : Option Bytes) :
+    writeElseHandleSinglePass body arms dflt = writeElseHandleIter body arms dflt :=
   concat_empty_equiv_iter _
 
 /--
@@ -31909,11 +31951,16 @@ info: 'ZedVerify.ZirTextCodecLinear.write_else_handle_equiv' depends on axioms: 
 #guard_msgs in
 #print axioms ZedVerify.ZirTextCodecLinear.write_else_handle_equiv
 
-/-- Theorem 8: `write_else_handle_text` output byte length is `hdr.length + body.length + 5`. -/
-theorem write_else_handle_byte_len (hdr body : Bytes) :
-    (writeElseHandleSinglePass hdr body).length = hdr.length + body.length + 5 := by
-  simp [writeElseHandleSinglePass, concat_empty_byte_len]
-  omega
+/-- Theorem 8: The encoding adds 33 fixed punctuation bytes plus the selected default target. -/
+theorem write_else_handle_byte_len (body : Bytes) (arms : List Bytes) (dflt : Option Bytes) :
+    (writeElseHandleSinglePass body arms dflt).length =
+      33 + body.length + (arms.map List.length).sum +
+        (match dflt with | none => 4 | some id => 1 + id.length) := by
+  have fixed : "(else-handle r".utf8ByteSize = 14 ∧
+      " (arms".utf8ByteSize = 6 ∧ ") (default ".utf8ByteSize = 11 ∧
+      "))".utf8ByteSize = 2 ∧ "none".utf8ByteSize = 4 := by decide
+  cases dflt <;> simp [writeElseHandleSinglePass, concat_empty_byte_len, List.sum_append,
+    fixed.1, fixed.2.1, fixed.2.2.1, fixed.2.2.2.1, fixed.2.2.2.2] <;> omega
 
 /--
 info: 'ZedVerify.ZirTextCodecLinear.write_else_handle_byte_len' depends on axioms: [propext, Quot.sound]
@@ -31954,7 +32001,7 @@ info: 'ZedVerify.ZirTextCodecLinear.neg_reversed_parts_break_canonical' does not
 #guard_msgs in
 #print axioms ZedVerify.ZirTextCodecLinear.neg_reversed_parts_break_canonical
 
-/-- Theorem 12 (Negative Control 2): Omitting separator in `keypath_show` diverges from canonical. -/
+/-- Theorem 12 (Negative Control 2): Omitting brackets and the comma-space separator diverges from canonical keypath text. -/
 theorem neg_missing_dot_prefix_diverges :
     keypathShowSinglePass [[97], [98]] ≠ concatSep [46] [[97], [98]] := by
   decide
