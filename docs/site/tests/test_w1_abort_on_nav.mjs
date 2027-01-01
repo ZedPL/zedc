@@ -455,6 +455,34 @@ function makeMockEl(id = '', docRef = null) {
       'W1: edited evaluation must render 99 cleanly after aborting hung check',
     );
 
+    // A formatter reply belongs to the editor revision that requested it.
+    const formatButton = byId.get('topic-view').querySelector('[data-format]');
+    const format = runner.format;
+    let finishFormat;
+    runner.format = () => new Promise((resolve) => { finishFormat = resolve; });
+    textarea.value = 'main()->int=41;';
+    textarea.dispatch('input', {});
+    formatButton.dispatch('click', {});
+    finishFormat({ ok: true, formatted: 'main() -> int = 41;\n' });
+    await Promise.resolve();
+    assert.equal(textarea.value, 'main() -> int = 41;\n', 'Format applies to the current revision');
+
+    formatButton.dispatch('click', {});
+    textarea.value = 'main()->int=42;';
+    textarea.dispatch('input', {});
+    finishFormat({ ok: true, formatted: 'main() -> int = 41;\n' });
+    await Promise.resolve();
+    assert.equal(textarea.value, 'main()->int=42;', 'A delayed format must preserve newer edits');
+    formatButton.dispatch('click', {});
+    byId.get('topic-view').querySelector('[data-load-exp]').dispatch('click', {});
+    const output = byId.get('topic-view').querySelector('[data-output-panel]');
+    const beforeFailure = output.innerHTML;
+    finishFormat({ ok: false, error: 'Old source failed to format' });
+    await Promise.resolve();
+    assert.equal(output.innerHTML, beforeFailure, 'A stale format error must preserve the new example output');
+    runner.format = format;
+    await new Promise((r) => setTimeout(r, 25));
+
     // C: Reset back to hung code, queue a stray format request, then navigate away to Lesson 2.
     const termsBeforeNav = workerTerminates;
     byId.get('topic-view').querySelector('[data-reset]').dispatch('click', {});
