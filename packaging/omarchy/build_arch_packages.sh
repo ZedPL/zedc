@@ -239,17 +239,28 @@ build_pkg() {
       || die "missing or empty 3-tier libzed .zed_meta for ${arch}: ${lz_dst}/.zed_meta"
     [ -f "${lz_dst}/libzed.so" ] && [ -s "${lz_dst}/libzed.so" ] \
       || die "missing or empty 3-tier libzed library for ${arch}: ${lz_dst}/libzed.so"
-    [ -d "${lz_dst}/src" ] && [ -d "${lz_dst}/zir" ] \
-      || die "missing 3-tier libzed src/ or zir/ directory for ${arch}: ${lz_dst}"
-    local lz_schema lz_t3 lz_prof
+    [ -d "${lz_dst}/zir" ] \
+      || die "missing 3-tier libzed zir/ directory for ${arch}: ${lz_dst}"
+    local lz_schema lz_t3 lz_prof lz_mode
     lz_schema="$(awk -F= '$1=="schema_version"{sub(/\r$/,"",$2); print $2; exit}' "${lz_dst}/.zed_meta")"
     lz_t3="$(awk -F= '$1=="tier3_lib"{sub(/\r$/,"",$2); print $2; exit}' "${lz_dst}/.zed_meta")"
     lz_prof="$(awk -F= '$1=="profile"{sub(/\r$/,"",$2); print $2; exit}' "${lz_dst}/.zed_meta")"
+    lz_mode="$(awk -F= '$1=="tier_mode"{sub(/\r$/,"",$2); print $2; exit}' "${lz_dst}/.zed_meta")"
+    if [ "$lz_mode" = "zero-source" ]; then
+      if [ -e "${lz_dst}/src" ]; then
+        echo "ERROR: unexpected src/ in zero-source libzed" >&2
+        return 1
+      fi
+    elif [ ! -d "${lz_dst}/src" ]; then
+      echo "ERROR: required 3-tier libzed src/ missing in ${lz_dst}" >&2
+      return 1
+    fi
     [ "$lz_schema" = "libzed.meta/v1" ] && [ "$lz_t3" = "libzed.so" ] \
       || die "invalid .zed_meta headers for ${arch} (schema=${lz_schema}, tier3_lib=${lz_t3})"
     local lz_t2="${SOURCE_DATE_EPOCH:-1767225600}"
     local lz_t1=$((lz_t2 - 60))
     local lz_t0=$((lz_t2 - 120))
+    if [ "$lz_mode" = "zero-source" ]; then lz_t0=0; fi
     awk -v t0="$lz_t0" -v t1="$lz_t1" -v t2="$lz_t2" '
       /^mtime_src_epoch=/  { print "mtime_src_epoch=" t0; next }
       /^mtime_zir_epoch=/  { print "mtime_zir_epoch=" t1; next }
@@ -260,20 +271,24 @@ build_pkg() {
     mv -f "${lz_dst}/.zed_meta.tmp" "${lz_dst}/.zed_meta"
     chmod 0644 "${lz_dst}/.zed_meta"
     chmod 0755 "${lz_dst}/libzed.so"
-    find "${lz_dst}/src" -type f -exec touch -d "@${lz_t0}" {} +
+    if [ "$lz_mode" != "zero-source" ]; then
+      find "${lz_dst}/src" -type f -exec touch -d "@${lz_t0}" {} +
+    fi
     find "${lz_dst}/zir" -type f -exec touch -d "@${lz_t1}" {} +
     touch -d "@${lz_t2}" "${lz_dst}/libzed.so" "${lz_dst}/.zed_meta"
     [ -z "$(find "$lz_dst" -type l 2>/dev/null | head -n 1)" ] \
       || die "symlink forbidden inside staged 3-tier libzed tree for ${arch}: ${lz_dst}"
     local lz_src_cnt=0 lz_max_src=0 lz_zir_cnt=0 lz_min_zir=0 lz_max_zir=0 lz_f lz_m
-    while IFS= read -r -d '' lz_f; do
-      [ -s "$lz_f" ] || die "empty Tier-1 .zed file for ${arch}: ${lz_f}"
-      lz_m="$(stat -c '%Y' "$lz_f")"
-      if [ "$lz_src_cnt" -eq 0 ] || [ "$lz_m" -gt "$lz_max_src" ]; then
-        lz_max_src="$lz_m"
-      fi
-      lz_src_cnt=$((lz_src_cnt + 1))
-    done < <(find "${lz_dst}/src" -type f -name '*.zed' -print0)
+    if [ "$lz_mode" != "zero-source" ]; then
+      while IFS= read -r -d '' lz_f; do
+        [ -s "$lz_f" ] || die "empty Tier-1 .zed file for ${arch}: ${lz_f}"
+        lz_m="$(stat -c '%Y' "$lz_f")"
+        if [ "$lz_src_cnt" -eq 0 ] || [ "$lz_m" -gt "$lz_max_src" ]; then
+          lz_max_src="$lz_m"
+        fi
+        lz_src_cnt=$((lz_src_cnt + 1))
+      done < <(find "${lz_dst}/src" -type f -name '*.zed' -print0)
+    fi
     while IFS= read -r -d '' lz_f; do
       [ -s "$lz_f" ] || die "empty Tier-2 .zir file for ${arch}: ${lz_f}"
       lz_m="$(stat -c '%Y' "$lz_f")"
@@ -285,7 +300,7 @@ build_pkg() {
       fi
       lz_zir_cnt=$((lz_zir_cnt + 1))
     done < <(find "${lz_dst}/zir" -type f -name '*.zir' -print0)
-    if [ "$lz_prof" != "zero-source" ] && [ "$lz_src_cnt" -eq 0 ]; then
+    if [ "$lz_mode" != "zero-source" ] && [ "$lz_prof" != "zero-source" ] && [ "$lz_src_cnt" -eq 0 ]; then
       die "3-tier libzed src/ has no .zed files for ${arch}: ${lz_dst}/src"
     fi
     [ "$lz_zir_cnt" -gt 0 ] || die "3-tier libzed zir/ has no .zir files for ${arch}: ${lz_dst}/zir"
