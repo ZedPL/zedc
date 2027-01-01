@@ -4354,32 +4354,30 @@ NODE
   if is_windows_target "$target_id"; then
     if command -v unzip >/dev/null 2>&1; then
       local zip_list
-      zip_list="$(unzip -Z1 "$archive_path" 2>/dev/null || true)"
-      if [ -n "$zip_list" ]; then
-        if printf '%s\n' "$zip_list" | grep -Eq '(^|/)bin/lib(64)?(/|$)'; then
-          die "archive contains forbidden bin/lib path: ${archive_path}"
-        fi
-        printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/bin/zedc.exe" || die "archive missing bin/zedc.exe: ${archive_path}"
-        printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/bin/zedc-cross.exe" || die "archive missing bin/zedc-cross.exe: ${archive_path}"
-        printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/bin/zedi.exe" || die "archive missing bin/zedi.exe: ${archive_path}"
-        printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/bin/zedsh.exe" || die "archive missing bin/zedsh.exe: ${archive_path}"
-        printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/lib/zed/rt/libzed_rt_pure.a" || die "archive missing lib/zed/rt/libzed_rt_pure.a: ${archive_path}"
-        printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/lib/zed/rt/zed_start.o" || die "archive missing lib/zed/rt/zed_start.o: ${archive_path}"
-        if printf '%s\n' "$zip_list" | grep -Eq '(^|/)(rt_shim\.(o|c)|rt_shim_ecs_v091\.h|mcp_tty_bridge\.c)$'; then
-          die "archive contains forbidden legacy C shim in --zero-c-shim mode: ${archive_path}"
-        fi
-        if [ "$skip_plugins" -eq 0 ]; then
-          for stem in "${CANONICAL_BACKEND_DYLIB_STEMS[@]}" "${CANONICAL_OS_DYLIB_STEMS[@]}"; do
-            printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/lib/zed/backends/${stem}.dll" \
-              || die "archive missing canonical backend/OS dylib ${stem}.dll: ${archive_path}"
-          done
-        fi
-        if [ "$has_libzed" -eq 1 ]; then
-          printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/lib/libzed/.zed_meta" || die "archive missing lib/libzed/.zed_meta: ${archive_path}"
-          printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/lib/libzed/libzed.dll" || die "archive missing lib/libzed/libzed.dll: ${archive_path}"
-          printf '%s\n' "$zip_list" | grep -Eq "^${stage_base}/lib/libzed/src/.*\\.zed$" || die "archive missing lib/libzed/src/*.zed: ${archive_path}"
-          printf '%s\n' "$zip_list" | grep -Eq "^${stage_base}/lib/libzed/zir/.*\\.zir$" || die "archive missing lib/libzed/zir/*.zir: ${archive_path}"
-        fi
+      zip_list="$(unzip -Z1 "$archive_path")" || die "cannot read release ZIP listing: ${archive_path}"
+      if printf '%s\n' "$zip_list" | grep -Eq '(^|/)bin/lib(64)?(/|$)'; then
+        die "archive contains forbidden bin/lib path: ${archive_path}"
+      fi
+      printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/bin/zedc.exe" || die "archive missing bin/zedc.exe: ${archive_path}"
+      printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/bin/zedc-cross.exe" || die "archive missing bin/zedc-cross.exe: ${archive_path}"
+      printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/bin/zedi.exe" || die "archive missing bin/zedi.exe: ${archive_path}"
+      printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/bin/zedsh.exe" || die "archive missing bin/zedsh.exe: ${archive_path}"
+      printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/lib/zed/rt/libzed_rt_pure.a" || die "archive missing lib/zed/rt/libzed_rt_pure.a: ${archive_path}"
+      printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/lib/zed/rt/zed_start.o" || die "archive missing lib/zed/rt/zed_start.o: ${archive_path}"
+      if printf '%s\n' "$zip_list" | grep -Eq '(^|/)(rt_shim\.(o|c)|rt_shim_ecs_v091\.h|mcp_tty_bridge\.c)$'; then
+        die "archive contains forbidden legacy C shim in --zero-c-shim mode: ${archive_path}"
+      fi
+      if [ "$skip_plugins" -eq 0 ]; then
+        for stem in "${CANONICAL_BACKEND_DYLIB_STEMS[@]}" "${CANONICAL_OS_DYLIB_STEMS[@]}"; do
+          printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/lib/zed/backends/${stem}.dll" \
+            || die "archive missing canonical backend/OS dylib ${stem}.dll: ${archive_path}"
+        done
+      fi
+      if [ "$has_libzed" -eq 1 ]; then
+        printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/lib/libzed/.zed_meta" || die "archive missing lib/libzed/.zed_meta: ${archive_path}"
+        printf '%s\n' "$zip_list" | grep -Fxq "${stage_base}/lib/libzed/libzed.dll" || die "archive missing lib/libzed/libzed.dll: ${archive_path}"
+        printf '%s\n' "$zip_list" | grep -Eq "^${stage_base}/lib/libzed/src/.*\\.zed$" || die "archive missing lib/libzed/src/*.zed: ${archive_path}"
+        printf '%s\n' "$zip_list" | grep -Eq "^${stage_base}/lib/libzed/zir/.*\\.zir$" || die "archive missing lib/libzed/zir/*.zir: ${archive_path}"
       fi
     fi
   else
