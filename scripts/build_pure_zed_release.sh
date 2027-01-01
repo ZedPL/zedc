@@ -91,10 +91,19 @@ die() {
   exit 1
 }
 
+is_release_version() {
+  local LC_ALL=C
+  local number='(0|[1-9][0-9]*)'
+  local prerelease_id="($number|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+  local build_id='[0-9A-Za-z-]+'
+  local version_re="^${number}\.${number}\.${number}(-${prerelease_id}(\.${prerelease_id})*)?(\+${build_id}(\.${build_id})*)?$"
+  [[ "$1" =~ $version_re ]]
+}
+
 validate_release_tag() {
   local raw_tag="${1:-}"
   local ver="${raw_tag#v}"
-  if ! printf '%s' "$ver" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+  if ! is_release_version "$ver"; then
     die "invalid release tag '${raw_tag}' (expected SemVer like v0.9.1 or 0.9.1-rc.1)"
   fi
   printf '%s\n' "$ver"
@@ -106,7 +115,7 @@ resolve_source_tag() {
     case "$GITHUB_REF" in
       refs/tags/v*)
         local ref_tag="${GITHUB_REF#refs/tags/}"
-        if printf '%s' "${ref_tag#v}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?$'; then
+        if is_release_version "${ref_tag#v}"; then
           printf '%s\n' "$ref_tag"
           return 0
         fi
