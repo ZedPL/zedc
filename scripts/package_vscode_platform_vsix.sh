@@ -118,12 +118,12 @@ audit_vsix_contents() {
   local expected_bin="$2" # "" for universal, "extension/bin/zedc" or "extension/bin/zedc.exe"
   local listing
   listing="$(unzip -Z1 "$vsix_path")"
-  if printf '%s\n' "$listing" | grep -Eq 'extension/bin/(zedc-cross|zedi|zedsh)'; then
+  if grep -Eq '^extension/bin/(zedc-cross|zedi|zedsh)' <<< "$listing"; then
     echo "error: forbidden extra binary bundled inside $vsix_path" >&2
     exit 1
   fi
   if [ -n "$expected_bin" ]; then
-    if ! printf '%s\n' "$listing" | grep -Fxq "$expected_bin"; then
+    if ! grep -Fxq "$expected_bin" <<< "$listing"; then
       echo "error: missing expected $expected_bin inside $vsix_path" >&2
       exit 1
     fi
@@ -134,7 +134,7 @@ audit_vsix_contents() {
       exit 1
     fi
   else
-    if printf '%s\n' "$listing" | grep -v '/$' | grep -Eq '^extension/bin/'; then
+    if grep -Eq '^extension/bin/.*[^/]$' <<< "$listing"; then
       echo "error: universal VSIX $vsix_path must not bundle platform binaries" >&2
       exit 1
     fi
