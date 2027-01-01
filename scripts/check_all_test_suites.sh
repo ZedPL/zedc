@@ -2212,6 +2212,7 @@ def run_native_item(item):
     if kind == "reject_helper_module":
         return (idx, "SKIPPED_HELPER", c["reason"])
     if kind == "compile_fail":
+        executed_tests[idx] = True
         proc = run_with_timeout(compiler_prefix() + ["check", path])
         out = (proc.stdout + "\n" + proc.stderr).strip()
         if proc.returncode in (124, 137):
@@ -2395,6 +2396,7 @@ def run_native_item(item):
                 return (idx, "LINK_FAIL", out[:240])
 
         exec_cmd = list(runner_parts) + [bin_path]
+        executed_tests[idx] = True
         p_run = run_with_timeout(exec_cmd)
         if p_run.returncode in (124, 137):
             return (idx, "TIMEOUT", f"run exceeded {timeout_secs}s timeout")
@@ -2422,6 +2424,8 @@ def run_native_item(item):
 
 
 outcomes = {}
+# Each worker owns one index. Only actual native runs and rejection checks count.
+executed_tests = [False] * len(classified)
 failures = []
 if action in ("check_only", "run_tests", "run_rtg"):
     work_items = [(i, classified[i]) for i in sorted(selected_indices)]
@@ -2538,11 +2542,10 @@ for i, c in enumerate(classified):
                 else:
                     st["failed"] += 1
             else:
+                st["executed"] += int(executed_tests[i])
                 if status == "PASS":
-                    st["executed"] += 1
                     st["passed"] += 1
                 elif status == "EXPECTED_FAIL":
-                    st["executed"] += 1
                     st["expected_fail"] += 1
                 elif status == "CHECKED_ONLY":
                     # Explicitly NOT counted as executed (only compiler-checked).
@@ -2550,7 +2553,6 @@ for i, c in enumerate(classified):
                 elif status == "SKIPPED_HELPER":
                     pass
                 else:
-                    st["executed"] += 1
                     st["failed"] += 1
 
 totals = {

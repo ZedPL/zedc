@@ -143,6 +143,8 @@ if out="$(run_harness --run-tests --file "$F_ZERO_SYM" 2>&1)"; then
 fi
 printf '%s\n' "$out" | grep -q 'ZERO_TESTS_EXECUTED' || fail "(a) Q2: missing ZERO_TESTS_EXECUTED marker: $out"
 
+grep -q 'RUN_TESTS_SUMMARY:.*executed=0' <<< "$out" || fail "an unlinked test was counted as executed: $out"
+
 F_PARTIAL_SYMS="$TMP_ROOT/partial_exports.zed"
 cat > "$F_PARTIAL_SYMS" <<'EOF'
 PortCaps = [];
