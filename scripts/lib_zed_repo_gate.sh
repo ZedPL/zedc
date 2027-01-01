@@ -31,8 +31,12 @@ _zed_gate_build_cached() {
   cache_dir="${ZED_REPO_GATE_CACHE:-${TMPDIR:-/tmp}/zed_repo_gate_cache}/${repo_root#/}"
   out_bin="${cache_dir}/${bin_name}"
 
-  if [ -x "$out_bin" ] && [ "$out_bin" -nt "$src_zed" ]; then
-    if [ "$bin_name" != "zed_repo_gate" ] || [ "$out_bin" -nt "${repo_root}/zed/selfhost/tooling/zed_repo_gate_core.zed" ]; then
+  if [ -x "$out_bin" ]; then
+    # Either gate can import helpers across the source tree. Directory mtimes
+    # also detect deletions and renames. Ignore generated compiler caches.
+    local changed
+    if changed="$(find "$repo_root/zed" -type d -name build -prune -o \
+        \( -type d -o -name '*.zed' -o -name zed.manifest \) -newer "$out_bin" -print -quit)" && [ -z "$changed" ]; then
       printf '%s\n' "$out_bin"
       return 0
     fi
