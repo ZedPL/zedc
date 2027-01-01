@@ -1559,17 +1559,30 @@ def classify_main_contract(src):
 def find_uncalled_pub_test_fns(src, pub_test_fns):
     if not pub_test_fns:
         return []
-    no_comments = strip_line_comments(src)
-    # Remove attached `test { ... }` blocks so self-referencing `test { test_foo() -> true }`
-    # does not hide a test_foo() that main() never calls (T17).
-    no_attached = re.sub(r'\btest\s*\{[^{}]*\}', '', no_comments)
-    uncalled = []
-    for name in pub_test_fns:
-        # Count identifier occurrences outside the function definition line itself
-        occ = len(re.findall(rf'\b{re.escape(name)}\b', no_attached))
-        if occ <= 1:
-            uncalled.append(name)
-    return uncalled
+    # A reference in a string, attached test block, or unreachable helper does
+    # not establish that main exercises a test. Follow references from main.
+    clean = re.sub(r'"(?:\\.|[^"\\])*"|//[^\n]*', ' ', src)
+    declarations = list(re.finditer(
+        r'(?m)^(?:(?:local[ \t]+)?([A-Za-z_]\w*)[ \t]*\(|(?:test|bench)\b)',
+        clean,
+    ))
+    bodies = {}
+    for i, decl in enumerate(declarations):
+        name = decl.group(1)
+        if name is not None:
+            end = declarations[i + 1].start() if i + 1 < len(declarations) else len(clean)
+            bodies[name] = clean[decl.end():end]
+    reached = set()
+    pending = ["main"]
+    while pending:
+        name = pending.pop()
+        if name in reached:
+            continue
+        reached.add(name)
+        for ref in re.findall(r'\b[A-Za-z_]\w*\b', bodies.get(name, "")):
+            if ref in bodies and ref not in reached:
+                pending.append(ref)
+    return [name for name in pub_test_fns if name not in reached]
 
 
 def package_for(suite_name, path):

@@ -234,6 +234,7 @@ PortCaps = [];
 // MOCK_MAIN_RC=0
 // MOCK_TEST_FN=zed$entry$test_forgotten_bug:0
 test_forgotten_bug() -> bool = false;
+local unused_helper() -> bool = test_forgotten_bug();
 main() -> int = 0;
 EOF
 if out="$(run_harness --run-tests --file "$F_UNCALLED_FAIL" 2>&1)"; then
