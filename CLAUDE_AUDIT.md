@@ -1,8 +1,8 @@
 # Claude audit, round started 2026-12-31
 
 Branch: `claude/polish-20261231`, created from `main` at `0632822d3`, with `main` (v35) merged in at
-`052313651` and again (`7df9009cd`) at `f52b42583`. I have not pushed anything or merged it into `main`. Commits
-from this branch have since been brought into `main` by someone else, so some fixes appear there under other
+`052313651`, again (`7df9009cd`) at `f52b42583`, and again (`2f3e6b201`) at `e3ff63aa4`. I have not pushed
+anything or merged it into `main`. Commits from this branch have since been brought into `main` by someone else, so some fixes appear there under other
 hashes.
 The previous log (45,766 lines, all items fixed) is at `git show 0632822d3:CLAUDE_AUDIT.md`.
 
@@ -638,6 +638,57 @@ changed). The runtime archive must be rebuilt.
 - None of the 89081 float literals under `zed/` is rejected.
 - Limits: a literal without a suffix that takes a narrower type from its context (`x: f32 = 1.0e39`) is checked
   against `f64` only. The 4, 6 and 8 bit formats, which saturate, and `f128`/`tf32` are not checked.
+
+### 69. Check that `zedc build` programs use the runtime page pool (P2) - `29d3d34dd`
+
+a0130dbf3 added `--wrap=__rt_sys_mmap --wrap=__rt_sys_munmap` to the link command without a test. Without the flags
+every short-lived runtime buffer costs one mmap, one page fault and one munmap.
+
+The new test builds a loop of 20,000 number-to-text conversions at O0 and O3 and counts page faults.
+RED with a compiler from before that fix: 40047 and 40045 page faults. GREEN after it: 46 and 44.
+
+### 70. Do not copy the list in match xs.pop() when the #empty arm reads it (P2) - `d8f138c55`
+
+- Location: `popped_list_name` and `bind_popped_empty`, used by the `match` lowering in
+  `zed/selfhost/stage1_driver/` (`lower_match.zed`, `lower_match_util.zed`, `lower_frames.zed` and callers).
+- Cause: `match xs.pop() { #empty -> (xs, ..), (rest, x) -> .. }` kept a second reference to `xs` for the
+  `#empty` arm. The runtime then copied the whole list at every pop, so emptying a list took quadratic time.
+- Fix: in the `#empty` arm `xs` is known to be empty, so the name is bound to a new empty list there.
+- RED: 8 times the length took 62.4 to 62.9 times the instructions in 4 checks; now 8.0 times.
+- Test: `scripts/tests/test_claude_p70_pop_empty_arm_cost_rtg.sh`.
+- Limits: three forms still copy the list at every pop: `xs.pop() else #empty -> (xs, ..)`, a list that is a
+  field of a struct, and `xs.slice(0, xs.len - 1)`.
+
+### 71. Store lists of @unboxed structs like every other list (P0) - `bf84783ae`
+
+- Location: new `structs_for_lowering` in `zed/selfhost/stage1_driver/s1_unboxed_check.zed`, called from
+  `mod_graph.zed` and `check.zed`.
+- Cause: `[U]` with an `@unboxed` struct `U` had inline storage in literals, indexing and some loops, while other
+  list operations and the runtime treated each element as one word. Mixing them gave wrong values or crashed.
+- Fix: the `@unboxed` rules are still checked, then the mark is removed before lowering, so `[U]` has the
+  ordinary list layout in every operation.
+- RED: 13 checks fail before this commit.
+- Test: `scripts/tests/test_claude_p71_unboxed_struct_list_rtg.sh`.
+- Limits: this departs from the specification, which promises inline storage (02-lexical-and-syntax/02 section
+  2.6, numerics section 8.5). In a benchmark (200,000 structs of 3 fields, 50 passes) it takes 2.2 times the
+  instructions, 2.5 times the cycles and 2.1 times the memory of the inline layout. `.asPtr()` on `[U]` is now
+  rejected with `E_FFI_BORROWED_NON_CONTIGUOUS`. Bringing inline storage back needs support in every list
+  operation of the runtime.
+
+### 72. Store [f32] and complex, quat and oct lists like every other list (P0) - `29f495977`
+
+- Location: `lower_agg.zed` (`finish_array_lit`, indexing), `lower_is_payload_lit_aux.zed` (`#finiteFloat`),
+  `lower_borrowed_ffi.zed` in `zed/selfhost/stage1_driver/`.
+- Cause: list literals and `xs[i]` used a packed layout (4 bytes per `f32`, inline components for the others),
+  while `push`, `map`, `for`, `slice`, `++` and every other operation used one 8-byte word per element. A list
+  built one way and read the other gave wrong values or crashed. Introduced by `e7687d1f2` (2026-12-28).
+- Fix: literals and indexing use the one-word layout as well.
+- RED: 18 of 23 checks fail before this commit.
+- Test: `scripts/tests/test_claude_p72_flat_list_layout_rtg.sh`.
+- Of 162 existing tests of these layouts, 29 that failed now pass and none got worse.
+- Limits: these lists no longer have the packed layout, so they take more memory. `.asPtr()` on `[f32]` is now
+  rejected with `E_FFI_BORROWED_NON_CONTIGUOUS`, because the elements are not 4 bytes apart.
+  `lower_arr_packed.zed` is now used only by its own unit test.
 
 ### 4, 18. Fixed on `main` in `44cfb81c6`
 
