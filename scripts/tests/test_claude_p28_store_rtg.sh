@@ -109,5 +109,10 @@ reject stored_get_result 'store' <<'EOF'
     r = ({ x = db.get("zz"); _ = db.put("b", x); db.get("b") }) with store("@DIR@/copied.kv") else (#notFound | #storeOpenFailed | #storeCommitFailed) -> "none";
 EOF
 
+# #30: a `get` result that is bound or dropped without being returned is released.
+check unused_get 2 <<'EOF'
+    r = ({ _ = db.put("k", s); x = db.get("k"); _ = db.get("k"); _ = db.put("k2", "b"); db.len }) with store("@DIR@/unused.kv") else (#storeOpenFailed | #storeCommitFailed) -> -1;
+EOF
+
 echo "failures: $FAILS (files in $WORK)"
 [ "$FAILS" -eq 0 ]
