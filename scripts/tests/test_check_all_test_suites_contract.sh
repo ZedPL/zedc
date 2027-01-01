@@ -367,6 +367,14 @@ rej_ok_out="$(run_harness --check-only \
 printf '%s\n' "$rej_ok_out" | grep -q 'CHECK_ONLY_SUMMARY:.*expected_fail=5 skipped=1.*wrong_error=0 missing_marker=0 empty_marker=0' \
   || fail "(d1-d5) T16: unexpected reject summary: $rej_ok_out"
 
+# A matching diagnostic must still fail when the compiler terminates abnormally.
+R_CRASH="$REJ_DIR/crash.zed"
+printf '//! expect-reject: E_TYPE_MISMATCH\n// MOCK_CHECK_RC=139\n// MOCK_CHECK_MSG=E_TYPE_MISMATCH\n' > "$R_CRASH"
+if out="$(run_harness --check-only --file "$R_CRASH" 2>&1)"; then
+  fail "a signalled compiler exit after a matching diagnostic was accepted"
+fi
+grep -q "compiler terminated abnormally.*139" <<< "$out" || fail "missing crash diagnostic: $out"
+
 # d6. Token-boundary guard: E_TYPE MUST NOT falsely match E_TYPE_MISMATCH!
 R_SUBSTR="$REJ_DIR/substr_trap.zed"
 printf '//! expect-reject: E_TYPE\n// MOCK_CHECK_RC=1\n// MOCK_CHECK_MSG=check error: E_TYPE_MISMATCH: wrong code\n' > "$R_SUBSTR"

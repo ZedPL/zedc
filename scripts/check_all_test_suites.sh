@@ -2055,6 +2055,8 @@ def verify_reject_diag(proc, out, c):
     extra_pats = c.get("extra_patterns") or []
     if proc.returncode == 0:
         return ("UNEXPECTED_PASS", f"expected failure ({pat!r}), but check exited 0")
+    if proc.returncode < 0 or proc.returncode >= 125:
+        return ("UNEXPECTED_FAIL", f"compiler terminated abnormally (exit {proc.returncode}): {out[:200]}")
     if pat and not diag_pattern_matches(pat, out):
         return ("WRONG_ERROR", f"expected error containing {pat!r}, got: {out[:200]}")
     for ep in extra_pats:
