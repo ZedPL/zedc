@@ -68,11 +68,12 @@ sync_or_check_pair() {
   if [ "$MODE" = "write" ]; then
     local dst_dir tmp_dst
     dst_dir="$(dirname "$dst")"
-    mkdir -p "$dst_dir"
-    tmp_dst="$(mktemp "$dst_dir/.sync_asset.XXXXXX")"
-    cp "$src" "$tmp_dst"
-    chmod "$mode_oct" "$tmp_dst"
-    mv -f "$tmp_dst" "$dst"
+    mkdir -p "$dst_dir" || return 1
+    tmp_dst="$(mktemp "$dst_dir/.sync_asset.XXXXXX")" || return 1
+    if ! cp "$src" "$tmp_dst" || ! chmod "$mode_oct" "$tmp_dst" || ! mv -f "$tmp_dst" "$dst"; then
+      rm -f "$tmp_dst"
+      return 1
+    fi
     echo "synced: $src_rel -> $dst_rel"
   else
     [ -f "$dst" ] || die "derived copy missing: $dst_rel (run scripts/sync_shipped_assets.sh --write)"
