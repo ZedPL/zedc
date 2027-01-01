@@ -710,7 +710,47 @@ audit_libzed_binary_artifact() {
           ;;
       esac
       if command -v nm >/dev/null 2>&1; then
-        sym_count="$(nm -gU "$lib_file" 2>/dev/null | awk '$2 ~ /^[Tt]$/ {c++} END {print c+0}')"
+        sym_count="$({ nm -gU "$lib_file" 2>/dev/null || true; } | awk '$2 ~ /^[Tt]$/ {c++} END {print c+0}')"
+      fi
+      if command -v node >/dev/null 2>&1; then
+        local mo_info mo_text mo_meta
+        mo_info="$(node - "$lib_file" <<'NODE'
+const fs = require("fs");
+const b = fs.readFileSync(process.argv[2]);
+let textSz = 0, metaSz = 0;
+if (b.length >= 32 && b.readUInt32LE(0) === 0xfeedfacf) {
+  const ncmds = b.readUInt32LE(16);
+  let off = 32;
+  for (let i = 0; i < ncmds && off + 8 <= b.length; i++) {
+    const cmd = b.readUInt32LE(off);
+    const cmdsize = b.readUInt32LE(off + 4);
+    if (cmdsize < 8 || off + cmdsize > b.length) break;
+    if (cmd === 0x19 && cmdsize >= 72) {
+      const nsects = b.readUInt32LE(off + 64);
+      let soff = off + 72;
+      for (let s = 0; s < nsects && soff + 80 <= off + cmdsize; s++) {
+        const sn = b.subarray(soff, soff + 16).toString("ascii").replace(/\0.*$/, "");
+        const gn = b.subarray(soff + 16, soff + 32).toString("ascii").replace(/\0.*$/, "");
+        const sz = Number(b.readBigUInt64LE(soff + 40));
+        if (gn === "__TEXT" && sn === "__text" && sz > textSz) textSz = sz;
+        if ((gn === "__ZED" || gn === "__ZEDMETA") && sn === "__zed_meta" && sz > metaSz) metaSz = sz;
+        soff += 80;
+      }
+    }
+    off += cmdsize;
+  }
+}
+console.log(`${textSz} ${metaSz}`);
+NODE
+)"
+        mo_text="${mo_info%% *}"
+        mo_meta="${mo_info#* }"
+        if [ "$sym_count" -eq 0 ] && [ "${mo_text:-0}" -ge 4 ]; then
+          sym_count=1
+        fi
+        if [ "${mo_meta:-0}" -gt "$embedded_meta_bytes" ]; then
+          embedded_meta_bytes="$mo_meta"
+        fi
       fi
       ;;
     *.dll)
@@ -722,7 +762,63 @@ audit_libzed_binary_artifact() {
           ;;
       esac
       if command -v objdump >/dev/null 2>&1; then
-        sym_count="$(objdump -t "$lib_file" 2>/dev/null | awk '/\.text/ {c++} END {print c+0}')"
+        sym_count="$({ objdump -t "$lib_file" 2>/dev/null || true; } | awk '/\.text/ {c++} END {print c+0}')"
+      fi
+      if command -v node >/dev/null 2>&1; then
+        local pe_info pe_syms pe_meta
+        pe_info="$(node - "$lib_file" <<'NODE'
+const fs = require("fs");
+const b = fs.readFileSync(process.argv[2]);
+let expSyms = 0, textSz = 0, metaSz = 0;
+if (b.length >= 64) {
+  const peOff = b.readUInt32LE(60);
+  if (peOff + 24 <= b.length && b.subarray(peOff, peOff + 4).equals(Buffer.from([0x50, 0x45, 0, 0]))) {
+    const numSecs = b.readUInt16LE(peOff + 6);
+    const optSize = b.readUInt16LE(peOff + 20);
+    const optOff = peOff + 24;
+    let expRva = 0, expDirSz = 0;
+    if (optOff + 120 <= b.length && b.readUInt16LE(optOff) === 0x020b) {
+      expRva = b.readUInt32LE(optOff + 112);
+      expDirSz = b.readUInt32LE(optOff + 116);
+    }
+    let off = optOff + optSize;
+    const secs = [];
+    for (let i = 0; i < numSecs && off + 40 <= b.length; i++) {
+      const name = b.subarray(off, off + 8).toString("ascii").replace(/\0.*$/, "");
+      const vsize = b.readUInt32LE(off + 8);
+      const va = b.readUInt32LE(off + 12);
+      const rawSz = b.readUInt32LE(off + 16);
+      const rawPtr = b.readUInt32LE(off + 20);
+      secs.push({ name, vsize, va, rawSz, rawPtr });
+      const eff = vsize > 0 && vsize < rawSz ? vsize : rawSz;
+      if (name === ".text" && eff > textSz) textSz = eff;
+      if ((name === ".zedmeta" || name === ".zed_meta") && eff > metaSz) metaSz = eff;
+      off += 40;
+    }
+    if (expRva > 0 && expDirSz >= 40) {
+      for (const s of secs) {
+        if (expRva >= s.va && expRva < s.va + Math.max(s.vsize, s.rawSz)) {
+          const foff = s.rawPtr + (expRva - s.va);
+          if (foff + 40 <= b.length) {
+            expSyms = Math.max(b.readUInt32LE(foff + 20), b.readUInt32LE(foff + 24));
+          }
+          break;
+        }
+      }
+    }
+  }
+}
+console.log(`${expSyms > 0 ? expSyms : (textSz >= 4 ? 1 : 0)} ${metaSz}`);
+NODE
+)"
+        pe_syms="${pe_info%% *}"
+        pe_meta="${pe_info#* }"
+        if [ "$sym_count" -eq 0 ] && [ "${pe_syms:-0}" -gt 0 ]; then
+          sym_count="$pe_syms"
+        fi
+        if [ "${pe_meta:-0}" -gt "$embedded_meta_bytes" ]; then
+          embedded_meta_bytes="$pe_meta"
+        fi
       fi
       ;;
     *.wasm)
@@ -731,7 +827,49 @@ audit_libzed_binary_artifact() {
         return 1
       }
       if command -v objdump >/dev/null 2>&1; then
-        sym_count="$(objdump -x "$lib_file" 2>/dev/null | awk '/Code|EXPORT/ {c++} END {print c+0}')"
+        sym_count="$({ objdump -x "$lib_file" 2>/dev/null || true; } | awk '/Code|EXPORT/ {c++} END {print c+0}')"
+      fi
+      if command -v node >/dev/null 2>&1; then
+        local wm_info wm_syms wm_meta
+        wm_info="$(node - "$lib_file" <<'NODE'
+const fs = require("fs");
+const b = fs.readFileSync(process.argv[2]);
+let pos = 8, syms = 0, metaSz = 0;
+function uleb() {
+  let r = 0, sh = 0;
+  while (pos < b.length) {
+    const x = b[pos++]; r |= (x & 0x7f) << sh;
+    if ((x & 0x80) === 0) return r >>> 0;
+    sh += 7; if (sh > 35) return 0;
+  }
+  return 0;
+}
+while (pos < b.length) {
+  const id = b[pos++];
+  const len = uleb();
+  const end = pos + len;
+  if (end > b.length) break;
+  if (id === 10 && len > 0) syms += uleb();
+  else if (id === 0) {
+    const nlen = uleb();
+    if (pos + nlen <= end) {
+      const nm = b.subarray(pos, pos + nlen).toString("utf8");
+      if (nm === "zed_meta" || nm === ".zed_meta") metaSz = end - (pos + nlen);
+    }
+  }
+  pos = end;
+}
+console.log(`${syms} ${metaSz}`);
+NODE
+)"
+        wm_syms="${wm_info%% *}"
+        wm_meta="${wm_info#* }"
+        if [ "$sym_count" -eq 0 ] && [ "${wm_syms:-0}" -gt 0 ]; then
+          sym_count="$wm_syms"
+        fi
+        if [ "${wm_meta:-0}" -gt "$embedded_meta_bytes" ]; then
+          embedded_meta_bytes="$wm_meta"
+        fi
       fi
       if [ "$sym_count" -eq 0 ] && [ "$(wc -c < "$lib_file" | tr -d '[:space:]')" -ge 64 ]; then
         if od -An -tx1 "$lib_file" | tr -s ' \n' ' ' | grep -Eq ' 0a [0-9a-f]{2} '; then

@@ -232,7 +232,7 @@ audit_playground_wasm_no_rust() {
   [ -s "$wasm_path" ] || { echo "RUST_BAN_AUDIT_FAIL: missing or empty $wasm_path" >&2; return 1; }
   command -v strings >/dev/null 2>&1 || { echo "RUST_BAN_AUDIT_FAIL: 'strings' not found on PATH" >&2; return 1; }
   local hit=""
-  hit="$(strings "$wasm_path" | grep -E 'crates/zed-|/rustc/|core::panicking|unsupported construct in minimal playground' | head -n 1 || true)"
+  hit="$(strings "$wasm_path" | awk '/crates\/zed-|\/rustc\/|core::panicking|unsupported construct in minimal playground/{if(p=="") p=$0} END{if(p!="") print p}' || true)"
   if [ -n "$hit" ]; then
     echo "RUST_BAN_AUDIT_FAIL ($wasm_path): forbidden Rust/toy string detected: $hit" >&2
     return 1
