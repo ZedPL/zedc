@@ -57,8 +57,8 @@ if [ "$SYNC_SITE" -eq 1 ]; then
     echo "CHANNEL_BOT_PAT not configured; skipping Omarchy repo sync."
     exit 0
   fi
-  git config --global user.name "ZedPL Release Bot"
-  git config --global user.email "release-bot@zedpl.org"
+  export GIT_AUTHOR_NAME="ZedPL Release Bot" GIT_AUTHOR_EMAIL="release-bot@zedpl.org"
+  export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
 
   ZED_SITE_TMPDIR="$(mktemp -d)"
   trap 'exit 129' HUP
