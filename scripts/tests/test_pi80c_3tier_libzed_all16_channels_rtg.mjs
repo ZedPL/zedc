@@ -54,11 +54,35 @@ const T2 = SDE;
 const T1 = SDE - 60;
 const T0 = SDE - 120;
 
+const MISE_INSTALL_SH = path.join(REPO_ROOT, "packaging/mise-asdf/bin/install");
+
+function scrubbedEnv(overrides = {}) {
+  const env = { ...process.env };
+  delete env.ZED_LIBZED_DIR;
+  delete env.ZED_INSTALL_DIR;
+  delete env.ZED_LIB_DIR;
+  for (const [k, v] of Object.entries(overrides)) {
+    if (v === undefined) delete env[k];
+    else env[k] = v;
+  }
+  return env;
+}
+
 function runCmd(cmd, args, opts = {}) {
+  const rawEnv = opts.env ? { ...opts.env } : scrubbedEnv();
+  if (
+    process.env.ZED_LIBZED_DIR !== undefined &&
+    rawEnv.ZED_LIBZED_DIR === process.env.ZED_LIBZED_DIR &&
+    !opts.allowInheritedLibzedDir
+  ) {
+    delete rawEnv.ZED_LIBZED_DIR;
+  }
+  const spawnOpts = { ...opts, env: rawEnv };
+  delete spawnOpts.allowInheritedLibzedDir;
   return new Promise((resolve, reject) => {
     const child = spawn(cmd, args, {
       stdio: ["ignore", "pipe", "pipe"],
-      ...opts,
+      ...spawnOpts,
     });
     let stdout = "";
     let stderr = "";
@@ -105,7 +129,7 @@ async function stageLibzedViaReleaseScript(stageRoot, target, sampleSrcDir, sde 
     "--stage-dir", stageRoot,
     "--libzed-src-dir", sampleSrcDir,
   ], {
-    env: { ...process.env, SOURCE_DATE_EPOCH: String(sde), ZED_EMIT_ZIR_BIN: zirBin },
+    env: scrubbedEnv({ SOURCE_DATE_EPOCH: String(sde), ZED_EMIT_ZIR_BIN: zirBin }),
   });
   assert.equal(res.status, 0, `stage-libzed-3tier failed for ${target}: ${res.stderr}`);
 }
@@ -288,14 +312,14 @@ test("1. Release staging (stage-libzed-3tier) + tar.xz/zip round-trip preserve T
       "--stage-dir", winStage,
       "--out-dir", zipOut,
     ], {
-      env: { ...process.env, PATH: noZipBin, SOURCE_DATE_EPOCH: String(SDE) },
+      env: scrubbedEnv({ PATH: noZipBin, SOURCE_DATE_EPOCH: String(SDE) }),
     });
     assert.equal(rZip.status, 0, `pure-Node ZIP fallback failed: ${rZip.stderr}`);
     const zipFile = path.join(zipOut, "zedpl-v0.9.1-x86_64-windows.zip");
     assert.ok(fs.existsSync(zipFile), "pure-Node ZIP archive not created");
     const zipExt = path.join(tmpDir, "zip_extract");
     await fsp.mkdir(zipExt, { recursive: true });
-    execFileSync("unzip", ["-q", zipFile, "-d", zipExt], { env: { ...process.env, TZ: "UTC" } });
+    execFileSync("unzip", ["-q", zipFile, "-d", zipExt], { env: scrubbedEnv({ TZ: "UTC" }) });
     const zipEpochs = readLibzedEpochs(path.join(zipExt, "zedpl-v0.9.1-x86_64-windows/lib/libzed"), "libzed.dll");
     assertMonotonicEpochs(zipEpochs, SDE, "pure-Node ZIP round-trip");
     assert.equal(zipEpochs.maxSrc, T0, "pure-Node ZIP must preserve T0 on src/*.zed");
@@ -345,8 +369,28 @@ test("2. install.sh, install.ps1, mise-asdf, and setup-zed install 3-tier libzed
       );
     }
   }
-  for (const tok of ["Copy-TreePreserveUtc", "Test-Libzed3TierTree", "lib\\libzed", "SetLastWriteTimeUtc", "ZED_REQUIRE_LIBZED"]) {
-    assert.ok(ps1Text.includes(tok), `install.ps1 missing 3-tier libzed token: ${tok}`);
+  for (const tok of [
+    "Copy-TreePreserveUtc",
+    "Test-Libzed3TierTree",
+    "Assert-NotLibzedSourceCheckout",
+    "lib\\libzed",
+    "SetLastWriteTimeUtc",
+    "ZED_REQUIRE_LIBZED",
+    "zed.manifest",
+    "error: refusing to overwrite libzed source checkout at",
+  ]) {
+    assert.ok(ps1Text.includes(tok), `install.ps1 missing required 3-tier libzed / source-checkout guard token: ${tok}`);
+  }
+  assert.ok(ps1Text.includes('".git"'), "install.ps1 source-checkout guard must check for .git");
+
+  const miseText = await fsp.readFile(MISE_INSTALL_SH, "utf8");
+  for (const tok of [
+    "/.git",
+    "/zed.manifest",
+    "error: refusing to overwrite libzed source checkout at",
+    "unset ZED_LIBZED_DIR",
+  ]) {
+    assert.ok(miseText.includes(tok), `mise-asdf/bin/install missing source-checkout guard token: ${tok}`);
   }
 
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "zed-pi80c-inst-"));
@@ -415,15 +459,14 @@ test("2. install.sh, install.ps1, mise-asdf, and setup-zed install 3-tier libzed
     // 2a. Default ~/.local/bin -> installs 3-tier libzed in ~/.local/lib/libzed preserving T0 < T1 < T2
     const fakeHome = path.join(tmpDir, "home");
     const rDefault = await runCmd("sh", [INSTALL_SH], {
-      env: {
-        ...process.env,
+      env: scrubbedEnv({
         HOME: fakeHome,
         ZED_VERSION: "v0.9.1",
         ZED_DOWNLOAD_BASE_URL: `${baseUrl}/good`,
         ZED_REQUIRE_CROSS: "1",
         ZED_REQUIRE_BACKENDS: "1",
         ZED_REQUIRE_LIBZED: "1",
-      },
+      }),
     });
     assert.equal(rDefault.status, 0, `install.sh default install failed: ${rDefault.stderr}`);
     const installedLz = path.join(fakeHome, ".local/lib/libzed");
@@ -432,13 +475,12 @@ test("2. install.sh, install.ps1, mise-asdf, and setup-zed install 3-tier libzed
 
     // 2b. Negative control: inverted mtime archive fails closed AND leaves existing good installation UNTOUCHED!
     const rInv = await runCmd("sh", [INSTALL_SH], {
-      env: {
-        ...process.env,
+      env: scrubbedEnv({
         HOME: fakeHome,
         ZED_VERSION: "v0.9.1",
         ZED_DOWNLOAD_BASE_URL: `${baseUrl}/inverted`,
         ZED_REQUIRE_LIBZED: "1",
-      },
+      }),
     });
     assert.notEqual(rInv.status, 0, "install.sh must fail closed on inverted libzed mtimes");
     assert.match(rInv.stderr, /monotonic mtime/i);
@@ -446,45 +488,41 @@ test("2. install.sh, install.ps1, mise-asdf, and setup-zed install 3-tier libzed
 
     // 2c. Negative control: ZED_LIBZED_DIR inside bin/lib fails closed
     const rBadDir = await runCmd("sh", [INSTALL_SH], {
-      env: {
-        ...process.env,
+      env: scrubbedEnv({
         HOME: fakeHome,
         ZED_VERSION: "v0.9.1",
         ZED_DOWNLOAD_BASE_URL: `${baseUrl}/good`,
         ZED_LIBZED_DIR: path.join(fakeHome, ".local/bin/lib/libzed"),
-      },
+      }),
     });
     assert.notEqual(rBadDir.status, 0, "install.sh must reject forbidden bin/lib ZED_LIBZED_DIR");
 
     // 2d. Negative control: missing lib/libzed fails under ZED_REQUIRE_LIBZED=1
     const rNoLz = await runCmd("sh", [INSTALL_SH], {
-      env: {
-        ...process.env,
+      env: scrubbedEnv({
         HOME: path.join(tmpDir, "home_nolz"),
         ZED_VERSION: "v0.9.1",
         ZED_DOWNLOAD_BASE_URL: `${baseUrl}/nolibzed`,
         ZED_REQUIRE_LIBZED: "1",
-      },
+      }),
     });
     assert.notEqual(rNoLz.status, 0, "install.sh must fail closed when lib/libzed missing under ZED_REQUIRE_LIBZED=1");
 
     // 2e. Negative control: symlink inside lib/libzed fails closed
     const rSym = await runCmd("sh", [INSTALL_SH], {
-      env: {
-        ...process.env,
+      env: scrubbedEnv({
         HOME: path.join(tmpDir, "home_sym"),
         ZED_VERSION: "v0.9.1",
         ZED_DOWNLOAD_BASE_URL: `${baseUrl}/symlink`,
         ZED_REQUIRE_LIBZED: "1",
-      },
+      }),
     });
     assert.notEqual(rSym.status, 0, "install.sh must fail closed on symlink inside lib/libzed");
 
     // 2f. mise-asdf/bin/install installs 3-tier libzed to $ASDF_INSTALL_PATH/lib/libzed & rejects bin/lib
     const misePath = path.join(tmpDir, "mise_ok");
-    const rMise = await runCmd(path.join(REPO_ROOT, "packaging/mise-asdf/bin/install"), [], {
-      env: {
-        ...process.env,
+    const rMise = await runCmd(MISE_INSTALL_SH, [], {
+      env: scrubbedEnv({
         ASDF_INSTALL_VERSION: "0.9.1",
         ASDF_INSTALL_PATH: misePath,
         ZED_INSTALLER_URL: `${baseUrl}/install.sh`,
@@ -493,20 +531,19 @@ test("2. install.sh, install.ps1, mise-asdf, and setup-zed install 3-tier libzed
         ZED_REQUIRE_CROSS: "1",
         ZED_REQUIRE_BACKENDS: "1",
         ZED_REQUIRE_LIBZED: "1",
-      },
+      }),
     });
     assert.equal(rMise.status, 0, `mise-asdf install failed: ${rMise.stderr}`);
     assertMonotonicEpochs(readLibzedEpochs(path.join(misePath, "lib/libzed"), libName), SDE, "mise-asdf");
-    const rMiseBad = await runCmd(path.join(REPO_ROOT, "packaging/mise-asdf/bin/install"), [], {
-      env: {
-        ...process.env,
+    const rMiseBad = await runCmd(MISE_INSTALL_SH, [], {
+      env: scrubbedEnv({
         ASDF_INSTALL_VERSION: "0.9.1",
         ASDF_INSTALL_PATH: path.join(tmpDir, "mise_bad"),
         ZED_INSTALLER_URL: `${baseUrl}/install.sh`,
         ZED_INSTALLER_SHA256: sha256File(INSTALL_SH),
         ZED_DOWNLOAD_BASE_URL: `${baseUrl}/good`,
         ZED_LIBZED_DIR: path.join(tmpDir, "mise_bad/bin/lib/libzed"),
-      },
+      }),
     });
     assert.notEqual(rMiseBad.status, 0, "mise-asdf must reject forbidden bin/lib ZED_LIBZED_DIR");
 
@@ -515,6 +552,87 @@ test("2. install.sh, install.ps1, mise-asdf, and setup-zed install 3-tier libzed
     assert.ok(actionTxt.includes("ZED_LIBZED_DIR"), "setup-zed/action.yml must configure ZED_LIBZED_DIR");
     assert.ok(actionTxt.includes("require-libzed"), "setup-zed/action.yml must expose require-libzed input");
     assert.ok(!actionTxt.includes("bin/lib") && !actionTxt.includes("bin\\lib"), "setup-zed must never reference bin/lib");
+
+    // 2h. RTG negative control: install.sh MUST refuse fail-closed when ZED_LIBZED_DIR points to a
+    //     source checkout containing .git (dir) + zed.manifest and leave every file 100% untouched!
+    const checkoutBoth = path.join(tmpDir, "fake_libzed_checkout_both");
+    await fsp.mkdir(path.join(checkoutBoth, ".git"), { recursive: true });
+    await fsp.writeFile(path.join(checkoutBoth, ".git/HEAD"), "ref: refs/heads/main\n", "utf8");
+    await fsp.writeFile(path.join(checkoutBoth, "zed.manifest"), 'name = "libzed"\n', "utf8");
+    await fsp.writeFile(path.join(checkoutBoth, "SENTINEL.txt"), "DO_NOT_OVERWRITE_BOTH\n", "utf8");
+    const rCheckoutBoth = await runCmd("sh", [INSTALL_SH], {
+      env: scrubbedEnv({
+        HOME: path.join(tmpDir, "home_checkout_both"),
+        ZED_VERSION: "v0.9.1",
+        ZED_DOWNLOAD_BASE_URL: `${baseUrl}/good`,
+        ZED_LIBZED_DIR: checkoutBoth,
+        ZED_NO_MODIFY_PATH: "1",
+      }),
+    });
+    assert.notEqual(rCheckoutBoth.status, 0, "install.sh must fail closed when ZED_LIBZED_DIR contains .git and zed.manifest");
+    assert.match(
+      rCheckoutBoth.stderr,
+      /error: refusing to overwrite libzed source checkout at .* \(contains \.git or zed\.manifest\); unset ZED_LIBZED_DIR or choose an install directory/,
+    );
+    assert.equal(await fsp.readFile(path.join(checkoutBoth, "SENTINEL.txt"), "utf8"), "DO_NOT_OVERWRITE_BOTH\n");
+    assert.equal(await fsp.readFile(path.join(checkoutBoth, ".git/HEAD"), "utf8"), "ref: refs/heads/main\n");
+    assert.equal(await fsp.readFile(path.join(checkoutBoth, "zed.manifest"), "utf8"), 'name = "libzed"\n');
+    assert.ok(!fs.existsSync(path.join(checkoutBoth, ".zed_meta")), "install.sh must not write .zed_meta into source checkout");
+
+    // 2i. RTG negative control: .git as a regular file (worktree/submodule) alone fails closed!
+    const checkoutGitFile = path.join(tmpDir, "fake_libzed_checkout_gitfile");
+    await fsp.mkdir(checkoutGitFile, { recursive: true });
+    await fsp.writeFile(path.join(checkoutGitFile, ".git"), "gitdir: /fake/worktree\n", "utf8");
+    await fsp.writeFile(path.join(checkoutGitFile, "SENTINEL.txt"), "DO_NOT_OVERWRITE_GITFILE\n", "utf8");
+    const rCheckoutGitFile = await runCmd("sh", [INSTALL_SH], {
+      env: scrubbedEnv({
+        HOME: path.join(tmpDir, "home_checkout_gitfile"),
+        ZED_VERSION: "v0.9.1",
+        ZED_DOWNLOAD_BASE_URL: `${baseUrl}/good`,
+        ZED_LIBZED_DIR: checkoutGitFile,
+        ZED_NO_MODIFY_PATH: "1",
+      }),
+    });
+    assert.notEqual(rCheckoutGitFile.status, 0, "install.sh must fail closed when ZED_LIBZED_DIR contains a .git file");
+    assert.match(rCheckoutGitFile.stderr, /error: refusing to overwrite libzed source checkout at/);
+    assert.equal(await fsp.readFile(path.join(checkoutGitFile, ".git"), "utf8"), "gitdir: /fake/worktree\n");
+    assert.equal(await fsp.readFile(path.join(checkoutGitFile, "SENTINEL.txt"), "utf8"), "DO_NOT_OVERWRITE_GITFILE\n");
+
+    // 2j. RTG negative control: zed.manifest alone (without .git) fails closed!
+    const checkoutManifestOnly = path.join(tmpDir, "fake_libzed_checkout_manifest");
+    await fsp.mkdir(checkoutManifestOnly, { recursive: true });
+    await fsp.writeFile(path.join(checkoutManifestOnly, "zed.manifest"), 'name = "libzed"\n', "utf8");
+    await fsp.writeFile(path.join(checkoutManifestOnly, "SENTINEL.txt"), "DO_NOT_OVERWRITE_MANIFEST\n", "utf8");
+    const rCheckoutManifest = await runCmd("sh", [INSTALL_SH], {
+      env: scrubbedEnv({
+        HOME: path.join(tmpDir, "home_checkout_manifest"),
+        ZED_VERSION: "v0.9.1",
+        ZED_DOWNLOAD_BASE_URL: `${baseUrl}/good`,
+        ZED_LIBZED_DIR: checkoutManifestOnly,
+        ZED_NO_MODIFY_PATH: "1",
+      }),
+    });
+    assert.notEqual(rCheckoutManifest.status, 0, "install.sh must fail closed when ZED_LIBZED_DIR contains zed.manifest");
+    assert.match(rCheckoutManifest.stderr, /error: refusing to overwrite libzed source checkout at/);
+    assert.equal(await fsp.readFile(path.join(checkoutManifestOnly, "zed.manifest"), "utf8"), 'name = "libzed"\n');
+    assert.equal(await fsp.readFile(path.join(checkoutManifestOnly, "SENTINEL.txt"), "utf8"), "DO_NOT_OVERWRITE_MANIFEST\n");
+
+    // 2k. RTG negative control: mise-asdf/bin/install MUST also refuse fail-closed on source checkout!
+    const rMiseCheckout = await runCmd(MISE_INSTALL_SH, [], {
+      env: scrubbedEnv({
+        ASDF_INSTALL_VERSION: "0.9.1",
+        ASDF_INSTALL_PATH: path.join(tmpDir, "mise_checkout"),
+        ZED_INSTALLER_URL: `${baseUrl}/install.sh`,
+        ZED_INSTALLER_SHA256: sha256File(INSTALL_SH),
+        ZED_DOWNLOAD_BASE_URL: `${baseUrl}/good`,
+        ZED_LIBZED_DIR: checkoutBoth,
+      }),
+    });
+    assert.notEqual(rMiseCheckout.status, 0, "mise-asdf must fail closed when ZED_LIBZED_DIR points to a source checkout");
+    assert.match(rMiseCheckout.stderr, /error: refusing to overwrite libzed source checkout at/);
+    assert.equal(await fsp.readFile(path.join(checkoutBoth, "SENTINEL.txt"), "utf8"), "DO_NOT_OVERWRITE_BOTH\n");
+    assert.equal(await fsp.readFile(path.join(checkoutBoth, ".git/HEAD"), "utf8"), "ref: refs/heads/main\n");
+    assert.equal(await fsp.readFile(path.join(checkoutBoth, "zed.manifest"), "utf8"), 'name = "libzed"\n');
   } finally {
     if (server) await new Promise((resolve) => server.close(resolve));
     await fsp.rm(tmpDir, { recursive: true, force: true });
@@ -559,7 +677,7 @@ test("3. AUR/Omarchy PKGBUILD (options=!strip, SDE clamping) & build_arch_packag
         'source "$1"; CARCH=x86_64 srcdir="$2" pkgdir="$3" package',
         "_", pbPath, srcDir, pkgDir,
       ], {
-        env: { ...process.env, SOURCE_DATE_EPOCH: String(SDE) },
+        env: scrubbedEnv({ SOURCE_DATE_EPOCH: String(SDE) }),
       });
       assert.equal(rOk.status, 0, `${rel} package() failed: ${rOk.stderr}`);
 
@@ -612,7 +730,7 @@ test("3. AUR/Omarchy PKGBUILD (options=!strip, SDE clamping) & build_arch_packag
       "--out-dir", archOut,
       "--license", path.join(REPO_ROOT, "LICENSE"),
     ], {
-      env: { ...process.env, SOURCE_DATE_EPOCH: String(SDE) },
+      env: scrubbedEnv({ SOURCE_DATE_EPOCH: String(SDE) }),
     });
     assert.equal(rArch.status, 0, `build_arch_packages.sh --require-libzed failed: ${rArch.stderr}`);
 
@@ -731,7 +849,7 @@ test("4. nfpm, COPR, Homebrew (live Ruby install), Dockerfile, Scoop, Chocolatey
       Dir.chdir(ARGV[1]) { Zedpl.new(ARGV[2]).install }
     `;
     const rBrew = await runCmd("ruby", ["-e", rubyHarness, brewPath, brewStage, brewPrefix], {
-      env: { ...process.env, SOURCE_DATE_EPOCH: String(SDE) },
+      env: scrubbedEnv({ SOURCE_DATE_EPOCH: String(SDE) }),
     });
     assert.equal(rBrew.status, 0, `Homebrew Zedpl#install sandbox failed: ${rBrew.stderr}`);
     const brewEpochs = readLibzedEpochs(path.join(brewPrefix, "lib/libzed"), "libzed.so");
@@ -804,7 +922,7 @@ test("4. nfpm, COPR, Homebrew (live Ruby install), Dockerfile, Scoop, Chocolatey
     }
     await stageLibzedViaReleaseScript(nixStage, "x86_64-linux", sampleSrc, SDE);
 
-    const nixEnv = { ...process.env, out: nixOut, PWD: nixWork, SOURCE_DATE_EPOCH: String(SDE) };
+    const nixEnv = scrubbedEnv({ out: nixOut, PWD: nixWork, SOURCE_DATE_EPOCH: String(SDE) });
     const rNixInst = await runCmd("bash", ["-euo", "pipefail", "-c", extractFlakePhase("installPhase")], { cwd: nixWork, env: nixEnv });
     assert.equal(rNixInst.status, 0, `flake.nix installPhase failed: ${rNixInst.stderr}`);
     const rNixChk = await runCmd("bash", ["-euo", "pipefail", "-c", extractFlakePhase("installCheckPhase")], { cwd: nixWork, env: nixEnv });
@@ -848,7 +966,7 @@ test("5. npm (postinstall mtime restore) & PyPI wheels (per-entry ZIP DOS mtimes
       "v0.9.1", binRoot, npmOut, npmTgz,
       "--require-pure-rt", "--require-cross", "--require-backends", "--require-libzed",
     ], {
-      env: { ...process.env, SOURCE_DATE_EPOCH: String(SDE) },
+      env: scrubbedEnv({ SOURCE_DATE_EPOCH: String(SDE) }),
     });
     assert.equal(rNpm.status, 0, `pack_and_smoke_test_npm.sh --require-libzed failed: ${rNpm.stderr}`);
 
@@ -859,7 +977,7 @@ test("5. npm (postinstall mtime restore) & PyPI wheels (per-entry ZIP DOS mtimes
       "v0.9.1", binRoot, whlOut,
       "--require-pure-rt", "--require-cross", "--require-backends", "--require-libzed",
     ], {
-      env: { ...process.env, SOURCE_DATE_EPOCH: String(SDE) },
+      env: scrubbedEnv({ SOURCE_DATE_EPOCH: String(SDE) }),
     });
     assert.equal(rBuildWhl.status, 0, `build_wheels.mjs --require-libzed failed: ${rBuildWhl.stderr}`);
 
@@ -868,7 +986,7 @@ test("5. npm (postinstall mtime restore) & PyPI wheels (per-entry ZIP DOS mtimes
       "v0.9.1", whlOut,
       "--require-pure-rt", "--require-cross", "--require-backends", "--require-libzed",
     ], {
-      env: { ...process.env, SOURCE_DATE_EPOCH: String(SDE) },
+      env: scrubbedEnv({ SOURCE_DATE_EPOCH: String(SDE) }),
     });
     assert.equal(rVerifyWhl.status, 0, `verify_wheels.mjs --require-libzed failed: ${rVerifyWhl.stderr}`);
 
@@ -876,7 +994,7 @@ test("5. npm (postinstall mtime restore) & PyPI wheels (per-entry ZIP DOS mtimes
     const linuxWhl = path.join(whlOut, "zedpl-0.9.1-py3-none-manylinux_2_34_x86_64.whl");
     const whlExt = path.join(tmpDir, "whl_ext");
     await fsp.mkdir(whlExt, { recursive: true });
-    execFileSync("unzip", ["-q", linuxWhl, "-d", whlExt], { env: { ...process.env, TZ: "UTC" } });
+    execFileSync("unzip", ["-q", linuxWhl, "-d", whlExt], { env: scrubbedEnv({ TZ: "UTC" }) });
     const whlEpochs = readLibzedEpochs(path.join(whlExt, "zedpl-0.9.1.data/data/lib/libzed"), "libzed.so");
     assert.equal(whlEpochs.maxSrc, T0, "PyPI wheel extracted src mtime must equal SDE-120");
     assert.equal(whlEpochs.minZir, T1, "PyPI wheel extracted zir mtime must equal SDE-60");

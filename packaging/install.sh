@@ -56,6 +56,25 @@ assert_no_forbidden_bin_lib() {
   esac
 }
 
+is_libzed_source_checkout() {
+  _target_dir="$1"
+  if [ -d "$_target_dir" ]; then
+    if [ -e "${_target_dir}/.git" ] || [ -L "${_target_dir}/.git" ] \
+      || [ -e "${_target_dir}/zed.manifest" ] || [ -L "${_target_dir}/zed.manifest" ]; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+assert_not_libzed_source_checkout() {
+  _target_dir="$1"
+  if is_libzed_source_checkout "$_target_dir"; then
+    say "error: refusing to overwrite libzed source checkout at '${_target_dir}' (contains .git or zed.manifest); unset ZED_LIBZED_DIR or choose an install directory"
+    exit 1
+  fi
+}
+
 fetch_file() {
   url="$1"
   out="$2"
@@ -529,6 +548,7 @@ main() {
   assert_no_forbidden_bin_lib "pure-Zed runtime directory" "$RT_PURE_DIR"
   assert_no_forbidden_bin_lib "backend directory" "$BACKENDS_DIR"
   assert_no_forbidden_bin_lib "libzed directory" "$LIBZED_DIR"
+  assert_not_libzed_source_checkout "$LIBZED_DIR"
 
   mkdir -p "$NORM_INSTALL_DIR"
   STAGE_DIR="$(mktemp -d "${NORM_INSTALL_DIR}/.zedpl-stage.XXXXXX")"
@@ -657,6 +677,11 @@ main() {
     rmdir "${STAGE_DIR}/backends" 2>/dev/null || true
   fi
   if [ "$HAS_LIBZED" -eq 1 ]; then
+    if is_libzed_source_checkout "$LIBZED_DIR"; then
+      rollback_update
+      say "error: refusing to overwrite libzed source checkout at '${LIBZED_DIR}' (contains .git or zed.manifest); unset ZED_LIBZED_DIR or choose an install directory"
+      exit 1
+    fi
     LIBZED_PARENT="$(dirname "$LIBZED_DIR")"
     if ! mkdir -p "$LIBZED_PARENT"; then
       rollback_update

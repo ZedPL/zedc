@@ -155,6 +155,17 @@ function Test-Libzed3TierTree {
   }
 }
 
+function Assert-NotLibzedSourceCheckout {
+  param([Parameter(Mandatory=$true)][string]$TargetDir)
+  if (Test-Path -LiteralPath $TargetDir -PathType Container) {
+    $GitPath = Join-Path $TargetDir ".git"
+    $ManifestPath = Join-Path $TargetDir "zed.manifest"
+    if ((Test-Path -LiteralPath $GitPath) -or (Test-Path -LiteralPath $ManifestPath)) {
+      throw "error: refusing to overwrite libzed source checkout at '$TargetDir' (contains .git or zed.manifest); unset ZED_LIBZED_DIR or choose an install directory"
+    }
+  }
+}
+
 $Repo = "ZedPL/zedc"
 $Version = if ($env:ZED_VERSION) { $env:ZED_VERSION } else { "latest" }
 $InstallDir = if ($env:ZED_INSTALL_DIR) { $env:ZED_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA "Programs\zedpl\bin" }
@@ -323,6 +334,7 @@ try {
   if ($CheckLibzedDir -match '(?i)(^|\\)bin\\lib(64)?(\\|$)') {
     throw "Refusing forbidden bin\lib libzed directory: $LibzedDir"
   }
+  Assert-NotLibzedSourceCheckout -TargetDir $LibzedDir
 
   New-Item -ItemType Directory -Path $InstallDir -Force | Out-Null
   $StageDir = Join-Path $InstallDir (".zedpl-stage-" + [System.Guid]::NewGuid().ToString("N"))
@@ -419,6 +431,7 @@ try {
         New-Item -ItemType Directory -Path $LibzedParent -Force | Out-Null
       }
       if (Test-Path -LiteralPath $LibzedDir) {
+        Assert-NotLibzedSourceCheckout -TargetDir $LibzedDir
         Copy-TreePreserveUtc -SourceDir $LibzedDir -DestDir $BackupLibzedDir
         $BackedUpLibzed = $true
         Remove-Item -LiteralPath $LibzedDir -Recurse -Force
