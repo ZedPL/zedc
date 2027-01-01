@@ -1,6 +1,8 @@
 # Claude audit, round started 2026-12-31
 
-Branch: `claude/polish-20261231`, created from `main` at `0632822d3`. Nothing has been pushed or merged.
+Branch: `claude/polish-20261231`, created from `main` at `0632822d3`, with `main` (v35) merged in at
+`052313651`. I have not pushed anything or merged it into `main`. Commits from this branch have since been
+brought into `main` by someone else, so some fixes appear there under other hashes.
 The previous log (45,766 lines, all items fixed) is at `git show 0632822d3:CLAUDE_AUDIT.md`.
 
 Each bug fix is one commit with a regression test that failed before the fix and passes after it.
@@ -10,7 +12,9 @@ checks and the leak check switched on.
 
 Severity: P0 wrong answer or memory error; P1 supported feature broken; P2 edge case; P3 editorial.
 
-Items 11, 12 and 16 need the runtime archive rebuilt as well as the compiler.
+Items 11 to 13, 16, 20 to 27, 28 to 33 and 36 need the runtime archive rebuilt as well as the compiler.
+
+The merge of `main` lost parts of items 2 and 5; `2245eee6d` restored them.
 
 ## Fixed
 
@@ -116,6 +120,225 @@ Items 11, 12 and 16 need the runtime archive rebuilt as well as the compiler.
 - Fix: the upper bound was removed. Correct results from 2^64 up also need the runtime change in item 11.
 - Test: `zed/tests/claude_p16_ilog2_range_rtg_tests.zed`, exit 1 before, 0 after.
 
+### 13. The memo table stopped caching after 340 entries (P2) - `bd76c8bc9`
+
+- Location: s1_tail_memo1_abi.zed, slab_tail_ext_release_all in s1_abi_slab_pool.zed.
+- Cause: each memo slot held 340 entries and silently stopped caching after that, so a recursion over more
+  distinct arguments became exponential again.
+- Fix: a slot starts at 256 entries and doubles up to 2^20. Above 1024 it grows only while lookups hit.
+- Test: claude_p13_memo_table_growth (exit 124, timeout, before; 0 after at -O0 to -O3).
+
+### 21. List `map`, `filter` and similar closures leaked BigInts (P1) - `c0388fcee`
+
+- Location: tmap_ld64_bi in s1_tail_map_abi.zed.
+- Cause: the helper retained the loaded integer and then returned it, which retained it a second time.
+- Fix: load through __rt_load_u64_bi, which returns one owned reference.
+- Test: claude_p21_list_closure_bigint_leak (leak exit 86 before; 0 after at -O0 to -O3).
+
+### 23. A boxed BigInt was released twice (P0) - `db4f6cc6a`
+
+- Location: s1_any_rc_drop in s1_tail_box_any_abi.zed.
+- Cause: the function owns its argument, so returning already drops a big integer; it also called
+  s1_int_drop on it. The value was freed while the caller still held it.
+- Fix: no explicit drop for big integers.
+- Test: claude_p23_lambda_bigint_arg (exit 3, wrong value, before; 0 after at -O0 to -O3).
+
+### 25. `xs.group(f)` compared keys by address and lost BigInt keys (P0) - `3d69ccaa1`
+
+- Location: taf_enc_kk, taf_key_cmp, taf_val_eq and s1_arr_group in s1_tail_arr_fold_abi.zed.
+- Cause: tuple and list keys were recorded as plain words, so each element got its own group. Comparing two
+  big integer keys released references that the map still held, and a new key was stored without a reference.
+- Fix: store the real key kind in the node, retain both keys around s1_nat_key_cmp, and retain a new key.
+  The unused taf_cmp_str is removed, which keeps the file under 500 lines.
+- Test: claude_p25_group_key (exit 1 before; 0 after at -O0 to -O3, together with the next commit).
+
+### 26. `xs.group(f)` freed BigInts that the source list still held (P0) - `9670053f9`
+
+- Location: taf_node_uniq in s1_tail_arr_fold_abi.zed.
+- Cause: the copy held the same key and value words without a reference of its own, so dropping the map freed
+  integers that the source list still held.
+- Fix: load key and value through __rt_load_u64_bi.
+- Test: claude_p26_group_keeps_source (exit 2 before; 0 after at -O0 to -O3).
+
+### 20, 22, 24, 27. BigInt errors in list sort, `Map.remove`, structural order, set and map reduce (P0) - `ad41a66ca`
+
+Found on v34, and fixed independently in `main` by v35. The commit adds only the four regression tests
+(`claude_p20`, `claude_p22`, `claude_p24`, `claude_p27`), which failed on v34 and pass now.
+
+### 28. An unreadable or corrupt store file was overwritten (P0) - `4bcfff9f5`
+
+- Location: store loading in s1_gap_store.zed and s1_gap_store_aux.zed.
+- Cause: an unreadable or corrupt file was treated as an empty store, and the next commit overwrote it.
+- Fix: opening fails with #storeOpenFailed and the file is left untouched.
+- Test: case `corrupt` in test_claude_p28_store_rtg.sh (failed before; passes at -O0 and -O3).
+  w305_store_os_limits now expects the failed load.
+
+### 29. A persistent store lost the types of its keys and values (P0) - `325f2c27b`
+
+- Location: lower_persist_store.zed (new lower_persist_store_emit.zed) and s1_gap_store.zed.
+- Cause: the lowering handled every key and value as a string, so int and bool values read back wrong, and a
+  store with mixed value types was accepted.
+- Fix: keys are int or string, values are int, string or bool, with one type each per store. Anything else is
+  a compile error. Opening a file whose key kind differs fails with #storeOpenFailed.
+- Test: cases get_int, get_bool, int_key_on_str_file, mixed_values and stored_get_result.
+- Limit: a file of bool values and a file of int values are not told apart.
+
+### 30. An unused store `get` result leaked (P2) - `780d8e851`
+
+- Location: lower_persist_store.zed and lower_persist_store_emit.zed.
+- Cause: a string returned by `db.get` and then ignored was never released (exit 86 in the leak check).
+- Fix: drop the value when the block does not return it.
+- Test: case `unused_get`.
+
+### 31. A failed store write was not reported (P0) - `ceead1670`
+
+- Location: s1_gap_store.zed, s1_gap_store_aux.zed and lower_persist_store.zed.
+- Cause: the result of writing the file was ignored, so a program went on as if its data had been saved. A
+  block that only reads also created or rewrote the file.
+- Fix: a block that writes can now fail with the new atom #storeCommitFailed, and the staged changes are
+  kept. A block that only reads does not write.
+- Effect on callers: an `else` on a block that writes must also handle #storeCommitFailed.
+- Test: cases `unwritable` and `read_only`.
+
+### 32. `with store(path)` was silently ignored on some expressions (P1) - `d5c578314`
+
+- Location: lower_persist_store.zed.
+- Cause: on any other expression the store was silently ignored, so nothing was saved.
+- Fix: compile error "`with store(path)` can only be attached to a `{ ... }` block or a lambda".
+- Test: case `map_base`.
+
+### 33. The store saved BigInts as process-local handles (P0) - `7b129a913`
+
+- Location: zed/prelude/rt_exports_s1_gap/s1_gap_store*.zed and
+  zed/selfhost/stage1_driver/lower_persist_store*.zed.
+- Cause: an int of 2^63 or more is held as a tagged slot number that is only valid in the running process.
+  `with store` wrote that word to the file, so a later run read another number or a freed slot and still
+  exited 0. The store also kept no reference of its own, and the compiler did not release the reference that
+  `get` returns when the result is an int.
+- Fix: new store file tag 8 holds the sign, the limb count and the limbs. The store retains BigInt keys and
+  values and releases them on overwrite, remove, rollback and close. The compiler releases int `get` results
+  at the end of the block, as it does for strings.
+- Effect on callers: a store file that contains such an integer cannot be read by older runtimes. Files with
+  only small integers and strings are unchanged.
+- Test: scripts/tests/test_claude_p33_store_bigint_rtg.sh, 15 cases. Before: 18 failures, with wrong values and
+  exit code 0. After: all pass at O0 and O3.
+- Limit: store hooks with BigInt keys or values use the changed code but are not tested.
+
+### 36. List `map` and `whereMap` kept freed BigInts (P0) - `f08517646`
+
+- Location: zed/prelude/rt_exports_s1_tail/s1_tail_arr_hof_abi.zed, `s1_arr_map_rc`
+  and `s1_arr_where_map_rc`.
+- Cause: the closure result is an owned local that is dropped at the end of the
+  iteration, and it was pushed without taking a second reference. The list held a
+  freed BigInt slot, so `[2^70].map(x -> x)` read a stale handle or stopped with a
+  reference count error. The v34 runtime leaked here instead.
+- Fix: push with a retaining push. The optional-pair branch of `whereMap` no longer
+  joins a borrowed value with an owned one.
+- Test: zed/tests/claude_p36_list_map_bigint_rtg_tests.zed. Before: exit 2 at -O0
+  and -O3. After: exit 0 at -O0 to -O3.
+
+### 37. `serializeText` printed wrong text after an unused set or map literal (P0) - `5be1b1567`
+
+- Location: zed/selfhost/stage1_driver/ir_opt_cow_overlay_helpers.zed, ov_apply_vmap_and_reorder
+- Cause: the overlay pass drops and reorders instructions and renumbers every table that names one, except
+  rc_patch_vreg. irb_flush_rc_tables later wrote table offsets into the immediate of unrelated instructions.
+  Any unused Map.set before a list, tuple or map serializeText printed wrong text with exit code 0, at every
+  optimization level.
+- Fix: renumber rc_patch_vreg with the same old-to-new map. ir_opt_cow_overlay_view_ext.zed already did so.
+- Test: zed/tests/claude_p37_unused_set_literal_offset_rtg_tests.zed, exit 3 before the fix (O0 and O3) and 0
+  after it at O0-O3. Ten random programs that printed wrong text before now match Python.
+
+### 38a. Sets and maps were not converted to the declared integer width (P0) - `0381b07a2`
+
+- Location: zed/selfhost/stage1_driver/lower_box_pred.zed (agg_needs_coerce_d), lower_box_tuple.zed
+  (coerce_untagged_word_d, coerce_map_val_ir), lower_box.zed and lower_ret.zed (emit_fn_return_em).
+- Cause: a Set was never converted when its element width changed, and a Set or Map result was returned
+  without conversion. Map values were written with the word of their own type, not the type of the map. The
+  runtime then read a 128-bit key pointer as a number, or a number as a pointer.
+- Fix: Set and Map values are rebuilt with the element, key and value type that the target declares.
+- Effect on callers: converting to another integer width costs time proportional to the size.
+- Test: zed/tests/claude_p40_set_map_width_rtg_tests.zed. Before: segmentation fault (exit 139). After: exit 0
+  at O0 to O3 with no leaks.
+
+### 38b. `==` on containers with different integer widths read the wrong words (P0) - `8e78aa6ab`
+
+- Location: zed/selfhost/stage1_driver/lower_zset_ops.zed (common_eq_target).
+- Cause: `==` on two containers picked one operand's type as the common type. With [u64] against [int], or
+  [u128] against [int], the words of one side were read with the wrong representation.
+- Fix: when the element widths differ, both sides are converted to `int`, which holds every value.
+- Test: zed/tests/claude_p41_list_eq_mixed_width_rtg_tests.zed. Before: exit 15 (wrong results). After: exit 0
+  at O0 to O3.
+
+### 38c. `serializeText` rejected 128-bit integers (P2) - `8b1ca7d1b`
+
+- Location: zed/selfhost/stage1_driver/lower_serialize_text.zed.
+- Cause: a 128-bit value held in two registers was not recognized as a concrete value, so the build stopped
+  with "`serializeText` requires a concrete value".
+- Fix: such a value is converted to `int` first, which prints the same digits.
+- Test: zed/tests/claude_p43_serialize_int128_rtg_tests.zed. Before: build error. After: exit 0.
+
+### 38d. Closures passed and returned `u64`, `i128` and `u128` values wrongly (P0) - `51f78a98e`
+
+- Location: zed/selfhost/stage1_driver/lower_rt.zed, lower_guard.zed, lower_ret.zed, lower_surface_ext.zed,
+  lower_clo_infer.zed, lam_ret_*.zed, and the new lower_int_fit.zed, lower_closure_widen.zed and
+  lam_ret_expect.zed.
+- Cause: an argument or result of a closure is one 64-bit word. The caller and the closure could disagree on
+  what that word held: a raw u64, a pointer to a 128-bit value, or an `int`. Results were wrong, for example
+  `(x: int) -> u128(x)` called with 4 gave a memory address, and a u64 of 2^64-2 came back as -2. The
+  type inference of a lambda body also did not know the wide integer types, so some valid calls were
+  rejected with "lambda return type in array `map` is unknown".
+- Fix: a lambda passed to a list, set or map method takes its parameter types from the elements, and its
+  result is converted to the type that the caller expects. A result of unknown type is returned as `int`.
+- Effect on callers: a fold over a u64 seed with an untyped lambda now has type `int`.
+- Test: zed/tests/claude_p38_closure_wide_int_rtg_tests.zed (before: exit 86 with 13 wrong values) and
+  zed/tests/claude_p42_wide_int_lambda_infer_rtg_tests.zed (before: build error). After: exit 0 at O0 to O3.
+- Limit: a lambda with untyped parameters stored in a variable is still rejected, as before.
+
+### 38e. A function value with other integer widths was accepted (P0) - `045543c06`
+
+- Location: zed/selfhost/stage1_driver/lower_call_typecheck.zed, using fn_reps_agree in lower_int_fit.zed.
+- Cause: a value of type `(u128) -> int` was accepted where `(int) -> int` was expected, because the integer
+  types are assignable to each other. Nothing converts the argument of a stored function, so the callee read
+  an `int` word as a pointer.
+- Fix: function types match only if the parameters and the result have the same representation. A lambda
+  written in place is still accepted, because it is compiled for the expected type.
+- Test: scripts/tests/test_claude_p39_fn_width_type_rtg.sh, 5 cases. Before: exit 139 and 86. After: a compile
+  error, and the valid cases still run.
+- Limit: a wide-typed function passed to a generic `(T) -> T` parameter is still accepted.
+
+### 39. A one-field struct used as a map or set key crashed (P0) - `135b38fc5`
+
+- Location: new zed/selfhost/stage1_driver/lower_map_key_kind.zed, used by every place that passes a key kind
+  to the runtime (lower_rt_s53, lower_rt_coll, lower_builtins_coll_ctor, lower_map_joins, lower_bimap_remap,
+  lower_remap_exec and nine others).
+- Cause: a struct with one integer or bool field is stored as the bare field word. The key kind was chosen from
+  the type alone, and every struct got the kind "pointer to a structure". The runtime then followed the
+  integer as a pointer.
+- Fix: s1_map_key_kind_env looks up the struct layout and uses the kind of the single field for such a struct.
+- Reproducer: `struct B { x: int }` with `{ B(x: 65536) -> 10 }.len`. Before: segmentation fault (exit 139) at
+  O0 and O3, also with the unmodified v34 and v35 compilers.
+- Test: zed/tests/claude_p44_one_field_struct_key_rtg_tests.zed covers int, u64, i32, bool and values above
+  64 bits, and literals, set, get, remove, index, `in`, equality, group, join and where. Before: exit 139.
+  After: exit 0 at O0 to O3 with no leaks. The unit tests audit_claude_s87_c56_c54_c57_codex_t12_rt and
+  audit_claude_d8_bootstrap_gate crashed for the same reason and now pass.
+
+### 40. `m as k -> v into ...` never compiled, and its reducer was not typed (P1) - `ca4d30887`
+
+- Location: `lower_expr.zed` `step_machine`; `lower_remap_exec.zed`; `lam_ret_ctx.zed`.
+- Cause: the frame dispatcher ended in a wildcard arm that sent every unlisted frame to the STM/lock handler.
+  `#remapStep` was never listed, so every remap failed with "internal STM/lock lowering frame dispatch error".
+  The existing tests passed because they contain their own copy of the dispatcher. Behind that error, the
+  reducer after `><` was called with raw words whatever the value type: `f64` sums were garbage, `u64` sums
+  wrapped, and a `u128` sum crashed.
+- Fix: list the remap frame and the three STM frames by name, so a missing frame is a compile error. Evaluate
+  the reducer after the output value, in the scope outside the remap, and type it as `xs >< f` does: convert the
+  value to the integer form the reducer reads, pick the operator version for the type, check the closure type.
+- Test: `zed/tests/claude_p45_remap_rtg_tests.zed` does not build before the fix; passes at O0-O3 with strict
+  reference counting and no leaks.
+- Limit: `>< (++)` is still rejected ("unsupported operator closure"); `>< ((a, b) -> a ++ b)` works. A lambda
+  reducer is allocated once per entry. The compiler calls the failure atom `#keyCollision`, the design
+  documents call it `#collision`.
+
 ## Open
 
 ### 4. `main` with an unsupported result type is accepted (P2)
@@ -127,11 +350,6 @@ Proposed fix: reject these result types in `check.zed`.
 
 `main() -> int = 2^100` prints the value and exits 0. The specification maps `int` `n` to exit `n` and does not
 cover values that do not fit.
-
-### 13. The memo table holds at most 340 entries (P2)
-
-Recursions with more distinct arguments lose the benefit of memoization and can become exponential.
-Proposed fix: a table that doubles when full, with a better hash.
 
 ### 17. Eleven runtime test files do not build, and one fails (P2)
 
@@ -155,3 +373,21 @@ Other tests that fail or do not build on `0632822d3` as well: `w231_19_cli_main_
 
 `ir_opt_v9_bitwise_idioms*.zed` contains the same mistake as item 15. No production caller was found, so it has no
 effect today. Proposed fix: delete the pass, or add the same proof before it is used.
+
+### 19. `main` can be called or used as a value (P3)
+
+The specification rejects both; the compiler accepts both, and about 20 tests in the repository call `main()`.
+Proposed fix: decide which one is right, then change the compiler or the specification.
+
+### 34. Collision atom has two names (P3)
+
+The compiler fails a remap with `#keyCollision`; `design/01-philosophy-and-overview/01-design-philosophy.md` and
+`design/03-core-calculus-and-semantics/03-collections-and-remapping.md` call it `#collision`. Proposed fix: use
+the name from the specification, since no remap could be compiled before item 40.
+
+### 35. Specified list methods are missing from the native compiler (P2)
+
+`distinct`, `distinctBy`, `dedup`, `pairs`, `frequencies`, `countsBy`, `takeWhile`, `dropWhile`, `span`,
+`isSorted`, `startsWith` and `reduce` on lists are rejected with a build error (specified in
+`03-collections-and-remapping.md:385-397`). `xs >< f` works in place of `reduce`. Proposed fix: implement them in
+Zed in the prelude.
