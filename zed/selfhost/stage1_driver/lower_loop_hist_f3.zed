@@ -1,0 +1,380 @@
+//! Iterative Form-3 loop-history helpers: per-step frame tail evaluation (`#loopFrameTailDone`) and
+//! break-frame trampoline evaluation (`#loopBreakFrameDone`) (`PortCaps = []`, zero recursion).
+
+PortCaps = [];
+
+import bytes_util.{gi, si};
+import ir.{IR_ADD, TY_I64};
+import syntax.ast.ids.{ExprId, TypeId};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_jmp_placeholder,
+    irb_open_block,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.lower_arr_unboxed.{s1_unboxed_elem_layout, unbox_struct_ptr_to_slots};
+import stage1_driver.lower_box.{coerce_and_box_word, coerce_val_to_type, unbox_word_to_val, val_type_of};
+import stage1_driver.lower_frames.{
+    Emit,
+    LoopBodyFrame,
+    LoopInitFrame,
+    LowerFrame,
+    LowerRo,
+    LowerSt,
+    LowerVal,
+    Machine,
+};
+import stage1_driver.lower_guard.{coerce_boxed_tuple_slots, load_boxed_tuple_slots};
+import stage1_driver.lower_loop_hist.{emit_hist_frames_step, lh_find_slot_pos};
+import stage1_driver.lower_loop_hist_types.{LH_FRAMES_SLOT};
+import stage1_driver.lower_loop_hist_use.{
+    step_after_direct_loop_facet,
+    step_loop_lookback_done,
+    step_with_bound_done,
+};
+import stage1_driver.lower_loop_util.{bind_loop_vals, build_exposed_loop_agg, coerce_boxed_record_to_agg};
+import stage1_driver.lower_util.{check_sound_assign, pop_val};
+import stage1_driver.rc_lower.{emit_alloc_words_rc, emit_load_typed_word};
+import stage1_driver.rc_meta.{RC_LAYOUT, s1_types_rc_flags};
+import stage1_driver.s1_type_res.{resolve_s1_type};
+import stage1_driver.s1_types.{S1Type};
+import stage1_driver.types.{CompileErr, err_check, err_lower};
+
+local type Str = Utf8String;
+
+/// Evaluates Form-3 tail expression [tail_eid] at the end of step `t` in `st_lb.env` extended with post-step
+/// primed bindings `nm' -> next_vs`, pushing `#loopFrameTailDone`.
+start_form3_frame_tail(
+    m: Machine,
+    vs: [LowerVal],
+    lbf: LoopBodyFrame,
+    st_lb: LowerSt,
+    next_vs: [int],
+    tail_eid: ExprId,
+) -> Machine {
+    p_names = for nm in lbf.names { nm ++ "'" };
+    f3_env = bind_loop_vals(st_lb.env, p_names, lbf.shapes, next_vs);
+    m with {
+        st = st_lb with { env = f3_env, in_loop = false },
+        vals = vs,
+        frames = m.frames.push(#loopFrameTailDone(lbf, next_vs, st_lb.env)).push(#eval(tail_eid, false)),
+    }
+}
+
+/// Finishes `#loopFrameTailDone`: records evaluated Form-3 frame `t` into `@lh_frames` and returns updated
+/// `(lbf2, st2, next_vs2, vs)` ready for `until` / back-edge lowering.
+finish_form3_frame_tail(
+    ro: LowerRo,
+    m: Machine,
+    lbf: LoopBodyFrame,
+    next_vs: [int],
+    saved_env: Map(Str, LowerVal),
+) -> (LoopBodyFrame, LowerSt, [int], [LowerVal]) | CompileErr = match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, frame_lv) -> {
+        (_, fm_off) = lh_find_slot_pos(lbf.names, lbf.shapes, LH_FRAMES_SLOT);
+        if fm_off < 0 { (lbf, m.st with { env = saved_env, in_loop = true }, next_vs, vs) } else {
+            cur_fm = gi(lbf.hdr_vs, fm_off, 0);
+            t_v = gi(lbf.hdr_vs, 0, 0);
+            match emit_hist_frames_step(
+                ro,
+                Emit(b: m.st.b, exts: m.st.exts),
+                lbf.hist.frames_bound,
+                cur_fm,
+                t_v,
+                frame_lv,
+            ) {
+                #err(e) -> #err(e),
+                (em1, fm2, fty) -> {
+                    lbf2 = lbf with { hist_frame_ty = fty };
+                    st2 = m.st with { b = em1.b, exts = em1.exts, env = saved_env, in_loop = true };
+                    (lbf2, st2, si(next_vs, fm_off, fm2), vs)
+                },
+            }
+        }
+    },
+};
+
+/// Opens a break-trampoline block for a Form-3 loop with `::frames` demand, patches all [break_jmps] into it,
+/// and schedules iterative evaluation of [tail_eid] under rolled-back pre-step state (`hdr_vs`).
+start_form3_break_frame(
+    m: Machine,
+    vs: [LowerVal],
+    lbf: LoopBodyFrame,
+    b_after: IrBuilder,
+    until_jmp: int,
+    next_vs: [int],
+    st_end: LowerSt,
+    tail_eid: ExprId,
+) -> Machine {
+    (b0, tr_blk) = irb_open_block(b_after);
+    b1 = loop k {
+        initial .b = b0;
+        while k < st_end.break_jmps.len;
+        .b' = irb_patch_jmp_phi(.b, gi(st_end.break_jmps, k, -1), tr_blk, [], []);
+    }.b;
+    t_v = gi(lbf.hdr_vs, 0, 0);
+    (b2, o1) = irb_const_i64(b1, 1);
+    (b3, len_brk) = irb_emit(b2, IR_ADD, TY_I64, t_v, o1, 0, 0, 0);
+    p_names = for nm in lbf.names { nm ++ "'" };
+    brk_env0 = bind_loop_vals(lbf.outer_env, lbf.names, lbf.shapes, lbf.hdr_vs);
+    brk_env = bind_loop_vals(brk_env0, p_names, lbf.shapes, lbf.hdr_vs);
+    m with {
+        st = st_end with { b = b3, env = brk_env, in_loop = false, terminated = false },
+        vals = vs,
+        frames = m.frames
+            .push(#loopBreakFrameDone(lbf, until_jmp, next_vs, lbf.hdr_vs, len_brk, 0))
+            .push(#eval(tail_eid, false)),
+    }
+}
+
+/// Finishes `#loopBreakFrameDone`: records the rolled-back Form-3 break frame into `@lh_frames`, emits the
+/// break-trampoline jump placeholder, and returns `(lbf2, st2, pre_brk, vs)` for `close_loop_exit_block_ext`.
+finish_form3_break_frame(ro: LowerRo, m: Machine, lbf: LoopBodyFrame, brk_hdr_vs: [int], len_brk: int) -> (
+    LoopBodyFrame,
+    LowerSt,
+    (int, [int], int),
+    [LowerVal],
+)
+    | CompileErr = match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, brk_lv) -> {
+        (_, fm_off) = lh_find_slot_pos(lbf.names, lbf.shapes, LH_FRAMES_SLOT);
+        if fm_off < 0 {
+            (b1, j_brk) = irb_emit_jmp_placeholder(m.st.b);
+            (lbf, m.st with { b = b1 }, (j_brk, brk_hdr_vs, len_brk), vs)
+        } else {
+            cur_fm = gi(brk_hdr_vs, fm_off, 0);
+            t_v = gi(lbf.hdr_vs, 0, 0);
+            match emit_hist_frames_step(
+                ro,
+                Emit(b: m.st.b, exts: m.st.exts),
+                lbf.hist.frames_bound,
+                cur_fm,
+                t_v,
+                brk_lv,
+            ) {
+                #err(e) -> #err(e),
+                (em1, fm2, fty) -> {
+                    (b1, j_brk) = irb_emit_jmp_placeholder(em1.b);
+                    eff_ty = if lbf.hist_frame_ty is #any then fty else lbf.hist_frame_ty;
+                    lbf2 = lbf with { hist_frame_ty = eff_ty };
+                    st2 = m.st with { b = b1, exts = em1.exts };
+                    (lbf2, st2, (j_brk, si(brk_hdr_vs, fm_off, fm2), len_brk), vs)
+                },
+            }
+        }
+    },
+};
+
+/// Records a Form-2 step frame into `@lh_frames` or launches iterative Form-3 tail evaluation.
+step_body_record_frames(
+    ro: LowerRo,
+    m: Machine,
+    vs: [LowerVal],
+    lbf2: LoopBodyFrame,
+    st_lb: LowerSt,
+    next_vs1: [int],
+) -> #done(LoopBodyFrame, LowerSt, [int]) | #evalF3(Machine) | CompileErr = if !lbf2.hist.need_frames {
+    #done(lbf2, st_lb, next_vs1)
+} else {
+    match lbf2.tail {
+        #none -> match build_exposed_loop_agg(ro, Emit(b: st_lb.b, exts: st_lb.exts), lbf2, next_vs1) {
+            #err(e) -> #err(e),
+            (em_a, ag_f) -> {
+                (_, fm_off) = lh_find_slot_pos(lbf2.names, lbf2.shapes, LH_FRAMES_SLOT);
+                if fm_off < 0 { #done(lbf2, st_lb, next_vs1) } else {
+                    cur_fm = gi(lbf2.hdr_vs, fm_off, 0);
+                    t_v = gi(lbf2.hdr_vs, 0, 0);
+                    match emit_hist_frames_step(ro, em_a, lbf2.hist.frames_bound, cur_fm, t_v, #agg(ag_f)) {
+                        #err(e) -> #err(e),
+                        (em_f, fm2, fty) -> #done(
+                            lbf2 with { hist_frame_ty = fty },
+                            st_lb with { b = em_f.b, exts = em_f.exts },
+                            si(next_vs1, fm_off, fm2),
+                        ),
+                    }
+                }
+            },
+        },
+        tid -> #evalF3(start_form3_frame_tail(m, vs, lbf2, st_lb, next_vs1, tid)),
+    }
+};
+
+/// Steps standalone loop-history leaf frames (`#loopSaveHist`, `#loopLookbackDone`, `#afterDirectLoopFacet`,
+/// `#withBoundDone`).
+step_loop_hist_leaf_frame(ro: LowerRo, m: Machine, frame: LowerFrame) -> Machine | CompileErr = match frame {
+    #loopSaveHist(hres) -> m with { st = m.st with { lh_res = hres } },
+    #loopLookbackDone(wnm, fnm, is_tot) -> step_loop_lookback_done(ro, m, wnm, fnm, is_tot),
+    #afterDirectLoopFacet(facet) -> step_after_direct_loop_facet(m, facet),
+    #withBoundDone(k) -> step_with_bound_done(ro, m, k),
+    _ -> m,
+};
+
+local box_init_record_f3(ro: LowerRo, st: LowerSt, iv: LowerVal) -> (LowerSt, LowerVal)
+    | CompileErr = match iv {
+    #agg(ag) -> match ag.ty {
+        #record(fns, ftys) -> if ag.slots.len == fns.len && ag.slot_types.len == ftys.len {
+            fl = s1_types_rc_flags(ro.mod_env, ag.slot_types);
+            (em1, ptr) = emit_alloc_words_rc(ro.mod_env.fns.len, Emit(b: st.b, exts: st.exts), ag.slots, fl);
+            (st with { b = em1.b, exts = em1.exts }, #boxed(ptr, ag.ty))
+        } else {
+            match coerce_val_to_type(ro.mod_env, Emit(b: st.b, exts: st.exts), iv, ag.ty) {
+                #err(e) -> #err(e),
+                (em1, cv) -> (st with { b = em1.b, exts = em1.exts }, cv),
+            }
+        },
+        _ -> (st, iv),
+    },
+    _ -> (st, iv),
+};
+
+/// Checks an `initial` value [iv] against optional declared type [ty_opt] and boxes record initials.
+check_init_type_f3(ro: LowerRo, st: LowerSt, ty_opt: TypeId | #none, iv: LowerVal) -> (LowerSt, LowerVal)
+    | CompileErr = match ty_opt {
+    #none -> box_init_record_f3(ro, st, iv),
+    tid -> {
+        me = ro.mod_env;
+        match resolve_s1_type(ro.arena, ro.it, me.struct_canon, me.aliases, me.alias_canon, tid) {
+            #unknownType(unm) -> err_check("unknown `initial` type `" ++ unm ++ "`"),
+            want_ty -> match check_sound_assign(me, val_type_of(iv), want_ty, "loop initial") {
+                #err(e) -> #err(e),
+                #ok -> match coerce_val_to_type(me, Emit(b: st.b, exts: st.exts), iv, want_ty) {
+                    #err(e) -> #err(e),
+                    (em1, cv) -> box_init_record_f3(ro, st with { b = em1.b, exts = em1.exts }, cv),
+                },
+            },
+        }
+    },
+};
+
+/// Unpacks a multi-target tuple `initial (a, b) = tup;` initializer onto [lif].
+push_multi_init_tuple_f3(
+    ro: LowerRo,
+    m: Machine,
+    vs: [LowerVal],
+    lif: LoopInitFrame,
+    tnames: [Str],
+    eflags: [bool],
+    iv: LowerVal,
+) -> Machine | CompileErr {
+    is_bad = match iv { #agg(ag) -> if ag.slots.len < tnames.len then 1 else 0, #boxed(_, _) -> 0, _ -> 2 };
+    if is_bad == 1 {
+        return err_check("multi-initial tuple arity mismatch");
+    }
+    if is_bad == 2 {
+        return err_check("multi-initial requires tuple initializer");
+    }
+    etys: [S1Type] = match iv { #agg(ag) -> ag.slot_types, #boxed(_, #tuple(ts)) -> ts, _ -> [] };
+    app = loop j {
+        initial .cur = Emit(b: m.st.b, exts: m.st.exts);
+        initial .ns = lif.names;
+        initial .iv_acc = lif.init_vals;
+        initial .efs = lif.exposed_flags;
+        while j < tnames.len;
+        (em1, lv_j) = match iv {
+            #agg(ag) -> {
+                et = if j < etys.len then etys[j] else #int;
+                unbox_word_to_val(ro.mod_env, .cur, gi(ag.slots, j, 0), et)
+            },
+            #boxed(ptr, _) -> {
+                et = if j < etys.len then etys[j] else #any;
+                (b1, wk) = emit_load_typed_word(ro.mod_env, .cur.b, ptr, j * RC_LAYOUT[#wordBytes], et);
+                unbox_word_to_val(ro.mod_env, Emit(b: b1, exts: .cur.exts), wk, et)
+            },
+            _ -> (.cur, iv),
+        };
+        ef_j = j < eflags.len && eflags[j];
+        (.cur', .ns', .iv_acc', .efs') = (em1, .ns.push(tnames[j]), .iv_acc.push(lv_j), .efs.push(ef_j));
+    };
+    lif2 = lif with { names = app.ns, init_vals = app.iv_acc, exposed_flags = app.efs };
+    m with {
+        st = m.st with { b = app.cur.b, exts = app.cur.exts },
+        vals = vs,
+        frames = m.frames.push(#loopInit(lif2)),
+    }
+}
+
+local norm_one_primed(ro: LowerRo, cur: Emit, sh: LowerVal, pv: LowerVal) -> (Emit, LowerVal, bool)
+    | CompileErr = match (sh, pv) {
+    (#agg(ag), #boxed(p, aty)) -> match ag.ty {
+        #tuple(ts) -> match coerce_boxed_tuple_slots(ro.mod_env, cur, pv, p, aty, ts) {
+            #err(e) -> #err(e),
+            (e1, ws) -> (e1, #agg(ag with { slots = ws, slot_types = ts, ty = #tuple(ts) }), true),
+        },
+        #record(_, _) -> match coerce_boxed_record_to_agg(ro.mod_env, cur, ag, pv, p, false) {
+            #err(e) -> #err(e),
+            (e1, nv) -> (e1, nv, true),
+        },
+        _ -> match s1_unboxed_elem_layout(ro.mod_env, ag.ty) {
+            #none -> (cur, pv, false),
+            u_sl -> match unbox_struct_ptr_to_slots(ro.mod_env, cur, p, u_sl) {
+                (e1, ws) -> (e1, #agg(ag with { slots = ws }), true),
+            },
+        },
+    },
+    (#agg(ag), #tagged(_, p, _)) -> match ag.ty {
+        #tuple(ts) -> match load_boxed_tuple_slots(ro.mod_env, cur, p, ts) {
+            (e1, ws) -> (e1, #agg(ag with { slots = ws, slot_types = ts, ty = #tuple(ts) }), true),
+        },
+        #record(_, _) -> match coerce_boxed_record_to_agg(ro.mod_env, cur, ag, pv, p, true) {
+            #err(e) -> #err(e),
+            (e1, nv) -> (e1, nv, true),
+        },
+        _ -> match s1_unboxed_elem_layout(ro.mod_env, ag.ty) {
+            #none -> (cur, pv, false),
+            u_sl -> match unbox_struct_ptr_to_slots(ro.mod_env, cur, p, u_sl) {
+                (e1, ws) -> (e1, #agg(ag with { slots = ws }), true),
+            },
+        },
+    },
+    (#boxed(_, tty), #agg(_)) -> match coerce_and_box_word(ro.mod_env, cur, pv, tty) {
+        #err(e) -> #err(e),
+        (e1, wv) -> (e1, #boxed(wv, tty), true),
+    },
+    (#val(_, #intW(w, s)), #int128(l, _, _)) -> (cur, if w <= 64 then #val(l, #intW(w, s)) else pv, w <= 64),
+    _ -> (cur, pv, false),
+};
+
+/// Normalizes primed loop values in [st] to match loop header slot representations.
+normalize_loop_primed_shapes_f3(ro: LowerRo, st: LowerSt) -> LowerSt | CompileErr = if !st.in_loop
+    || st.terminated
+    || st.primed.len == 0 { st } else {
+    res = loop k {
+        initial .cur: Emit | #none = Emit(b: st.b, exts: st.exts);
+        initial .pm = st.primed;
+        initial .env = st.env;
+        initial .chg = false;
+        initial .err: CompileErr | #none = #none;
+        while k < st.loop_vars.len && k < st.loop_shapes.len && .err is #none;
+        nm = st.loop_vars[k];
+        (.cur', .pm', .env', .chg', .err') = match .cur {
+            #none -> (#none, .pm, .env, .chg, .err),
+            em0 -> match .pm.get(nm) {
+                #notFound -> (em0, .pm, .env, .chg, .err),
+                pv -> match norm_one_primed(ro, em0, st.loop_shapes[k], pv) {
+                    #err(e) -> (#none, .pm, .env, .chg, #err(e)),
+                    (e1, nv, did) -> if !did then (e1, .pm, .env, .chg, .err) else (
+                        e1,
+                        .pm.set(nm, nv),
+                        if .env.contains(nm ++ "'") then .env.set(nm ++ "'", nv) else .env,
+                        true,
+                        .err,
+                    ),
+                },
+            },
+        };
+    };
+    match (res.err, res.cur) {
+        (#err(e), _) -> #err(e),
+        (_, #none) -> err_lower("internal error normalizing loop primed shapes"),
+        (#none, em_f) -> if !res.chg then st else st with {
+            b = em_f.b,
+            exts = em_f.exts,
+            primed = res.pm,
+            env = res.env,
+        },
+    }
+};

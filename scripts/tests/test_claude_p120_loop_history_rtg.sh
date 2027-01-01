@@ -1,7 +1,11 @@
 #!/usr/bin/env bash
-# Red-Then-Green regression test: reads of a loop's history that the compiler does not implement.
-# `run::frames`, `run::len` and `n.len` on a number compiled to the constant 0 or an empty list, without an error.
-# They must be rejected until they are implemented. `::len` of a list and `.len` of other values must still work.
+# Red-Then-Green regression test for loop history (`::frames`, `::len`, lookback) and fail-closed
+# facet/property validation (Items 120 & 121):
+# - `run::frames`, `run::frames[t]` (with `#outOfBounds`), lookback `run::frames[t - k].s`, and `run::len`
+#   must compile, execute with exact results, and leak 0 objects at every optimization level.
+# - Invalid `::bogus` facets (`E_UNKNOWN_FACET`), non-loop `::frames` (`E_LOOP_HISTORY`), and `.len`/`.frames`
+#   on records/numbers/bools/loops without such a field must remain rejected fail-closed.
+# - `::len` of a list and `.len` of collections/strings/records with a `len` field, plus shadowing, must work.
 #
 # Usage: ZEDC=<compiler> scripts/tests/test_claude_p120_loop_history_rtg.sh
 # LEVELS picks the optimization levels (default "0 3") and ZED_PURE_RT_ARCHIVE the runtime. Programs stay in a
@@ -62,24 +66,31 @@ prints() {
 RUN='    run = loop t { initial .s = 1; .s'"'"' = .s * 2; while t < 4; };'
 HIST=E_LOOP_HISTORY
 
-rejected frames_len "$HIST" "$RUN"'
+prints frames_len "4" "$RUN"'
     r = "${run::frames.len}";'
-rejected frames_index "$HIST" "$RUN"'
+prints frames_index "8" "$RUN"'
     f = run::frames[2] else #outOfBounds -> @sentinel { s: 0 };
     r = "${f.s}";'
-rejected lookback "$HIST" '    run = loop t {
+prints frames_oob "99" "$RUN"'
+    f = run::frames[9] else #outOfBounds -> @sentinel { s: 99 };
+    r = "${f.s}";'
+prints lookback "34" '    run = loop t {
         initial .s = 1;
         initial run::frames[-2].s = 0;
         .s'"'"' = .s + run::frames[t - 2].s;
         while t < 8;
     };
     r = "${run.s}";'
-rejected loop_len "$HIST" "$RUN"'
+prints loop_len "4" "$RUN"'
     r = "${run::len}";'
-rejected loop_len_int "$HIST" '    run = loop t { initial acc = 1; while t < 3; acc'"'"' = acc * 2; acc };
+prints loop_len_int "3" '    run = loop t { initial acc = 1; while t < 3; acc'"'"' = acc * 2; acc };
     r = "${run::len}";'
-rejected loop_len_list "$HIST" '    run = loop t { initial acc = [1]; while t < 3; acc'"'"' = acc.push(2); acc };
-    r = "${run::len}";'
+prints loop_len_list "3 4" '    run = loop t { initial acc = [1]; while t < 3; acc'"'"' = acc.push(2); acc'"'"' };
+    r = "${run::len} ${run.len}";'
+rejected bogus_facet "E_UNKNOWN_FACET" "$RUN"'
+    r = "${run::bogus}";'
+rejected nonloop_frames "$HIST" '    xs = [1, 2, 3];
+    r = "${xs::frames}";'
 rejected loop_dot_len "unknown field" "$RUN"'
     r = "${run.len}";'
 rejected record_len "unknown field" '    p = { a: 1, b: 2 };

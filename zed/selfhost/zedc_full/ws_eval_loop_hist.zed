@@ -1,0 +1,474 @@
+//! Pure iterative loop-history runtime, static lookback/boundary validation, `with bound(k)` trimming, and
+//! `::` facet validation for `zedc_full.ws_eval` (`PortCaps = []`, zero recursion).
+
+PortCaps = [];
+
+import intern.interner.{StringInterner, SymId, interner_resolve_or_empty};
+import span.types.{span_int_to_dec};
+import syntax.ast.{AstArena, arena_expr, arena_pat, arena_stmt};
+import syntax.ast.decl.{StmtInitial};
+import syntax.ast.expr.{ExprParBool, ExprReadFacet, ExprWithFacet};
+import syntax.ast.expr_ops.{BinOp, ElseArm};
+import syntax.ast.ids.{ExprId, PatId, StmtId};
+import zedc_full.ws_eval_coll.{ws_map_get, ws_map_set};
+import zedc_full.ws_eval_mod_core.{EvalModule, is_primed_name};
+import zedc_full.ws_eval_ops.{WsVal, parse_ws_int_lit};
+import zedc_full.ws_eval_step.{Cont, EvState, LoopSpec, pc};
+
+local type Str = Utf8String;
+
+local type WsEnv = Map(Str, WsVal);
+
+/// Struct tag marking a loop-history `::frames` map inside `WsVal`.
+WS_FRAMES_TAG = "__ws_frames__";
+
+ws_lh_len_key(nm: Str) -> Str = "@lh_len:" ++ nm;
+
+ws_lh_frames_key(nm: Str) -> Str = "@lh_frames:" ++ nm;
+
+ws_lh_lb_key(nm: Str) -> Str = "@ws_lb:" ++ nm;
+
+/// Returns `true` iff [fnm] is a recognized Zed `::` facet qualifier.
+ws_is_valid_facet_name(fnm: Str) -> bool = match fnm {
+    ("ref"
+    | "frames"
+    | "len"
+    | "domain"
+    | "codepoints"
+    | "bytes"
+    | "u8"
+    | "nfc"
+    | "nfd"
+    | "nfkc"
+    | "nfkd"
+    | "byte_len"
+    | "units"
+    | "taint"
+    | "abs"
+    | "count"
+    | "card"
+    | "keys"
+    | "values"
+    | "orderedValues"
+    | "readsExternal"
+    | "writesExternal") -> true,
+    _ -> false,
+};
+
+/// Wraps sorted `(step_int -> frame_val)` [entries] and total [step_len] as a `WS_FRAMES_TAG` value.
+ws_make_frames_val(entries: [(WsVal, WsVal)], step_len: int) -> WsVal = #vStruct(
+    WS_FRAMES_TAG,
+    Map().set("entries", #vMap(entries)).set("len", #vInt(step_len)),
+    ["entries", "len"],
+);
+
+/// Extracts the sorted map entries from a `WS_FRAMES_TAG` struct map [m].
+ws_frames_entries(m: WsEnv) -> [(WsVal, WsVal)] = match m.get("entries") { #vMap(es) -> es, _ -> [] };
+
+/// Extracts the recorded loop step length from a `WS_FRAMES_TAG` struct map [m].
+ws_frames_len(m: WsEnv) -> int = match m.get("len") { #vInt(n) -> n, _ -> 0 };
+
+/// Removes any loop-history entries for [nm] from [env] when [nm] is shadowed.
+ws_clear_lh_env(env: WsEnv, nm: Str) -> WsEnv = if nm == "" { env } else {
+    e1 = if env.contains(ws_lh_len_key(nm)) then env.remove(ws_lh_len_key(nm)) else env;
+    if e1.contains(ws_lh_frames_key(nm)) then e1.remove(ws_lh_frames_key(nm)) else e1
+};
+
+local sym(it: StringInterner, s: SymId) -> Str = interner_resolve_or_empty(it, s);
+
+local ws_peel_ann(a: AstArena, eid: ExprId) -> ExprId = loop {
+    initial .cur = eid;
+    initial .go = true;
+    while .cur >= 0 && .go;
+    (.cur', .go') = match arena_expr(a, .cur) { #annotated(an) -> (an.expr, true), _ -> (.cur, false) };
+}.cur;
+
+local ws_eval_const_int(a: AstArena, it: StringInterner, eid: ExprId) -> int | #none {
+    e = ws_peel_ann(a, eid);
+    match arena_expr(a, e) {
+        #int(s) -> match parse_ws_int_lit(sym(it, s)) { #err(_) -> #none, #ok(v) -> v },
+        #unary(u) -> if u.op is #neg {
+            match arena_expr(a, ws_peel_ann(a, u.operand)) {
+                #int(s) -> match parse_ws_int_lit(sym(it, s)) { #err(_) -> #none, #ok(v) -> 0 - v },
+                _ -> #none,
+            }
+        } else { #none },
+        _ -> #none,
+    }
+}
+
+/// Checks whether the immediately enclosing `#handleElse` matches `#notFound` and NOT `#outOfBounds`.
+ws_else_wants_not_found(em: EvalModule, rest: [Cont]) -> bool = if rest.len == 0 { false } else {
+    match rest[rest.len - 1] { #handleElse(arms, _) -> ws_arms_want_nf(em, arms), _ -> false }
+};
+
+local ws_arms_want_nf(em: EvalModule, arms: [ElseArm]) -> bool {
+    st = loop i {
+        initial .nf = false;
+        initial .oob = false;
+        while i < arms.len;
+        match arms[i].pat {
+            #none -> {},
+            pid -> {
+                (hnf, hoob) = ws_pat_nf_oob(em, pid);
+                (.nf', .oob') = (.nf || hnf, .oob || hoob);
+            },
+        };
+    };
+    st.nf && !st.oob
+}
+
+local ws_pat_nf_oob(em: EvalModule, root_pid: PatId) -> (bool, bool) {
+    st = loop {
+        initial .stk: [PatId] = [root_pid];
+        initial .nf = false;
+        initial .oob = false;
+        while .stk.len > 0;
+        (rest, pid) = .stk.pop() else #empty -> @sentinel (([], -1));
+        (.stk', .nf', .oob') = match arena_pat(em.arena, pid) {
+            #atom(pa) -> {
+                anm = sym(em.interner, pa.name);
+                (rest, .nf || anm == "notFound", .oob || anm == "outOfBounds")
+            },
+            #or(ps) -> (rest ++ ps, .nf, .oob),
+            _ -> (rest, .nf, .oob),
+        };
+    };
+    (st.nf, st.oob)
+}
+
+/// Evaluates `[key]` indexing on a `WS_FRAMES_TAG` map [m], returning `#vFail("outOfBounds")` by default (or
+/// `#vFail("notFound")` when immediately under `else #notFound`).
+ws_index_frames_val(em: EvalModule, m: WsEnv, key: WsVal, rest: [Cont]) -> WsVal {
+    es = ws_frames_entries(m);
+    match ws_map_get(es, key) {
+        #vFail(_) -> if ws_else_wants_not_found(em, rest) then #vFail("notFound") else #vFail("outOfBounds"),
+        v -> v,
+    }
+}
+
+/// Evaluates `::frames` map property access (`.len`, `.is_empty`, `.keys`, `.values`, `.orderedValues`,
+/// `.domain`, `.count`, `.card`).
+ws_eval_frames_prop(m: WsEnv, field: Str) -> #ok(WsVal) | #notProp {
+    es = ws_frames_entries(m);
+    match field {
+        ("len" | "count" | "card") -> #ok(#vInt(es.len)),
+        "is_empty" -> #ok(#vBool(es.len == 0)),
+        ("keys" | "domain") -> #ok(
+            #vArray(
+                loop i {
+                    initial .o: [WsVal] = [];
+                    while i < es.len;
+                    .o*.push(match es[i] { (k, _) -> k });
+                }.o,
+            ),
+        ),
+        ("values" | "orderedValues") -> #ok(
+            #vArray(
+                loop i {
+                    initial .o: [WsVal] = [];
+                    while i < es.len;
+                    .o*.push(match es[i] { (_, v) -> v });
+                }.o,
+            ),
+        ),
+        _ -> #notProp,
+    }
+}
+
+/// Filters a loop state map [st_map] to its dot-exposed fields [exp] for one Form 2 frame snapshot.
+ws_filter_exposed_frame(st_map: WsEnv, exp: Set(Str)) -> WsVal {
+    ks = st_map.keys();
+    out0 = loop i {
+        initial .acc: WsEnv = Map();
+        while i < ks.len;
+        k = ks[i];
+        v = st_map.get(k) else #notFound -> @sentinel #vUnit;
+        a1 = if exp.contains(k) then .acc.set(k, v) else .acc;
+        pk = k ++ "'";
+        .acc' = if exp.contains(pk) then a1.set(pk, v) else a1;
+    }.acc;
+    #vRecord(out0)
+}
+
+/// Updates negative-boundary lookback map [lb] at integer key [k_int] setting [field] to [val].
+ws_set_lb_field(lb: [(WsVal, WsVal)], k_int: int, field: Str, val: WsVal) -> [(WsVal, WsVal)] {
+    kv = #vInt(k_int);
+    rec0 = match ws_map_get(lb, kv) { #vRecord(m) -> m, _ -> Map() };
+    ws_map_set(lb, kv, #vRecord(rec0.set(field, val)))
+}
+
+/// Records one committed step [step_i] into [spec]'s lookback map and external frames map.
+ws_record_step_frame(spec: LoopSpec, step_i: int, st_snap: WsEnv, ext_val: WsVal) -> LoopSpec {
+    lb2 = ws_map_set(spec.lb_frames, #vInt(step_i), #vRecord(st_snap));
+    ef2 = ws_map_set(spec.ext_frames, #vInt(step_i), ext_val);
+    spec with { lb_frames = lb2, ext_frames = ef2 }
+}
+
+/// Evaluates `#readFacet(rf)` for `::frames`, `::len`, unknown facets, and standard facets in `ws_eval`.
+ws_eval_read_facet(em: EvalModule, s: EvState, rest: [Cont], rf: ExprReadFacet) -> EvState {
+    fnm = sym(em.interner, rf.facet);
+    if !ws_is_valid_facet_name(fnm) {
+        return s with { err = "E_UNKNOWN_FACET: unknown facet `::" ++ fnm ++ "`" };
+    }
+    recv_e = ws_peel_ann(em.arena, rf.receiver);
+    if fnm == "frames" {
+        match arena_expr(em.arena, recv_e) {
+            #name(ns) -> {
+                nm = sym(em.interner, ns);
+                match s.env.get(ws_lh_lb_key(nm)) {
+                    #notFound -> match s.env.get(ws_lh_frames_key(nm)) {
+                        #notFound -> s with { err = "E_LOOP_HISTORY: `::frames` requires a `loop` result" },
+                        fv -> s with { val = fv, stack = rest },
+                    },
+                    lbv -> s with { val = lbv, stack = rest },
+                }
+            },
+            #loop(_) -> s with {
+                lh_pend_name = "",
+                lh_pend_hist = true,
+                stack = pc(pc(rest, #afterDirectLoopFacetWs("frames")), #evalExpr(recv_e)),
+            },
+            _ -> s with { err = "E_LOOP_HISTORY: `::frames` requires a `loop` result" },
+        }
+    } else if fnm == "len" {
+        match arena_expr(em.arena, recv_e) {
+            #name(ns) -> {
+                nm = sym(em.interner, ns);
+                match s.env.get(ws_lh_len_key(nm)) {
+                    #notFound -> s with { stack = pc(pc(rest, #evalField("len")), #evalExpr(rf.receiver)) },
+                    lv -> s with { val = lv, stack = rest },
+                }
+            },
+            #loop(_) -> s with {
+                lh_pend_name = "",
+                lh_pend_hist = true,
+                stack = pc(pc(rest, #afterDirectLoopFacetWs("len")), #evalExpr(recv_e)),
+            },
+            _ -> s with { stack = pc(pc(rest, #evalField("len")), #evalExpr(rf.receiver)) },
+        }
+    } else { s with { stack = pc(pc(rest, #evalField(fnm)), #evalExpr(rf.receiver)) } }
+}
+
+/// Evaluates `expr with bound(k)` in `ws_eval`, validating `k >= 0` and scheduling `#applyWithBoundWs(k)`.
+ws_eval_with_bound(em: EvalModule, s: EvState, rest: [Cont], wf: ExprWithFacet) -> EvState = if wf.args.len
+    < 1
+    || wf.args.len > 1 {
+    s with { err = "E_GEN_INVALID_BOUND: `with bound(k)` expects 1 integer argument" }
+} else {
+    a0 = wf.args[0];
+    if !(a0.label is #none) {
+        s with { err = "E_GEN_INVALID_BOUND: `with bound(k)` does not accept named arguments" }
+    } else {
+        match a0.value {
+            #none -> s with { err = "E_GEN_INVALID_BOUND: `with bound(k)` requires an integer bound" },
+            ve -> match ws_eval_const_int(em.arena, em.interner, ve) {
+                #none -> s with {
+                    err = "E_GEN_INVALID_BOUND: `with bound(k)` requires constant integer `k >= 0`",
+                },
+                k -> if k < 0 {
+                    s with { err = "E_GEN_INVALID_BOUND: `with bound(k)` requires non-negative `k >= 0`" }
+                } else { s with { stack = pc(pc(rest, #applyWithBoundWs(k)), #evalExpr(wf.base)) } },
+            },
+        }
+    }
+};
+
+/// Applies `#applyWithBoundWs(k)` trimming a `WS_FRAMES_TAG` map to its last `k` frames `[len - k, len)`.
+ws_step_with_bound(s: EvState, rest: [Cont], k: int) -> EvState = if s.val is #vFail(_) {
+    s with { stack = rest }
+} else {
+    match s.val {
+        #vStruct(sn, m, _) -> if sn != WS_FRAMES_TAG {
+            s with { err = "E_GEN_INVALID_BOUND: `with bound(k)` requires a `::frames` history map" }
+        } else {
+            es = ws_frames_entries(m);
+            slen = ws_frames_len(m);
+            min_k = if k == 0 { slen } else {
+                d = slen - k;
+                if d > 0 then d else 0
+            };
+            kept = loop i {
+                initial .out: [(WsVal, WsVal)] = [];
+                while i < es.len;
+                (ek, ev) = es[i];
+                keep = match ek { #vInt(n) -> n >= min_k, _ -> false };
+                if keep {
+                    .out*.push((ek, ev));
+                }
+            }.out;
+            s with { val = ws_make_frames_val(kept, slen), stack = rest }
+        },
+        _ -> s with { err = "E_GEN_INVALID_BOUND: `with bound(k)` requires a `::frames` history map" },
+    }
+};
+
+/// Steps `#afterDirectLoopFacetWs(facet)` for unnamed `(loop ...)::frames` or `(loop ...)::len`.
+ws_step_direct_loop_facet(s: EvState, rest: [Cont], facet: Str) -> EvState = match s.lh_res {
+    #none -> s with { err = "internal missing direct loop history in evaluator" },
+    (_, slen, fval) -> {
+        v = if facet == "len" then #vInt(slen) else fval;
+        s with { val = v, lh_res = #none, stack = rest }
+    },
+};
+
+/// Steps `#loopNegInitWs` frames evaluating `initial w::frames[k].f = expr;` negative boundaries.
+ws_step_neg_init(
+    em: EvalModule,
+    s: EvState,
+    rest: [Cont],
+    spec: LoopSpec,
+    idx: int,
+    st_map: WsEnv,
+    oenv: WsEnv,
+) -> EvState = if idx < 0 || idx >= spec.neg_inits.len {
+    s with { stack = pc(rest, #loopStep(spec with { prev_st = st_map }, 0, 0, st_map, st_map, oenv)) }
+} else {
+    ni = spec.neg_inits[idx];
+    match ni.target {
+        #frameBoundary(fb) -> {
+            fnm = sym(em.interner, fb.field);
+            if fb.keys.len != 1 { s with { err = "E_GEN_INVALID_BOUNDARY: boundary requires 1 key" } } else {
+                match fb.keys[0] {
+                    #outOfBounds -> s with { err = "E_GEN_INVALID_BOUNDARY: boundary requires 1 key" },
+                    #expr(ek) -> s with {
+                        stack = pc(
+                            pc(rest, #loopNegInitKeyWs(spec, idx, fnm, ni.value, st_map, oenv)),
+                            #evalExpr(ek.expr),
+                        ),
+                    },
+                    #bound(bk) -> match arena_expr(em.arena, ws_peel_ann(em.arena, bk.iter)) {
+                        #range(rg) -> match rg.end {
+                            #none -> s with { err = "E_GEN_INVALID_BOUNDARY: open range in boundary" },
+                            he -> match (
+                                ws_eval_const_int(em.arena, em.interner, rg.start),
+                                ws_eval_const_int(em.arena, em.interner, he),
+                            ) {
+                                ((lo is int), (hi0 is int)) -> {
+                                    hi = if rg.kind is #through then hi0 + 1 else hi0;
+                                    if lo >= hi {
+                                        ws_step_neg_init(em, s, rest, spec, idx + 1, st_map, oenv)
+                                    } else {
+                                        bvar = sym(em.interner, bk.name);
+                                        e2 = if bvar != "" then oenv.set(bvar, #vInt(lo)) else oenv;
+                                        nf = #loopNegInitRngWs(
+                                            spec,
+                                            idx,
+                                            fnm,
+                                            bvar,
+                                            lo,
+                                            hi,
+                                            ni.value,
+                                            st_map,
+                                            oenv,
+                                        );
+                                        s with { env = e2, stack = pc(pc(rest, nf), #evalExpr(ni.value)) }
+                                    }
+                                },
+                                _ -> s with { err = "E_GEN_INVALID_BOUNDARY: non-constant boundary range" },
+                            },
+                        },
+                        _ -> s with { err = "E_GEN_INVALID_BOUNDARY: bound key must be a range" },
+                    },
+                }
+            }
+        },
+        _ -> ws_step_neg_init(em, s, rest, spec, idx + 1, st_map, oenv),
+    }
+};
+
+/// Returns `true` iff any statement in [bstmts] declares `#frameBoundary` or reads `::frames` inside loop.
+ws_loop_has_internal_hist(em: EvalModule, bstmts: [StmtId]) -> bool = loop i {
+    initial .hit = false;
+    while i < bstmts.len && !.hit;
+    .hit' = match arena_stmt(em.arena, bstmts[i]) {
+        #initial(si) -> si.target is #frameBoundary(_),
+        _ -> false,
+    };
+}.hit;
+
+/// Checks `E_GEN_SELF_CYCLE` for `w::frames[sv]` inside loop body [bstmts] in `ws_eval`.
+ws_check_loop_self_cycle(em: EvalModule, sv: Str, bstmts: [StmtId]) -> Utf8String = if sv == "" { "" } else {
+    bad = loop i {
+        initial .hit = false;
+        while i < bstmts.len && !.hit;
+        e0 = match arena_stmt(em.arena, bstmts[i]) {
+            #bind(sb) -> sb.value,
+            (#expr(e) | #tail(e)) -> e,
+            _ -> -1,
+        };
+        if e0 >= 0 {
+            .hit' = loop {
+                initial .stk: [ExprId] = [e0];
+                initial .f = false;
+                while .stk.len > 0 && !.f;
+                (r, cur) = .stk.pop() else #empty -> @sentinel (([], -1));
+                (.stk', .f') = match arena_expr(em.arena, cur) {
+                    #index(ix) -> {
+                        isf = match arena_expr(em.arena, ws_peel_ann(em.arena, ix.receiver)) {
+                            #readFacet(rf) -> sym(em.interner, rf.facet) == "frames",
+                            _ -> false,
+                        };
+                        iss = match arena_expr(em.arena, ws_peel_ann(em.arena, ix.index)) {
+                            #name(ns) -> sym(em.interner, ns) == sv,
+                            _ -> false,
+                        };
+                        if isf && iss then (r, true) else (r.push(ix.receiver).push(ix.index), .f)
+                    },
+                    #binary(b) -> (r.push(b.lhs).push(b.rhs), .f),
+                    #unary(u) -> (r.push(u.operand), .f),
+                    (#field(ef) | #safeField(ef)) -> (r.push(ef.receiver), .f),
+                    #annotated(an) -> (r.push(an.expr), .f),
+                    #call(c) -> (
+                        r.push(c.callee)
+                            ++ for a in c.args where !(a.value is #none) {
+                                match a.value { #none -> -1, v -> v }
+                            },
+                        .f,
+                    ),
+                    #methodCall(mc) -> (
+                        r.push(mc.receiver)
+                            ++ for a in mc.args where !(a.value is #none) {
+                                match a.value { #none -> -1, v -> v }
+                            },
+                        .f,
+                    ),
+                    _ -> (r, .f),
+                };
+            }.f;
+        }
+    }.hit;
+    if bad then "E_GEN_SELF_CYCLE: cannot read current frame inside loop step" else ""
+};
+
+/// Collects initial loop-variable base names from [inits] for body-tail classification.
+ws_collect_init_var_names(it: StringInterner, inits: [StmtInitial]) -> [Str] = loop i {
+    initial .out: [Str] = [];
+    while i < inits.len;
+    .out' = match inits[i].target {
+        #typed(t) -> .out.push(interner_resolve_or_empty(it, t.name)),
+        #indexed(t) -> .out.push(interner_resolve_or_empty(it, t.name)),
+        #names(ns) -> loop k {
+            initial .a = .out;
+            while k < ns.len;
+            .a' = .a.push(interner_resolve_or_empty(it, ns[k]));
+        }.a,
+        #frameBoundary(_) -> .out,
+    };
+}.out;
+
+/// Lowers parallel boolean chain `a &&& b` / `a ||| b` into sequential `#evalBinRhs` frames.
+ws_start_par_bool_expr(pb: ExprParBool, s: EvState, rest: [Cont]) -> EvState = if pb.operands.len == 0 {
+    s with { val = #vBool(pb.op is #and), stack = rest }
+} else {
+    bop: BinOp = match pb.op { #and -> #and, #or -> #or };
+    stk1 = loop k {
+        initial .acc = rest;
+        while k < pb.operands.len - 1;
+        .acc*.push(#evalBinRhs(bop, pb.operands[pb.operands.len - 1 - k]));
+    }.acc;
+    s with { stack = pc(stk1, #evalExpr(pb.operands[0])) }
+};
+
+/// Suppresses unused import warning while exporting exposed-name filter helper.
+ws_is_primed_exp(nm: Str) -> bool = is_primed_name(nm);

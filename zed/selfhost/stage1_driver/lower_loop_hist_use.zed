@@ -1,0 +1,468 @@
+//! User-facing loop-history lowering: intra-loop lookback reads (`w::frames[t - k].f`), external `w::frames`
+//! / `w::len` / `(loop ...)::frames`, `with bound(k)` trimming, `#outOfBounds` / `#notFound` frames-map
+//! indexing, and bind/shadow propagation (`PortCaps = []`, zero recursion).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import inst.{CC_L};
+import intern.interner.{SymId, interner_resolve_or_empty};
+import ir.{IR_CMP, IR_SELECT, IR_SUB, TY_I64};
+import syntax.ast.{arena_decl, arena_expr, arena_pat, arena_stmt};
+import syntax.ast.decl_annot.{BindTarget};
+import syntax.ast.expr.{ExprReadFacet, ExprWithFacet};
+import syntax.ast.expr_ops.{ElseArm};
+import syntax.ast.ids.{ExprId, StmtId};
+import stage1_driver.ir_build.{irb_const_i64, irb_emit};
+import stage1_driver.ir_build_ext.{irb_close_counted_loop, irb_mark_rc, irb_open_counted_loop};
+import stage1_driver.lower_box.{emit_rt_call, emit_rt_call_word, unbox_word_to_val, val_type_of};
+import stage1_driver.lower_box_ext.{lbe_const_of};
+import stage1_driver.lower_frames.{Emit, LowerFrame, LowerRo, LowerSt, LowerVal, Machine};
+import stage1_driver.lower_loop_hist_plan.{plan_direct_loop_history};
+import stage1_driver.lower_loop_hist_types.{
+    LoopHistMeta,
+    LoopHistResult,
+    empty_loop_hist_meta,
+    is_valid_facet_name,
+    lh_frames_key,
+    lh_lb_slot,
+    lh_len_key,
+};
+import stage1_driver.lower_loop_hist_walk.{classify_lookback_index, eval_bound_arg_const, peel_lh_ann};
+import stage1_driver.lower_util.{expect_int_vreg, pop_val};
+import stage1_driver.rc_lower.{
+    emit_load_tagged_pair,
+    emit_mark_tagged_ty,
+    emit_mark_word_ty,
+    unwrap_tagged_container_hit,
+};
+import stage1_driver.rc_meta.{RC_KIND};
+import stage1_driver.s1_types.{S1Type, atom_tag_id, s1_type_is_tagged, s1_union_merge};
+import stage1_driver.static_units_table_shape.{u_unwrap_decl};
+import stage1_driver.types.{CompileErr, err_check, err_lower};
+
+local type Str = Utf8String;
+
+/// Returns `true` iff the immediately enclosing worklist frame is `#elseEval` matching `#notFound` and NOT
+/// `#outOfBounds` (preserving compatibility with `else #notFound` tests while defaulting to `#outOfBounds`).
+else_wants_not_found(ro: LowerRo, frames: [LowerFrame]) -> bool = if frames.len == 0 { false } else {
+    match frames[frames.len - 1] { #elseEval(arms, _) -> arms_want_not_found(ro, arms), _ -> false }
+};
+
+local arms_want_not_found(ro: LowerRo, arms: [ElseArm]) -> bool {
+    st = loop i {
+        initial .nf = false;
+        initial .oob = false;
+        while i < arms.len;
+        match arms[i].pat {
+            #none -> {},
+            pid -> {
+                (hnf, hoob) = pat_has_nf_oob(ro, pid);
+                (.nf', .oob') = (.nf || hnf, .oob || hoob);
+            },
+        };
+    };
+    st.nf && !st.oob
+}
+
+local pat_has_nf_oob(ro: LowerRo, root_pid: int) -> (bool, bool) {
+    st = loop {
+        initial .stk: [int] = [root_pid];
+        initial .nf = false;
+        initial .oob = false;
+        while .stk.len > 0;
+        (rest, pid) = .stk.pop() else #empty -> @sentinel (([], -1));
+        (.stk', .nf', .oob') = match arena_pat(ro.arena, pid) {
+            #atom(pa) -> {
+                anm = interner_resolve_or_empty(ro.it, pa.name);
+                (rest, .nf || anm == "notFound", .oob || anm == "outOfBounds")
+            },
+            #or(ps) -> (rest ++ ps, .nf, .oob),
+            _ -> (rest, .nf, .oob),
+        };
+    };
+    (st.nf, st.oob)
+}
+
+/// Emits an `s1_map_get` lookup on `Map(int, vty)` [mp_ptr] with key vreg [kv], totality [is_total], and miss
+/// atom [miss_atom] (`"outOfBounds"` by default or `"notFound"`).
+local emit_frames_map_get(
+    ro: LowerRo,
+    em: Emit,
+    mp_ptr: int,
+    vty: S1Type,
+    kv: int,
+    is_total: bool,
+    miss_atom: Str,
+) -> (Emit, LowerVal) {
+    me = ro.mod_env;
+    (b1, z0) = irb_const_i64(em.b, 0);
+    (b2, t_miss) = irb_const_i64(b1, atom_tag_id(miss_atom));
+    (em1, tv, pv) = emit_rt_call_word(
+        me.fns.len,
+        Emit(b: b2, exts: em.exts),
+        "s1_map_get",
+        [mp_ptr, kv, z0, t_miss],
+    );
+    if is_total && s1_type_is_tagged(vty) {
+        b_rc = irb_mark_rc(em1.b, pv, RC_KIND[#ptr]);
+        (b3, itv, ipv) = emit_load_tagged_pair(me, b_rc, pv, vty);
+        (em1 with { b = b3 }, #tagged(itv, ipv, vty))
+    } else if is_total {
+        unbox_word_to_val(me, em1 with { b = emit_mark_word_ty(me, em1.b, pv, vty) }, pv, vty)
+    } else if s1_type_is_tagged(vty) { unwrap_tagged_container_hit(me, em1, tv, pv, vty, miss_atom) } else {
+        uty = s1_union_merge(vty, #atom(miss_atom));
+        (em1 with { b = emit_mark_tagged_ty(me, em1.b, tv, pv, uty) }, #tagged(tv, pv, uty))
+    }
+}
+
+/// Intercepts intra-loop lookback `w::frames[idx].field` before general `#field` lowering.
+try_start_lookback_field(ro: LowerRo, m: Machine, recv_eid: ExprId, field_sym: SymId) -> Machine
+    | #notLookback
+    | CompileErr {
+    a = ro.arena;
+    it = ro.it;
+    match arena_expr(a, peel_lh_ann(a, recv_eid)) {
+        #index(ix) -> match arena_expr(a, peel_lh_ann(a, ix.receiver)) {
+            #readFacet(rf) -> if interner_resolve_or_empty(it, rf.facet) != "frames" { #notLookback } else {
+                match arena_expr(a, peel_lh_ann(a, rf.receiver)) {
+                    #name(ws) -> {
+                        wnm = interner_resolve_or_empty(it, ws);
+                        fnm = interner_resolve_or_empty(it, field_sym);
+                        slot = lh_lb_slot(wnm, fnm);
+                        if !m.st.env.contains(slot) { #notLookback } else {
+                            match classify_lookback_index(
+                                a,
+                                it,
+                                ro.mod_env.consts,
+                                m.st.loop_step_var,
+                                ix.index,
+                            ) {
+                                #selfCycle -> err_check(
+                                    "E_GEN_SELF_CYCLE: cannot read current or future frame inside loop step",
+                                ),
+                                #lag(_) -> m with {
+                                    frames = m.frames
+                                        .push(#loopLookbackDone(wnm, fnm, true))
+                                        .push(#eval(ix.index, false)),
+                                },
+                                #dynamic -> m with {
+                                    frames = m.frames
+                                        .push(#loopLookbackDone(wnm, fnm, false))
+                                        .push(#eval(ix.index, false)),
+                                },
+                            }
+                        }
+                    },
+                    _ -> #notLookback,
+                }
+            },
+            _ -> #notLookback,
+        },
+        _ -> #notLookback,
+    }
+}
+
+/// Completes `#loopLookbackDone(wnm, fnm, is_total)` by reading from hidden lookback map `@lh_lb:<w>:<f>`.
+step_loop_lookback_done(ro: LowerRo, m: Machine, wnm: Str, fnm: Str, is_total: bool) -> Machine
+    | CompileErr = match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, ix_lv) -> match expect_int_vreg(ix_lv, "frame lookback index") {
+        #err(e) -> #err(e),
+        kv -> match m.st.env.get(lh_lb_slot(wnm, fnm)) {
+            #val(mp_ptr, #map(_, fty)) -> {
+                miss = if !is_total && else_wants_not_found(ro, m.frames) then "notFound" else "outOfBounds";
+                (em1, rv) = emit_frames_map_get(
+                    ro,
+                    Emit(b: m.st.b, exts: m.st.exts),
+                    mp_ptr,
+                    fty,
+                    kv,
+                    is_total,
+                    miss,
+                );
+                m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs.push(rv) }
+            },
+            _ -> err_lower("internal lookback map missing for `" ++ wnm ++ "::frames`." ++ fnm),
+        },
+    },
+};
+
+/// Computes [LoopHistMeta] from [res] (`dom_lo = max(0, exact_len - bound)` when `exact_len >= 0`).
+meta_from_hist_result(res: LoopHistResult) -> LoopHistMeta {
+    (dlo, dhi) = if res.exact_len >= 0 {
+        lo = if res.retained_bound >= 0 {
+            d = res.exact_len - res.retained_bound;
+            if d > 0 then d else 0
+        } else { 0 };
+        (lo, res.exact_len)
+    } else { (-1, -1) };
+    LoopHistMeta(is_frames: true, bound: res.retained_bound, dom_lo: dlo, dom_hi: dhi, len_v: res.len_v)
+}
+
+/// Returns an SSA vreg fingerprint for [lv] so shadowing any loop binder automatically invalidates history.
+local lh_val_sig(lv: LowerVal) -> Str = match lv {
+    #val(v, _) -> "v:" ++ Utf8String(v),
+    #arr(p, _, _) -> "a:" ++ Utf8String(p),
+    #boxed(p, _) -> "b:" ++ Utf8String(p),
+    #tagged(t, p, _) -> "t:" ++ Utf8String(t) ++ ":" ++ Utf8String(p),
+    #agg(ag) -> {
+        ss = for s in ag.slots { Utf8String(s) };
+        "g:" ++ ss.concat(",")
+    },
+    #int128(l, h, _) -> "i:" ++ Utf8String(l) ++ ":" ++ Utf8String(h),
+    #void -> "void",
+    _ -> "other",
+};
+
+local lh_not_shadowed(st: LowerSt, nm: Str) -> bool = match st.lh_meta.get(nm) {
+    #notFound -> true,
+    mm -> if mm.owner_sig == "" { true } else {
+        match st.env.get(nm) { #notFound -> false, lv -> lh_val_sig(lv) == mm.owner_sig }
+    },
+};
+
+/// Lowers `#readFacet` for `::frames`, `::len` (loop results), and rejects unknown `::bogus` qualifiers.
+lower_loop_hist_read_facet(ro: LowerRo, m: Machine, rf: ExprReadFacet) -> Machine
+    | #notHistFacet
+    | CompileErr {
+    fnm = interner_resolve_or_empty(ro.it, rf.facet);
+    if !is_valid_facet_name(fnm) {
+        return err_check("E_UNKNOWN_FACET: unknown facet `::" ++ fnm ++ "`");
+    }
+    recv_e = peel_lh_ann(ro.arena, rf.receiver);
+    if fnm == "frames" {
+        match arena_expr(ro.arena, recv_e) {
+            #name(sym) -> {
+                nm = interner_resolve_or_empty(ro.it, sym);
+                if !lh_not_shadowed(m.st, nm) {
+                    err_check("E_LOOP_HISTORY: `::frames` requires a `loop` result")
+                } else {
+                    match m.st.env.get(lh_frames_key(nm)) {
+                        #notFound -> err_check("E_LOOP_HISTORY: `::frames` requires a `loop` result"),
+                        flv -> {
+                            fm_m = m.st.lh_meta.get(nm)
+                                else #notFound -> @sentinel LoopHistMeta(
+                                    is_frames: true,
+                                    bound: -1,
+                                    dom_lo: -1,
+                                    dom_hi: -1,
+                                    len_v: -1,
+                                );
+                            m with { st = m.st with { lh_last_fm = fm_m }, vals = m.vals.push(flv) }
+                        },
+                    }
+                }
+            },
+            #loop(_) -> match plan_direct_loop_history(ro, recv_e, "frames") {
+                #err(e) -> #err(e),
+                plan -> m with {
+                    st = m.st with { lh_pend = plan },
+                    frames = m.frames.push(#afterDirectLoopFacet("frames")).push(#eval(recv_e, false)),
+                },
+            },
+            _ -> err_check("E_LOOP_HISTORY: `::frames` requires a `loop` result"),
+        }
+    } else if fnm == "len" {
+        match arena_expr(ro.arena, recv_e) {
+            #name(sym) -> {
+                nm = interner_resolve_or_empty(ro.it, sym);
+                if !lh_not_shadowed(m.st, nm) { #notHistFacet } else {
+                    match m.st.env.get(lh_len_key(nm)) {
+                        #notFound -> #notHistFacet,
+                        llv -> m with { vals = m.vals.push(llv) },
+                    }
+                }
+            },
+            #loop(_) -> match plan_direct_loop_history(ro, recv_e, "len") {
+                #err(e) -> #err(e),
+                plan -> m with {
+                    st = m.st with { lh_pend = plan },
+                    frames = m.frames.push(#afterDirectLoopFacet("len")).push(#eval(recv_e, false)),
+                },
+            },
+            _ -> #notHistFacet,
+        }
+    } else { #notHistFacet }
+}
+
+/// Completes `#afterDirectLoopFacet(facet)` for unnamed `(loop ...)::frames` or `(loop ...)::len`.
+step_after_direct_loop_facet(m: Machine, facet: Str) -> Machine | CompileErr = match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, _lv) -> match m.st.lh_res {
+        #none -> err_lower("internal missing direct loop history result"),
+        res -> {
+            st0 = m.st with { lh_res = #none };
+            if facet == "len" { m with { st = st0, vals = vs.push(#val(res.len_v, #int)) } } else {
+                fm_m = meta_from_hist_result(res);
+                m with {
+                    st = st0 with { lh_last_fm = fm_m },
+                    vals = vs.push(#val(res.frames_v, #map(#int, res.frame_ty))),
+                }
+            }
+        },
+    },
+};
+
+/// Starts lowering `expr with bound(k)` after validating `k >= 0`.
+start_with_bound_expr(ro: LowerRo, m: Machine, wf: ExprWithFacet) -> Machine
+    | CompileErr = match eval_bound_arg_const(ro, wf) {
+    #err(e) -> #err(e),
+    k -> m with { frames = m.frames.push(#withBoundDone(k)).push(#eval(wf.base, false)) },
+};
+
+/// Completes `#withBoundDone(k)`: trims frames map if `k < retained_bound` and updates `lh_last_fm`.
+step_with_bound_done(ro: LowerRo, m: Machine, k: int) -> Machine | CompileErr = match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, blv) -> match blv {
+        #val(mp_ptr, #map(#int, fty)) -> {
+            meta0 = m.st.lh_last_fm else #none -> @sentinel empty_loop_hist_meta();
+            if !meta0.is_frames {
+                err_check("E_GEN_INVALID_BOUND: `with bound(k)` requires a `::frames` history map")
+            } else {
+                (em_out, out_ptr) = if k == 0 {
+                    emit_rt_call(ro.mod_env.fns.len, Emit(b: m.st.b, exts: m.st.exts), "s1_map_new", [])
+                } else if (meta0.bound < 0 || k < meta0.bound) && meta0.len_v >= 0 {
+                    // Trim keys `0 ..< max(0, len_v - k)` via Perceus-safe counted `s1_map_remove` loop.
+                    (b1, kv) = irb_const_i64(m.st.b, k);
+                    (b2, diff) = irb_emit(b1, IR_SUB, TY_I64, meta0.len_v, kv, 0, 0, 0);
+                    (b3, z0) = irb_const_i64(b2, 0);
+                    (b4, is_neg) = irb_emit(b3, IR_CMP, TY_I64, diff, z0, CC_L, 0, 0);
+                    (b5, lim) = irb_emit(b4, IR_SELECT, TY_I64, is_neg, z0, diff, 0, 0);
+                    (b6, hdr, iv, ov, br) = irb_open_counted_loop(b5, mp_ptr, lim);
+                    (b7, kk0) = irb_const_i64(b6, 0);
+                    (em1, o1) = emit_rt_call(
+                        ro.mod_env.fns.len,
+                        Emit(b: b7, exts: m.st.exts),
+                        "s1_map_remove",
+                        [ov, iv, kk0],
+                    );
+                    (Emit(b: irb_close_counted_loop(em1.b, hdr, iv, ov, o1, br), exts: em1.exts), ov)
+                } else { (Emit(b: m.st.b, exts: m.st.exts), mp_ptr) };
+                new_lo = if meta0.dom_hi >= 0 {
+                    cand = meta0.dom_hi - k;
+                    cand0 = if cand > 0 then cand else 0;
+                    if meta0.dom_lo >= 0 && meta0.dom_lo > cand0 then meta0.dom_lo else cand0
+                } else { meta0.dom_lo };
+                meta1 = meta0 with { bound = k, dom_lo = new_lo };
+                m with {
+                    st = m.st with { b = em_out.b, exts = em_out.exts, lh_last_fm = meta1 },
+                    vals = vs.push(#val(out_ptr, #map(#int, fty))),
+                }
+            }
+        },
+        _ -> err_check("E_GEN_INVALID_BOUND: `with bound(k)` requires a `::frames` history map"),
+    },
+};
+
+/// Resolves [LoopHistMeta] for an index receiver expression [recv_eid] if it is a loop frames map.
+local resolve_frames_recv_meta(ro: LowerRo, st: LowerSt, recv_eid: ExprId) -> LoopHistMeta | #none {
+    if recv_eid < 0 {
+        return #none;
+    }
+    e = peel_lh_ann(ro.arena, recv_eid);
+    match arena_expr(ro.arena, e) {
+        #name(sym) -> {
+            nm = interner_resolve_or_empty(ro.it, sym);
+            if !lh_not_shadowed(st, nm) { #none } else {
+                match st.lh_meta.get(nm) { #notFound -> #none, mm -> if mm.is_frames then mm else #none }
+            }
+        },
+        #readFacet(rf) -> if interner_resolve_or_empty(ro.it, rf.facet) == "frames" {
+            match arena_expr(ro.arena, peel_lh_ann(ro.arena, rf.receiver)) {
+                #name(sym) -> match st.lh_meta.get(interner_resolve_or_empty(ro.it, sym)) {
+                    #notFound -> st.lh_last_fm,
+                    mm -> mm,
+                },
+                _ -> st.lh_last_fm,
+            }
+        } else { #none },
+        #withFacet(wf) -> if interner_resolve_or_empty(ro.it, wf.facet) == "bound" { st.lh_last_fm } else {
+            #none
+        },
+        _ -> #none,
+    }
+}
+
+/// Lowers `frames_map[idx]` with `#outOfBounds` default (or `#notFound` compat under `else #notFound`) and
+/// static exact-domain totality when constant `idx` is proven within `[dom_lo, dom_hi)`.
+try_lower_frames_map_index(
+    ro: LowerRo,
+    m: Machine,
+    vs: [LowerVal],
+    recv: LowerVal,
+    recv_eid: ExprId,
+    ix_lv: LowerVal,
+) -> Machine | #notFramesMap | CompileErr = match recv {
+    #val(ptr, #map(#int, vty)) -> match resolve_frames_recv_meta(ro, m.st, recv_eid) {
+        #none -> #notFramesMap,
+        meta -> match expect_int_vreg(ix_lv, "frame index") {
+            #err(e) -> #err(e),
+            kv -> {
+                (hk, kc) = lbe_const_of(m.st.b, m.st.consts, kv);
+                is_tot = hk && meta.dom_lo >= 0 && meta.dom_hi >= 0 && kc >= meta.dom_lo && kc < meta.dom_hi;
+                miss = if !is_tot && else_wants_not_found(ro, m.frames) then "notFound" else "outOfBounds";
+                (em1, rv) = emit_frames_map_get(
+                    ro,
+                    Emit(b: m.st.b, exts: m.st.exts),
+                    ptr,
+                    vty,
+                    kv,
+                    is_tot,
+                    miss,
+                );
+                m with { st = m.st with { b = em1.b, exts = em1.exts }, vals = vs.push(rv) }
+            },
+        },
+    },
+    _ -> #notFramesMap,
+};
+
+/// Attaches post-loop history (`@lh_len:`, `@lh_frames:`, `lh_meta`) or propagates `lh_last_fm` on `#bind`.
+attach_loop_hist_after_bind(ro: LowerRo, st: LowerSt, sid: StmtId, targets: [BindTarget]) -> LowerSt {
+    if targets.len != 1 {
+        return st with { lh_res = #none, lh_last_fm = #none };
+    }
+    nm = match targets[0] {
+        #name(sym) -> interner_resolve_or_empty(ro.it, sym),
+        (#wild | #outOfBounds) -> "",
+    };
+    if nm == "" {
+        return st with { lh_res = #none, lh_last_fm = #none };
+    }
+    rhs = match arena_stmt(ro.arena, sid) {
+        #bind(sb) -> peel_lh_ann(ro.arena, sb.value),
+        #decl(did) -> match arena_decl(ro.arena, u_unwrap_decl(ro.arena, did)) {
+            #bind(db) -> peel_lh_ann(ro.arena, db.value),
+            _ -> -1,
+        },
+        _ -> -1,
+    };
+    sig = match st.env.get(nm) { #notFound -> "", lv -> lh_val_sig(lv) };
+    is_lp = rhs >= 0 && arena_expr(ro.arena, rhs) is #loop(_);
+    if is_lp {
+        match st.lh_res {
+            #none -> st with { lh_last_fm = #none },
+            res -> {
+                e1 = if res.len_v >= 0 then st.env.set(lh_len_key(nm), #val(res.len_v, #int)) else st.env;
+                e2 = if res.frames_v >= 0 {
+                    e1.set(lh_frames_key(nm), #val(res.frames_v, #map(#int, res.frame_ty)))
+                } else { e1 };
+                meta_r = meta_from_hist_result(res) with { is_frames = res.frames_v >= 0, owner_sig = sig };
+                m2 = st.lh_meta.set(nm, meta_r);
+                st with { env = e2, lh_meta = m2, lh_res = #none, lh_last_fm = #none }
+            },
+        }
+    } else {
+        is_fm_rhs = rhs >= 0
+            && match arena_expr(ro.arena, rhs) {
+                #readFacet(rf) -> interner_resolve_or_empty(ro.it, rf.facet) == "frames",
+                #withFacet(wf) -> interner_resolve_or_empty(ro.it, wf.facet) == "bound",
+                _ -> false,
+            };
+        m2 = if is_fm_rhs {
+            match st.lh_last_fm { #none -> st.lh_meta, fm -> st.lh_meta.set(nm, fm with { owner_sig = sig }) }
+        } else { st.lh_meta };
+        st with { lh_meta = m2, lh_res = #none, lh_last_fm = #none }
+    }
+}
