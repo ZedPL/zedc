@@ -264,9 +264,12 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
       },
       setAttribute: (k, v) => attrs.set(k, String(v)),
       getAttribute: (k) => attrs.get(k) ?? null,
-      addEventListener: (ev, fn) => {
+      addEventListener: (ev, fn, opts) => {
         if (!listeners.has(ev)) listeners.set(ev, []);
         listeners.get(ev).push(fn);
+        opts?.signal?.addEventListener('abort', () => {
+          listeners.set(ev, listeners.get(ev).filter((listener) => listener !== fn));
+        }, { once: true });
       },
       dispatch: (ev, payload = {}) => {
         for (const fn of listeners.get(ev) || []) fn(payload);
@@ -321,6 +324,8 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   container.dispatch('mousemove', { target: container, clientX: 500, clientY: 500 });
   assert.equal(hover.isVisible(), false, 'tooltip must not stay stuck open after overTooltip reset');
   hover.destroy();
+  container.dispatch('mousemove', { target: symSpan, clientX: 20, clientY: 20 });
+  assert.equal(hover.isVisible(), false, 'destroyed inspector must ignore further pointer events');
 }
 
 // 5. Read-only unfolded "Show values" view (landing showcase) must ignore line clicks
