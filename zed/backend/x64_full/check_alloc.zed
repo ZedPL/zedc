@@ -28,12 +28,13 @@ import liveness.{
     cold_save_fits,
     compute_liveness,
     is_cold_preserving_call,
-    is_inline_f32_round,
-    is_inline_f64_round,
-    is_inline_rc_dup,
+    is_inline_call_no_clobber,
 };
 import lower_bigint.{BI_RELOC, is_checked_int_op};
+import regalloc_call_edge.{ra_analyze_call_edges};
+import regalloc_cold_call_helpers.{ra_analyze_fused_cmps, ra_compute_imm_only};
 import x64_abi_consts.{ABI};
+import x64_v2_opt_helpers_ext.{ra_compute_loop_use_weights};
 
 /// Dense location-space constants for symbolic equational tracking (`0..15` GPR, `16..31` XMM, `32+` spill).
 local CHK_K = {
@@ -98,15 +99,11 @@ local lheap_push(h: LiveHeap, end_pos: int, loc: int, vreg: int) -> LiveHeap {
         initial cur = idx0;
         while cur > 0 && gi(.es, cur, 0) < gi(.es, (cur - CHK_K[#step]) div CHK_K[#heap_arity], 0);
         par = (cur - CHK_K[#step]) div CHK_K[#heap_arity];
-        pe = gi(.es, par, 0);
-        pl = gi(.ls, par, 0);
-        pv = gi(.vs, par, 0);
-        ce = gi(.es, cur, 0);
-        cl = gi(.ls, cur, 0);
-        cv = gi(.vs, cur, 0);
-        .es' = si(si(.es, par, ce), cur, pe);
-        .ls' = si(si(.ls, par, cl), cur, pl);
-        .vs' = si(si(.vs, par, cv), cur, pv);
+        (.es', .ls', .vs') = (
+            si(si(.es, par, gi(.es, cur, 0)), cur, gi(.es, par, 0)),
+            si(si(.ls, par, gi(.ls, cur, 0)), cur, gi(.ls, par, 0)),
+            si(si(.vs, par, gi(.vs, cur, 0)), cur, gi(.vs, par, 0)),
+        );
         cur' = par;
     };
     LiveHeap(ends: sift.es, locs: sift.ls, vregs: sift.vs, len: idx0 + CHK_K[#step])
@@ -116,12 +113,11 @@ local lheap_push(h: LiveHeap, end_pos: int, loc: int, vreg: int) -> LiveHeap {
 local lheap_pop(h: LiveHeap) -> LiveHeap {
     nlen = h.len - CHK_K[#step];
     if nlen <= 0 { LiveHeap(ends: h.ends, locs: h.locs, vregs: h.vregs, len: 0) } else {
-        le = gi(h.ends, nlen, 0);
-        ll = gi(h.locs, nlen, 0);
-        lv = gi(h.vregs, nlen, 0);
-        es0 = si(h.ends, 0, le);
-        ls0 = si(h.locs, 0, ll);
-        vs0 = si(h.vregs, 0, lv);
+        (es0, ls0, vs0) = (
+            si(h.ends, 0, gi(h.ends, nlen, 0)),
+            si(h.locs, 0, gi(h.locs, nlen, 0)),
+            si(h.vregs, 0, gi(h.vregs, nlen, 0)),
+        );
         sift = loop {
             initial .es = es0;
             initial .ls = ls0;
@@ -136,15 +132,11 @@ local lheap_pop(h: LiveHeap) -> LiveHeap {
             if sm == cur {
                 done' = true;
             } else {
-                ce = gi(.es, cur, 0);
-                cl = gi(.ls, cur, 0);
-                cv = gi(.vs, cur, 0);
-                se = gi(.es, sm, 0);
-                sl = gi(.ls, sm, 0);
-                sv = gi(.vs, sm, 0);
-                .es' = si(si(.es, cur, se), sm, ce);
-                .ls' = si(si(.ls, cur, sl), sm, cl);
-                .vs' = si(si(.vs, cur, sv), sm, cv);
+                (.es', .ls', .vs') = (
+                    si(si(.es, cur, gi(.es, sm, 0)), sm, gi(.es, cur, 0)),
+                    si(si(.ls, cur, gi(.ls, sm, 0)), sm, gi(.ls, cur, 0)),
+                    si(si(.vs, cur, gi(.vs, sm, 0)), sm, gi(.vs, cur, 0)),
+                );
                 cur' = sm;
             }
         };
@@ -178,7 +170,7 @@ local build_callee_mask(ra: RegAllocPlan) -> int {
 }
 
 /// Validates structural plan invariants for all `0..<N` instructions in `O(n)`.
-local verify_plan_structure(fn: IrFunc, ra: RegAllocPlan, cal_mask: int) -> bool {
+local verify_plan_structure(fn: IrFunc, ra: RegAllocPlan, cal_mask: int, elide_v: [int]) -> bool {
     n = fn.ops.len;
     if ra.vreg_reg.len != n || ra.vreg_spill.len != n || cal_mask < 0 { false } else {
         loop i {
@@ -191,11 +183,12 @@ local verify_plan_structure(fn: IrFunc, ra: RegAllocPlan, cal_mask: int) -> bool
                 is_f64 = gi(fn.types, i, 0) == TY[#f64];
                 has_reg = r >= 0 && sp < 0;
                 has_sp = r < 0 && sp >= 0 && sp < ra.spill_slots;
+                elided = r < 0 && sp < 0 && gi(elide_v, i, 0) != 0;
                 reg_ok = if !has_reg { false } else if is_f64 { r <= CHK_K[#xmm_alloc_max] } else {
                     bit_has(CHK_K[#alloc_gpr_mask], r)
                         && (!bit_has(CHK_K[#callee_gpr_mask], r) || bit_has(cal_mask, r))
                 };
-                if !(reg_ok || has_sp) {
+                if !(reg_ok || has_sp || elided) {
                     .ok' = false;
                 }
             }
@@ -220,13 +213,16 @@ local expire_equations(st: EqState, pos: int) -> EqState {
 }
 
 /// Checks the Rideau–Leroy symbolic equation `loc_val[home(u)] == u` for one operand [u].
-local check_use_eq(st: EqState, fn: IrFunc, ra: RegAllocPlan, u: int) -> EqState {
+local check_use_eq(st: EqState, fn: IrFunc, ra: RegAllocPlan, elide_v: [int], u: int) -> EqState {
     if st.err != #ok { st } else if u < 0 || u >= fn.ops.len { st with { err = #allocMismatch } } else {
         loc = vreg_eq_loc(fn, ra, u);
-        held = gi(st.loc_val, loc, CHK_K[#none]);
-        if loc < 0 { st with { err = #allocMismatch } } else if held != u {
-            st with { err = #clobberViolation }
-        } else { st with { uses_ok = st.uses_ok + CHK_K[#step] } }
+        if loc < 0 {
+            if gi(elide_v, u, 0) != 0 { st with { uses_ok = st.uses_ok + CHK_K[#step] } } else {
+                st with { err = #allocMismatch }
+            }
+        } else if gi(st.loc_val, loc, CHK_K[#none]) != u { st with { err = #clobberViolation } } else {
+            st with { uses_ok = st.uses_ok + CHK_K[#step] }
+        }
     }
 }
 
@@ -235,6 +231,7 @@ local check_call_arg_eqs(
     st: EqState,
     fn: IrFunc,
     ra: RegAllocPlan,
+    elide_v: [int],
     start: int,
     len: int,
 ) -> EqState = if st.err != #ok { st } else if start < 0 || len < 0 || start + len > fn.call_args.len {
@@ -244,7 +241,7 @@ local check_call_arg_eqs(
         initial .s = st;
         while k < len && .s.err == #ok;
         av = gi(fn.call_args, start + k, CHK_K[#none]);
-        .s' = check_use_eq(.s, fn, ra, av);
+        .s' = check_use_eq(.s, fn, ra, elide_v, av);
     }.s
 };
 
@@ -287,6 +284,7 @@ local check_phi_edge(
     fn: IrFunc,
     vblk: [int],
     ra: RegAllocPlan,
+    elide_v: [int],
     tgt: int,
     start: int,
     len: int,
@@ -303,7 +301,7 @@ local check_phi_edge(
         while k < len && .s.err == #ok;
         sv = gi(fn.phi_srcs, start + k, CHK_K[#none]);
         dv = gi(fn.phi_dsts, start + k, CHK_K[#none]);
-        s1 = check_use_eq(.s, fn, ra, sv);
+        s1 = check_use_eq(.s, fn, ra, elide_v, sv);
         if s1.err != #ok {
             .s' = s1;
         } else if dv < 0
@@ -338,9 +336,7 @@ local inst_clobbers_call(fn: IrFunc, uses: [int], cold_fits: bool, i: int, op: i
     fma_call = op == IR[#fma] && !isa_has_features(fn.host_features, bitOr(FEAT[#avx], FEAT[#fma]));
     bi_div = !fn.cryptosafe && im == BI_RELOC[#ir_int_checked] && (op == IR[#div] || op == IR[#mod]);
     bi_cold = !fn.cryptosafe && im == BI_RELOC[#ir_int_checked] && is_checked_int_op(op) && !bi_div;
-    inl_ok = is_inline_rc_dup(fn, uses, i, op, im)
-        || is_inline_f32_round(fn, i, op, im)
-        || is_inline_f64_round(fn, i, op, im);
+    inl_ok = is_inline_call_no_clobber(fn, i, op, im);
     cold_rc = !fn.cryptosafe
         && op == IR[#call]
         && gi(fn.a2, i, 0) == 1
@@ -360,6 +356,7 @@ local step_inst_eq(
     vblk: [int],
     live: LiveInfo,
     uses: [int],
+    elide_v: [int],
     cold_fits: bool,
     ra: RegAllocPlan,
     i: int,
@@ -369,22 +366,24 @@ local step_inst_eq(
     u1 = gi(fn.a1, i, CHK_K[#none]);
     u2 = gi(fn.a2, i, CHK_K[#none]);
     s0 = expire_equations(st, i);
-    s1 = if ir_uses_a0(op) then check_use_eq(s0, fn, ra, u0) else s0;
-    s2 = if ir_uses_a1(op) then check_use_eq(s1, fn, ra, u1) else s1;
-    s3 = if ir_uses_a2(op) then check_use_eq(s2, fn, ra, u2) else s2;
-    s4 = if ir_uses_call_args(op) then check_call_arg_eqs(s3, fn, ra, u1, u2) else s3;
-    s5 = if op == IR[#jmp] then check_phi_edge(s4, fn, vblk, ra, u0, u1, u2) else s4;
+    s1 = if ir_uses_a0(op) then check_use_eq(s0, fn, ra, elide_v, u0) else s0;
+    s2 = if ir_uses_a1(op) then check_use_eq(s1, fn, ra, elide_v, u1) else s1;
+    s3 = if ir_uses_a2(op) then check_use_eq(s2, fn, ra, elide_v, u2) else s2;
+    s4 = if ir_uses_call_args(op) then check_call_arg_eqs(s3, fn, ra, elide_v, u1, u2) else s3;
+    s5 = if op == IR[#jmp] then check_phi_edge(s4, fn, vblk, ra, elide_v, u0, u1, u2) else s4;
     s6 = if s5.err == #ok && inst_clobbers_call(fn, uses, cold_fits, i, op) {
         clobber_caller_saved(s5, live, i)
     } else { s5 };
     if s6.err != #ok || !ir_produces_val(op) { s6 } else {
         loc = vreg_eq_loc(fn, ra, i);
-        held = gi(s6.loc_val, loc, CHK_K[#none]);
-        if loc < 0 { s6 with { err = #allocMismatch } } else if held >= 0
-            && held != i
-            && gi(live.end_pos, held, CHK_K[#none]) > i { s6 with { err = #clobberViolation } } else {
-            end_i = gi(live.end_pos, i, i);
-            s6 with { loc_val = si(s6.loc_val, loc, i), heap = lheap_push(s6.heap, end_i, loc, i) }
+        if loc < 0 { if gi(elide_v, i, 0) != 0 { s6 } else { s6 with { err = #allocMismatch } } } else {
+            held = gi(s6.loc_val, loc, CHK_K[#none]);
+            if held >= 0 && held != i && gi(live.end_pos, held, CHK_K[#none]) > i {
+                s6 with { err = #clobberViolation }
+            } else {
+                end_i = gi(live.end_pos, i, i);
+                s6 with { loc_val = si(s6.loc_val, loc, i), heap = lheap_push(s6.heap, end_i, loc, i) }
+            }
         }
     }
 }
@@ -395,9 +394,26 @@ check_alloc(fn: IrFunc, vblk: [int], ra: RegAllocPlan) -> AllocCheckReport
     | #clobberViolation
     | #allocMismatch {
     cal_mask = build_callee_mask(ra);
-    if vblk.len != fn.ops.len || !verify_plan_structure(fn, ra, cal_mask) { #invalidPlan } else {
-        live = compute_liveness(fn, vblk);
-        if ra.max_out_stack < live.max_out_stack { #invalidPlan } else {
+    if vblk.len != fn.ops.len || cal_mask < 0 { #invalidPlan } else {
+        imm_only = ra_compute_imm_only(fn);
+        (uses_w, depths, is_cold, pure) = ra_compute_loop_use_weights(fn, vblk);
+        (live, fused_cmp) = ra_analyze_fused_cmps(
+            fn,
+            compute_liveness(fn, vblk),
+            uses_w,
+            depths,
+            is_cold,
+            pure,
+        );
+        ce = ra_analyze_call_edges(fn, vblk, live, imm_only);
+        elide_v = for i in 0..<fn.ops.len {
+            if gi(imm_only, i, 0) != 0
+                || gi(ce.single_imm, i, 0) != 0
+                || gi(fused_cmp, i, 0) == 2 then 1 else 0
+        };
+        if !verify_plan_structure(fn, ra, cal_mask, elide_v) || ra.max_out_stack < live.max_out_stack {
+            #invalidPlan
+        } else {
             (n, uses, cold_fits) = (fn.ops.len, x64_count_val_uses(fn), cold_save_fits(fn, ra));
             init_st = EqState(
                 loc_val: fill_ints(CHK_K[#spill_base] + ra.spill_slots, CHK_K[#none]),
@@ -409,7 +425,7 @@ check_alloc(fn: IrFunc, vblk: [int], ra: RegAllocPlan) -> AllocCheckReport
             fin = loop i {
                 initial .st = init_st;
                 while i < n && .st.err == #ok;
-                .st' = step_inst_eq(.st, fn, vblk, live, uses, cold_fits, ra, i);
+                .st' = step_inst_eq(.st, fn, vblk, live, uses, elide_v, cold_fits, ra, i);
             }.st;
             match fin.err {
                 #ok -> AllocCheckReport(
