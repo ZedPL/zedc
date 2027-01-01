@@ -790,6 +790,42 @@ RED with a compiler from before that fix: 40047 and 40045 page faults. GREEN aft
 - Limits: still more than proportional. The remaining cost is in other walkers that copy their work lists
   (audit item 78), so the test's limits are 20x, 20x and 45x, not the 9.5x target.
 
+### 76. Carry secret labels through every call of a generic function (P1) - `106fe52da`
+
+- Location: `check_fn_ret_facets` (`static_ext_calls.zed`), call results in `static_field_facets_types.zed`,
+  `static_taint_infer_engine_aux.zed`, `static_taint_d16_consts.zed` and `static_taint_s80_refine.zed`; new file
+  `static_taint_generic.zed`.
+- Cause: a parameter of type `T` carried a label meaning "accepts anything". Inside the function's own body the
+  same label was read as a secret, so `opt(x: T, k: bool) -> T | #none` was rejected although nothing was secret.
+  At calls, the label of the argument reached the result only when the function was called by name and returned
+  `T` itself. `s.id()`, `1 ~snd~ s`, `ap(s, f)` with `ap(x: T, g: T -> U) -> U`, and results such as `-> bool`
+  lost it, so a secret could reach a public result without an error.
+- Fix: the body check uses a separate marker for type parameters. At every form of call the result carries the
+  labels of the arguments bound to generic parameters, unless the return type already shows where they go.
+  Functions marked `@sanitizer` or `@declassify`, and those returning `#clean`, are exempt.
+- RED: 10 of 23 checks failed before (1 valid program rejected, 9 leaks accepted).
+- Test: `scripts/tests/test_claude_p76_generic_function_labels_rtg.sh`, 0 failures after.
+- Limits: the rule is cautious. The result of `cnt(xs: [T]) -> int` on a list of secrets is secret,
+  and so is that of `fst(3, s)` with `fst(a: A, b: B) -> A`, which was accepted before. A call that passes any
+  argument by name counts all arguments.
+  Programs that leaked this way, or that relied on such a result being public, are now rejected; `@declassify`
+  states the intent. Covers items 76, 85 and 86.
+
+### 73. Hand C a list pointer only when C can read the elements (P1) - `ff9340ea9`
+
+- Location: `s1_borrowed_elem_is_contiguous` in `zed/selfhost/stage1_driver/lower_borrowed_ffi.zed`.
+- Cause: every list element is stored as an 8-byte word, but `xs.asPtr()`, `xs.asMutPtr()` and
+  `BorrowedBuf(xs)` accepted `[bool]`, `[u8]`, `[i16]`, `[i32]`, `[i128]` and `[int]` too. The specification
+  (5.6, section 3.2) promises C elements of 1, 2, 4 or 16 bytes for these and says that `[int]` is rejected.
+  A C function declaring `const int32_t *` would have read wrong values.
+- Fix: only `i64`, `u64` and `f64` elements are accepted; the error names them.
+- RED: 18 of 26 checks failed before.
+- Test: `scripts/tests/test_claude_p73_borrowed_pointer_elements_rtg.sh`, 0 failures after;
+  `tests/w213_08_borrowed_ffi_rtg_tests.zed` now expects `[int]`, `[u8]`, `[i128]` and `[bool]` to be rejected.
+- Limits: the packed layouts that the specification describes are not implemented, so the narrow types stay
+  unsupported. Programs that passed `[int]` must use `[i64]`. The wrong reads were inferred from the layout; no C
+  function was run.
+
 ### 4, 18. Fixed on `main` in `44cfb81c6`
 
 - 4: `main` with a `Utf8String`, `bool`, `f64`, `u128`, list or tuple result was accepted and exited with an unrelated
@@ -878,12 +914,24 @@ They fail on v35 and on this branch. `variants/20-taint-error` is meant to fail 
 - Releases are built from `zed/selfhost/bins/zedc_cross/main.zed`, which builds.
 - Proposed fix: delete `cross_main.zed` if nothing uses it; otherwise handle the failure in `common.zed`.
 
-### 87. An unannotated generic function that compares its parameters is rejected (P2)
+### 87. `==` on two values of a type parameter is rejected (P2)
 
-`same(x: T, y: T) = x == y;` fails with "expected `int` in comparison lhs, got `T`"; with `-> bool` it builds.
-v35 does the same. Proposed fix: let the result inference treat a comparison as `bool` for type variables too.
+`same(x: T, y: T) -> bool = x == y;` fails with "expected `int` in comparison lhs, got `T`". The native compiler
+compiles one copy of a generic function for all types and cannot tell from a machine word whether to compare
+numbers, text or records, so rejecting it is safe, but the message blames the caller's types. v35 does the same,
+or reports the false label error of item 76 first. Proposed fix: say that `==` is not supported on a type
+parameter and suggest passing a comparison function; supporting it needs one copy per type.
 
 ### 88. Calls of functions that take a generic struct and return its field type are rejected (P1)
 
 `get(b: Box(T)) -> T = b.v;` and `Box.get() -> T = this.v;` fail at the call with "expected `int`, got `T`".
-v35 does the same. Proposed fix: bind `T` from the type arguments of the struct when the call is typed.
+v35 does the same. Cause: the compiler's type for a struct (`S1Type.#struct(name)`) has no type arguments, so
+`Box(int)` and `Box(T)` are the same type and `s1_unify_call_tvars` in `s1_tvar.zed` has nothing to bind `T` to.
+Proposed fix: add the type arguments to `#struct` and bind them in `s1_unify_call_tvars`. This changes a type
+used throughout the lowering, so it needs a decision first.
+
+### 89. A union result with a label on one member is rejected (P2)
+
+`f(s: int with taint(#secret), k: bool) -> (int with taint(#secret)) | #none = if k then s else #none;` fails
+with E_TAINT_RETURN_VIOLATION although the declared result permits the label. v35 does the same. Proposed fix: in
+`check_fn_ret_facets` (`static_ext_calls.zed`) compare the labels member by member.
