@@ -126,6 +126,12 @@ resolve_source_tag() {
   fi
 }
 
+replace_stamped_source() {
+  local tmp_file="$1" target_file="$2" mode
+  mode="$(stat -c '%a' "$target_file" 2>/dev/null || stat -f '%Lp' "$target_file")" || return 1
+  chmod "$mode" "$tmp_file" && mv -f "$tmp_file" "$target_file"
+}
+
 sync_tool_version() {
   local tag_name="$1"
   local target_file="${2:-$VERSION_INFO_ZED}"
@@ -153,7 +159,7 @@ sync_tool_version() {
     rm -f "$tmp_file"
     die "ZED_RELEASE_VERSION in ${target_file} must alias ZED_TOOL_VERSION (single-source R5 invariant)"
   fi
-  mv -f "$tmp_file" "$target_file"
+  replace_stamped_source "$tmp_file" "$target_file"
   echo "==> Synced R5 ZED_TOOL_VERSION/ZED_RELEASE_VERSION=\"${ver}\" in ${target_file}" >&2
 }
 
@@ -205,7 +211,7 @@ sync_build_commit() {
     rm -f "$tmp_file"
     die "failed to verify injected ZED_BUILD_COMMIT=\"${commit}\" in ${target_file}"
   fi
-  mv -f "$tmp_file" "$target_file"
+  replace_stamped_source "$tmp_file" "$target_file"
   echo "==> Stamped B16 ZED_BUILD_COMMIT=\"${commit}\" in ${target_file}" >&2
 }
 
@@ -231,7 +237,7 @@ sync_zedc_full_build_commit() {
     rm -f "$tmp_file"
     die "failed to verify injected ZEDC_FULL_BUILD_COMMIT=\"${commit}\" in ${target_file}"
   fi
-  mv -f "$tmp_file" "$target_file"
+  replace_stamped_source "$tmp_file" "$target_file"
   echo "==> Stamped ZED-004 ZEDC_FULL_BUILD_COMMIT=\"${commit}\" in ${target_file}" >&2
 }
 
