@@ -5616,7 +5616,7 @@ emit_boot_obj() {
 
   local boot_jobs="${ZED_JOBS:-${jobs:-8}}"
   if [ "$hermetic" = "1" ]; then
-    env -i PATH=/nonexistent ZED_JOBS="$boot_jobs" ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$compiler_bin" "${emit_args[@]}"
+    env -i PATH=/nonexistent ${ZED_LIBZED_DIR:+ZED_LIBZED_DIR="$ZED_LIBZED_DIR"} ZED_JOBS="$boot_jobs" ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$compiler_bin" "${emit_args[@]}"
   else
     ZED_JOBS="$boot_jobs" ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$compiler_bin" "${emit_args[@]}"
   fi
@@ -7073,6 +7073,7 @@ cmd_bootstrap() {
 cmd_build_native() {
   local target_id="" tag_name="" bootstrap_bin="" bootstrap_tag="" bootstrap_sha256="" cc_override=""
   local out_dir="$REPO_ROOT/dist/out" stage_dir="" run_fixpoint=0 allow_latest=0 package_archive=0
+  local verify_stage1_commit=0
   local zero_c_shim=1 ld_override="" pure_rt_archive="${ZED_RT_PURE_ARCHIVE:-}" pure_start_obj="${ZED_START_OBJ:-}"
   local skip_plugins=0 allow_c_plugins=0 pure_zed_plugins=0
   local libzed_dir="" libzed_src_dir="" libzed_zir_dir="" libzed_lib_file="" require_libzed=0 skip_libzed=0
@@ -7104,6 +7105,7 @@ cmd_build_native() {
       --out-dir) out_dir="$2"; shift 2 ;;
       --stage-dir) stage_dir="$2"; shift 2 ;;
       --fixpoint) run_fixpoint=1; shift 1 ;;
+      --verify-stage1-commit) verify_stage1_commit=1; shift 1 ;;
       --package-archive) package_archive=1; shift 1 ;;
       *) die "unknown build-native argument: $1" ;;
     esac
@@ -7288,38 +7290,57 @@ cmd_build_native() {
     die "missing ${cross_entry_label} entry file (${staged_cross_main}); refusing to alias zedc${ext} as zedc-cross${ext}"
   fi
 
-  local final_zedi_bin=""
-  if [ -f "$staged_zedi_main" ]; then
+  local final_zedi_bin="" final_zedsh_bin=""
+  [ -f "$staged_zedi_main" ] \
+    || die "missing ${zedi_entry_label} entry file (${staged_zedi_main}); refusing to alias zedc${ext} as zedi${ext}"
+  [ -f "$staged_zedsh_main" ] \
+    || die "missing ${zedsh_entry_label} entry file (${staged_zedsh_main}); refusing to alias zedc${ext} as zedsh${ext}"
+  if [ "${ZED_PARALLEL_AUX:-1}" != "0" ]; then
+    echo "==> Compiling ${zedi_entry_label} -> zedi${ext} and ${zedsh_entry_label} -> zedsh${ext} in parallel for ${target_id}..."
+    local _aux_rc_zedi=0 _aux_rc_zedsh=0 _pid_zedi _pid_zedsh
+    (
+      emit_boot_obj "$aux_compiler" "$target_id" "$build_dir/zedi.o" "$aux_hermetic" "$aux_emit_mode" "$staged_zedi_main"
+      link_stage_binary_zero_c_shim "$ld_bin" "$target_id" "$staged_pure_start" "$staged_pure_ar" "$build_dir/zedi.o" "$build_dir/s2_zedi${ext}"
+    ) &
+    _pid_zedi=$!
+    (
+      emit_boot_obj "$aux_compiler" "$target_id" "$build_dir/zedsh.o" "$aux_hermetic" "$aux_emit_mode" "$staged_zedsh_main"
+      link_stage_binary_zero_c_shim "$ld_bin" "$target_id" "$staged_pure_start" "$staged_pure_ar" "$build_dir/zedsh.o" "$build_dir/s2_zedsh${ext}"
+    ) &
+    _pid_zedsh=$!
+    wait "$_pid_zedi" || _aux_rc_zedi=$?
+    wait "$_pid_zedsh" || _aux_rc_zedsh=$?
+    [ "$_aux_rc_zedi" -eq 0 ] || die "failed to compile/link zedi${ext} (rc=${_aux_rc_zedi})"
+    [ "$_aux_rc_zedsh" -eq 0 ] || die "failed to compile/link zedsh${ext} (rc=${_aux_rc_zedsh})"
+    final_zedi_bin="$build_dir/s2_zedi${ext}"
+    final_zedsh_bin="$build_dir/s2_zedsh${ext}"
+  else
     echo "==> Compiling ${zedi_entry_label} -> zedi${ext} for ${target_id}..."
     emit_boot_obj "$aux_compiler" "$target_id" "$build_dir/zedi.o" "$aux_hermetic" "$aux_emit_mode" "$staged_zedi_main"
     link_stage_binary_zero_c_shim "$ld_bin" "$target_id" "$staged_pure_start" "$staged_pure_ar" "$build_dir/zedi.o" "$build_dir/s2_zedi${ext}"
     final_zedi_bin="$build_dir/s2_zedi${ext}"
-  else
-    die "missing ${zedi_entry_label} entry file (${staged_zedi_main}); refusing to alias zedc${ext} as zedi${ext}"
-  fi
 
-  local final_zedsh_bin=""
-  if [ -f "$staged_zedsh_main" ]; then
     echo "==> Compiling ${zedsh_entry_label} -> zedsh${ext} for ${target_id}..."
     emit_boot_obj "$aux_compiler" "$target_id" "$build_dir/zedsh.o" "$aux_hermetic" "$aux_emit_mode" "$staged_zedsh_main"
     link_stage_binary_zero_c_shim "$ld_bin" "$target_id" "$staged_pure_start" "$staged_pure_ar" "$build_dir/zedsh.o" "$build_dir/s2_zedsh${ext}"
     final_zedsh_bin="$build_dir/s2_zedsh${ext}"
-  else
-    die "missing ${zedsh_entry_label} entry file (${staged_zedsh_main}); refusing to alias zedc${ext} as zedsh${ext}"
   fi
 
-  if [ "$target_id" = "$(detect_host_target_id)" ] \
-    && [ -f "$staged_src/zed/selfhost/stage1_driver/main.zed" ] \
-    && [ -f "$staged_src/zed/selfhost/stage1_driver/cli_targets.zed" ]; then
-    if [ "$run_fixpoint" -eq 1 ] \
-      || { [ -f "$BOOT_MAIN" ] && grep -q 'zedc_full\.main' "$BOOT_MAIN"; } \
-      || { [ -f "$check_host_main" ] && grep -q 'zedc_full\.' "$check_host_main"; }; then
-      echo "==> Verifying B16 stage1 build commit (${expected_commit}) in version output..."
-      emit_boot_obj "$bootstrap_bin" "$target_id" "$build_dir/s1_commit_verify.o" 0 "$boot_emit_mode" \
-        "$staged_src/zed/selfhost/stage1_driver/main.zed"
-      link_stage_binary_zero_c_shim "$ld_bin" "$target_id" "$staged_pure_start" "$staged_pure_ar" \
-        "$build_dir/s1_commit_verify.o" "$build_dir/s1_commit_verify${ext}"
-      verify_stage1_commit_output "$build_dir/s1_commit_verify${ext}" "$expected_commit"
+  if [ "$verify_stage1_commit" -eq 1 ] || [ "$build_mode" != "bins" ]; then
+    if [ "$target_id" = "$(detect_host_target_id)" ] \
+      && [ -f "$staged_src/zed/selfhost/stage1_driver/main.zed" ] \
+      && [ -f "$staged_src/zed/selfhost/stage1_driver/cli_targets.zed" ]; then
+      if [ "$verify_stage1_commit" -eq 1 ] \
+        || [ "$run_fixpoint" -eq 1 ] \
+        || { [ -f "$BOOT_MAIN" ] && grep -q 'zedc_full\.main' "$BOOT_MAIN"; } \
+        || { [ -f "$check_host_main" ] && grep -q 'zedc_full\.' "$check_host_main"; }; then
+        echo "==> Verifying B16 stage1 build commit (${expected_commit}) in version output..."
+        emit_boot_obj "$bootstrap_bin" "$target_id" "$build_dir/s1_commit_verify.o" 0 "$boot_emit_mode" \
+          "$staged_src/zed/selfhost/stage1_driver/main.zed"
+        link_stage_binary_zero_c_shim "$ld_bin" "$target_id" "$staged_pure_start" "$staged_pure_ar" \
+          "$build_dir/s1_commit_verify.o" "$build_dir/s1_commit_verify${ext}"
+        verify_stage1_commit_output "$build_dir/s1_commit_verify${ext}" "$expected_commit"
+      fi
     fi
   fi
 
@@ -8179,7 +8200,7 @@ cmd_test_suite() {
 cmd_build_wasi() {
   local tag_name="" bootstrap_bin="" bootstrap_tag="" bootstrap_sha256="" allow_latest=0
   local out_dir="$REPO_ROOT/dist/out" wasi_bundle_stage="" no_archive=0
-  local libzed_dir="" require_libzed=0 skip_libzed=0
+  local libzed_dir="" require_libzed=0 skip_libzed=0 use_bootstrap_host=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --tag) tag_name="$2"; shift 2 ;;
@@ -8192,6 +8213,7 @@ cmd_build_wasi() {
       --libzed-dir) libzed_dir="$2"; shift 2 ;;
       --require-libzed) require_libzed=1; shift 1 ;;
       --skip-libzed) skip_libzed=1; shift 1 ;;
+      --use-bootstrap-host) use_bootstrap_host=1; shift 1 ;;
       --no-archive) no_archive=1; shift 1 ;;
       *) die "unknown build-wasi argument: $1" ;;
     esac
@@ -8206,28 +8228,39 @@ cmd_build_wasi() {
   stage_dir="$(mktemp -d "$REPO_ROOT/dist/wasi_stage.XXXXXX")"
   _CLEANUP_WASI_STAGE="$stage_dir"
 
-  local host_tgt host_stage host_out host_zedc
+  local host_tgt host_stage host_out host_zedc host_zedc_cross
   host_tgt="$(detect_host_target_id)"
   host_stage="$stage_dir/host_stage"
   host_out="$stage_dir/host_out"
 
-  local -a native_args=(
-    --target "$host_tgt"
-    --tag "$tag_name"
-    --zero-c-shim
-    --skip-plugins
-    --stage-dir "$host_stage"
-    --out-dir "$host_out"
-  )
-  [ -n "$bootstrap_bin" ] && native_args+=(--bootstrap-bin "$bootstrap_bin")
-  [ -n "$bootstrap_tag" ] && native_args+=(--bootstrap-tag "$bootstrap_tag")
-  [ -n "$bootstrap_sha256" ] && native_args+=(--bootstrap-sha256 "$bootstrap_sha256")
-  [ "$allow_latest" -eq 1 ] && native_args+=(--allow-latest)
+  if [ "$use_bootstrap_host" -eq 1 ]; then
+    if [ -z "$bootstrap_bin" ]; then
+      bootstrap_bin="$(download_bootstrap_binary "$bootstrap_tag" "" "$allow_latest" "$bootstrap_sha256")"
+    else
+      verify_local_bootstrap_binary "$bootstrap_bin" "$bootstrap_tag" "$bootstrap_sha256" "$host_tgt" >/dev/null
+    fi
+    host_zedc="$bootstrap_bin"
+    host_zedc_cross="$bootstrap_bin"
+    echo "==> Using fully bootstrapped host compiler directly for WASI build (--use-bootstrap-host): ${host_zedc_cross}" >&2
+  else
+    local -a native_args=(
+      --target "$host_tgt"
+      --tag "$tag_name"
+      --zero-c-shim
+      --skip-plugins
+      --stage-dir "$host_stage"
+      --out-dir "$host_out"
+    )
+    [ -n "$bootstrap_bin" ] && native_args+=(--bootstrap-bin "$bootstrap_bin")
+    [ -n "$bootstrap_tag" ] && native_args+=(--bootstrap-tag "$bootstrap_tag")
+    [ -n "$bootstrap_sha256" ] && native_args+=(--bootstrap-sha256 "$bootstrap_sha256")
+    [ "$allow_latest" -eq 1 ] && native_args+=(--allow-latest)
 
-  cmd_build_native "${native_args[@]}"
-  host_zedc="$host_stage/bin/zedc"
-  local host_zedc_cross="$host_stage/bin/zedc-cross"
-  [ -x "$host_zedc_cross" ] || host_zedc_cross="$host_zedc"
+    cmd_build_native "${native_args[@]}"
+    host_zedc="$host_stage/bin/zedc"
+    host_zedc_cross="$host_stage/bin/zedc-cross"
+    [ -x "$host_zedc_cross" ] || host_zedc_cross="$host_zedc"
+  fi
 
   cd "$REPO_ROOT"
   local wasi_src
@@ -8295,17 +8328,22 @@ cmd_build_wasi() {
     die "WASI smoke check failed: expected exit code 42 with empty stdout (got stdout='${wasi_smoke}', rc=${wasi_smoke_rc})"
   fi
 
-  # Run pure-Zed WASI test suite via freshly built host zedc + wasmtime validation.
-  cmd_test_suite --bin-dir "$host_stage/bin" --tag "$tag_name"
-  if [ -f "$host_stage/share/zed/bootstrap_seed.json" ]; then
-    local wasi_sha256 host_seed_sha256 host_seed_ver
+  # Run pure-Zed WASI test suite via freshly built host zedc + wasmtime validation
+  # (skip redundant native 4-bin test-suite when --use-bootstrap-host is set; native-os-isa covers it).
+  if [ "$use_bootstrap_host" -eq 0 ]; then
+    cmd_test_suite --bin-dir "$host_stage/bin" --tag "$tag_name"
+  fi
+  if [ -f "$host_stage/share/zed/bootstrap_seed.json" ] || [ "$use_bootstrap_host" -eq 1 ]; then
+    local wasi_sha256 host_seed_sha256 host_seed_ver host_seed_src
     wasi_sha256="$(sha256_file "$out_wasm" | tr '[:upper:]' '[:lower:]')"
     host_seed_sha256="$(sha256_file "$host_zedc" | tr '[:upper:]' '[:lower:]')"
     host_seed_ver="$("$host_zedc" --version 2>/dev/null | awk 'NR==1{gsub(/\r/,""); p=$0} END{if(p!="") print p}' || true)"
+    host_seed_src="staged-host-zedc"
+    [ "$use_bootstrap_host" -eq 1 ] && host_seed_src="bootstrap-host-zedc"
     record_bootstrap_seed_provenance \
       "${out_wasm}.seed.json" \
       "$host_tgt" "wasm32-wasip1" "$tag_name" \
-      "staged-host-zedc" "$tag_name" "$host_zedc" "$host_seed_sha256" 1 \
+      "$host_seed_src" "$tag_name" "$host_zedc" "$host_seed_sha256" 1 \
       "build-wasi" "$host_seed_ver" 0 "" \
       "$(basename "$out_wasm")" "$wasi_sha256"
   fi

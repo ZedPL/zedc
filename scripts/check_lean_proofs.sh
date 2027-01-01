@@ -26,6 +26,7 @@ STRICT_AXIOMS=1
 CHECK_BASELINE_LOCK=0
 CHECK_CITATIONS=0
 SELF_TEST=0
+SHARD_SPEC=""
 BASELINE_LOCK_PATH="${REPO_ROOT}/verify/lean/baseline.lock"
 BASELINE_FILE_OVERRIDE=""
 EXPLICIT_FILES=()
@@ -43,6 +44,7 @@ Options:
                              (if no FILE.lean arguments are given, runs citation check only)
   --baseline-lock <PATH>     Override baseline lockfile path (default: verify/lean/baseline.lock)
   --baseline-file <PATH>     Override target Lean file for baseline lock check
+  --shard <K/N>              Verify deterministic shard K of N (1-indexed) of discovered proof files
   --self-test                Run built-in negative & positive zero-trust verification self-tests
   -h, --help                 Show this help message
 USAGE
@@ -80,6 +82,14 @@ while [ "$#" -gt 0 ]; do
         exit 2
       fi
       BASELINE_FILE_OVERRIDE="$2"
+      shift 2
+      ;;
+    --shard)
+      if [ "$#" -lt 2 ]; then
+        echo "ERROR: --shard requires a K/N argument (e.g. 1/6)" >&2
+        exit 2
+      fi
+      SHARD_SPEC="$2"
       shift 2
       ;;
     --self-test)
@@ -725,12 +735,43 @@ if [ "${#EXPLICIT_FILES[@]}" -gt 0 ]; then
   PROOF_FILES=("${EXPLICIT_FILES[@]}")
 else
   cd "${REPO_ROOT}"
-  run_baseline_lock_check "${BASELINE_LOCK_PATH}" "${BASELINE_FILE_OVERRIDE}"
-  run_citation_check
-  mapfile -d '' -t PROOF_FILES < <(find verify/lean -not -path '*/.lake/*' -type f -name '*.lean' -print0 | LC_ALL=C sort -z)
-  if [ "${#PROOF_FILES[@]}" -eq 0 ]; then
+  SHARD_IDX=0
+  SHARD_TOTAL=0
+  if [ -n "${SHARD_SPEC}" ]; then
+    if ! printf '%s' "${SHARD_SPEC}" | grep -Eq '^[1-9][0-9]*/[1-9][0-9]*$'; then
+      echo "ERROR: invalid --shard '${SHARD_SPEC}' (expected K/N with 1 <= K <= N)" >&2
+      exit 2
+    fi
+    SHARD_IDX="${SHARD_SPEC%%/*}"
+    SHARD_TOTAL="${SHARD_SPEC#*/}"
+    if [ "${SHARD_IDX}" -lt 1 ] || [ "${SHARD_IDX}" -gt "${SHARD_TOTAL}" ]; then
+      echo "ERROR: --shard out of range '${SHARD_SPEC}' (require 1 <= K <= N)" >&2
+      exit 2
+    fi
+  fi
+  if [ "${SHARD_IDX}" -eq 0 ] || [ "${SHARD_IDX}" -eq 1 ]; then
+    run_baseline_lock_check "${BASELINE_LOCK_PATH}" "${BASELINE_FILE_OVERRIDE}"
+    run_citation_check
+  fi
+  mapfile -d '' -t ALL_PROOF_FILES < <(find verify/lean -not -path '*/.lake/*' -type f -name '*.lean' -print0 | LC_ALL=C sort -z)
+  if [ "${#ALL_PROOF_FILES[@]}" -eq 0 ]; then
     echo "ERROR: no Lean proof files found under verify/lean/" >&2
     exit 1
+  fi
+  if [ "${SHARD_TOTAL}" -gt 0 ]; then
+    PROOF_FILES=()
+    for ((i = 0; i < ${#ALL_PROOF_FILES[@]}; i++)); do
+      if [ $(( (i % SHARD_TOTAL) + 1 )) -eq "${SHARD_IDX}" ]; then
+        PROOF_FILES+=("${ALL_PROOF_FILES[$i]}")
+      fi
+    done
+    if [ "${#PROOF_FILES[@]}" -eq 0 ]; then
+      echo "ERROR: shard ${SHARD_IDX}/${SHARD_TOTAL} matched 0 Lean proof files out of ${#ALL_PROOF_FILES[@]}" >&2
+      exit 1
+    fi
+    echo "==> Selected Lean shard ${SHARD_IDX}/${SHARD_TOTAL}: ${#PROOF_FILES[@]} of ${#ALL_PROOF_FILES[@]} proof file(s)."
+  else
+    PROOF_FILES=("${ALL_PROOF_FILES[@]}")
   fi
 fi
 

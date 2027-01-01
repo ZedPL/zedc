@@ -326,7 +326,12 @@ ensure_x64_pure_rt() {
 link_x64_bin() {
   local obj_in="$1" bin_out="$2"
   if [ "$USE_PURE_X64_RT" -eq 1 ]; then
-    "$LD_BIN" -static -nostdlib --build-id=none -e _start \
+    local -a wrap_flags=()
+    if command -v nm >/dev/null 2>&1 && nm -g --defined-only "$PURE_RT_ARCHIVE" 2>/dev/null \
+      | awk '$3 == "__wrap___rt_sys_mmap" { found = 1 } END { exit !found }'; then
+      wrap_flags=(--wrap=__rt_sys_mmap --wrap=__rt_sys_munmap)
+    fi
+    "$LD_BIN" -static -nostdlib --build-id=none -e _start ${wrap_flags[@]+"${wrap_flags[@]}"} \
       "$PURE_START_OBJ" "$obj_in" \
       --start-group "$PURE_RT_ARCHIVE" --end-group \
       -o "$bin_out"
@@ -377,16 +382,28 @@ EOF
   fi
 fi
 
+RV64_EMIT_MODE="emit-riscv64"
 if [ -n "$STAGE1_BIN" ]; then
   [ -x "$STAGE1_BIN" ] || { echo "ERROR: --stage1 binary not executable: $STAGE1_BIN" >&2; exit 1; }
   STAGE1_EXE="$STAGE1_BIN"
+  printf 'main() -> int = 0;\n' > dist/r3_emit_riscv64_parity/probe.zed
+  if "$STAGE1_EXE" emit-obj --target riscv64-linux dist/r3_emit_riscv64_parity/probe.zed dist/r3_emit_riscv64_parity/probe_rv64.o >/dev/null 2>&1 \
+    && verify_rv64_elf_obj dist/r3_emit_riscv64_parity/probe_rv64.o >/dev/null 2>&1; then
+    RV64_EMIT_MODE="emit-obj-target"
+  fi
 else
   resolve_compiler
   printf 'main() -> int = 0;\n' > dist/r3_emit_riscv64_parity/probe.zed
   if [ "$BUILD_STAGE1" -eq 0 ] \
+    && "$COMPILER" emit-obj --target riscv64-linux dist/r3_emit_riscv64_parity/probe.zed dist/r3_emit_riscv64_parity/probe_rv64.o >/dev/null 2>&1 \
+    && verify_rv64_elf_obj dist/r3_emit_riscv64_parity/probe_rv64.o >/dev/null 2>&1; then
+    STAGE1_EXE="$COMPILER"
+    RV64_EMIT_MODE="emit-obj-target"
+  elif [ "$BUILD_STAGE1" -eq 0 ] \
     && "$COMPILER" emit-riscv64 dist/r3_emit_riscv64_parity/probe.zed dist/r3_emit_riscv64_parity/probe_rv64.o >/dev/null 2>&1 \
     && verify_rv64_elf_obj dist/r3_emit_riscv64_parity/probe_rv64.o >/dev/null 2>&1; then
     STAGE1_EXE="$COMPILER"
+    RV64_EMIT_MODE="emit-riscv64"
   else
     echo "==> Building stage1 from zed/selfhost/stage1_driver/main.zed using ${COMPILER}..."
     if "$COMPILER" emit-obj dist/r3_emit_riscv64_parity/probe.zed dist/r3_emit_riscv64_parity/probe.o >/dev/null 2>&1 \
@@ -397,6 +414,7 @@ else
     fi
     link_x64_bin dist/r3_emit_riscv64_parity/stage1.o dist/r3_emit_riscv64_parity/stage1
     STAGE1_EXE="dist/r3_emit_riscv64_parity/stage1"
+    RV64_EMIT_MODE="emit-riscv64"
   fi
 fi
 
@@ -423,7 +441,11 @@ for src in "${FIXTURES[@]}"; do
   rv64_err="dist/r3_emit_riscv64_parity/${name}_rv64.err"
 
   ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$STAGE1_EXE" emit-obj "$src" "$x64_obj" >/dev/null
-  ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$STAGE1_EXE" emit-riscv64 "$src" "$rv64_obj" >/dev/null
+  if [ "$RV64_EMIT_MODE" = "emit-obj-target" ]; then
+    ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$STAGE1_EXE" emit-obj --target riscv64-linux "$src" "$rv64_obj" >/dev/null
+  else
+    ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$STAGE1_EXE" emit-riscv64 "$src" "$rv64_obj" >/dev/null
+  fi
   verify_rv64_elf_obj "$rv64_obj"
 
   link_x64_bin "$x64_obj" "$x64_bin"
@@ -448,7 +470,12 @@ for src in "${FIXTURES[@]}"; do
   fi
 
   if [ "$RV64_RT_MODE" = "pure" ]; then
-    "$LD_BIN" -static -nostdlib --build-id=none -e _start \
+    rv64_wrap_flags=()
+    if command -v nm >/dev/null 2>&1 && nm -g --defined-only "$RV64_RT_ARCHIVE" 2>/dev/null \
+      | awk '$3 == "__wrap___rt_sys_mmap" { found = 1 } END { exit !found }'; then
+      rv64_wrap_flags=(--wrap=__rt_sys_mmap --wrap=__rt_sys_munmap)
+    fi
+    "$LD_BIN" -static -nostdlib --build-id=none -e _start ${rv64_wrap_flags[@]+"${rv64_wrap_flags[@]}"} \
       "$RV64_START_OBJ" "$rv64_obj" \
       --start-group "$RV64_RT_ARCHIVE" --end-group \
       -o "$rv64_bin"
