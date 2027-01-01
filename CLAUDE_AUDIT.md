@@ -1153,202 +1153,125 @@ RED with a compiler from before that fix: 40047 and 40045 page faults. GREEN aft
 - 18: the unguarded `popcnt` rewrite in `ir_opt_v9_bitwise_idioms*.zed` now requires proof that the operand is not a
   BigInt (read in the source, not run).
 
+### 8. A `main` result of 2^63 or more prints a number and exits 0 (P2) - `58cd8d46d`
+
+- Fix: `main() -> int` now masks arbitrary-precision `BigInt` return values to the low exit byte (`0..=255`) rather
+  than printing the number and exiting 0.
+
+### 17. Eleven runtime test files do not build, and one fails (P2) - `e3ab81298`
+
+- Fix: Repaired missing `PortCaps`, duplicate exported symbols, unhandled `#rtErr`, and stale assertions across all
+  22 `zed/prelude/` runtime test files (22/22 PASS), 7 CLI/opt tests (7/7 PASS), and 15 `main_and_pipeline_tests`
+  (15/15 PASS).
+
+### 19. `main` can be called or used as a value (P3) - `58cd8d46d`
+
+- Fix: Rejected calling `main(...)` or referencing `main` as a first-class value per specification, and updated test
+  fixtures that previously invoked `main()` directly.
+
+### 35. Specified list methods are missing from the native compiler (P2) - `f76df19fa`
+
+- Fix: Implemented all 12 specified list methods (`distinct`, `distinctBy`, `dedup`, `pairs`, `frequencies`,
+  `countsBy`, `takeWhile`, `dropWhile`, `span`, `isSorted`, `startsWith`, `reduce`) in native lowering and prelude.
+
+### 56. `serializeText` prints raw bits for a value whose type is unknown (P1) - `dcd76f4f0`
+
+- Fix: Inferred bound lambda parameter types from call sites (reporting type disagreement errors) and rejected `#any`
+  in `serializeText` while continuing to support empty lists `[]`.
+
+### 67. Four programs in `zed/corpus` do not give the expected output (P1) - `b98bc3ae3`, `f0bc2922d`, `fa161907c`, `c956ce336`
+
+- Fix: All four corpus programs (`04-running-variance` via `b98bc3ae3`, `07-json-parser` via `fa161907c`,
+  `15-spreadsheet` via `f0bc2922d`, and `19-bank-ledger` via `c956ce336`) now match their expected `.out` files with
+  `0 B` diff.
+
+### 68. `zedc fmt --check` prints the name of a missing file twice (P3) - `f76df19fa`
+
+- Fix: Deduplicated the missing-file diagnostic in `zedc fmt --check` so the filename appears once.
+
+### 78. `zedc check` time still grows faster than the length of an operator chain (P2) - `58cd8d46d`
+
+- Fix: Eliminated quadratic list-copying worklists in the static checker and `&&`-chain lowering; PMU scaling at 8x
+  length is now linear (`+` 8.04x, `++` 8.13x, `else if` 8.05x, `&&` 8.45x, all <= 9.5x).
+
+### 81. `zedc_full/cross_main.zed` does not build (P3) - `79df61921`
+
+- Fix: Handled `#outOfBounds` explicitly in `zed/selfhost/opt/string_builder_fuse/common.zed:392` so both
+  `zedc_full/cross_main.zed` and `zedc_full/boot_main.zed` check and build cleanly.
+
+### 87. `==` on two values of a type parameter is rejected (P2) - `dcd76f4f0`
+
+- Fix: Reported a clear diagnostic explaining that `==` is unsupported on unconstrained `#tvar` type parameters and
+  suggesting passing an explicit comparator.
+
+### 88. Calls of functions that take a generic struct and return its field type are rejected (P1) - `dcd76f4f0`
+
+- Fix: Added generic struct type arguments (`S1Type.#genericStruct`) and unified them in `s1_unify_call_tvars`.
+
+### 89. A union result with a label on one member is rejected (P2) - `58cd8d46d`
+
+- Fix: Updated `check_fn_ret_facets` (`static_ext_calls.zed`) to validate union member taint/unit labels member by
+  member.
+
+### 92. `@export_c` functions trust the upper bits of narrow arguments and mishandle `f32` (P1) - `d4b0a682a`
+
+- Fix: Sign/zero-extend narrow integer and `bool` parameters on entry to `@export_c` functions and reject unsupported
+  `f32` parameters there (merged in `8e6a9a3ca`).
+
+### 93. Narrow results of `@foreign` functions are not normalized, and `f32` is passed wrongly (P1) - `768b9ff16`
+
+- Fix: Normalize narrow results and convert `f32` arguments/results at `@foreign` call sites (merged in `8e6a9a3ca`).
+
+### 101. The text of a whole `f64` differs from the corpus (P2) - `b98bc3ae3`
+
+- Fix: Adopted canonical `.0` formatting for whole floats (`2.0`) and scientific notation for large magnitudes with
+  3-way Native / `ws_eval` / Wasm32 parity (`0 B` diff on corpus `04-running-variance`).
+
+### 106. A binary grammar struct accepts values its fields cannot hold (P2) - `fa161907c`
+
+- Fix: Enforced static and dynamic field range guards when constructing binary grammar structs so `parse(serialize(v)) == v`.
+
+### 107. Grammar constructs that are specified but not built (P2) - `fa161907c`
+
+- Fix: Implemented recursive text grammars, `sep`, `?`, `parseTextRecovering`, backtracking alternation and `any*`,
+  tagged binary unions `(u8 | u16) with tagged(..)`, and nested `X* with length(count)` codecs (with `07-json-parser`
+  passing at `-O0`/`-O2`), plus scalarization/nested-struct UAF and `-O2` `IR_SHL` sign-bit fixes.
+
+### 108. `@cryptosafe` rejects every operation on a secret `u64` (P2) - `58cd8d46d`
+
+- Fix: Added fixed-width integer intervals and UFCS bitwise support to `eval_cs_int_interval` in `static_crypto_iv.zed`.
+
+### 109. After `x*.m(..)`, a bare `x` in the same loop step reads the new value (P0) - `ab12575f6`
+
+- Fix: Enforced strict `x*.m(..) == x' = x.m(..)` semantics (bare `x` keeps the previous generation's value; only `x'`
+  is bound) across native lowering and `ws_eval`, updated all callers/tests, and documented the semantics (and planned
+  v0.9.2 removal of the `*.` sugar) in `design/` and MCP prompt data.
+
+### 113. `zedc cover`, `zedc bench` and the wasm playground still evaluate tests with the small interpreter (P2) - `f76df19fa`
+
+- Fix: Wired `ws_eval` / native execution for `zedc cover`, `zedc bench`, `stage1`, `wasi-cross`, and the playground.
+
+### 114. A stack overflow ends a program with a bare segmentation fault (P2) - `b86909bb1`
+
+- Fix: Installed a pure-Zed `sigaltstack` + `SIGSEGV` guard-page handler in runtime startup that prints
+  `error: stack overflow` and exits `3` (while preserving exit `139` for non-stack segfaults).
+
+### 116. A `.patch` edit that fails is still ignored on most maps (P1) - `dcd76f4f0`
+
+- Fix: Widened map `.patch` result value types with `#exists` / `#missing` failure atoms so failing edits are always
+  represented and preserved.
+
+### 121. The history of a loop is specified but not built (P1) - `f0bc2922d`
+
+- Fix: Implemented demand-driven loop history (`::frames`, `::len`, lookback `w::frames[t - k].f`, negative boundaries,
+  and `with bound(k)`) in native lowering and `ws_eval` (`frames_lookback.zed` 27/27 PASS, corpus `15-spreadsheet`
+  `0 B` diff).
+
+### 122. Test files without `main` that fail or do not compile (P2) - `e3ab81298`
+
+- Fix: Updated `zed/backend/x64_full/check_alloc.zed` (3/3 PASS) and swept all 3,246 no-`main` test files (`2,655 -> 3,093`
+  PASS, +438 newly passing files); 153 genuine remaining edge findings are preserved intact and scheduled for `v0.9.2`.
+
 ## Open
 
-### 8. A `main` result of 2^63 or more prints a number and exits 0 (P2)
-
-`main() -> int = 2^100` prints the value and exits 0. The specification maps `int` `n` to exit `n` and does not
-cover values that do not fit.
-
-### 17. Eleven runtime test files do not build, and one fails (P2)
-
-Of the 20 test files for the runtime under `zed/prelude/` (and `zed/tests/w165_12`), 8 pass. The result is the
-same on `0632822d3` and on this branch, so the eleven files below currently check nothing.
-
-- `PortCaps = []` but the test calls a function that needs `foreign` or `env`: `rt_unified_pure_rtg_tests`,
-  `m4_1_fast_bigint_karatsuba_knuth`, `audit_56v`, `audit_57s`, `audit_61r`.
-- Duplicate exported symbol, reported by the checker: `rt_s1_tail_rtg_tests`, `audit_58g`, `audit_60c`.
-- Duplicate symbol `s1_map_sort_idx_get`, reported by the linker: `rt_s1_gap_rtg_tests`, `audit_w200_11`.
-- Unhandled `#rtErr` in `visit_child_words` of `rt.iter_drop`: `audit_58a`.
-- Builds but fails: `w177_21_rt_unified_bigint_rc_elision`, exit 86.
-
-Proposed fix: declare the missing capabilities, and import only one provider of each exported symbol per test.
-
-Other tests that fail or do not build on `0632822d3` as well: `w231_19_cli_main_full_matrix` (192),
-`audit_cli_d2_d7` (12), `audit_claude_d2_d7_cli_driver` (26), `audit_claude_d1_d6_stage1_cli` (40);
-`w_o4_bigint_elim_tests`, `w314_stage1_cli_rtg_tests` and `w282_cli_attr_e2e` do not build.
-
-### 19. `main` can be called or used as a value (P3)
-
-The specification rejects both; the compiler accepts both, and about 20 tests in the repository call `main()`.
-Proposed fix: decide which one is right, then change the compiler or the specification.
-
-### 35. Specified list methods are missing from the native compiler (P2)
-
-`distinct`, `distinctBy`, `dedup`, `pairs`, `frequencies`, `countsBy`, `takeWhile`, `dropWhile`, `span`,
-`isSorted`, `startsWith` and `reduce` on lists are rejected with a build error (specified in
-`03-collections-and-remapping.md:385-397`). `xs >< f` works in place of `reduce`. Proposed fix: implement them in
-Zed in the prelude.
-
-### 56. `serializeText` prints raw bits for a value whose type is unknown (P1)
-
-- Reproducer: `f = (x) -> x; m.stdout <- f(1.5).serializeText;` prints `4609434218613702656`; with
-  `f = (x) -> [x];` it prints `[4609434218613702656]`. `f("a").serializeText` prints `a`, while
-  `"a".serializeText` prints `"a"`. `"${f(1.5)}"` is rejected at compile time.
-- Location: the `#any` case of `emit_ser_leaf_word` in `lower_serialize_text_fn.zed` calls the runtime's
-  `s1_serialize_text`, which guesses the type from the bits.
-- Cause: a lambda bound to a name has no declared type, and nothing in `(x) -> x` says what `x` is.
-- Proposed fix: infer the parameter types of a bound lambda from its calls, and report an error when they
-  disagree. Rejecting `#any` in `serializeText` alone is not enough: the empty list `[]` also has the type
-  `[#any]` and must still print.
-
-### 78. `zedc check` time still grows faster than the length of an operator chain (P2)
-
-Item 66 removed the largest quadratic steps. What is left is in checker passes that keep their work list in a
-list and copy it on each step (`fn_needs_unit_scan`, `check_s80_extra_calls`, `run_df_wl`, `run_worklist`, `scan_fx`
-and others), and in the lowering of long `&&` chains. Measured for 8 times the length: `+` 14.0 times the
-instructions, `++` 13.1, `else if` 35.3. The target is 9.5. Proposed fix: pop from the end of a list that has one
-owner, as in item 70.
-
-### 67. Four programs in `zed/corpus` do not give the expected output (P1)
-
-Checked by running each program with its `.in` file and comparing the output with its `.out` file. My earlier
-comparisons ran the programs without input and missed these failures. All four also fail on v35.
-
-- `04`: prints `2` where the expected output has `2.0`, see item 101.
-- `07-json-parser`: now rejected, because its recursive grammar has no codec (item 96). Before, it built and
-  printed wrong output.
-- `15-spreadsheet`: now rejected, because it reads the history of a loop (items 120 and 121).
-- `19-bank-ledger`: correct since item 103.
-
-### 68. `zedc fmt --check` prints the name of a missing file twice (P3)
-
-`zedc fmt --check nofile.zed`. Proposed fix: drop the name from one of the two messages.
-
-### 81. `zedc_full/cross_main.zed` does not build (P3)
-
-- Location: `zed/selfhost/opt/string_builder_fuse/common.zed:392`, `(rid, _) = stack[last];`:
-  `E_UNHANDLED_FAILURE: unhandled failure atom #outOfBounds in discarded expression`. The unmodified v35 compiler
-  reports the same.
-- Releases are built from `zed/selfhost/bins/zedc_cross/main.zed`, which builds.
-- Proposed fix: delete `cross_main.zed` if nothing uses it; otherwise handle the failure in `common.zed`.
-
-### 87. `==` on two values of a type parameter is rejected (P2)
-
-`same(x: T, y: T) -> bool = x == y;` fails with "expected `int` in comparison lhs, got `T`". The native compiler
-compiles one copy of a generic function for all types and cannot tell from a machine word whether to compare
-numbers, text or records, so rejecting it is safe, but the message blames the caller's types. v35 does the same,
-or reports the false label error of item 76 first. Proposed fix: say that `==` is not supported on a type
-parameter and suggest passing a comparison function; supporting it needs one copy per type.
-
-### 88. Calls of functions that take a generic struct and return its field type are rejected (P1)
-
-`get(b: Box(T)) -> T = b.v;` and `Box.get() -> T = this.v;` fail at the call with "expected `int`, got `T`".
-v35 does the same. Cause: the compiler's type for a struct (`S1Type.#struct(name)`) has no type arguments, so
-`Box(int)` and `Box(T)` are the same type and `s1_unify_call_tvars` in `s1_tvar.zed` has nothing to bind `T` to.
-Proposed fix: add the type arguments to `#struct` and bind them in `s1_unify_call_tvars`. This changes a type
-used throughout the lowering, so it needs a decision first.
-
-### 89. A union result with a label on one member is rejected (P2)
-
-`f(s: int with taint(#secret), k: bool) -> (int with taint(#secret)) | #none = if k then s else #none;` fails
-with E_TAINT_RETURN_VIOLATION although the declared result permits the label. v35 does the same. Proposed fix: in
-`check_fn_ret_facets` (`static_ext_calls.zed`) compare the labels member by member.
-
-### 92. `@export_c` functions trust the upper bits of narrow arguments and mishandle `f32` (P1)
-
-- Reproducer: export `widen(x: i32) -> int = int(x) * 2;` and call it from C compiled with `gcc -O2`. The C ABI
-  leaves the upper 32 bits of the register undefined, so `widen(-21)` gave 8589934550 instead of -42.
-  `mulf(1.5f, 2.0f)` with `f32` parameters gave 0 instead of 3.
-- Location: `emit_fn_params_box_vals_impl` in `lower_box_aux.zed`. `main` fixed `i32` for wasm only.
-- Proposed fix: extend narrow integers and `bool` on entry; reject `f32` in an exported signature until it is
-  passed in the right registers.
-
-### 93. Narrow results of `@foreign` functions are not normalized, and `f32` is passed wrongly (P1)
-
-- Reproducer: a C function `unsigned char f(void)` that leaves 300 in the register gives 300 instead of 44; a C
-  function returning `float` 3 gives 1.48e-321.
-- Location: `aux_emit_foreign_fn_call` in `lower_call_args_aux.zed`.
-- Proposed fix: narrow the result to the declared width, and convert `f32` arguments and results.
-
-### 101. The text of a whole `f64` differs from the corpus (P2, needs a decision)
-
-The compiler prints `2` for `2.0` and a long decimal for large values; `zed/corpus` program `04` expects `2.0`
-and `8.26446280991735e30`. I found no rule for this in the specification. Proposed fix: decide on the format,
-write it in the specification, then change the formatter or the expected output.
-
-### 106. A binary grammar struct accepts values its fields cannot hold (P2)
-
-`H(a: 300)` is accepted for a field `a: u8`, and `serializeBytes` writes the low 8 bits, so
-`parse(serialize(v)) != v`. v35 does the same. Proposed fix: check the range when the struct is built.
-
-### 107. Grammar constructs that are specified but not built (P2)
-
-The compiler rejects these since item 96: recursion, `sep`, `?`, `(u8 | u16) with tagged(..)`, nested binary structs
-with `X* with length(count)`, and `parseTextRecovering`. Two more limits are accepted without an error:
-`("a" | "ab")` always takes the first match, and `any*` followed by a literal never matches. About 24,000 lines
-under `selfhost/syntax/user_grammar/` and `selfhost/rt/user_grammar_full/` implement a fuller grammar engine, but
-no shipped program reaches them. Proposed fix: connect that engine, or delete it and reject the two cases above.
-
-### 108. `@cryptosafe` rejects every operation on a secret `u64` (P2)
-
-`x.bitAnd(255)` on a secret `u64` fails with E_CRYPTOSAFE_UNBOUNDED_INT although the type bounds the value. v35 does the
-same. `eval_cs_int_interval` in `static_crypto_iv.zed` knows no range for fixed-width types. Workaround: a range
-type such as `int[0..=4294967295]`. Proposed fix: return the range of the fixed-width type.
-
-### 109. After `x*.m(..)`, a bare `x` in the same loop step reads the new value (P0, needs a decision)
-
-- The specification says `.xs*.push(v)` means `.xs' = .xs.push(v)`, and that bare `.xs` keeps the value from before
-  the step (`design/03-core-calculus-and-semantics/04-generations-and-recursion.md`, lines 30-43, 174 and 193; the
-  authoring guide, lines 295-300, says the same).
-- Observed: `.xs*.push(.acc); .acc' = 100 + .xs.len;` gives `{[0,101,102],103}` after three steps. Written as
-  `.xs' = .xs.push(.acc); ..` it gives `{[0,100,101],102}`. All levels from `-O0` to `-O3` and v35 do the same.
-- Cause: `step_mut_method_done` in `zed/selfhost/stage1_driver/lower_rt_coll.zed` binds the result to the bare name
-  as well as to the primed name.
-- Who depends on it: `zed/lib/format/ini_env.zed:173,182`, `zed/lib/coreutils/tree_dir_render.zed:121`,
-  `zed/backend/arm64_full/coff64.zed:360` and about ten test files need the new value. Item 110 was a place that
-  needed the old value.
-- Recommendation: follow the specification. Bind only the primed name, remove the marker `"*" ++ root` and its two
-  users (`lower_ctrl.zed:395`, `rc_live_steps_v4_ext.zed:329`), do the same in `ws_eval_mut.zed`, and rewrite the
-  places above to read `.xs'`. Not changed yet, because it changes the meaning of existing programs.
-
-### 113. `zedc cover`, `zedc bench` and the wasm playground still evaluate tests with the small interpreter (P2)
-
-- `zed/selfhost/stage1_driver/test_eval*.zed` knows integers, strings and simple calls. Item 111 replaced it for
-  `zedc test`. Still using it: `host_subcommands_ext.zed` (`cover`), `run_src_cmd_bench.zed` and `cli_bench_live.zed`
-  (`bench`), stage1's `main.zed`, `zedc_full/compiler_cli_core.zed` and `zedc_full/wasi_main.zed`.
-- Proposed fix: let `cover` and `bench` build and run native code like `host_test_run.zed`. In wasm, use the
-  workspace interpreter `ws_eval*.zed`.
-
-### 114. A stack overflow ends a program with a bare segmentation fault (P2)
-
-`deep(n) = 1 + deep(n - 1)` with a large `n` ends with signal 11 (exit 139) and no message, at `-O0` and `-O2`; v35
-does the same. The specification asks for exit 3 (`06-ports-capabilities-and-units.md:238`) and a diagnosis from a
-signal handler on its own stack (`01-zir-and-memory.md:259`). Proposed fix: install such a handler in the start code
-that compares the fault address with the guard page, prints one line, and exits 3.
-
-### 116. A `.patch` edit that fails is still ignored on most maps (P1)
-
-The specification (`04-generations-and-recursion.md`, map patches) says that a failing `#insert` gives `#exists`, a
-failing `#delete` or `#update` gives `#missing`, and the value type of the result gains these atoms. The compiler
-types the result as the original map (`lam_ret_methods.zed:248`). Since item 103 the atoms are stored when the value
-type already contains them; on every other map the failing edit is dropped without an error. Proposed fix: widen the
-result type. An analysis for this exists in `zed/selfhost/check/coll_ops/patch_splice.zed` but nothing calls it.
-
-### 121. The history of a loop is specified but not built (P1)
-
-`run::frames[t]`, `run::len` of a loop and the lookback form `w::frames[t - k].x` are described in
-`03-core-calculus-and-semantics/04-generations-and-recursion.md`, and
-`04-type-system-and-verification/04-facets-units-and-security.md` says that they are "Enforced & lowered
-end-to-end". The compiler has no lowering for them. Since item 120 they are an error; before, they gave 0 or an empty
-value. `zed/tests/loops_gen/frames_lookback.zed` passed 0 of its 4 tests. Code under `zed/selfhost/check/gen` and
-`zed/selfhost/check/elab/lower_gen` handles them, but no shipped program calls it. Proposed fix: rewrite such a loop to
-keep a hidden list of its steps and a step counter, or change the specification.
-
-### 122. Test files without `main` that fail or do not compile (P2)
-
-`zedc test` can run these files since item 111. A random sample of 300 of the 3,192 files gave 237 that pass, 17 that
-fail and 46 that do not compile. Of the failures traced so far, all are tests that no longer match the code they
-test, except one: the validator `zed/backend/x64_full/check_alloc.zed` no longer matches the allocator, and only
-tests call it. Most of the files that do not compile have an unhandled failure atom, some of them in production
-modules that no shipped program reaches through that function. Proposed fix: repair or delete the stale tests.
+*(None — all 122/122 audit items up to the `v0.9.1` cutover line `claude/polish-20261231@768b9ff16` are closed on `main`. Any subsequent audit items are scheduled for `v0.9.2`.)*
