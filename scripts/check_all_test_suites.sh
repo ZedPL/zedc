@@ -827,7 +827,7 @@ run_list_counts() {
     printf '  %4d  %s\n' "$n" "$d"
     suite_total=$((suite_total + n))
     dir_count=$((dir_count + 1))
-  done < <(find zed/selfhost -type d -name tests | LC_ALL=C sort)
+  done < <(find zed/selfhost -path '*/build' -prune -o -type d -name tests -print | LC_ALL=C sort)
   [ "$dir_count" -gt 0 ] || die "discovered 0 tests/ directories under zed/selfhost/"
   pkg_tests="$(find zed/selfhost -type f -not -path '*/tests/*' \
     \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \) | wc -l | tr -d '[:space:]')"
@@ -847,7 +847,7 @@ run_list_counts() {
     printf '  %4d  %s\n' "$n" "$d"
     suite_total=$((suite_total + n))
     dir_count=$((dir_count + 1))
-  done < <(find zed/backend -type d -name tests | LC_ALL=C sort)
+  done < <(find zed/backend -path '*/build' -prune -o -type d -name tests -print | LC_ALL=C sort)
   [ "$dir_count" -gt 0 ] || die "discovered 0 tests/ directories under zed/backend/"
   pkg_tests="$(find zed/backend -type f -not -path '*/tests/*' \
     \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \) | wc -l | tr -d '[:space:]')"
@@ -867,7 +867,7 @@ run_list_counts() {
     printf '  %4d  %s\n' "$n" "$d"
     suite_total=$((suite_total + n))
     dir_count=$((dir_count + 1))
-  done < <(find zed/lib -type d -name tests | LC_ALL=C sort)
+  done < <(find zed/lib -path '*/build' -prune -o -type d -name tests -print | LC_ALL=C sort)
   [ "$dir_count" -gt 0 ] || die "discovered 0 tests/ directories under zed/lib/"
   pkg_tests="$(find zed/lib -type f -not -path '*/tests/*' \
     \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \) | wc -l | tr -d '[:space:]')"
@@ -905,7 +905,7 @@ run_list_counts() {
     n="$(require_nonempty_zed_dir "$d" "zed/extended/**/tests")"
     printf '  %4d  %s\n' "$n" "$d"
     dir_count=$((dir_count + 1))
-  done < <(find zed -type d -name tests | LC_ALL=C sort)
+  done < <(find zed -path '*/build' -prune -o -type d -name tests -print | LC_ALL=C sort)
   local ext_total
   ext_total="$(discover_suite_files extended | wc -l | tr -d '[:space:]')"
   printf '  SUBTOTAL zed/extended/: %d files (%d extra tests/ dirs + extra *_test*.zed / tests.zed)\n' \

@@ -1,6 +1,6 @@
-# Post-v0.9.1 Roadmap: Compiler-Chosen Physical Memory Layouts & Prelude Un-Hardwiring
+# Post-Release Roadmap: Compiler-Chosen Physical Memory Layouts & Prelude Un-Hardwiring
 
-**Status:** Scheduled immediately after `v0.9.1` release
+**Status:** Scheduled immediately after the upcoming release
 **Scope:** Principled, formally verified, benchmark-driven compiler selection of physical memory layouts across arrays, tensors, multi-level maps/remaps, structs, and recurrence/DP wavefront tables — plus migrating hard-wired prelude implementations into compiler-reasoned Zed prelude code over minimal intrinsics.
 
 ---
@@ -68,6 +68,6 @@ Every physical layout transform MUST be **100% semantically invisible**, **fail-
 
 ---
 
-## 4. Also Scheduled Post-v0.9.1: Un-Hardwiring the Prelude
+## 4. Also Scheduled Post-Release: Un-Hardwiring the Prelude
 
 - Audit all hard-wired prelude types/methods (`Array`, `Map`, `Set`, `BidiMap`, `Utf8String`, `Bytes`, `Int`/`BigInt`, `Result`/failure helpers) and move every pure algorithm out of compiler-hardcoded lowering into ordinary `.zed` prelude source built over a minimal, verified compiler-intrinsic core (`alloc`, `load`, `store`, `rc`, `cas`, `simd`, `syscall`), enabling Perceus, overlays, physical layout specialization, SROA, and partial evaluation to reason about and optimize standard-library internals uniformly with user code.

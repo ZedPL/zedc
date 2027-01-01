@@ -76,13 +76,26 @@ function registerLspLanguageProviders(vs, context, getClient) {
           const txt = typeof doc.getText === "function" ? doc.getText() : undefined;
           const res = await getClient(vs, doc).definition(doc.uri.toString(), pos.line, pos.character, txt);
           const locs = Array.isArray(res) ? res : res ? [res] : [];
-          return locs
-            .filter((loc) => loc && loc.uri && loc.range)
-            .map((loc) => {
+          const out = [];
+          for (const loc of locs) {
+            if (loc && loc.uri && loc.range) {
               const uri = vs.Uri && vs.Uri.parse ? vs.Uri.parse(loc.uri) : loc.uri;
               const rng = toVsRange(vs, loc.range);
-              return vs.Location ? new vs.Location(uri, rng) : { uri, range: rng };
-            });
+              out.push(vs.Location ? new vs.Location(uri, rng) : { uri, range: rng });
+            } else if (loc && loc.targetUri && loc.targetRange) {
+              const targetUri = vs.Uri && vs.Uri.parse ? vs.Uri.parse(loc.targetUri) : loc.targetUri;
+              const targetRange = toVsRange(vs, loc.targetRange);
+              const link = { targetUri, targetRange };
+              if (loc.targetSelectionRange) {
+                link.targetSelectionRange = toVsRange(vs, loc.targetSelectionRange);
+              }
+              if (loc.originSelectionRange) {
+                link.originSelectionRange = toVsRange(vs, loc.originSelectionRange);
+              }
+              out.push(link);
+            }
+          }
+          return out;
         },
       })
     );
@@ -143,6 +156,9 @@ function applyPublishedDiagnostics(vs, diagCollection, params) {
         : { range: rng, message: d.message, severity: sev };
       if (d.code !== undefined) {
         diag.code = d.code;
+      }
+      if (Array.isArray(d.tags) && d.tags.length > 0) {
+        diag.tags = d.tags.slice();
       }
       diag.source = d.source || "zedc";
       return diag;

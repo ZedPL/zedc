@@ -2534,17 +2534,21 @@ async function mapPool(items, concurrency, fn) {
   if (isFile(ttyBridge)) jobs.push(["z16_tty_bridge.o", ttyBridge, true, [], []]);
 
   const compEnv = makeCompilerEnv();
+  const RAW_I64_RT_UNITS = new Set([
+    "z13_slab_rc.o", "z20d_gap_s1_gap_map_borrow.o", "z20d_gap_s1_gap_par_pool.o",
+  ]);
 
   async function compileOne([oname, zpath, locMangled, redefs, locExact]) {
     const outO = path.join(objDir, oname);
+    const unitEnv = RAW_I64_RT_UNITS.has(oname) ? { ...compEnv, ZED_RT_RAW_I64: "1" } : compEnv;
     if (emitMode === "build-emit-obj") {
-      await run([compiler, "build", "--emit-obj", "--target", targetId, zpath, "-o", outO], repoRoot, compEnv);
+      await run([compiler, "build", "--emit-obj", "--target", targetId, zpath, "-o", outO], repoRoot, unitEnv);
     } else if (emitMode === "build-target-obj") {
-      await run([compiler, "build", "--target", targetId, zpath, "-o", outO], repoRoot, compEnv);
+      await run([compiler, "build", "--target", targetId, zpath, "-o", outO], repoRoot, unitEnv);
     } else if (emitMode === "emit-arm64" || emitMode === "emit-riscv64") {
-      await run([compiler, emitMode, zpath, outO], repoRoot, compEnv);
+      await run([compiler, emitMode, zpath, outO], repoRoot, unitEnv);
     } else {
-      await run([compiler, "emit-obj", "--target", targetId, zpath, outO], repoRoot, compEnv);
+      await run([compiler, "emit-obj", "--target", targetId, zpath, outO], repoRoot, unitEnv);
     }
 
     const defs = await nmDefined(outO);
@@ -3102,12 +3106,17 @@ async function runPool(tasks, concurrency) {
     jobs.push([`z20d_tail_${u.stem}.o`, u.fullPath, true, [], []]);
   }
 
+  const RAW_I64_RT_UNITS = new Set([
+    "z13_slab_rc.o", "z20d_gap_s1_gap_map_borrow.o", "z20d_gap_s1_gap_par_pool.o",
+  ]);
+
   async function compileOne([oname, zpath, locMangled, redefs, locExact]) {
     const outO = path.join(objDir, oname);
+    const unitEnv = RAW_I64_RT_UNITS.has(oname) ? { ...compEnv, ZED_RT_RAW_I64: "1" } : compEnv;
     if (emitMode === "build-emit-obj") {
-      await run([compiler, "build", "--emit-obj", zpath, "-o", outO], repoRoot, compEnv);
+      await run([compiler, "build", "--emit-obj", zpath, "-o", outO], repoRoot, unitEnv);
     } else {
-      await run([compiler, "emit-obj", zpath, outO], repoRoot, compEnv);
+      await run([compiler, "emit-obj", zpath, outO], repoRoot, unitEnv);
     }
     const hdr = await run(["readelf", "-h", outO]);
     for (const tok of ["ELF64", "REL (Relocatable file)", "X86-64"]) {
