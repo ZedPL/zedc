@@ -77,5 +77,37 @@ check corrupt -1 <<'EOF'
     r = ({ c = db.len; c }) with store("@DIR@/corrupt.kv") else #storeOpenFailed -> -1;
 EOF
 
+# #29: keys and values have one type per store, and `get` gives that type back.
+check get_str hello <<'EOF'
+    r = ({ _ = db.put("k", "hello"); db.get("k") }) with store("@DIR@/get_str.kv") else (#notFound | #storeOpenFailed | #storeCommitFailed) -> "none";
+EOF
+
+check get_int 5 <<'EOF'
+    r = ({ _ = db.put("k", 5); db.get("k") }) with store("@DIR@/get_int.kv") else (#notFound | #storeOpenFailed | #storeCommitFailed) -> -1;
+EOF
+
+check get_bool true <<'EOF'
+    r = ({ _ = db.put("k", true); db.get("k") }) with store("@DIR@/get_bool.kv") else (#notFound | #storeOpenFailed | #storeCommitFailed) -> false;
+EOF
+
+check get_absent none <<'EOF'
+    r = ({ _ = db.put("k", s); db.get("other") }) with store("@DIR@/get_absent.kv") else (#notFound | #storeOpenFailed | #storeCommitFailed) -> "none";
+EOF
+
+check int_key_on_str_file 1:none <<'EOF'
+    a = ({ _ = db.put("k", s); db.len }) with store("@DIR@/clash.kv") else (#storeOpenFailed | #storeCommitFailed) -> -1;
+    b = ({ _ = db.put(1, s); db.get(1) }) with store("@DIR@/clash.kv") else
+        (#notFound | #storeOpenFailed | #storeCommitFailed) -> "none";
+    r = "${a}:${b}";
+EOF
+
+reject mixed_values 'store' <<'EOF'
+    r = ({ _ = db.put("a", "x"); _ = db.put("b", 1); db.len }) with store("@DIR@/mixed.kv") else (#storeOpenFailed | #storeCommitFailed) -> -1;
+EOF
+
+reject stored_get_result 'store' <<'EOF'
+    r = ({ x = db.get("zz"); _ = db.put("b", x); db.get("b") }) with store("@DIR@/copied.kv") else (#notFound | #storeOpenFailed | #storeCommitFailed) -> "none";
+EOF
+
 echo "failures: $FAILS (files in $WORK)"
 [ "$FAILS" -eq 0 ]
