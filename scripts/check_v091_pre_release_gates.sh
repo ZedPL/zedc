@@ -644,7 +644,10 @@ audit_release_no_c_plugins_or_c_compile() {
         fi
         ;;
       *)
-        file_hits="$(grep -nE -- '(PLUGIN_FLAG=.*--allow-c-plugins|--zero-c-shim[[:space:]]+--allow-c-plugins|--dry-run[[:space:]]+--allow-c-plugins)' "$f" | grep -vE '^[0-9]+:[[:space:]]*#' || true)"
+        file_hits="$(grep -nE -- '--allow-c-plugins' "$f" \
+          | grep -vE '^[0-9]+:[[:space:]]*#' \
+          | grep -vE '^[0-9]+:[[:space:]]*(die|echo|printf|--allow-c-plugins\)|--allow-c-plugins\|)' \
+          | grep -vE 'cannot be combined|refuses .*--allow-c-plugins|forbidden.*--allow-c-plugins|Explicitly allow C-template|allowed ONLY with --allow-c-plugins' || true)"
         if [ -n "$file_hits" ]; then
           hits+="${f}: forbidden --allow-c-plugins invocation in release script:\n${file_hits}\n"
         fi

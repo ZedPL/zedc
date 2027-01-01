@@ -4,6 +4,9 @@
 // failing closed on any unexpanded placeholder or invalid JSON output.
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const [versionArg, sumsPath, outDir, iconRefArg] = process.argv.slice(2);
 if (!versionArg || !sumsPath || !outDir) {
@@ -65,7 +68,7 @@ function validateManifestText(txt, srcRel, dstRel) {
 }
 
 function render(srcRel, dstRel) {
-  let txt = fs.readFileSync(srcRel, "utf8");
+  let txt = fs.readFileSync(path.join(REPO_ROOT, srcRel), "utf8");
   for (const [k, v] of Object.entries(vars)) {
     txt = txt.split(k).join(v);
   }
@@ -80,7 +83,7 @@ function render(srcRel, dstRel) {
 }
 
 function copyValidated(srcRel, dstRel) {
-  const txt = fs.readFileSync(srcRel, "utf8");
+  const txt = fs.readFileSync(path.join(REPO_ROOT, srcRel), "utf8");
   validateManifestText(txt, srcRel, dstRel);
   const dst = path.join(outDir, dstRel);
   fs.mkdirSync(path.dirname(dst), { recursive: true });

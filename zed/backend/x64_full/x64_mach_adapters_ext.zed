@@ -8,9 +8,9 @@
 
 PortCaps = [];
 
-import bytes_util.{fill_ints, gi, si};
+import bytes_util.{EXT_OP, fill_ints, gi, si};
 import encode.{encode_inst_into};
-import inst.{OP, X64Inst, inst_zero};
+import inst.{OP, REG, X64Inst, inst_zero};
 import x64_cmov_branchless_opt.{x64_cmov_rewrite_ops};
 import x64_cold_path_split.{x64_split_cold_mach_ops};
 import x64_hot_loop_peep_opt.{x64_hot_loop_peep_ops};
@@ -37,11 +37,14 @@ local gi_x(xs: [X64Inst], i: int) -> X64Inst = if i >= 0 && i < xs.len then xs[i
 
 local gi_bs(xs: [[int]], i: int) -> [int] = if i >= 0 && i < xs.len then xs[i] else [];
 
-/// Constructs a zero-encode/zero-decode `(PeepDecStream, PeepPinInfo, X64PeepOut)` view of [ms].
+/// Constructs a zero-encode/zero-decode/zero-CoW `(PeepDecStream, PeepPinInfo, X64PeepOut)` view of [ms].
 mach_stream_to_peep_view(ms: MachStream) -> (PeepDecStream, PeepPinInfo, X64PeepOut) {
     n = ms.insts.len;
     ds = PeepDecStream(ok: ms.ok, insts: ms.insts, starts: [], pc_to_idx: []);
-    lbl = si(si(ms.is_t, 0, 1), n, 1);
+    it_len = ms.is_t.len;
+    lbl = if it_len > n && gi(ms.is_t, 0, 0) != 0 && gi(ms.is_t, n, 0) != 0 { ms.is_t } else {
+        for k in 0..<it_len { if k == 0 || k == n then 1 else gi(ms.is_t, k, 0) }
+    };
     pin = for k in 0..<n { if gi(ms.has_r, k, 0) != 0 || gi(ms.bt, k, -1) >= 0 then 1 else 0 };
     pi = PeepPinInfo(
         ok: ms.ok, is_lbl: lbl, pinned: pin, fix_inst: fill_ints(n, -1),
@@ -105,6 +108,42 @@ mach_adapt_cmov(ms: MachStream) -> (MachStream, bool) = if !ms.ok || ms.cryptosa
     }
 };
 
+local v11_is_fp(r: int) -> bool = r == REG[#rbp] || r == REG[#rsp];
+
+/// Fast `O(N)` zero-alloc scan returning 3-bit candidate mask (`1`=xdom, `2`=byp, `4`=br/cmov/imul).
+local v11_cand_mask(ms: MachStream) -> int {
+    (insts, is_t, hr, bt) = (ms.insts, ms.is_t, ms.has_r, ms.bt);
+    sc = loop k {
+        initial .xd = false;
+        initial .st = false;
+        initial .ld = false;
+        initial .bc = false;
+        initial .bf = false;
+        initial .pt = false;
+        initial .pu = false;
+        while k < insts.len && !(.xd && .st && .ld && .bc);
+        (ci, is_l) = (insts[k], gi(is_t, k, 0) != 0);
+        op = ci.op;
+        bf0 = if is_l || .pu then false else .bf;
+        if op == OP[#movq_gpr_xmm] || op == OP[#movq_xmm_gpr] { .xd' = true; }
+        if !.st && (op == OP[#store_mem] && !v11_is_fp(ci.src) || op == OP[#movsd_store])
+            && ci.dst == REG[#rbp] && ci.disp < 0 && bitAnd(ci.disp, 7) == 0 { .st' = true; }
+        if !.ld && (op == OP[#load_mem] || op == OP[#movsd_load])
+            && ci.src == REG[#rbp] && ci.disp < 0 && bitAnd(ci.disp, 7) == 0 { .ld' = true; }
+        if !.bc {
+            if op == OP[#setcc] || op == OP[#cmovcc] || op == OP[#imul_rr]
+                || op == OP[#jcc_rel32] && !is_l && gi(hr, k, 0) == 0 && .pt && bf0 { .bc' = true; }
+        }
+        is_mi = op == OP[#movabs] || op == OP[#mov_ri32] || op == OP[#mov_eax_imm32]
+            || (op == OP[#xor_rr] || op == EXT_OP[#xor32_rr]) && ci.dst == ci.src;
+        .bf' = bf0 || is_mi || op == OP[#jcc_rel32];
+        .pt' = gi(hr, k, 0) == 0 && gi(bt, k, -1) < 0 && !v11_is_fp(ci.dst)
+            && (op == OP[#test_rr] && ci.dst == ci.src || op == OP[#cmp_ri]);
+        .pu' = op == OP[#jmp_rel32] || op == OP[#jmp_reg] || op == OP[#ret] || op == OP[#ud2];
+    };
+    (if sc.xd then 1 else 0) + (if sc.st && sc.ld then 2 else 0) + (if sc.bc then 4 else 0)
+}
+
 local mk_v11_ctx(ms: MachStream) -> V11Ctx {
     (ds, pi, u) = mach_stream_to_peep_view(ms);
     V11Ctx(ds:, pi:, cl: v2_compute_cfg_live_33(ds, pi, u), u:)
@@ -127,21 +166,36 @@ local run_v11_sub_ms(ms: MachStream, cx0: V11Ctx, valid: bool, mode: int) -> (
     }
 }
 
-/// Phase C6: All 4x3 rounds of V11 ambitious peephole in-memory via `mach_stream_compact`, reusing
-/// `(ds, pi, cl)` across consecutive sub-modes whenever the prior mode made `0` edits.
+/// Phase C6: All 4x3 rounds of V11 ambitious peephole in-memory via `mach_stream_compact`, fast-skipping
+/// functions and sub-modes with zero candidates and reusing `(ds, pi, cl)` across no-op sub-modes.
 mach_adapt_v11_ambitious_peep(ms: MachStream) -> MachStream = if !ms.ok || ms.cryptosafe
     || ms.insts.len == 0 { ms } else {
-    loop rd {
-        initial .cur = ms;
-        initial .cx = mk_v11_ctx(ms);
-        initial .valid = true;
-        initial .go = true;
-        while rd < V11_PEEP_LIMITS[#max_rounds] && .go;
-        (m1, x1, v1, c1) = run_v11_sub_ms(.cur, .cx, .valid, 0);
-        (m2, x2, v2, c2) = run_v11_sub_ms(m1, x1, v1, 1);
-        (m3, x3, v3, c3) = run_v11_sub_ms(m2, x2, v2, 2);
-        (.cur', .cx', .valid', .go') = (m3, x3, v3, c1 || c2 || c3);
-    }.cur
+    cm0 = v11_cand_mask(ms);
+    if cm0 == 0 { ms } else {
+        loop rd {
+            initial .cur = ms;
+            initial .cx = mk_v11_ctx(ms);
+            initial .valid = true;
+            initial .cm = cm0;
+            initial .go = true;
+            while rd < V11_PEEP_LIMITS[#max_rounds] && .go && .cm != 0;
+            (m1, x1, v1, c1) = if bitAnd(.cm, 1) != 0 then run_v11_sub_ms(.cur, .cx, .valid, 0) else (
+                .cur, .cx, .valid, false,
+            );
+            cm1 = if c1 then v11_cand_mask(m1) else .cm;
+            (m2, x2, v2, c2) = if bitAnd(cm1, 2) != 0 then run_v11_sub_ms(m1, x1, v1, 1) else (
+                m1, x1, v1, false,
+            );
+            cm2 = if c2 then v11_cand_mask(m2) else cm1;
+            (m3, x3, v3, c3) = if bitAnd(cm2, 4) != 0 then run_v11_sub_ms(m2, x2, v2, 2) else (
+                m2, x2, v2, false,
+            );
+            chg = c1 || c2 || c3;
+            (.cur', .cx', .valid', .cm', .go') = (
+                m3, x3, v3, if chg then (if c3 then v11_cand_mask(m3) else cm2) else 0, chg,
+            );
+        }.cur
+    }
 };
 
 /// Phase C7: Hot/cold block splitting and tail relocation on [ms].
