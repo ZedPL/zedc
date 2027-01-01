@@ -1,0 +1,253 @@
+//! Native `zedc test` runner for standalone host-only `zedc`
+//! (`zed/selfhost/bins/zedc_host/host_test_run.zed`).
+//!
+//! Every test of the entry module is compiled through the same pipeline as `zedc build` / `zedc run`. The
+//! entry module gets one `bool` function per test, and a generated `main` runs the test whose index it is
+//! given. Each test runs in its own process, with the runtime's strict reference-count check and its leak
+//! check turned on, so a crash or a leak fails only the test that caused it.
+
+import bins.zedc_host.host_build_opts.{HostBuildOpts};
+import bins.zedc_host.host_build_run.{host_env_opt_tier, link_host_x64_exe, materialize_pending_dylibs};
+import bins.zedc_host.host_common.{host_denied_warnings_outcome};
+import bins.zedc_host.host_link_aux.{shell_quote_posix};
+import bins.zedc_host.host_os_io as hio;
+import bins.zedc_host.host_x64_backend.{
+    HostCliOut,
+    collect_host_source_warnings,
+    compile_host_exe_obj,
+    host_out_make,
+    host_out_ok,
+};
+import span.types.{span_int_to_dec};
+import stage1_driver.cli_test_discover.{discover_top_bool_test_fns, is_called_in_test_bodies};
+import stage1_driver.fs_io.{DiskWorkspace};
+import stage1_driver.test_eval_suite.{
+    TestBlock,
+    TestCaseFailure,
+    WorkspaceTestReport,
+    extract_top_tests,
+    render_workspace_test_report,
+    workspace_test_err_report,
+};
+import zedc_full.cli_parse_flags.{SingleFileOpts};
+
+local type Str = Utf8String;
+
+/// Name the tested module gets in the generated workspace (a file name such as `01-x.zed` cannot be
+/// imported).
+local TESTED_MOD = "__zed_test_entry__";
+
+local RUNNER_MOD = "__zed_test_main__";
+
+local CASE_FN = "__zed_test_case_";
+
+/// Exit codes of the generated program. They differ from every code the runtime itself uses.
+local EXIT_PASS = 90;
+
+local EXIT_FALSE = 91;
+
+local EXIT_NO_CASE = 92;
+
+local EXIT_LEAK = 86;
+
+local EXIT_RC_CORRUPT = 87;
+
+local EXIT_RESOURCE = 3;
+
+local EXIT_SIGNAL_BASE = 128;
+
+local EXIT_SIGSEGV = 139;
+
+local RUNNER_SRC = "import __zed_test_entry__.{__zed_test_run};\n\n"
+    ++ "main(m: MainArgs) -> int = match m.args[1] {\n"
+    ++ "    #outOfBounds -> 92,\n"
+    ++ "    s -> __zed_test_run(loop i {\n"
+    ++ "        initial .n = 0;\n"
+    ++ "        while i < s.byte_len;\n"
+    ++ "        .n' = .n * 10 + (s.byte_at(i) else #outOfBounds -> 48) - 48;\n"
+    ++ "    }.n),\n"
+    ++ "};\n";
+
+/// Adds the top-level `test_*() -> bool` / `prop_*() -> bool` functions that no `test` block calls.
+local with_bool_test_fns(stripped_src: Str, inline_tests: [TestBlock]) -> [TestBlock] {
+    bodies = inline_tests.map((t: TestBlock) -> t.body_src);
+    fns = discover_top_bool_test_fns(stripped_src);
+    loop i {
+        initial .out = inline_tests;
+        while i < fns.len;
+        nm = fns[i];
+        if !is_called_in_test_bodies(nm, bodies) {
+            .out' = .out.push(TestBlock(name: nm, body_src: nm ++ "()"));
+        }
+    }.out
+}
+
+/// Appends one `bool` function per test and the index dispatcher to the tested module's source.
+tested_module_source(stripped_src: Str, tests: [TestBlock]) -> Str {
+    parts = loop i {
+        initial .fns: [Str] = [];
+        initial .arms: [Str] = [];
+        while i < tests.len;
+        fnm = CASE_FN ++ span_int_to_dec(i);
+        .fns' = .fns.push("\n" ++ fnm ++ "() -> bool {\n" ++ tests[i].body_src ++ "\n}\n");
+        .arms' = .arms.push(
+            "    "
+                ++ span_int_to_dec(i)
+                ++ " -> if "
+                ++ fnm
+                ++ "() then "
+                ++ span_int_to_dec(EXIT_PASS)
+                ++ " else "
+                ++ span_int_to_dec(EXIT_FALSE)
+                ++ ",\n",
+        );
+    };
+    stripped_src
+        ++ "\n"
+        ++ parts.fns.concat("")
+        ++ "\n__zed_test_run(i: int) -> int = match i {\n"
+        ++ parts.arms.concat("")
+        ++ "    _ -> "
+        ++ span_int_to_dec(EXIT_NO_CASE)
+        ++ ",\n};\n"
+}
+
+/// Replaces the generated names in a compiler message by the names the user wrote.
+user_test_message(msg: Str, entry_name: Str, tests: [TestBlock]) -> Str = loop k {
+    initial .m = msg.replace(TESTED_MOD, entry_name);
+    while k < tests.len;
+    i = tests.len - 1 - k;
+    nm = match tests[i] { #outOfBounds -> "", t -> t.name };
+    if .m.contains(CASE_FN) {
+        .m' = .m.replace(CASE_FN ++ span_int_to_dec(i), "test \"" ++ nm ++ "\"");
+    }
+}.m;
+
+/// Explains a non-passing exit code [rc] of one test process.
+test_exit_message(rc: int) -> Str = if rc == EXIT_FALSE { "test expression evaluated to false" } else {
+    if rc == EXIT_LEAK { "memory leak: objects still live when the test ended" } else {
+        if rc == EXIT_RC_CORRUPT { "reference-count error detected by the runtime" } else {
+            if rc == EXIT_RESOURCE { "stack overflow or out of memory" } else if rc == EXIT_SIGSEGV {
+                "stack overflow or invalid memory access (signal 11)"
+            } else {
+                if rc > EXIT_SIGNAL_BASE {
+                    "crashed with signal " ++ span_int_to_dec(rc - EXIT_SIGNAL_BASE)
+                } else { "test process ended with exit code " ++ span_int_to_dec(rc) }
+            }
+        }
+    }
+};
+
+/// Runs every test in its own process. What a test prints goes to stderr, so stdout holds only the report.
+local run_test_cases(quoted_exe: Str, tests: [TestBlock]) -> WorkspaceTestReport {
+    fails = loop i {
+        initial .out: [TestCaseFailure] = [];
+        while i < tests.len;
+        cmd = "ZED_RT_STRICT=1 ZED_S1_VERIFY_LIVE_ZERO=1 "
+            ++ quoted_exe
+            ++ " "
+            ++ span_int_to_dec(i)
+            ++ " 1>&2";
+        rc = hio.host_os_run_shell_cmd(cmd);
+        if rc != EXIT_PASS {
+            .out' = .out.push(TestCaseFailure(name: tests[i].name, message: test_exit_message(rc)));
+        }
+    }.out;
+    WorkspaceTestReport(
+        ok: fails.len == 0,
+        passed: tests.len - fails.len,
+        failed: fails.len,
+        total: tests.len,
+        failures: fails,
+        error: "",
+    )
+}
+
+local test_build_opts(in_path: Str) -> HostBuildOpts {
+    tmp_dir = hio.host_os_getenv("TMPDIR");
+    HostBuildOpts(
+        in_path:,
+        out_path: (if tmp_dir != "" then tmp_dir else "/tmp")
+            ++ "/zedc_host_test_"
+            ++ span_int_to_dec(hio.host_os_getpid()),
+        build_dir: "",
+        deny_warnings: false,
+        no_cache: true,
+        strip: false,
+        no_dwarf: false,
+        json: false,
+        verified_only: false,
+        pipeline_report: false,
+        proof_report: false,
+        jobs: 0,
+        size_budget: 0,
+        opt_tier: host_env_opt_tier(),
+        err: "",
+        output_mode: "quiet",
+    )
+}
+
+local build_and_run_tests(
+    opts: SingleFileOpts,
+    dw: DiskWorkspace,
+    stripped_src: Str,
+    tests: [TestBlock],
+    raw_argv: [Str],
+) -> WorkspaceTestReport {
+    bopts = test_build_opts(opts.in_path);
+    sources = dw.sources
+        .remove(dw.entry_name)
+        .set(TESTED_MOD, tested_module_source(stripped_src, tests))
+        .set(RUNNER_MOD, RUNNER_SRC);
+    compiled = match materialize_pending_dylibs(dw.pending_dylib_builds, dw.sources) {
+        #err(m) -> #err(m),
+        #ok -> compile_host_exe_obj(sources, RUNNER_MOD, true, bopts.jobs, bopts.opt_tier),
+    };
+    match compiled {
+        #err(m) -> workspace_test_err_report(user_test_message(m, dw.entry_name, tests)),
+        #ok(obj_bytes) -> match shell_quote_posix(bopts.out_path) {
+            #err(m) -> workspace_test_err_report(m),
+            #ok(quoted_exe) -> {
+                lk = link_host_x64_exe(bopts, obj_bytes, raw_argv);
+                if lk.exit_code != 0 { workspace_test_err_report(lk.stderr.trim()) } else {
+                    rep = if opts.compile_only {
+                        WorkspaceTestReport(
+                            ok: true,
+                            passed: 0,
+                            failed: 0,
+                            total: tests.len,
+                            failures: [],
+                            error: "",
+                        )
+                    } else { run_test_cases(quoted_exe, tests) };
+                    _ = hio.host_os_remove_quiet(bopts.out_path);
+                    rep
+                }
+            },
+        },
+    }
+}
+
+/// Runs host-only `zedc test` on the loaded workspace [dw]: compiles all tests of the entry module natively
+/// and runs each in its own process. Exits with 1 unless there is at least one test and every test passes.
+run_host_native_tests(opts: SingleFileOpts, dw: DiskWorkspace, raw_argv: [Str]) -> HostCliOut {
+    entry_src = dw.sources.get(dw.entry_name) else #notFound -> "";
+    warns = collect_host_source_warnings(opts.in_path, entry_src);
+    if opts.deny_warnings && warns.len > 0 {
+        host_denied_warnings_outcome(opts.in_path, warns, opts.json, false)
+    } else {
+        rep = match extract_top_tests(entry_src) {
+            #err(msg) -> workspace_test_err_report(msg),
+            suite -> {
+                tests = with_bool_test_fns(suite.stripped, suite.tests);
+                if tests.len == 0 {
+                    workspace_test_err_report("no tests found in `" ++ dw.entry_name ++ "`")
+                } else { build_and_run_tests(opts, dw, suite.stripped, tests, raw_argv) }
+            },
+        };
+        body = render_workspace_test_report(rep, opts.json) ++ "\n";
+        if rep.ok { host_out_ok(body) } else {
+            host_out_make(1, if opts.json then body else "", if opts.json then "" else body)
+        }
+    }
+}
