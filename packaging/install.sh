@@ -105,10 +105,6 @@ verify_libzed_3tier_tree() {
     say "ERROR: 3-tier libzed library missing or empty: ${_lz_lib}"
     return 1
   }
-  [ -d "${_lz_root}/src" ] || {
-    say "ERROR: 3-tier libzed src/ missing: ${_lz_root}/src"
-    return 1
-  }
   [ -d "${_lz_root}/zir" ] || {
     say "ERROR: 3-tier libzed zir/ missing: ${_lz_root}/zir"
     return 1
@@ -127,7 +123,14 @@ verify_libzed_3tier_tree() {
   }
 
   _lz_list="${ZED_TMPDIR}/.libzed_files.$$"
-  find "${_lz_root}/src" -type f -name '*.zed' > "$_lz_list"
+  _lz_mode="$(awk -F= '$1=="tier_mode"{sub(/\r$/,"",$2); print $2; exit}' "$_lz_meta")"
+  if [ "$_lz_mode" = "zero-source" ]; then
+    [ ! -e "${_lz_root}/src" ] || { say "ERROR: unexpected src/ in zero-source libzed"; return 1; }
+    : > "$_lz_list" || return 1
+  else
+    [ -d "${_lz_root}/src" ] || { say "ERROR: 3-tier libzed src/ missing: ${_lz_root}/src"; return 1; }
+    find "${_lz_root}/src" -type f -name '*.zed' > "$_lz_list" || return 1
+  fi
   _lz_src_cnt=0
   _lz_max_src=0
   while IFS= read -r _lz_f; do
@@ -158,7 +161,7 @@ verify_libzed_3tier_tree() {
   done < "$_lz_list"
   rm -f "$_lz_list"
 
-  if [ "$_lz_prof" != "zero-source" ] && [ "$_lz_src_cnt" -eq 0 ]; then
+  if [ "$_lz_mode" != "zero-source" ] && [ "$_lz_prof" != "zero-source" ] && [ "$_lz_src_cnt" -eq 0 ]; then
     say "ERROR: 3-tier libzed src/ has no .zed files in ${_lz_root}"
     return 1
   fi
