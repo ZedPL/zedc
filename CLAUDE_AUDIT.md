@@ -1,9 +1,9 @@
 # Claude audit, round started 2026-12-31
 
 Branch: `claude/polish-20261231`, created from `main` at `0632822d3`, with `main` (v35) merged in at
-`052313651`, again (`7df9009cd`) at `f52b42583`, and again (`2f3e6b201`) at `e3ff63aa4`. I have not pushed
-anything or merged it into `main`. Commits from this branch have since been brought into `main` by someone else, so some fixes appear there under other
-hashes.
+`052313651`, and again at `f52b42583` (`7df9009cd`), `e3ff63aa4` (`2f3e6b201`), `aca30deef` (`ab8019d25`) and
+`ddb8c1898` (`327036aa5`). I have not pushed anything or merged it into `main`. Commits from this branch have
+since been brought into `main` by someone else, so some fixes appear there under other hashes.
 The previous log (45,766 lines, all items fixed) is at `git show 0632822d3:CLAUDE_AUDIT.md`.
 
 Each bug fix is one commit with a regression test that failed before the fix and passes after it.
@@ -826,6 +826,214 @@ RED with a compiler from before that fix: 40047 and 40045 page faults. GREEN aft
   unsupported. Programs that passed `[int]` must use `[i64]`. The wrong reads were inferred from the layout; no C
   function was run.
 
+### 90. Repair the helper that kept 37 audit tests from building (P2) - `a3e04b90a`
+
+- Location: 37 files `audit_*` in `zed/selfhost/stage1_driver/tests/`.
+- Cause: their text-search helper compared `a.byte_at(i) else ..` with `needle.byte_at(j)`. The second call can
+  fail with `#outOfBounds`, and the comparison did not handle it, so the compiler rejected the files. Most of
+  the repository's regression tests for secret labels therefore checked nothing.
+- Fix: the second call now has its own `else` arm.
+- State after this change: 11 of the 37 still do not build because of other errors in their own helpers, and 4
+  exceed the build time limit I used. Of those that run, some exit with a nonzero failure code. The result of
+  each file is the same with the compiler from before and after this branch's label changes, so these are not
+  regressions from those changes. I have not investigated them yet; item 90 in `CLAUDE_AUDIT.md` lists them.
+
+### 91. Prove that secret `int` conversions cannot expose a BigInt handle (P0) - `46c10cab5`
+
+- Location: `emit_prim_to_int` and `emit_int_to_prim` in `zed/selfhost/stage1_driver/lower_int_prim.zed`.
+- Cause: since `327036aa5`, conversions between `int` and a fixed-width type are skipped for secret values in
+  `@cryptosafe` functions, because the runtime conversion branches on the value. That is only right if the value
+  is not a BigInt. Otherwise the function computed with the BigInt's internal handle, or returned a large `u64`
+  that was then read as a handle.
+- Fix: new module `lower_secret_words.zed`. Lowering records each skipped conversion, and when the function is
+  complete every one of them must be proved: the value comes from word arithmetic, constants, or parameters with
+  a declared range. What cannot be proved is a compile error that says to keep the width or declare a range.
+- RED: 16 of 22 cases in the test failed with `main`'s version: results such as 6504680288289816577 instead of a
+  sum, and leaked BigInts (exit 86).
+- Test: `scripts/tests/test_claude_p91_cryptosafe_secret_conversions_rtg.sh`; all cases pass after the fix. All
+  37 `@cryptosafe` modules of the repository compile.
+- Limits: a secret `int` parameter without a range can no longer be converted to a fixed width. Every mask or
+  shift on a secret `u64` is still rejected by the older `E_CRYPTOSAFE_UNBOUNDED_INT` check, although it is safe.
+
+### 94. Read the payload of `#syntaxError` as the integer it is (P2) - `e6a62f7ad`
+
+- Location: `t01` to `t05` in `zed/tests/port_rust_suites/grammar_codecs/`, and
+  `t12_struct_grammar_pe_compile_interval_set.zed` in `zed/tests/pure_zed_pre_retire_parity/`.
+- Cause: the tests matched `#syntaxError(e)` and read `e.pos`, but the payload is the position itself. Newer
+  versions of the compiler reject the field access, so the files did not build.
+- Fix: the pattern is now `#syntaxError(pos:)`, and `t12` uses `#syntaxError(_)`.
+- State after this change: `t01` and `t02` pass all checks. `t05` passes 1 of 3, and I have not yet looked at the
+  other two. `t03`, `t04` and `t12` use grammar features without a codec (item 96) and do not build.
+
+### 96. Reject grammars without a codec instead of returning the input (P0) - `72e2cdd8e`
+
+- Location: `lower_grammar_parse_or_any` in `zed/selfhost/stage1_driver/lower_grammar_codec.zed`, and the text
+  plan and scanner in `lower_grammar_codec_plan.zed`, `_lex.zed`, `_text.zed` and `_text_scan.zed`.
+- Cause, item 96: if a grammar could not be compiled, `parseText` and `parseBytes` fell through to a generic
+  runtime function that wrapped the input bytes and returned them as the parsed struct. Every input was
+  accepted, and reading a field read the wrong memory. `parseTextRecovering` always did this.
+- Cause, item 97: `int`, `f64` and `bool` fields of a text grammar were stored as pieces of text but typed as
+  numbers, so reading, updating or serializing such a field used an address as the number, or crashed.
+- Fix: a grammar type without a compiled codec is a compile error that lists the unsupported constructs. Scalar
+  text fields are converted when parsed and formatted when serialized. Token patterns that are sequences or
+  alternatives of literals, and repetition of a class, are compiled exactly.
+- RED: 14 of 18 cases of the test fail on v35 and on `main` at `327036aa5`. `V(x: 1, y: 2).serializeText`
+  exited 139.
+- Test: `scripts/tests/test_claude_p96_grammar_codec_rtg.sh`, all pass after the fix (4 are controls).
+- Programs that no longer build: corpus `07-json-parser` (recursive grammar; it built before but printed wrong
+  output), and 11 test files that use recursion, `sep`, tagged groups or `parseTextRecovering`. None of them
+  passed before: eight crashed (exit 139), and three passed only some of their checks (`t04` 0 of 3, `t11` 1 of
+  2, `t12` 2 of 3). The checks that did pass in `t11` and `t12` no longer run.
+- Changed existing test: `v37h_crypto_str_codec_rtg_tests.zed` expected a recursive JSON grammar to compile. It
+  now expects the error.
+- Limits: those constructs still have to be implemented. Ordered alternatives where one is a prefix of another
+  (`"a" | "ab"`) take the first match, whereas the specification wants them rejected. `f32` fields keep f64
+  precision, `inf` and `nan` are not parsed, and a constructor accepts 300 for a `u8` field.
+
+### 98. Do not guess the slot kinds of a box that was built elsewhere (P0) - `1fc2b0a05`
+
+- Location: `check_phi_slots` in `zed/selfhost/stage1_driver/ir_opt_sroa_phi_analyze.zed` and `check_grp_slots`
+  in `ir_opt_sroa_fip_v2_ext.zed` (both run at `-O2` and `-O3`).
+- Cause: where a box allocated in this function merges with a box from a call, a list element or a parameter,
+  the pass replaces the merged box by its slots. It assumed that the other box holds the same kinds of value as
+  the local one, added a retain on that assumption, and released the other box before its slots were used. If
+  the two boxes are different cases of a union, an integer payload was treated as a pointer.
+- Fix: a used slot of a box from elsewhere is unpacked only if it is an f64 or the program itself retains it.
+- RED: `zed/tests/v091_fuzz_suites/w169_14_grammar_binary_rtg_tests.zed` exits 139 at `-O2` and `-O3` and 0 at
+  `-O0` and `-O1`. The pass is unchanged since v35. After: 0 at all four levels.
+- Test: `zed/selfhost/stage1_driver/tests/claude_p98_phi_sroa_foreign_box_kinds_rtg_tests.zed` runs the real
+  passes on IR (10 checks; 6 are controls that must still be optimized). Before: 4 fail. After: 0.
+- Changed existing test: check 1 of `sroa_steal_devirt_fip_pmu_tests.zed` expected the unsafe rewrite. Its IR now
+  retains both loaded slots, which makes the rewrite valid, and it passes with the old and the new pass.
+- Limits: some merges that happened to be safe are no longer optimized. I have no small source program that
+  shows the crash; the evidence is the IR test and the w169_14 program.
+
+### 99. Do not release a raw 64-bit word as an `int` after merging two boxes (P1) - `2eae5d91e`
+
+- Location: `check_phi_slots` in `zed/selfhost/stage1_driver/ir_opt_sroa_phi_analyze.zed`, `check_grp_slots` in
+  `ir_opt_sroa_fip_v2_ext.zed` and `resolve_grp_slots` in `ir_opt_zero_alias_sroa_phi.zed`.
+- Cause: if one merged box holds an `int` in a slot and the other a raw word such as a `u64`, the merged slot was
+  released as an `int`. A raw word whose bits equal a BigInt handle would release an unrelated BigInt.
+- Fix: the merge is refused unless every box built here holds an `int` in that slot, or a value that is known not
+  to have the bits of a handle.
+- Test: `zed/selfhost/stage1_driver/tests/claude_p99_phi_sroa_mixed_int_kinds_rtg_tests.zed` runs the real passes
+  on IR (15 checks with controls). Before: 6 fail. After: 0.
+- Limits: found by reading the code for item 98. I have no source program that fails because of it.
+
+### 100. Print and parse a union of grammar structs with each member's own grammar (P0) - `2932c130a`
+
+- Location: `try_lower_union_text_parse` and `serializeText` lowering in
+  `zed/selfhost/stage1_driver/lower_grammar_codec.zed`.
+- Cause: `type Req = Get | Buy` with `Get` and `Buy` declared by text grammars had a union `parseText`, but no
+  union `serializeText`. The generic serializer ran instead and printed the stored fields, or a number for a
+  member with one field. The joined parse result was also not marked as reference counted, and a failed parse
+  reported the position of the last member tried instead of the furthest position reached.
+- Fix: `serializeText` of such a union selects the member's grammar by its tag. The joined parse result is marked
+  for reference counting, and the error position is the furthest one. The code is in the new module
+  `lower_grammar_codec_union.zed`.
+- RED (v35 and the branch before this commit): corpus program `30-client-server` prints wrong text.
+- Test: `scripts/tests/test_claude_p100_grammar_union_rtg.sh` runs a union program and that corpus program at
+  `-O0` and `-O3` with the strict and leak checks. Before: 4 of 4 fail. After: 4 of 4 pass.
+- Limits: a union that mixes grammar structs with other types still uses the generic serializer.
+
+### 104. Use the grammar of the right module when two modules declare the same name (P0) - `7ca797e38`
+
+- Location: the lookups of structs, token aliases and scalar aliases in
+  `zed/selfhost/stage1_driver/lower_grammar_codec_{names,plan,tok,bin_plan}.zed`.
+- Cause: a grammar was looked up by its bare name over all modules, and the first match was used. The names inside
+  a grammar were also resolved from the module that uses the struct, not from the one that declares it.
+- Fix: the new module `lower_grammar_codec_find.zed` resolves the name through the scope of the module and returns
+  the declaring module with the grammar, so that nested names are resolved there. The lookup callbacks that were
+  passed through the planners are no longer needed and are removed.
+- RED (v35 and the branch before this commit): with `struct G grammar { "aa" x: W }` in `ma` and
+  `struct G grammar { "bb" x: W }` in `mb`, a `G` of `mb` prints `aa 12`, not `bb 12`. Two binary structs of the
+  same name stop the build with "`ma::P.serializeBytes` is not supported", although each alone is supported.
+- Test: `scripts/tests/test_claude_p104_grammar_same_name_rtg.sh` at `-O0` and `-O3`. Before: 2 of 2 fail.
+  After: 2 of 2 pass.
+
+### 105. Give the fields of a grammar struct their real types (P0) - `341ed181b`
+
+- Location: `build_grammar_struct_layout` in `zed/selfhost/stage1_driver/check_struct.zed`.
+- Cause: every field of a grammar struct got the unknown type `#any` in the struct layout. Code that read a field
+  outside the grammar codec therefore handled it as a raw word.
+- Fix: the new module `lower_grammar_codec_layout.zed` takes the field types from the grammar plan (the one the
+  codec uses) and puts them in the layout after all units are checked. `StructLayout.is_grammar` keeps such a struct
+  in its boxed form, which the codec expects.
+- RED (before this commit): an `f64` field printed through `serializeText` gives its bits as an integer, a text
+  field prints without quotes, `0.0 == -0.0` is false for two fields, and a lambda over a field does not build.
+- Test: `scripts/tests/test_claude_p105_grammar_field_types_rtg.sh`, 10 programs at `-O0` and `-O3`. Before: 9 of
+  10 fail at each level. After: 20 of 20 pass with the strict reference-count and leak checks.
+- Changed behavior: a grammar struct with a float field is now rejected as a set element or map key
+  (`E_INVALID_KEY_TYPE`), as an ordinary struct already is.
+- Limits: a function without a declared return type that returns a grammar field can still get the type `#any`.
+  `int?` fields are still unsupported, and the error message for them is misleading.
+
+### 101b. Reduce, sum and scan float lists in the order the specification gives (P1) - `26038edda`
+
+- Location: `zed/selfhost/stage1_driver/lower_surface_ext.zed` and `s1_arr_sum_f64`, `s1_arr_reduce`, `s1_arr_scan1`
+  in the runtime; the two interpreters (`ws_eval_hof.zed`, `cli_ast_eval.zed`); the wasm runtime.
+- Cause: `design/03-core-calculus-and-semantics/03-collections-and-remapping.md` requires the "canonical tree" for
+  IEEE floats: `tree(x[0..<n]) = op(tree(x[0..<p]), tree(x[p..<n]))`, `p` = largest power of 2 below `n`. Every
+  backend folded from the left instead, so `.sum`, `>< op` and `.scan(op)` gave other last digits than specified.
+- Fix: new runtime functions `s1_arr_reduce_tree` and `s1_arr_scan1_tree`, and `s1_arr_sum_f64` in tree order, in
+  `s1_tail_float_tree_abi.zed`. `lower_float_tree.zed` selects them for float elements (also complex, quaternion and
+  octonion). `ws_float_tree.zed` and `ws_eval_hof_tree.zed` do the same for the interpreters.
+- RED (before this commit): `test_claude_p101_float_reduce_tree_rtg.sh` fails 18 of 20 checks, and
+  `ws_float_tree_rtg_tests.zed` 4 of 6.
+- Tests: both pass now (20 of 20 at `-O0` and `-O3` with the strict reference-count and leak checks; 6 of 6).
+  The numbers of `zed/corpus/04-running-variance` now agree with its expected output except for the text format.
+- Changed test: test 3 of `w271_simd_autopar_rtg_tests.zed` expected the left-to-right result `0.0`; it now expects
+  `254.0`, the result of the tree order, worked out by hand.
+- Changed behavior: float sums, reductions and scans can change in the last digits.
+- Cost: `.sum` on 1,000 floats takes 14 instructions per element instead of 4 (1.4 times the cycles). A scan with a
+  float element type takes O(n log n) operations in the worst case instead of O(n).
+- Limits: lists whose element type is unknown or a union still fold from the left. `.sum` and `.scan` on float lists
+  still fail to build for wasm with a clear error; `><` works. The interpreters choose the order from the values (all
+  floats), not from the declared type. `.sum` on `[f32]` is still rejected.
+- The unused exported function `wasm_hof_idx_empty` is removed. The runtime archive must be rebuilt.
+
+### 110. Number the stages of a codec chain from the position before the push (P3) - `7565da17c`
+
+- Location: `trace_chain_from` in `zed/selfhost/opt/codec_fuse_compose.zed`.
+- Cause: the loop read `.st_list.len` after `.st_list*.push(st)`. The compiler gives the new length there, so the
+  sink index and the edge ends were one too high, and a chain that filled `max_stages` lost its last edge. The
+  check that a carrier does not escape walks the edges, so it skipped that carrier.
+- Effect: small. The pass does not rewrite anything yet; it only counts chains and reports why it rejects them.
+- Fix: read the length once, before the push. This is right whichever meaning `.st_list` has after the push.
+- Test: `zed/selfhost/opt/tests/al_codec_types_compose_tests.zed` checks the indexes and the number of edges.
+  Exit 8 before, 0 after, at `-O1` and `-O3`.
+- Also changed: that file had no `main`, so nobody ran it. It has one now. One of its tests expected loops to be
+  recognized as codec stages, which an earlier fix (B132) removed on purpose; the test now expects none.
+
+### 112. Accept a test table after a function body that ends in a brace (P2) - `ccabd32b6`
+
+- Location: `inline_test_needs_semi` in `zed/selfhost/stage1_driver/test_eval_inline.zed`.
+- Cause: `zedc test` cuts the attached `test { .. }` table out of the source and puts `;` in its place, except
+  after `}`. That is right for `f() { .. }` but not for `f() = if c { a } else { b } test { .. }`, the form the
+  tooling spec itself uses (`clampUnit`). The next declaration then failed with `expected ;, found ..`.
+- Fix: after `}`, look back for the `=` of the declaration; an expression body gets its `;`.
+- Test: `zed/selfhost/stage1_driver/tests/inline_test_brace_body_rtg_tests.zed` (if, match and block bodies,
+  several in a row, and one that already has `;`). Exit 1 before, 0 after, at `-O1` and `-O3`.
+
+### 111. Compile the tests that `zedc test` runs (P1) - `49667beb9`
+
+- Location: `zed/selfhost/bins/zedc_host/host_driver.zed` and `host_x64_backend.zed`.
+- Cause: `zedc test` evaluated tests with a small interpreter (`stage1_driver/test_eval*.zed`) that has no structs,
+  lambdas, `match` on atoms, interpolation, floats or loops. Nearly every test failed with "unsupported .. in pure
+  evaluator", although it was valid. The specification asks for one lowering path and a check for leaked objects
+  (`05-compilation-and-runtime/04-codegen-and-targets.md:15`, `01-zir-and-memory.md:233`). 3,192 test files in this
+  repository have no `main`, so `zedc test` is the only way to run them.
+- Fix: new `host_test_run.zed`. It adds one `bool` function per test to the tested module, builds it with the same
+  pipeline as `zedc build`, and runs each test in its own process with the strict reference-count and leak checks.
+  A false result, a leak, a reference-count error, a crash and a stack overflow each have their own message.
+- RED: of 14 tests with ordinary code, 13 of them valid, only `1 + 2 == 3` passed; now all 13 pass.
+  `al_codec_types_compose_tests.zed` went from 0 of 4 to 4 of 4.
+- Test: `scripts/tests/test_claude_p111_zedc_test_native_rtg.sh`.
+- Changed behavior: a compile error in one test fails the whole file (the message names the test). `--compile-only`
+  now works; it was ignored. The optimization level comes from `ZED_OPT_LEVEL` (default 2). A test may now call the
+  operating system as far as its module's `PortCaps` allow.
+- Limits: results are not cached. `zedc cover` and `zedc bench` still use the small interpreter (item 113).
+
 ### 4, 18. Fixed on `main` in `44cfb81c6`
 
 - 4: `main` with a `Utf8String`, `bool`, `f64`, `u128`, list or tuple result was accepted and exited with an unrelated
@@ -890,17 +1098,15 @@ and others), and in the lowering of long `&&` chains. Measured for 8 times the l
 instructions, `++` 13.1, `else if` 35.3. The target is 9.5. Proposed fix: pop from the end of a list that has one
 owner, as in item 70.
 
-### 67. Six programs in `zed/corpus` do not build (P2)
+### 67. Four programs in `zed/corpus` do not give the expected output (P1)
 
-They fail on v35 and on this branch. `variants/20-taint-error` is meant to fail and is not counted.
+Checked by running each program with its `.in` file and comparing the output with its `.out` file. My earlier
+comparisons ran the programs without input and missed these failures. All four also fail on v35.
 
-- `17-sensor-pipeline`, `18-socket-wordfreq`, `29-late-dedup`: `window` has no `time:` option. Proposed fix:
-  implement it.
-- `07-json-parser`: the result type of a lambda passed to `map` is not inferred (`main.zed:13`).
-- `30-client-server`: a closure parameter without a type cannot be interpolated. Proposed fix: same as item 56.
-- `20-taint`: false `E_TAINT_RETURN_VIOLATION`. A comprehension or `.map` over a tainted list counts as tainted
-  even if every element of the result is sanitized or constant. Proposed fix: take the taint of the elements from
-  the body. This needs a decision on whether the length of a tainted list is itself tainted.
+- `04`: prints `2` where the expected output has `2.0`, see item 101.
+- `07-json-parser`: now rejected, because its recursive grammar has no codec (item 96). Before, it built and
+  printed wrong output.
+- `15-spreadsheet`: item 102. `19-bank-ledger`: item 103.
 
 ### 68. `zedc fmt --check` prints the name of a missing file twice (P3)
 
@@ -935,3 +1141,85 @@ used throughout the lowering, so it needs a decision first.
 `f(s: int with taint(#secret), k: bool) -> (int with taint(#secret)) | #none = if k then s else #none;` fails
 with E_TAINT_RETURN_VIOLATION although the declared result permits the label. v35 does the same. Proposed fix: in
 `check_fn_ret_facets` (`static_ext_calls.zed`) compare the labels member by member.
+
+### 92. `@export_c` functions trust the upper bits of narrow arguments and mishandle `f32` (P1)
+
+- Reproducer: export `widen(x: i32) -> int = int(x) * 2;` and call it from C compiled with `gcc -O2`. The C ABI
+  leaves the upper 32 bits of the register undefined, so `widen(-21)` gave 8589934550 instead of -42.
+  `mulf(1.5f, 2.0f)` with `f32` parameters gave 0 instead of 3.
+- Location: `emit_fn_params_box_vals_impl` in `lower_box_aux.zed`. `main` fixed `i32` for wasm only.
+- Proposed fix: extend narrow integers and `bool` on entry; reject `f32` in an exported signature until it is
+  passed in the right registers.
+
+### 93. Narrow results of `@foreign` functions are not normalized, and `f32` is passed wrongly (P1)
+
+- Reproducer: a C function `unsigned char f(void)` that leaves 300 in the register gives 300 instead of 44; a C
+  function returning `float` 3 gives 1.48e-321.
+- Location: `aux_emit_foreign_fn_call` in `lower_call_args_aux.zed`.
+- Proposed fix: narrow the result to the declared width, and convert `f32` arguments and results.
+
+### 101. The text of a whole `f64` differs from the corpus (P2, needs a decision)
+
+The compiler prints `2` for `2.0` and a long decimal for large values; `zed/corpus` program `04` expects `2.0`
+and `8.26446280991735e30`. I found no rule for this in the specification. Proposed fix: decide on the format,
+write it in the specification, then change the formatter or the expected output.
+
+### 102. Corpus program `15-spreadsheet` prints nothing (P1)
+
+Expected seven lines starting with `A1=5`. The program uses `m.stdin::domain`, `run::frames` and `Map.patch`. The
+cause is not found yet.
+
+### 103. Corpus program `19-bank-ledger` crashes (P0)
+
+Exit 139. v35 does not build it. The program patches a map whose values are a union of `int` and failure atoms,
+with patches returned by a function. The cause is not found yet.
+
+### 106. A binary grammar struct accepts values its fields cannot hold (P2)
+
+`H(a: 300)` is accepted for a field `a: u8`, and `serializeBytes` writes the low 8 bits, so
+`parse(serialize(v)) != v`. v35 does the same. Proposed fix: check the range when the struct is built.
+
+### 107. Grammar constructs that are specified but not built (P2)
+
+The compiler rejects these since item 96: recursion, `sep`, `?`, `(u8 | u16) with tagged(..)`, nested binary structs
+with `X* with length(count)`, and `parseTextRecovering`. Two more limits are accepted without an error:
+`("a" | "ab")` always takes the first match, and `any*` followed by a literal never matches. About 24,000 lines
+under `selfhost/syntax/user_grammar/` and `selfhost/rt/user_grammar_full/` implement a fuller grammar engine, but
+no shipped program reaches them. Proposed fix: connect that engine, or delete it and reject the two cases above.
+
+### 108. `@cryptosafe` rejects every operation on a secret `u64` (P2)
+
+`x.bitAnd(255)` on a secret `u64` fails with E_CRYPTOSAFE_UNBOUNDED_INT although the type bounds the value. v35 does the
+same. `eval_cs_int_interval` in `static_crypto_iv.zed` knows no range for fixed-width types. Workaround: a range
+type such as `int[0..=4294967295]`. Proposed fix: return the range of the fixed-width type.
+
+### 109. After `x*.m(..)`, a bare `x` in the same loop step reads the new value (P0, needs a decision)
+
+- The specification says `.xs*.push(v)` means `.xs' = .xs.push(v)`, and that bare `.xs` keeps the value from before
+  the step (`design/03-core-calculus-and-semantics/04-generations-and-recursion.md`, lines 30-43, 174 and 193; the
+  authoring guide, lines 295-300, says the same).
+- Observed: `.xs*.push(.acc); .acc' = 100 + .xs.len;` gives `{[0,101,102],103}` after three steps. Written as
+  `.xs' = .xs.push(.acc); ..` it gives `{[0,100,101],102}`. All levels from `-O0` to `-O3` and v35 do the same.
+- Cause: `step_mut_method_done` in `zed/selfhost/stage1_driver/lower_rt_coll.zed` binds the result to the bare name
+  as well as to the primed name.
+- Who depends on it: `zed/lib/format/ini_env.zed:173,182`, `zed/lib/coreutils/tree_dir_render.zed:121`,
+  `zed/backend/arm64_full/coff64.zed:360` and about ten test files need the new value. Item 110 was a place that
+  needed the old value.
+- Recommendation: follow the specification. Bind only the primed name, remove the marker `"*" ++ root` and its two
+  users (`lower_ctrl.zed:395`, `rc_live_steps_v4_ext.zed:329`), do the same in `ws_eval_mut.zed`, and rewrite the
+  places above to read `.xs'`. Not changed yet, because it changes the meaning of existing programs.
+
+### 113. `zedc cover`, `zedc bench` and the wasm playground still evaluate tests with the small interpreter (P2)
+
+- `zed/selfhost/stage1_driver/test_eval*.zed` knows integers, strings and simple calls. Item 111 replaced it for
+  `zedc test`. Still using it: `host_subcommands_ext.zed` (`cover`), `run_src_cmd_bench.zed` and `cli_bench_live.zed`
+  (`bench`), stage1's `main.zed`, `zedc_full/compiler_cli_core.zed` and `zedc_full/wasi_main.zed`.
+- Proposed fix: let `cover` and `bench` build and run native code like `host_test_run.zed`. In wasm, use the
+  workspace interpreter `ws_eval*.zed`.
+
+### 114. A stack overflow ends a program with a bare segmentation fault (P2)
+
+`deep(n) = 1 + deep(n - 1)` with a large `n` ends with signal 11 (exit 139) and no message, at `-O0` and `-O2`; v35
+does the same. The specification asks for exit 3 (`06-ports-capabilities-and-units.md:238`) and a diagnosis from a
+signal handler on its own stack (`01-zir-and-memory.md:259`). Proposed fix: install such a handler in the start code
+that compares the fault address with the guard page, prints one line, and exits 3.
