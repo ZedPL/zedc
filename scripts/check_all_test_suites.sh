@@ -916,14 +916,17 @@ run_list_counts() {
 
   # Fail-closed 100% test-file discovery completeness check across ALL of zed/.
   local cov_check
-  cov_check="$(node - "$corpus_root" <<'NODECOV'
+  cov_check="$({
+    for suite in tests selfhost backend lib corpus extended; do
+      discover_suite_files "$suite" || exit 1
+    done
+  } | node -e '
 const fs = require("node:fs");
 const path = require("node:path");
 
-const corpusRoot = process.argv[2].replace(/\/+$/, "");
 const testNameRe = /(?:_test[^/]*\.zed$|^tests\.zed$)/;
 const allPattern = new Set();
-const discovered = new Set();
+const discovered = new Set(fs.readFileSync(0, "utf8").split("\n").filter(Boolean));
 
 function walk(dir) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
@@ -937,16 +940,6 @@ function walk(dir) {
       const top = parts.length >= 2 ? parts[1] : "";
       const isTestPat = top === "tests" || p.includes("/tests/") || testNameRe.test(f);
       if (isTestPat) allPattern.add(p);
-      const inCore =
-        top === "tests" ||
-        p.startsWith(`${corpusRoot}/`) ||
-        ((top === "selfhost" || top === "backend" || top === "lib") &&
-          (p.includes("/tests/") ||
-            f.endsWith("_test.zed") ||
-            f.endsWith("_tests.zed") ||
-            f === "tests.zed"));
-      const inExt = !inCore && (p.includes("/tests/") || testNameRe.test(f));
-      if (inCore || inExt) discovered.add(p);
     }
   }
 }
@@ -959,8 +952,7 @@ if (missed.length > 0) {
 console.log(
   `DISCOVERY_COVERAGE_CHECK: all_zed_test_pattern_files=${allPattern.size} discovered_test_files=${allPattern.size - missed.length} coverage=100%`,
 );
-NODECOV
-)"
+')"
   echo "$cov_check"
   echo "================================================================"
   printf 'TOTAL_DISCOVERED_TEST_AND_CORPUS_FILES=%d\n' "$grand_total"
