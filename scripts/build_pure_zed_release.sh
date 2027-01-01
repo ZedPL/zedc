@@ -5934,8 +5934,12 @@ cmd_sync_commit() {
       sync_zedc_full_build_commit "$commit_val" "$CLI_PARSE_FLAGS_ZED"
     fi
   else
-    [ -n "$cli_targets_file" ] && sync_build_commit "$commit_val" "$cli_targets_file"
-    [ -n "$cli_parse_flags_file" ] && sync_zedc_full_build_commit "$commit_val" "$cli_parse_flags_file"
+    if [ -n "$cli_targets_file" ]; then
+      sync_build_commit "$commit_val" "$cli_targets_file"
+    fi
+    if [ -n "$cli_parse_flags_file" ]; then
+      sync_zedc_full_build_commit "$commit_val" "$cli_parse_flags_file"
+    fi
   fi
 }
 
