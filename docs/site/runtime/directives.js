@@ -1,7 +1,7 @@
 // Declarative //@control and //@output comment directive parser, stripper,
 // and two-way binding helpers for live Zed documentation examples.
 
-import { highlightZed } from '../highlight.js';
+import { tokenizeSegments } from '../highlight.js';
 
 function parseAttrMap(rest) {
   const attrs = {};
@@ -33,18 +33,7 @@ function toFinite(val, fallback) {
   return Number.isFinite(n) ? n : fallback;
 }
 
-const HTML_UNESCAPE_RE = /&(?:amp|lt|gt|quot);/g;
-const HIGHLIGHT_SPAN_RE = /<span class="tok-([a-z]+)">([\s\S]*?)<\/span>/g;
 const PLAIN_SUBTOKEN_RE = /(\s+)|([A-Za-z_][A-Za-z0-9_]*)|([\s\S])/g;
-
-function unescapeHighlightHtml(html) {
-  return html.replace(HTML_UNESCAPE_RE, (ent) => {
-    if (ent === '&amp;') return '&';
-    if (ent === '&lt;') return '<';
-    if (ent === '&gt;') return '>';
-    return '"';
-  });
-}
 
 function pushPlainSubtokens(tokens, raw, baseOffset) {
   let offset = baseOffset;
@@ -57,7 +46,6 @@ function pushPlainSubtokens(tokens, raw, baseOffset) {
     tokens.push({ start: offset, end: offset + text.length, cls, text });
     offset += text.length;
   }
-  return offset;
 }
 
 /**
@@ -66,29 +54,11 @@ function pushPlainSubtokens(tokens, raw, baseOffset) {
  * never misread as bindings or statement delimiters.
  */
 function tokenizeSource(src) {
-  const html = highlightZed(src);
   const tokens = [];
-  let htmlPos = 0;
-  let offset = 0;
-  HIGHLIGHT_SPAN_RE.lastIndex = 0;
-
-  while (true) {
-    const m = HIGHLIGHT_SPAN_RE.exec(html);
-    if (!m) break;
-    if (m.index > htmlPos) {
-      const plain = unescapeHighlightHtml(html.slice(htmlPos, m.index));
-      offset = pushPlainSubtokens(tokens, plain, offset);
-    }
-    const cls = m[1];
-    const text = unescapeHighlightHtml(m[2]);
-    tokens.push({ start: offset, end: offset + text.length, cls, text });
-    offset += text.length;
-    htmlPos = m.index + m[0].length;
-  }
-
-  if (htmlPos < html.length) {
-    const plain = unescapeHighlightHtml(html.slice(htmlPos));
-    pushPlainSubtokens(tokens, plain, offset);
+  for (const { start, end, cls } of tokenizeSegments(src)) {
+    const text = src.slice(start, end);
+    if (cls) tokens.push({ start, end, cls, text });
+    else pushPlainSubtokens(tokens, text, start);
   }
   return tokens;
 }
@@ -105,11 +75,11 @@ function nextNonTriviaIndex(tokens, startIdx) {
   return idx;
 }
 
-function findBindingSpan(code, varName) {
+function findBindingSpan(code, varName, scannedTokens) {
   const src = String(code ?? '');
   if (!varName) return null;
 
-  const tokens = tokenizeSource(src);
+  const tokens = scannedTokens ?? tokenizeSource(src);
   const braceStack = [];
   let nestedFallback = null;
   let prevNonTrivia = null;
@@ -267,7 +237,7 @@ export function writeBindingValue(code, varName, newExpr) {
 export function parseDirectives(rawSource) {
   const source = String(rawSource ?? '');
   const lines = source.split('\n');
-  const commentStarts = new Set(tokenizeSource(source)
+  const commentStarts = new Set(tokenizeSegments(source)
     .filter((tok) => tok.cls === 'comment')
     .map((tok) => tok.start));
   const controls = [];
@@ -327,8 +297,9 @@ export function parseDirectives(rawSource) {
   }
   const visibleCode = visible.join('\n');
 
+  const tokens = controls.length ? tokenizeSource(visibleCode) : [];
   for (const ctrl of controls) {
-    const bound = readBindingValue(visibleCode, ctrl.name);
+    const bound = findBindingSpan(visibleCode, ctrl.name, tokens)?.value ?? null;
     if (bound !== null) {
       ctrl.initialValue = bound;
     } else if (ctrl.defaultValue !== null) {

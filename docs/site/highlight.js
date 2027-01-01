@@ -111,7 +111,7 @@ function scanNestedBlockComment(source, startIdx) {
   return pos;
 }
 
-function tokenizeSegments(source) {
+export function tokenizeSegments(source) {
   const segs = [];
   let last = 0;
   TOKEN_RE.lastIndex = 0;
