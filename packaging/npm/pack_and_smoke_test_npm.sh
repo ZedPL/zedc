@@ -105,7 +105,8 @@ CANONICAL_BACKEND_STEMS=(
 
 # Verify zero forbidden package/bin/lib or package/bin/lib64 entries across ALL 6 packed platform tarballs.
 for plat_tgz in "${OUT_TARBALLS_ABS}/platforms"/*.tgz; do
-  if tar -tzf "$plat_tgz" | grep -Eq '^package/bin/lib(64)?(/|$)'; then
+  entries="$(tar -tzf "$plat_tgz")"
+  if grep -Eq '^package/bin/lib(64)?(/|$)' <<< "$entries"; then
     die "forbidden package/bin/lib or package/bin/lib64 path present in ${plat_tgz}"
   fi
 done
@@ -119,7 +120,7 @@ if [ "$REQUIRE_CROSS" = "1" ] || [ -e "${HOST_BIN_DIR}/bin/zedc-cross" ]; then
   CHECK_BINS=(zedc zedc-cross zedi zedsh)
 fi
 for bin in "${CHECK_BINS[@]}"; do
-  if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "^-rwxr-xr-x .*package/bin/${bin}$"; then
+  if ! grep -Eq "^-rwxr-xr-x .*package/bin/${bin}$" <<< "$TAR_LISTING"; then
     die "expected 0755 executable mode for package/bin/${bin} in ${HOST_TGZ}"
   fi
 done
@@ -127,10 +128,10 @@ done
 CHECK_PURE_RT=0
 if [ "$REQUIRE_PURE_RT" = "1" ] || [ -s "${HOST_BIN_DIR}/lib/zed/rt/libzed_rt_pure.a" ] || [ -s "${HOST_BIN_DIR}/lib/zed/rt/zed_start.o" ]; then
   CHECK_PURE_RT=1
-  if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "package/lib/zed/rt/libzed_rt_pure\.a$"; then
+  if ! grep -Eq "package/lib/zed/rt/libzed_rt_pure\.a$" <<< "$TAR_LISTING"; then
     die "expected package/lib/zed/rt/libzed_rt_pure.a in ${HOST_TGZ}"
   fi
-  if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "package/lib/zed/rt/zed_start\.o$"; then
+  if ! grep -Eq "package/lib/zed/rt/zed_start\.o$" <<< "$TAR_LISTING"; then
     die "expected package/lib/zed/rt/zed_start.o in ${HOST_TGZ}"
   fi
 fi
@@ -139,12 +140,12 @@ CHECK_BACKENDS=0
 HOST_BACKENDS=("${HOST_BIN_DIR}/lib/zed/backends"/libzed_*)
 if [ "$REQUIRE_BACKENDS" = "1" ] || [ "${#HOST_BACKENDS[@]}" -gt 0 ]; then
   CHECK_BACKENDS=1
-  if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "^-rwxr-xr-x .*package/lib/zed/backends/libzed_"; then
+  if ! grep -Eq "^-rwxr-xr-x .*package/lib/zed/backends/libzed_" <<< "$TAR_LISTING"; then
     die "expected 0755 package/lib/zed/backends/libzed_* in ${HOST_TGZ}"
   fi
   if [ "$REQUIRE_BACKENDS" = "1" ]; then
     for stem in "${CANONICAL_BACKEND_STEMS[@]}"; do
-      if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "^-rwxr-xr-x .*package/lib/zed/backends/${stem}\\${HOST_DYLIB_EXT}$"; then
+      if ! grep -Eq "^-rwxr-xr-x .*package/lib/zed/backends/${stem}\\${HOST_DYLIB_EXT}$" <<< "$TAR_LISTING"; then
         die "expected 0755 package/lib/zed/backends/${stem}${HOST_DYLIB_EXT} in ${HOST_TGZ}"
       fi
     done
@@ -154,13 +155,13 @@ fi
 CHECK_LIBZED=0
 if [ "$REQUIRE_LIBZED" = "1" ] || [ -d "${HOST_BIN_DIR}/lib/libzed" ]; then
   CHECK_LIBZED=1
-  if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "package/lib/libzed/\\.zed_meta$"; then
+  if ! grep -Eq "package/lib/libzed/\\.zed_meta$" <<< "$TAR_LISTING"; then
     die "expected package/lib/libzed/.zed_meta in ${HOST_TGZ}"
   fi
-  if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "^-rwxr-xr-x .*package/lib/libzed/libzed\\${HOST_DYLIB_EXT}$"; then
+  if ! grep -Eq "^-rwxr-xr-x .*package/lib/libzed/libzed\\${HOST_DYLIB_EXT}$" <<< "$TAR_LISTING"; then
     die "expected 0755 package/lib/libzed/libzed${HOST_DYLIB_EXT} in ${HOST_TGZ}"
   fi
-  if ! printf '%s\n' "$TAR_LISTING" | grep -Eq "package/scripts/stamp_libzed\\.cjs$"; then
+  if ! grep -Eq "package/scripts/stamp_libzed\\.cjs$" <<< "$TAR_LISTING"; then
     die "expected package/scripts/stamp_libzed.cjs in ${HOST_TGZ}"
   fi
 fi
