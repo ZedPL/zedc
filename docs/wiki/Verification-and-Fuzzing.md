@@ -5,13 +5,20 @@ This wiki guide outlines the 100% pure-Zed (`0` `.py` files) verification stack 
 ## Verification Layers at a Glance
 
 ```mermaid
+%%{init: {'flowchart': {'wrappingWidth': 280, 'padding': 16, 'nodeSpacing': 28, 'rankSpacing': 36}}}%%
 flowchart LR
-    L0["Zero-Python & Evergreen Docs Gates (check_zero_python.zed, verify_evergreen_docs.zed)"]
-    L1["Pure-Zed RTG Tests (5,957+ files)"]
-    L2["Lean 4 --trust=0 Proofs (1,085 modules)"]
-    L3["--valgrind-slab Memcheck + Strict Slab (0 leaks)"]
-    L4["Bootstrapped Self-Fuzzer (16 generators)"]
-    L5["933-Benchmark 1/2/4/8-Core C Parity Gate"]
+    L0["`**Zero-Python & Evergreen Docs**
+    check&#95;zero&#95;python.zed & verify&#95;evergreen&#95;docs.zed`"]
+    L1["`**Pure-Zed RTG Tests**
+    5,957+ test files`"]
+    L2["`**Lean 4 --trust=0 Proofs**
+    1,085 modules`"]
+    L3["`**--valgrind-slab + Strict Slab**
+    0 errors, 0 leaks`"]
+    L4["`**Bootstrapped Self-Fuzzer**
+    16 pure-Zed generators`"]
+    L5["`**933-Benchmark C Parity Gate**
+    1 / 2 / 4 / 8-Core bit-exact`"]
     L0 --> L1 --> L2 --> L3 --> L4 --> L5
 ```
 

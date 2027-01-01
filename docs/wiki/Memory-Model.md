@@ -36,13 +36,21 @@ and drives $v$ as far **downward** in runtime cost as Zed's isolated tiny-TCB ve
 | **Tier 4d** | `Placed::Heap` | `Dynamic` ($\text{rc} \ge 1$) | Standard Perceus RC & CoW |
 
 ```mermaid
+%%{init: {'flowchart': {'wrappingWidth': 420, 'padding': 16, 'nodeSpacing': 28, 'rankSpacing': 36}}}%%
 flowchart TD
-    SRC["Zed Source (Pure Values, Zero Aliasing)"] --> ZIR["ZIR RVSDG + EdgeFacts + Perceus ModuleRcPlan"]
-    ZIR --> P1["Axis I: Cross-Function Algebraic & Codec Fusion (Laws M1-M6)"]
-    P1 --> P2["Axis II: Inter-Procedural SROA, StackLocal & RegionArena Placement"]
-    P2 --> P3["Axis III: StaticCard Lattice & Polyvariant RC Specialization"]
-    P3 --> CERT["Tiny-TCB Fail-Closed Verifiers (O(V+E) BLAKE3 Certificates, ir_validate, mop_verify)"]
-    CERT --> CG["Pure-Zed Native / Wasm Codegen + Unconditional rc==1 Shims + Zero-libc Slab Runtime"]
+    SRC["`**Zed Source**
+    Pure Values, Zero Aliasing`"] --> ZIR["`**ZIR RVSDG + EdgeFacts**
+    Perceus ModuleRcPlan`"]
+    ZIR --> P1["`**Axis I: Algebraic & Codec Fusion**
+    Cross-Function Producer/Consumer Deforestation (Laws M1–M6)`"]
+    P1 --> P2["`**Axis II: Placement Collapse**
+    Inter-Procedural SROA, StackLocal & RegionArena Placement`"]
+    P2 --> P3["`**Axis III: Ownership Specialization**
+    StaticCard Lattice & Polyvariant RC Specialization`"]
+    P3 --> CERT["`**Tiny-TCB Fail-Closed Verifiers**
+    O(V+E) BLAKE3 Certificates, ir&#95;validate, mop&#95;verify`"]
+    CERT --> CG["`**Pure-Zed Native / Wasm Codegen**
+    Unconditional rc == 1 Shims & Zero-libc Slab Runtime`"]
 ```
 
 ---
@@ -95,6 +103,7 @@ Compiled Zed binaries link against the pure-Zed Zero-C-Shim runtime (`libzed_rt_
 In C++ and Rust (RAII / `Drop`), values stay alive until the closing `}` of their lexical scope unless manually moved or `drop()`ped. In Go, Java, and JavaScript (tracing GC), dead objects linger until the collector runs. In Zed, **exact last-use deallocation** frees—or hands directly to `#tryReuse`—the instant the final use completes, minimizing peak RSS and keeping hot slab cells in L1/L2 cache:
 
 ```mermaid
+%%{init: {'sequence': {'wrap': true, 'width': 220, 'boxMargin': 12}}}%%
 sequenceDiagram
     participant Code as Execution Timeline
     participant Zed as Zed (Exact Last-Use Perceus)
@@ -104,15 +113,15 @@ sequenceDiagram
     Code->>Zed: Allocate buffer A (rc = 1)
     Code->>RAII: Allocate buffer A
     Code->>GC: Allocate buffer A
-    Code->>Zed: Final read of A -> immediate drop / in-place reuse
+    Code->>Zed: Final read of A → immediate drop / in-place reuse
     Note over Zed: A is freed or reused NOW (min peak RSS)
     Code->>RAII: Final read of A (still held in scope)
     Code->>GC: Final read of A (unreachable, still resident)
     Code->>Zed: Heavy loop / allocate B (reuses A's hot cache line)
     Code->>RAII: Heavy loop / allocate B (A + B both live)
     Code->>GC: Heavy loop / allocate B (A + B both live)
-    Code->>RAII: Scope exit "}" -> Drop A
-    Code->>GC: Later GC cycle -> Mark & Sweep A (pause / overhead)
+    Code->>RAII: Scope exit "}" → Drop A
+    Code->>GC: Later GC cycle → Mark & Sweep A (pause / overhead)
 ```
 
 ---
@@ -126,12 +135,18 @@ When a value must materialize on the heap (`Placed::Heap`), classical Perceus st
 Zed's memory planner (`zed/selfhost/zir/memory_plan{,_eval,_ops,_rc,_ctrl}.zed`) assigns every ZIR `ValueId` an element in the bounded height-2 monotone join-semilattice `StaticCard`:
 
 ```mermaid
+%%{init: {'flowchart': {'wrappingWidth': 320, 'padding': 16, 'nodeSpacing': 32, 'rankSpacing': 40}}}%%
 flowchart TB
-    DYN["Dynamic (rc &ge; 1)<br/><i>Top: Standard Perceus RC &amp; CoW</i>"]
-    UNIQ["Unique (rc == 1)<br/><i>Unconditional in-place update &amp; drop_unique</i>"]
-    BORR["Borrowed<br/><i>Read-only dominated view: 0 Dup, 0 Drop</i>"]
-    SHRD["KnownShared (rc &ge; 2)<br/><i>Branchless rc -= 1, 0 free branch</i>"]
-    SCAL["Scalar (Unboxed / Unreachable)<br/><i>Bottom: Identity element for join</i>"]
+    DYN["`**Dynamic (rc ≥ 1)**
+    *Top: Standard Perceus RC & CoW*`"]
+    UNIQ["`**Unique (rc == 1)**
+    *Unconditional in-place update & drop&#95;unique*`"]
+    BORR["`**Borrowed**
+    *Read-only dominated view: 0 Dup, 0 Drop*`"]
+    SHRD["`**KnownShared (rc ≥ 2)**
+    *Branchless rc -= 1, 0 free branch*`"]
+    SCAL["`**Scalar (Unboxed / Unreachable)**
+    *Bottom: Identity element for join*`"]
 
     SCAL --> UNIQ
     SCAL --> BORR
@@ -174,9 +189,9 @@ Alongside `StaticCard` elision, Zed's static checker and IR optimizer eliminate 
 | **Borrowed ADT / Match Payloads** | `ir_opt_adt_borrow_match.zed` | Elides redundant `s1_rc_dup(payload)` + `s1_rc_drop(payload)` pairs on ADT/tagged-union payload loads across read-only `match` arms whenever the outer ADT stays live and unmutated. |
 | **Immortal / Static Constants (`rc = -1`)** | `s1_abi_slab_rc.zed` (`slab_const_is_immortal_leaf`), `PERCEUS_RC_IMMORTAL = -1` | Constant literals and non-escaping stack closures carry `rc = -1`; `dup`/`drop` skip memory writes entirely (zero cache-line dirtying, zero atomic traffic). |
 | **Generalized Outcome-Disjoint Restitution & Tree Reuse** | `zed/selfhost/zir/rc/outcome_disjoint.zed` (`OutcomeDisjointRestitution`) | Fallible updates like `xs.set(i, v) else #outOfBounds -> @sentinel xs` pass `xs` at `rc == 1` with zero speculative `#dup`; `#restitute` restores ownership along the error arm, preserving `TryReuse` / `DropResidual` on recursive trees. |
-| **Region-Dominated Borrow & `Card == 1` Headerless Values** | `zed/selfhost/opt/rc_specialize/{region_borrow,card1_elision}.zed` | Replaces $2K$ `dup`/`drop` pairs across dominated `ParFork`/`Gamma` read consumers with `0` interior RC ops, and strips the `S1RcHdr` (`16 -> 0 B`) on non-escaping linear `#card1Linear` heap cells (`BeyondPerceusSound.lean`). |
+| **Region-Dominated Borrow & `Card == 1` Headerless Values** | `zed/selfhost/opt/rc_specialize/`{ `region_borrow`, `card1_elision` }`.zed` | Replaces $2K$ `dup`/`drop` pairs across dominated `ParFork`/`Gamma` read consumers with `0` interior RC ops, and strips the `S1RcHdr` (`16 -> 0 B`) on non-escaping linear `#card1Linear` heap cells (`BeyondPerceusSound.lean`). |
 | **Static `UNIQ=1` CoW Elision & Preheader Hoisting** | `ir_opt_arr_uniq.zed`, `ssa_ump_elide.zed` | Deletes runtime `rc == 1` checks and cold clone blocks for certified unique arrays, hoisting `rc == 1`, `len`, and `data_p` out of counted loops. |
-| **Low-ZIR Final RC Peephole, Loop Hoist & Slab Fastpath** | `low_zir_peephole_cfg_rc.zed`, `zed/selfhost/opt/lowzir_peep/{rc_loop_hoist,slab_bump_fastpath,fat_slice_sroa,tagged_union_niche}.zed` | Cancels adjacent `dup`/`drop` pairs, elides immortal-const RC calls, hoists loop-invariant RC checks, and lowers hot slab bump allocations directly in Low-ZIR (`@cryptosafe`-safe, gated by `ir_validate`). |
+| **Low-ZIR Final RC Peephole, Loop Hoist & Slab Fastpath** | `low_zir_peephole_cfg_rc.zed`, `zed/selfhost/opt/lowzir_peep/`{ `rc_loop_hoist`, `slab_bump_fastpath`, `fat_slice_sroa`, `tagged_union_niche` }`.zed` | Cancels adjacent `dup`/`drop` pairs, elides immortal-const RC calls, hoists loop-invariant RC checks, and lowers hot slab bump allocations directly in Low-ZIR (`@cryptosafe`-safe, gated by `ir_validate`). |
 
 ### 2.3 Polyvariant Perceus Ownership Specialization (`UMP-2`)
 
@@ -244,10 +259,15 @@ update_nested(grid: [[<b>f64</b>]], chunks: [Chunk], c: <b>int</b>, v: <b>f64</b
 Values that do not vanish through stream fusion descend the `StaticPlacement` hierarchy (`zed/selfhost/zir/memory_plan.zed`, `ir_opt_tier23_driver.zed`):
 
 ```mermaid
+%%{init: {'flowchart': {'wrappingWidth': 260, 'padding': 16, 'nodeSpacing': 30, 'rankSpacing': 36}}}%%
 flowchart LR
-    R["Tier 1: Register (SROA)<br/>0 B heap, 0 B stack, 0 RC"] --> S["Tier 2: StackLocal<br/>Frame-scoped, 0 RC header"]
-    S --> A["Tier 3: RegionArena / sret<br/>Bump alloc, O(1) rewind, 0 RC"]
-    A --> H["Tier 4: Heap (Slab / Pool)<br/>Borrowed -> Unique -> KnownShared -> Dynamic"]
+    R["`**Tier 1: Register (SROA)**
+    0 B heap, 0 B stack, 0 RC`"] --> S["`**Tier 2: StackLocal**
+    Frame-scoped, 0 RC header`"]
+    S --> A["`**Tier 3: RegionArena / sret**
+    Bump alloc, O(1) rewind, 0 RC`"]
+    A --> H["`**Tier 4: Heap (Slab / Pool)**
+    Borrowed → Unique → KnownShared → Dynamic`"]
 ```
 
 1. **Inter-Procedural Scalar Replacement of Aggregates (`UMP-3A`, `Elided::Scalarized`):** Small non-escaping structs, tuples, records (`1..=16` fields), fixed-key small maps (`1..=8` constant scalar keys), tagged unions (`NichedI64`, `NichedPtr`, `NichedF64`), and closures across direct call boundaries or loop-carried `Theta` state flatten into unboxed scalar SSA registers and `GammaTupleSplitTree` returns (`zed/selfhost/opt/{interproc_sroa/,loop_record_sroa.zed,certify_inline_sroa.zed}`, certified by `verify_interproc_sroa_cert`) — delivering **`17.42x`** measured Core-0 PMU speedup on loop-carried SROA workloads and **`4.03x`** from `ParFork` scalar elision.
@@ -315,21 +335,22 @@ sum_scaled(xs: [<b>f64</b>], scale: <b>f64</b>) -&gt; <b>f64</b> =
     xs.map(x -&gt; x * scale).orderedValues &gt;&lt; (+) <b>else</b> <b>#empty</b> -&gt; <b><i>@sentinel</i></b> 0.0;</code></pre>
 
 ```mermaid
+%%{init: {'flowchart': {'wrappingWidth': 360, 'padding': 16, 'nodeSpacing': 28, 'rankSpacing': 36}}}%%
 flowchart TD
     subgraph Unfused["Naive Execution (Other Languages: 3 Heap Allocations)"]
-        U1["Stage 1: for i in 0..n (Heap Alloc Array 1)"] --> U2["Stage 2: .where(even) (Heap Alloc Array 2)"]
-        U2 --> U3["Stage 3: .map(x * x) (Heap Alloc Array 3)"]
-        U3 --> U4["Stage 4: .foldl(0, +) / >< (+) (Read & Free 3 Arrays)"]
+        U1["`**Stage 1:** for i in 0..n (Heap Alloc Array 1)`"] --> U2["`**Stage 2:** .where(even) (Heap Alloc Array 2)`"]
+        U2 --> U3["`**Stage 3:** .map(x × x) (Heap Alloc Array 3)`"]
+        U3 --> U4["`**Stage 4:** .foldl(0, +) / &gt;&lt; (+) (Read &amp; Free 3 Arrays)`"]
     end
 
-    subgraph Fused["Zed UMP + ir_opt_stream_fuse / ir_opt_v7_deforest (0 Heap Allocations)"]
-        F1["Init: i = 0, acc = 0 (CPU Registers)"] --> F2{"i < n ?"}
-        F2 -- "Yes" --> F3["x = i + 1; check (x mod 2 == 0)"]
-        F3 -- "Match" --> F4["acc = acc + (x * x); i = i + 1"]
-        F3 -- "Skip" --> F5["i = i + 1"]
+    subgraph Fused["Zed UMP + Stream Fusion / Deforestation (0 Heap Allocations)"]
+        F1["`Init: i = 0, acc = 0 (CPU Registers)`"] --> F2{"`i &lt; n ?`"}
+        F2 -- "Yes" --> F3["`x = i + 1; check (x mod 2 == 0)`"]
+        F3 -- "Match" --> F4["`acc = acc + (x × x); i = i + 1`"]
+        F3 -- "Skip" --> F5["`i = i + 1`"]
         F4 --> F2
         F5 --> F2
-        F2 -- "No" --> F6["Return acc (0 B Heap, 0 RC Ops)"]
+        F2 -- "No" --> F6["`**Return acc** (0 B Heap, 0 RC Ops)`"]
     end
 
     Unfused -. "Compile-Time Algebraic Deforestation" .-> Fused
@@ -369,12 +390,22 @@ process_wire(raw: <b>Bytes</b>, want: <b>int</b>) -&gt; <b>int</b> =
 Beyond pairwise producer/consumer rules, Zed lifts **all morphism, collection-algebra, layout, and ordering operations** into one unified declarative operator graph before committing any physical allocation or memory representation—decoupling the user's **logical view** from the compiler's **materialized physical storage**:
 
 ```mermaid
+%%{init: {'flowchart': {'wrappingWidth': 440, 'padding': 16, 'nodeSpacing': 32, 'rankSpacing': 40}}}%%
 flowchart TD
-    LV["User Logical View<br/>Sets, Maps, Remaps, Tensors/Arrays, Wavefront DPs, Keyspace Orders"] --> LMG["Lifted Declarative Morphism Graph<br/>Set Algebra · Map Image · Remaps · Dim Permutations &pi; · Lazy SortedIndex"]
-    LMG --> FUSE{"Can All Consumers Fuse<br/>with 0 B Materialization?"}
-    FUSE -- "Yes" --> T0["Tier 0: Zero-Alloc Fused Stream<br/>(Register-Only Loop, 0 B Heap, 0 RC)"]
-    FUSE -- "No (Materialization Required)" --> PLAN["Global Physical Layout Optimizer<br/>Row/Col Swap &pi; · AoS &harr; SoA · Value-Less Set(K)<br/>COW Diff Overlay · SIMD/Cache-Line Alignment (16/32/64B)<br/>Lazy O(1) SortedIndex &amp; Derived-Map Sharing"]
-    PLAN --> PERC["Unified Extended-Perceus Lifetime Calculus<br/>Per-Column / Per-Overlay / Per-SortedIndex Exact Last-Use Reclaim<br/>RC==1 In-Place Reuse &amp; Zero-Atomic Parallel Read Phases"]
+    LV["`**User Logical View**
+    Sets, Maps, Remaps, Tensors/Arrays, Wavefront DPs, Keyspace Orders`"] --> LMG["`**Lifted Declarative Morphism Graph**
+    Set Algebra · Map Image · Remaps · Dim Permutations π · Lazy SortedIndex`"]
+    LMG --> FUSE{"`**All Consumers Fuse**
+    with 0 B Materialization?`"}
+    FUSE -- "Yes" --> T0["`**Tier 0: Zero-Alloc Fused Stream**
+    Register-Only Loop, 0 B Heap, 0 RC`"]
+    FUSE -- "No (Materialize)" --> PLAN["`**Global Physical Layout Optimizer**
+    Row/Col Swap π · AoS ↔ SoA · Value-Less Set(K)
+    CoW Diff Overlay · SIMD / Cache-Line Alignment (16 / 32 / 64 B)
+    Lazy O(1) SortedIndex & Derived-Map Sharing`"]
+    PLAN --> PERC["`**Unified Extended-Perceus Lifetime Calculus**
+    Per-Column / Per-Overlay / Per-SortedIndex Exact Last-Use Reclaim
+    RC == 1 In-Place Reuse & Zero-Atomic Parallel Read Phases`"]
 ```
 
 This unified lifted layer operates under four sound invariants (certified by semantic equivalence $\text{denote}(\text{physical\_plan}) \equiv \text{denote}(\text{logical\_morphism\_graph})$):
@@ -410,12 +441,21 @@ Zed never branches at runtime between lazy virtual stacks and dynamically copied
 - Only platforms without large virtual address overcommit (`wasm32`, 32-bit/no-MMU targets) and call graphs that explicitly suspend arbitrary-depth virtual threads emit the contiguous copying-stack machinery.
 
 ```mermaid
+%%{init: {'flowchart': {'wrappingWidth': 420, 'padding': 16, 'nodeSpacing': 32, 'rankSpacing': 40}}}%%
 flowchart TD
-    A["Function Call / Task Execution"] --> B{"Tail Call?"}
-    B -- "Yes (All Targets)" --> C["Tier 1: Guaranteed TCO<br/>Lowered to loop / jmp (O(1) stack, Perceus drops before transfer)"]
-    B -- "No (Compile-Time PE Dispatch)" --> D{"64-Bit Lazy VA Target?<br/>(Linux / macOS / Windows x64, ARM64, RV64)"}
-    D -- "Yes (Native / Carrier Execution)" --> E["Tier 2: Lazy Virtual Stack<br/>MAP_NORESERVE / MEM_RESERVE (0.0% per-call hit)<br/>4 KiB demand paging + MADV_DONTNEED tail reclaim<br/>PROT_NONE guard page + sigaltstack -> exit 3"]
-    D -- "No (wasm32, 32-bit / No-MMU)<br/>or Parked Arbitrary-Depth Virtual Thread" --> F["Tier 3: Contiguous Copying Stack<br/>Zero user &local ptrs -> compact compiler stack maps<br/>2x grow on overflow; 1/2x shrink when live <= 1/8 cap<br/>System-stack switch across @foreign C FFI"]
+    A["`**Function Call / Task Execution**`"] --> B{"`**Tail Call?**`"}
+    B -- "Yes (All Targets)" --> C["`**Tier 1: Guaranteed TCO**
+    Lowered to loop / jmp (O(1) stack, Perceus drops sequenced before transfer)`"]
+    B -- "No (Compile-Time PE Dispatch)" --> D{"`**64-Bit Lazy VA Target?**
+    Linux / macOS / Windows (x64, ARM64, RV64)`"}
+    D -- "Yes (Native / Carrier)" --> E["`**Tier 2: Lazy Virtual Stack**
+    MAP&#95;NORESERVE / MEM&#95;RESERVE (0.0% per-call hit)
+    4 KiB demand paging + MADV&#95;DONTNEED tail reclaim
+    PROT&#95;NONE guard page + sigaltstack → exit 3`"]
+    D -- "No (wasm32, 32-bit / No-MMU)<br/>or Parked Virtual Thread" --> F["`**Tier 3: Contiguous Copying Stack**
+    Zero user &amp;local ptrs → compact compiler stack maps
+    2× grow on overflow; ½× shrink when live ≤ 1/8 cap
+    System-stack switch across @foreign C FFI`"]
 ```
 
 ### 5.2 Guaranteed Tail-Call Optimization (All Platforms)

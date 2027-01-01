@@ -22,12 +22,18 @@ Annotate fast `O(1)` paths with `@nonblocking` (or `@stateless`) to guarantee th
 ## 2. Picking the Right Concurrency Tool
 
 ```mermaid
+%%{init: {'flowchart': {'wrappingWidth': 320, 'padding': 16, 'nodeSpacing': 28, 'rankSpacing': 40}}}%%
 flowchart TD
-    Q["What kind of concurrency do you need?"] -->|"CPU-bound pure compute"| P["par / par_map + HeartbeatScheduler (bit-identical 1-core == N-core)"]
-    Q -->|"Message passing / stateful isolation"| A["spawn / actorSpawn + chanBounded / chanUnbounded (Perceus RC handoff)"]
-    Q -->|"Multiplexed sockets / timers / IPC"| E["EventLoop + LoopGroup + BiChannel (io_uring/epoll/kqueue/IOCP/poll_oneoff)"]
-    Q -->|"Incremental streaming & reactive state"| D["Reactive waves + DBSP Stream(T) (ZBatch deltas, .window, Arrangement)"]
-    Q -->|"Coordination-free distributed state"| L["CALM LVar & bounded join-semilattices (calm_lattices.zed)"]
+    Q["`**What kind of concurrency do you need?**`"] -->|"CPU-bound pure compute"| P["`**par / par&#95;map + HeartbeatScheduler**
+    Bit-identical 1-core == N-core`"]
+    Q -->|"Message passing / stateful isolation"| A["`**spawn / actorSpawn + Channels**
+    chanBounded / chanUnbounded with Perceus RC handoff`"]
+    Q -->|"Multiplexed sockets / timers / IPC"| E["`**EventLoop + LoopGroup + BiChannel**
+    io&#95;uring / epoll / kqueue / IOCP / poll&#95;oneoff`"]
+    Q -->|"Incremental streaming & reactive state"| D["`**Reactive Waves + DBSP Stream(T)**
+    ZBatch deltas, .window, Arrangement`"]
+    Q -->|"Coordination-free distributed state"| L["`**CALM LVar & Join-Semilattices**
+    calm&#95;lattices.zed`"]
 ```
 
 - **Pure data parallelism:** Use `par [e0, e1, ...]` / `par_map(xs, f)` or `libzed::sys::parallel` (`choose_fork_mode`, `partition_chunks`). Results gather in ascending slot order with zero data races and `live_objects() == 0`.
