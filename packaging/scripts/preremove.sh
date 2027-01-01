@@ -9,7 +9,13 @@ case "${1:-}" in
       trap 'exit 130' INT
       trap 'exit 143' TERM
       trap 'rm -f "$tmp"' EXIT
-      grep -vx "/usr/bin/zedsh" "$SHELLS_FILE" > "$tmp" || true
+      if grep -vx "/usr/bin/zedsh" "$SHELLS_FILE" > "$tmp"; then
+        :
+      else
+        status=$?
+        # Status 1 means every entry was zedsh and the filtered file is empty.
+        [ "$status" -eq 1 ] || exit "$status"
+      fi
       cat "$tmp" > "$SHELLS_FILE"
       rm -f "$tmp"
       trap - EXIT HUP INT TERM
