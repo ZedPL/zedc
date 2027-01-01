@@ -307,10 +307,6 @@ for (const p of PLATFORMS) {
     const libPath = path.join(libzedDstDir, expectedLibName);
     assertStandaloneRegularFile(metaPath, `lib/libzed/.zed_meta for ${p.pkg}`);
     assertStandaloneRegularFile(libPath, `lib/libzed/${expectedLibName} for ${p.pkg}`);
-    if (!fs.existsSync(path.join(libzedDstDir, "src")) || !fs.existsSync(path.join(libzedDstDir, "zir"))) {
-      console.error(`build_npm_packages: ERROR: missing src/ or zir/ under lib/libzed for ${p.pkg}`);
-      process.exit(1);
-    }
     let metaRaw = fs.readFileSync(metaPath, "utf8");
     if (
       !/^schema_version=libzed\.meta\/v1\r?$/m.test(metaRaw) ||
@@ -319,8 +315,18 @@ for (const p of PLATFORMS) {
       console.error(`build_npm_packages: ERROR: invalid .zed_meta headers for ${p.pkg}: ${metaPath}`);
       process.exit(1);
     }
-    const zeroSource = /^profile=zero-source\r?$/m.test(metaRaw);
-    const srcFiles = listFilesRecursive(path.join(libzedDstDir, "src"), ".zed");
+    const noSourceDir = /^tier_mode=zero-source\r?$/m.test(metaRaw);
+    const srcDir = path.join(libzedDstDir, "src");
+    if (noSourceDir && pathEntryExists(srcDir)) {
+      console.error(`build_npm_packages: ERROR: unexpected src/ in zero-source package for ${p.pkg}`);
+      process.exit(1);
+    }
+    if (!noSourceDir && !fs.existsSync(srcDir)) {
+      console.error(`build_npm_packages: ERROR: missing lib/libzed/src for ${p.pkg}`);
+      process.exit(1);
+    }
+    const zeroSource = noSourceDir || /^profile=zero-source\r?$/m.test(metaRaw);
+    const srcFiles = listFilesRecursive(srcDir, ".zed");
     const zirFiles = listFilesRecursive(path.join(libzedDstDir, "zir"), ".zir");
     if (!zeroSource && srcFiles.length === 0) {
       console.error(`build_npm_packages: ERROR: lib/libzed/src has no .zed files for ${p.pkg}`);
@@ -331,7 +337,7 @@ for (const p of PLATFORMS) {
       process.exit(1);
     }
     metaRaw = metaRaw
-      .replace(/^mtime_src_epoch=.*$/m, `mtime_src_epoch=${epochT0}`)
+      .replace(/^mtime_src_epoch=.*$/m, `mtime_src_epoch=${noSourceDir ? 0 : epochT0}`)
       .replace(/^mtime_zir_epoch=.*$/m, `mtime_zir_epoch=${epochT1}`)
       .replace(/^mtime_lib_epoch=.*$/m, `mtime_lib_epoch=${epochT2}`)
       .replace(/^mtime_meta_epoch=.*$/m, `mtime_meta_epoch=${epochT2}`);

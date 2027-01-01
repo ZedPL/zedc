@@ -403,7 +403,11 @@ try {
       ) {
         fail(`${whlName}: invalid .zed_meta headers in ${metaEnt.name}`);
       }
-      const zeroSource = /^profile=zero-source\r?$/m.test(metaTextLz);
+      const noSourceDir = /^tier_mode=zero-source\r?$/m.test(metaTextLz);
+      if (noSourceDir && libzedEntries.some((e) => e.name.startsWith(`${libzedPrefix}src/`))) {
+        fail(`${whlName}: unexpected src/ in zero-source package`);
+      }
+      const zeroSource = noSourceDir || /^profile=zero-source\r?$/m.test(metaTextLz);
       const srcZed = libzedEntries.filter(
         (e) => e.name.startsWith(`${libzedPrefix}src/`) && e.name.endsWith(".zed"),
       );
