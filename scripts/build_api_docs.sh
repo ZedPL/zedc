@@ -361,6 +361,7 @@ if [ "$POSTPROCESS_ONLY" -eq 0 ]; then
   "$COMPILER" emit-obj "$CLI_SRC" "$STAGE_DIR/gen_api_site_cli.o"
 
   "$LD_BIN" -static -nostdlib --build-id=none -e _start \
+    --wrap=__rt_sys_mmap --wrap=__rt_sys_munmap \
     "$PURE_START_OBJ" "$STAGE_DIR/gen_api_site_cli.o" \
     --start-group "$PURE_RT_ARCHIVE" --end-group \
     -o "$STAGE_DIR/gen_api_site_cli"
