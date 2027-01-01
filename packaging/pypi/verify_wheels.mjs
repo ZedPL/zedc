@@ -8,6 +8,7 @@
 //   node packaging/pypi/verify_wheels.mjs <VERSION> <WHEELS_DIR> [--require-elf] [--require-pure-rt] [--require-cross] [--require-backends] [--require-libzed]
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { wheelVersion } from "./wheel_version.mjs";
 import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
@@ -54,7 +55,7 @@ const CANONICAL_BACKEND_STEMS = [
   "libzed_os_wasi",
 ];
 
-const version = versionArg.replace(/^v/, "");
+const version = wheelVersion(versionArg);
 const EXPECTED = [
   { tag: "manylinux_2_34_x86_64", ext: "", dylibExt: ".so", linuxArch: "x86_64", eMachine: 0x3e, maxGlibc: [2, 34] },
   { tag: "manylinux_2_34_aarch64", ext: "", dylibExt: ".so", linuxArch: "aarch64", eMachine: 0xb7, maxGlibc: [2, 34] },

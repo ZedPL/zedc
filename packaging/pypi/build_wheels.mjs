@@ -6,6 +6,7 @@
 // zedpl.data/data/lib/libzed/{src,zir,libzed.{so,dylib,dll},.zed_meta} with monotonic ZIP mtimes.
 import crypto from "node:crypto";
 import fs from "node:fs";
+import { wheelVersion } from "./wheel_version.mjs";
 import path from "node:path";
 import zlib from "node:zlib";
 
@@ -52,7 +53,7 @@ const CANONICAL_BACKEND_STEMS = [
   "libzed_os_wasi",
 ];
 
-const version = versionArg.replace(/^v/, "");
+const version = wheelVersion(versionArg);
 const WHEELS = [
   { dir: "x86_64-linux", tag: "manylinux_2_34_x86_64", ext: "", dylibExt: ".so" },
   { dir: "aarch64-linux", tag: "manylinux_2_34_aarch64", ext: "", dylibExt: ".so" },
@@ -171,7 +172,7 @@ const metadata = Buffer.from(
     "Home-page: https://zedpl.org/",
     "License: MIT",
     "Project-URL: Source, https://github.com/ZedPL/zedc",
-    `Project-URL: Changelog, https://github.com/ZedPL/zedc/releases/tag/v${version}`,
+    `Project-URL: Changelog, https://github.com/ZedPL/zedc/releases/tag/v${versionArg.replace(/^v/, "")}`,
     "Requires-Python: >=3.8",
     "Description-Content-Type: text/markdown",
     "",
