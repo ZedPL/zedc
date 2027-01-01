@@ -1034,6 +1034,85 @@ RED with a compiler from before that fix: 40047 and 40045 page faults. GREEN aft
   operating system as far as its module's `PortCaps` allow.
 - Limits: results are not cached. `zedc cover` and `zedc bench` still use the small interpreter (item 113).
 
+### 103. Apply `.patch` edits to maps whose values are unions (P0) - `c956ce336`
+
+- Location: `zed/selfhost/stage1_driver/lower_map_patch_where.zed`.
+- Cause: the edit `#set(v)`, `#insert(v)` or `#update(f)` was lowered with the type of its payload, not with the
+  value type of the map. For a map whose value type is a union (`int | #missing`), a plain word was stored where
+  the map holds a tagged value, and reading the map back crashed (exit 139).
+- Fix: every edit converts its value to the value type of the map before it is stored. An `#insert` on a key that
+  exists records `#exists`, and a `#delete` or `#update` on a key that is absent records `#missing`, as
+  `design/03-core-calculus-and-semantics/04-generations-and-recursion.md` requires, when the value type of the map
+  contains that atom. Edits whose payload does not fit the value type are rejected.
+- RED (before this commit): `test_claude_p103_map_patch_union_rtg.sh` fails 6 of 8 checks with exit 139;
+  `zed/corpus/19-bank-ledger` does not give its expected output.
+- Tests: all 8 checks pass at `-O0` and `-O3` with the strict reference-count and leak checks; corpus 19 passes.
+- Limits: if the value type of the map has no `#exists`/`#missing`, a failing edit is still ignored silently. The
+  specification wants the result type widened to `V | #exists | #missing` instead (item 116). A delta whose value
+  type is unknown is ignored.
+
+### 115. Reject function values whose union parameters or results are stored differently (P0) - `512478af3`
+
+- Location: `fn_reps_agree` in `zed/selfhost/stage1_driver/lower_int_fit.zed`, `check_bind_type` in
+  `lower_util.zed`.
+- Cause: a function value passes each argument in one word: a plain integer directly, a tagged union as a pointer.
+  The type check accepted `(int) -> int` where `(int) -> int | #none` was expected (and other pairs that differ
+  like this), so the caller read an integer as an address. The program crashed with a segmentation fault.
+- Fix: two function types are compatible only if each parameter and result is stored alike. This applies to call
+  arguments, struct fields, returned values, list elements and loop state. The error for a call argument names the
+  workaround, a lambda: `(x: T) -> f(x)`. A local with a type annotation keeps the function's own type, so calls
+  through it are correct; it is still accepted (new file `lower_fn_bind.zed`).
+- RED (before this commit): `test_claude_p115_fn_value_union_rep_rtg.sh` fails 8 checks: 7 programs that must
+  be rejected are accepted. Probes of this kind crash when run (exit 139), also when built by the v35 compiler.
+- Tests: the script passes, including 7 programs that must still run at `-O0` and `-O3`.
+- Changed behavior: a loop variable annotated with a function type and started with a function of a different
+  representation is now rejected. Some of these programs ran correctly, because the variable took the type of its
+  first value; the same programs crashed when started from a lambda.
+- Limits: the compiler does not insert the lambda itself.
+
+### 117. Accept an `if` with a loop in one branch whatever the loop body ends in (P1) - `dd528eed9`
+
+- Location: `check_if` in `zed/selfhost/stage1_driver/static_check.zed` and the same test in `lower_steps_ctrl.zed`.
+- Cause: to tell whether a branch gives a record of dot-exposed fields, the check looked at the last expression
+  inside the loop body. A loop opposite a record literal was therefore rejected with `E_BRANCH_SHAPE_MISMATCH` or
+  accepted depending on what its body ended in.
+- Fix: new function `branch_shapes_differ` in `check_int_ranges.zed`. A loop with state fields is a value that is a
+  record, so it fits either kind of branch. The type check still compares the fields.
+- RED (before this commit): `test_claude_p117_loop_branch_shape_rtg.sh` fails 7 of 12 checks.
+- Tests: all 12 pass. Of 10 test files that failed with this error, 8 now pass completely; one stops at another
+  error, and one timed out and is not verified.
+- Changed behavior: only programs that were rejected are affected; nothing is newly rejected.
+
+### 118. Name the function in errors of the static checks (P3) - `f8ae40a0e`
+
+- Location: `run_unit_static_checks_core_tbl` in `zed/selfhost/stage1_driver/static_check.zed`.
+- Cause: errors such as `E_BRANCH_SHAPE_MISMATCH` carried neither a file, a line nor a function name, so in a large
+  module they could not be located.
+- Fix: `err_in_fn` in `static_check_aux.zed` appends ``(in `module::function`)``. It is appended, not put in front,
+  because the LSP and MCP tools read the error code from the start of the message.
+- RED (before this commit): `test_claude_p118_static_error_location_rtg.sh` fails 2 of 2 checks.
+- Tests: both pass.
+- Limits: there is still no line number.
+
+### 102. Read standard input once, so that every mention of `m.stdin` sees it (P0) - `877adae21`
+
+- Location: `s1_main_stdin_get` in `zed/prelude/rt_unified_pure/rt_unified_gap_abi.zed`; new file
+  `rt_unified_stdin.zed`, to which the code that reads and splits the input moved.
+- Cause: each mention of `m.stdin` read file descriptor 0 again. The first one read it to the end, so every later
+  one gave an empty list, without an error. `design/03-core-calculus-and-semantics/05-streams-waves-and-dbsp.md`
+  says "Reading a stream never consumes or mutates it".
+- Fix: the first use reads the input and keeps the list of lines in the runtime state; later uses return the same
+  list. Threads that ask at the same time wait for the first. The list and its strings are pinned (reference count
+  -1), because reference counts are not atomic. `s1_verify_live_zero` releases them at exit
+  (`s1_abi_map_sort_idx.zed`).
+- RED (before this commit): `test_claude_p102_stdin_read_once_rtg.sh` fails 8 of 14 checks. Example: a program that
+  prints the line count, one line and all lines of a three-line input printed `3 4 0 ?`, not
+  `3 4 3 two one|two|three`.
+- Tests: all 14 pass at `-O0` and `-O3` with the strict reference-count and leak checks. One of them runs a program
+  with 8 threads 150 times per level; it fails if the list is not pinned.
+- Limits: the lines stay in memory until the program ends. Invalid UTF-8 is still not reported (item 119). The
+  Windows version of `s1_verify_live_zero` does not release the list. The runtime archive must be rebuilt.
+
 ### 4, 18. Fixed on `main` in `44cfb81c6`
 
 - 4: `main` with a `Utf8String`, `bool`, `f64`, `u128`, list or tuple result was accepted and exited with an unrelated
@@ -1164,16 +1243,6 @@ The compiler prints `2` for `2.0` and a long decimal for large values; `zed/corp
 and `8.26446280991735e30`. I found no rule for this in the specification. Proposed fix: decide on the format,
 write it in the specification, then change the formatter or the expected output.
 
-### 102. Corpus program `15-spreadsheet` prints nothing (P1)
-
-Expected seven lines starting with `A1=5`. The program uses `m.stdin::domain`, `run::frames` and `Map.patch`. The
-cause is not found yet.
-
-### 103. Corpus program `19-bank-ledger` crashes (P0)
-
-Exit 139. v35 does not build it. The program patches a map whose values are a union of `int` and failure atoms,
-with patches returned by a function. The cause is not found yet.
-
 ### 106. A binary grammar struct accepts values its fields cannot hold (P2)
 
 `H(a: 300)` is accepted for a field `a: u8`, and `serializeBytes` writes the low 8 bits, so
@@ -1223,3 +1292,25 @@ type such as `int[0..=4294967295]`. Proposed fix: return the range of the fixed-
 does the same. The specification asks for exit 3 (`06-ports-capabilities-and-units.md:238`) and a diagnosis from a
 signal handler on its own stack (`01-zir-and-memory.md:259`). Proposed fix: install such a handler in the start code
 that compares the fault address with the guard page, prints one line, and exits 3.
+
+### 116. A `.patch` edit that fails is still ignored on most maps (P1)
+
+The specification (`04-generations-and-recursion.md`, map patches) says that a failing `#insert` gives `#exists`, a
+failing `#delete` or `#update` gives `#missing`, and the value type of the result gains these atoms. The compiler
+types the result as the original map (`lam_ret_methods.zed:248`). Since item 103 the atoms are stored when the value
+type already contains them; on every other map the failing edit is dropped without an error. Proposed fix: widen the
+result type. An analysis for this exists in `zed/selfhost/check/coll_ops/patch_splice.zed` but nothing calls it.
+
+### 119. `m.stdin` accepts invalid UTF-8 (P2)
+
+`06-ports-capabilities-and-units.md` says that `m.stdin` validates its input as UTF-8. The native runtime splits the
+bytes into lines and does not check them, so a `Utf8String` can hold invalid text. Proposed fix: check the input once
+in `ug_stdin_lines` and stop with the message that `s1_stdin_lines` already uses.
+
+### 122. Test files without `main` that fail or do not compile (P2)
+
+`zedc test` can run these files since item 111. A random sample of 300 of the 3,192 files gave 237 that pass, 17 that
+fail and 46 that do not compile. Of the failures traced so far, all are tests that no longer match the code they
+test, except one: the validator `zed/backend/x64_full/check_alloc.zed` no longer matches the allocator, and only
+tests call it. Most of the files that do not compile have an unhandled failure atom, some of them in production
+modules that no shipped program reaches through that function. Proposed fix: repair or delete the stale tests.
