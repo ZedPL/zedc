@@ -26371,7 +26371,8 @@ def parFoldDispatch (tauFork : Nat) (xs : List Int) (init : Int) : Int :=
   else
     let mid := xs.length / 2
     let left := (xs.take mid).foldl (· + ·) init
-    (xs.drop mid).foldl (· + ·) left
+    let right := (xs.drop mid).foldl (· + ·) 0
+    left + right
 
 /-- Below-`tau_fork` adaptive dispatch for `ParBool` (`all`). -/
 def parBoolAllDispatch (tauFork : Nat) (xs : List Bool) : Bool :=
@@ -26459,7 +26460,15 @@ theorem par_fold_serial_equiv (tauFork : Nat) (xs : List Int) (init : Int) :
   unfold parFoldDispatch
   split
   · rfl
-  · rw [← List.foldl_append, List.take_append_drop]
+  · let mid := xs.length / 2
+    let left := (xs.take mid).foldl (· + ·) init
+    letI : Std.Associative ((· + ·) : Int → Int → Int) := ⟨Int.add_assoc⟩
+    have combine := List.foldl_assoc (op := (· + ·)) (l := xs.drop mid) (a₁ := left) (a₂ := (0 : Int))
+    rw [Int.add_zero] at combine
+    change left + (xs.drop mid).foldl (· + ·) 0 = _
+    rw [← combine]
+    change (xs.drop mid).foldl (· + ·) ((xs.take mid).foldl (· + ·) init) = _
+    rw [← List.foldl_append, List.take_append_drop]
 
 /-- info: 'ZedVerify.HeartbeatDequeWavefront.par_fold_serial_equiv' depends on axioms: [propext, Quot.sound] -/
 #guard_msgs in
