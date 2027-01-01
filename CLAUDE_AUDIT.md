@@ -1194,7 +1194,7 @@ RED with a compiler from before that fix: 40047 and 40045 page faults. GREEN aft
 - Fix: Eliminated quadratic list-copying worklists in the static checker and `&&`-chain lowering; PMU scaling at 8x
   length is now linear (`+` 8.04x, `++` 8.13x, `else if` 8.05x, `&&` 8.45x, all <= 9.5x).
 
-### 81. `zedc_full/cross_main.zed` does not build (P3) - `79df61921`
+### 81. `zedc_full/cross_main.zed` does not build (P3) - `79df61921`, `63001d0cf`
 
 - Fix: Handled `#outOfBounds` explicitly in `zed/selfhost/opt/string_builder_fuse/common.zed:392` so both
   `zedc_full/cross_main.zed` and `zedc_full/boot_main.zed` check and build cleanly.
