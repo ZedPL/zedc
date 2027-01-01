@@ -980,15 +980,83 @@ trap cleanup EXIT
 
 mkdir -p "$BIN_DIR"
 
-# Step 1: Build all 12 orthogonal ZABI v1 plugins (pure-Zed --zero-c-shim, WASM pure, or opt-in C-template).
+# Step 1: Stage pure-Zed Zero-C-Shim static runtime (libzed_rt_pure.a + zed_start.o).
+STAGED_PURE_AR=""
+STAGED_PURE_START=""
+if [ "$DYNLIB_FMT" != "wasm" ]; then
+  [ -f "$BUILD_RELEASE_SCRIPT" ] || die "missing release script for stage-pure-rt: ${BUILD_RELEASE_SCRIPT}"
+  if [ "$VERIFY_PLUGINS" -eq 0 ] && ! command -v nm >/dev/null 2>&1 \
+    && [ -n "$PURE_RT_ARCHIVE" ] && [ -n "$PURE_START_OBJ" ] \
+    && [ -s "$PURE_RT_ARCHIVE" ] && [ -s "$PURE_START_OBJ" ]; then
+    is_forbidden_zero_c_shim_token "$PURE_RT_ARCHIVE" && die "Zero-C-Shim forbids archive: ${PURE_RT_ARCHIVE}"
+    is_forbidden_zero_c_shim_token "$PURE_START_OBJ" && die "Zero-C-Shim forbids start obj: ${PURE_START_OBJ}"
+    mkdir -p "$RT_DIR"
+    cp "$PURE_RT_ARCHIVE" "${RT_DIR}/libzed_rt_pure.a"
+    cp "$PURE_START_OBJ" "${RT_DIR}/zed_start.o"
+    chmod 0644 "${RT_DIR}/libzed_rt_pure.a" "${RT_DIR}/zed_start.o"
+  else
+    RT_STAGE_PREFIX="${WORK_DIR}/pure_rt_stage"
+    STAGE_ARGS=(stage-pure-rt --stage-dir "$RT_STAGE_PREFIX" --compiler "$COMPILER_BIN")
+    [ -n "$PURE_RT_ARCHIVE" ] && STAGE_ARGS+=(--pure-rt-archive "$PURE_RT_ARCHIVE")
+    [ -n "$PURE_START_OBJ" ] && STAGE_ARGS+=(--pure-start-obj "$PURE_START_OBJ")
+    bash "$BUILD_RELEASE_SCRIPT" "${STAGE_ARGS[@]}"
+    mkdir -p "$RT_DIR"
+    cp "${RT_STAGE_PREFIX}/lib/zed/rt/libzed_rt_pure.a" "${RT_DIR}/libzed_rt_pure.a"
+    cp "${RT_STAGE_PREFIX}/lib/zed/rt/zed_start.o" "${RT_DIR}/zed_start.o"
+    chmod 0644 "${RT_DIR}/libzed_rt_pure.a" "${RT_DIR}/zed_start.o"
+  fi
+  STAGED_PURE_AR="${RT_DIR}/libzed_rt_pure.a"
+  STAGED_PURE_START="${RT_DIR}/zed_start.o"
+fi
+
+# Step 2: Compile & link all 4 standalone binaries deterministically via pure-Zed Zero-C-Shim (NEVER symlinks).
+echo "==> Compiling 4 standalone Zero-C-Shim binaries (mode=${BUILD_MODE}, target=${TARGET})..."
+for entry in "${BIN_ENTRIES[@]}"; do
+  IFS='|' read -r bname brel _bkind <<< "$entry"
+  src_zed="${REPO_ROOT}/${brel}"
+  obj_out="${WORK_DIR}/${bname}.o"
+  bin_out="${BIN_DIR}/${bname}${EXE_EXT}"
+
+  if [ "$DYNLIB_FMT" = "wasm" ]; then
+    "$COMPILER_BIN" build --wasi "$src_zed" -o "$bin_out"
+    chmod 0644 "$bin_out"
+  else
+    ZED_OPT_LEVEL="${ZED_OPT_LEVEL:-3}" ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 \
+      "$COMPILER_BIN" emit-obj "$src_zed" "$obj_out"
+    [ -s "$obj_out" ] || die "emit-obj produced empty object for ${bname}"
+    for tok in "$LD_BIN" "$STAGED_PURE_START" "$STAGED_PURE_AR" "$obj_out" "$bin_out"; do
+      if is_forbidden_zero_c_shim_token "$tok"; then
+        die "Zero-C-Shim link refused forbidden C-shim/libc token: ${tok}"
+      fi
+    done
+    "$LD_BIN" -static -nostdlib --build-id=none -s -e _start \
+      --wrap=__rt_sys_mmap --wrap=__rt_sys_munmap \
+      "$STAGED_PURE_START" "$obj_out" --start-group "$STAGED_PURE_AR" --end-group -o "$bin_out"
+    chmod 0755 "$bin_out"
+    verify_zero_c_shim_elf_binary "$bin_out"
+  fi
+  [ -f "$bin_out" ] && [ ! -L "$bin_out" ] && [ -s "$bin_out" ] \
+    || die "failed to produce standalone regular binary: ${bin_out}"
+  verify_binary_format_and_arch "$bin_out" "$DYNLIB_FMT" "$DYNLIB_ARCH"
+  echo "  [built] ${bin_out} ($(wc -c < "$bin_out" | tr -d '[:space:]') bytes)"
+done
+
+# Step 3: Build all 12 orthogonal ZABI v1 plugins (pure-Zed --zero-c-shim, WASM pure, or opt-in C-template).
+# Prefer the freshly built sibling zedc-cross (which accepts --emit=dylib --target) when runnable on host.
 BUILT_PLUGINS=0
 if [ "$DYNLIB_FMT" = "wasm" ] || [ "$PURE_ZED_PLUGINS" -eq 1 ] || [ "$ALLOW_C_PLUGINS" -eq 1 ]; then
   mkdir -p "$BACKENDS_DIR"
-  echo "==> Building all 12 ZABI v1 plugins (format=${DYNLIB_FMT}, arch=${DYNLIB_ARCH}, pure_zed=${PURE_ZED_PLUGINS})..."
+  PLUGIN_COMPILER="$COMPILER_BIN"
+  if [ "$DYNLIB_FMT" != "wasm" ] && [ -x "${BIN_DIR}/zedc-cross${EXE_EXT}" ]; then
+    if "${BIN_DIR}/zedc-cross${EXE_EXT}" --version 2>/dev/null | grep -qi "zed"; then
+      PLUGIN_COMPILER="${BIN_DIR}/zedc-cross${EXE_EXT}"
+    fi
+  fi
+  echo "==> Building all 12 ZABI v1 plugins (format=${DYNLIB_FMT}, arch=${DYNLIB_ARCH}, pure_zed=${PURE_ZED_PLUGINS}, compiler=${PLUGIN_COMPILER})..."
   PLUGIN_STAGE="${WORK_DIR}/plugin_stage"
   BD_ARGS=(--out-dir "$PLUGIN_STAGE" --format "$DYNLIB_FMT" --arch "$DYNLIB_ARCH")
   if [ "$DYNLIB_FMT" = "wasm" ] || [ "$PURE_ZED_PLUGINS" -eq 1 ]; then
-    BD_ARGS+=(--zero-c-shim --compiler "$COMPILER_BIN")
+    BD_ARGS+=(--zero-c-shim --compiler "$PLUGIN_COMPILER")
     if [ "$DYNLIB_FMT" != "wasm" ]; then
       BD_ARGS+=(--ld "$LD_BIN")
     fi
@@ -1020,66 +1088,6 @@ if [ "$DYNLIB_FMT" = "wasm" ] || [ "$PURE_ZED_PLUGINS" -eq 1 ] || [ "$ALLOW_C_PL
 else
   echo "==> Omitting 12 C-template ZABI v1 plugins under Zero-C-Shim default (0 C compiler invocations; pass --allow-c-plugins to opt in)"
 fi
-
-# Step 2: Stage pure-Zed Zero-C-Shim static runtime (libzed_rt_pure.a + zed_start.o).
-STAGED_PURE_AR=""
-STAGED_PURE_START=""
-if [ "$DYNLIB_FMT" != "wasm" ]; then
-  [ -f "$BUILD_RELEASE_SCRIPT" ] || die "missing release script for stage-pure-rt: ${BUILD_RELEASE_SCRIPT}"
-  if [ "$VERIFY_PLUGINS" -eq 0 ] && ! command -v nm >/dev/null 2>&1 \
-    && [ -n "$PURE_RT_ARCHIVE" ] && [ -n "$PURE_START_OBJ" ] \
-    && [ -s "$PURE_RT_ARCHIVE" ] && [ -s "$PURE_START_OBJ" ]; then
-    is_forbidden_zero_c_shim_token "$PURE_RT_ARCHIVE" && die "Zero-C-Shim forbids archive: ${PURE_RT_ARCHIVE}"
-    is_forbidden_zero_c_shim_token "$PURE_START_OBJ" && die "Zero-C-Shim forbids start obj: ${PURE_START_OBJ}"
-    mkdir -p "$RT_DIR"
-    cp "$PURE_RT_ARCHIVE" "${RT_DIR}/libzed_rt_pure.a"
-    cp "$PURE_START_OBJ" "${RT_DIR}/zed_start.o"
-    chmod 0644 "${RT_DIR}/libzed_rt_pure.a" "${RT_DIR}/zed_start.o"
-  else
-    RT_STAGE_PREFIX="${WORK_DIR}/pure_rt_stage"
-    STAGE_ARGS=(stage-pure-rt --stage-dir "$RT_STAGE_PREFIX" --compiler "$COMPILER_BIN")
-    [ -n "$PURE_RT_ARCHIVE" ] && STAGE_ARGS+=(--pure-rt-archive "$PURE_RT_ARCHIVE")
-    [ -n "$PURE_START_OBJ" ] && STAGE_ARGS+=(--pure-start-obj "$PURE_START_OBJ")
-    bash "$BUILD_RELEASE_SCRIPT" "${STAGE_ARGS[@]}"
-    mkdir -p "$RT_DIR"
-    cp "${RT_STAGE_PREFIX}/lib/zed/rt/libzed_rt_pure.a" "${RT_DIR}/libzed_rt_pure.a"
-    cp "${RT_STAGE_PREFIX}/lib/zed/rt/zed_start.o" "${RT_DIR}/zed_start.o"
-    chmod 0644 "${RT_DIR}/libzed_rt_pure.a" "${RT_DIR}/zed_start.o"
-  fi
-  STAGED_PURE_AR="${RT_DIR}/libzed_rt_pure.a"
-  STAGED_PURE_START="${RT_DIR}/zed_start.o"
-fi
-
-# Step 3: Compile & link all 4 standalone binaries deterministically via pure-Zed Zero-C-Shim (NEVER symlinks).
-echo "==> Compiling 4 standalone Zero-C-Shim binaries (mode=${BUILD_MODE}, target=${TARGET})..."
-for entry in "${BIN_ENTRIES[@]}"; do
-  IFS='|' read -r bname brel _bkind <<< "$entry"
-  src_zed="${REPO_ROOT}/${brel}"
-  obj_out="${WORK_DIR}/${bname}.o"
-  bin_out="${BIN_DIR}/${bname}${EXE_EXT}"
-
-  if [ "$DYNLIB_FMT" = "wasm" ]; then
-    "$COMPILER_BIN" build --wasi "$src_zed" -o "$bin_out"
-    chmod 0644 "$bin_out"
-  else
-    ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 "$COMPILER_BIN" emit-obj "$src_zed" "$obj_out"
-    [ -s "$obj_out" ] || die "emit-obj produced empty object for ${bname}"
-    for tok in "$LD_BIN" "$STAGED_PURE_START" "$STAGED_PURE_AR" "$obj_out" "$bin_out"; do
-      if is_forbidden_zero_c_shim_token "$tok"; then
-        die "Zero-C-Shim link refused forbidden C-shim/libc token: ${tok}"
-      fi
-    done
-    "$LD_BIN" -static -nostdlib --build-id=none -s -e _start \
-      --wrap=__rt_sys_mmap --wrap=__rt_sys_munmap \
-      "$STAGED_PURE_START" "$obj_out" --start-group "$STAGED_PURE_AR" --end-group -o "$bin_out"
-    chmod 0755 "$bin_out"
-    verify_zero_c_shim_elf_binary "$bin_out"
-  fi
-  [ -f "$bin_out" ] && [ ! -L "$bin_out" ] && [ -s "$bin_out" ] \
-    || die "failed to produce standalone regular binary: ${bin_out}"
-  verify_binary_format_and_arch "$bin_out" "$DYNLIB_FMT" "$DYNLIB_ARCH"
-  echo "  [built] ${bin_out} ($(wc -c < "$bin_out" | tr -d '[:space:]') bytes)"
-done
 
 # Step 4: Enforce final non-bin/lib & zero-C-shim layout & write deterministic SHA256SUMS.txt.
 [ ! -e "${BIN_DIR}/lib" ] || die "forbidden ${BIN_DIR}/lib directory detected!"
