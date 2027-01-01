@@ -379,6 +379,36 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   assert.equal(view.getSource(), '  \n  value');
 }
 
+// Returning to a cached showcase tab must invalidate the inspection of the previous tab.
+{
+  const oldDocument = globalThis.document;
+  const keys = new Map();
+  const tabs = { querySelectorAll: () => [], addEventListener: (type, fn) => keys.set(type, fn) };
+  const code = {};
+  const panel = {
+    setAttribute() {},
+    querySelector: (selector) => selector === '[data-showcase-code]' ? code : null,
+  };
+  globalThis.document = { getElementById: (id) => id === 'showcase-tabs' ? tabs : panel };
+  try {
+    const pending = [];
+    initLandingShowcase(() => ({
+      evaluate: () => new Promise((resolve) => pending.push(resolve)),
+    }));
+    pending.shift()({ ok: true });
+    await Promise.resolve();
+    const firstTab = code.innerHTML;
+    keys.get('keydown')({ key: 'ArrowRight', preventDefault() {} });
+    keys.get('keydown')({ key: 'Home', preventDefault() {} });
+    pending.shift()({ ok: true });
+    await Promise.resolve();
+    assert.equal(code.innerHTML, firstTab);
+  } finally {
+    if (oldDocument === undefined) delete globalThis.document;
+    else globalThis.document = oldDocument;
+  }
+}
+
 // 6. D1: Shared playground WASM validator checks memory + all 5 functions with exact kinds
 //    and performs a format + check + evaluate round-trip (design-doc hygiene runs separately
 //    in runtime/test_design_hygiene.mjs so JS/widget regressions never die early on doc length).
