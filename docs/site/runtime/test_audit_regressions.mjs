@@ -358,6 +358,27 @@ import { attachHoverInspector, renderInspectorCard, renderUnfoldedLinesView } fr
   assert.equal(startEditCalled, false, 'readOnly unfolded view must not start inline editing on click or focus');
 }
 
+// Enter replaces the selected text in the unfolded editor, preserving indentation.
+{
+  let input;
+  const cell = { appendChild(el) { input = el; } };
+  const container = {
+    querySelector: () => cell,
+    ownerDocument: {
+      createElement: () => ({
+        setAttribute() {}, focus() {},
+        addEventListener(type, fn) { this[type] = fn; },
+      }),
+    },
+  };
+  const view = renderUnfoldedLinesView(container, { source: '  old value', onChange() {} });
+  view.focus();
+  input.selectionStart = 2;
+  input.selectionEnd = 6;
+  input.keydown({ key: 'Enter', preventDefault() {} });
+  assert.equal(view.getSource(), '  \n  value');
+}
+
 // 6. D1: Shared playground WASM validator checks memory + all 5 functions with exact kinds
 //    and performs a format + check + evaluate round-trip (design-doc hygiene runs separately
 //    in runtime/test_design_hygiene.mjs so JS/widget regressions never die early on doc length).
