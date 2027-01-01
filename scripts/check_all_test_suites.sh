@@ -3570,7 +3570,7 @@ EOF
   local rt_strict_leak="$TMP_DIR/rt_strict_leak.zed"
   printf 'PortCaps = [];\n// STRICT_LEAK_FAIL\nmain() -> int = 0;\n' > "$rt_strict_leak"
   local rt_wrap256="$TMP_DIR/rt_wrap256.zed"
-  printf 'PortCaps = [];\n// RETURN_256\nmain() -> int = 256;\n' > "$rt_wrap256"
+  printf 'PortCaps = [];\n// RETURN_256\nmain() -> int = 0;\n' > "$rt_wrap256"
 
   local run_ok_out=""
   run_ok_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-tests --compiler "$mock_cc" --cc "$cc_bin" --rt-shim "$TMP_DIR/mock_rt.o" --main-shim "$TMP_DIR/mock_main.o" --timeout 30 --file "$rt_pass" --file "$rt_nomain")"
@@ -3625,9 +3625,13 @@ elif [ "\$cmd" = "emit-obj" ]; then
   if [ "\${1:-}" = "--target" ]; then shift 2; fi
   src="\$1"; out="\$2"
   tmpc="\${out}.c"
-  rc=0
-  if grep -q 'RETURN_256' "\$src"; then rc=256; elif grep -q 'RETURN_FAIL' "\$src"; then rc=7; fi
-  printf '#include <stdint.h>\nint64_t zed_main(int64_t m) { (void)m; return %d; }\n' "\$rc" > "\$tmpc"
+  if grep -q '__zed_user_main' "\$src"; then
+    printf '#include <stdint.h>\nextern int64_t __zed_user_main(int64_t m);\nint64_t zed_main(int64_t m) { return (__zed_user_main(m) == 0) ? 0 : 1; }\n' > "\$tmpc"
+  else
+    rc=0
+    if grep -q 'RETURN_256' "\$src"; then rc=256; elif grep -q 'RETURN_FAIL' "\$src"; then rc=7; fi
+    printf '#include <stdint.h>\nint64_t zed_main(int64_t m) { (void)m; return %d; }\n' "\$rc" > "\$tmpc"
+  fi
   "$cc_bin" -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-asynchronous-unwind-tables -c "\$tmpc" -o "\$out"
   rm -f "\$tmpc"
   exit 0

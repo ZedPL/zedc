@@ -247,7 +247,7 @@ main() -> int {
         || !audit_platform_install_layout(l_win)
         || !audit_platform_install_layout(l_was) {
         return 10;
-    };
+    }
     bad_other = PlatformInstallLayout(
         platform: #platLinuxDeb,
         bin_dir: "/usr/bin",
@@ -282,16 +282,16 @@ main() -> int {
     );
     if audit_platform_install_layout(bad_other) {
         return 21;
-    };
+    }
     if audit_platform_install_layout(bad_prefix) {
         return 22;
-    };
+    }
     if audit_platform_install_layout(bad_subpath) {
         return 23;
-    };
+    }
     if audit_platform_install_layout(bad_win) {
         return 24;
-    };
+    }
     0
 }
 EOF
@@ -312,7 +312,7 @@ EOF
     fi
   fi
   if [ -n "$P43_LD" ] && "$STAGE2" emit-obj "$P43_TMP_ZED" "${TMP_DIR}/p43.o" >"${TMP_DIR}/p43_compile.log" 2>&1 \
-      && "$P43_LD" -static -nostdlib --build-id=none -e _start \
+      && "$P43_LD" -static -nostdlib --build-id=none --wrap=__rt_sys_mmap --wrap=__rt_sys_munmap -e _start \
            "$P43_PURE_START" "${TMP_DIR}/p43.o" \
            --start-group "$P43_PURE_AR" --end-group \
            -o "${TMP_DIR}/p43_bin" \

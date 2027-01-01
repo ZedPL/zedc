@@ -481,14 +481,10 @@ export function renderUnfoldedLinesView(
   rebuildAll();
 
   return {
-    getSource() {
-      return curSource;
-    },
+    getSource() { return curSource; },
     setSource(nextSource) {
       if (nextSource === curSource) return;
-      curSource = nextSource;
-      curSymbols = [];
-      curLines = [];
+      curSource = nextSource; curSymbols = []; curLines = [];
       rebuildAll();
     },
     setInspection(nextSymbols = [], nextLines = []) {
@@ -496,8 +492,6 @@ export function renderUnfoldedLinesView(
       curLines = Array.isArray(nextLines) ? nextLines : [];
       refreshBoxesAndNonFocusedCode();
     },
-    focus() {
-      if (!isReadOnly) startLineEdit(1);
-    },
+    focus() { if (!isReadOnly) startLineEdit(1); },
   };
 }

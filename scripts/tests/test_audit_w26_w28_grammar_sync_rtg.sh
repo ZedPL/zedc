@@ -60,7 +60,7 @@ else
   fail "W27: verify_grammar.mjs does not compare editors/textmate against zed/tooling/vscode_ext"
 fi
 
-echo "=== W28: Editor grammar rejects invalid float suffixes (1.0f4, 1.0fp4, 1.0nf4) ==="
+echo "=== W28: Editor grammar rejects invalid float suffixes (1.0f99, 1.0fp9, 1.0nf9) and matches lexical.peg ==="
 if node - "${TM_GRAMMAR}" "${VS_GRAMMAR}" "${LEX_PEG}" <<'EOF'
 const fs = require("node:fs");
 const [tmPath, vsPath, lexPath] = process.argv.slice(2);
@@ -78,7 +78,7 @@ for (const [label, gPath] of [["editors/textmate", tmPath], ["vscode_ext", vsPat
   if (!floatRule) throw new Error(`${label}: missing constant.numeric.float.zed rule`);
   const re = new RegExp(floatRule.match, "g");
 
-  for (const bad of ["1.0f4", "1.0fp4", "1.0nf4", "0.5f4", "2.5fp4", "3.0nf4"]) {
+  for (const bad of ["1.0f99", "1.0fp9", "1.0nf9", "0.5f3", "2.5fp8", "3.0nf8"]) {
     const src = `f() -> f64 = ${bad};`;
     const matches = Array.from(src.matchAll(re), (m) => m[0]);
     if (matches.includes(bad)) {
@@ -102,7 +102,7 @@ for (const [label, gPath] of [["editors/textmate", tmPath], ["vscode_ext", vsPat
 }
 EOF
 then
-  pass "W28: Both editor grammars reject 1.0f4/1.0fp4/1.0nf4 and accept all lexical.peg FloatSuffixes"
+  pass "W28: Both editor grammars reject invalid float suffixes and accept all lexical.peg FloatSuffixes"
 else
   fail "W28: Editor grammar float suffix check failed"
 fi
