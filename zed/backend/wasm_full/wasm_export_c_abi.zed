@@ -1,0 +1,356 @@
+//! Pure-Zed Wasm32 `@export_c` C-ABI and standalone linear-memory string-ABI bytecode emitters
+//! (`zed/backend/wasm_full/wasm_export_c_abi.zed`, `PortCaps = []`).
+//!
+//! Emits validated core WebAssembly 2.0 Code-section bodies bridging JS/C `(i32, i32) -> i64` linear-memory
+//! buffers (`alloc`, `dealloc`, and `<op>(ptr: i32, len: i32) -> i64` paired with
+//! `<op>_str(Utf8String) -> Utf8String`) cleanly onto the embedded Wasm32 runtime allocator
+//! (`zed_alloc`/`zed_free`, `__rt_str_alloc`, `s1_rc_drop`) with zero `.rodata` overlap and zero Perceus RC
+//! leaks.
+
+PortCaps = [];
+
+import wasm_full.consts.{WASM_ALIGN, WASM_OP, WASM_VAL};
+import wasm_full.genie_exports.{build_export_c_abi_wrapper, export_c_needs_abi_wrapper};
+import wasm_full.leb128.{append_bytes, get_byte, push_sleb_unchecked, push_uleb_unchecked};
+import wasm_full.lower_ir.{ZirFunc};
+import wasm_full.opcodes_ext.{MISC_OP};
+import wasm_full.sections.{encode_code_body};
+
+/// Compact type kind tags for `@export_c` Wasm ABI planning.
+WASM_ABI_KIND = {
+    #other -> 0,
+    #i32S -> 1,
+    #u32 -> 2,
+    #smallS -> 3,
+    #smallU -> 4,
+    #i64 -> 5,
+    #f64 -> 6,
+    #str -> 7,
+};
+
+/// Standalone linear-memory ABI bridge kind (`#abiAlloc`, `#abiDealloc`, or `#abiStr(inner_fn_idx)`).
+type WasmAbiBridgeKind = #abiAlloc | #abiDealloc | #abiStr(int);
+
+/// Exported standalone linear-memory ABI bridge function emitted directly as core Wasm bytecode.
+struct WasmAbiBridge { export_name: Utf8String, param_types: [int], ret_type: int, kind: WasmAbiBridgeKind }
+
+/// Flattened function descriptor for `@export_c` Wasm C-ABI wrapper and string-ABI bridge planning.
+struct WasmAbiFnDesc {
+    unit_idx: int,
+    name: Utf8String,
+    export_name: Utf8String,
+    is_export_c: bool,
+    param_kinds: [int],
+    ret_kind: int,
+    ir_param_types: [int],
+    ir_ret_type: int,
+    is_cryptosafe: bool,
+}
+
+/// Planned `@export_c` C-ABI wrapper thunks and standalone linear-memory string-ABI bridges.
+struct WasmAbiPlan { suppressed: Set(int), wraps: [ZirFunc], wrap_cs: [bool], bridges: [WasmAbiBridge] }
+
+local op1(b: [int], op: int) -> [int] = b.push(op);
+
+local u1(b: [int], op: int, v: int[0..]) -> [int] = push_uleb_unchecked(b.push(op), v);
+
+local i32c(b: [int], v: int) -> [int] = push_sleb_unchecked(b.push(WASM_OP[#i32Const]), v);
+
+local i64c(b: [int], v: int) -> [int] = push_sleb_unchecked(b.push(WASM_OP[#i64Const]), v);
+
+local lget(b: [int], i: int[0..]) -> [int] = u1(b, WASM_OP[#localGet], i);
+
+local lset(b: [int], i: int[0..]) -> [int] = u1(b, WASM_OP[#localSet], i);
+
+local ltee(b: [int], i: int[0..]) -> [int] = u1(b, WASM_OP[#localTee], i);
+
+local gget(b: [int], i: int[0..]) -> [int] = u1(b, WASM_OP[#globalGet], i);
+
+local callf(b: [int], fi: int[0..]) -> [int] = u1(b, WASM_OP[#call], fi);
+
+local blk(b: [int], op: int, bt: int) -> [int] = b.push(op).push(bt);
+
+local ld64(b: [int], off: int[0..]) -> [int] = push_uleb_unchecked(
+    b.push(WASM_OP[#i64Load]).push(WASM_ALIGN[#a8]),
+    off,
+);
+
+local st64(b: [int], off: int[0..]) -> [int] = push_uleb_unchecked(
+    b.push(WASM_OP[#i64Store]).push(WASM_ALIGN[#a8]),
+    off,
+);
+
+local memcpy0(b: [int]) -> [int] = b.push(WASM_OP[#prefixMisc]).push(MISC_OP[#memoryCopy]).push(0).push(0);
+
+local encode_body(groups: [(int[0..], int)], instrs: [int]) -> [int] {
+    hdr = loop i {
+        initial .out = push_uleb_unchecked([], groups.len);
+        while i < groups.len;
+        (cnt, ty) = groups[i];
+        .out' = push_uleb_unchecked(.out, cnt).push(ty);
+    }.out;
+    encode_code_body(append_bytes(hdr, instrs).push(WASM_OP[#end]))
+}
+
+local ret_i64_zero_if(cond: [int]) -> [int] = op1(
+    op1(i64c(blk(cond, WASM_OP[#if], WASM_VAL[#blockVoid]), 0), WASM_OP[#return]),
+    WASM_OP[#end],
+);
+
+local store_rc_at(b: [int], ptr_loc: int[0..], rc_val: int) -> [int] {
+    p = op1(i32c(op1(lget(b, ptr_loc), WASM_OP[#i32WrapI64]), 16), WASM_OP[#i32Sub]);
+    st64(i64c(p, rc_val), 0)
+}
+
+/// Emits standalone C-ABI `alloc(size: i32) -> i32` backed by embedded `zed_alloc`, mapping `-1` OOM/invalid
+/// errors fail-closed to `0`.
+emit_standalone_c_alloc_body(f_zed_alloc: int[0..]) -> [int] {
+    // param 0=size(i32); local 1=p(i32)
+    b0 = ltee(callf(lget([], 0), f_zed_alloc), 1);
+    b1 = op1(i32c(lget(i32c(b0, 0), 1), -1), WASM_OP[#i32Ne]);
+    encode_body([(1, WASM_VAL[#i32])], op1(b1, WASM_OP[#select]))
+}
+
+/// Emits standalone C-ABI `dealloc(ptr: i32, size: i32) -> i32` backed by embedded `zed_free` (`0` ok, `-1`
+/// fail-closed on out-of-bounds/unaligned/negative arguments).
+emit_standalone_c_dealloc_body(f_zed_free: int[0..], heap_base: int, hp_glob: int[0..]) -> [int] {
+    // params: 0=ptr(i32), 1=size(i32)
+    c0 = op1(i32c(lget([], 0), heap_base), WASM_OP[#i32GeU]);
+    c1 = op1(op1(gget(lget(c0, 0), hp_glob), WASM_OP[#i32LtU]), WASM_OP[#i32And]);
+    c2 = op1(op1(op1(i32c(lget(c1, 0), 7), WASM_OP[#i32And]), WASM_OP[#i32Eqz]), WASM_OP[#i32And]);
+    c3 = op1(op1(i32c(lget(c2, 1), 0), WASM_OP[#i32GeS]), WASM_OP[#i32And]);
+    b0 = blk(op1(c3, WASM_OP[#i32Eqz]), WASM_OP[#if], WASM_VAL[#blockVoid]);
+    b1 = op1(op1(i32c(b0, -1), WASM_OP[#return]), WASM_OP[#end]);
+    sz = op1(op1(i32c(lget(lget(i32c(lget(b1, 0), 8), 1), 1), 8), WASM_OP[#i32LtS]), WASM_OP[#select]);
+    encode_body([], i32c(callf(sz, f_zed_free), 0))
+}
+
+/// Emits standalone linear-memory UTF-8 string-ABI wrapper `(ptr: i32, len: i32) -> i64` reading
+/// `memory[ptr..ptr+len)` into an `S1Str`, invoking [f_inner], copying the result JSON into a fresh
+/// `zed_alloc` buffer, reclaiming both `S1Str`s via [f_rc_drop], and returning `(out_ptr << 32) | out_len`.
+emit_standalone_str_abi_body(
+    f_zed_alloc: int[0..],
+    f_str_alloc: int[0..],
+    f_rc_drop: int,
+    f_inner: int[0..],
+    rodata_base: int,
+) -> [int] {
+    void = WASM_VAL[#blockVoid];
+    // params: 0=ptr(i32), 1=len(i32); locals: 2=end(i32), 3=out_len(i32), 4=out_ptr(i32), 5=in_str(i64),
+    // 6=out_str(i64)
+    c_neg = op1(
+        op1(i32c(lget(op1(i32c(lget([], 0), 0), WASM_OP[#i32LeS]), 1), 0), WASM_OP[#i32LtS]),
+        WASM_OP[#i32Or],
+    );
+    b0 = ret_i64_zero_if(c_neg);
+    end_lt = op1(lget(ltee(op1(lget(lget(b0, 0), 1), WASM_OP[#i32Add]), 2), 0), WASM_OP[#i32LtU]);
+    mem_sz = op1(i32c(op1(op1(lget(end_lt, 2), WASM_OP[#memorySize]), 0), 16), WASM_OP[#i32Shl]);
+    b1 = ret_i64_zero_if(op1(op1(mem_sz, WASM_OP[#i32GtU]), WASM_OP[#i32Or]));
+    in_a = ltee(callf(op1(lget(b1, 1), WASM_OP[#i64ExtendI32U]), f_str_alloc), 5);
+    b2 = ret_i64_zero_if(op1(in_a, WASM_OP[#i64Eqz]));
+    b3 = blk(op1(i32c(lget(b2, 1), 0), WASM_OP[#i32GtS]), WASM_OP[#if], void);
+    dst_in = op1(i32c(op1(lget(b3, 5), WASM_OP[#i32WrapI64]), 8), WASM_OP[#i32Add]);
+    b4 = op1(memcpy0(lget(lget(dst_in, 0), 1)), WASM_OP[#end]);
+    b5 = blk(op1(i64c(lget(b4, 5), rodata_base), WASM_OP[#i64GeS]), WASM_OP[#if], void);
+    b6 = op1(store_rc_at(b5, 5, 2), WASM_OP[#end]);
+    b7 = lset(callf(lget(b6, 5), f_inner), 6);
+    b8 = if f_rc_drop >= 0 {
+        c_di = op1(
+            op1(i64c(lget(op1(lget(lget(b7, 5), 6), WASM_OP[#i64Ne]), 5), rodata_base), WASM_OP[#i64GeS]),
+            WASM_OP[#i32And],
+        );
+        d_in = callf(lget(store_rc_at(blk(c_di, WASM_OP[#if], void), 5, 1), 5), f_rc_drop);
+        op1(d_in, WASM_OP[#end])
+    } else { b7 };
+    b9 = ret_i64_zero_if(op1(lget(b8, 6), WASM_OP[#i64Eqz]));
+    b10 = lset(op1(ld64(op1(lget(b9, 6), WASM_OP[#i32WrapI64]), 0), WASM_OP[#i32WrapI64]), 3);
+    p_eq = op1(i32c(ltee(callf(lget(b10, 3), f_zed_alloc), 4), -1), WASM_OP[#i32Eq]);
+    b11_if = blk(p_eq, WASM_OP[#if], void);
+    b11_dr = if f_rc_drop >= 0 {
+        c_eq = op1(
+            op1(i64c(lget(op1(lget(lget(b11_if, 6), 5), WASM_OP[#i64Eq]), 6), rodata_base), WASM_OP[#i64GeS]),
+            WASM_OP[#i32And],
+        );
+        b_rc = op1(store_rc_at(blk(c_eq, WASM_OP[#if], void), 6, 1), WASM_OP[#end]);
+        callf(lget(b_rc, 6), f_rc_drop)
+    } else { b11_if };
+    b12 = op1(op1(i64c(b11_dr, 0), WASM_OP[#return]), WASM_OP[#end]);
+    b13 = blk(op1(i32c(lget(b12, 3), 0), WASM_OP[#i32GtS]), WASM_OP[#if], void);
+    src_out = op1(i32c(op1(lget(lget(b13, 4), 6), WASM_OP[#i32WrapI64]), 8), WASM_OP[#i32Add]);
+    b14 = op1(memcpy0(lget(src_out, 3)), WASM_OP[#end]);
+    b15 = if f_rc_drop >= 0 {
+        c_eq2 = op1(
+            op1(i64c(lget(op1(lget(lget(b14, 6), 5), WASM_OP[#i64Eq]), 6), rodata_base), WASM_OP[#i64GeS]),
+            WASM_OP[#i32And],
+        );
+        b_rc2 = op1(store_rc_at(blk(c_eq2, WASM_OP[#if], void), 6, 1), WASM_OP[#end]);
+        callf(lget(b_rc2, 6), f_rc_drop)
+    } else { b14 };
+    hi = op1(i64c(op1(lget(b15, 4), WASM_OP[#i64ExtendI32U]), 32), WASM_OP[#i64Shl]);
+    packed = op1(op1(lget(hi, 3), WASM_OP[#i64ExtendI32U]), WASM_OP[#i64Or]);
+    encode_body([(3, WASM_VAL[#i32]), (2, WASM_VAL[#i64])], packed)
+}
+
+/// Maps a [WASM_ABI_KIND] tag to `(wasm_valtype, is_unsigned)` for `@export_c` C-ABI lowering.
+wasm_abi_val_ty(kind: int, fallback: int) -> (int, bool) = if kind == WASM_ABI_KIND[#i32S]
+    || kind == WASM_ABI_KIND[#smallS] { (WASM_VAL[#i32], false) } else if kind == WASM_ABI_KIND[#u32]
+    || kind == WASM_ABI_KIND[#smallU] { (WASM_VAL[#i32], true) } else if kind == WASM_ABI_KIND[#f64] {
+    (WASM_VAL[#f64], false)
+} else { (fallback, false) };
+
+local is_abi_i32(k: int) -> bool = k == WASM_ABI_KIND[#i32S] || k == WASM_ABI_KIND[#u32];
+
+local is_abi_i64(k: int) -> bool = k == WASM_ABI_KIND[#i64];
+
+local is_abi_str(k: int) -> bool = k == WASM_ABI_KIND[#str];
+
+/// Finds standalone `@export_c("<op>")(i32, i32) -> i64` exports paired with
+/// `<op>_str(Utf8String)->Utf8String`.
+wasm_find_str_abi_pairs(descs: [WasmAbiFnDesc], standalone: bool) -> Map(int, int) = if !standalone {
+    Map()
+} else {
+    loop fi {
+        initial .m: Map(int, int) = Map();
+        while fi < descs.len;
+        f = descs[fi];
+        ok = f.is_export_c
+            && f.export_name.byte_len > 0
+            && f.param_kinds.len == 2
+            && is_abi_i32(get_byte(f.param_kinds, 0, 0))
+            && is_abi_i32(get_byte(f.param_kinds, 1, 0))
+            && is_abi_i64(f.ret_kind);
+        if ok {
+            want = f.export_name ++ "_str";
+            hit = loop si {
+                initial .h = -1;
+                while si < descs.len && .h < 0;
+                sf = descs[si];
+                if sf.unit_idx == f.unit_idx
+                    && sf.name == want
+                    && sf.param_kinds.len == 1
+                    && is_abi_str(get_byte(sf.param_kinds, 0, 0))
+                    && is_abi_str(sf.ret_kind) {
+                    .h' = si;
+                }
+            }.h;
+            if hit >= 0 {
+                .m' = .m.set(fi, hit);
+            }
+        }
+    }.m
+};
+
+/// Dispatches Code-section body emission for one [WasmAbiBridge].
+emit_wasm_abi_bridge_body(
+    ab: WasmAbiBridge,
+    f_zed_alloc: int,
+    f_zed_free: int,
+    f_str_alloc: int,
+    f_rc_drop: int,
+    heap_base: int,
+    rodata_base: int,
+) -> [int] {
+    fa = if f_zed_alloc >= 0 then f_zed_alloc else 0;
+    ff = if f_zed_free >= 0 then f_zed_free else 0;
+    fs = if f_str_alloc >= 0 then f_str_alloc else 0;
+    match ab.kind {
+        #abiAlloc -> emit_standalone_c_alloc_body(fa),
+        #abiDealloc -> emit_standalone_c_dealloc_body(ff, heap_base, 0),
+        #abiStr(fi) -> emit_standalone_str_abi_body(
+            fa,
+            fs,
+            f_rc_drop,
+            if fi >= 0 then fi else 0,
+            rodata_base,
+        ),
+    }
+}
+
+/// Plans `@export_c` `i32` C-ABI wrapper thunks and standalone linear-memory string-ABI bridges.
+wasm_plan_export_c_thunks(descs: [WasmAbiFnDesc], imp_cnt: int, standalone: bool) -> WasmAbiPlan {
+    (i32, i64) = (WASM_VAL[#i32], WASM_VAL[#i64]);
+    spairs = wasm_find_str_abi_pairs(descs, standalone);
+    has_str = spairs.len > 0;
+    st = loop fi {
+        initial .sup: Set(int) = Set();
+        initial .ws: [ZirFunc] = [];
+        initial .wcs: [bool] = [];
+        initial .bs: [WasmAbiBridge] = [];
+        while fi < descs.len;
+        f = descs[fi];
+        enm = f.export_name;
+        if f.is_export_c && enm.byte_len > 0 {
+            is_al = has_str
+                && enm == "alloc"
+                && f.param_kinds.len == 1
+                && is_abi_i32(get_byte(f.param_kinds, 0, 0))
+                && is_abi_i32(f.ret_kind);
+            is_dl = has_str
+                && enm == "dealloc"
+                && f.param_kinds.len == 2
+                && is_abi_i32(get_byte(f.param_kinds, 0, 0))
+                && is_abi_i32(get_byte(f.param_kinds, 1, 0))
+                && is_abi_i32(f.ret_kind);
+            if is_al {
+                .sup' = .sup.insert(fi);
+                .bs' = .bs.push(
+                    WasmAbiBridge(export_name: enm, param_types: [i32], ret_type: i32, kind: #abiAlloc),
+                );
+            } else if is_dl {
+                .sup' = .sup.insert(fi);
+                .bs' = .bs.push(
+                    WasmAbiBridge(
+                        export_name: enm,
+                        param_types: [i32, i32],
+                        ret_type: i32,
+                        kind: #abiDealloc,
+                    ),
+                );
+            } else {
+                match spairs.get(fi) {
+                    #notFound -> {
+                        pa = loop k {
+                            initial .ps: [int] = [];
+                            initial .us: [bool] = [];
+                            while k < f.ir_param_types.len;
+                            fb = get_byte(f.ir_param_types, k, i64);
+                            (wt, wu) = if k < f.param_kinds.len then wasm_abi_val_ty(
+                                get_byte(f.param_kinds, k, 0),
+                                fb,
+                            ) else (fb, false);
+                            (.ps', .us') = (.ps.push(wt), .us.push(wu));
+                        };
+                        (art, _) = wasm_abi_val_ty(f.ret_kind, f.ir_ret_type);
+                        if export_c_needs_abi_wrapper(pa.ps, f.ir_param_types, art, f.ir_ret_type) {
+                            .sup' = .sup.insert(fi);
+                            .ws' = .ws.push(
+                                build_export_c_abi_wrapper(
+                                    enm,
+                                    imp_cnt + fi,
+                                    pa.ps,
+                                    pa.us,
+                                    f.ir_param_types,
+                                    art,
+                                    f.ir_ret_type,
+                                ),
+                            );
+                            .wcs' = .wcs.push(f.is_cryptosafe);
+                        }
+                    },
+                    si -> {
+                        .sup' = .sup.insert(fi);
+                        .bs' = .bs.push(
+                            WasmAbiBridge(
+                                export_name: enm,
+                                param_types: [i32, i32],
+                                ret_type: i64,
+                                kind: #abiStr(imp_cnt + si),
+                            ),
+                        );
+                    },
+                };
+            }
+        }
+    };
+    WasmAbiPlan(suppressed: st.sup, wraps: st.ws, wrap_cs: st.wcs, bridges: st.bs)
+}

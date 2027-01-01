@@ -19,8 +19,8 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '../..');
 
-const ZEDC = process.env.ZEDC || '/tmp/stage2_latest';
-const ZEDC_V21 = process.env.ZEDC_V21 || '/tmp/stage2_v21_s0';
+const ZEDC = process.env.ZEDC || process.env.ZED_COMPILER || '/tmp/stage2_latest';
+const ZEDC_V21 = process.env.ZEDC_V21 || ZEDC;
 const RT_SHIM_OBJ = process.env.ZED_RT_SHIM_OBJ || '';
 const MAIN_SHIM_OBJ = process.env.ZED_MAIN_SHIM_OBJ || '';
 const USE_LEGACY_C_SHIM = Boolean(RT_SHIM_OBJ || MAIN_SHIM_OBJ || process.env.ZED_LEGACY_C_SHIM === '1');
@@ -126,6 +126,8 @@ function compileAndRunStrict(compiler, name, src, wantExit = 0, runArgs = []) {
           '--build-id=none',
           '-e',
           '_start',
+          '--wrap=__rt_sys_mmap',
+          '--wrap=__rt_sys_munmap',
           PURE_START_OBJ,
           objPath,
           '--start-group',
@@ -160,10 +162,23 @@ function compileAndRunStrict(compiler, name, src, wantExit = 0, runArgs = []) {
   return run;
 }
 
-// Bootstrap compilers (stage2_v20/v21) predate the post-b62b51d29 mandatory `.acc`/`.acc'`
-// dot-prefix in expression position; strip leading `.` on `initial .<var>` body reads/writes
-// only for blocks that use that syntax so we still compile & execute their exact runtime logic.
-function adaptBootstrapLoopDotSyntax(src) {
+const legacyUndottedLoopSupport = new Map();
+function needsLegacyLoopDotStrip(compiler) {
+  if (!legacyUndottedLoopSupport.has(compiler)) {
+    const probe = checkOnly(
+      compiler,
+      `probe_dot_loop_${legacyUndottedLoopSupport.size}`,
+      'main() -> int = loop i { initial .x = 0; while i < 1; .x\' = .x + 1; }.x;\n',
+    );
+    legacyUndottedLoopSupport.set(compiler, probe.status !== 0);
+  }
+  return legacyUndottedLoopSupport.get(compiler);
+}
+
+// Legacy bootstrap compilers (stage2_v20/v21) predate the post-b62b51d29 mandatory `.acc`/`.acc'`
+// dot-prefix in expression position; only strip leading `.` when the probed compiler rejects dotted syntax.
+function adaptBootstrapLoopDotSyntax(compiler, src) {
+  if (!needsLegacyLoopDotStrip(compiler)) return src;
   const vars = [...src.matchAll(/\binitial\s+\.([A-Za-z_][A-Za-z0-9_]*)\b/g)].map((m) => m[1]);
   if (vars.length === 0) return src;
   let out = src;
@@ -214,8 +229,8 @@ try {
     'W14 standing rule: mcp_resources_prompts_data.zed must never teach optional `;` on non-bound if/for',
   );
 
-  // 2. Negative control: Utf8String.from_codepoint(65) MUST be rejected by BOTH compilers.
-  for (const comp of [ZEDC, ZEDC_V21]) {
+  // 2. Negative control: Utf8String.from_codepoint(65) MUST be rejected by all configured compilers.
+  for (const comp of [...new Set([ZEDC, ZEDC_V21])]) {
     const badCp = checkOnly(comp, 'neg_utf8_from_cp', 'main() -> Utf8String = Utf8String.from_codepoint(65);\n');
     assert.notEqual(
       badCp.status,
@@ -271,9 +286,9 @@ try {
         'bit_weight(x: int[0..=255]) -> int = if popcount_swar8(x) == popcount_loop8(x) then popcount_swar8(x) else -1;\nmain() -> int = bit_weight(181);\n',
       );
     }
-    runnable = adaptBootstrapLoopDotSyntax(runnable);
-
     const spec = expectedByBlock[i] || { comp: ZEDC, rc: null };
+    runnable = adaptBootstrapLoopDotSyntax(spec.comp, runnable);
+
     const run = compileAndRunStrict(spec.comp, `prompt_block_${i}`, runnable, spec.rc);
     if (spec.stdout !== undefined) {
       assert.equal(run.stdout, spec.stdout, `[W14] prompt_block_${i} stdout mismatch`);
@@ -375,8 +390,10 @@ main() -> int {
       src: `
 maybe_div(a: int, b: int) -> int | #divByZero = a div b;
 main() -> int {
-    ok = maybe_div(10, 0) else #divByZero -> @sentinel 0 is int;
-    if ok then 0 else 1
+    ok1 = maybe_div(10, 0) else #divByZero -> #zero is #zero;
+    ok2 = maybe_div(10, 2) else #divByZero -> #zero is int;
+    ok3 = maybe_div(10, 0) else #divByZero -> (@sentinel 0) is int;
+    if ok1 && ok2 && ok3 then 0 else 1
 }
 `,
     },
@@ -442,8 +459,9 @@ main() -> int {
 
   let totalClaimRuns = 0;
   for (const tc of claimTests) {
-    for (let j = 0; j < tc.compilers.length; j += 1) {
-      compileAndRunStrict(tc.compilers[j], `${tc.name}_c${j}`, tc.src, 0);
+    const uniqComps = [...new Set(tc.compilers)];
+    for (let j = 0; j < uniqComps.length; j += 1) {
+      compileAndRunStrict(uniqComps[j], `${tc.name}_c${j}`, tc.src, 0);
       totalClaimRuns += 1;
     }
   }

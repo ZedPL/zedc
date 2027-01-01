@@ -17,7 +17,7 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 HARNESS="${REPO_ROOT}/scripts/test_kintex7_bitstream_sim.sh"
 BUILD_RELEASE_SCRIPT="${REPO_ROOT}/scripts/build_pure_zed_release.sh"
 
-ZEDC="${ZEDC:-/tmp/stage2_latest}"
+ZEDC="${ZEDC:-${ZED_COMPILER:-/tmp/stage2_latest}}"
 if [ ! -x "$ZEDC" ]; then
   ZEDC="$(command -v zedc 2>/dev/null || true)"
 fi
@@ -232,7 +232,7 @@ local bytes_hex(bs: [int]) -> Utf8String = loop i {
     initial .out: [Utf8String] = [];
     while i < bs.len;
     b = bitAnd(bs[i], 255);
-    out' = out.push(hex_nib(shr(b, 4)) ++ hex_nib(bitAnd(b, 15)));
+    .out' = .out.push(hex_nib(shr(b, 4)) ++ hex_nib(bitAnd(b, 15)));
 }.out.concat("");
 
 local lut6_segbits(bit_base: int) -> [K7Segbit] = loop k {
@@ -244,19 +244,19 @@ local lut6_segbits(bit_base: int) -> [K7Segbit] = loop k {
     odd = k mod 2;
     minor = if half == 0 { 32 + odd } else { 35 - odd };
     bidx = bit_base + 15 - grp * 4 - pair;
-    out' = out.push(K7Segbit(minor_off: minor, bit_index: bidx, inverted: false));
+    .out' = .out.push(K7Segbit(minor_off: minor, bit_index: bidx, inverted: false));
 }.out;
 
 local append_arr(a: [int], b: [int]) -> [int] = loop i {
     initial .out = a;
     while i < b.len;
-    out' = out.push(b[i]);
+    .out' = .out.push(b[i]);
 }.out;
 
 local zero_frame_words() -> [int] = loop i {
     initial .out: [int] = [];
     while i < 101;
-    out' = out.push(0);
+    .out' = .out.push(0);
 }.out;
 
 local write_hex_ok(path: Utf8String, bs: [int]) -> bool = match writeFile(path, bytes_hex(bs)) {
@@ -314,17 +314,21 @@ main() -> int {
             };
 
             // Emitter B: kintex7_silicon_bit_format (FAR=0, 108 frames + 2 zero sep = 110 frames, Type-2 FDRI)
-            s0 = match k7_frame_stamp_ecc(fs[0].words) { (w is [int]) -> w, _ -> [] };
-            s1 = match k7_frame_stamp_ecc(fs[1].words) { (w is [int]) -> w, _ -> [] };
-            s2 = match k7_frame_stamp_ecc(fs[2].words) { (w is [int]) -> w, _ -> [] };
-            s3 = match k7_frame_stamp_ecc(fs[3].words) { (w is [int]) -> w, _ -> [] };
+            w0 = fs[0].words else #outOfBounds -> [];
+            w1 = fs[1].words else #outOfBounds -> [];
+            w2 = fs[2].words else #outOfBounds -> [];
+            w3 = fs[3].words else #outOfBounds -> [];
+            s0 = match k7_frame_stamp_ecc(w0) { (w is [int]) -> w, _ -> [] };
+            s1 = match k7_frame_stamp_ecc(w1) { (w is [int]) -> w, _ -> [] };
+            s2 = match k7_frame_stamp_ecc(w2) { (w is [int]) -> w, _ -> [] };
+            s3 = match k7_frame_stamp_ecc(w3) { (w is [int]) -> w, _ -> [] };
             zfr = zero_frame_words();
             fdri_b = loop fi {
                 initial .out: [int] = [];
                 while fi < 110;
                 fr = if fi == 104 { s0 } else if fi == 105 { s1 } else if fi == 106 { s2 } else if fi
                     == 107 { s3 } else { zfr };
-                out' = append_arr(out, fr);
+                .out' = append_arr(.out, fr);
             }.out;
             ok_b = match k7_emit_ug470_bit_file(
                 [122, 101, 100, 95, 115, 105, 108, 95, 108, 117, 116, 54],
@@ -341,8 +345,8 @@ main() -> int {
 
             // Emitter C: zed/lib/fpga/kintex7_bitstream_tlv_ecc (UG470 + BSPI reg 19 + ECC + 2 sep frames)
             grp4 = append_arr(
-                append_arr(fs[0].words, fs[1].words),
-                append_arr(fs[2].words, fs[3].words),
+                append_arr(w0, w1),
+                append_arr(w2, w3),
             );
             meta_c = xc7_tlv_meta_default("zed_tlv_ecc_lut6", "7k70tfbg676");
             ok_c = match xc7_build_silicon_bit_file(#xc7k70t, meta_c, 288, [grp4], true, true) {

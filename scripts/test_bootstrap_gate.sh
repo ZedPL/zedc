@@ -38,7 +38,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BUILD_RELEASE_SCRIPT="$REPO_ROOT/scripts/build_pure_zed_release.sh"
-ZEDC="${ZEDC:-/tmp/stage2_latest}"
+ZEDC="${ZEDC:-${ZED_COMPILER:-/tmp/stage2_latest}}"
 ZEDI="${ZEDI:-}"
 PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
 PURE_START_OBJ="${ZED_START_OBJ:-}"
@@ -511,22 +511,29 @@ verify_zedc_eval() {
 }
 
 verify_c61_wasm_parity() {
-  local wasm_validate_bin wasmtime_bin
+  local wasm_validate_bin wasmtime_bin zedc_cross_bin
   wasm_validate_bin="$(command -v wasm-validate 2>/dev/null || true)"
   wasmtime_bin="$(command -v wasmtime 2>/dev/null || true)"
   if [ -z "$wasmtime_bin" ] && [ -x "/home/luke/.cargo/bin/wasmtime" ]; then
     wasmtime_bin="/home/luke/.cargo/bin/wasmtime"
+  fi
+  zedc_cross_bin="${ZEDC_CROSS:-${ZED_CROSS_COMPILER:-}}"
+  if [ -z "$zedc_cross_bin" ] && [ -x "$(dirname "$ZEDC")/zedc-cross" ]; then
+    zedc_cross_bin="$(dirname "$ZEDC")/zedc-cross"
+  fi
+  if [ -z "$zedc_cross_bin" ]; then
+    zedc_cross_bin="$ZEDC"
   fi
 
   local c61_log="$TMP_DIR/gate3g_c61.log"
   if [ -x "$WASM_C61_SCRIPT" ] && [ -n "$wasm_validate_bin" ] && [ -n "$wasmtime_bin" ]; then
     local c61_rc=0
     if [ "$USE_PURE_RT" -eq 1 ]; then
-      ZEDC="$ZEDC" ZED_RT_PURE_ARCHIVE="$PURE_RT_ARCHIVE" ZED_START_OBJ="$PURE_START_OBJ" ZED_LD="$LD_BIN" \
+      ZEDC="$ZEDC" ZEDC_CROSS="$zedc_cross_bin" ZED_RT_PURE_ARCHIVE="$PURE_RT_ARCHIVE" ZED_START_OBJ="$PURE_START_OBJ" ZED_LD="$LD_BIN" \
         WASM_VALIDATE="$wasm_validate_bin" WASMTIME="$wasmtime_bin" \
         run_timed bash "$WASM_C61_SCRIPT" >"$c61_log" 2>&1 || c61_rc=$?
     else
-      ZEDC="$ZEDC" RT_OBJ="$RT_SHIM_O" MAIN_OBJ="$MAIN_SHIM_O" \
+      ZEDC="$ZEDC" ZEDC_CROSS="$zedc_cross_bin" RT_OBJ="$RT_SHIM_O" MAIN_OBJ="$MAIN_SHIM_O" \
         WASM_VALIDATE="$wasm_validate_bin" WASMTIME="$wasmtime_bin" CC="$CC_BIN" \
         run_timed bash "$WASM_C61_SCRIPT" >"$c61_log" 2>&1 || c61_rc=$?
     fi
@@ -536,7 +543,7 @@ verify_c61_wasm_parity() {
       fail_step "Gate 3g: C61 live Wasm32/WASI parity failed ($(tail -n 5 "$c61_log" | tr '\n' ' '))"
     fi
   else
-    # Fallback when wasmtime/wasm-validate are unavailable: verify emit-wasm magic header on C61 probe
+    # Fallback when wasmtime/wasm-validate are unavailable: verify wasm32-wasip1 magic header on C61 probe
     local probe_zed="$TMP_DIR/c61_probe.zed"
     local probe_wasm="$TMP_DIR/c61_probe.wasm"
     cat >"$probe_zed" <<'EOF'
@@ -547,7 +554,7 @@ main(m: MainArgs) -> int {
     0
 }
 EOF
-    if run_timed "$ZEDC" emit-wasm "$probe_zed" "$probe_wasm" >"$c61_log" 2>&1 && [ -s "$probe_wasm" ]; then
+    if run_timed "$zedc_cross_bin" build --target wasm32-wasip1 --wasi "$probe_zed" -o "$probe_wasm" >"$c61_log" 2>&1 && [ -s "$probe_wasm" ]; then
       local wasm_magic_ok=0
       if [ -x "${ZED_REPO_GATE_BIN:-}" ] || command -v zed_repo_gate >/dev/null 2>&1; then
         if bash "$REPO_ROOT/scripts/lib_zed_repo_gate.sh" check-wasm-magic "$probe_wasm" >/dev/null 2>&1; then
@@ -559,12 +566,12 @@ EOF
         [ "$hdr8" = "00 61 73 6d 01 00 00 00" ] && wasm_magic_ok=1
       fi
       if [ "$wasm_magic_ok" -eq 1 ]; then
-        pass_step "Gate 3g: C61 emit-wasm emitted valid wasm magic (wasmtime/wasm-validate absent on host)"
+        pass_step "Gate 3g: C61 wasm32-wasip1 build emitted valid wasm magic (wasmtime/wasm-validate absent on host)"
       else
-        fail_step "Gate 3g: C61 emit-wasm produced invalid Wasm header"
+        fail_step "Gate 3g: C61 wasm32-wasip1 build produced invalid Wasm header"
       fi
     else
-      fail_step "Gate 3g: C61 emit-wasm failed ($(head -n 5 "$c61_log" | tr '\n' ' '))"
+      fail_step "Gate 3g: C61 wasm32-wasip1 build failed ($(head -n 5 "$c61_log" | tr '\n' ' '))"
     fi
   fi
 }
@@ -694,7 +701,7 @@ verify_e21_live_audit() {
 PortCaps = [];
 @assume("e21_axiom", true)
 trusted() -> int = 1;
-f_loop() -> int = loop i { initial .s = 0; while i < 1; s' = s + trusted(); }.s;
+f_loop() -> int = loop i { initial .s = 0; while i < 1; .s' = .s + trusted(); }.s;
 main() -> int = f_loop();
 EOF
   local e21_log="$TMP_DIR/e21_audit.log"

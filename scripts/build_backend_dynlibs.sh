@@ -176,7 +176,13 @@ HOST_UNAME_M="$(uname -m 2>/dev/null || echo x86_64)"
 case "$HOST_UNAME_S" in
   Linux*)  HOST_FORMAT="elf";   HOST_OS="linux" ;;
   Darwin*) HOST_FORMAT="macho"; HOST_OS="macos" ;;
-  MINGW*|MSYS*|CYGWIN*|Windows*) HOST_FORMAT="pe"; HOST_OS="windows" ;;
+  MINGW*|MSYS*|CYGWIN*|Windows*)
+    HOST_FORMAT="pe"
+    HOST_OS="windows"
+    case "${PROCESSOR_ARCHITEW6432:-}:${PROCESSOR_ARCHITECTURE:-}" in
+      *ARM64*|*arm64*|*AARCH64*|*aarch64*) HOST_UNAME_M="aarch64" ;;
+    esac
+    ;;
   *) HOST_FORMAT="elf"; HOST_OS="linux" ;;
 esac
 
@@ -262,7 +268,7 @@ resolve_compiler() {
     printf '%s\n' "$ZEDC_BIN"
     return
   fi
-  for cand in /tmp/stage2_latest "$(command -v zedc-cross 2>/dev/null || true)" "$(command -v zedc 2>/dev/null || true)"; do
+  for cand in /tmp/stage2_latest "$(command -v zedc-cross 2>/dev/null || true)" "$(command -v zedc-cross.exe 2>/dev/null || true)" "$(command -v zedc 2>/dev/null || true)" "$(command -v zedc.exe 2>/dev/null || true)"; do
     if [ -n "$cand" ] && [ -x "$cand" ]; then
       printf '%s\n' "$cand"
       return
@@ -388,15 +394,24 @@ if [ "$FORMAT" != "wasm" ]; then
   PURE_LINKER="$(resolve_pure_linker "$FORMAT")"
   PURE_ZABI_ABI_OBJ="${WORK_DIR}/zabi_v1_plugin_abi.o"
   BUILDER_BIN="$ZEDC_BIN"
+  sibling_dir="$(dirname "$ZEDC_BIN")"
+  sibling_cross=""
+  if [ -x "${sibling_dir}/zedc-cross" ]; then
+    sibling_cross="${sibling_dir}/zedc-cross"
+  elif [ -x "${sibling_dir}/zedc-cross.exe" ]; then
+    sibling_cross="${sibling_dir}/zedc-cross.exe"
+  fi
   if [ "$IS_CROSS_NATIVE" -eq 1 ]; then
-    sibling_cross="$(dirname "$ZEDC_BIN")/zedc-cross"
-    if [ -x "$sibling_cross" ]; then
+    if [ -n "$sibling_cross" ]; then
       BUILDER_BIN="$sibling_cross"
     fi
     "$BUILDER_BIN" emit-obj --target "$TARGET_TRIPLE" "$PURE_ZABI_ABI_ZED" "$PURE_ZABI_ABI_OBJ" >/dev/null
   else
     # Native host build: prefer bare emit-obj (works on host-only zedc, stage1_driver, and zedc-cross).
     if ! "$BUILDER_BIN" emit-obj "$PURE_ZABI_ABI_ZED" "$PURE_ZABI_ABI_OBJ" >/dev/null 2>&1; then
+      if [ -n "$sibling_cross" ]; then
+        BUILDER_BIN="$sibling_cross"
+      fi
       "$BUILDER_BIN" emit-obj --target "$TARGET_TRIPLE" "$PURE_ZABI_ABI_ZED" "$PURE_ZABI_ABI_OBJ" >/dev/null
     fi
   fi

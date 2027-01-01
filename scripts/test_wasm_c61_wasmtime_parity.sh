@@ -3,7 +3,7 @@
 #
 # Compiles real Zed programs to BOTH native x86-64 (default: pure-Zed `libzed_rt_pure.a` +
 # `zed_start.o` via `ld.lld`/`ld -static -nostdlib`; explicit `RT_OBJ`/`MAIN_OBJ` legacy fallback)
-# AND Wasm32/WASI (via `$ZEDC emit-wasm`), validates EVERY emitted `.wasm` binary with
+# AND Wasm32/WASI (via `$ZEDC_CROSS build --target wasm32-wasip1 --wasi`), validates EVERY emitted `.wasm` binary with
 # `wasm-validate`, executes it with `wasmtime`, and compares stdout, exit codes, and checked-overflow
 # trap behavior against native x86-64 across all 13 rows of `CLAUDE_AUDIT.md` C61 plus monotonic clock,
 # RFC 3629 UTF-8 validation, surrogate rejection, `f2i` NaN/out-of-range handling, and C60 WASI exit
@@ -12,7 +12,14 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_RELEASE_SCRIPT="$REPO_ROOT/scripts/build_pure_zed_release.sh"
-ZEDC="${ZEDC:-/tmp/stage2_latest}"
+ZEDC="${ZEDC:-${ZED_COMPILER:-/tmp/stage2_latest}}"
+ZEDC_CROSS="${ZEDC_CROSS:-${ZED_CROSS_COMPILER:-}}"
+if [ -z "$ZEDC_CROSS" ] && [ -x "$(dirname "$ZEDC")/zedc-cross" ]; then
+  ZEDC_CROSS="$(dirname "$ZEDC")/zedc-cross"
+fi
+if [ -z "$ZEDC_CROSS" ]; then
+  ZEDC_CROSS="$ZEDC"
+fi
 PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"
 PURE_START_OBJ="${ZED_START_OBJ:-}"
 LD_BIN="${ZED_LD:-}"
@@ -58,6 +65,7 @@ die() {
 }
 
 [ -x "$ZEDC" ] || die "ZEDC not found or not executable: $ZEDC"
+[ -x "$ZEDC_CROSS" ] || die "ZEDC_CROSS not found or not executable: $ZEDC_CROSS"
 [ -n "$WASM_VALIDATE" ] && [ -x "$WASM_VALIDATE" ] || die "wasm-validate not found or not executable"
 [ -n "$WASMTIME" ] && [ -x "$WASMTIME" ] || die "wasmtime not found or not executable"
 if [ "$USE_PURE_RT" -eq 1 ]; then
@@ -146,8 +154,8 @@ compile_and_validate_wasm() {
   local werr="$TMP_DIR/${name}.wasm_build.err"
   local verr="$TMP_DIR/${name}.wasm_validate.err"
 
-  if ! "$ZEDC" emit-wasm "$src" "$wasm" >"$TMP_DIR/${name}.wasm_emit.out" 2>"$werr"; then
-    record_fail "$name" "emit-wasm failed: $(tr '\n' ' ' <"$werr")"
+  if ! "$ZEDC_CROSS" build --target wasm32-wasip1 --wasi "$src" -o "$wasm" >"$TMP_DIR/${name}.wasm_emit.out" 2>"$werr"; then
+    record_fail "$name" "zedc-cross wasm32-wasip1 build failed: $(tr '\n' ' ' <"$werr")"
     return 1
   fi
   if [ ! -s "$wasm" ]; then
@@ -161,9 +169,10 @@ compile_and_validate_wasm() {
   return 0
 }
 
-# Runs a checked-overflow trap case:
+# Runs a checked-overflow / arbitrary-precision BigInt case:
 # - Native x86-64 must exit 0 and match expected exact BigInt stdout (never wrap).
-# - Wasm32/WASI must pass wasm-validate, trap non-zero in wasmtime, and NEVER print wrapped output.
+# - Wasm32/WASI must pass wasm-validate and EITHER match exact BigInt stdout byte-for-byte
+#   with native (full Wasm BigInt runtime) OR trap non-zero in wasmtime (NEVER silently wrap).
 run_trap_case() {
   local name="$1"
   local exp_native_out="$2"
@@ -196,8 +205,14 @@ run_trap_case() {
 
   local got_wasm
   got_wasm="$(tr -d '\r\n' <"$w_out")"
+  local wbytes
+  wbytes="$(wc -c <"$TMP_DIR/${name}.wasm")"
+  if [ "$w_rc" -eq 0 ] && [ "$got_wasm" = "$exp_native_out" ] && cmp -s "$w_out" "$n_out"; then
+    record_pass "$name" "wasm-validate=ok wasmtime=exact-bigint-parity('$got_wasm') (${wbytes}B)"
+    return 0
+  fi
   if [ "$w_rc" -eq 0 ]; then
-    record_fail "$name" "wasmtime did NOT trap (rc=0, silently wrapped/printed '$got_wasm')"
+    record_fail "$name" "wasmtime did NOT trap and did NOT match BigInt (rc=0, silently wrapped/printed '$got_wasm', expected '$exp_native_out')"
     return 0
   fi
   if ! grep -Fq "wasm trap:" "$w_err"; then
@@ -209,8 +224,6 @@ run_trap_case() {
     return 0
   fi
 
-  local wbytes
-  wbytes="$(wc -c <"$TMP_DIR/${name}.wasm")"
   record_pass "$name" "wasm-validate=ok wasmtime=TRAP(rc=$w_rc) native='$got_nat' (${wbytes}B)"
 }
 
@@ -311,7 +324,7 @@ run_parity_case() {
   record_pass "$name" "wasm-validate=ok rc=${w_rc}==native stdout=exact (${wbytes}B)"
 }
 
-# Runs C60 WASI _start exit-status normalization check (out-of-range return > 125 normalizes to 0).
+# Runs C60/C65 WASI _start exit-status normalization check (out-of-range return > 125 maps to 125, never 0).
 run_wasi_exit_norm_case() {
   local name="$1"
   local exp_wasi_rc="$2"
@@ -341,6 +354,7 @@ run_wasi_exit_norm_case() {
 
 echo "=== Live C61/C59/C60/C63 Wasm32/WASI vs Native x86-64 Differential Parity Suite ==="
 echo "ZEDC=$ZEDC"
+echo "ZEDC_CROSS=$ZEDC_CROSS"
 echo "RT_OBJ=$RT_OBJ"
 echo "MAIN_OBJ=$MAIN_OBJ"
 echo "WASM_VALIDATE=$WASM_VALIDATE"
@@ -353,9 +367,9 @@ run_trap_case "c61_01_fact25_overflow" "15511210043330985984000000" <<'ZED'
 fact(n: int) -> int = loop {
     initial .i = 1;
     initial .acc = 1;
-    while i <= n;
-    acc' = acc * i;
-    i' = i + 1;
+    while .i <= n;
+    .acc' = .acc * .i;
+    .i' = .i + 1;
 }.acc;
 
 main(m: MainArgs) -> int {
@@ -507,7 +521,7 @@ main(m: MainArgs) -> int {
         initial .s = 0;
         while i < n;
         a = [i, k, 3, 4];
-        s' = s + pick4(a, bitAnd(i, 3));
+        .s' = .s + pick4(a, bitAnd(i, 3));
     }.s;
     m.stdout <- "${acc}\n";
     0
@@ -521,7 +535,7 @@ run_parity_case "c61_15_monotonic_clock" 0 $'clock_ok\n' <<'ZED'
 spin(n: int) -> int = loop i {
     initial .acc = 0;
     while i < n;
-    acc' = acc + bitAnd(i, 7);
+    .acc' = .acc + bitAnd(i, 7);
 }.acc;
 
 main(m: MainArgs) -> int {
@@ -556,7 +570,7 @@ main(m: MainArgs) -> int {
 }
 ZED
 
-run_parity_case "c61_17_surrogate_codepoint_reject" 0 $'1:2:3:4:0:0:0:0:0\n' <<'ZED'
+run_parity_case "c61_17_surrogate_codepoint_reject" 0 $'1:2:3:4:3:3:3:3:3\n' <<'ZED'
 main(m: MainArgs) -> int {
     k = if m.args.len > 999999 then 1 else 0;
     c1 = from_codepoint(65 + k).byte_len;
@@ -577,7 +591,7 @@ run_parity_case "c60_18_exit_code_42_parity" 42 "" <<'ZED'
 main() -> int = 42;
 ZED
 
-run_wasi_exit_norm_case "c60_19_wasi_exit_norm_4950" 0 <<'ZED'
+run_wasi_exit_norm_case "c60_19_wasi_exit_norm_4950" 125 <<'ZED'
 main() -> int = 4950;
 ZED
 

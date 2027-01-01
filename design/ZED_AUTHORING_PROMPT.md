@@ -260,8 +260,8 @@ main() -&gt; <b>int</b> {
 <pre><code><i>// ✓ IDIOMATIC: bounded `int[0..=15]` + total `from_codepoint` (zero error union!)</i>
 my_hex(n: <b>int</b>[0..=15]) -&gt; <b>Utf8String</b> = from_codepoint(<b>if</b> n &lt; 10 <b>then</b> 48 + n <b>else</b> 87 + n);
 
-<i>// ✓ IDIOMATIC: constant literal `char_at` is statically total for `n: int[0..=15]`</i>
-my_hex_lut(n: <b>int</b>[0..=15]) -&gt; <b>Utf8String</b> = "0123456789abcdef".char_at(n);
+<i>// ✓ IDIOMATIC: masked constant literal `char_at` is statically total (zero `#outOfBounds`!)</i>
+my_hex_lut(n: <b>int</b>[0..=15]) -&gt; <b>Utf8String</b> = "0123456789abcdef".char_at(bitAnd(n, 15));
 
 <i>// ✓ IDIOMATIC: compose bounded nibble/digit primitives</i>
 format_byte(b: <b>int</b>[0..=255]) -&gt; <b>Utf8String</b> = my_hex(shr(b, 4)) ++ my_hex(bitAnd(b, 15));
@@ -507,14 +507,14 @@ main() -&gt; <b>int</b> {
 
 <pre><code><i>// Form 0 effect-only helper taking explicit capability handle `m`;</i>
 <i>// port pushes work inside nested `if`/`match`/`for`/`loop` (`ZED-006`/`ZED-024`).</i>
-log_msg(m, flag: <b>bool</b>, msg: <b>Utf8String</b>) {
+log_msg(m: <b>MainArgs</b>, flag: <b>bool</b>, msg: <b>Utf8String</b>) {
     <b>if</b> flag {
         m.stdout &lt;- msg;
     }
 }
 
-<i>// Capability port enters at `main(m)` and flows explicitly into effectful helpers.</i>
-main(m) {
+<i>// Capability port enters at `main(m: MainArgs)` and flows explicitly into effectful helpers.</i>
+main(m: <b>MainArgs</b>) {
     log_msg(m, <b>true</b>, "ok\n");
 }</code></pre>
 

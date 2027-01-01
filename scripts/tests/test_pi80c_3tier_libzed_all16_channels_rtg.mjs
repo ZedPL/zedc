@@ -96,7 +96,7 @@ async function createSampleLibzedSrc(rootDir) {
 }
 
 async function stageLibzedViaReleaseScript(stageRoot, target, sampleSrcDir, sde = SDE) {
-  const zirBin = process.env.ZED_EMIT_ZIR_BIN || process.env.ZED_STAGE2_COMPILER || "/tmp/stage2_latest";
+  const zirBin = process.env.ZED_EMIT_ZIR_BIN || process.env.ZED_STAGE2_COMPILER || process.env.ZEDC || process.env.ZED_COMPILER || "/tmp/stage2_latest";
   const res = await runCmd("bash", [
     BUILD_SH,
     "stage-libzed-3tier",
@@ -764,10 +764,10 @@ test("4. nfpm, COPR, Homebrew (live Ruby install), Dockerfile, Scoop, Chocolatey
     assert.ok(chocoTxt.includes("lib\\libzed") && chocoTxt.includes("SetLastWriteTimeUtc") && chocoTxt.includes(".zed_meta"), "Chocolatey install script missing 3-tier libzed verification");
     assert.ok(!chocoTxt.includes("bin\\lib") && !chocoTxt.includes("bin/lib"), "Chocolatey install script must never contain literal bin\\lib");
 
-    // 4f. flake.nix (keep version=0.9.0 & bootstrapTag=v0.9.0, live installPhase + installCheckPhase + Nix epoch=1 + negative!)
+    // 4f. flake.nix (version=0.9.1 & pinned bootstrapTag, live installPhase + installCheckPhase + Nix epoch=1 + negative!)
     const flakeTxt = await fsp.readFile(path.join(REPO_ROOT, "flake.nix"), "utf8");
-    assert.ok(flakeTxt.includes('version = "0.9.0";'), "flake.nix must keep version = \"0.9.0\"");
-    assert.ok(flakeTxt.includes('bootstrapTag = "v0.9.0";'), "flake.nix must keep bootstrapTag = \"v0.9.0\"");
+    assert.ok(flakeTxt.includes('version = "0.9.1";'), 'flake.nix must set version = "0.9.1"');
+    assert.match(flakeTxt, /bootstrapTag\s*=\s*"(?:v0\.9\.0|bootstrap-v0\.9\.1-seed)";/, 'flake.nix must pin bootstrapTag to v0.9.0 or bootstrap-v0.9.1-seed');
     assert.ok(flakeTxt.includes("dontStrip = true;"), "flake.nix must set dontStrip = true");
     assert.ok(flakeTxt.includes("--require-libzed"), "flake.nix buildPhase must pass --require-libzed");
 
@@ -777,9 +777,9 @@ test("4. nfpm, COPR, Homebrew (live Ruby install), Dockerfile, Scoop, Chocolatey
       assert.ok(m, `Could not extract ${phase} from flake.nix`);
       return m[1]
         .replaceAll("''${", "__ESC__")
-        .replaceAll("${releaseTag}", "v0.9.0")
+        .replaceAll("${releaseTag}", "v0.9.1")
         .replaceAll("${targetId}", "x86_64-linux")
-        .replaceAll("${version}", "0.9.0")
+        .replaceAll("${version}", "0.9.1")
         .replaceAll('${if pkgs.stdenv.isDarwin then ".dylib" else ".so"}', ".so")
         .replaceAll("__ESC__", "${")
         .replaceAll("runHook preInstallCheck", ":")
@@ -788,14 +788,14 @@ test("4. nfpm, COPR, Homebrew (live Ruby install), Dockerfile, Scoop, Chocolatey
         .replaceAll("runHook postInstall", ":");
     };
     const nixWork = path.join(tmpDir, "nix_work");
-    const nixStage = path.join(nixWork, "dist/stage/zedpl-v0.9.0-x86_64-linux");
+    const nixStage = path.join(nixWork, "dist/stage/zedpl-v0.9.1-x86_64-linux");
     const nixOut = path.join(tmpDir, "nix_out");
     await fsp.mkdir(path.join(nixStage, "bin"), { recursive: true });
     await fsp.mkdir(path.join(nixStage, "lib/zed/rt"), { recursive: true });
     await fsp.mkdir(path.join(nixStage, "lib/zed/backends"), { recursive: true });
     await fsp.mkdir(nixOut, { recursive: true });
     for (const b of FOUR_BINS) {
-      await fsp.writeFile(path.join(nixStage, "bin", b), `#!/usr/bin/env sh\necho "${b} 0.9.0"\n`, { mode: 0o755 });
+      await fsp.writeFile(path.join(nixStage, "bin", b), `#!/usr/bin/env sh\necho "${b} 0.9.1"\n`, { mode: 0o755 });
     }
     await fsp.writeFile(path.join(nixStage, "lib/zed/rt/libzed_rt_pure.a"), "!<arch>\n");
     await fsp.writeFile(path.join(nixStage, "lib/zed/rt/zed_start.o"), "OBJ");

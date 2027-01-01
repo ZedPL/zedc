@@ -458,6 +458,13 @@ detect_host_target_id() {
   local os arch
   os="$(uname -s)"
   arch="$(uname -m)"
+  case "$os" in
+    MINGW*|MSYS*|CYGWIN*|Windows_NT)
+      case "${PROCESSOR_ARCHITEW6432:-}:${PROCESSOR_ARCHITECTURE:-}" in
+        *ARM64*|*arm64*|*AARCH64*|*aarch64*) arch="aarch64" ;;
+      esac
+      ;;
+  esac
   case "$arch" in
     x86_64|amd64|AMD64) arch="x86_64" ;;
     aarch64|arm64|ARM64) arch="aarch64" ;;
@@ -4812,10 +4819,12 @@ emit_libzed_tier3_artifact() {
 
   local dylib_builder="$compiler_bin"
   if [ -n "$compiler_bin" ]; then
-    local sib_cross
-    sib_cross="$(dirname "$compiler_bin")/zedc-cross"
-    if [ -x "$sib_cross" ]; then
-      dylib_builder="$sib_cross"
+    local sib_dir
+    sib_dir="$(dirname "$compiler_bin")"
+    if [ -x "${sib_dir}/zedc-cross" ]; then
+      dylib_builder="${sib_dir}/zedc-cross"
+    elif [ -x "${sib_dir}/zedc-cross.exe" ]; then
+      dylib_builder="${sib_dir}/zedc-cross.exe"
     fi
   fi
   [ -n "$dylib_builder" ] && [ -x "$dylib_builder" ] \
@@ -4924,6 +4933,7 @@ stage_wasi_bundle() {
   local libzed_dir="${7:-}"
   local require_libzed="${8:-0}"
   local skip_libzed="${9:-0}"
+  local compiler_bin="${10:-${ZED_EMIT_ZIR_BIN:-}}"
   [ -s "$zedc_wasm" ] || die "missing zedc.wasm artifact: ${zedc_wasm}"
   mkdir -p "$wasi_bundle_dir/bin" "$wasi_bundle_dir/lib/zed/backends" "$wasi_bundle_dir/share/zed"
 
@@ -4947,9 +4957,9 @@ stage_wasi_bundle() {
   stage_backend_dynlibs_bundle "$wasi_bundle_dir" "wasm32-wasi" "" "$build_dir" "$tag_name" "" 1 0 1
   if [ "$skip_libzed" -eq 0 ]; then
     if [ "$require_libzed" -eq 1 ]; then
-      stage_libzed_3tier_bundle "$wasi_bundle_dir" "wasm32-wasi" "$tag_name" "$build_dir" "$libzed_dir"
+      stage_libzed_3tier_bundle "$wasi_bundle_dir" "wasm32-wasi" "$tag_name" "$build_dir" "$libzed_dir" "" "" "" "lib" "" "$compiler_bin"
     elif [ -f "$PACKAGE_LIBZED_3TIER_SCRIPT" ] && resolve_libzed_src_dir "" "$libzed_dir" >/dev/null 2>&1; then
-      stage_libzed_3tier_bundle "$wasi_bundle_dir" "wasm32-wasi" "$tag_name" "$build_dir" "$libzed_dir"
+      stage_libzed_3tier_bundle "$wasi_bundle_dir" "wasm32-wasi" "$tag_name" "$build_dir" "$libzed_dir" "" "" "" "lib" "" "$compiler_bin"
     fi
     if [ -s "$wasi_bundle_dir/lib/libzed/libzed.wasm" ] && command -v wasm-validate >/dev/null 2>&1; then
       wasm-validate "$wasi_bundle_dir/lib/libzed/libzed.wasm"
@@ -5514,21 +5524,25 @@ cmd_build_native() {
       "$stage_dir/bin/zedi${ext}" "$stage_dir/bin/zedsh${ext}"
   fi
   verify_standalone_four_binaries "$stage_dir/bin" "$target_id"
+  local host_stage_compiler="$bootstrap_bin"
+  if [ "$target_id" = "$host_tgt" ]; then
+    host_stage_compiler="$stage_dir/bin/zedc${ext}"
+  fi
   if [ "$skip_plugins" -eq 1 ]; then
     echo "==> Omitting 12 C-template backend plugins under --zero-c-shim --skip-plugins (0 C compiler invocations)" >&2
   elif [ "$pure_zed_plugins" -eq 1 ]; then
-    stage_backend_dynlibs_bundle "$stage_dir" "$target_id" "" "$build_dir" "$tag_name" "$final_bin" 1 0 1 "$ld_bin"
+    stage_backend_dynlibs_bundle "$stage_dir" "$target_id" "" "$build_dir" "$tag_name" "$host_stage_compiler" 1 0 1 "$ld_bin"
   else
     cc_bin="$(pick_c_compiler "" "$target_id")"
-    stage_backend_dynlibs_bundle "$stage_dir" "$target_id" "$cc_bin" "$build_dir" "$tag_name" "$final_bin" 1 "$allow_c_plugins" 0 "$ld_bin"
+    stage_backend_dynlibs_bundle "$stage_dir" "$target_id" "$cc_bin" "$build_dir" "$tag_name" "$host_stage_compiler" 1 "$allow_c_plugins" 0 "$ld_bin"
   fi
   if [ "$skip_libzed" -eq 0 ]; then
     if [ "$require_libzed" -eq 1 ]; then
       stage_libzed_3tier_bundle "$stage_dir" "$target_id" "$tag_name" "$build_dir" \
-        "$libzed_dir" "$libzed_src_dir" "$libzed_zir_dir" "$libzed_lib_file" "lib" "$ld_bin" "$final_bin"
+        "$libzed_dir" "$libzed_src_dir" "$libzed_zir_dir" "$libzed_lib_file" "lib" "$ld_bin" "$host_stage_compiler"
     elif [ -f "$PACKAGE_LIBZED_3TIER_SCRIPT" ] && resolve_libzed_src_dir "$libzed_src_dir" "$libzed_dir" >/dev/null 2>&1; then
       stage_libzed_3tier_bundle "$stage_dir" "$target_id" "$tag_name" "$build_dir" \
-        "$libzed_dir" "$libzed_src_dir" "$libzed_zir_dir" "$libzed_lib_file" "lib" "$ld_bin" "$final_bin"
+        "$libzed_dir" "$libzed_src_dir" "$libzed_zir_dir" "$libzed_lib_file" "lib" "$ld_bin" "$host_stage_compiler"
     fi
   fi
   local staged_archive_ver
@@ -5731,13 +5745,13 @@ audit_nonempty_test_directories() {
     while IFS= read -r d; do
       [ -n "$d" ] || continue
       direct_zed="$(find "$d" -maxdepth 1 -type f -name '*.zed' | wc -l | tr -d '[:space:]')"
-      sub_dirs="$(find "$d" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d '[:space:]')"
+      sub_dirs="$(find "$d" -mindepth 1 -maxdepth 1 -type d ! -name build | wc -l | tr -d '[:space:]')"
       if [ "$direct_zed" -eq 0 ] && [ "$sub_dirs" -gt 0 ]; then
         continue
       fi
       [ "$direct_zed" -gt 0 ] || die "Q1/Q2 fail-closed: leaf test directory contains 0 .zed files: $d"
       tests_leaf_dirs=$((tests_leaf_dirs + 1))
-    done < <(find zed/tests -type d | LC_ALL=C sort)
+    done < <(find zed/tests -type d -name build -prune -o -type d -print | LC_ALL=C sort)
     [ "$tests_leaf_dirs" -gt 0 ] || die "Q1/Q2 fail-closed: discovered 0 leaf test directories under zed/tests/"
 
     for root in zed/selfhost zed/backend zed/lib; do
@@ -5748,7 +5762,7 @@ audit_nonempty_test_directories() {
         n="$(find "$d" -maxdepth 1 -type f -name '*.zed' | wc -l | tr -d '[:space:]')"
         [ "$n" -gt 0 ] || die "Q1/Q2 fail-closed: discovered empty tests/ directory (0 .zed files): $d"
         dir_cnt=$((dir_cnt + 1))
-      done < <(find "$root" -type d -name tests | LC_ALL=C sort)
+      done < <(find "$root" -type d -name build -prune -o -type d -name tests -print | LC_ALL=C sort)
       [ "$dir_cnt" -gt 0 ] || die "Q1/Q2 fail-closed: discovered 0 tests/ directories under ${root}/"
       case "$root" in
         zed/selfhost) selfhost_test_dirs="$dir_cnt" ;;
@@ -6461,10 +6475,14 @@ cmd_build_wasi() {
   ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc_cross" build --target wasm32-wasip1 --wasi --dot-assign \
     "$wasi_smoke_zed" -o "$wasi_smoke_wasm"
   wasm-validate "$wasi_smoke_wasm"
-  local wasi_smoke
-  wasi_smoke="$(wasmtime run "$wasi_smoke_wasm" | tr -d '\r\n')"
-  echo "wasi_smoke=$wasi_smoke"
-  test "$wasi_smoke" = "42"
+  local wasi_smoke="" wasi_smoke_rc=0
+  wasi_smoke="$(wasmtime run "$wasi_smoke_wasm" | tr -d '\r\n')" || wasi_smoke_rc=$?
+  echo "wasi_smoke=${wasi_smoke:-$wasi_smoke_rc} (rc=${wasi_smoke_rc})"
+  if [ "$wasi_smoke_rc" -eq 0 ]; then
+    [ "$wasi_smoke" = "42" ] || die "WASI smoke check failed: expected stdout '42' on rc=0 (got '${wasi_smoke}')"
+  elif [ "$wasi_smoke_rc" -ne 42 ] || [ -n "$wasi_smoke" ]; then
+    die "WASI smoke check failed: expected exit code 42 with empty stdout (got stdout='${wasi_smoke}', rc=${wasi_smoke_rc})"
+  fi
 
   # Run pure-Zed WASI test suite via freshly built host zedc + wasmtime validation.
   cmd_test_suite --bin-dir "$host_stage/bin" --tag "$tag_name"
@@ -6481,7 +6499,7 @@ cmd_build_wasi() {
       "$(basename "$out_wasm")" "$wasi_sha256"
   fi
 
-  stage_wasi_bundle "$wasi_bundle_stage" "$out_wasm" "$cross_wasm" "$tag_name" "$stage_dir" "${out_wasm}.seed.json" "$libzed_dir" "$require_libzed" "$skip_libzed"
+  stage_wasi_bundle "$wasi_bundle_stage" "$out_wasm" "$cross_wasm" "$tag_name" "$stage_dir" "${out_wasm}.seed.json" "$libzed_dir" "$require_libzed" "$skip_libzed" "$host_zedc"
   local out_cross_wasm="$out_dir/zedc-cross-wasm32-wasi.wasm"
   cp "$wasi_bundle_stage/bin/zedc-cross.wasm" "$out_cross_wasm"
   chmod 0644 "$out_cross_wasm"
@@ -6568,6 +6586,7 @@ cmd_stage_backends() {
 cmd_stage_wasi_bundle() {
   local tag_name="" zedc_wasm="" cross_wasm="" stage_dir="" out_dir="$REPO_ROOT/dist/out"
   local package_archive=0 seed_json="" libzed_dir="" require_libzed=0 skip_libzed=0
+  local compiler_bin="${ZED_EMIT_ZIR_BIN:-${ZED_COMPILER:-}}"
   while [ $# -gt 0 ]; do
     case "$1" in
       --tag) tag_name="$2"; shift 2 ;;
@@ -6577,6 +6596,7 @@ cmd_stage_wasi_bundle() {
       --out-dir) out_dir="$2"; shift 2 ;;
       --seed-json) seed_json="$2"; shift 2 ;;
       --libzed-dir) libzed_dir="$2"; shift 2 ;;
+      --compiler) compiler_bin="$2"; shift 2 ;;
       --require-libzed) require_libzed=1; shift 1 ;;
       --skip-libzed) skip_libzed=1; shift 1 ;;
       --package-archive) package_archive=1; shift 1 ;;
@@ -6593,7 +6613,7 @@ cmd_stage_wasi_bundle() {
   local tmp_build
   tmp_build="$(mktemp -d "${TMPDIR:-/tmp}/zed_stage_wasi_bundle.XXXXXX")"
   _CLEANUP_SRC_STAGE="$tmp_build"
-  stage_wasi_bundle "$stage_dir" "$zedc_wasm" "$cross_wasm" "$tag_name" "$tmp_build" "$seed_json" "$libzed_dir" "$require_libzed" "$skip_libzed"
+  stage_wasi_bundle "$stage_dir" "$zedc_wasm" "$cross_wasm" "$tag_name" "$tmp_build" "$seed_json" "$libzed_dir" "$require_libzed" "$skip_libzed" "$compiler_bin"
   cleanup_wasi_stage "$_CLEANUP_SRC_STAGE"
   _CLEANUP_SRC_STAGE=""
   if [ "$package_archive" -eq 1 ]; then

@@ -13,7 +13,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 function parseArgs(argv) {
-  let zedc = process.env.ZEDC || process.env.ZEDC_BIN || "";
+  let zedc = process.env.ZEDC || process.env.ZEDC_BIN || process.env.ZED_COMPILER || "";
   let pureRtArchive = process.env.ZED_RT_PURE_ARCHIVE || "";
   let pureStartObj = process.env.ZED_START_OBJ || "";
   let ldBin = process.env.ZED_LD || "ld.lld";
@@ -103,7 +103,7 @@ main() -> int {
     a: f64 with units(m) = 5.0;
     b: f64 with units(km) = 2.0;
     c: f64 with units(km) = min(a, b);
-    if c > 0.0049 && c < 0.0051 { 0 } else { 1 }
+    if c > (0.0049 with units(km)) && c < (0.0051 with units(km)) { 0 } else { 1 }
 }
 `;
 

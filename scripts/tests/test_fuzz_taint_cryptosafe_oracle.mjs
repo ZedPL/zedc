@@ -23,7 +23,7 @@ const DEFAULT_TIMEOUT_MS = 15000;
 
 function parseArgs(argv) {
   let seed = 20261227;
-  let zedcArg = process.env.ZEDC || process.env.ZEDC_BIN || "";
+  let zedcArg = process.env.ZEDC || process.env.ZEDC_BIN || process.env.ZED_COMPILER || "";
   let jsonOut = false;
   let selfTest = false;
   let timeoutMs = DEFAULT_TIMEOUT_MS;
@@ -193,7 +193,7 @@ ct_rot_mix(k: int[0..=255] with taint(#secret)) -> int {
 ct_fixed_loop(k: int[0..=255] with taint(#secret)) -> int = loop t {
     initial .x = 0;
     while t < ${loopN};
-    x' = bitAnd(bitXor(x, k) + ${k1}, 255);
+    .x' = bitAnd(bitXor(.x, k) + ${k1}, 255);
 }.x;
 `,
     },
@@ -488,7 +488,7 @@ bad_idx(tbl: [int], k: int[0..=3] with taint(#secret)) -> int = tbl[k] else #out
 bad_loop(k: int[0..=15] with taint(#secret)) -> int = loop t {
     initial .x = 0;
     while t < k;
-    x' = x + 1;
+    .x' = .x + 1;
 }.x;
 `,
     },
@@ -723,12 +723,12 @@ bad_strip2(s: Utf8String with taint(#untrusted)) -> Utf8String = ("${pfx}" ++ s)
     }
 
     const srcExpr = carryInField ? "cfg.payload" : "src";
-    const loopUpdate = carryInField ? `"l_" ++ s` : "hop(s)";
+    const loopUpdate = carryInField ? `"l_" ++ .s` : "hop(.s)";
     const loopStep = useLoop
       ? `    cur = loop k {
         initial .s = ${srcExpr};
         while k < ${rng.range(1, 3)};
-        s' = ${loopUpdate};
+        .s' = ${loopUpdate};
     }.s;`
       : `    cur = ${srcExpr};`;
 

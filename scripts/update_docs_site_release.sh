@@ -230,13 +230,34 @@ validate_wasm_binary() {
 audit_playground_wasm_no_rust() {
   local wasm_path="$1"
   [ -s "$wasm_path" ] || { echo "RUST_BAN_AUDIT_FAIL: missing or empty $wasm_path" >&2; return 1; }
-  command -v strings >/dev/null 2>&1 || { echo "RUST_BAN_AUDIT_FAIL: 'strings' not found on PATH" >&2; return 1; }
-  local hit=""
-  hit="$(strings "$wasm_path" | awk '/crates\/zed-|\/rustc\/|core::panicking|unsupported construct in minimal playground/{if(p=="") p=$0} END{if(p!="") print p}' || true)"
-  if [ -n "$hit" ]; then
-    echo "RUST_BAN_AUDIT_FAIL ($wasm_path): forbidden Rust/toy string detected: $hit" >&2
-    return 1
-  fi
+  node --input-type=module - "$wasm_path" <<'NODE'
+import fs from "node:fs";
+
+const [wasmPath] = process.argv.slice(2);
+const raw = fs.readFileSync(wasmPath);
+const needles = [
+  "crates/zed-",
+  "/rustc/",
+  "core::panicking",
+  "unsupported construct in minimal playground",
+];
+for (const needle of needles) {
+  const idx = raw.indexOf(Buffer.from(needle, "utf8"));
+  if (idx !== -1) {
+    let start = idx;
+    while (start > 0 && idx - start < 96 && raw[start - 1] >= 0x20 && raw[start - 1] <= 0x7e) {
+      start -= 1;
+    }
+    let end = idx + needle.length;
+    while (end < raw.length && end - idx < 160 && raw[end] >= 0x20 && raw[end] <= 0x7e) {
+      end += 1;
+    }
+    const snippet = raw.subarray(start, end).toString("utf8");
+    console.error(`RUST_BAN_AUDIT_FAIL (${wasmPath}): forbidden Rust/toy string detected: ${snippet}`);
+    process.exit(1);
+  }
+}
+NODE
 }
 
 # Mandatory fail-closed 8-program Node.js WebAssembly.instantiate smoke audit.
@@ -274,7 +295,7 @@ function callAbi(fnName, src) {
 }
 const r1 = callAbi("eval_zed", "struct Pt { x: int, y: int }\nmain() -> int { p = Pt(x: 17, y: 25); p.x + p.y }");
 assert.equal(r1.ok, true); assert.equal(r1.value, "42");
-const r2 = callAbi("eval_zed", "main() -> int = loop i { initial .acc = 0; while i < 10; acc' = acc + i; }.acc;");
+const r2 = callAbi("eval_zed", "main() -> int = loop i { initial .acc = 0; while i < 10; .acc' = .acc + i; }.acc;");
 assert.equal(r2.ok, true); assert.equal(r2.value, "45");
 const r3 = callAbi("eval_zed", "classify(n: int) -> int = match n { 0 -> 10, 1 -> 20, _ -> 30 };\nmain() -> int = classify(1) + classify(7);");
 assert.equal(r3.ok, true); assert.equal(r3.value, "50");
@@ -588,13 +609,27 @@ elif [ -n "$ZEDC_BIN" ] && [ -x "$ZEDC_BIN" ] && [ -f "$WASM_DIR/playground_main
     && check_playground_abi "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG"; then
     chmod 0644 "$PG_WASM_STAGE"
     echo "==> Built & verified playground WASM via emit-wasm (awaiting atomic commit)"
-  elif printf '%s\n%s\n' "$(cat "$PG_STANDALONE_ERR_LOG" 2>/dev/null || true)" "$(cat "$PG_FALLBACK_ERR_LOG" 2>/dev/null || true)" \
-      | grep -Eqi 'unknown target.*wasm32-standalone|unrecognized subcommand.*emit-wasm' \
-    && [ -f "$WASM_DIR/zed_playground.wasm" ] \
-    && validate_wasm_binary "$WASM_DIR/zed_playground.wasm" \
-    && check_playground_abi "$WASM_DIR/zed_playground.wasm"; then
+  elif grep -Eqi 'unknown target.*wasm32-standalone|unrecognized subcommand.*emit-wasm' \
+        "$PG_STANDALONE_ERR_LOG" "$PG_FALLBACK_ERR_LOG" 2>/dev/null \
+    && [ -n "$WASI_WASM_STAGE" ] && [ -f "$WASI_WASM_STAGE" ]; then
     LEGACY_BOOTSTRAP_ZEDC=1
-    echo "==> Legacy bootstrap $PG_BUILDER_BIN lacks pure-Zed wasm32-standalone; verified existing pure-Zed $WASM_DIR/zed_playground.wasm (0 Rust strings + 8/8 smoke ok)"
+    if check_playground_abi "$WASI_WASM" 2>/dev/null; then
+      rm -f "$PG_WASM_STAGE"
+      cp "$WASI_WASM" "$PG_WASM_STAGE"
+      chmod 0644 "$PG_WASM_STAGE"
+      echo "==> Legacy bootstrap $PG_BUILDER_BIN lacks pure-Zed wasm32-standalone; staged unified verified pure-Zed release WASM candidate (awaiting atomic commit)"
+    else
+      rm -rf "$PG_WASM_STAGE_DIR"
+      PG_WASM_STAGE=""
+      PG_WASM_STAGE_DIR=""
+      [ -f "$WASM_DIR/zed_playground.wasm" ] \
+        || die "legacy bootstrap fallback rejected: $WASM_DIR/zed_playground.wasm is missing; existing site untouched"
+      validate_wasm_binary "$WASM_DIR/zed_playground.wasm" \
+        || die "legacy bootstrap fallback rejected: existing $WASM_DIR/zed_playground.wasm failed WASM header/section validation; existing site untouched"
+      check_playground_abi "$WASM_DIR/zed_playground.wasm" \
+        || die "legacy bootstrap fallback rejected: existing $WASM_DIR/zed_playground.wasm failed pure-Zed ABI/no-Rust validation; existing site untouched"
+      echo "==> Legacy bootstrap $PG_BUILDER_BIN lacks pure-Zed wasm32-standalone; staging verified release zedc-wasm32-wasi.wasm directly and keeping ABI-verified pure-Zed $WASM_DIR/zed_playground.wasm (0 Rust strings + 8/8 smoke ok, awaiting atomic commit)"
+    fi
   else
     pg_standalone_err="$(cat "$PG_STANDALONE_ERR_LOG" 2>/dev/null || true)"
     pg_fallback_err="$(cat "$PG_FALLBACK_ERR_LOG" 2>/dev/null || true)"
@@ -603,7 +638,7 @@ elif [ -n "$ZEDC_BIN" ] && [ -x "$ZEDC_BIN" ] && [ -f "$WASM_DIR/playground_main
     PG_FALLBACK_ERR_LOG=""
     [ -n "$pg_standalone_err" ] && printf '%s\n' "$pg_standalone_err" >&2
     [ -n "$pg_fallback_err" ] && printf '%s\n' "$pg_fallback_err" >&2
-    die "failed to build pure-Zed playground WASM (fail-closed: Rust preservation fallback is forbidden); existing site untouched"
+    die "failed to build playground WASM (pure-Zed fail-closed: Rust preservation fallback is forbidden); existing site untouched"
   fi
   rm -f "$PG_STANDALONE_ERR_LOG" "$PG_FALLBACK_ERR_LOG"
   PG_STANDALONE_ERR_LOG=""
@@ -628,7 +663,7 @@ if [ -n "$ZEDC_BIN" ]; then
   LEGACY_API_PRESERVED=0
   if [ "$DOC_GENERATOR" = "auto" ] && [ "$LEGACY_BOOTSTRAP_ZEDC" -eq 1 ]; then
     emit_obj_probe="$("$ZEDC_BIN" emit-obj 2>&1 || true)"
-    if printf '%s\n' "$emit_obj_probe" | grep -Eqi 'unrecognized subcommand|unknown subcommand|unknown command' \
+    if grep -Eqi 'unrecognized subcommand|unknown subcommand|unknown command' <<< "$emit_obj_probe" \
       && [ -d "$API_DIR" ] \
       && validate_staged_api_docs "$API_DIR" 0 "existing" 2>/dev/null; then
       echo "==> Legacy bootstrap $ZEDC_BIN lacks pure-Zed emit-obj (required by build_api_docs.sh); verified and preserved existing $API_DIR"
@@ -704,8 +739,8 @@ EOF
       doc_err_text="$(cat "$DOC_ERR_LOG" 2>/dev/null || true)"
       rm -f "$DOC_ERR_LOG"
       DOC_ERR_LOG=""
-      if [ "$DOC_GENERATOR" = "auto" ] && printf '%s\n' "$doc_err_text" | grep -Eqi \
-        'unknown flag.*--out|unrecognized subcommand|unknown subcommand|subcommand .* is not available|not available in host-only|usage: stage1|usage: zedc|unexpected extra argument|is a directory|not a file'; then
+      if [ "$DOC_GENERATOR" = "auto" ] && grep -Eqi \
+        'unknown flag.*--out|unrecognized subcommand|unknown subcommand|subcommand .* is not available|not available in host-only|usage: stage1|usage: zedc|unexpected extra argument|is a directory|not a file' <<< "$doc_err_text"; then
         echo "==> $ZEDC_BIN does not accept 'doc --out <dir>'; delegating to $BUILD_API_DOCS_SCRIPT..."
         rm -rf "$API_STAGE/prelude" "$API_STAGE/stdlib"
         run_build_api_docs_staged "$API_STAGE"

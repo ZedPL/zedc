@@ -1,0 +1,382 @@
+//! RTG regression suite (`PortCaps = []`) for v37h compiler fixes:
+//! 1. `@cryptosafe` `#secret` `emit_int_to_prim` / `emit_prim_to_int` (zero unverified RT calls on `#secret`,
+//!    branchless DOIT narrow mask for `<= 32`-bit, direct pass-through for `64`-bit, preserving BigInt-safe
+//!    RT calls for public non-`#secret` `int` values).
+//! 2. Constant string `.char_at(n)` totality for refined-range `n: int[0..=15]`, const-string bindings,
+//!    affine offsets, `if`-guarded indices, and Unicode char counts (plus negative controls for
+//!    `int[0..=16]`, `int[-1..=15]`, Unicode byte-vs-char overflow, and shadowed local indices).
+//! 3. `lam_ret_methods` `.serializeText`/`.serializeBytes` return inference on `#any` receivers +
+//!    `lower_grammar_codec` AOT union text grammar parsing (`Request = Get | Buy`, zero `s1_codec_apply`) and
+//!    typed `#syntaxError(pos: int)` propagation for complex/recursive grammar unions (`Json`).
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import ir.{IR_AND, IR_LOAD_I64, IR_SAR, IR_SHL, IR_STORE_I64, IrFunc, TY_I64};
+import ir_validate.{ir_validate};
+import stage1_driver.closure_plan.{plan_workspace_closures};
+import stage1_driver.compiler_static_gate.{
+    assemble_ordered_irs,
+    lower_workspace_user_fns_uv,
+    push_pending_closures,
+    run_workspace_static_checks,
+    validate_pending_closure,
+};
+import stage1_driver.ir_build.{irb_const_i64, irb_emit, irb_emit_ret_checked, irb_finish, irb_new, irb_param};
+import stage1_driver.lam_ret_methods.{lam_resolve_field_ty, lam_resolve_method_ty};
+import stage1_driver.lower_expr.{lower_closure_to_ir_full_ws};
+import stage1_driver.lower_frames.{Emit, ExtPool, LowerRo, ext_pool_new};
+import stage1_driver.lower_int_prim.{emit_int_to_prim, emit_prim_to_int};
+import stage1_driver.mod_graph.{build_workspace_env};
+import stage1_driver.rodata.{rodata_pool_new};
+import stage1_driver.types.{ModuleEnv};
+import syntax.ast.{arena_new};
+import intern.interner.{interner_new};
+
+local type Str = Utf8String;
+
+local has_sub(hay: Str, needle: Str) -> bool = hay.contains(needle);
+
+local has_ext(ex: ExtPool, name: Str) -> bool = ex.by_name.contains(name);
+
+local has_op(f: IrFunc, op: int) -> bool = loop i {
+    initial .hit = false;
+    while i < f.ops.len && !.hit;
+    .hit' = gi(f.ops, i, -1) == op;
+}.hit;
+
+/// Runs full workspace static checks + user/closure lowering + `ir_validate`, returning `("", exts)` on pass.
+local check_ws_full(sources: Map(Str, Str), entry: Str) -> (Str, ExtPool) {
+    ex0 = ext_pool_new();
+    match build_workspace_env(sources, entry) {
+        #err(e) -> (e.msg, ex0),
+        ws0 -> match run_workspace_static_checks(ws0) {
+            #err(e) -> (e.msg, ex0),
+            #ok -> {
+                orig_fc = ws0.fns.len;
+                plan = plan_workspace_closures(ws0);
+                match lower_workspace_user_fns_uv(plan.ws, orig_fc, ex0, rodata_pool_new()) {
+                    #err(e) -> (e.msg, ex0),
+                    uf -> {
+                        dr = loop {
+                            initial .ir_m = uf.ir_m;
+                            initial .q = uf.queue;
+                            initial .h = 0;
+                            initial .ex = uf.exts;
+                            initial .rd = uf.rd;
+                            initial .err = "";
+                            while .h < .q.len && .err == "";
+                            pc = .q[.h] else #outOfBounds -> @sentinel uf.queue[0];
+                            match validate_pending_closure(uf.ws, pc) {
+                                #err(e) -> {
+                                    .err' = e.msg;
+                                },
+                                (unit, csig) -> match lower_closure_to_ir_full_ws(
+                                    unit.arena,
+                                    unit.it,
+                                    unit.scope,
+                                    pc,
+                                    uf.uviews,
+                                    .ex,
+                                    .rd,
+                                ) {
+                                    #err(e) -> {
+                                        .err' = "[" ++ csig.name ++ "] " ++ e.msg;
+                                    },
+                                    out -> {
+                                        (.ir_m', .ex', .rd') = (
+                                            .ir_m.set(pc.sym_idx, out.irf),
+                                            out.exts,
+                                            out.rd,
+                                        );
+                                        (.q', .h') = (push_pending_closures(.q, out.closures), .h + 1);
+                                    },
+                                },
+                            };
+                        };
+                        if dr.err != "" { (dr.err, dr.ex) } else {
+                            match assemble_ordered_irs(uf.ws.fns, orig_fc, dr.ir_m) {
+                                #err(e) -> (e.msg, dr.ex),
+                                irs -> {
+                                    vmsg = loop i {
+                                        initial .m = "";
+                                        while i < irs.len && i < uf.ws.fns.len && .m == "";
+                                        .m' = match ir_validate(irs[i]) {
+                                            #invalidIr -> "invalid IR in " ++ uf.ws.fns[i].name,
+                                            #cryptoViolation -> "@cryptosafe violation in "
+                                                ++ uf.ws.fns[i].name,
+                                            _ -> "",
+                                        };
+                                    }.m;
+                                    (vmsg, dr.ex)
+                                },
+                            }
+                        }
+                    },
+                }
+            },
+        },
+    }
+}
+
+local check_src(src: Str) -> (Str, ExtPool) = check_ws_full(Map().set("__main", src), "__main");
+
+/// 1a. Unit-level `emit_int_to_prim` / `emit_prim_to_int` inside `@cryptosafe`: `#secret` vs public `int`.
+local test_crypto_prim_unit() -> bool {
+    // Secret param + derived secret bitwise op (`b.secret[der] == 0`): <=32 masks branchlessly, 64 passes
+    // through.
+    b0 = irb_new(true);
+    (b1, vp) = irb_param(b0, 0, 1);
+    (b2, mk) = irb_const_i64(b1, 0x7FF_FFFF);
+    (b3, der) = irb_emit(b2, IR_AND, TY_I64, vp, mk, 0, 0, 0);
+    (e32, r32, h32) = emit_int_to_prim(1, Emit(b: b3, exts: ext_pool_new()), der, 32, false);
+    f32 = irb_finish(irb_emit_ret_checked(e32.b, r32, []));
+    ok32 = h32 == -1
+        && !has_ext(e32.exts, "s1_int_to_raw_i64")
+        && has_op(f32, IR_AND)
+        && ir_validate(f32) is [int];
+
+    (b4, vp_s) = irb_param(irb_new(true), 0, 1);
+    (e16, r16, _) = emit_int_to_prim(1, Emit(b: b4, exts: ext_pool_new()), vp_s, 16, true);
+    f16 = irb_finish(irb_emit_ret_checked(e16.b, r16, []));
+    ok16 = !has_ext(e16.exts, "s1_int_to_raw_i64")
+        && has_op(f16, IR_SHL)
+        && has_op(f16, IR_SAR)
+        && ir_validate(f16) is [int];
+
+    (b5, vp64) = irb_param(irb_new(true), 0, 1);
+    (b5b, c1) = irb_const_i64(b5, 255);
+    (b5c, d64) = irb_emit(b5b, IR_AND, TY_I64, vp64, c1, 0, 0, 0);
+    (e64, r64, _) = emit_int_to_prim(1, Emit(b: b5c, exts: ext_pool_new()), d64, 64, false);
+    (e64b, r64b) = emit_prim_to_int(1, e64, r64, -1, 64, false);
+    f64 = irb_finish(irb_emit_ret_checked(e64b.b, r64b, []));
+    ok64 = r64 == d64
+        && r64b == d64
+        && !has_ext(e64b.exts, "s1_int_to_raw_u64")
+        && !has_ext(e64b.exts, "s1_int_from_raw_u64")
+        && ir_validate(f64) is [int];
+
+    // Secret stored to memory then loaded via another pointer (`IR_STORE_I64` -> `IR_LOAD_I64`): must skip
+    // `s1_int_to_raw_i64` to match `ir_validate.ir_propagate_secret` memory taint.
+    (bm0, vm_sec) = irb_param(irb_new(true), 0, 1);
+    (bm1, vm_p1) = irb_param(bm0, 1, 0);
+    (bm2, vm_p2) = irb_param(bm1, 2, 0);
+    (bm3, _) = irb_emit(bm2, IR_STORE_I64, TY_I64, vm_p1, vm_sec, 0, 0, 0);
+    (bm4, vm_ld) = irb_emit(bm3, IR_LOAD_I64, TY_I64, vm_p2, 0, 0, 0, 0);
+    (em_ld, r_ld, _) = emit_int_to_prim(1, Emit(b: bm4, exts: ext_pool_new()), vm_ld, 32, false);
+    fm_ld = irb_finish(irb_emit_ret_checked(em_ld.b, r_ld, []));
+    ok_mem = !has_ext(em_ld.exts, "s1_int_to_raw_i64")
+        && has_op(fm_ld, IR_AND)
+        && ir_validate(fm_ld) is [int];
+
+    // Negative control: public (non-#secret) `int` inside `@cryptosafe` MUST still call BigInt-safe RT
+    // helpers.
+    (bp, vpub) = irb_param(irb_new(true), 0, 0);
+    (ep32, _, _) = emit_int_to_prim(1, Emit(b: bp, exts: ext_pool_new()), vpub, 32, false);
+    (ep64, _, _) = emit_int_to_prim(1, Emit(b: bp, exts: ext_pool_new()), vpub, 64, false);
+    (ep_to, _) = emit_prim_to_int(1, Emit(b: bp, exts: ext_pool_new()), vpub, -1, 64, false);
+    ok_pub = has_ext(ep32.exts, "s1_int_to_raw_i64")
+        && has_ext(ep64.exts, "s1_int_to_raw_u64")
+        && has_ext(ep_to.exts, "s1_int_from_raw_u64");
+    ok32 && ok16 && ok64 && ok_mem && ok_pub
+}
+
+/// 1b. End-to-end `@cryptosafe(#secret)` crypto functions (`u27`, `m51`, `s16_of`, `xtime_raw`, `rotl32`).
+local test_crypto_e2e_patterns() -> bool {
+    src = "type U8 = int[0..=255];\n"
+        ++ "type S16 = int[-32768..=32767];\n"
+        ++ "type U27 = int[0..=0x7FF_FFFF];\n"
+        ++ "type U32 = int[0..=4294967295];\n"
+        ++ "type U51 = int[0..=0x7_FFFF_FFFF_FFFF];\n"
+        ++ "type I64 = int[-9223372036854775808..=9223372036854775807];\n"
+        ++ "@cryptosafe(#secret)\n"
+        ++ "u27(v: U27 with taint(#secret)) -> U27 = bitAnd(v, 0x7FF_FFFF);\n"
+        ++ "@cryptosafe(#secret)\n"
+        ++ "add32(a: U32 with taint(#secret), b: U32 with taint(#secret)) -> U32 =\n"
+        ++ "    bitAnd(a + b, 0xFFFF_FFFF);\n"
+        ++ "@cryptosafe(#secret)\n"
+        ++ "m51(v: I64 with taint(#secret)) -> U51 = bitAnd(v, 0x7_FFFF_FFFF_FFFF);\n"
+        ++ "@cryptosafe(#secret)\n"
+        ++ "s16_of(v: I64 with taint(#secret)) -> S16 = bitAnd(v, 0x7FFF);\n"
+        ++ "@cryptosafe(#secret)\n"
+        ++ "xtime_raw(a: U8 with taint(#secret)) -> U8 {\n"
+        ++ "    hi = 0 - bitAnd(shr(a, 7), 1);\n"
+        ++ "    bitAnd(bitXor(shl(a, 1), bitAnd(0x1B, hi)), 0xFF)\n"
+        ++ "}\n"
+        ++ "@cryptosafe(#secret)\n"
+        ++ "rotl32(x: U32 with taint(#secret), r: int[1..=31]) -> U32 =\n"
+        ++ "    bitAnd(bitOr(shl(x, r), shr(x, 32 - r)), 0xFFFF_FFFF);\n"
+        ++ "main() -> int = 0;\n";
+    (msg, ex) = check_src(src);
+    pub_src = "type U32 = int[0..=4294967295];\n"
+        ++ "@cryptosafe\npub_u8(x: int) -> int[0..=255] = bitAnd(x, 255);\n"
+        ++ "@cryptosafe(#secret)\n"
+        ++ "mixed(s: U32 with taint(#secret), x: int) -> U32 {\n"
+        ++ "    m: int[0..=255] = bitAnd(x, 255);\n"
+        ++ "    bitAnd(s, m)\n"
+        ++ "}\n"
+        ++ "main() -> int = pub_u8(7);\n";
+    (pmsg, pex) = check_src(pub_src);
+    msg == ""
+        && !has_ext(ex, "s1_int_to_raw_i64")
+        && !has_ext(ex, "s1_int_to_raw_u64")
+        && !has_ext(ex, "s1_int_from_raw_i64")
+        && !has_ext(ex, "s1_int_from_raw_u64")
+        && pmsg == ""
+        && has_ext(pex, "s1_int_to_raw_i64")
+}
+
+/// 2. Refined-range constant-string `.char_at(n)` totality + Unicode + negative controls.
+local test_const_str_char_at_totality() -> bool {
+    ok_src = "HEX = \"0123456789abcdef\";\n"
+        ++ "hex_lit(n: int[0..=15]) -> Utf8String = \"0123456789abcdef\".char_at(n);\n"
+        ++ "hex_const(n: int[0..=15]) -> Utf8String = HEX.char_at(n);\n"
+        ++ "hex_off(n: int[0..=14]) -> Utf8String = \"0123456789abcdef\".char_at(n + 1);\n"
+        ++ "hex_guard(n: int) -> Utf8String =\n"
+        ++ "    if n >= 0 && n < 16 then \"0123456789abcdef\".char_at(n) else \"\";\n"
+        ++ "uni_ok(n: int[0..=2]) -> Utf8String = \"αβγ\".char_at(n);\n"
+        ++ "main() -> int = hex_lit(10).byte_len + hex_const(15).byte_len\n"
+        ++ "    + hex_off(0).byte_len + hex_guard(5).byte_len + uni_ok(2).byte_len;\n";
+    (ok_msg, _) = check_src(ok_src);
+    (bad_hi, _) = check_src(
+        "f(n: int[0..=16]) -> Utf8String = \"0123456789abcdef\".char_at(n);\n"
+            ++ "main() -> int = f(0).byte_len;\n",
+    );
+    (bad_lo, _) = check_src(
+        "f(n: int[-1..=15]) -> Utf8String = \"0123456789abcdef\".char_at(n);\n"
+            ++ "main() -> int = f(0).byte_len;\n",
+    );
+    (bad_uni, _) = check_src(
+        "f(n: int[0..=3]) -> Utf8String = \"αβγ\".char_at(n);\nmain() -> int = f(0).byte_len;\n",
+    );
+    (bad_sh, _) = check_src(
+        "f(n: int[0..=15]) -> Utf8String { m = 99; \"0123456789abcdef\".char_at(m) }\n"
+            ++ "main() -> int = f(0).byte_len;\n",
+    );
+    ok_msg == ""
+        && has_sub(bad_hi, "outOfBounds")
+        && has_sub(bad_lo, "outOfBounds")
+        && has_sub(bad_uni, "outOfBounds")
+        && has_sub(bad_sh, "outOfBounds")
+}
+
+local empty_ro() -> LowerRo {
+    me = ModuleEnv(
+        fns: [],
+        fn_by_name: Map(),
+        fn_overloads: Map(),
+        foreigns: Map(),
+        methods: Map(),
+        structs: [],
+        struct_by_name: Map(),
+        struct_canon: Map(),
+        consts: Map(),
+        str_consts: Map(),
+        f64_consts: Map(),
+        const_fns: Map(),
+        aliases: Map(),
+        alias_canon: Map(),
+        alias_int_ranges: Map(),
+        unit_aliases: Set(),
+        atom_fields: Map(),
+        atom_tag_masks: Map(),
+        lambda_syms: Map(),
+        fnref_syms: Map(),
+    );
+    LowerRo(
+        arena: arena_new(),
+        it: interner_new(),
+        mod_env: me,
+        wipe_vregs: [],
+        is_cryptosafe: false,
+        unit_idx: 0,
+        cur_fn_idx: 0,
+        ret_type: #int,
+    )
+}
+
+/// 3a. `lam_ret_methods`: `#any` receiver `.serializeText` -> `#str`, `.serializeBytes` -> `#bytes`, unknown
+/// field stays `#any`.
+local test_lam_ret_any_serialize() -> bool {
+    ro = empty_ro();
+    f_txt = lam_resolve_field_ty(ro, #any, "serializeText") is #str;
+    f_bin = lam_resolve_field_ty(ro, #any, "serializeBytes") is #bytes;
+    f_unk = lam_resolve_field_ty(ro, #any, "unknownProp") is #any;
+    m_txt = lam_resolve_method_ty(ro, #any, "serializeText", [], false) is #str;
+    m_bin = lam_resolve_method_ty(ro, #any, "serializeBytes", [], false) is #bytes;
+    m_unk = lam_resolve_method_ty(ro, #any, "unknownMethod", [], false) is #any;
+    f_txt && f_bin && f_unk && m_txt && m_bin && m_unk
+}
+
+/// 3b. End-to-end `07-json-parser` & `30-client-server` union grammar parsing + `#syntaxError(pos:)` ->
+/// `int`.
+local test_union_grammar_codec_e2e() -> bool {
+    json_mod = "PortCaps = [];\n"
+        ++ "struct KeyVal grammar { key: JsonStr \":\" value: Json }\n"
+        ++ "struct JsonObj grammar { \"{\" entries: KeyVal* sep \",\" \"}\" }\n"
+        ++ "struct JsonArr grammar { \"[\" items: Json* sep \",\" \"]\" }\n"
+        ++ "type JsonStr = Utf8String matching grammar { \"\\\"\" (alpha | digit | \" \")* \"\\\"\" };\n"
+        ++ "type JsonNum = Utf8String matching grammar { \"-\"? digit+ (\".\" digit+)? };\n"
+        ++ "type JsonLit = Utf8String matching grammar { \"true\" | \"false\" | \"null\" };\n"
+        ++ "type Json = JsonObj | JsonArr | JsonStr | JsonNum | JsonLit;\n";
+    json_main = "import json.{Json};\n"
+        ++ "run_json(ls: [Utf8String]) -> [Utf8String] = ls.map(\n"
+        ++ "    l -> match Json.parseText(l) {\n"
+        ++ "        #syntaxError(pos:) -> \"error at \${pos.serializeText}\",\n"
+        ++ "        doc -> doc.serializeText,\n"
+        ++ "    },\n"
+        ++ ");\n"
+        ++ "main() -> int = run_json([\"true\"]).len;\n";
+    (j_msg, _) = check_ws_full(Map().set("json", json_mod).set("__main", json_main), "__main");
+
+    api_mod = "PortCaps = [];\n"
+        ++ "type Word = Utf8String matching grammar { alpha+ };\n"
+        ++ "type Count = Utf8String matching grammar { digit+ };\n"
+        ++ "struct Get grammar { \"get\" item: Word }\n"
+        ++ "struct Buy grammar { \"buy\" item: Word qty: Count }\n"
+        ++ "type Request = Get | Buy;\n"
+        ++ "struct Price grammar { item: Word \"=\" amount: Count }\n"
+        ++ "struct Missing grammar { \"missing:\" item: Word }\n"
+        ++ "type Response = Price | Missing;\n";
+    srv_mod = "import api.{Get, Buy, Price, Missing, Word, Request, Response};\n"
+        ++ "prices = { \"apple\" -> 3, \"pear\" -> 5 };\n"
+        ++ "quote(item: Word, qty: int) -> Response = match prices[item] {\n"
+        ++ "    #notFound -> Missing(item:),\n"
+        ++ "    p -> Price(item:, amount: \"\${p * qty}\"),\n"
+        ++ "};\n"
+        ++ "answer(req: Request) -> Response = match req {\n"
+        ++ "    Get(item:) -> quote(item, 1),\n"
+        ++ "    Buy(item:, qty:) -> quote(item, int(qty) else #invalid -> @sentinel 0),\n"
+        ++ "};\n";
+    rpc_main = "import api.{Request};\n"
+        ++ "import server.{answer};\n"
+        ++ "run_rpc(ls: [Utf8String]) -> [Utf8String] = ls.map(\n"
+        ++ "    l -> match Request.parseText(l) {\n"
+        ++ "        #syntaxError(pos:) -> \"bad request at \${pos.serializeText}\",\n"
+        ++ "        req -> answer(req).serializeText,\n"
+        ++ "    },\n"
+        ++ ");\n"
+        ++ "main() -> int = run_rpc([\"get apple\"]).len;\n";
+    rpc_ws = Map().set("api", api_mod).set("server", srv_mod).set("__main", rpc_main);
+    (r_msg, r_ex) = check_ws_full(rpc_ws, "__main");
+    j_msg == "" && r_msg == "" && !has_ext(r_ex, "s1_codec_apply")
+}
+
+main() -> int {
+    if !test_crypto_prim_unit() {
+        return 1;
+    }
+    if !test_crypto_e2e_patterns() {
+        return 2;
+    }
+    if !test_const_str_char_at_totality() {
+        return 3;
+    }
+    if !test_lam_ret_any_serialize() {
+        return 4;
+    }
+    if !test_union_grammar_codec_e2e() {
+        return 5;
+    }
+    0
+}
