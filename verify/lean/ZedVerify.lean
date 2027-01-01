@@ -30412,7 +30412,7 @@ def matchFirstArm (scrutinee : List UInt8) : List (List UInt8 × Nat) → Nat �
   | (pat, tag) :: rest, dflt =>
     if eqLenShortCircuit scrutinee pat then tag else matchFirstArm scrutinee rest dflt
 
-/-- Theorem 1: `O(1)` byte-length short-circuit equality is exact wrt full byte equality. -/
+/-- Theorem 1: Testing byte length before equality preserves the Boolean result. -/
 theorem len_short_circuit_equiv_eq (a b : List UInt8) :
     eqLenShortCircuit a b = (a == b) := by
   unfold eqLenShortCircuit
@@ -30480,7 +30480,7 @@ info: 'ZedVerify.StaticStrEqRodata.rodata_eq_symm' depends on axioms: [propext, 
 #guard_msgs in
 #print axioms ZedVerify.StaticStrEqRodata.rodata_eq_symm
 
-/-- Theorem 6: `> 14 B` static rodata literals incur zero heap allocation. -/
+/-- Theorem 6: The allocation model assigns zero cost to a static rodata literal. Runtime allocation behavior requires separate validation. -/
 theorem rodata_zero_heap_alloc (lit : List UInt8) (_h : isRodataLit lit = true) :
     rodataHeapAlloc lit = 0 := by
   rfl
@@ -30515,7 +30515,7 @@ info: 'ZedVerify.StaticStrEqRodata.match_first_arm_skips_mismatch' depends on ax
 #guard_msgs in
 #print axioms ZedVerify.StaticStrEqRodata.match_first_arm_skips_mismatch
 
-/-- Theorem 9: `matchFirstArm` falls through to `dflt` when no arm matches. -/
+/-- Theorem 9: An empty list of match arms returns the default. -/
 theorem match_first_arm_empty_default (s : List UInt8) (dflt : Nat) :
     matchFirstArm s [] dflt = dflt := by
   rfl
