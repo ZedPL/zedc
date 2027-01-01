@@ -183,6 +183,7 @@ $Archive = "zedpl-$Version-$Target.zip"
 $BaseUrl = if ($env:ZED_DOWNLOAD_BASE_URL) { $env:ZED_DOWNLOAD_BASE_URL } else { "https://github.com/$Repo/releases/download/$Version" }
 $TmpDir = Join-Path ([System.IO.Path]::GetTempPath()) ("zedpl-install-" + [System.Guid]::NewGuid().ToString("N"))
 $StageDir = $null
+$RestorePending = $false
 New-Item -ItemType Directory -Path $TmpDir | Out-Null
 
 try {
@@ -373,6 +374,7 @@ try {
   $BackedUpRt = @()
   $BackedUpBackends = @()
   $BackedUpLibzed = $false
+  $ActivationStarted = $false
   $RtSwaps = @()
   if ($HasPureRtArchive) {
     $RtSwaps += @{ Name = "libzed_rt_pure.a"; Dir = $RtPureDir; Dest = (Join-Path $RtPureDir "libzed_rt_pure.a") }
@@ -413,10 +415,11 @@ try {
       }
       if (Test-Path -LiteralPath $LibzedDir) {
         Copy-TreePreserveUtc -SourceDir $LibzedDir -DestDir $BackupLibzedDir
-        Remove-Item -LiteralPath $LibzedDir -Recurse -Force
         $BackedUpLibzed = $true
+        Remove-Item -LiteralPath $LibzedDir -Recurse -Force
       }
     }
+    $ActivationStarted = $true
     foreach ($Bin in $Bins) {
       Move-Item -Path (Join-Path $StageDir $Bin) -Destination (Join-Path $InstallDir $Bin) -Force
     }
@@ -431,47 +434,51 @@ try {
       Test-Libzed3TierTree -RootDir $LibzedDir
     }
   } catch {
-    foreach ($Bin in $Bins) {
-      $Dest = Join-Path $InstallDir $Bin
-      if (Test-Path -Path $Dest -PathType Leaf) {
-        Remove-Item -Path $Dest -Force -ErrorAction SilentlyContinue
+    $RestorePending = $true
+    if ($ActivationStarted) {
+      foreach ($Bin in $Bins) {
+        $Dest = Join-Path $InstallDir $Bin
+        if (Test-Path -Path $Dest -PathType Leaf) {
+          Remove-Item -Path $Dest -Force -ErrorAction SilentlyContinue
+        }
+      }
+      foreach ($Rt in $RtSwaps) {
+        if (Test-Path -Path $Rt.Dest -PathType Leaf) {
+          Remove-Item -Path $Rt.Dest -Force -ErrorAction SilentlyContinue
+        }
+      }
+      foreach ($BeFile in $BackendFiles) {
+        $BeDest = Join-Path $BackendsDir $BeFile.Name
+        if (Test-Path -Path $BeDest -PathType Leaf) {
+          Remove-Item -Path $BeDest -Force -ErrorAction SilentlyContinue
+        }
       }
     }
-    foreach ($Rt in $RtSwaps) {
-      if (Test-Path -Path $Rt.Dest -PathType Leaf) {
-        Remove-Item -Path $Rt.Dest -Force -ErrorAction SilentlyContinue
-      }
-    }
-    foreach ($BeFile in $BackendFiles) {
-      $BeDest = Join-Path $BackendsDir $BeFile.Name
-      if (Test-Path -Path $BeDest -PathType Leaf) {
-        Remove-Item -Path $BeDest -Force -ErrorAction SilentlyContinue
-      }
-    }
-    if ($HasLibzed -and (Test-Path -LiteralPath $LibzedDir)) {
+    if (($BackedUpLibzed -or ($ActivationStarted -and $HasLibzed)) -and (Test-Path -LiteralPath $LibzedDir)) {
       Remove-Item -LiteralPath $LibzedDir -Recurse -Force -ErrorAction SilentlyContinue
     }
     foreach ($Bin in $BackedUp) {
       $BackupPath = Join-Path $BackupDir $Bin
       if (Test-Path -Path $BackupPath -PathType Leaf) {
-        Move-Item -Path $BackupPath -Destination (Join-Path $InstallDir $Bin) -Force -ErrorAction SilentlyContinue
+        Move-Item -Path $BackupPath -Destination (Join-Path $InstallDir $Bin) -Force -ErrorAction Stop
       }
     }
     foreach ($Rt in $BackedUpRt) {
       $BackupPath = Join-Path $BackupDir $Rt.Name
       if (Test-Path -Path $BackupPath -PathType Leaf) {
-        Move-Item -Path $BackupPath -Destination $Rt.Dest -Force -ErrorAction SilentlyContinue
+        Move-Item -Path $BackupPath -Destination $Rt.Dest -Force -ErrorAction Stop
       }
     }
     foreach ($BeName in $BackedUpBackends) {
       $BackupPath = Join-Path $BackupBackendsDir $BeName
       if (Test-Path -Path $BackupPath -PathType Leaf) {
-        Move-Item -Path $BackupPath -Destination (Join-Path $BackendsDir $BeName) -Force -ErrorAction SilentlyContinue
+        Move-Item -Path $BackupPath -Destination (Join-Path $BackendsDir $BeName) -Force -ErrorAction Stop
       }
     }
     if ($BackedUpLibzed -and (Test-Path -LiteralPath $BackupLibzedDir)) {
       Copy-TreePreserveUtc -SourceDir $BackupLibzedDir -DestDir $LibzedDir
     }
+    $RestorePending = $false
     throw
   }
 
@@ -550,7 +557,9 @@ try {
   }
   if ($ZedcVerOut) { Write-Host $ZedcVerOut }
 } finally {
-  if ($StageDir) {
+  if ($RestorePending) {
+    Write-Warning "Rollback could not finish. Recover the previous installation from $BackupDir"
+  } elseif ($StageDir) {
     Remove-Item -Path $StageDir -Recurse -Force -ErrorAction SilentlyContinue
   }
   Remove-Item -Path $TmpDir -Recurse -Force -ErrorAction SilentlyContinue
