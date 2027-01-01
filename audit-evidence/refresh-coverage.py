@@ -23,7 +23,7 @@ def read_receipts():
             if field is None or "git_blob" not in reader.fieldnames:
                 continue
             for row in reader:
-                for span in row[field].split(","):
+                for span in re.split(r"[,;]", row[field]):
                     match = re.fullmatch(r"(\d+)(?:-(\d+))?", span.strip())
                     if not match:
                         raise ValueError((table, reader.line_num, span))
