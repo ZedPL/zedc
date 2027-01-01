@@ -4302,6 +4302,7 @@ function walk(dir, acc) {
 }
 const files = [];
 walk(root, files);
+const utf8NameFlag = 1 << 11;
 const localParts = [];
 const centralParts = [];
 let offset = 0;
@@ -4321,7 +4322,7 @@ for (const full of files) {
   const lfh = Buffer.alloc(30);
   lfh.writeUInt32LE(0x04034b50, 0);
   lfh.writeUInt16LE(20, 4);
-  lfh.writeUInt16LE(0, 6);
+  lfh.writeUInt16LE(utf8NameFlag, 6);
   lfh.writeUInt16LE(method, 8);
   lfh.writeUInt16LE(dosTime, 10);
   lfh.writeUInt16LE(dosDate, 12);
@@ -4336,7 +4337,7 @@ for (const full of files) {
   cdh.writeUInt32LE(0x02014b50, 0);
   cdh.writeUInt16LE((3 << 8) | 20, 4);
   cdh.writeUInt16LE(20, 6);
-  cdh.writeUInt16LE(0, 8);
+  cdh.writeUInt16LE(utf8NameFlag, 8);
   cdh.writeUInt16LE(method, 10);
   cdh.writeUInt16LE(dosTime, 12);
   cdh.writeUInt16LE(dosDate, 14);
