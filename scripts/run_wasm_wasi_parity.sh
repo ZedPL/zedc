@@ -170,7 +170,7 @@ fi
 
 WRAP_FLAGS=()
 if command -v nm >/dev/null 2>&1 && nm -g --defined-only "$PURE_RT_ARCHIVE" 2>/dev/null \
-  | awk '{print $3}' | grep -Fxq '__wrap___rt_sys_mmap'; then
+  | awk '$3 == "__wrap___rt_sys_mmap" { found = 1 } END { exit !found }'; then
   WRAP_FLAGS=(--wrap=__rt_sys_mmap --wrap=__rt_sys_munmap)
 fi
 
@@ -178,7 +178,7 @@ echo "[1/5] Compiling WASM32-WASI parity suite to native x86-64 (pure-Zed static
 "$COMPILER" emit-obj "$TEST_ZED" "$TMP_DIR/parity.o"
 
 if command -v nm >/dev/null 2>&1 && command -v objcopy >/dev/null 2>&1 \
-  && nm -g --defined-only "$TMP_DIR/parity.o" 2>/dev/null | awk '{print $3}' | grep -Fxq 'zed$entry$zed_main'; then
+  && nm -g --defined-only "$TMP_DIR/parity.o" 2>/dev/null | awk '$3 == "zed$entry$zed_main" { found = 1 } END { exit !found }'; then
   objcopy --redefine-sym 'zed$entry$zed_main=zed_main' "$TMP_DIR/parity.o"
 fi
 
@@ -286,7 +286,7 @@ main() -> int {
 EOF
 "$COMPILER" emit-obj "$TMP_DIR/extract_drv.zed" "$TMP_DIR/extract_drv.o"
 if command -v nm >/dev/null 2>&1 && command -v objcopy >/dev/null 2>&1 \
-  && nm -g --defined-only "$TMP_DIR/extract_drv.o" 2>/dev/null | awk '{print $3}' | grep -Fxq 'zed$entry$zed_main'; then
+  && nm -g --defined-only "$TMP_DIR/extract_drv.o" 2>/dev/null | awk '$3 == "zed$entry$zed_main" { found = 1 } END { exit !found }'; then
   objcopy --redefine-sym 'zed$entry$zed_main=zed_main' "$TMP_DIR/extract_drv.o"
 fi
 "$LD_BIN" -static -nostdlib --build-id=none -e _start "${WRAP_FLAGS[@]}" \

@@ -59,7 +59,7 @@ _zed_gate_build_cached() {
     local tmp_bin="${cache_dir}/${bin_name}.$$.tmp"
     local -a wrap_flags=()
     if command -v nm >/dev/null 2>&1 && nm -g --defined-only "$rt_a" 2>/dev/null \
-      | awk '{print $3}' | grep -Fxq '__wrap___rt_sys_mmap'; then
+      | awk '$3 == "__wrap___rt_sys_mmap" { found = 1 } END { exit !found }'; then
       wrap_flags=(--wrap=__rt_sys_mmap --wrap=__rt_sys_munmap)
     fi
     if (cd "$repo_root" && "$comp" emit-obj "$src_zed" "$obj_file" >/dev/null); then
