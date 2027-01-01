@@ -5,7 +5,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-STAGE2="${ZED_STAGE2_BIN:-${ZEDC:-/tmp/s1_v25}}"
+STAGE2="${ZED_STAGE2_BIN:-${ZEDC:-${ZED_COMPILER:-/tmp/s1_v25}}}"
 if [ ! -x "$STAGE2" ] && [ -x "/tmp/stage2_latest" ]; then
   STAGE2="/tmp/stage2_latest"
 fi

@@ -7,7 +7,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
-ZEDC="${ZED_COMPILER:-/tmp/v091_stage/bin/zedc}"
+ZEDC="${ZED_COMPILER:-${ZEDC:-/tmp/v091_stage/bin/zedc}}"
 if [ -n "${ZED_CROSS_COMPILER:-}" ]; then
     CROSS="$ZED_CROSS_COMPILER"
 elif [ -x "$(dirname "$ZEDC")/zedc-cross" ]; then
@@ -122,9 +122,8 @@ echo "UNIT_NEG_CONTROL_OK"
 
 echo "=== [4/4] Unit-checker topological upstream-only isolation ==="
 mkdir -p "$WORK/topo_ws/src/up" "$WORK/topo_ws/src/down"
-cat > "$WORK/topo_ws/zed.toml" << 'ZEOF'
-name = "topo_ws"
-version = "0.1.0"
+cat > "$WORK/topo_ws/src/zed.manifest" << 'ZEOF'
+version = "0.1.0";
 ZEOF
 cat > "$WORK/topo_ws/src/up/vec.zed" << 'ZEOF'
 PortCaps = [];

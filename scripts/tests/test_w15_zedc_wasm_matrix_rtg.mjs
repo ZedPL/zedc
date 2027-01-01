@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(here, '../..');
 
-const ZEDC = process.env.ZEDC || '/tmp/stage2_latest';
+const ZEDC = process.env.ZEDC || process.env.ZED_COMPILER || '/tmp/stage2_latest';
 const RT_SHIM_OBJ = process.env.ZED_RT_SHIM_OBJ || '';
 const MAIN_SHIM_OBJ = process.env.ZED_MAIN_SHIM_OBJ || '';
 const USE_LEGACY_C_SHIM = Boolean(RT_SHIM_OBJ || MAIN_SHIM_OBJ || process.env.ZED_LEGACY_C_SHIM === '1');

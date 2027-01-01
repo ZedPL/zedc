@@ -13,7 +13,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-STAGE2="${ZED_STAGE2_COMPILER:-}"
+STAGE2="${ZED_STAGE2_COMPILER:-${ZEDC:-${ZED_COMPILER:-}}}"
 if [ -z "$STAGE2" ]; then
   for cand in /working_dir/stage2_latest /tmp/stage2_latest "$(command -v zedc 2>/dev/null || true)"; do
     if [ -n "$cand" ] && [ -x "$cand" ]; then

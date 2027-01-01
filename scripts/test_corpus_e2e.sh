@@ -11,7 +11,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 BUILD_RELEASE_SCRIPT="$ROOT/scripts/build_pure_zed_release.sh"
-ZEDC="${ZEDC:-/tmp/stage2_latest}"
+ZEDC="${ZEDC:-${ZED_COMPILER:-/tmp/stage2_latest}}"
 RT_SHIM="${RT_SHIM:-}"
 MAIN_SHIM="${MAIN_SHIM:-}"
 PURE_RT_ARCHIVE="${ZED_RT_PURE_ARCHIVE:-}"

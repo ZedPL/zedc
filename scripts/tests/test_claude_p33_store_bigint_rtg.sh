@@ -7,7 +7,7 @@
 # binaries and store files stay in a fresh directory under ${TMPDIR:-/tmp}; the script deletes nothing.
 set -euo pipefail
 
-ZEDC="${ZEDC:?set ZEDC to the zedc compiler under test}"
+ZEDC="${ZEDC:-${ZED_COMPILER:?set ZEDC or ZED_COMPILER to the zedc compiler under test}}"
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/zed_claude_p33.XXXXXX")"
 LEVELS="${LEVELS:-0 3}"
 BIG=1180591620717411303424

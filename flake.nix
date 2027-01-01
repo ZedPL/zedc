@@ -95,7 +95,7 @@
                 --stage-dir "$PWD/dist/stage/zedpl-${releaseTag}-${targetId}" \
                 --out-dir "$PWD/dist/out" \
                 --zero-c-shim \
-                --allow-c-plugins \
+                --pure-zed-plugins \
                 --require-libzed \
                 --fixpoint
               runHook postBuild

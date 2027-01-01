@@ -20,7 +20,7 @@ TM_SNIPPETS="${REPO_ROOT}/editors/textmate/snippets/zed.json"
 VS_SNIPPETS="${REPO_ROOT}/zed/tooling/vscode_ext/snippets/zed.json"
 VERIFY_MJS="${REPO_ROOT}/editors/textmate/verify_grammar.mjs"
 
-ZEDC_BIN="${ZEDC_BIN:-}"
+ZEDC_BIN="${ZEDC_BIN:-${ZED_COMPILER:-${ZEDC:-}}}"
 if [ -z "${ZEDC_BIN}" ]; then
   if [ -x "/tmp/stage2_latest" ]; then
     ZEDC_BIN="/tmp/stage2_latest"
@@ -211,23 +211,32 @@ accepted = [
     ("test_table", "inc(x: int) -> int = x + 1 test { 1 -> 2 }\n"),
     ("annot_dense_struct", "@dense\nstruct S { x: int }\n" + dummy),
     ("annot_unboxed_struct", "@unboxed\nstruct S { x: int }\n" + dummy),
+    ("dense_bool_type", "type A = @dense [bool];" + dummy),
+    ("dense_int_range", "type A = @dense [int[0..=7]];" + dummy),
+    ("unboxed_vec_ok", "@unboxed\nstruct Vec3 { x: f64 }\ntype A = @unboxed [Vec3];" + dummy),
+    ("param_dense_f4", "f(x: @dense [f4]) -> int = 0;\n"),
+    ("float_f4", "f() -> f4 = 1.0f4;\n"),
+    ("float_fp4", "f() -> fp4 = 1.0fp4;\n"),
+    ("float_nf4", "f() -> nf4 = 1.0nf4;\n"),
     ("float_f4e2m1", "f() -> f4e2m1 = 1.0f4e2m1;\n"),
     ("float_bf16", "f() -> bf16 = 1.0bf16;\n"),
     ("float_f16", "f() -> f16 = 1.0f16;\n"),
     ("float_f32", "f() -> f32 = 1.0f32;\n"),
     ("float_f64", "f() -> f64 = 1.0f64;\n"),
+    ("type_quat", "type A = [quat(f64)];" + dummy),
+    ("type_oct", "type A = [oct(f64); 8];" + dummy),
 ]
 
 rejected = [
-    ("dense_bool_type", "type A = @dense [bool];" + dummy),
-    ("dense_int_range", "type A = @dense [int[0..=7]];" + dummy),
-    ("unboxed_vec", "struct Vec3 { x: f64 }\ntype A = @unboxed [Vec3];" + dummy),
-    ("param_dense_f4", "f(x: @dense [f4]) -> int = 0;\n"),
-    ("lit_f4", "f() -> f64 = 1.0f4;\n"),
-    ("lit_fp4", "f() -> f64 = 1.0fp4;\n"),
-    ("lit_nf4", "f() -> f64 = 1.0nf4;\n"),
-    ("type_quat", "type A = [quat(f64)];" + dummy),
-    ("type_oct", "type A = [oct(f64); 8];" + dummy),
+    ("unboxed_vec_missing_annot", "struct Vec3 { x: f64 }\ntype A = @unboxed [Vec3];" + dummy),
+    ("unboxed_rc_struct", "@unboxed\nstruct BadS { s: Utf8String }\n" + dummy),
+    ("dense_str_type", "type A = @dense [Utf8String];" + dummy),
+    ("dense_non_array", "type A = @dense bool;" + dummy),
+    ("dense_float_map_key", "type A = Map(@dense [f32], int);" + dummy),
+    ("lit_f99", "f() -> f64 = 1.0f99;\n"),
+    ("lit_fp9", "f() -> f64 = 1.0fp9;\n"),
+    ("lit_nf9", "f() -> f64 = 1.0nf9;\n"),
+    ("lit_f4_as_f64", "f() -> f64 = 1.0f4;\n"),
 ]
 
 env = dict(os.environ)
@@ -252,7 +261,7 @@ with tempfile.TemporaryDirectory() as td:
             raise SystemExit(f"Expected REJECTED case {name} to fail check, but it passed!")
 EOF
   then
-    pass "W26/W28: Real compiler check verified 22 accepted forms and 9 rejected forms"
+    pass "W26/W28: Real compiler check verified 31 accepted forms and 9 rejected forms"
   else
     fail "W26/W28: Real compiler verification failed"
   fi

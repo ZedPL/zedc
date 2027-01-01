@@ -22,7 +22,7 @@ main(m: MainArgs) -> int {
     0
 }
 ZED
-"${ZEDC:-zedc}" build --no-cache -O0 "$tmp/emit.zed" -o "$tmp/emit"
+"${ZEDC:-${ZED_COMPILER:-zedc}}" build --no-cache -O0 "$tmp/emit.zed" -o "$tmp/emit"
 "$tmp/emit" >"$tmp/check.wat"
 check() {
     local result
