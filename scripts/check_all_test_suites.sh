@@ -322,7 +322,9 @@ require_nonempty_zed_dir() {
   local label="${2:-$1}"
   [ -d "$dir" ] || die "expected test directory is missing (${label}): ${dir}"
   local n
-  n="$(find "$dir" -maxdepth 1 -type f -name '*.zed' | wc -l | tr -d '[:space:]')"
+  local -a depth=(-maxdepth 1)
+  if [ "${3:-direct}" = "recursive" ]; then depth=(); fi
+  n="$(find "$dir" "${depth[@]}" -type f -name '*.zed' | wc -l | tr -d '[:space:]')"
   [ "$n" -gt 0 ] || die "expected test directory contains 0 .zed files (${label}): ${dir}"
   printf '%s\n' "$n"
 }
@@ -649,7 +651,7 @@ function walk(dir) {
         inCore = true;
       } else if (top === "selfhost" || top === "backend" || top === "lib") {
         if (
-          (parts.length >= 4 && parts[parts.length - 2] === "tests") ||
+          p.includes("/tests/") ||
           f.endsWith("_test.zed") ||
           f.endsWith("_tests.zed") ||
           f === "tests.zed"
@@ -823,11 +825,11 @@ run_list_counts() {
   dir_count=0
   while IFS= read -r d; do
     [ -n "$d" ] || continue
-    n="$(require_nonempty_zed_dir "$d" "zed/selfhost/**/tests")"
+    n="$(require_nonempty_zed_dir "$d" "zed/selfhost/**/tests" recursive)"
     printf '  %4d  %s\n' "$n" "$d"
     suite_total=$((suite_total + n))
     dir_count=$((dir_count + 1))
-  done < <(find zed/selfhost -path '*/build' -prune -o -type d -name tests -print | LC_ALL=C sort)
+  done < <(find zed/selfhost -path '*/build' -prune -o -type d -name tests -print -prune | LC_ALL=C sort)
   [ "$dir_count" -gt 0 ] || die "discovered 0 tests/ directories under zed/selfhost/"
   pkg_tests="$(find zed/selfhost -type f -not -path '*/tests/*' \
     \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \) | wc -l | tr -d '[:space:]')"
@@ -843,11 +845,11 @@ run_list_counts() {
   dir_count=0
   while IFS= read -r d; do
     [ -n "$d" ] || continue
-    n="$(require_nonempty_zed_dir "$d" "zed/backend/**/tests")"
+    n="$(require_nonempty_zed_dir "$d" "zed/backend/**/tests" recursive)"
     printf '  %4d  %s\n' "$n" "$d"
     suite_total=$((suite_total + n))
     dir_count=$((dir_count + 1))
-  done < <(find zed/backend -path '*/build' -prune -o -type d -name tests -print | LC_ALL=C sort)
+  done < <(find zed/backend -path '*/build' -prune -o -type d -name tests -print -prune | LC_ALL=C sort)
   [ "$dir_count" -gt 0 ] || die "discovered 0 tests/ directories under zed/backend/"
   pkg_tests="$(find zed/backend -type f -not -path '*/tests/*' \
     \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \) | wc -l | tr -d '[:space:]')"
@@ -863,11 +865,11 @@ run_list_counts() {
   dir_count=0
   while IFS= read -r d; do
     [ -n "$d" ] || continue
-    n="$(require_nonempty_zed_dir "$d" "zed/lib/**/tests")"
+    n="$(require_nonempty_zed_dir "$d" "zed/lib/**/tests" recursive)"
     printf '  %4d  %s\n' "$n" "$d"
     suite_total=$((suite_total + n))
     dir_count=$((dir_count + 1))
-  done < <(find zed/lib -path '*/build' -prune -o -type d -name tests -print | LC_ALL=C sort)
+  done < <(find zed/lib -path '*/build' -prune -o -type d -name tests -print -prune | LC_ALL=C sort)
   [ "$dir_count" -gt 0 ] || die "discovered 0 tests/ directories under zed/lib/"
   pkg_tests="$(find zed/lib -type f -not -path '*/tests/*' \
     \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \) | wc -l | tr -d '[:space:]')"
@@ -902,10 +904,10 @@ run_list_counts() {
         continue
         ;;
     esac
-    n="$(require_nonempty_zed_dir "$d" "zed/extended/**/tests")"
+    n="$(require_nonempty_zed_dir "$d" "zed/extended/**/tests" recursive)"
     printf '  %4d  %s\n' "$n" "$d"
     dir_count=$((dir_count + 1))
-  done < <(find zed -path '*/build' -prune -o -type d -name tests -print | LC_ALL=C sort)
+  done < <(find zed -path '*/build' -prune -o -type d -name tests -print -prune | LC_ALL=C sort)
   local ext_total
   ext_total="$(discover_suite_files extended | wc -l | tr -d '[:space:]')"
   printf '  SUBTOTAL zed/extended/: %d files (%d extra tests/ dirs + extra *_test*.zed / tests.zed)\n' \
@@ -939,7 +941,7 @@ function walk(dir) {
         top === "tests" ||
         p.startsWith(`${corpusRoot}/`) ||
         ((top === "selfhost" || top === "backend" || top === "lib") &&
-          ((parts.length >= 4 && parts[parts.length - 2] === "tests") ||
+          (p.includes("/tests/") ||
             f.endsWith("_test.zed") ||
             f.endsWith("_tests.zed") ||
             f === "tests.zed"));
