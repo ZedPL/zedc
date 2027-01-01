@@ -27,6 +27,8 @@ if kind == "add":
     print(head + "f(x: f64) -> f64 = x" + "".join(f"\n    + {i}.5" for i in range(n)) + ";")
 elif kind == "concat":
     print(head + 'f(x: Utf8String) -> Utf8String = x' + "".join(f'\n    ++ "a{i}"' for i in range(n)) + ";")
+elif kind == "and":
+    print(head + "f(x: int) -> bool = x != 0" + "".join(f"\n    && x != {i}" for i in range(1, n)) + ";")
 else:
     print(head + "f(x: int) -> int = if x == 0 then 0"
           + "".join(f"\n    else if x == {i} then {i * 7 % 1000}" for i in range(1, n)) + "\n    else 5;")
@@ -74,9 +76,10 @@ verdict() {
 
 printf 'PortCaps = [];\nmain(m: MainArgs) -> int = 0;\n' > "$WORK/empty.zed"
 BASE="$(instructions "$WORK/empty.zed")"
-scaling add 20
-scaling concat 20
-scaling elseif 45
+scaling add 9.5
+scaling concat 9.5
+scaling elseif 9.5
+scaling and 9.5
 
 # The checks still look at every operator and every link, whatever its position in the chain.
 M='a: f64 with units("m"), b: f64 with units("m"), s: f64 with units("s")'

@@ -1,0 +1,234 @@
+//! Linear `O(N)` short-circuit lowering for left-associative `&&` and `||` chains (`PortCaps = []`).
+//!
+//! Flattens `((c0 && c1) && ...) && c_{n-1}` (and `||`) into one iterative `#logChain` frame with a single
+//! `#restoreEnv` / `#restoreFacts` pair, narrowing each term once in `O(1)` and routing all short-circuit
+//! edges to one shared block + one join block.
+
+PortCaps = [];
+
+import inst.{CC_E, CC_NE};
+import ir.{IR_CMP, TY_I64};
+import syntax.ast.{AstArena, arena_expr};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.ir_build.{
+    IrBuilder,
+    irb_block_param,
+    irb_const_i64,
+    irb_emit,
+    irb_emit_br_placeholder,
+    irb_emit_jmp_placeholder,
+    irb_open_block,
+    irb_patch_br_else,
+    irb_patch_jmp_phi,
+};
+import stage1_driver.lower_bce.{bce_facts_propagate_cond_pol};
+import stage1_driver.lower_cond_guard.{open_guarded_bool_cond};
+import stage1_driver.lower_fast_v2.{is_canon_bool_01};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal, Machine};
+import stage1_driver.lower_guard.{close_guarded_tagged, open_guarded_tagged};
+import stage1_driver.lower_guard_facts.{add_guard_facts_for_cond_tbl};
+import stage1_driver.lower_match_util.{narrow_env_for_if_branch};
+import stage1_driver.lower_util.{expect_bool_vreg, pop_val};
+import stage1_driver.rc_lower.{emit_mark_tagged_ty};
+import stage1_driver.types.{CompileErr, err_lower};
+
+local m_em(m: Machine) -> Emit = Emit(b: m.st.b, exts: m.st.exts);
+
+local canon_bool_01(b: IrBuilder, v: int) -> (IrBuilder, int) = if is_canon_bool_01(b, v) { (b, v) } else {
+    (b0, z) = irb_const_i64(b, 0);
+    irb_emit(b0, IR_CMP, TY_I64, v, z, CC_NE, 0, 0)
+};
+
+local is_same_log_op(arena: AstArena, eid: ExprId, is_and: bool) -> bool = match arena_expr(arena, eid) {
+    #binary(b) -> if is_and then b.op is #and else b.op is #or,
+    _ -> false,
+};
+
+/// Starts either a 2-term `#logRhs` or a flattened `O(N)` `#logChain` for `lhs && rhs` / `lhs || rhs`.
+start_log_chain(
+    ro: LowerRo,
+    m: Machine,
+    is_and: bool,
+    lhs: ExprId,
+    rhs: ExprId,
+    in_tail: bool,
+) -> Machine = if ro.is_cryptosafe || !is_same_log_op(ro.arena, lhs, is_and) {
+    fr = #logRhs(is_and, lhs, rhs, in_tail);
+    m with { frames = m.frames.push(fr).push(#eval(lhs, false)) }
+} else {
+    st = loop {
+        initial .cur = lhs;
+        initial .rev: [ExprId] = [rhs];
+        initial .go = true;
+        while .go;
+        (.cur', .rev', .go') = match arena_expr(ro.arena, .cur) {
+            #binary(b) -> if is_and && b.op is #and || !is_and && b.op is #or {
+                (b.lhs, .rev.push(b.rhs), true)
+            } else { (.cur, .rev, false) },
+            _ -> (.cur, .rev, false),
+        };
+    };
+    fs1 = m.frames
+        .push(#restoreFacts(m.st.guard_facts, m.st.bce_facts))
+        .push(#restoreEnv(m.st.env))
+        .push(#logChain(is_and, st.cur, st.rev, [], in_tail))
+        .push(#eval(st.cur, false));
+    m with { frames = fs1 }
+};
+
+/// Advances one term of a flattened `#logChain`, emitting a single short-circuit branch and `O(1)` fact
+/// narrowing for [cur_eid].
+step_log_chain(
+    ro: LowerRo,
+    m: Machine,
+    is_and: bool,
+    cur_eid: ExprId,
+    rest_rev: [ExprId],
+    brs: [int],
+    in_tail: bool,
+) -> Machine | CompileErr = match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, lv) -> {
+        c = if is_and then "logical `&&` lhs" else "logical `||` lhs";
+        (m_in, brs_use) = if brs.len > 0 && lv is #tagged(_, _, _) {
+            (m with { frames = m.frames.push(#logChainDone(is_and, brs)) }, [])
+        } else { (m, brs) };
+        match open_guarded_bool_cond(ro, m_in, vs, lv, c) {
+            #err(e) -> #err(e),
+            (m0, vc) -> {
+                (rest1, next_eid) = rest_rev.pop() else #empty -> @sentinel (([], -1));
+                (b_br, br_idx) = if is_and {
+                    nb = m0.st.b.block_start.len;
+                    (b1, bi) = irb_emit_br_placeholder(m0.st.b, vc, nb);
+                    (irb_open_block(b1)[0], bi)
+                } else {
+                    (b0, z0) = irb_const_i64(m0.st.b, 0);
+                    (b1, nvc) = irb_emit(b0, IR_CMP, TY_I64, vc, z0, CC_E, 0, 0);
+                    nb = b1.block_start.len;
+                    (b2, bi) = irb_emit_br_placeholder(b1, nvc, nb);
+                    (irb_open_block(b2)[0], bi)
+                };
+                brs2 = brs_use.push(br_idx);
+                (em_n, e1) = if cur_eid >= 0 {
+                    narrow_env_for_if_branch(ro, Emit(b: b_br, exts: m0.st.exts), m0.st.env, cur_eid, !is_and)
+                } else { (Emit(b: b_br, exts: m0.st.exts), m0.st.env) };
+                gf2 = if cur_eid >= 0 {
+                    add_guard_facts_for_cond_tbl(ro, e1, m0.st.guard_facts, cur_eid, !is_and)
+                } else { m0.st.guard_facts };
+                bce2 = if cur_eid >= 0 {
+                    bce_facts_propagate_cond_pol(
+                        ro,
+                        e1,
+                        m0.st.bce_facts,
+                        cur_eid,
+                        m0.st.loop_step_var,
+                        !is_and,
+                    )
+                } else { m0.st.bce_facts };
+                is_last = rest1.len == 0;
+                rt = is_last
+                    && in_tail
+                    && !ro.is_cryptosafe
+                    && !m0.st.in_loop
+                    && ro.ret_type is #bool
+                    && m0.frames.len == m_in.frames.len;
+                next_fr = if is_last { #logChainDone(is_and, brs2) } else {
+                    #logChain(is_and, next_eid, rest1, brs2, in_tail)
+                };
+                st2 = m0.st with {
+                    b = em_n.b,
+                    exts = em_n.exts,
+                    env = e1,
+                    guard_facts = gf2,
+                    bce_facts = bce2,
+                };
+                m0 with { st = st2, frames = m0.frames.push(next_fr).push(#eval(next_eid, rt)) }
+            },
+        }
+    },
+};
+
+local patch_all_short_brs(b0: IrBuilder, brs: [int], short_blk: int) -> IrBuilder = loop k {
+    initial .b = b0;
+    while k < brs.len;
+    .b' = irb_patch_br_else(.b, brs[k], short_blk);
+}.b;
+
+local finish_log_chain_bool(
+    m: Machine,
+    vs: [LowerVal],
+    em0: Emit,
+    is_and: bool,
+    brs: [int],
+    vr: int,
+) -> Machine {
+    (b1, bn) = canon_bool_01(em0.b, vr);
+    if brs.len == 0 {
+        m with { st = m.st with { b = b1, exts = em0.exts }, vals = vs.push(#val(bn, #bool)) }
+    } else {
+        (b2, j_rhs) = irb_emit_jmp_placeholder(b1);
+        short_blk = b2.block_start.len;
+        (b3, _sb) = irb_open_block(patch_all_short_brs(b2, brs, short_blk));
+        (b4, v_sh) = irb_const_i64(b3, if is_and then 0 else 1);
+        (b5, j_sh) = irb_emit_jmp_placeholder(b4);
+        (bj0, jblk) = irb_open_block(b5);
+        (bj1, pv) = irb_block_param(bj0);
+        bj2 = irb_patch_jmp_phi(bj1, j_rhs, jblk, [pv], [bn]);
+        bj3 = irb_patch_jmp_phi(bj2, j_sh, jblk, [pv], [v_sh]);
+        m with { st = m.st with { b = bj3, exts = em0.exts }, vals = vs.push(#val(pv, #bool)) }
+    }
+}
+
+/// Completes a flattened `#logChainDone(is_and, brs)` frame, patching all short-circuit branches into one
+/// shared block and joining with the final term (supporting `#term` and `#tagged` failure propagation).
+step_log_chain_done(ro: LowerRo, m: Machine, is_and: bool, brs: [int]) -> Machine
+    | CompileErr = match pop_val(m) {
+    #err(e) -> #err(e),
+    (vs, #term) -> {
+        short_blk = m.st.b.block_start.len;
+        (b1, _sb) = irb_open_block(patch_all_short_brs(m.st.b, brs, short_blk));
+        (b2, v_sh) = irb_const_i64(b1, if is_and then 0 else 1);
+        m with { st = m.st with { b = b2, terminated = false }, vals = vs.push(#val(v_sh, #bool)) }
+    },
+    (vs, rv) -> if rv is #tagged(_, _, _) {
+        g = open_guarded_tagged(ro, m_em(m), rv);
+        match expect_bool_vreg(g.inner_lv, "logical rhs") {
+            #err(e) -> #err(e),
+            vr -> if !g.active { finish_log_chain_bool(m, vs, g.em, is_and, brs, vr) } else {
+                (b1, bn) = canon_bool_01(g.em.b, vr);
+                match close_guarded_tagged(ro, g, Emit(b: b1, exts: g.em.exts), #val(bn, #bool)) {
+                    #err(e) -> #err(e),
+                    (em_r, #tagged(rtv, rpv, out_ty)) -> if brs.len == 0 {
+                        m with {
+                            st = m.st with { b = em_r.b, exts = em_r.exts },
+                            vals = vs.push(#tagged(rtv, rpv, out_ty)),
+                        }
+                    } else {
+                        (b2, j_rhs) = irb_emit_jmp_placeholder(em_r.b);
+                        short_blk = b2.block_start.len;
+                        (b3, _sb) = irb_open_block(patch_all_short_brs(b2, brs, short_blk));
+                        (b4, z_sh) = irb_const_i64(b3, 0);
+                        (b5, v_sh) = if is_and then (b4, z_sh) else irb_const_i64(b4, 1);
+                        (b6, j_sh) = irb_emit_jmp_placeholder(b5);
+                        (bj0, jblk) = irb_open_block(b6);
+                        (bj1, p_tv) = irb_block_param(bj0);
+                        (bj2, p_pv) = irb_block_param(bj1);
+                        bj3 = emit_mark_tagged_ty(ro.mod_env, bj2, p_tv, p_pv, out_ty);
+                        bj4 = irb_patch_jmp_phi(bj3, j_rhs, jblk, [p_tv, p_pv], [rtv, rpv]);
+                        bj5 = irb_patch_jmp_phi(bj4, j_sh, jblk, [p_tv, p_pv], [z_sh, v_sh]);
+                        m with {
+                            st = m.st with { b = bj5, exts = em_r.exts },
+                            vals = vs.push(#tagged(p_tv, p_pv, out_ty)),
+                        }
+                    },
+                    _ -> err_lower("internal guarded logical chain join error"),
+                }
+            },
+        }
+    } else {
+        match expect_bool_vreg(rv, "logical rhs") {
+            #err(e) -> #err(e),
+            vr -> finish_log_chain_bool(m, vs, m_em(m), is_and, brs, vr),
+        }
+    },
+};
