@@ -62,7 +62,7 @@ PURE_RT_ECS_DIR="$REPO_ROOT/zed/prelude/rt_exports_s1_ecs"
 PURE_RT_TAIL_DIR="$REPO_ROOT/zed/prelude/rt_exports_s1_tail"
 PURE_RT_OS_DIR="$REPO_ROOT/zed/prelude/rt_exports_s1_os"
 CROSS_RT_OBJ_EMITTER="$REPO_ROOT/zed/selfhost/tooling/py_migrated/tests_s4/emit_cross_target_rt_objs.zed"
-DEFAULT_BOOTSTRAP_TAG="v0.9.0"
+DEFAULT_BOOTSTRAP_TAG="bootstrap-v0.9.1-seed"
 
 CANONICAL_BACKEND_DYLIB_STEMS=(
   libzed_be_x64
@@ -329,6 +329,12 @@ pinned_bootstrap_sha256() {
     v0.9.0:aarch64-macos)  echo "8f733aa7fa909dacd48fea2ca631bce135a4cca8805e644078a8f6f5359ba79e" ;;
     v0.9.0:x86_64-windows) echo "8144b2efd0c16fa5360e3d2812abcac6e8a7d7068e2e8a2342e0b84857dbf81a" ;;
     v0.9.0:aarch64-windows) echo "b0cceb77ff777d8d91c76551953b4c2870e1f431364be9dd9322e8dc90a22dd0" ;;
+    bootstrap-v0.9.1-seed:x86_64-linux)   echo "41d89ed71c24fe728e33bbf251fc7a5741ae2110ea6f1fa3f8f28dce066c531a" ;;
+    bootstrap-v0.9.1-seed:aarch64-linux)  echo "963715e55330174e864210b51da4686f98524abc8bf2d91f2fe5fd6069afc336" ;;
+    bootstrap-v0.9.1-seed:x86_64-macos)   echo "ceba1188a496b878cedb0df4fe7f9215bbfa3bea73ec1613ede4d06b15e2095e" ;;
+    bootstrap-v0.9.1-seed:aarch64-macos)  echo "b9557f94b8df76114805bfdfc212dc5c589d90912eebff30b50b81ca66e2c3d2" ;;
+    bootstrap-v0.9.1-seed:x86_64-windows) echo "fb268f2a9b5f8f60260992f13df3792f0d122b074b45639a016b6c5a467f8e3c" ;;
+    bootstrap-v0.9.1-seed:aarch64-windows) echo "5ef4d6ae11b0919e1ea4f1919bc3802e1a9b56f398ccbc8118e50ecb3c917275" ;;
     *) return 1 ;;
   esac
 }

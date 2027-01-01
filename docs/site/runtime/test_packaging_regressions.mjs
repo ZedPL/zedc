@@ -9,9 +9,17 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
+function cleanChildEnv(overrides = {}) {
+  const env = { ...process.env };
+  for (const k of ['ZED_LIBZED_DIR', 'ZED_HOME', 'ZED_BIN_DIR', 'ZED_LIB_DIR', 'ZED_INSTALL_DIR', 'ZED_VERSION']) {
+    delete env[k];
+  }
+  return { ...env, ...overrides };
+}
+
 function runCmd(cmd, args, opts = {}) {
   return new Promise((resolve, reject) => {
-    const child = spawn(cmd, args, { env: opts.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    const child = spawn(cmd, args, { env: opts.env || cleanChildEnv(), stdio: ['ignore', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (d) => { stdout += d.toString(); });
@@ -44,9 +52,12 @@ async function withServer(handler, fn) {
 {
   const flake = await fs.readFile(path.join(repoRoot, 'flake.nix'), 'utf8');
   const buildSh = await fs.readFile(path.join(repoRoot, 'scripts/build_pure_zed_release.sh'), 'utf8');
+  const tagMatch = flake.match(/bootstrapTag\s*=\s*"([^"]+)"/);
+  assert.ok(tagMatch, 'flake.nix must define bootstrapTag');
+  const bootTagEsc = tagMatch[1].replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   for (const tgt of ['x86_64-linux', 'aarch64-linux', 'x86_64-macos', 'aarch64-macos']) {
-    const m = buildSh.match(new RegExp(`v0\\.9\\.0:${tgt}\\)\\s+echo "([0-9a-f]{64})"`));
-    assert.ok(m, `missing pinned hash for ${tgt} in build_pure_zed_release.sh`);
+    const m = buildSh.match(new RegExp(`${bootTagEsc}:${tgt}\\)\\s+echo "([0-9a-f]{64})"`));
+    assert.ok(m, `missing pinned hash for ${tagMatch[1]}:${tgt} in build_pure_zed_release.sh`);
     assert.ok(flake.includes(m[1]), `flake.nix must pin ${tgt} bootstrap hash ${m[1]}`);
   }
   assert.ok(flake.includes('pkgs.fetchurl'), 'flake.nix must fetch pinned bootstrap via pkgs.fetchurl');
@@ -85,25 +96,23 @@ async function withServer(handler, fn) {
     }, async (baseUrl) => {
       // 404 must fail non-zero (no pipe hiding)
       const bad = await runCmd(installBin, [], {
-        env: {
-          ...process.env,
+        env: cleanChildEnv({
           ASDF_INSTALL_VERSION: '0.9.1',
           ASDF_INSTALL_PATH: path.join(tmpDir, 'bad'),
           ZED_INSTALLER_URL: `${baseUrl}/missing.sh`,
-        },
+        }),
         encoding: 'utf8',
       });
       assert.notEqual(bad.status, 0, 'mise install must fail on HTTP 404');
 
       // Wrong SHA-256 must fail before execution
       const badSha = await runCmd(installBin, [], {
-        env: {
-          ...process.env,
+        env: cleanChildEnv({
           ASDF_INSTALL_VERSION: '0.9.1',
           ASDF_INSTALL_PATH: path.join(tmpDir, 'badsha'),
           ZED_INSTALLER_URL: `${baseUrl}/ok.sh`,
           ZED_INSTALLER_SHA256: '0'.repeat(64),
-        },
+        }),
         encoding: 'utf8',
       });
       assert.notEqual(badSha.status, 0, 'mise install must fail on SHA-256 mismatch');
@@ -111,13 +120,12 @@ async function withServer(handler, fn) {
       // Valid download + SHA-256 succeeds
       const okPath = path.join(tmpDir, 'ok');
       const ok = await runCmd(installBin, [], {
-        env: {
-          ...process.env,
+        env: cleanChildEnv({
           ASDF_INSTALL_VERSION: '0.9.1',
           ASDF_INSTALL_PATH: okPath,
           ZED_INSTALLER_URL: `${baseUrl}/ok.sh`,
           ZED_INSTALLER_SHA256: mockSha,
-        },
+        }),
         encoding: 'utf8',
       });
       assert.equal(ok.status, 0, `mise install failed: ${ok.stderr}`);
@@ -269,7 +277,7 @@ async function withServer(handler, fn) {
     }, async (baseUrl) => {
       // Good install succeeds and installs all 3
       const r1 = await runCmd(installer, [], {
-        env: { ...process.env, HOME: tmpDir, ZED_VERSION: ver, ZED_INSTALL_DIR: installDir, ZED_DOWNLOAD_BASE_URL: `${baseUrl}/good` },
+        env: cleanChildEnv({ HOME: tmpDir, ZED_VERSION: ver, ZED_INSTALL_DIR: installDir, ZED_DOWNLOAD_BASE_URL: `${baseUrl}/good` }),
         encoding: 'utf8',
       });
       assert.equal(r1.status, 0, `install.sh failed on good archive: ${r1.stderr}`);
@@ -278,7 +286,7 @@ async function withServer(handler, fn) {
 
       // Broken zedsh --version must FAIL and leave active_bin at 0.9.1 untouched!
       const r2 = await runCmd(installer, [], {
-        env: { ...process.env, HOME: tmpDir, ZED_VERSION: ver, ZED_INSTALL_DIR: installDir, ZED_DOWNLOAD_BASE_URL: `${baseUrl}/broken` },
+        env: cleanChildEnv({ HOME: tmpDir, ZED_VERSION: ver, ZED_INSTALL_DIR: installDir, ZED_DOWNLOAD_BASE_URL: `${baseUrl}/broken` }),
         encoding: 'utf8',
       });
       assert.notEqual(r2.status, 0, 'install.sh must fail when zedsh --version fails');
@@ -925,8 +933,7 @@ async function withServer(handler, fn) {
     }, async (baseUrl) => {
       const home = path.join(tmpDir, 'home_triple');
       const r = await runCmd(path.join(repoRoot, 'packaging/install.sh'), [], {
-        env: {
-          ...process.env,
+        env: cleanChildEnv({
           HOME: home,
           ZED_VERSION: ver,
           ZED_INSTALL_DIR: `${home}/.local/bin///`,
@@ -934,7 +941,7 @@ async function withServer(handler, fn) {
           ZED_REQUIRE_PURE_RT: '1',
           ZED_REQUIRE_BACKENDS: '1',
           ZED_REQUIRE_CROSS: '1',
-        },
+        }),
       });
       assert.equal(r.status, 0, `v0.9.1 install.sh failed: ${r.stderr}`);
       for (const bin of ['zedc', 'zedc-cross', 'zedi', 'zedsh']) {

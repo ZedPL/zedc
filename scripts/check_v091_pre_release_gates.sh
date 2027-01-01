@@ -27,7 +27,7 @@ Usage: scripts/check_v091_pre_release_gates.sh [OPTIONS]
 
 Runs all non-network pre-v0.9.1 release invariants and CI packaging-and-scripts checks:
   1. Release notes existence & two-binary/ZABI v1 documentation check (docs/RELEASE_NOTES_v0.9.1.md)
-  2. Pre-publish bootstrap seed safety (DEFAULT_BOOTSTRAP_TAG="v0.9.0") & version sync
+  2. Pre-publish bootstrap seed safety (DEFAULT_BOOTSTRAP_TAG="bootstrap-v0.9.1-seed") & version sync
   3. Zero leftover legacy branding outside @ZedLang handle
   4. ZABI v1 dynlib modules (zed/lib/dynlib/), OS dynlib bridge (os_dynlib.zed),
      Zero-C-Shim 4-bin/12-plugin harness & cutover audit, install.sh prefix normalization,
@@ -1163,11 +1163,22 @@ RB
 
 check_bootstrap_tag_safety() {
   local build_sh="${REPO_ROOT}/scripts/build_pure_zed_release.sh"
-  grep -Fxq 'DEFAULT_BOOTSTRAP_TAG="v0.9.0"' "$build_sh" || {
-    echo 'scripts/build_pure_zed_release.sh must keep DEFAULT_BOOTSTRAP_TAG="v0.9.0" pre-publish' >&2
+  grep -Fxq 'DEFAULT_BOOTSTRAP_TAG="bootstrap-v0.9.1-seed"' "$build_sh" || {
+    echo 'scripts/build_pure_zed_release.sh must keep DEFAULT_BOOTSTRAP_TAG="bootstrap-v0.9.1-seed" pre-publish' >&2
     return 1
   }
-  echo 'verified DEFAULT_BOOTSTRAP_TAG="v0.9.0"'
+  local tgt
+  for tgt in x86_64-linux aarch64-linux x86_64-macos aarch64-macos x86_64-windows aarch64-windows; do
+    grep -Eq "bootstrap-v0\\.9\\.1-seed:${tgt}\\)[[:space:]]+echo \"[0-9a-f]{64}\"" "$build_sh" || {
+      echo "scripts/build_pure_zed_release.sh missing pinned bootstrap-v0.9.1-seed:${tgt} SHA-256" >&2
+      return 1
+    }
+    grep -Eq "v0\\.9\\.0:${tgt}\\)[[:space:]]+echo \"[0-9a-f]{64}\"" "$build_sh" || {
+      echo "scripts/build_pure_zed_release.sh missing preserved v0.9.0:${tgt} SHA-256" >&2
+      return 1
+    }
+  done
+  echo 'verified DEFAULT_BOOTSTRAP_TAG="bootstrap-v0.9.1-seed" (6 seed pins + 6 v0.9.0 pins)'
 }
 
 check_branding() {
@@ -1473,7 +1484,7 @@ fi
 # 1-6. Core pre-v0.9.1 invariants, ZABI v1 dynlib/prefix/YAML, Zero-C-Shim 4-bin/12-plugin,
 #      CI B11/T11, Lean 4, 1/2/4/8-core C-vs-Zed parity, Option-2 E2E/Genie manifests & syntax checks
 run_gate "release-notes:docs/RELEASE_NOTES_v0.9.1.md" check_release_notes
-run_gate "bootstrap-safety:DEFAULT_BOOTSTRAP_TAG=v0.9.0" check_bootstrap_tag_safety
+run_gate "bootstrap-safety:DEFAULT_BOOTSTRAP_TAG=bootstrap-v0.9.1-seed" check_bootstrap_tag_safety
 run_gate "version-sync:build_pure_zed_release.sh" bash "${REPO_ROOT}/scripts/build_pure_zed_release.sh" check-version-sync
 run_gate "branding:zedpl-only" check_branding
 run_gate "zabi:zed/lib/dynlib-v1-modules" check_zabi_dynlib_modules

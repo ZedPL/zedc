@@ -580,9 +580,12 @@ function parseYamlViaPython(filePath) {
   assert.ok(flakeText.includes('--stage-dir "$PWD/dist/stage/zedpl-${releaseTag}-${targetId}"'), "PK1: flake.nix must pass --stage-dir");
   assert.ok(flakeText.includes('stage_bin="$PWD/dist/stage/zedpl-${releaseTag}-${targetId}/bin"'), "PK1: flake.nix must install from staged bin dir");
   assert.ok(!flakeText.includes('cp "$PWD/dist/out/zedc"'), "PK1: flake.nix must not copy missing dist/out/zedc");
+  const tagMatch = flakeText.match(/bootstrapTag\s*=\s*"([^"]+)"/);
+  assert.ok(tagMatch, "PK1: flake.nix must define bootstrapTag");
+  const bootTagEsc = tagMatch[1].replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   for (const tgt of ["x86_64-linux", "aarch64-linux", "x86_64-macos", "aarch64-macos"]) {
-    const m = buildShText.match(new RegExp(`v0\\.9\\.0:${tgt}\\)\\s+echo "([0-9a-f]{64})"`));
-    assert.ok(m && flakeText.includes(m[1]), `PK1: flake.nix must pin ${tgt} bootstrap SHA-256`);
+    const m = buildShText.match(new RegExp(`${bootTagEsc}:${tgt}\\)\\s+echo "([0-9a-f]{64})"`));
+    assert.ok(m && flakeText.includes(m[1]), `PK1: flake.nix must pin ${tgt} bootstrap SHA-256 for ${tagMatch[1]}`);
   }
   console.log("PASS: PK1 flake.nix staged bin install & pinned bootstrap");
 }

@@ -12,7 +12,7 @@
         pkgs = import nixpkgs { inherit system; };
         version = "0.9.1";
         releaseTag = "v${version}";
-        bootstrapTag = "v0.9.0";
+        bootstrapTag = "bootstrap-v0.9.1-seed";
         targetId =
           if system == "x86_64-linux" then "x86_64-linux"
           else if system == "aarch64-linux" then "aarch64-linux"
@@ -20,10 +20,10 @@
           else if system == "aarch64-darwin" then "aarch64-macos"
           else throw "Unsupported Nix system: ${system}";
         bootstrapHashes = {
-          x86_64-linux = "c6e2fe4a0c2be3b0300652653b7dd4cb5a8204857aef3591bbd20670b2797164";
-          aarch64-linux = "6126c2371925511dcabc5aa10b7e30d248017a6a97815222ff7037327ede14de";
-          x86_64-macos = "1d33270c222d18fc2340db6d6f6404ecfa3918b310fc1a54672ae37cfcce2e2e";
-          aarch64-macos = "8f733aa7fa909dacd48fea2ca631bce135a4cca8805e644078a8f6f5359ba79e";
+          x86_64-linux = "41d89ed71c24fe728e33bbf251fc7a5741ae2110ea6f1fa3f8f28dce066c531a";
+          aarch64-linux = "963715e55330174e864210b51da4686f98524abc8bf2d91f2fe5fd6069afc336";
+          x86_64-macos = "ceba1188a496b878cedb0df4fe7f9215bbfa3bea73ec1613ede4d06b15e2095e";
+          aarch64-macos = "b9557f94b8df76114805bfdfc212dc5c589d90912eebff30b50b81ca66e2c3d2";
         };
         bootstrapSha256 = bootstrapHashes.${targetId};
         bootstrapBinRaw = pkgs.fetchurl {

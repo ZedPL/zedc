@@ -170,14 +170,20 @@ else
   fail "R2.0: bash -n failed for scripts/build_pure_zed_release.sh"
 fi
 
-if grep -q '^DEFAULT_BOOTSTRAP_TAG="v0\.9\.0"$' "$BUILD_SCRIPT" \
+if grep -q '^DEFAULT_BOOTSTRAP_TAG="bootstrap-v0\.9\.1-seed"$' "$BUILD_SCRIPT" \
+  && grep -q 'bootstrap-v0\.9\.1-seed:x86_64-linux)' "$BUILD_SCRIPT" \
+  && grep -q 'bootstrap-v0\.9\.1-seed:aarch64-linux)' "$BUILD_SCRIPT" \
+  && grep -q 'bootstrap-v0\.9\.1-seed:x86_64-macos)' "$BUILD_SCRIPT" \
+  && grep -q 'bootstrap-v0\.9\.1-seed:aarch64-macos)' "$BUILD_SCRIPT" \
+  && grep -q 'bootstrap-v0\.9\.1-seed:x86_64-windows)' "$BUILD_SCRIPT" \
+  && grep -q 'bootstrap-v0\.9\.1-seed:aarch64-windows)' "$BUILD_SCRIPT" \
   && grep -q 'v0\.9\.0:x86_64-linux)' "$BUILD_SCRIPT" \
   && grep -q 'v0\.9\.0:aarch64-linux)' "$BUILD_SCRIPT" \
   && grep -q 'v0\.9\.0:x86_64-macos)' "$BUILD_SCRIPT" \
   && grep -q 'v0\.9\.0:aarch64-macos)' "$BUILD_SCRIPT" \
   && grep -q 'v0\.9\.0:x86_64-windows)' "$BUILD_SCRIPT" \
   && grep -q 'v0\.9\.0:aarch64-windows)' "$BUILD_SCRIPT"; then
-  pass "R2.1: Immutable default tag (v0.9.0) and all 6 host SHA-256 digests pinned in reviewed metadata"
+  pass "R2.1: Immutable default tag (bootstrap-v0.9.1-seed) and all 6 seed + 6 v0.9.0 host SHA-256 digests pinned in reviewed metadata"
 else
   fail "R2.1: Missing pinned default tag or per-host SHA-256 table"
 fi
