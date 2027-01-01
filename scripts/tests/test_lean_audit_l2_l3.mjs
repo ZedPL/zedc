@@ -494,6 +494,18 @@ try {
     assert.equal(res.status, 0, `expected PASS, got ${res.status}\n${res.stderr}`);
   });
 
+  await testCase("L3 module table must match its recorded count and digest", async () => {
+    const raw = await fs.readFile(path.join(repoRoot, "verify/lean/baseline.lock"), "utf8");
+    const [entry] = raw.match(/^module\..*$/m);
+    const file = path.join(tmpDir, "inconsistent_modules.lock");
+    for (const content of [raw.replace(entry, ""), raw + "\n" + entry, raw.replace(entry, entry + "0")]) {
+      await fs.writeFile(file, content);
+      const result = await runCmd("/bin/bash", [checkScript, "--check-baseline-lock", "--baseline-lock", file]);
+      assert.notEqual(result.status, 0);
+      assert.match(result.stderr, /inconsistent module table|repeated baseline key/);
+    }
+  });
+
   await testCase("L3 tampered baseline.lock is rejected", async () => {
     const lockRaw = await fs.readFile(path.join(repoRoot, "verify/lean/baseline.lock"), "utf8");
     const badLock = path.join(tmpDir, "bad_baseline.lock");

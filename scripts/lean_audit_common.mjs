@@ -968,6 +968,9 @@ function cmdCheckBaselineLock(repoRoot, lockPath, fileOverride) {
       explicitTheorems.push(String(vParsed));
     } else if (k === "theorems" && Array.isArray(vParsed)) {
       explicitTheorems.push(...vParsed);
+    } else if (!k || k in lockKv) {
+      console.error(`ERROR: empty or repeated baseline key \`${k}\` at ${lockPath}:${i + 1}`);
+      return 1;
     } else {
       lockKv[k] = vParsed;
     }
@@ -987,6 +990,16 @@ function cmdCheckBaselineLock(repoRoot, lockPath, fileOverride) {
   for (const rk of requiredKeys) {
     if (!(rk in lockKv)) {
       console.error(`ERROR: missing required key \`${rk}\` in ${lockPath}`);
+      return 1;
+    }
+  }
+
+  const moduleKeys = Object.keys(lockKv).filter((key) => key.startsWith("module.")).sort(lexCmp);
+  if (moduleKeys.length || "module_count" in lockKv || "modules_sha256" in lockKv) {
+    const entries = moduleKeys.map((key) => key.slice("module.".length) + "=" + lockKv[key]);
+    if (String(entries.length) !== lockKv.module_count ||
+        sha256Text(entries.join("\n")) !== lockKv.modules_sha256) {
+      console.error(`ERROR: inconsistent module table in ${lockPath}`);
       return 1;
     }
   }
