@@ -206,7 +206,7 @@ if command -v nm >/dev/null 2>&1 && command -v objcopy >/dev/null 2>&1; then
 fi
 
 cat > "$TMP_DIR/extract_drv.zed" <<'EOF'
-PortCaps = [];
+PortCaps = [#foreign, #stdout];
 
 @foreign("c", "wasi_parity_case_count")
 local p_case_count: () -> int;
@@ -231,29 +231,30 @@ local emit_hex_line(tag: Utf8String, xs: [int]) -> int {
     bad = loop {
         initial .off = 0;
         initial .err = 0;
-        while off < n && err == 0;
-        end = if off + 256 < n then off + 256 else n;
+        while .off < n && .err == 0;
+        end = if .off + 256 < n then .off + 256 else n;
+        start = .off;
         st = loop {
-            initial .i = off;
+            initial .i = start;
             initial .eb = 0;
             initial .parts: [Utf8String] = [];
-            while i < end && eb == 0;
-            b = xs[i] else #outOfBounds -> -1;
+            while .i < end && .eb == 0;
+            b = xs[.i] else #outOfBounds -> -1;
             if b < 0 || b > 255 {
-                eb' = 1;
+                .eb' = 1;
             } else {
                 hi = b div 16;
                 lo = b mod 16;
-                parts' = parts.push(HEX.slice(hi, hi + 1) ++ HEX.slice(lo, lo + 1));
+                .parts' = .parts.push(HEX.slice(hi, hi + 1) ++ HEX.slice(lo, lo + 1));
             }
-            i' = i + 1;
+            .i' = .i + 1;
         };
         if st.eb != 0 {
-            err' = 1;
+            .err' = 1;
         } else {
             _ = writeStdout(st.parts.concat(""));
         }
-        off' = end;
+        .off' = end;
     }.err;
     if bad != 0 { 1 } else {
         _ = writeStdout("\n");
@@ -266,19 +267,19 @@ main() -> int {
     _ = writeStdout("COUNT:${cnt}\n");
     c_err = loop id {
         initial .e = 0;
-        while id < cnt && e == 0;
+        while id < cnt && .e == 0;
         r1 = emit_hex_line("CASE_WASM:${id}:", p_emit_case(id));
         r2 = emit_hex_line("CASE_STDOUT:${id}:", p_exp_stdout(id));
         ex = p_exp_exit(id);
         _ = writeStdout("CASE_EXIT:${id}:${ex}\n");
-        e' = if r1 != 0 || r2 != 0 then 1 else 0;
+        .e' = if r1 != 0 || r2 != 0 then 1 else 0;
     }.e;
     if c_err != 0 { return 3; }
     d_err = loop d {
         initial .e = 0;
-        while d < 6 && e == 0;
+        while d < 6 && .e == 0;
         r = emit_hex_line("DEMO_WASM:${d}:", p_demo_mod(d));
-        e' = if r != 0 then 1 else 0;
+        .e' = if r != 0 then 1 else 0;
     }.e;
     if d_err != 0 { 4 } else { 0 }
 }
