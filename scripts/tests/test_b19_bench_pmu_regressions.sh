@@ -389,6 +389,28 @@ rc=0; PATH="$MOCK_PERF_DIR:$PATH" MOCK_PERF_MODE=partial_missing MOCK_PERF_DROP_
     --fail-on-zed-slower --samples 1 --warmup 0 --no-profile >"$t2d_log" 2>&1 || rc=$?
 assert_rc_ne "T2d: partial PMU coverage (1 of 2 benches unmeasured) fails closed" 0 "$rc" "$t2d_log"
 
+# Benchmarks without a distinct configured workload pair get one baseline measurement.
+for mode in absent identical; do
+    dir="$TMP_ROOT/t2_scale_$mode"
+    make_bench "$dir/simple" simple 'O(n)' fixed "" 100 100
+    if [[ "$mode" == absent ]]; then rm "$dir/simple/simple.conf"; fi
+    log="$dir/report.log"
+    json="$dir/report.json"
+    PATH="$MOCK_PERF_DIR:$PATH" MOCK_PERF_MODE=table MOCK_PERF_TABLE="$t2d_tbl" \
+        bash "$BENCH_SCRIPT" --bench-dir "$dir" --compiler "$MOCK_ZEDC" \
+        --samples 1 --warmup 0 --no-profile --out-json "$json" >"$log" 2>&1
+    if python3 - "$json" <<'PYTEST'
+import json, sys
+with open(sys.argv[1]) as f:
+    report = json.load(f)
+assert [r["scale"] for r in report["results"]] == ["baseline"]
+assert [r["verdict"] for r in report["scaling"]] == ["NO DISTINCT DECLARED SCALE PAIR"]
+PYTEST
+    then pass "T2: $mode scales produce one baseline and no scaling result"
+    else fail "T2: $mode scales incorrectly qualified for a scaling result"
+    fi
+done
+
 # T2e: Partial PMU coverage where 2nd bench emits 0 counters (hard_failures==0, measured_pairs=2/4 < 4)
 # Closes CLAUDE_AUDIT.md 6c4c4d1b Low bug where --fail-on-zed-slower only checked measured==0.
 t2e_tbl="$TMP_ROOT/t2e.tbl"

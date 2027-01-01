@@ -73,6 +73,8 @@
 # Environment:
 #   ZED_BENCH_REQUIRE_PMU     Set to 1/true (default) to fail closed without PMU, 0 to allow fallback
 #
+# Declare both scale arguments (via config or CLI) to request a scaling comparison.
+# Cases without a distinct declared pair are measured once as a baseline.
 # Per-benchmark optional config (`<bench>/scale.conf` or `<bench>.conf`):
 #   SCALE_1X=4096
 #   SCALE_8X=32768
@@ -117,6 +119,8 @@ ZED_PGO_USE_FLAG="--pgo-use"
 PGO_TRAIN="1x"
 DEFAULT_SCALE_1X="1"
 DEFAULT_SCALE_8X="8"
+CLI_DECLARED_1X=0
+CLI_DECLARED_8X=0
 PIN_CORE="0"
 WARMUP=1
 SAMPLES=5
@@ -180,8 +184,8 @@ while [[ $# -gt 0 ]]; do
         --zed-pgo-use)         need_arg "$1" "$#"; ZED_PGO_USE_FLAG="$2"; shift 2 ;;
         --pgo-train)           need_arg "$1" "$#"; PGO_TRAIN="$2"; shift 2 ;;
         --only)                need_arg "$1" "$#"; ONLY_FILTERS+=("$2"); shift 2 ;;
-        --scale-1x)            need_arg "$1" "$#"; DEFAULT_SCALE_1X="$2"; shift 2 ;;
-        --scale-8x)            need_arg "$1" "$#"; DEFAULT_SCALE_8X="$2"; shift 2 ;;
+        --scale-1x)            need_arg "$1" "$#"; DEFAULT_SCALE_1X="$2"; CLI_DECLARED_1X=1; shift 2 ;;
+        --scale-8x)            need_arg "$1" "$#"; DEFAULT_SCALE_8X="$2"; CLI_DECLARED_8X=1; shift 2 ;;
         --core)                need_arg "$1" "$#"; PIN_CORE="$2"; shift 2 ;;
         --warmup)              need_arg "$1" "$#"; WARMUP="$2"; shift 2 ;;
         --samples)             need_arg "$1" "$#"; SAMPLES="$2"; shift 2 ;;
@@ -750,6 +754,8 @@ fi
 # ---------------------------------------------------------------------------
 load_bench_conf() {
     local conf_path="$1"
+    DECLARED_1X=$CLI_DECLARED_1X
+    DECLARED_8X=$CLI_DECLARED_8X
     BENCH_SCALE_1X="$DEFAULT_SCALE_1X"
     BENCH_SCALE_8X="$DEFAULT_SCALE_8X"
     BENCH_EXTRA_CFLAGS=""
@@ -765,8 +771,8 @@ load_bench_conf() {
         key="$(printf '%s' "$key" | tr -d '[:space:]')"
         val="$(printf '%s' "$val" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//")"
         case "$key" in
-            SCALE_1X)        BENCH_SCALE_1X="$val" ;;
-            SCALE_8X)        BENCH_SCALE_8X="$val" ;;
+            SCALE_1X)        BENCH_SCALE_1X="$val"; DECLARED_1X=1 ;;
+            SCALE_8X)        BENCH_SCALE_8X="$val"; DECLARED_8X=1 ;;
             EXTRA_CFLAGS)    BENCH_EXTRA_CFLAGS="$val" ;;
             EXTRA_ZED_FLAGS) BENCH_EXTRA_ZED_FLAGS="$val" ;;
             COMPLEXITY)      BENCH_COMPLEXITY="$val" ;;
@@ -1501,7 +1507,7 @@ JSON_SCALING_ROWS="$WORK_DIR/out/scaling.jsonl"
 : > "$JSON_ROWS"; : > "$JSON_SCALING_ROWS"
 
 TOTAL_BENCHES="${#BENCH_NAMES[@]}"
-EXPECTED_PAIRS=$((TOTAL_BENCHES * 2))
+EXPECTED_PAIRS=0
 TOTAL_HARD_FAILS=0
 TOTAL_MEASURED_PAIRS=0
 TOTAL_MEASURED_INSNS=0
@@ -1523,8 +1529,17 @@ while [[ "$idx" -lt "$TOTAL_BENCHES" ]]; do
     z_src="${BENCH_ZED_SRCS[$idx]}"
     bconf="${BENCH_CONFS[$idx]}"
     load_bench_conf "$bconf"
+    if (( DECLARED_1X && DECLARED_8X )) && [[ "$BENCH_SCALE_1X" != "$BENCH_SCALE_8X" ]]; then
+        scale_labels=(1x 8x)
+        scale_description="1x='$BENCH_SCALE_1X', 8x='$BENCH_SCALE_8X', class=$BENCH_COMPLEXITY"
+    else
+        scale_labels=(baseline)
+        scale_description="baseline='$BENCH_SCALE_1X'"
+        BENCH_SCALE_8X="$BENCH_SCALE_1X"
+    fi
+    EXPECTED_PAIRS=$((EXPECTED_PAIRS + ${#scale_labels[@]}))
 
-    echo "[bench_c_vs_zed_pmu] ($((idx + 1))/$TOTAL_BENCHES) $bname [1x='$BENCH_SCALE_1X', 8x='$BENCH_SCALE_8X', class=$BENCH_COMPLEXITY]" >&2
+    echo "[bench_c_vs_zed_pmu] ($((idx + 1))/$TOTAL_BENCHES) $bname [$scale_description]" >&2
 
     if ! BENCH_COMPLEXITY_CANON="$(canonicalize_complexity_class "$BENCH_COMPLEXITY")"; then
         TOTAL_HARD_FAILS=$((TOTAL_HARD_FAILS + 1))
@@ -1566,7 +1581,7 @@ while [[ "$idx" -lt "$TOTAL_BENCHES" ]]; do
     C_INS_1X="n/a"; C_INS_8X="n/a"; Z_INS_1X="n/a"; Z_INS_8X="n/a"
     C_HEAP_1X="n/a"; C_HEAP_8X="n/a"; Z_HEAP_1X="n/a"; Z_HEAP_8X="n/a"
 
-    for sc_label in 1x 8x; do
+    for sc_label in "${scale_labels[@]}"; do
         sc_arg="$BENCH_SCALE_1X"
         [[ "$sc_label" == "8x" ]] && sc_arg="$BENCH_SCALE_8X"
 
@@ -1643,7 +1658,7 @@ while [[ "$idx" -lt "$TOTAL_BENCHES" ]]; do
             TOTAL_PROBE_FAILS=$((TOTAL_PROBE_FAILS + 1))
         fi
 
-        if [[ "$sc_label" == "1x" ]]; then
+        if [[ "$sc_label" != "8x" ]]; then
             C_INS_1X="$C_INS"; Z_INS_1X="$Z_INS"
             C_HEAP_1X="$C_HB"; Z_HEAP_1X="$Z_HB"
         else
@@ -1711,7 +1726,7 @@ while [[ "$idx" -lt "$TOTAL_BENCHES" ]]; do
         z_hot_tsv="$WORK_DIR/perf/${bslug}_${sc_label}_zed.hot.tsv"
         c_top1="n/a"; z_top1="n/a"
         profile_failed=0
-        if [[ "$DO_PROFILE" -eq 1 ]] && [[ "$sc_label" == "8x" || "$PROFILE_BOTH" -eq 1 || "$zed_slower" -eq 1 ]]; then
+        if [[ "$DO_PROFILE" -eq 1 ]] && [[ "$sc_label" != "1x" || "$PROFILE_BOTH" -eq 1 || "$zed_slower" -eq 1 ]]; then
             c_prof_ok=1; z_prof_ok=1
             profile_top_hotspots "${bslug}_${sc_label}_c" "$c_bin" "$sc_arg" "$C_INS" "$c_hot_tsv" || c_prof_ok=0
             profile_top_hotspots "${bslug}_${sc_label}_zed" "$z_bin" "$sc_arg" "$Z_INS" "$z_hot_tsv" || z_prof_ok=0
@@ -1819,6 +1834,14 @@ while [[ "$idx" -lt "$TOTAL_BENCHES" ]]; do
             >> "$JSON_ROWS"
     done
 
+    if [[ "${scale_labels[0]}" == baseline ]]; then
+        printf '| `%s` | - | - | n/a | n/a | n/a | **NO DISTINCT DECLARED SCALE PAIR** | n/a | n/a |\n' "$bname" >> "$SCALING_ROWS"
+        printf '{"benchmark":"%s","complexity":null,"c_insns_growth":"n/a","zed_insns_growth":"n/a","zed_over_c_growth":"n/a","verdict":"NO DISTINCT DECLARED SCALE PAIR","c_heap_growth":"n/a","zed_heap_growth":"n/a"}\n' \
+            "$(json_escape "$bname")" >> "$JSON_SCALING_ROWS"
+        idx=$((idx + 1))
+        continue
+    fi
+
     # 6. `1x -> 8x` scaling gate verification (nominal complexity cap + fair Zed-vs-C relative growth check)
     c_sc="$(eval_scale_gate "$BENCH_COMPLEXITY_CANON" "$C_INS_1X" "$C_INS_8X")"
     z_sc="$(eval_scale_gate "$BENCH_COMPLEXITY_CANON" "$Z_INS_1X" "$Z_INS_8X" "$C_INS_1X" "$C_INS_8X")"
@@ -1893,7 +1916,7 @@ EOF
     fi
 
     cat <<EOF
-## Core-0 Hardware-PMU Results (\`1x\` and \`8x\`)
+## Hardware-PMU Results
 
 | Benchmark | Scale | Impl | Parity / Leak | Retired Insns | Zed/C Insns | Cycles | Zed/C Cyc | IPC | Branches | Branch Misses (%) | L1d Misses | LLC Misses | Heap Bytes | Peak RSS (KiB) | Wall (ms) | Verdict |
 |---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
