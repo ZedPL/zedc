@@ -127,5 +127,11 @@ for opt in 0 3; do
   if [ -e "$WORK/O$opt/read_only.kv" ]; then fail "read_only -O$opt: the block created a file"; fi
 done
 
+# #32: only a block or a lambda can take `with store(path)`.
+reject map_base 'can only be attached to' <<'EOF'
+    t = {"a" -> "b"} with store("@DIR@/map.kv");
+    r = t.len;
+EOF
+
 echo "failures: $FAILS (files in $WORK)"
 [ "$FAILS" -eq 0 ]
