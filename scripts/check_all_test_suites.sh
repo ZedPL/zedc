@@ -2265,8 +2265,9 @@ def run_native_item(item):
         extra_test_fns = {}
         use_custom_harness = False
         if can_run_test_fns:
+            candidate_fns = c["pub_test_fns"]
             defined_syms = discover_defined_text_symbols(obj_path)
-            extra_test_fns = match_test_symbols(c["pub_test_fns"], defined_syms)
+            extra_test_fns = match_test_symbols(candidate_fns, defined_syms)
             if not extra_test_fns:
                 return (
                     idx,
@@ -2292,6 +2293,10 @@ def run_native_item(item):
                 )
             if main_contract != "exit_zero" or extra_test_fns:
                 use_custom_harness = True
+
+        missing = [fn for fn in candidate_fns if fn not in extra_test_fns]
+        if missing:
+            return (idx, "MISSING_TEST_EXPORT", "no exported symbol for " + ", ".join(missing))
 
         if zero_c_shim:
             user_objs = [obj_path]

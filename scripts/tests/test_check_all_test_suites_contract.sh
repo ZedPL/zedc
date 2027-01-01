@@ -143,6 +143,18 @@ if out="$(run_harness --run-tests --file "$F_ZERO_SYM" 2>&1)"; then
 fi
 printf '%s\n' "$out" | grep -q 'ZERO_TESTS_EXECUTED' || fail "(a) Q2: missing ZERO_TESTS_EXECUTED marker: $out"
 
+F_PARTIAL_SYMS="$TMP_ROOT/partial_exports.zed"
+cat > "$F_PARTIAL_SYMS" <<'EOF'
+PortCaps = [];
+// MOCK_TEST_FN=test_present:1
+test_present() -> bool = true;
+test_missing() -> bool = false;
+EOF
+if out="$(run_harness --run-tests --file "$F_PARTIAL_SYMS" 2>&1)"; then
+  fail "suite silently passed despite a missing test export"
+fi
+grep -q 'MISSING_TEST_EXPORT.*test_missing' <<< "$out" || fail "missing named export diagnostic: $out"
+
 if out="$(run_harness --check-only --fail-on-zero-tests --file "$F_EMPTY" 2>&1)"; then
   fail "(a) Q2: --check-only --fail-on-zero-tests on empty file unexpectedly exited 0: $out"
 fi
