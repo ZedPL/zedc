@@ -224,7 +224,57 @@ flowchart TD
 
 ---
 
-## 5. Verification & Instrumentation
+## 5. Stack Management & Virtual-Thread Stack Preservation
+
+Heap elimination and exact Perceus reclamation solve heap overhead, but deep recursion and high-fanout concurrency also demand principled **call-stack management**. Zed uses a **three-tier stack architecture** whose policy dispatch is **partially evaluated and tree-shaken at compile time**—guaranteeing zero overhead on platforms with 64-bit virtual memory while supporting unbounded dynamic stacks and carrier-detached virtual threads everywhere.
+
+### 5.1 Compile-Time Policy Selection & Zero-Overhead Tree-Shaking
+
+Zed never branches at runtime between lazy virtual stacks and dynamically copied stacks. The target profile selects the active stack policy as a compile-time constant, and partial evaluation plus dead-code elimination tree-shake out every unused mechanism:
+
+- On 64-bit OS targets supporting lazy virtual stacks, **zero** prologue stack-limit checks, **zero** stack-copy/shrink helpers, and **zero** stack-map metadata tables are emitted into synchronous native code (`0.0%` per-call overhead, audited via `objdump`/`nm`).
+- Only platforms without large virtual address overcommit (`wasm32`, 32-bit/no-MMU targets) and call graphs that explicitly suspend arbitrary-depth virtual threads emit the contiguous copying-stack machinery.
+
+```mermaid
+flowchart TD
+    A["Function Call / Task Execution"] --> B{"Tail Call?"}
+    B -- "Yes (All Targets)" --> C["Tier 1: Guaranteed TCO<br/>Lowered to loop / jmp (O(1) stack, Perceus drops before transfer)"]
+    B -- "No (Compile-Time PE Dispatch)" --> D{"64-Bit Lazy VA Target?<br/>(Linux / macOS / Windows x64, ARM64, RV64)"}
+    D -- "Yes (Native / Carrier Execution)" --> E["Tier 2: Lazy Virtual Stack<br/>MAP_NORESERVE / MEM_RESERVE (0.0% per-call hit)<br/>4 KiB demand paging + MADV_DONTNEED tail reclaim<br/>PROT_NONE guard page + sigaltstack -> exit 3"]
+    D -- "No (wasm32, 32-bit / No-MMU)<br/>or Parked Arbitrary-Depth Virtual Thread" --> F["Tier 3: Contiguous Copying Stack<br/>Zero user &local ptrs -> compact compiler stack maps<br/>2x grow on overflow; 1/2x shrink when live <= 1/8 cap<br/>System-stack switch across @foreign C FFI"]
+```
+
+### 5.2 Guaranteed Tail-Call Optimization (All Platforms)
+
+On every target backend (`x86_64`, `aarch64`, `riscv64`, `wasm32`/`wasm64`), Zed guarantees **Tail-Call Optimization (TCO)** for both self-recursive and mutually recursive tail calls. Perceus sequences all dead-value `#drop` and `#tryReuse` operations strictly *before* the tail transfer, allowing tail calls to lower directly to in-place register moves and jumps (`jmp` / `b`) with strictly $O(1)$ stack space and zero frame allocation.
+
+### 5.3 Lazy 64-Bit Virtual Stack Reservations (`0.0%` Per-Call Overhead)
+
+On 64-bit operating systems with demand-paged virtual memory (Linux, macOS, and Windows across `x86_64`, `aarch64`, and `riscv64`), Zed reserves large configurable virtual stacks (`ZED_STACK_SIZE`, defaulting to `128–256 MiB`) for main and OS carrier threads using native OS virtual memory primitives:
+
+- **Zero Upfront Physical Commit:** Linux and macOS reserve stacks via `mmap(MAP_ANONYMOUS | MAP_PRIVATE | MAP_NORESERVE)` (and Mach-O `-stack_size`); Windows uses `MEM_RESERVE` with a sliding `PAGE_GUARD` page (`/STACK`). Physical RAM is committed strictly 4 KiB at a time on first page touch, so programs with modest call depths consume zero additional resident RAM while supporting 16×–32× deeper non-tail recursion than standard 8 MiB OS stacks without requiring users to raise `ulimit -s`.
+- **Mandatory Guard-Page Probing:** Any frame of at least one page (`>= 4 KiB`) emits deterministic per-page stack probing (`__chkstk` on Windows, inline probe loops on Linux/macOS/ARM64/RV64) so a large frame can never skip past the guard page into adjacent mappings.
+- **Tail-Page RSS Reclamation:** Once deep recursion unwinds back toward normal stack depth, the runtime releases touched deep tail pages back to the OS (`madvise(MADV_DONTNEED)` on Linux/macOS, `VirtualAlloc(MEM_RESET)` on Windows) so transient recursion spikes do not permanently inflate resident memory.
+- **Fail-Closed Guard Page & Alternate Signal Stack (`exit 3`):** Every virtual stack ends at a `PROT_NONE` (or `PAGE_GUARD`) overflow guard page paired with a dedicated 64 KiB static `.bss` alternate signal stack (`sigaltstack` + `SA_SIGINFO | SA_ONSTACK`, zero heap allocations in `zed/prelude/rt_exports_s1_abi/s1_abi_stack_guard.zed`). Hitting the guard page prints `error: stack overflow` to `stderr` and exits cleanly with status **`3`** (never silently OOM-freezing the host or crashing with a bare `SIGSEGV`), while unrelated memory faults restore `SIG_DFL` and re-deliver normally (`exit 139`).
+
+### 5.4 Dynamic Contiguous Copying Stacks & Virtual-Thread Parking
+
+Two scenarios cannot rely on a large fixed virtual stack per task:
+
+1. **Platforms without 64-bit lazy VA overcommit** (such as `wasm32` linear memory and 32-bit or no-MMU embedded targets).
+2. **Suspended virtual threads detached from carrier threads:** When a virtual thread parks on a blocking barrier, semaphore, channel, or I/O operation so its OS carrier thread can immediately execute other ready work, its live execution state must be preserved across carrier remappings without pinning a `128–256 MiB` VMA (and guard-page VMA count against Linux's `vm.max_map_count`) per parked virtual thread.
+
+Zed handles both cleanly without sacrificing safety or C FFI interoperability:
+
+- **Stackless Perceus Continuation Frames at Known Suspend Points:** Whenever a virtual task's suspension points are statically bounded, the compiler lowers its live state across barriers/awaits into a compact, Perceus-managed continuation struct on the heap—pinning zero OS stack bytes while parked and freeing immediately upon resumption.
+- **Go-Style Contiguous Copying Stacks (Fallback & Arbitrary-Depth Parked Virtual Threads):** Because safe Zed forbids user-accessible `&local` interior pointers into the call stack, the compiler has complete knowledge of every pointer referencing a stack frame (saved frame pointers `rbp`/`x29`, hidden caller-owned `sret` pointers, and internal spill slots) and records them in compact per-call-site stack maps:
+  - **Exponential `2×` Growth:** When a copying stack runs out of space, the runtime allocates a contiguous buffer of **`2×`** capacity, copies the live frames, and adjusts the compiler-tracked frame pointers cleanly—avoiding the hot-split thrashing cliffs of segmented/split stacks.
+  - **Hysteresis Stack Reclamation (`<= 1/8` -> `½×`):** Whenever a copying stack's live usage falls to **`<= 1/8` of its allocated capacity** at a safe-point or virtual-thread park boundary (floored at the minimum initial stack size), the runtime reallocates and **halves (`½×`)** the stack buffer. A single transient deep recursion therefore never pins large stack memory for the lifetime of the program, while the `1/8` threshold provides ample hysteresis to prevent grow/shrink ping-pong thrashing.
+  - **Foreign C FFI System-Stack Switch:** Calls across `@foreign` boundaries execute on the carrier thread's native OS system stack so foreign C frames never observe stack relocation and always receive full native ABI stack headroom.
+
+---
+
+## 6. Verification & Instrumentation
 
 Zed pairs its static proofs with deterministic runtime accounting and zero-overhead native instrumentation:
 
@@ -253,7 +303,7 @@ valgrind --leak-check=full --error-exitcode=99 ./my_app
 
 ---
 
-## 6. Comparative Summary
+## 7. Comparative Summary
 
 | Dimension | Zed (Extended Perceus + UMP) | Rust (Borrow Checker) | Go / Java / JS (Tracing GC) | C / C++ (Manual / RAII) | Swift / Python (Standard RC) |
 | --- | --- | --- | --- | --- | --- |
@@ -263,6 +313,7 @@ valgrind --leak-check=full --error-exitcode=99 ./my_app
 | **Lifetime / Ownership Friction** | **None** (value semantics; opt-in `@inPlace` only where desired) | Lifetime annotations (`'a`), borrow-checker & interior mutability (`RefCell`) | **None** | Manual ownership discipline | Weak-reference dance to break retain cycles |
 | **Allocator & Runtime** | Pure-Zed slab (`16..1024 B`) + power-of-2 page pool over raw `mmap`/`munmap`; **zero `libc`** | System `malloc`/`free` (or custom global allocator) | Managed GC heap & runtime | `libc` `malloc`/`free` / `new`/`delete` | System `malloc`/`free` / pymalloc |
 | **RC / Boxing Overhead** | Compiled away via UMP (Tier 0–3 fusion, SROA, borrowed params/ADT/collections, packed/Hurwitz/`@dense`) | Zero RC (unless `Rc`/`Arc` used explicitly) | Per-object GC headers & tracing overhead | Zero RC (unless `std::shared_ptr`) | Frequent `retain`/`release` traffic (often atomic) |
+| **Stack Management & Recursion** | Compile-time PE 3-tier: guaranteed TCO (all targets) + 64-bit lazy virtual stacks (`0.0%` hit, `MADV_DONTNEED`, `sigaltstack` -> `exit 3`) + `2×`/`½×` (`<= 1/8`) copying fallback & compact parked virtual threads | Fixed OS stacks (2–8 MiB), no guaranteed TCO; opt-in `stacker` crate | Contiguous copying stacks (Go, ~1–3% prologue check) or fixed/GC stacks (Java/JS) | Fixed OS stacks (typically 1–8 MiB), raw `SIGSEGV` on overflow | Fixed OS stacks (Swift) or heap interpreter frames with fixed recursion limit (Python) |
 | **In-Place Functional Mutation** | Automatic CoW (`RC == 1`), `#tryReuse`, `cs[c]*.method(...)` swap-out, opt-in `@inPlace` | Explicit `&mut` in-place mutation | Allocates new values or mutates aliased references | Explicit pointer mutation | CoW on stdlib collections (Swift); mutable objects (Python) |
 | **Cross-Dylib Ownership** | Native **`ZABI v1`** (`ZedRtContextV1` preserves owned/borrowed/reuse) + `@borrowed` C-FFI | Unstable Rust ABI; falls back to C ABI (`extern "C"`) | C ABI / JNI / cgo marshaling | C ABI / platform C++ ABI | Swift ABI (Apple) / CPython C-API refcount discipline |
 
