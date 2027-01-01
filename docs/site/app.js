@@ -983,6 +983,7 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
   let activeSpec = parseDirectives(examples[0].code);
   let activeCtrlHandle = { syncFromCode() {} };
   let requestSeq = 0;
+  let formatRevision = 0;
 
   async function runEval(sourceCode = editor.getValue(), { signal } = {}) {
     const ticket = ++requestSeq;
@@ -1043,12 +1044,14 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
     if (typeof window !== 'undefined') window.ZedPlayground?.cancelPending?.();
     evalScheduler.cancel();
     requestSeq += 1;
+    formatRevision += 1;
   };
 
   const editor = mountCodeEditor(editorHost, activeSpec.visibleCode, {
     ariaLabel: 'Editable Zed code example',
     showValues: state.showValues,
     onChange(code) {
+      formatRevision += 1;
       activeCtrlHandle.syncFromCode(code);
       evalScheduler.schedule(code, { delayMs: EDITOR_DEBOUNCE_MS, abortInFlight: true });
     },
@@ -1058,11 +1061,13 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
   });
 
   function loadRawSource(rawCode, descText) {
+    formatRevision += 1;
     activeSpec = parseDirectives(rawCode);
     description.innerHTML = richText(descText || '');
     editor.setValue(activeSpec.visibleCode, { silent: true });
     activeCtrlHandle = renderControlsBar(controlsEl, activeSpec.controls, {
       onControlChange(varName, literal, ctrl) {
+        formatRevision += 1;
         const updated = writeBindingValue(editor.getValue(), varName, literal);
         editor.setValue(updated, { silent: true });
         const continuous = !ctrl || ctrl.kind === 'slider' || ctrl.kind === 'number' || ctrl.kind === 'text';
@@ -1123,6 +1128,7 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
     editor.setShowValues(state.showValues);
   });
   view.querySelector('[data-format]')?.addEventListener('click', async () => {
+    const revision = ++formatRevision;
     const retryFormat = () => {
       view.querySelector('[data-format]')?.click();
     };
@@ -1133,6 +1139,7 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
         outputPanel.innerHTML = `<div class="out-empty" data-compiler-loading>${escapeHtml(PLAYGROUND_LOADING_STATUS)}</div>`;
       }
       const res = await playground.format(editor.getValue());
+      if (revision !== formatRevision || res?.canceled) return;
       if (res.ok && typeof res.formatted === 'string') {
         editor.setValue(res.formatted, { silent: true });
         activeCtrlHandle.syncFromCode(res.formatted);
@@ -1141,6 +1148,7 @@ async function renderTopic(index, { unknownHash = '' } = {}) {
         renderOutputPanel(outputPanel, res, [], { onRetry: retryFormat });
       }
     } catch (err) {
+      if (revision !== formatRevision) return;
       renderOutputPanel(
         outputPanel,
         {

@@ -258,21 +258,14 @@ console.log(`==> Citation audit PASS (${checkedFiles} file(s), ${checkedSyms} he
 NODE_CITATIONS
 }
 
-cleanup_self_test() {
-  if [ -d /tmp/zed_lean_selftest ]; then
-    rm -rf --one-file-system --preserve-root=all /tmp/zed_lean_selftest
-  fi
-}
-
-run_self_test() {
+run_self_test() (
   local checker="${SCRIPT_DIR}/check_lean_proofs.sh"
-  cleanup_self_test
-  mkdir -p /tmp/zed_lean_selftest
-  local tmp_dir="/tmp/zed_lean_selftest"
+  local tmp_dir
+  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_lean_selftest.XXXXXXXX")"
+  trap 'rm -rf --one-file-system --preserve-root=all -- "${tmp_dir}"' EXIT
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  trap cleanup_self_test EXIT
 
   local pass=0 fail=0
 
@@ -684,23 +677,25 @@ L4EOF
 
   echo "==> Self-test summary: PASS=${pass}, FAIL=${fail}"
   [ "${fail}" -eq 0 ]
-}
+)
 
 if [ "${SELF_TEST}" -eq 1 ]; then
   run_self_test
   exit $?
 fi
 
-# If --check-baseline-lock was requested with no explicit files, run only the baseline lock check.
-if [ "${CHECK_BASELINE_LOCK}" -eq 1 ] && [ "${CHECK_CITATIONS}" -eq 0 ] && [ "${#EXPLICIT_FILES[@]}" -eq 0 ]; then
+if [ "${CHECK_BASELINE_LOCK}" -eq 1 ]; then
   run_baseline_lock_check "${BASELINE_LOCK_PATH}" "${BASELINE_FILE_OVERRIDE}"
-  exit 0
+fi
+if [ "${CHECK_CITATIONS}" -eq 1 ]; then
+  run_citation_check "${EXPLICIT_FILES[@]}"
 fi
 
-# If --check-citations was requested (standalone), run citation check and exit.
-if [ "${CHECK_CITATIONS}" -eq 1 ] && [ "${CHECK_BASELINE_LOCK}" -eq 0 ]; then
-  run_citation_check "${EXPLICIT_FILES[@]}"
-  exit 0
+# With explicit proofs, baseline verification also requests proof compilation.
+if [ "${CHECK_BASELINE_LOCK}" -eq 1 ] || [ "${CHECK_CITATIONS}" -eq 1 ]; then
+  if [ "${#EXPLICIT_FILES[@]}" -eq 0 ] || [ "${CHECK_BASELINE_LOCK}" -eq 0 ]; then
+    exit 0
+  fi
 fi
 
 if ! command -v lean >/dev/null 2>&1; then
@@ -728,9 +723,6 @@ node "${AUDIT_JS}" check-toolchain "${REPO_ROOT}" "${LEAN_VERSION_STR}"
 
 if [ "${#EXPLICIT_FILES[@]}" -gt 0 ]; then
   PROOF_FILES=("${EXPLICIT_FILES[@]}")
-  if [ "${CHECK_BASELINE_LOCK}" -eq 1 ]; then
-    run_baseline_lock_check "${BASELINE_LOCK_PATH}" "${BASELINE_FILE_OVERRIDE}"
-  fi
 else
   cd "${REPO_ROOT}"
   run_baseline_lock_check "${BASELINE_LOCK_PATH}" "${BASELINE_FILE_OVERRIDE}"

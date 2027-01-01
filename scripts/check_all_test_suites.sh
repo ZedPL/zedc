@@ -316,13 +316,22 @@ assert_exact_line_match() {
   return 0
 }
 
+# Compilers can leave a build/ tree beside any source file.
+find_suite_files() {
+  local root="$1"
+  shift
+  find "$root" -type d -name build -prune -o -type f "$@" -print
+}
+
 # B6: Fail-closed non-empty directory check for any expected suite directory.
 require_nonempty_zed_dir() {
   local dir="$1"
   local label="${2:-$1}"
   [ -d "$dir" ] || die "expected test directory is missing (${label}): ${dir}"
   local n
-  n="$(find "$dir" -maxdepth 1 -type f -name '*.zed' | wc -l | tr -d '[:space:]')"
+  local -a depth=(-maxdepth 1)
+  if [ "${3:-direct}" = "recursive" ]; then depth=(); fi
+  n="$(find "$dir" "${depth[@]}" -type d -name build -prune -o -type f -name '*.zed' -print | wc -l | tr -d '[:space:]')"
   [ "$n" -gt 0 ] || die "expected test directory contains 0 .zed files (${label}): ${dir}"
   printf '%s\n' "$n"
 }
@@ -341,7 +350,7 @@ assert_no_singular_rtg_test_files() {
   local root="${1:-zed}"
   [ -d "$root" ] || return 0
   local bad
-  bad="$(find "$root" -type f -name '*_rtg_test.zed' | LC_ALL=C sort -u)"
+  bad="$(find_suite_files "$root" -name '*_rtg_test.zed' | LC_ALL=C sort -u)"
   if [ -n "$bad" ]; then
     die "singular '*_rtg_test.zed' file(s) found (must end in '_rtg_tests.zed' so CI executes them):"$'\n'"${bad}"
   fi
@@ -350,22 +359,22 @@ assert_no_singular_rtg_test_files() {
 assert_no_orphan_rtg_test_files() {
   local all_rtg covered orphans
   all_rtg="$({
-    if [ -d "zed" ]; then find zed -type f -name '*_rtg_tests.zed'; fi
-    if [ -d "benchmarks" ]; then find benchmarks -type f -name '*_rtg_tests.zed'; fi
+    if [ -d "zed" ]; then find_suite_files zed -name '*_rtg_tests.zed'; fi
+    if [ -d "benchmarks" ]; then find_suite_files benchmarks -name '*_rtg_tests.zed'; fi
   } | LC_ALL=C sort -u)"
   [ -n "$all_rtg" ] || return 0
   covered="$({
-    if [ -d "zed/selfhost" ]; then find zed/selfhost -type f -name '*_rtg_tests.zed'; fi
-    if [ -d "zed/backend" ]; then find zed/backend -type f -name '*_rtg_tests.zed'; fi
+    if [ -d "zed/selfhost" ]; then find_suite_files zed/selfhost -name '*_rtg_tests.zed'; fi
+    if [ -d "zed/backend" ]; then find_suite_files zed/backend -name '*_rtg_tests.zed'; fi
     if [ -d "zed/lib" ]; then
-      find zed/lib -type f -path '*/tests/*_tests.zed'
-      find zed/lib -type f -name '*_rtg_tests.zed'
+      find_suite_files zed/lib -path '*/tests/*_tests.zed'
+      find_suite_files zed/lib -name '*_rtg_tests.zed'
     fi
     if [ -d "zed" ]; then
-      find zed -type f -name '*_rtg_tests.zed' \
+      find_suite_files zed -name '*_rtg_tests.zed' \
         ! -path 'zed/selfhost/*' ! -path 'zed/backend/*' ! -path 'zed/lib/*'
     fi
-    if [ -d "benchmarks" ]; then find benchmarks -type f -name '*_rtg_tests.zed'; fi
+    if [ -d "benchmarks" ]; then find_suite_files benchmarks -name '*_rtg_tests.zed'; fi
   } | LC_ALL=C sort -u)"
   orphans="$(LC_ALL=C comm -23 <(printf '%s\n' "$all_rtg") <(if [ -n "$covered" ]; then printf '%s\n' "$covered"; fi))"
   if [ -n "$orphans" ]; then
@@ -406,6 +415,7 @@ if (allowlistPath) {
 function walkZed(dir, out = []) {
   if (!fs.existsSync(dir)) return out;
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (ent.isDirectory() && ent.name === "build") continue;
     const full = path.join(dir, ent.name);
     if (ent.isDirectory()) walkZed(full, out);
     else if (ent.isFile() && ent.name.endsWith(".zed")) out.push(full.split(path.sep).join("/"));
@@ -586,39 +596,39 @@ discover_suite_files() {
     case "$suite" in
       tests)
         [ -d "zed/tests" ] || die "expected suite root missing: zed/tests"
-        find zed/tests -type f -name '*.zed' | LC_ALL=C sort
+        find_suite_files zed/tests -name '*.zed' | LC_ALL=C sort
         ;;
       selfhost)
         [ -d "zed/selfhost" ] || die "expected suite root missing: zed/selfhost"
         {
-          find zed/selfhost -type f -path '*/tests/*.zed'
-          find zed/selfhost -type f -not -path '*/tests/*' \
+          find_suite_files zed/selfhost -path '*/tests/*.zed'
+          find_suite_files zed/selfhost -not -path '*/tests/*' \
             \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \)
         } | LC_ALL=C sort -u
         ;;
       backend)
         [ -d "zed/backend" ] || die "expected suite root missing: zed/backend"
         {
-          find zed/backend -type f -path '*/tests/*.zed'
-          find zed/backend -type f -not -path '*/tests/*' \
+          find_suite_files zed/backend -path '*/tests/*.zed'
+          find_suite_files zed/backend -not -path '*/tests/*' \
             \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \)
         } | LC_ALL=C sort -u
         ;;
       lib)
         [ -d "zed/lib" ] || die "expected suite root missing: zed/lib"
         {
-          find zed/lib -type f -path '*/tests/*.zed'
-          find zed/lib -type f -not -path '*/tests/*' \
+          find_suite_files zed/lib -path '*/tests/*.zed'
+          find_suite_files zed/lib -not -path '*/tests/*' \
             \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \)
         } | LC_ALL=C sort -u
         ;;
       corpus)
         [ -d "$corpus_root" ] || die "expected corpus root missing: $corpus_root"
-        find "$corpus_root" -type f -name '*.zed' | LC_ALL=C sort
+        find_suite_files "$corpus_root" -name '*.zed' | LC_ALL=C sort
         ;;
       apps|bootstrap|examples|prelude|tooling|verify)
         [ -d "zed/${suite}" ] || die "expected suite root missing: zed/${suite}"
-        find "zed/${suite}" -type f \
+        find_suite_files "zed/${suite}" \
           \( -path '*/tests/*.zed' -o -name '*_test*.zed' -o -name 'tests.zed' \) \
           | LC_ALL=C sort -u
         ;;
@@ -635,6 +645,7 @@ const testNameRe = /(?:_test[^/]*\.zed$|^tests\.zed$)/;
 
 function walk(dir) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (ent.isDirectory() && ent.name === "build") continue;
     const full = path.join(dir, ent.name);
     if (ent.isDirectory()) {
       walk(full);
@@ -649,7 +660,7 @@ function walk(dir) {
         inCore = true;
       } else if (top === "selfhost" || top === "backend" || top === "lib") {
         if (
-          (parts.length >= 4 && parts[parts.length - 2] === "tests") ||
+          p.includes("/tests/") ||
           f.endsWith("_test.zed") ||
           f.endsWith("_tests.zed") ||
           f === "tests.zed"
@@ -671,37 +682,37 @@ NODEEXT
         ;;
       selfhost-rtg)
         [ -d "zed/selfhost" ] || die "expected suite root missing: zed/selfhost"
-        find zed/selfhost -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
+        find_suite_files zed/selfhost -name '*_rtg_tests.zed' | LC_ALL=C sort -u
         ;;
       backend-rtg)
         [ -d "zed/backend" ] || die "expected suite root missing: zed/backend"
-        find zed/backend -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
+        find_suite_files zed/backend -name '*_rtg_tests.zed' | LC_ALL=C sort -u
         ;;
       lib-tests)
         [ -d "zed/lib" ] || die "expected suite root missing: zed/lib"
-        find zed/lib -type f -path '*/tests/*_tests.zed' | LC_ALL=C sort -u
+        find_suite_files zed/lib -path '*/tests/*_tests.zed' | LC_ALL=C sort -u
         ;;
       lib-rtg)
         [ -d "zed/lib" ] || die "expected suite root missing: zed/lib"
-        find zed/lib -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
+        find_suite_files zed/lib -name '*_rtg_tests.zed' | LC_ALL=C sort -u
         ;;
       extended-rtg)
         [ -d "zed" ] || die "expected suite root missing: zed"
-        find zed -type f -name '*_rtg_tests.zed' \
+        find_suite_files zed -name '*_rtg_tests.zed' \
           ! -path 'zed/selfhost/*' ! -path 'zed/backend/*' ! -path 'zed/lib/*' \
           | LC_ALL=C sort -u
         ;;
       benchmarks-rtg)
         if [ -d "benchmarks" ]; then
-          find benchmarks -type f -name '*_rtg_tests.zed' | LC_ALL=C sort -u
+          find_suite_files benchmarks -name '*_rtg_tests.zed' | LC_ALL=C sort -u
         fi
         ;;
       rtg)
         [ -d "zed" ] || die "expected suite root missing: zed"
         {
-          find zed -type f -name '*_rtg_tests.zed'
+          find_suite_files zed -name '*_rtg_tests.zed'
           if [ -d "benchmarks" ]; then
-              find benchmarks -type f -name '*_rtg_tests.zed'
+              find_suite_files benchmarks -name '*_rtg_tests.zed'
           fi
         } | LC_ALL=C sort -u
         ;;
@@ -804,7 +815,7 @@ run_list_counts() {
     [ -n "$d" ] || continue
     local sub_dirs direct_zed
     direct_zed="$(find "$d" -maxdepth 1 -type f -name '*.zed' | wc -l | tr -d '[:space:]')"
-    sub_dirs="$(find "$d" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d '[:space:]')"
+    sub_dirs="$(find "$d" -mindepth 1 -maxdepth 1 -type d ! -name build | wc -l | tr -d '[:space:]')"
     if [ "$direct_zed" -eq 0 ] && [ "$sub_dirs" -gt 0 ]; then
       continue
     fi
@@ -812,7 +823,7 @@ run_list_counts() {
     printf '  %4d  %s\n' "$n" "$d"
     suite_total=$((suite_total + n))
     dir_count=$((dir_count + 1))
-  done < <(find zed/tests -type d | LC_ALL=C sort)
+  done < <(find zed/tests -type d -name build -prune -o -type d -print | LC_ALL=C sort)
   [ "$suite_total" -gt 0 ] || die "discovered 0 test files under zed/tests/"
   printf '  SUBTOTAL zed/tests/: %d files across %d leaf directories\n' "$suite_total" "$dir_count"
   report_unrun_zed_tests_mains 0
@@ -823,13 +834,13 @@ run_list_counts() {
   dir_count=0
   while IFS= read -r d; do
     [ -n "$d" ] || continue
-    n="$(require_nonempty_zed_dir "$d" "zed/selfhost/**/tests")"
+    n="$(require_nonempty_zed_dir "$d" "zed/selfhost/**/tests" recursive)"
     printf '  %4d  %s\n' "$n" "$d"
     suite_total=$((suite_total + n))
     dir_count=$((dir_count + 1))
-  done < <(find zed/selfhost -path '*/build' -prune -o -type d -name tests -print | LC_ALL=C sort)
+  done < <(find zed/selfhost -path '*/build' -prune -o -type d -name tests -print -prune | LC_ALL=C sort)
   [ "$dir_count" -gt 0 ] || die "discovered 0 tests/ directories under zed/selfhost/"
-  pkg_tests="$(find zed/selfhost -type f -not -path '*/tests/*' \
+  pkg_tests="$(find_suite_files zed/selfhost -not -path '*/tests/*' \
     \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \) | wc -l | tr -d '[:space:]')"
   printf '  %4d  %s\n' "$pkg_tests" "zed/selfhost (package-level *_test.zed / *_tests.zed / tests.zed)"
   suite_total=$((suite_total + pkg_tests))
@@ -843,13 +854,13 @@ run_list_counts() {
   dir_count=0
   while IFS= read -r d; do
     [ -n "$d" ] || continue
-    n="$(require_nonempty_zed_dir "$d" "zed/backend/**/tests")"
+    n="$(require_nonempty_zed_dir "$d" "zed/backend/**/tests" recursive)"
     printf '  %4d  %s\n' "$n" "$d"
     suite_total=$((suite_total + n))
     dir_count=$((dir_count + 1))
-  done < <(find zed/backend -path '*/build' -prune -o -type d -name tests -print | LC_ALL=C sort)
+  done < <(find zed/backend -path '*/build' -prune -o -type d -name tests -print -prune | LC_ALL=C sort)
   [ "$dir_count" -gt 0 ] || die "discovered 0 tests/ directories under zed/backend/"
-  pkg_tests="$(find zed/backend -type f -not -path '*/tests/*' \
+  pkg_tests="$(find_suite_files zed/backend -not -path '*/tests/*' \
     \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \) | wc -l | tr -d '[:space:]')"
   printf '  %4d  %s\n' "$pkg_tests" "zed/backend (package-level *_test.zed / *_tests.zed / tests.zed)"
   suite_total=$((suite_total + pkg_tests))
@@ -863,13 +874,13 @@ run_list_counts() {
   dir_count=0
   while IFS= read -r d; do
     [ -n "$d" ] || continue
-    n="$(require_nonempty_zed_dir "$d" "zed/lib/**/tests")"
+    n="$(require_nonempty_zed_dir "$d" "zed/lib/**/tests" recursive)"
     printf '  %4d  %s\n' "$n" "$d"
     suite_total=$((suite_total + n))
     dir_count=$((dir_count + 1))
-  done < <(find zed/lib -path '*/build' -prune -o -type d -name tests -print | LC_ALL=C sort)
+  done < <(find zed/lib -path '*/build' -prune -o -type d -name tests -print -prune | LC_ALL=C sort)
   [ "$dir_count" -gt 0 ] || die "discovered 0 tests/ directories under zed/lib/"
-  pkg_tests="$(find zed/lib -type f -not -path '*/tests/*' \
+  pkg_tests="$(find_suite_files zed/lib -not -path '*/tests/*' \
     \( -name '*_test.zed' -o -name '*_tests.zed' -o -name 'tests.zed' \) | wc -l | tr -d '[:space:]')"
   printf '  %4d  %s\n' "$pkg_tests" "zed/lib (package-level *_test.zed / *_tests.zed / tests.zed)"
   suite_total=$((suite_total + pkg_tests))
@@ -887,7 +898,7 @@ run_list_counts() {
     printf '  %4d  %s\n' "$n" "$d"
     suite_total=$((suite_total + n))
     dir_count=$((dir_count + 1))
-  done < <(find "$corpus_root" -type d | LC_ALL=C sort)
+  done < <(find "$corpus_root" -type d -name build -prune -o -type d -print | LC_ALL=C sort)
   [ "$suite_total" -gt 0 ] || die "discovered 0 .zed files under ${corpus_root}/"
   printf '  SUBTOTAL %s/: %d files across %d directories\n' "$corpus_root" "$suite_total" "$dir_count"
   grand_total=$((grand_total + suite_total))
@@ -902,10 +913,10 @@ run_list_counts() {
         continue
         ;;
     esac
-    n="$(require_nonempty_zed_dir "$d" "zed/extended/**/tests")"
+    n="$(require_nonempty_zed_dir "$d" "zed/extended/**/tests" recursive)"
     printf '  %4d  %s\n' "$n" "$d"
     dir_count=$((dir_count + 1))
-  done < <(find zed -path '*/build' -prune -o -type d -name tests -print | LC_ALL=C sort)
+  done < <(find zed -path '*/build' -prune -o -type d -name tests -print -prune | LC_ALL=C sort)
   local ext_total
   ext_total="$(discover_suite_files extended | wc -l | tr -d '[:space:]')"
   printf '  SUBTOTAL zed/extended/: %d files (%d extra tests/ dirs + extra *_test*.zed / tests.zed)\n' \
@@ -914,17 +925,21 @@ run_list_counts() {
 
   # Fail-closed 100% test-file discovery completeness check across ALL of zed/.
   local cov_check
-  cov_check="$(node - "$corpus_root" <<'NODECOV'
+  cov_check="$({
+    for suite in tests selfhost backend lib corpus extended; do
+      discover_suite_files "$suite" || exit 1
+    done
+  } | node -e '
 const fs = require("node:fs");
 const path = require("node:path");
 
-const corpusRoot = process.argv[2].replace(/\/+$/, "");
 const testNameRe = /(?:_test[^/]*\.zed$|^tests\.zed$)/;
 const allPattern = new Set();
-const discovered = new Set();
+const discovered = new Set(fs.readFileSync(0, "utf8").split("\n").filter(Boolean));
 
 function walk(dir) {
   for (const ent of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (ent.isDirectory() && ent.name === "build") continue;
     const full = path.join(dir, ent.name);
     if (ent.isDirectory()) {
       walk(full);
@@ -935,16 +950,6 @@ function walk(dir) {
       const top = parts.length >= 2 ? parts[1] : "";
       const isTestPat = top === "tests" || p.includes("/tests/") || testNameRe.test(f);
       if (isTestPat) allPattern.add(p);
-      const inCore =
-        top === "tests" ||
-        p.startsWith(`${corpusRoot}/`) ||
-        ((top === "selfhost" || top === "backend" || top === "lib") &&
-          ((parts.length >= 4 && parts[parts.length - 2] === "tests") ||
-            f.endsWith("_test.zed") ||
-            f.endsWith("_tests.zed") ||
-            f === "tests.zed"));
-      const inExt = !inCore && (p.includes("/tests/") || testNameRe.test(f));
-      if (inCore || inExt) discovered.add(p);
     }
   }
 }
@@ -957,8 +962,7 @@ if (missed.length > 0) {
 console.log(
   `DISCOVERY_COVERAGE_CHECK: all_zed_test_pattern_files=${allPattern.size} discovered_test_files=${allPattern.size - missed.length} coverage=100%`,
 );
-NODECOV
-)"
+')"
   echo "$cov_check"
   echo "================================================================"
   printf 'TOTAL_DISCOVERED_TEST_AND_CORPUS_FILES=%d\n' "$grand_total"
@@ -1555,17 +1559,30 @@ def classify_main_contract(src):
 def find_uncalled_pub_test_fns(src, pub_test_fns):
     if not pub_test_fns:
         return []
-    no_comments = strip_line_comments(src)
-    # Remove attached `test { ... }` blocks so self-referencing `test { test_foo() -> true }`
-    # does not hide a test_foo() that main() never calls (T17).
-    no_attached = re.sub(r'\btest\s*\{[^{}]*\}', '', no_comments)
-    uncalled = []
-    for name in pub_test_fns:
-        # Count identifier occurrences outside the function definition line itself
-        occ = len(re.findall(rf'\b{re.escape(name)}\b', no_attached))
-        if occ <= 1:
-            uncalled.append(name)
-    return uncalled
+    # A reference in a string, attached test block, or unreachable helper does
+    # not establish that main exercises a test. Follow references from main.
+    clean = re.sub(r'"(?:\\.|[^"\\])*"|//[^\n]*', ' ', src)
+    declarations = list(re.finditer(
+        r'(?m)^(?:(?:local[ \t]+)?([A-Za-z_]\w*)[ \t]*\(|(?:test|bench)\b)',
+        clean,
+    ))
+    bodies = {}
+    for i, decl in enumerate(declarations):
+        name = decl.group(1)
+        if name is not None:
+            end = declarations[i + 1].start() if i + 1 < len(declarations) else len(clean)
+            bodies[name] = clean[decl.end():end]
+    reached = set()
+    pending = ["main"]
+    while pending:
+        name = pending.pop()
+        if name in reached:
+            continue
+        reached.add(name)
+        for ref in re.findall(r'\b[A-Za-z_]\w*\b', bodies.get(name, "")):
+            if ref in bodies and ref not in reached:
+                pending.append(ref)
+    return [name for name in pub_test_fns if name not in reached]
 
 
 def package_for(suite_name, path):
@@ -1967,14 +1984,16 @@ def run_with_timeout(cmd, env=None):
         return subprocess.run(
             [timeout_bin, "--kill-after=5", str(timeout_secs)] + cmd,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             env=env,
         )
     try:
         return subprocess.run(
             cmd,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             env=env,
             timeout=timeout_secs,
         )
@@ -2038,6 +2057,8 @@ def verify_reject_diag(proc, out, c):
     extra_pats = c.get("extra_patterns") or []
     if proc.returncode == 0:
         return ("UNEXPECTED_PASS", f"expected failure ({pat!r}), but check exited 0")
+    if proc.returncode < 0 or proc.returncode >= 125:
+        return ("UNEXPECTED_FAIL", f"compiler terminated abnormally (exit {proc.returncode}): {out[:200]}")
     if pat and not diag_pattern_matches(pat, out):
         return ("WRONG_ERROR", f"expected error containing {pat!r}, got: {out[:200]}")
     for ep in extra_pats:
@@ -2070,6 +2091,16 @@ def discover_defined_text_symbols(obj_path):
     return syms
 
 
+def match_test_symbols(names, symbols):
+    matched = {}
+    for name in names:
+        for symbol in (name, f"zed$entry${name}"):
+            if symbol in symbols:
+                matched[name] = symbol
+                break
+    return matched
+
+
 def write_contract_harness_c(harness_c_path, has_main, main_contract, expected_exit, test_fn_syms):
     lines = [
         "#include <stdint.h>",
@@ -2078,8 +2109,12 @@ def write_contract_harness_c(harness_c_path, has_main, main_contract, expected_e
     ]
     if has_main:
         lines.append("extern int64_t zed_main(int64_t m);")
-    for fn in test_fn_syms:
-        lines.append(f"extern int64_t {fn}(void);")
+    for fn, symbol in test_fn_syms.items():
+        if symbol == fn:
+            lines.append(f"extern int64_t {fn}(void);")
+        else:
+            asm = "_" + symbol if is_macos_target else symbol
+            lines.append(f'extern int64_t {fn}(void) __asm__("{asm}");')
     lines.append("int main(int argc, char **argv) {")
     lines.append("    s1_init_argv(argc, argv);")
     if has_main:
@@ -2116,12 +2151,12 @@ def write_contract_harness_c(harness_c_path, has_main, main_contract, expected_e
 
 
 def write_contract_harness_zed(harness_zed_path, has_main, main_contract, expected_exit, test_fn_syms):
-    lines = ["PortCaps = [];"]
+    lines = ["PortCaps = [#foreign];"]
     if has_main:
         lines.append('@foreign("c", "__zed_user_main")')
         lines.append("local raw_user_main: (m: int) -> int;")
-    for idx_fn, fn in enumerate(test_fn_syms):
-        lines.append(f'@foreign("c", "{fn}")')
+    for idx_fn, symbol in enumerate(test_fn_syms.values()):
+        lines.append(f'@foreign("c", "{symbol}")')
         lines.append(f"local raw_test_fn_{idx_fn}: () -> int;")
     lines.append("main() -> int {")
     checks = []
@@ -2179,6 +2214,7 @@ def run_native_item(item):
     if kind == "reject_helper_module":
         return (idx, "SKIPPED_HELPER", c["reason"])
     if kind == "compile_fail":
+        executed_tests[idx] = True
         proc = run_with_timeout(compiler_prefix() + ["check", path])
         out = (proc.stdout + "\n" + proc.stderr).strip()
         if proc.returncode in (124, 137):
@@ -2244,11 +2280,12 @@ def run_native_item(item):
         if not os.path.isfile(obj_path) or os.path.getsize(obj_path) <= 0:
             return (idx, "EMIT_FAIL", f"emit-obj exited 0 without producing non-empty object: {obj_path}")
 
-        extra_test_fns = []
+        extra_test_fns = {}
         use_custom_harness = False
         if can_run_test_fns:
+            candidate_fns = c["pub_test_fns"]
             defined_syms = discover_defined_text_symbols(obj_path)
-            extra_test_fns = [fn for fn in c["pub_test_fns"] if fn in defined_syms]
+            extra_test_fns = match_test_symbols(candidate_fns, defined_syms)
             if not extra_test_fns:
                 return (
                     idx,
@@ -2265,7 +2302,7 @@ def run_native_item(item):
                     candidate_fns = c["uncalled_test_fns"]
             if candidate_fns:
                 defined_syms = discover_defined_text_symbols(obj_path)
-                extra_test_fns = [fn for fn in candidate_fns if fn in defined_syms]
+                extra_test_fns = match_test_symbols(candidate_fns, defined_syms)
             if main_contract == "ambiguous" and not extra_test_fns:
                 return (
                     idx,
@@ -2275,15 +2312,18 @@ def run_native_item(item):
             if main_contract != "exit_zero" or extra_test_fns:
                 use_custom_harness = True
 
+        missing = [fn for fn in candidate_fns if fn not in extra_test_fns]
+        if missing:
+            return (idx, "MISSING_TEST_EXPORT", "no exported symbol for " + ", ".join(missing))
+
         if zero_c_shim:
-            user_objs = [obj_path]
+            if kind == "runnable_main":
+                if not objcopy_bin:
+                    return (idx, "LINK_FAIL", "objcopy is required for custom contract harness in --zero-c-shim mode")
+                p_oc = run_with_timeout([objcopy_bin, "--redefine-sym", "zed_main=__zed_user_main", obj_path])
+                if p_oc.returncode != 0:
+                    return (idx, "LINK_FAIL", f"objcopy redefine failed: {(p_oc.stdout + p_oc.stderr).strip()[:200]}")
             if use_custom_harness:
-                if kind == "runnable_main":
-                    if not objcopy_bin:
-                        return (idx, "LINK_FAIL", "objcopy is required for custom contract harness in --zero-c-shim mode")
-                    p_oc = run_with_timeout([objcopy_bin, "--redefine-sym", "zed_main=__zed_user_main", obj_path])
-                    if p_oc.returncode != 0:
-                        return (idx, "LINK_FAIL", f"objcopy redefine failed: {(p_oc.stdout + p_oc.stderr).strip()[:200]}")
                 write_contract_harness_zed(
                     harness_zed,
                     has_main=(kind == "runnable_main"),
@@ -2297,7 +2337,9 @@ def run_native_item(item):
                 if p_he.returncode != 0:
                     out = (p_he.stdout + "\n" + p_he.stderr).strip()
                     return (idx, "LINK_FAIL", f"pure-Zed harness emit-obj failed: {out[:200]}")
-                user_objs = [harness_o, obj_path]
+                entry_obj = harness_o
+            else:
+                entry_obj = shared_zero_obj
             link_cmd = [
                 ld_bin,
                 "-static",
@@ -2306,7 +2348,8 @@ def run_native_item(item):
                 "-e",
                 "_start",
                 pure_start_obj,
-                *user_objs,
+                entry_obj,
+                obj_path,
                 "--start-group",
                 pure_rt_archive,
                 "--end-group",
@@ -2355,6 +2398,7 @@ def run_native_item(item):
                 return (idx, "LINK_FAIL", out[:240])
 
         exec_cmd = list(runner_parts) + [bin_path]
+        executed_tests[idx] = True
         p_run = run_with_timeout(exec_cmd)
         if p_run.returncode in (124, 137):
             return (idx, "TIMEOUT", f"run exceeded {timeout_secs}s timeout")
@@ -2382,10 +2426,25 @@ def run_native_item(item):
 
 
 outcomes = {}
+# Each worker owns one index. Only actual native runs and rejection checks count.
+executed_tests = [False] * len(classified)
 failures = []
 if action in ("check_only", "run_tests", "run_rtg"):
     work_items = [(i, classified[i]) for i in sorted(selected_indices)]
     worker_fn = run_check_item if action == "check_only" else run_native_item
+    # Check the full main return value before the OS truncates it to an exit byte.
+    # All ordinary zero-convention mains can reuse one compiled checker.
+    shared_zero_obj = os.path.join(work_dir, "zero_contract.o")
+    if zero_c_shim and is_native_run_action and any(
+        item["kind"] == "runnable_main"
+        and (effective_exit_conv == "zero" or item["main_contract"] == "exit_zero")
+        for _, item in work_items
+    ):
+        shared_src = os.path.join(work_dir, "zero_contract.zed")
+        write_contract_harness_zed(shared_src, True, "exit_zero", 0, {})
+        result = run_with_timeout(build_emit_cmd(emit_obj_mode, shared_src, shared_zero_obj))
+        if result.returncode != 0 or not os.path.isfile(shared_zero_obj):
+            sys.exit(f"ERROR: could not build zero-exit contract harness: {result.stdout}{result.stderr}")
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
         for idx, status, detail in ex.map(worker_fn, work_items):
             outcomes[idx] = (status, detail)
@@ -2485,11 +2544,10 @@ for i, c in enumerate(classified):
                 else:
                     st["failed"] += 1
             else:
+                st["executed"] += int(executed_tests[i])
                 if status == "PASS":
-                    st["executed"] += 1
                     st["passed"] += 1
                 elif status == "EXPECTED_FAIL":
-                    st["executed"] += 1
                     st["expected_fail"] += 1
                 elif status == "CHECKED_ONLY":
                     # Explicitly NOT counted as executed (only compiler-checked).
@@ -2497,7 +2555,6 @@ for i, c in enumerate(classified):
                 elif status == "SKIPPED_HELPER":
                     pass
                 else:
-                    st["executed"] += 1
                     st["failed"] += 1
 
 totals = {
@@ -3513,7 +3570,7 @@ EOF
   local rt_strict_leak="$TMP_DIR/rt_strict_leak.zed"
   printf 'PortCaps = [];\n// STRICT_LEAK_FAIL\nmain() -> int = 0;\n' > "$rt_strict_leak"
   local rt_wrap256="$TMP_DIR/rt_wrap256.zed"
-  printf 'PortCaps = [];\n// RETURN_256\nmain() -> int = 256;\n' > "$rt_wrap256"
+  printf 'PortCaps = [];\n// RETURN_256\nmain() -> int = 0;\n' > "$rt_wrap256"
 
   local run_ok_out=""
   run_ok_out="$(bash "$SCRIPT_DIR/check_all_test_suites.sh" --run-tests --compiler "$mock_cc" --cc "$cc_bin" --rt-shim "$TMP_DIR/mock_rt.o" --main-shim "$TMP_DIR/mock_main.o" --timeout 30 --file "$rt_pass" --file "$rt_nomain")"
@@ -3568,9 +3625,13 @@ elif [ "\$cmd" = "emit-obj" ]; then
   if [ "\${1:-}" = "--target" ]; then shift 2; fi
   src="\$1"; out="\$2"
   tmpc="\${out}.c"
-  rc=0
-  if grep -q 'RETURN_256' "\$src"; then rc=256; elif grep -q 'RETURN_FAIL' "\$src"; then rc=7; fi
-  printf '#include <stdint.h>\nint64_t zed_main(int64_t m) { (void)m; return %d; }\n' "\$rc" > "\$tmpc"
+  if grep -q '__zed_user_main' "\$src"; then
+    printf '#include <stdint.h>\nextern int64_t __zed_user_main(int64_t m);\nint64_t zed_main(int64_t m) { return (__zed_user_main(m) == 0) ? 0 : 1; }\n' > "\$tmpc"
+  else
+    rc=0
+    if grep -q 'RETURN_256' "\$src"; then rc=256; elif grep -q 'RETURN_FAIL' "\$src"; then rc=7; fi
+    printf '#include <stdint.h>\nint64_t zed_main(int64_t m) { (void)m; return %d; }\n' "\$rc" > "\$tmpc"
+  fi
   "$cc_bin" -O2 -ffreestanding -fno-stack-protector -fno-pic -fno-asynchronous-unwind-tables -c "\$tmpc" -o "\$out"
   rm -f "\$tmpc"
   exit 0

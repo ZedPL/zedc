@@ -8,7 +8,8 @@
     - zed/selfhost/stage1_driver/ir_opt_escape_sroa.zed
         (`optimize_escape_sroa_fn`, `run_sroa_step`, `compact_sroa`)
     - zed/selfhost/stage1_driver/ir_opt_escape_sroa_helpers.zed
-        (`sroa_match_alloc`, `step_use`, `scan_has_bi_slot`, `rcs_has_dup`,
+        (`sroa_match_alloc`, `match_store_use`, `match_rd_or_rc_use`,
+         `scan_box_uses_flat`, `scan_has_bi_slot`, `rcs_has_dup`,
          `sroa_analyze_box`)
     - zed/selfhost/stage1_driver/ir_opt_fip_reuse.zed
         (`sroa_bfs_avoid_mask`, `sroa_can_reach_exit_avoid`)
@@ -1661,7 +1662,7 @@ def SroaCand.lookupSlot (c : SroaCand) (k : SlotIdx) : Option (Reg × SlotTy) :=
   | some (_, v, ty) => some (v, ty)
   | none            => none
 
-/-- Static non-escape check for a single instruction (`step_use` + `sroa_analyze_box`). -/
+/-- Static non-escape check for a single instruction (`match_store_use` / `match_rd_or_rc_use` / `scan_box_uses_flat` + `sroa_analyze_box`). -/
 def noEscapeInstr (c : SroaCand) (ins : Instr) : Bool :=
   match ins with
   | .constI64 dst _ => dst != c.allocReg

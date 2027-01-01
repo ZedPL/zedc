@@ -5,8 +5,10 @@
   Module: verify/lean/BorrowedParamRcElideSound.lean
   Mirrors:
     - zed/selfhost/stage1_driver/rc_borrow_analyze.zed
-      (`init_direct_masks`, `seed_trans_masks`, `refine_fn_masks`,
+      (`init_direct_masks`, `refine_fn_masks`, `infer_borrow_with_nbis`,
        `rc_infer_borrow_masks`, `rc_borrow_analyze_workspace`)
+    - zed/selfhost/stage1_driver/rc_borrow_analyze_par.zed
+      (`seed_trans_serial`, `rc_seed_trans_masks_par`)
     - zed/selfhost/stage1_driver/ir_opt_rc_borrow_param.zed
       (`plan_fn_rewrite`)
     - zed/selfhost/stage1_driver/rc_pass_live.zed

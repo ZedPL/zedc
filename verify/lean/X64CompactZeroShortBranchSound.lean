@@ -8,10 +8,12 @@
   Mirrors:
     - `zed/backend/x64_full/lower_ops.zed` (`emit_const_gpr`, `emit_const_gpr_fast`,
       `emit_const_i64_compact`)
-    - `zed/backend/x64_full/mach_relax.zed` (`run_post_superopt`)
+    - `zed/backend/x64_full/mach_relax.zed` (`step_post_superopt`, `run_post_superopt_virt`)
     - `zed/backend/x64_full/superopt.zed` (`x64_superopt_flags_dead_after`)
-    - `zed/backend/x64_full/encode.zed` (`enc_gpr_mov_cond`, `xor32_rr`, `mov_ri32`,
+    - `zed/backend/x64_full/mop_lower.zed` (`mop_compact_imm_inst`, `xor32_rr`, `mov_ri32`,
       `mov_eax_imm32`, `movabs`)
+    - `zed/backend/x64_full/encode.zed` (`enc_gpr_mov_cond`, `encode_inst_into_ok`,
+      `encode_inst_compact_into`)
     - `zed/backend/x64_full/branch_relax.zed` (`x64_disp_fits_rel8`, monotone
       fixed-point `JMP`/`Jcc` `rel32 -> rel8` relaxation)
 
@@ -961,7 +963,7 @@ theorem rewrite_mov_zero_to_xor32_sound (i : X64Inst) (dst : Gpr) (p : Bool)
   exact ⟨stepInst_xor32Self_regs_eq_movabs_zero dst st, rfl⟩
 
 /-- Rewrites a single non-pinned instruction using dead-flag zero compaction and
-    32-bit zero-extended immediate compaction (mirrors `run_post_superopt` + `emit_const_gpr_fast`). -/
+    32-bit zero-extended immediate compaction (mirrors `run_post_superopt_virt` + `emit_const_gpr_fast`). -/
 def compactOneInst (i : X64Inst) (flagsDead : Bool) : X64Inst :=
   match i with
   | .movabs64 d imm =>

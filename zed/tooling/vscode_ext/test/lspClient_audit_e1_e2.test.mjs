@@ -18,6 +18,7 @@ const {
   ZedLspClient,
   ZedMcpClient,
   frameMessage,
+  parseFrames,
 } = require("../src/lspClient.js");
 
 function createFakeChild(options = {}) {
@@ -325,4 +326,22 @@ test("E2: MCP clears initPromise on failure and allows clean retry on next call"
   assert.equal(attempt, 2);
 
   await client.close(60);
+});
+
+
+test("document events wait for the LSP initialization handshake", async () => {
+  const child = createFakeChild();
+  const client = new ZedLspClient("zedc", { spawn: () => child });
+  const ready = client.initialize();
+  const uri = "file:///greeting.zed";
+  client.didOpen(uri, "first");
+  client.didChange(uri, 2, "second");
+  const messages = () => parseFrames(Buffer.concat(child.written)).messages;
+  const before = messages().map((message) => message.method);
+  child.stdout.emit("data", frameMessage({ jsonrpc: "2.0", id: messages()[0].id, result: {} }));
+  await ready;
+  assert.deepEqual(before, ["initialize"]);
+  assert.deepEqual(messages().map((message) => message.method), [
+    "initialize", "initialized", "textDocument/didOpen", "textDocument/didChange",
+  ]);
 });

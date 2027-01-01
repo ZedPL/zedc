@@ -8,8 +8,11 @@
 
   Mirrors:
     - zed/selfhost/stage1_driver/rc_borrow_analyze.zed
-      (`init_direct_masks`, `seed_trans_masks`, `refine_fn_masks`, `enforce_call_barriers`,
+      (`init_direct_masks`, `refine_fn_masks`, `infer_borrow_with_nbis`,
        `rc_infer_borrow_masks`, `rc_borrow_analyze_workspace`)
+    - zed/selfhost/stage1_driver/rc_borrow_analyze_par.zed
+      (`seed_trans_serial`, `rc_seed_trans_masks_par`,
+       `rc_build_call_barriers_par`, `rc_enforce_call_barriers_fast`)
     - zed/selfhost/stage1_driver/ir_opt_rc_borrow_param.zed
       (`plan_fn_rewrite`)
     - zed/selfhost/stage1_driver/rc_pass.zed & rc_pass_emit.zed & rc_pass_live.zed

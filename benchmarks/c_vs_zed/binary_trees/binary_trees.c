@@ -18,6 +18,9 @@ static int64_t bt_eval(int64_t depth, int64_t node_id) {
     return (cnt << 32) | h;
 }
 
+/* Read once before starting any worker. */
+static int workload_scale = 1;
+
 static void *bt_worker(void *arg) {
     int64_t sid = (int64_t)(intptr_t)arg;
     const int64_t min_depth = 4;
@@ -25,7 +28,7 @@ static void *bt_worker(void *arg) {
     int64_t total_nodes = 0;
     int64_t total_hash = 0;
     for (int64_t d = min_depth; d <= max_depth; d += 2) {
-        int64_t iters_all = 1LL << (max_depth - d + min_depth);
+        int64_t iters_all = workload_scale * (1LL << (max_depth - d + min_depth));
         int64_t lo = (iters_all * sid) / 8LL;
         int64_t hi = (iters_all * (sid + 1)) / 8LL;
         for (int64_t k = lo; k < hi; k++) {
@@ -49,7 +52,17 @@ static int get_threads(void) {
     return nt;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc > 1) {
+        int n = 0;
+        for (const char *p = argv[1]; *p; p++) {
+            if (*p < '0' || *p > '9') return 2;
+            n = n * 10 + (*p - '0');
+            if (n > 64) return 2;
+        }
+        if (n == 0) return 2;
+        workload_scale = n;
+    }
     int nt = get_threads();
     const int shards = 8;
     int64_t stretch = bt_eval(17, 1);

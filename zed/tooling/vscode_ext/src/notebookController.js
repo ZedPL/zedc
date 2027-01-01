@@ -149,9 +149,12 @@ class ZedKernelClient {
     });
     this.proc = child;
     child.stdout.setEncoding("utf8");
-    child.stdout.on("data", (chunk) => this._onData(chunk));
-    child.on("exit", () => this._rejectAll(new Error("zedc kernel exited")));
-    child.on("error", (err) => this._rejectAll(err));
+    child.stdout.on("data", (chunk) => {
+      if (this.proc === child) { this._onData(chunk); }
+    });
+    child.on("close", () => this._rejectAll(child, new Error("zedc kernel exited")));
+    child.on("error", (err) => this._rejectAll(child, err));
+    child.stdin.on("error", (err) => this._rejectAll(child, err));
   }
 
   _onData(chunk) {
@@ -160,7 +163,7 @@ class ZedKernelClient {
     try {
       parsed = parseJsonLines(this.rxText);
     } catch (err) {
-      this._rejectAll(err);
+      this._rejectAll(this.proc, err);
       return;
     }
     this.rxText = parsed.remainder;
@@ -172,11 +175,14 @@ class ZedKernelClient {
     }
   }
 
-  _rejectAll(err) {
+  _rejectAll(child, err) {
+    if (child !== this.proc) { return; }
+    this.proc = null;
+    this.rxText = "";
+    if (child.exitCode === null && child.signalCode === null) { child.kill(); }
     while (this.queue.length > 0) {
       this.queue.shift().reject(err);
     }
-    this.proc = null;
   }
 
   send(msg) {
@@ -207,7 +213,7 @@ class ZedKernelClient {
     } catch (_) {
       child.kill();
     }
-    this.proc = null;
+    if (this.proc === child) { this.proc = null; this.rxText = ""; }
   }
 }
 
@@ -349,6 +355,9 @@ class SketchbookNotebookController {
 
       try {
         const reply = await this._evaluateCode(code);
+        if (reply && reply.status === "error") {
+          throw new Error(reply.error || "Zed kernel evaluation failed");
+        }
         const valueStr =
           reply && typeof reply.output === "string"
             ? reply.output
@@ -378,6 +387,7 @@ class SketchbookNotebookController {
         }
         results.push(payload);
       } catch (err) {
+        this.lastDigests.delete(cellKey);
         const msg = err && err.message ? err.message : String(err);
         if (exec && this.vscode && this.vscode.NotebookCellOutput && this.vscode.NotebookCellOutputItem) {
           exec.replaceOutput([
@@ -390,7 +400,8 @@ class SketchbookNotebookController {
         results.push({ cellId: resolvedId, status: "error", error: msg, earlyCutoff: false });
       }
     }
-    return { ok: true, err: null, results, missingDeps, warning };
+    const failure = results.find((result) => result.status === "error");
+    return { ok: !failure, err: failure ? failure.error : null, results, missingDeps, warning };
   }
 
   dispose() {

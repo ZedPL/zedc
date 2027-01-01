@@ -173,6 +173,10 @@ fs.utimesSync(metaPath, t2, t2);
 `;
 }
 
+// Generate complete packages before replacing outputs from a previous release.
+fs.mkdirSync(outDir, { recursive: true });
+const staging = fs.mkdtempSync(path.join(outDir, ".zed-packages-"));
+process.on("exit", () => fs.rmSync(staging, { recursive: true, force: true }));
 for (const p of PLATFORMS) {
   for (const badSub of ["lib", "lib64"]) {
     const srcBinLib = path.join(binariesRoot, p.dir, "bin", badSub);
@@ -181,7 +185,7 @@ for (const p of PLATFORMS) {
       process.exit(1);
     }
   }
-  const pkgDir = path.join(outDir, p.pkg.replace("@zedpl/", "pkg-"));
+  const pkgDir = path.join(staging, p.pkg.replace("@zedpl/", "pkg-"));
   const binDir = path.join(pkgDir, "bin");
   fs.mkdirSync(binDir, { recursive: true });
   for (const name of ["zedc", "zedi", "zedsh"]) {
@@ -307,10 +311,6 @@ for (const p of PLATFORMS) {
     const libPath = path.join(libzedDstDir, expectedLibName);
     assertStandaloneRegularFile(metaPath, `lib/libzed/.zed_meta for ${p.pkg}`);
     assertStandaloneRegularFile(libPath, `lib/libzed/${expectedLibName} for ${p.pkg}`);
-    if (!fs.existsSync(path.join(libzedDstDir, "src")) || !fs.existsSync(path.join(libzedDstDir, "zir"))) {
-      console.error(`build_npm_packages: ERROR: missing src/ or zir/ under lib/libzed for ${p.pkg}`);
-      process.exit(1);
-    }
     let metaRaw = fs.readFileSync(metaPath, "utf8");
     if (
       !/^schema_version=libzed\.meta\/v1\r?$/m.test(metaRaw) ||
@@ -319,8 +319,18 @@ for (const p of PLATFORMS) {
       console.error(`build_npm_packages: ERROR: invalid .zed_meta headers for ${p.pkg}: ${metaPath}`);
       process.exit(1);
     }
-    const zeroSource = /^profile=zero-source\r?$/m.test(metaRaw);
-    const srcFiles = listFilesRecursive(path.join(libzedDstDir, "src"), ".zed");
+    const noSourceDir = /^tier_mode=zero-source\r?$/m.test(metaRaw);
+    const srcDir = path.join(libzedDstDir, "src");
+    if (noSourceDir && pathEntryExists(srcDir)) {
+      console.error(`build_npm_packages: ERROR: unexpected src/ in zero-source package for ${p.pkg}`);
+      process.exit(1);
+    }
+    if (!noSourceDir && !fs.existsSync(srcDir)) {
+      console.error(`build_npm_packages: ERROR: missing lib/libzed/src for ${p.pkg}`);
+      process.exit(1);
+    }
+    const zeroSource = noSourceDir || /^profile=zero-source\r?$/m.test(metaRaw);
+    const srcFiles = listFilesRecursive(srcDir, ".zed");
     const zirFiles = listFilesRecursive(path.join(libzedDstDir, "zir"), ".zir");
     if (!zeroSource && srcFiles.length === 0) {
       console.error(`build_npm_packages: ERROR: lib/libzed/src has no .zed files for ${p.pkg}`);
@@ -331,7 +341,7 @@ for (const p of PLATFORMS) {
       process.exit(1);
     }
     metaRaw = metaRaw
-      .replace(/^mtime_src_epoch=.*$/m, `mtime_src_epoch=${epochT0}`)
+      .replace(/^mtime_src_epoch=.*$/m, `mtime_src_epoch=${noSourceDir ? 0 : epochT0}`)
       .replace(/^mtime_zir_epoch=.*$/m, `mtime_zir_epoch=${epochT1}`)
       .replace(/^mtime_lib_epoch=.*$/m, `mtime_lib_epoch=${epochT2}`)
       .replace(/^mtime_meta_epoch=.*$/m, `mtime_meta_epoch=${epochT2}`);
@@ -393,7 +403,7 @@ for (const p of PLATFORMS) {
   optionalDependencies[p.pkg] = version;
 }
 
-const mainDir = path.join(outDir, "cli");
+const mainDir = path.join(staging, "cli");
 fs.mkdirSync(path.join(mainDir, "bin"), { recursive: true });
 
 function makeLauncherSource(toolName) {
@@ -500,4 +510,21 @@ const mainPkg = {
   publishConfig: { access: "public" },
 };
 fs.writeFileSync(path.join(mainDir, "package.json"), JSON.stringify(mainPkg, null, 2) + "\n");
+const packages = fs.readdirSync(staging);
+for (const dir of packages) {
+  const dst = path.join(outDir, dir);
+  if (!pathEntryExists(dst)) continue;
+  const previous = fs.lstatSync(dst);
+  if (previous.isDirectory() && !fs.readdirSync(dst).length) continue;
+  const expectedName = dir === "cli" ? "@zedpl/cli" : dir.replace("pkg-", "@zedpl/");
+  if (!previous.isDirectory() ||
+      JSON.parse(fs.readFileSync(path.join(dst, "package.json"), "utf8")).name !== expectedName) {
+    throw new Error(`Refusing to replace unrelated output: ${dst}`);
+  }
+}
+for (const dir of packages) {
+  const dst = path.join(outDir, dir);
+  fs.rmSync(dst, { recursive: true, force: true });
+  fs.renameSync(path.join(staging, dir), dst);
+}
 console.log(`Built 7 npm packages for @zedpl/cli@${version} in ${outDir}`);

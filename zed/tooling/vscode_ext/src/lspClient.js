@@ -385,6 +385,7 @@ class ZedLspClient {
       stderrBuf: Buffer.alloc(0),
       stderrText: "",
       initialized: false,
+      deferredNotifications: [],
       initPromise: null,
       teardownPromise: null,
       closed: false,
@@ -658,6 +659,11 @@ class ZedLspClient {
   notify(method, params) {
     this.start();
     const session = this._session && this._session.child === this.proc ? this._session : null;
+    if (session && !session.initialized && method !== "initialized" && method !== "exit") {
+      session.deferredNotifications.push({ method, params });
+      this.initialize().catch(() => {});
+      return;
+    }
     this._notifyOnTarget(this.proc, session, method, params);
   }
 
@@ -731,8 +737,18 @@ class ZedLspClient {
           event: { added: pending, removed: [] },
         });
       }
+      if (session) {
+        for (const event of session.deferredNotifications) {
+          if (session.closed) { break; }
+          this._notifyOnTarget(child, session, event.method, event.params);
+        }
+        session.deferredNotifications.length = 0;
+      }
       return res;
     }).catch((err) => {
+      if (session && session.deferredNotifications.length) {
+        this._rejectSession(session, err, { terminate: true });
+      }
       if (session) { session.initPromise = null; }
       if (!session || this._session === session) { this.initPromise = null; }
       throw err;

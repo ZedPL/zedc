@@ -7,7 +7,7 @@
   Module: verify/lean/WelfordVarianceNanAndScaleSafeSound.lean
   Grounded in:
     - `zed/lib/math/stats.zed`
-        (`SummaryStats`, `is_fin`, `all_fin`, `max_abs_f`, `pow2_scale`,
+        (`SummaryStats`, `is_fin`, `all_fin`, `max_abs_f`, `stats_pow2_scale`,
          `welford_comoments_scaled`, `stats_summary`)
     - `zed/lib/math/tests/stats_tests.zed`
         (`test_summary_and_welford_stability`)
@@ -24,7 +24,7 @@
              Monotonicity, Non-Negative `M2 >= 0`, Exact Sum-of-Squared-Deviations Identity,
              Constant Zero-Variance, and Mean Bracketing (`min <= mean <= max`)
     Part 3 — Shift Invariance (`x + c`), Scale Invariance (`a * x`), Affine Law (`a * x + c`),
-             Power-of-Two Scaled Welford Recovery (`pow2_scale`), and Dynamic-Range Safety
+             Power-of-Two Scaled Welford Recovery (`stats_pow2_scale`), and Dynamic-Range Safety
     Part 4 — Extended IEEE-754 Value Algebra (`ExtQ`), Strict Sticky NaN / Inf Propagation,
              and Fail-Closed `stats_summary` Soundness (`#empty` / `#nonFinite` / `SummaryStats`)
     Part 5 — Negative-Control Refutation Theorems (`CE1`–`CE6`) Proving Buggy Variants Fail
@@ -863,7 +863,7 @@ theorem welfordRun_mean_bracketed (xs : List RatQ) (hne : xs ≠ []) :
          hcancel (RatQ.le_congr (RatQ.eqv_symm hmean) (RatQ.eqv_refl _) hbR)⟩
 
 /-! ============================================================================
-    Part 3: Shift Invariance, Scale Invariance, Affine Law, & `pow2_scale` Safety
+    Part 3: Shift Invariance, Scale Invariance, Affine Law, & `stats_pow2_scale` Safety
     ============================================================================ -/
 
 /-- State transformation under additive shift `x ↦ x + c`. -/
@@ -1049,7 +1049,7 @@ theorem sampleVar_scale (a : RatQ) (xs : List RatQ) :
     exact RatQ.eqv_symm (RatQ.mul_divNat_right (RatQ.sq a) _ _ (Nat.sub_pos_of_lt hgt))
   · exact RatQ.eqv_symm (RatQ.mul_zero_right (RatQ.sq a))
 
-/-- Theorem 17: Scaled Welford exact recovery (mirroring `zed/lib/math/stats.zed`'s `sc = pow2_scale(mx)`):
+/-- Theorem 17: Scaled Welford exact recovery (mirroring `zed/lib/math/stats.zed`'s `sc = stats_pow2_scale(mx)`):
     normalizing `u_i = x_i / sc`, running Welford on `u`, and unscaling `mean * sc`, `m2 * sc^2`,
     and `sampleVar * sc^2` recovers the exact unscaled statistics for ANY non-zero scale `sc`. -/
 theorem scaled_welford_exact_recovery (sc : RatQ) (hsc : sc.num ≠ 0) (xs : List RatQ) :
@@ -1515,7 +1515,7 @@ def scaledSqOverflows (_e : Int) : Bool := decide ((0 : Int) > f64MaxExp)
 
 /-- CE3 (Negative Control 3): Unscaled Welford overflows IEEE-754 `f64` on normal inputs
     with exponent `e = 600` (`2^600` is finite in `f64`, yet `(2^600)^2 = 2^1200 > 2^1023`),
-    refuting unscaled overflow-freedom; `pow2_scale` normalization eliminates this overflow. -/
+    refuting unscaled overflow-freedom; `stats_pow2_scale` normalization eliminates this overflow. -/
 theorem ce3_unscaled_overflow_refutation :
     ¬ (∀ e : Int, e ≤ f64MaxExp → unscaledSqOverflows e = false) ∧
     (∀ e : Int, scaledSqOverflows e = false) := by

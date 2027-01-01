@@ -819,10 +819,14 @@ function verifyPostStage0SyncConstructs() {
   assertAllNonWsScoped(outsideBytes, "outside-bytes");
   assertNotScope(outsideBytes, "bytes", "support.function.grammar.bytes.zed", "outside-bytes-not-grammar");
 
-  // W28: lexer-rejected float suffixes (f4, fp4, nf4) must NOT highlight as valid floats,
-  // while @dense and @unboxed declaration annotations retain their dedicated scopes.
-  const invalidFloatToks = tokenize("a = 1.0f4; b = 1.0fp4; c = 1.0nf4;").tokens;
-  for (const bad of ["1.0f4", "1.0fp4", "1.0nf4"]) {
+  // W28: valid 4-bit float suffixes (f4, fp4, nf4) highlight as valid floats while genuinely invalid
+  // suffixes (f99, fp9, nf9) do not, and @dense / @unboxed retain their dedicated scopes.
+  const validFp4Toks = tokenize("a = 1.0f4; b = 1.0fp4; c = 1.0nf4;").tokens;
+  for (const good of ["1.0f4", "1.0fp4", "1.0nf4"]) {
+    assertScope(validFp4Toks, good, "constant.numeric.float.zed", `accept-valid-float-${good}`);
+  }
+  const invalidFloatToks = tokenize("a = 1.0f99; b = 1.0fp9; c = 1.0nf9;").tokens;
+  for (const bad of ["1.0f99", "1.0fp9", "1.0nf9"]) {
     assertNotScope(invalidFloatToks, bad, "constant.numeric.float.zed", `reject-invalid-float-${bad}`);
   }
   const layoutAnnotToks = tokenize(

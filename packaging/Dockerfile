@@ -50,12 +50,17 @@ RUN mkdir -p /usr/local/lib/zed/rt /usr/local/lib/zed/backends \
     && test -z "$(find /usr/local/lib/libzed -type l 2>/dev/null | head -n 1)" \
     && test -s /usr/local/lib/libzed/.zed_meta \
     && test -s /usr/local/lib/libzed/libzed.so \
-    && test -d /usr/local/lib/libzed/src && test -d /usr/local/lib/libzed/zir \
+    && test -d /usr/local/lib/libzed/zir \
     && grep -Fxq 'schema_version=libzed.meta/v1' /usr/local/lib/libzed/.zed_meta \
     && grep -Fxq 'tier3_lib=libzed.so' /usr/local/lib/libzed/.zed_meta \
     && LZ_T2="${SOURCE_DATE_EPOCH:-1767225600}" \
     && LZ_T1=$((LZ_T2 - 60)) \
     && LZ_T0=$((LZ_T2 - 120)) \
+    && if grep -Fxq 'tier_mode=zero-source' /usr/local/lib/libzed/.zed_meta; then \
+         test ! -e /usr/local/lib/libzed/src && LZ_T0=0; \
+       else \
+         test -d /usr/local/lib/libzed/src; \
+       fi \
     && awk -v t0="$LZ_T0" -v t1="$LZ_T1" -v t2="$LZ_T2" ' \
          /^mtime_src_epoch=/  { print "mtime_src_epoch=" t0; next } \
          /^mtime_zir_epoch=/  { print "mtime_zir_epoch=" t1; next } \
@@ -66,10 +71,12 @@ RUN mkdir -p /usr/local/lib/zed/rt /usr/local/lib/zed/backends \
     && mv -f /usr/local/lib/libzed/.zed_meta.tmp /usr/local/lib/libzed/.zed_meta \
     && chmod 0644 /usr/local/lib/libzed/.zed_meta \
     && chmod 0755 /usr/local/lib/libzed/libzed.so \
-    && find /usr/local/lib/libzed/src -type f -exec touch -d "@${LZ_T0}" {} + \
+    && if [ -d /usr/local/lib/libzed/src ]; then \
+         find /usr/local/lib/libzed/src -type f -exec touch -d "@${LZ_T0}" {} +; \
+       fi \
     && find /usr/local/lib/libzed/zir -type f -exec touch -d "@${LZ_T1}" {} + \
     && touch -d "@${LZ_T2}" /usr/local/lib/libzed/libzed.so /usr/local/lib/libzed/.zed_meta \
-    && LZ_MAX_SRC="$(find /usr/local/lib/libzed/src -type f -name '*.zed' -exec stat -c '%Y' {} + | sort -n | tail -n 1)" \
+    && LZ_MAX_SRC="$(find /usr/local/lib/libzed -path '/usr/local/lib/libzed/src/*' -type f -name '*.zed' -exec stat -c '%Y' {} + | sort -n | tail -n 1)" \
     && LZ_MIN_ZIR="$(find /usr/local/lib/libzed/zir -type f -name '*.zir' -exec stat -c '%Y' {} + | sort -n | head -n 1)" \
     && LZ_MAX_ZIR="$(find /usr/local/lib/libzed/zir -type f -name '*.zir' -exec stat -c '%Y' {} + | sort -n | tail -n 1)" \
     && LZ_LIB_M="$(stat -c '%Y' /usr/local/lib/libzed/libzed.so)" \

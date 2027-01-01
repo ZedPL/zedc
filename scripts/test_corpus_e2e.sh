@@ -287,17 +287,20 @@ fi
 [ -d "$ROOT/zed/corpus" ] || die "corpus directory missing: $ROOT/zed/corpus"
 
 echo "=== 1. Check all zed/corpus/*.zed and multi-file zed/corpus/*/main.zed ==="
+corpus_programs=()
 single_checked=0
 multi_checked=0
 while IFS= read -r f; do
   [ -n "$f" ] || continue
   run_timed "$ZEDC" check "$f" >/dev/null
+  corpus_programs+=("$f")
   single_checked=$((single_checked + 1))
 done < <(find "$ROOT/zed/corpus" -maxdepth 1 -type f -name '*.zed' | LC_ALL=C sort)
 
 while IFS= read -r f; do
   [ -n "$f" ] || continue
   run_timed "$ZEDC" check "$f" >/dev/null
+  corpus_programs+=("$f")
   multi_checked=$((multi_checked + 1))
 done < <(find "$ROOT/zed/corpus" -mindepth 2 -maxdepth 2 -type f -name 'main.zed' | LC_ALL=C sort)
 
@@ -333,23 +336,29 @@ diff -u "$ROOT/zed/corpus/01-word-count.out" "$TMP_DIR/wc.got"
 echo "PASS: 01-word-count.zed matches 01-word-count.out bit-for-bit (0 leaks)!"
 
 if [ "$MODE_ALL_RUN" -eq 1 ]; then
-  echo "=== 3b. Compile & run all single-file corpus .in/.out fixtures (strict zero-leak) ==="
-  all_ran=0
-  while IFS= read -r f; do
-    [ -n "$f" ] || continue
-    stem="$(basename "$f" .zed)"
+  echo "=== 3b. Compile & run all corpus .in/.out fixtures (strict zero-leak) ==="
+  # Word count already ran above. Each remaining checked program owns a pair of
+  # sibling fixtures, named for the file or for the directory containing main.zed.
+  all_ran=1
+  for f in "${corpus_programs[@]}"; do
+    if [ "$f" = "$ROOT/zed/corpus/01-word-count.zed" ]; then continue; fi
+    if [ "${f%/*}" != "$ROOT/zed/corpus" ]; then
+      stem="$(basename "$(dirname "$f")")"
+    else
+      stem="$(basename "$f" .zed)"
+    fi
     in_f="$ROOT/zed/corpus/${stem}.in"
     out_f="$ROOT/zed/corpus/${stem}.out"
-    [ -f "$in_f" ] && [ -f "$out_f" ] || continue
+    [ -f "$in_f" ] || die "missing input fixture: $in_f"
+    [ -f "$out_f" ] || die "missing output fixture: $out_f"
     emit_obj_for "$f" "$TMP_DIR/${stem}.o"
     link_native "$TMP_DIR/${stem}.o" "$TMP_DIR/${stem}.bin"
     ZED_S1_VERIFY_LIVE_ZERO=1 ZED_RT_STRICT=1 run_timed "$TMP_DIR/${stem}.bin" \
       <"$in_f" >"$TMP_DIR/${stem}.got"
     diff -u "$out_f" "$TMP_DIR/${stem}.got"
     all_ran=$((all_ran + 1))
-  done < <(find "$ROOT/zed/corpus" -maxdepth 1 -type f -name '*.zed' | LC_ALL=C sort)
-  [ "$all_ran" -gt 0 ] || die "fail-closed: --all-run executed 0 corpus fixtures"
-  echo "PASS: all $all_ran single-file corpus fixtures matched golden .out bit-for-bit (0 leaks)!"
+  done
+  echo "PASS: all $all_ran corpus programs matched golden .out bit-for-bit (0 leaks)!"
 fi
 
 echo "=== 4. Verify m.stdin -> m.stdout echo under strict zero-leak ==="
