@@ -31813,10 +31813,10 @@ def formatZirTypeIter (name : Bytes) (args : List Bytes) : Bytes :=
   else iterAccum [name, [60], concatSep [44, 32] args, [62]]
 
 def keypathShowSinglePass (segs : List Bytes) : Bytes :=
-  concatEmpty [[46], concatSep [46] segs]
+  concatEmpty [[91], concatSep [44, 32] segs, [93]]
 
 def keypathShowIter (segs : List Bytes) : Bytes :=
-  iterAccum [[46], concatSep [46] segs]
+  iterAccum [[91], concatSep [44, 32] segs, [93]]
 
 def writeElseHandleSinglePass (hdr body : Bytes) : Bytes :=
   concatEmpty [hdr, [32, 123, 32], body, [32, 125]]
@@ -31887,6 +31887,9 @@ info: 'ZedVerify.ZirTextCodecLinear.format_zir_type_equiv' depends on axioms: [p
 #guard_msgs in
 #print axioms ZedVerify.ZirTextCodecLinear.format_zir_type_equiv
 
+example : keypathShowSinglePass [] = [91, 93] := rfl
+example : keypathShowSinglePass [[97], [98]] = [91, 97, 44, 32, 98, 93] := rfl
+
 /-- Theorem 6: `keypath_show` single-pass equals iterative formatting for all segment lists. -/
 theorem keypath_show_equiv (segs : List Bytes) :
     keypathShowSinglePass segs = keypathShowIter segs :=
@@ -31954,7 +31957,7 @@ info: 'ZedVerify.ZirTextCodecLinear.neg_reversed_parts_break_canonical' does not
 #guard_msgs in
 #print axioms ZedVerify.ZirTextCodecLinear.neg_reversed_parts_break_canonical
 
-/-- Theorem 12 (Negative Control 2): Omitting separator in `keypath_show` diverges from canonical. -/
+/-- Theorem 12 (Negative Control 2): Omitting brackets and the comma-space separator diverges from canonical keypath text. -/
 theorem neg_missing_dot_prefix_diverges :
     keypathShowSinglePass [[97], [98]] ≠ concatSep [46] [[97], [98]] := by
   decide
