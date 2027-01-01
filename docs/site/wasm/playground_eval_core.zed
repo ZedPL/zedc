@@ -1,0 +1,229 @@
+//! Core machine state, mark trimming, exposed-record assembly, loop-stage tracing, and basic frame stepper
+//! backing `docs/site/wasm/playground_eval_step.zed` (`PortCaps = []`, scalar `local` constants ONLY).
+
+PortCaps = [];
+
+import intern.interner.{interner_resolve_or_empty};
+import span.source_file.{utf8_byte_slice};
+import syntax.ast.{arena_block_tail, arena_expr, arena_stmt};
+import syntax.ast.dot_assign_arena.{arena_stmt_exposed_names};
+import syntax.ast.ids.{StmtId};
+import zedc_full.ws_eval_coll.{ws_map_get, ws_map_set};
+import zedc_full.ws_eval_expr.{step_eval_expr, step_run_block};
+import zedc_full.ws_eval_mod_core.{EvalModule, EvalProgram};
+import zedc_full.ws_eval_ops.{WsVal, render_ws_val};
+import zedc_full.ws_eval_step.{Cont, EvState, pc};
+import playground_dual.{pg_is_ad_callable, pg_is_dual};
+import playground_eval_frames.{pg_step_core_frame};
+import playground_inspect.{PgLoopTrace};
+import playground_json.{PgLoopStage, pg_val_surface};
+import playground_units.{pg_facet_str_arg, pg_parse_unit, pg_wrap_unit};
+
+local PG_STAGE_HALF = 32;
+
+local PG_UNIT_WRAP_PFX = "__pg_unit_wrap__:";
+
+/// Playground-specific continuation mark keyed by stack depth `rest.len`.
+type PgMark = #pgCaptureStdout | #pgBlockExposed([Utf8String]);
+
+/// Extended machine state threading `EvState`, captured `stdout`, depth-keyed marks, and loop traces.
+struct PgMach { s: EvState, out: [Utf8String], marks: [(int, PgMark)], traces: Map(Utf8String, PgLoopTrace) }
+
+/// Drops stale marks whose recorded stack depth exceeds [cur_depth] after early `return` or unwind.
+pg_trim_marks(marks: [(int, PgMark)], cur_depth: int) -> [(int, PgMark)] = loop {
+    initial .ms = marks;
+    initial .done = false;
+    while .ms.len > 0 && !.done;
+    match .ms.pop() {
+        #empty -> {
+            .done' = true;
+        },
+        (r, top) -> {
+            (d, _) = top;
+            if d > cur_depth {
+                .ms' = r;
+            } else {
+                .done' = true;
+            }
+        },
+    };
+}.ms;
+
+/// Collects dot-exposed variable names across block statements [stmts].
+local pg_block_exposed_names(em: EvalModule, stmts: [StmtId]) -> [Utf8String] = loop i {
+    initial .out: [Utf8String] = [];
+    while i < stmts.len;
+    syms = arena_stmt_exposed_names(em.arena, stmts[i]);
+    .out' = loop j {
+        initial .a = .out;
+        while j < syms.len;
+        .a*.push(interner_resolve_or_empty(em.interner, syms[j]));
+    }.a;
+}.out;
+
+/// Builds a `#vRecord` from [names] looked up in [env].
+pg_exposed_record(env: Map(Utf8String, WsVal), names: [Utf8String]) -> WsVal {
+    m = loop i {
+        initial .acc: Map(Utf8String, WsVal) = Map();
+        while i < names.len;
+        nm = names[i];
+        v = env.get(nm) else #notFound -> @sentinel #vUnit;
+        .acc' = .acc.set(nm, v);
+    }.acc;
+    #vRecord(m)
+}
+
+/// Appends one [PgLoopStage] to a capped (first 32 + rolling last 32 <= 64) stage list.
+local pg_push_stage_capped(xs: [PgLoopStage], st: PgLoopStage) -> [PgLoopStage] = if xs.len
+    < PG_STAGE_HALF * 2 { xs.push(st) } else {
+    xs.slice(0, PG_STAGE_HALF).concat(xs.slice(PG_STAGE_HALF + 1, xs.len)).push(st)
+};
+
+/// Records one completed loop iteration (`cur_st` pre-step, `nxt_st` post-step) into [traces].
+local pg_record_loop_iter(
+    traces: Map(Utf8String, PgLoopTrace),
+    step_i: int,
+    cur_st: Map(Utf8String, WsVal),
+    nxt_st: Map(Utf8String, WsVal),
+) -> Map(Utf8String, PgLoopTrace) {
+    ks = cur_st.keys();
+    loop i {
+        initial .t = traces;
+        while i < ks.len;
+        k = ks[i];
+        pv = pg_val_surface(cur_st.get(k) else #notFound -> @sentinel #vUnit);
+        nv = pg_val_surface(nxt_st.get(k) else #notFound -> @sentinel #vUnit);
+        prev = .t.get(k) else #notFound -> @sentinel PgLoopTrace(pre: [], post: [], total: 0);
+        upd = PgLoopTrace(
+            pre: pg_push_stage_capped(prev.pre, PgLoopStage(step: step_i, value: pv)),
+            post: pg_push_stage_capped(prev.post, PgLoopStage(step: step_i, value: nv)),
+            total: prev.total + 1,
+        );
+        .t' = .t.set(k, upd);
+    }.t
+}
+
+/// Inserts [val] at multi-dimensional key path `keys[pos..]` inside nested `#vMap` [cur].
+pg_nested_map_set(cur: WsVal, keys: [WsVal], pos: int, val: WsVal) -> WsVal = if pos < 0 || pos >= keys.len {
+    val
+} else {
+    es = match cur { #vMap(xs) -> xs, _ -> [] };
+    k = keys[pos] else #outOfBounds -> @sentinel #vUnit;
+    if pos + 1 >= keys.len { #vMap(ws_map_set(es, k, val)) } else {
+        sub = match ws_map_get(es, k) { #vMap(ss) -> #vMap(ss), _ -> #vMap([]) };
+        #vMap(ws_map_set(es, k, pg_nested_map_set(sub, keys, pos + 1, val)))
+    }
+};
+
+/// Resolves a potential AD callable binding [fn_nm] in `env` or `prog.mod_consts`.
+pg_lookup_ad_var(prog: EvalProgram, em: EvalModule, env: Map(Utf8String, WsVal), fn_nm: Utf8String) -> WsVal
+    | #none = match env.get(fn_nm) {
+    #notFound -> {
+        mc = prog.mod_consts.get(em.mod_name) else #notFound -> @sentinel Map();
+        match mc.get(fn_nm) { #notFound -> #none, cv -> if pg_is_ad_callable(cv) then cv else #none }
+    },
+    lv -> if pg_is_ad_callable(lv) then lv else #none,
+};
+
+/// Steps standard (non-AD, non-`#indexedDef`) playground continuation frames on [mach].
+pg_step_mach_basic(
+    prog: EvalProgram,
+    em: EvalModule,
+    mach: PgMach,
+    rest: [Cont],
+    frame: Cont,
+    ms: [(int, PgMark)],
+    sub_d: int,
+) -> PgMach {
+    s = mach.s;
+    match frame {
+        #evalExpr(eid) -> match arena_expr(em.arena, eid) {
+            #withFacet(wf) -> {
+                fnm = interner_resolve_or_empty(em.interner, wf.facet);
+                if fnm == "units" {
+                    ustr = pg_facet_str_arg(em.arena, em.interner, wf.args);
+                    stk = pc(pc(rest, #evalField(PG_UNIT_WRAP_PFX ++ ustr)), #evalExpr(wf.base));
+                    mach with { s = s with { stack = stk }, marks = ms }
+                } else { mach with { s = s with { stack = pc(rest, #evalExpr(wf.base)) }, marks = ms } }
+            },
+            #without(wo) -> mach with { s = s with { stack = pc(rest, #evalExpr(wo.base)) }, marks = ms },
+            #block(blk) -> if arena_block_tail(em.arena, blk) is #none {
+                exps = pg_block_exposed_names(em, blk.stmts);
+                ms2 = if exps.len > 0 then ms.push((rest.len, #pgBlockExposed(exps))) else ms;
+                mach with { s = s with { stack = pc(rest, #runBlock(blk.stmts, 0, #none)) }, marks = ms2 }
+            } else { mach with { s = step_eval_expr(prog, em, s, rest, eid), marks = ms } },
+            _ -> mach with { s = step_eval_expr(prog, em, s, rest, eid), marks = ms },
+        },
+        #evalField(fnm) -> if fnm.starts_with(PG_UNIT_WRAP_PFX) {
+            if s.val is #vFail(_) || pg_is_dual(s.val) {
+                mach with { s = s with { stack = rest }, marks = ms }
+            } else {
+                ustr = utf8_byte_slice(fnm, PG_UNIT_WRAP_PFX.byte_len, fnm.byte_len)
+                    else #none -> @sentinel "";
+                u = pg_parse_unit(ustr);
+                v2 = match s.val {
+                    #vF64(x) -> pg_wrap_unit(x, u),
+                    #vInt(n) -> pg_wrap_unit(f64(n), u),
+                    other -> other,
+                };
+                mach with { s = s with { val = v2, stack = rest }, marks = ms }
+            }
+        } else { mach with { s = pg_step_core_frame(prog, em, s, rest, frame), marks = ms } },
+        #loopStep(spec, step_i, idx, cur_st, nxt_st, _) -> {
+            tr2 = if sub_d == 0 && idx >= spec.body.len {
+                pg_record_loop_iter(mach.traces, step_i, cur_st, nxt_st)
+            } else { mach.traces };
+            mach with { s = pg_step_core_frame(prog, em, s, rest, frame), marks = ms, traces = tr2 }
+        },
+        #runBlock(stmts, idx, tail) -> if idx >= 0 && idx < stmts.len {
+            match arena_stmt(em.arena, stmts[idx]) {
+                #push(sp) -> {
+                    s_next = pc(rest, #runBlock(stmts, idx + 1, tail));
+                    stk = pc(pc(s_next, #dropStmt), #evalExpr(sp.value));
+                    mach with { s = s with { stack = stk }, marks = ms.push((s_next.len, #pgCaptureStdout)) }
+                },
+                _ -> mach with { s = step_run_block(em, s, rest, stmts, idx, tail), marks = ms },
+            }
+        } else if tail is #none && ms.len > 0 {
+            match ms.pop() {
+                #empty -> mach with { s = step_run_block(em, s, rest, stmts, max(0, idx), tail), marks = ms },
+                (ms2, top) -> {
+                    (md, mk) = top;
+                    match mk {
+                        #pgBlockExposed(exps) -> if md == rest.len {
+                            rv = pg_exposed_record(s.env, exps);
+                            mach with { s = s with { val = rv, stack = rest }, marks = ms2 }
+                        } else {
+                            mach with {
+                                s = step_run_block(em, s, rest, stmts, max(0, idx), tail),
+                                marks = ms,
+                            }
+                        },
+                        _ -> mach with {
+                            s = step_run_block(em, s, rest, stmts, max(0, idx), tail),
+                            marks = ms,
+                        },
+                    }
+                },
+            }
+        } else { mach with { s = step_run_block(em, s, rest, stmts, max(0, idx), tail), marks = ms } },
+        #dropStmt -> if ms.len > 0 {
+            match ms.pop() {
+                #empty -> mach with { s = s with { stack = rest }, marks = ms },
+                (ms2, top) -> {
+                    (md, mk) = top;
+                    match mk {
+                        #pgCaptureStdout -> if md == rest.len {
+                            out2 = if s.val is #vFail(_) { mach.out } else {
+                                mach.out.push(render_ws_val(s.val))
+                            };
+                            mach with { s = s with { stack = rest }, out = out2, marks = ms2 }
+                        } else { mach with { s = s with { stack = rest }, marks = ms } },
+                        _ -> mach with { s = s with { stack = rest }, marks = ms },
+                    }
+                },
+            }
+        } else { mach with { s = s with { stack = rest }, marks = ms } },
+        other -> mach with { s = pg_step_core_frame(prog, em, s, rest, other), marks = ms },
+    }
+}

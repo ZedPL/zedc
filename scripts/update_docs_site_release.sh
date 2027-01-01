@@ -681,25 +681,25 @@ if [ -n "$ZEDC_BIN" ]; then
     mkdir -p "$API_STAGE/prelude" "$API_STAGE/stdlib"
     DOC_ERR_LOG="$(mktemp "${TMPDIR:-/tmp}/.zed_doc_err.XXXXXX")"
     echo "==> Generating Zed prelude HTML API docs ($API_STAGE/prelude)..."
-    if ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" doc --dot-assign --out "$API_STAGE/prelude" "$REPO_ROOT/zed/prelude" 2>"$DOC_ERR_LOG"; then
+    if ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" doc --out "$API_STAGE/prelude" "$REPO_ROOT/zed/prelude" 2>"$DOC_ERR_LOG"; then
       rm -f "$DOC_ERR_LOG"
       DOC_ERR_LOG=""
 
       echo "==> Generating Zed stdlib HTML API docs ($API_STAGE/stdlib)..."
-      ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" doc --dot-assign --out "$API_STAGE/stdlib" "$REPO_ROOT/zed/lib"
+      ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" doc --out "$API_STAGE/stdlib" "$REPO_ROOT/zed/lib"
 
       LIBZED_API_LINK=""
       HAS_LIBZED=0
       if [ -d "$LIBZED_DIR/src" ]; then
         mkdir -p "$API_STAGE/libzed"
         echo "==> Generating libzed HTML API docs ($API_STAGE/libzed)..."
-        ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" doc --dot-assign --out "$API_STAGE/libzed" "$LIBZED_DIR/src"
+        ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" doc --out "$API_STAGE/libzed" "$LIBZED_DIR/src"
         LIBZED_API_LINK='      <li><a href="./libzed/index.html">libzed Standard &amp; ML Library</a></li>'
         HAS_LIBZED=1
       elif [ -d "$LIBZED_DIR" ]; then
         mkdir -p "$API_STAGE/libzed"
         echo "==> Generating libzed HTML API docs ($API_STAGE/libzed)..."
-        ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" doc --dot-assign --out "$API_STAGE/libzed" "$LIBZED_DIR"
+        ZED_S1_VERIFY_LIVE_ZERO=1 "$ZEDC_BIN" doc --out "$API_STAGE/libzed" "$LIBZED_DIR"
         LIBZED_API_LINK='      <li><a href="./libzed/index.html">libzed Standard &amp; ML Library</a></li>'
         HAS_LIBZED=1
       else
@@ -740,7 +740,7 @@ EOF
       rm -f "$DOC_ERR_LOG"
       DOC_ERR_LOG=""
       if [ "$DOC_GENERATOR" = "auto" ] && grep -Eqi \
-        'unknown flag.*--out|unrecognized subcommand|unknown subcommand|subcommand .* is not available|not available in host-only|usage: stage1|usage: zedc|unexpected extra argument|is a directory|not a file' <<< "$doc_err_text"; then
+        'unknown flag.*--out|unknown flag.*--dot-assign|unrecognized subcommand|unknown subcommand|subcommand .* is not available|not available in host-only|usage: stage1|usage: zedc|unexpected extra argument|is a directory|not a file|file not found:' <<< "$doc_err_text"; then
         echo "==> $ZEDC_BIN does not accept 'doc --out <dir>'; delegating to $BUILD_API_DOCS_SCRIPT..."
         rm -rf "$API_STAGE/prelude" "$API_STAGE/stdlib"
         run_build_api_docs_staged "$API_STAGE"

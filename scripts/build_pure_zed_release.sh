@@ -35,7 +35,7 @@
 #   scripts/build_pure_zed_release.sh build-wasi --tag <tag> [--bootstrap-bin <path>] [--bootstrap-tag <tag>] [--bootstrap-sha256 <hex>] [--allow-latest] [--out-dir <dir>] [--stage-dir <dir>] [--no-archive]
 set -euo pipefail
 
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." && pwd)"
 DEFAULT_BUILD_MODE="bins"
 BINS_HOST_MAIN="$REPO_ROOT/zed/selfhost/bins/zedc_host/main.zed"
 BINS_CROSS_MAIN="$REPO_ROOT/zed/selfhost/bins/zedc_cross/main.zed"
@@ -1597,22 +1597,23 @@ const FORBIDDEN_EXACT_ELF = new Set([
 const FORBIDDEN_EXACT_NON_ELF = new Set([
   "malloc", "_malloc", "calloc", "_calloc", "realloc", "_realloc", "free", "_free",
   "printf", "_printf", "fprintf", "_fprintf", "puts", "_puts", "fopen", "_fopen",
-  "fclose", "_fclose", "abort", "_abort",
+  // Pure-Zed `s1_gap_os_cli.zed` exports `@export_c("abort")` via `__rt_sys_exit_group(134)` (0 libc).
+  "fclose", "_fclose",
 ]);
 const PURE_PREDICATES = new Set(["rt_kernel_ext_rtke_os_portable_raw__is_libc_crt"]);
 const MACOS_ALLOWED_LIBSYSTEM = new Set([
   "__exit", "_mmap", "_munmap", "_mprotect", "_write", "_read", "_open", "_close",
   "_ioctl", "_clock_gettime", "_pthread_jit_write_protect_np", "___error", "_fstat",
   "_stat", "_mkdir", "_unlink", "_rename", "_getcwd", "_fork", "_execve", "_waitpid",
-  "_getpid", "_nanosleep", "_fsync", "_readlink", "_chmod", "_dlopen", "_dlsym",
-  "_dlclose", "_dlerror",
+  "_getpid", "_nanosleep", "_sched_yield", "_mach_absolute_time", "_fsync", "_readlink",
+  "_chmod", "_dlopen", "_dlsym", "_dlclose", "_dlerror",
 ]);
 const WIN_ALLOWED_OS_IMPORTS = new Set([
   "ExitProcess", "VirtualAlloc", "VirtualFree", "VirtualProtect", "WriteFile", "ReadFile",
   "GetStdHandle", "CreateFileA", "CloseHandle", "GetCurrentProcessId", "GetLastError",
-  "Sleep", "QueryPerformanceCounter", "QueryPerformanceFrequency", "GetCommandLineW",
-  "LoadLibraryA", "GetProcAddress", "FreeLibrary", "GetConsoleMode", "SetConsoleMode",
-  "GetConsoleScreenBufferInfo", "FlushFileBuffers", "GetCurrentDirectoryA",
+  "Sleep", "SwitchToThread", "QueryPerformanceCounter", "QueryPerformanceFrequency",
+  "GetCommandLineW", "LoadLibraryA", "GetProcAddress", "FreeLibrary", "GetConsoleMode",
+  "SetConsoleMode", "GetConsoleScreenBufferInfo", "FlushFileBuffers", "GetCurrentDirectoryA",
   "CreateDirectoryA", "DeleteFileA", "MoveFileExA", "WSAStartup", "WSACleanup", "socket",
   "closesocket", "connect", "bind", "listen", "accept", "send", "recv", "BCryptGenRandom",
 ]);
@@ -2618,6 +2619,1010 @@ throw new Error(`emit_zabi_rt_ctx_v1_obj: unsupported target ${targetId}`);
 NODE
 }
 
+# Emits canonical 19-symbol Stage Z20a BigInt trampoline object (`z20a_bi_trampolines.o`) with inline
+# i64 fast paths + "ZEDBI" guard + overflow guard + tail-branch to `rtu_bi_*` for all 6 cross targets
+# (aarch64-linux, riscv64-linux, x86_64-macos, aarch64-macos, x86_64-windows, aarch64-windows), plus
+# the macOS/Windows Tier-0 prims extension (`z20a_prims_ext.o`: __rt_empty_{arr,str}_ptr,
+# s1_f64_{to,from}_bits, __rt_i64_to_f64, __rt_syscall6).
+emit_cross_z20a_tramp_and_prims_ext_objs() {
+  local target_id="$1"
+  local tramp_out="$2"
+  local prims_ext_out="${3:-}"
+  command -v node >/dev/null 2>&1 || die "node required to emit cross-target Z20a trampolines"
+  node - "$target_id" "$tramp_out" "$prims_ext_out" <<'NODE'
+const fs = require("node:fs");
+
+const [targetId, trampOut, primsExtOut] = process.argv.slice(2);
+const alignUp = (v, a) => (v + a - 1) & ~(a - 1);
+const wordsToBuf = (ws) => {
+  const b = Buffer.alloc(ws.length * 4);
+  for (let i = 0; i < ws.length; i++) b.writeUInt32LE(ws[i] >>> 0, i * 4);
+  return b;
+};
+
+function writeElf64TextObj(outPath, eMachine, eFlags, text, defs, relas, extraLocals = []) {
+  const strParts = [Buffer.from([0])];
+  let strLen = 1;
+  function addStr(s) {
+    const off = strLen;
+    const nb = Buffer.concat([Buffer.from(s, "ascii"), Buffer.from([0])]);
+    strParts.push(nb);
+    strLen += nb.length;
+    return off;
+  }
+  function packSym(noff, info, shndx, val, sz) {
+    const b = Buffer.alloc(24);
+    b.writeUInt32LE(noff, 0);
+    b.writeUInt8(info, 4);
+    b.writeUInt16LE(shndx, 6);
+    b.writeBigUInt64LE(BigInt(val), 8);
+    b.writeBigUInt64LE(BigInt(sz), 16);
+    return b;
+  }
+  function packRela(offset, symIdx, rType, addend) {
+    const b = Buffer.alloc(24);
+    b.writeBigUInt64LE(BigInt(offset), 0);
+    b.writeBigUInt64LE((BigInt(symIdx) << 32n) | BigInt(rType >>> 0), 8);
+    b.writeBigInt64LE(BigInt(addend), 16);
+    return b;
+  }
+
+  const symIdxMap = new Map();
+  const localSyms = [packSym(0, 0, 0, 0, 0)];
+  for (const [nm, off] of extraLocals) {
+    symIdxMap.set(nm, localSyms.length);
+    localSyms.push(packSym(addStr(nm), 0, 1, off, 0));
+  }
+  const firstGlobal = localSyms.length;
+  const gSyms = [];
+  for (const [nm, off, sz] of defs) {
+    symIdxMap.set(nm, firstGlobal + gSyms.length);
+    gSyms.push(packSym(addStr(nm), 18, 1, off, sz)); // STB_GLOBAL | STT_FUNC
+  }
+  for (const [, nm] of relas) {
+    if (!symIdxMap.has(nm)) {
+      symIdxMap.set(nm, firstGlobal + gSyms.length);
+      gSyms.push(packSym(addStr(nm), 16, 0, 0, 0)); // STB_GLOBAL | STT_NOTYPE, SHN_UNDEF
+    }
+  }
+  const symtab = Buffer.concat([...localSyms, ...gSyms]);
+  const strtab = Buffer.concat(strParts);
+  const relaText = Buffer.concat(
+    relas.map(([off, nm, rType, addend]) => packRela(off, symIdxMap.get(nm), rType, addend)),
+  );
+
+  const shnames = ["", ".text", ".rela.text", ".note.GNU-stack", ".symtab", ".strtab", ".shstrtab"];
+  const shstrParts = [];
+  const shOffs = [];
+  let shstrLen = 0;
+  for (const nm of shnames) {
+    shOffs.push(shstrLen);
+    const nb = Buffer.concat([Buffer.from(nm, "ascii"), Buffer.from([0])]);
+    shstrParts.push(nb);
+    shstrLen += nb.length;
+  }
+  const shstrtab = Buffer.concat(shstrParts);
+
+  const parts = [Buffer.alloc(64)];
+  let cur = 64;
+  const app = (b) => { parts.push(b); cur += b.length; };
+  const pad = (a) => { const r = cur % a; if (r !== 0) app(Buffer.alloc(a - r)); };
+  pad(16); const textOff = cur; app(text);
+  pad(8);  const rtOff = cur; app(relaText);
+  pad(8);  const symOff = cur; app(symtab);
+  const strOff = cur; app(strtab);
+  const shstrOff = cur; app(shstrtab);
+  pad(8);  const shOff = cur;
+
+  const eh = parts[0];
+  Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]).copy(eh, 0);
+  eh.writeUInt16LE(1, 16);
+  eh.writeUInt16LE(eMachine, 18);
+  eh.writeUInt32LE(1, 20);
+  eh.writeBigUInt64LE(BigInt(shOff), 40);
+  eh.writeUInt32LE(eFlags >>> 0, 48);
+  eh.writeUInt16LE(64, 52);
+  eh.writeUInt16LE(64, 58);
+  eh.writeUInt16LE(7, 60);
+  eh.writeUInt16LE(6, 62);
+
+  function shdr(noff, typ, flg, off, sz, lnk, inf, alg, esz) {
+    const b = Buffer.alloc(64);
+    b.writeUInt32LE(noff, 0);
+    b.writeUInt32LE(typ, 4);
+    b.writeBigUInt64LE(BigInt(flg), 8);
+    b.writeBigUInt64LE(BigInt(off), 24);
+    b.writeBigUInt64LE(BigInt(sz), 32);
+    b.writeUInt32LE(lnk, 40);
+    b.writeUInt32LE(inf, 44);
+    b.writeBigUInt64LE(BigInt(alg), 48);
+    b.writeBigUInt64LE(BigInt(esz), 56);
+    return b;
+  }
+  const shdrs = Buffer.concat([
+    shdr(shOffs[0], 0, 0, 0, 0, 0, 0, 0, 0),
+    shdr(shOffs[1], 1, 6, textOff, text.length, 0, 0, 16, 0),
+    shdr(shOffs[2], 4, 64, rtOff, relaText.length, 4, 1, 8, 24),
+    shdr(shOffs[3], 1, 0, symOff, 0, 0, 0, 1, 0),
+    shdr(shOffs[4], 2, 0, symOff, symtab.length, 5, firstGlobal, 8, 24),
+    shdr(shOffs[5], 3, 0, strOff, strtab.length, 0, 0, 1, 0),
+    shdr(shOffs[6], 3, 0, shstrOff, shstrtab.length, 0, 0, 1, 0),
+  ]);
+  fs.writeFileSync(outPath, Buffer.concat([...parts, shdrs]));
+}
+
+function writeMacho64TextObj(outPath, cputype, cpusubtype, text, defs, relocs) {
+  const syms = [];
+  const symIdxMap = new Map();
+  for (const [nm, off] of defs) {
+    symIdxMap.set(nm, syms.length);
+    syms.push([nm, 0x0f, 1, off]);
+  }
+  for (const [, nm] of relocs) {
+    if (!symIdxMap.has(nm)) {
+      symIdxMap.set(nm, syms.length);
+      syms.push([nm, 0x01, 0, 0]);
+    }
+  }
+  const relBs = Buffer.concat(
+    relocs.map(([off, nm, rType, pcrel]) => {
+      const b = Buffer.alloc(8);
+      b.writeInt32LE(off, 0);
+      const sidx = symIdxMap.get(nm);
+      const info = (sidx & 0xffffff) | ((pcrel ? 1 : 0) << 24) | (2 << 25) | (1 << 27) | ((rType & 0xf) << 28);
+      b.writeUInt32LE(info >>> 0, 4);
+      return b;
+    }),
+  );
+  const strParts = [Buffer.from([0])];
+  let strLen = 1;
+  const nlParts = [];
+  for (const [nm, nt, ns, nv] of syms) {
+    const noff = strLen;
+    const nb = Buffer.concat([Buffer.from(nm, "ascii"), Buffer.from([0])]);
+    strParts.push(nb);
+    strLen += nb.length;
+    const nl = Buffer.alloc(16);
+    nl.writeUInt32LE(noff, 0);
+    nl.writeUInt8(nt, 4);
+    nl.writeUInt8(ns, 5);
+    nl.writeBigUInt64LE(BigInt(nv), 8);
+    nlParts.push(nl);
+  }
+  const nlBs = Buffer.concat(nlParts);
+  const strBs = Buffer.concat(strParts);
+
+  const segCmdSize = 72 + 80;
+  const sizeofcmds = segCmdSize + 24 + 24;
+  const textOff = alignUp(32 + sizeofcmds, 16);
+  const relOff = alignUp(textOff + text.length, 8);
+  const symOff = alignUp(relOff + relBs.length, 8);
+  const strOff = symOff + nlBs.length;
+
+  const f16 = (s) => { const b = Buffer.alloc(16); Buffer.from(s, "ascii").copy(b, 0, 0, Math.min(16, s.length)); return b; };
+  const hdr = Buffer.alloc(32);
+  hdr.writeUInt32LE(0xfeedfacf, 0); hdr.writeUInt32LE(cputype >>> 0, 4);
+  hdr.writeUInt32LE(cpusubtype >>> 0, 8); hdr.writeUInt32LE(1, 12);
+  hdr.writeUInt32LE(3, 16); hdr.writeUInt32LE(sizeofcmds, 20);
+
+  const seg = Buffer.alloc(72);
+  seg.writeUInt32LE(0x19, 0); seg.writeUInt32LE(segCmdSize, 4);
+  seg.writeBigUInt64LE(BigInt(text.length), 32);
+  seg.writeBigUInt64LE(BigInt(textOff), 40); seg.writeBigUInt64LE(BigInt(text.length), 48);
+  seg.writeUInt32LE(7, 56); seg.writeUInt32LE(7, 60); seg.writeUInt32LE(1, 64);
+
+  const sText = Buffer.alloc(80);
+  f16("__text").copy(sText, 0); f16("__TEXT").copy(sText, 16);
+  sText.writeBigUInt64LE(BigInt(text.length), 40);
+  sText.writeUInt32LE(textOff, 48); sText.writeUInt32LE(4, 52);
+  sText.writeUInt32LE(relOff, 56); sText.writeUInt32LE(relocs.length, 60);
+  sText.writeUInt32LE(0x80000400 >>> 0, 64);
+
+  const bv = Buffer.alloc(24);
+  bv.writeUInt32LE(0x32, 0); bv.writeUInt32LE(24, 4); bv.writeUInt32LE(1, 8);
+  bv.writeUInt32LE(0x000d0000, 12); bv.writeUInt32LE(0x000e0000, 16);
+
+  const st = Buffer.alloc(24);
+  st.writeUInt32LE(0x02, 0); st.writeUInt32LE(24, 4);
+  st.writeUInt32LE(symOff, 8); st.writeUInt32LE(syms.length, 12);
+  st.writeUInt32LE(strOff, 16); st.writeUInt32LE(strBs.length, 20);
+
+  const parts = [hdr, seg, sText, bv, st];
+  let cur = 32 + sizeofcmds;
+  const padTo = (t) => { if (t > cur) { parts.push(Buffer.alloc(t - cur)); cur = t; } };
+  padTo(textOff); parts.push(text); cur += text.length;
+  padTo(relOff); parts.push(relBs); cur += relBs.length;
+  padTo(symOff); parts.push(nlBs); cur += nlBs.length;
+  parts.push(strBs);
+  fs.writeFileSync(outPath, Buffer.concat(parts));
+}
+
+function writeCoff64TextObj(outPath, machine, text, defs, relocs) {
+  const syms = [];
+  const symIdxMap = new Map();
+  for (const [nm, off] of defs) {
+    symIdxMap.set(nm, syms.length);
+    syms.push([nm, 1, off, true]);
+  }
+  for (const [, nm] of relocs) {
+    if (!symIdxMap.has(nm)) {
+      symIdxMap.set(nm, syms.length);
+      syms.push([nm, 0, 0, false]);
+    }
+  }
+  const relBs = Buffer.concat(
+    relocs.map(([off, nm, rType]) => {
+      const b = Buffer.alloc(10);
+      b.writeUInt32LE(off, 0);
+      b.writeUInt32LE(symIdxMap.get(nm), 4);
+      b.writeUInt16LE(rType, 8);
+      return b;
+    }),
+  );
+  const strParts = [Buffer.alloc(4)];
+  let strLen = 4;
+  const symParts = [];
+  for (const [nm, sec, val, isFn] of syms) {
+    const s = Buffer.alloc(18);
+    const nb = Buffer.from(nm, "ascii");
+    if (nb.length <= 8) {
+      nb.copy(s, 0);
+    } else {
+      s.writeUInt32LE(0, 0); s.writeUInt32LE(strLen, 4);
+      const nul = Buffer.concat([nb, Buffer.from([0])]);
+      strParts.push(nul); strLen += nul.length;
+    }
+    s.writeUInt32LE(val, 8);
+    s.writeUInt16LE(sec, 12);
+    s.writeUInt16LE(isFn ? 0x20 : 0, 14);
+    s.writeUInt8(2, 16);
+    symParts.push(s);
+  }
+  strParts[0].writeUInt32LE(strLen, 0);
+  const symBs = Buffer.concat(symParts);
+  const strBs = Buffer.concat(strParts);
+
+  const textOff = alignUp(20 + 40, 16);
+  const relOff = alignUp(textOff + text.length, 4);
+  const symOff = alignUp(relOff + relBs.length, 4);
+
+  const hdr = Buffer.alloc(20);
+  hdr.writeUInt16LE(machine, 0); hdr.writeUInt16LE(1, 2);
+  hdr.writeUInt32LE(symOff, 8); hdr.writeUInt32LE(syms.length, 12);
+
+  const sText = Buffer.alloc(40);
+  Buffer.from(".text", "ascii").copy(sText, 0);
+  sText.writeUInt32LE(text.length, 16);
+  sText.writeUInt32LE(textOff, 20);
+  sText.writeUInt32LE(relOff, 24);
+  sText.writeUInt16LE(relocs.length, 32);
+  sText.writeUInt32LE(0x60500020 >>> 0, 36);
+
+  const parts = [hdr, sText];
+  let cur = 60;
+  const padTo = (t) => { if (t > cur) { parts.push(Buffer.alloc(t - cur)); cur = t; } };
+  padTo(textOff); parts.push(text); cur += text.length;
+  padTo(relOff); parts.push(relBs); cur += relBs.length;
+  padTo(symOff); parts.push(symBs); cur += symBs.length;
+  parts.push(strBs);
+  fs.writeFileSync(outPath, Buffer.concat(parts));
+}
+
+// --- AArch64 assembler with label patching ---
+function makeA64Asm(pfx, brRelType, pgRelType, loRelType) {
+  const ws = [];
+  const defs = [];
+  const relocs = [];
+  const labels = new Map();
+  const fixups = [];
+  const emit = (...xs) => { for (const w of xs) ws.push(w >>> 0); };
+  const label = (nm) => { labels.set(nm, ws.length); };
+  const fnStart = (nm) => { const start = ws.length * 4; return { nm: pfx + nm, start }; };
+  const fnEnd = (f) => { defs.push([f.nm, f.start, ws.length * 4 - f.start]); };
+  const tailCall = (targetNm) => {
+    const off = ws.length * 4;
+    emit(0x14000000);
+    relocs.push([off, pfx + targetNm, brRelType, true]);
+  };
+  const bcond = (cond, lbl) => { fixups.push([ws.length, "bcond", cond, lbl]); emit(0x54000000 | (cond & 15)); };
+  const cbz = (rt, lbl) => { fixups.push([ws.length, "cb", rt, lbl]); emit(0xB4000000 | rt); };
+  const cbnz = (rt, lbl) => { fixups.push([ws.length, "cb", rt, lbl]); emit(0xB5000000 | rt); };
+  const tbnz63 = (rt, lbl) => { fixups.push([ws.length, "tb", rt, lbl]); emit(0xB7F80000 | rt); };
+  const br = (lbl) => { fixups.push([ws.length, "b", 0, lbl]); emit(0x14000000); };
+  const adrpAdd = (rd, symNm) => {
+    const off = ws.length * 4;
+    emit(0x90000000 | rd, 0x91000000 | (rd << 5) | rd);
+    relocs.push([off, pfx + symNm, pgRelType, true]);
+    relocs.push([off + 4, pfx + symNm, loRelType, false]);
+  };
+  const finish = () => {
+    for (const [wi, kind, _arg, lbl] of fixups) {
+      if (!labels.has(lbl)) throw new Error(`A64 unresolved label: ${lbl}`);
+      const d = labels.get(lbl) - wi;
+      if (kind === "bcond" || kind === "cb") ws[wi] = (ws[wi] | ((d & 0x7ffff) << 5)) >>> 0;
+      else if (kind === "tb") ws[wi] = (ws[wi] | ((d & 0x3fff) << 5)) >>> 0;
+      else if (kind === "b") ws[wi] = (ws[wi] | (d & 0x3ffffff)) >>> 0;
+    }
+    return { text: wordsToBuf(ws), defs, relocs };
+  };
+  const movz = (rd, imm16, hw = 0) => (0xD2800000 | (hw << 21) | ((imm16 & 0xffff) << 5) | rd) >>> 0;
+  const movk = (rd, imm16, hw = 0) => (0xF2800000 | (hw << 21) | ((imm16 & 0xffff) << 5) | rd) >>> 0;
+  const movn = (rd, imm16, hw = 0) => (0x92800000 | (hw << 21) | ((imm16 & 0xffff) << 5) | rd) >>> 0;
+  const movr = (rd, rm) => (0xAA0003E0 | (rm << 16) | rd) >>> 0;
+  const addi = (rd, rn, imm12) => (0x91000000 | ((imm12 & 0xfff) << 10) | (rn << 5) | rd) >>> 0;
+  const cmpi = (rn, imm12) => (0xF100001F | ((imm12 & 0xfff) << 10) | (rn << 5)) >>> 0;
+  const cmni = (rn, imm12) => (0xB100001F | ((imm12 & 0xfff) << 10) | (rn << 5)) >>> 0;
+  const cmpr = (rn, rm) => (0xEB00001F | (rm << 16) | (rn << 5)) >>> 0;
+  const cmpAsr63 = (rn, rm) => (0xEB80FC1F | (rm << 16) | (rn << 5)) >>> 0;
+  const lsr24 = (rd, rn) => (0xD358FC00 | (rn << 5) | rd) >>> 0;
+  const asr63 = (rd, rn) => (0x937FFC00 | (rn << 5) | rd) >>> 0;
+  const adds = (rd, rn, rm) => (0xAB000000 | (rm << 16) | (rn << 5) | rd) >>> 0;
+  const subs = (rd, rn, rm) => (0xEB000000 | (rm << 16) | (rn << 5) | rd) >>> 0;
+  const negs = (rd, rm) => (0xEB0003E0 | (rm << 16) | rd) >>> 0;
+  const mul = (rd, rn, rm) => (0x9B007C00 | (rm << 16) | (rn << 5) | rd) >>> 0;
+  const smulh = (rd, rn, rm) => (0x9B407C00 | (rm << 16) | (rn << 5) | rd) >>> 0;
+  const sdiv = (rd, rn, rm) => (0x9AC00C00 | (rm << 16) | (rn << 5) | rd) >>> 0;
+  const msub = (rd, rn, rm, ra) => (0x9B008000 | (rm << 16) | (ra << 10) | (rn << 5) | rd) >>> 0;
+  const andr = (rd, rn, rm) => (0x8A000000 | (rm << 16) | (rn << 5) | rd) >>> 0;
+  const orrr = (rd, rn, rm) => (0xAA000000 | (rm << 16) | (rn << 5) | rd) >>> 0;
+  const eorr = (rd, rn, rm) => (0xCA000000 | (rm << 16) | (rn << 5) | rd) >>> 0;
+  const lslv = (rd, rn, rm) => (0x9AC02000 | (rm << 16) | (rn << 5) | rd) >>> 0;
+  const asrv = (rd, rn, rm) => (0x9AC02800 | (rm << 16) | (rn << 5) | rd) >>> 0;
+  const cset = (rd, cond) => (0x9A9F07E0 | (((cond ^ 1) & 15) << 12) | rd) >>> 0;
+  const RET = 0xD65F03C0;
+  const loadTagX11 = () => emit(movz(11, 0x4249, 0), movk(11, 0x4544, 1), movk(11, 0x005A, 2));
+  const checkTag = (reg, lbl) => { emit(lsr24(10, reg), cmpr(10, 11)); bcond(0, lbl); };
+  return {
+    emit, label, fnStart, fnEnd, tailCall, bcond, cbz, cbnz, tbnz63, br, adrpAdd, finish,
+    movz, movk, movn, movr, addi, cmpi, cmni, cmpr, cmpAsr63, lsr24, asr63, adds, subs, negs,
+    mul, smulh, sdiv, msub, andr, orrr, eorr, lslv, asrv, cset, RET, loadTagX11, checkTag,
+  };
+}
+
+function buildArm64BiTramps(pfx, brRelType) {
+  const a = makeA64Asm(pfx, brRelType, 0, 0);
+  const direct = [
+    ["s1_int_from_lit_str", "rtu_bi_from_lit_str"],
+    ["s1_int_to_dec", "rtu_bi_to_dec"],
+    ["s1_int_pow", "rtu_bi_pow"],
+    ["s1_int_return_main", "rtu_bi_return_main"],
+    ["s1_bi_box_if_reserved", "rtu_bi_box_if_reserved"],
+  ];
+  for (const [fn, dst] of direct) { const f = a.fnStart(fn); a.tailCall(dst); a.fnEnd(f); }
+  { // s1_int_dup
+    const f = a.fnStart("s1_int_dup");
+    a.loadTagX11(); a.checkTag(0, "dup_s"); a.emit(a.RET);
+    a.label("dup_s"); a.tailCall("rtu_bi_dup"); a.fnEnd(f);
+  }
+  { // s1_int_drop
+    const f = a.fnStart("s1_int_drop");
+    a.loadTagX11(); a.checkTag(0, "drop_s"); a.emit(a.movz(0, 0), a.RET);
+    a.label("drop_s"); a.tailCall("rtu_bi_drop"); a.fnEnd(f);
+  }
+  for (const [fn, dst, kind] of [
+    ["s1_int_add_slow", "rtu_bi_add", "add"],
+    ["s1_int_sub_slow", "rtu_bi_sub", "sub"],
+    ["s1_int_mul_slow", "rtu_bi_mul", "mul"],
+  ]) {
+    const f = a.fnStart(fn); const sl = `${kind}_s`;
+    a.loadTagX11(); a.checkTag(0, sl); a.checkTag(1, sl);
+    if (kind === "add") { a.emit(a.adds(9, 0, 1)); a.bcond(6, sl); }
+    else if (kind === "sub") { a.emit(a.subs(9, 0, 1)); a.bcond(6, sl); }
+    else { a.emit(a.mul(9, 0, 1), a.smulh(10, 0, 1), a.cmpAsr63(10, 9)); a.bcond(1, sl); }
+    a.checkTag(9, sl); a.emit(a.movr(0, 9), a.RET);
+    a.label(sl); a.tailCall(dst); a.fnEnd(f);
+  }
+  { // s1_int_neg_slow
+    const f = a.fnStart("s1_int_neg_slow");
+    a.loadTagX11(); a.checkTag(0, "neg_s");
+    a.emit(a.negs(9, 0)); a.bcond(6, "neg_s");
+    a.checkTag(9, "neg_s"); a.emit(a.movr(0, 9), a.RET);
+    a.label("neg_s"); a.tailCall("rtu_bi_neg"); a.fnEnd(f);
+  }
+  { // s1_int_div_slow
+    const f = a.fnStart("s1_int_div_slow");
+    a.loadTagX11(); a.checkTag(0, "div_s"); a.checkTag(1, "div_s");
+    a.cbnz(1, "div_nz"); a.emit(a.movz(0, 0), a.RET);
+    a.label("div_nz"); a.emit(a.cmni(1, 1)); a.bcond(1, "div_go");
+    a.emit(a.movz(10, 0x8000, 3), a.cmpr(0, 10)); a.bcond(0, "div_s");
+    a.label("div_go"); a.emit(a.sdiv(9, 0, 1)); a.checkTag(9, "div_s");
+    a.emit(a.movr(0, 9), a.RET);
+    a.label("div_s"); a.tailCall("rtu_bi_div"); a.fnEnd(f);
+  }
+  { // s1_int_mod_slow
+    const f = a.fnStart("s1_int_mod_slow");
+    a.loadTagX11(); a.checkTag(0, "mod_s"); a.checkTag(1, "mod_s");
+    a.cbnz(1, "mod_nz"); a.emit(a.movz(0, 0), a.RET);
+    a.label("mod_nz"); a.emit(a.cmni(1, 1)); a.bcond(1, "mod_go");
+    a.emit(a.movz(10, 0x8000, 3), a.cmpr(0, 10)); a.bcond(1, "mod_go");
+    a.emit(a.movz(0, 0), a.RET);
+    a.label("mod_go"); a.emit(a.sdiv(9, 0, 1), a.msub(9, 9, 1, 0)); a.checkTag(9, "mod_s");
+    a.emit(a.movr(0, 9), a.RET);
+    a.label("mod_s"); a.tailCall("rtu_bi_mod"); a.fnEnd(f);
+  }
+  { // s1_int_cmp_slow
+    const f = a.fnStart("s1_int_cmp_slow");
+    a.loadTagX11(); a.checkTag(0, "cmp_s"); a.checkTag(1, "cmp_s");
+    const cases = [[4, 0, "c_eq"], [5, 1, "c_ne"], [12, 11, "c_lt"], [13, 10, "c_ge"], [14, 13, "c_le"], [15, 12, "c_gt"]];
+    for (let i = 0; i < cases.length; i++) {
+      const [cc, cond, nm] = cases[i];
+      const nxt = i + 1 < cases.length ? cases[i + 1][2] : "c_def";
+      a.label(nm); a.emit(a.cmpi(2, cc)); a.bcond(1, nxt);
+      a.emit(a.cmpr(0, 1), a.cset(0, cond), a.RET);
+    }
+    a.label("c_def"); a.emit(a.movz(0, 0), a.RET);
+    a.label("cmp_s"); a.tailCall("rtu_bi_cmp"); a.fnEnd(f);
+  }
+  for (const [fn, dst, op] of [
+    ["s1_int_bitand", "rtu_bi_and", "and"],
+    ["s1_int_bitor", "rtu_bi_or", "or"],
+    ["s1_int_bitxor", "rtu_bi_xor", "xor"],
+  ]) {
+    const f = a.fnStart(fn); const sl = `${op}_s`;
+    a.loadTagX11(); a.checkTag(0, sl); a.checkTag(1, sl);
+    a.emit(op === "and" ? a.andr(9, 0, 1) : op === "or" ? a.orrr(9, 0, 1) : a.eorr(9, 0, 1));
+    a.checkTag(9, sl); a.emit(a.movr(0, 9), a.RET);
+    a.label(sl); a.tailCall(dst); a.fnEnd(f);
+  }
+  { // s1_int_shl
+    const f = a.fnStart("s1_int_shl");
+    a.loadTagX11(); a.checkTag(0, "shl_s"); a.checkTag(1, "shl_s");
+    a.cbz(0, "shl_ret0"); a.cbz(1, "shl_ret0");
+    a.emit(a.cmpi(1, 63)); a.bcond(2, "shl_s"); // b.hs
+    a.emit(a.lslv(9, 0, 1), a.asrv(10, 9, 1), a.cmpr(10, 0)); a.bcond(1, "shl_s");
+    a.checkTag(9, "shl_s"); a.emit(a.movr(0, 9), a.RET);
+    a.label("shl_ret0"); a.emit(a.RET);
+    a.label("shl_s"); a.tailCall("rtu_bi_shl"); a.fnEnd(f);
+  }
+  { // s1_int_shr
+    const f = a.fnStart("s1_int_shr");
+    a.loadTagX11(); a.checkTag(0, "shr_s"); a.checkTag(1, "shr_s");
+    a.tbnz63(1, "shr_s");
+    a.emit(a.cmpi(1, 63)); a.bcond(3, "shr_go"); // b.lo
+    a.emit(a.asr63(0, 0), a.RET);
+    a.label("shr_go"); a.emit(a.asrv(9, 0, 1)); a.checkTag(9, "shr_s");
+    a.emit(a.movr(0, 9), a.RET);
+    a.label("shr_s"); a.tailCall("rtu_bi_shr"); a.fnEnd(f);
+  }
+  return a.finish();
+}
+
+function buildArm64PrimsExt(isMacos, pfx, brRelType, pgRelType, loRelType) {
+  const a = makeA64Asm(pfx, brRelType, pgRelType, loRelType);
+  {
+    const f = a.fnStart("__rt_empty_arr_ptr");
+    a.adrpAdd(0, "g_z13_empty_arr"); a.emit(a.addi(0, 0, 16), a.RET); a.fnEnd(f);
+  }
+  {
+    const f = a.fnStart("__rt_empty_str_ptr");
+    a.adrpAdd(0, "g_z13_empty_str"); a.emit(a.addi(0, 0, 16), a.RET); a.fnEnd(f);
+  }
+  { const f = a.fnStart("s1_f64_to_bits"); a.emit(0x9E660000, a.RET); a.fnEnd(f); }
+  { const f = a.fnStart("s1_f64_from_bits"); a.emit(0x9E670000, a.RET); a.fnEnd(f); }
+  { const f = a.fnStart("__rt_i64_to_f64"); a.emit(0x9E620000, a.RET); a.fnEnd(f); }
+  {
+    const f = a.fnStart("__rt_syscall6");
+    a.emit(a.movr(9, 0), a.movr(0, 1), a.movr(1, 2), a.movr(2, 3), a.movr(3, 4), a.movr(4, 5), a.movr(5, 6));
+    a.emit(a.cmpi(9, 9)); a.bcond(1, "s_munmap");
+    if (isMacos) {
+      a.emit(a.cmpi(3, 34)); a.bcond(1, "s_mmap_go");
+      a.emit(a.movz(3, 0x1002, 0));
+      a.label("s_mmap_go");
+    }
+    a.tailCall("__rt_sys_mmap");
+    a.label("s_munmap"); a.emit(a.cmpi(9, 11)); a.bcond(1, "s_mprot"); a.tailCall("__rt_sys_munmap");
+    a.label("s_mprot"); a.emit(a.cmpi(9, 10)); a.bcond(1, "s_write"); a.tailCall("__rt_sys_mprotect");
+    a.label("s_write"); a.emit(a.cmpi(9, 1)); a.bcond(1, isMacos ? "s_read" : "s_exit"); a.tailCall("__rt_sys_write");
+    if (isMacos) {
+      a.label("s_read"); a.emit(a.cmpi(9, 0)); a.bcond(1, "s_close"); a.tailCall("__rt_sys_read");
+      a.label("s_close"); a.emit(a.cmpi(9, 3)); a.bcond(1, "s_exit"); a.tailCall("__rt_sys_close");
+    }
+    a.label("s_exit"); a.emit(a.cmpi(9, 231)); a.bcond(1, "s_yield"); a.tailCall("__rt_sys_exit_group");
+    a.label("s_yield"); a.emit(a.cmpi(9, 24)); a.bcond(1, "s_enosys"); a.tailCall("__rt_sched_yield");
+    a.label("s_enosys"); a.emit(a.movn(0, 37, 0), a.RET); // -38 = -ENOSYS
+    a.fnEnd(f);
+  }
+  {
+    const f = a.fnStart(isMacos ? "__chkstk_darwin" : "__chkstk");
+    a.emit(0xA9BF2FEA, 0x910043EA); // stp x10, x11, [sp, #-16]!; add x10, sp, #16 (caller sp)
+    a.emit(isMacos ? a.movr(11, 9) : 0xD37CEDEB); // x11 = x9 (darwin bytes) | x15 << 4 (win64 16B units)
+    a.label("chk_loop");
+    a.emit(0xF140057F); a.bcond(3, "chk_done"); // cmp x11, #4096; b.lo chk_done
+    a.emit(0xD140054A, 0xF940015F, 0xD140056B); // sub x10, x10, #4096; ldr xzr, [x10]; sub x11, x11, #4096
+    a.br("chk_loop");
+    a.label("chk_done");
+    a.emit(0xCB0B014A, 0xF940015F, 0xA8C12FEA, a.RET); // sub x10, x10, x11; ldr xzr, [x10]; ldp x10, x11, [sp], #16; ret
+    a.fnEnd(f);
+  }
+  return a.finish();
+}
+
+// --- RISC-V 64 assembler with label patching ---
+function buildRv64BiTramps() {
+  const ws = [];
+  const defs = [];
+  const relas = [];
+  const locals = [];
+  const labels = new Map();
+  const fixups = [];
+  let tailSeq = 0;
+  const emit = (...xs) => { for (const w of xs) ws.push(w >>> 0); };
+  const label = (nm) => { labels.set(nm, ws.length * 4); };
+  const rtype = (op, rd, f3, r1, r2, f7) => (((f7 & 0x7f) << 25) | (r2 << 20) | (r1 << 15) | (f3 << 12) | (rd << 7) | op) >>> 0;
+  const itype = (op, rd, f3, r1, imm) => (((imm & 0xfff) << 20) | (r1 << 15) | (f3 << 12) | (rd << 7) | op) >>> 0;
+  const addi = (rd, r1, imm) => itype(0x13, rd, 0, r1, imm);
+  const slti = (rd, r1, imm) => itype(0x13, rd, 2, r1, imm);
+  const sltiu = (rd, r1, imm) => itype(0x13, rd, 3, r1, imm);
+  const xori = (rd, r1, imm) => itype(0x13, rd, 4, r1, imm);
+  const slli = (rd, r1, sh) => itype(0x13, rd, 1, r1, sh & 63);
+  const srli = (rd, r1, sh) => itype(0x13, rd, 5, r1, sh & 63);
+  const srai = (rd, r1, sh) => itype(0x13, rd, 5, r1, 0x400 | (sh & 63));
+  const add = (rd, r1, r2) => rtype(0x33, rd, 0, r1, r2, 0x00);
+  const sub = (rd, r1, r2) => rtype(0x33, rd, 0, r1, r2, 0x20);
+  const sll = (rd, r1, r2) => rtype(0x33, rd, 1, r1, r2, 0x00);
+  const slt = (rd, r1, r2) => rtype(0x33, rd, 2, r1, r2, 0x00);
+  const sltu = (rd, r1, r2) => rtype(0x33, rd, 3, r1, r2, 0x00);
+  const xorr = (rd, r1, r2) => rtype(0x33, rd, 4, r1, r2, 0x00);
+  const sra = (rd, r1, r2) => rtype(0x33, rd, 5, r1, r2, 0x20);
+  const orr = (rd, r1, r2) => rtype(0x33, rd, 6, r1, r2, 0x00);
+  const andr = (rd, r1, r2) => rtype(0x33, rd, 7, r1, r2, 0x00);
+  const mul = (rd, r1, r2) => rtype(0x33, rd, 0, r1, r2, 0x01);
+  const mulh = (rd, r1, r2) => rtype(0x33, rd, 1, r1, r2, 0x01);
+  const divr = (rd, r1, r2) => rtype(0x33, rd, 4, r1, r2, 0x01);
+  const remr = (rd, r1, r2) => rtype(0x33, rd, 6, r1, r2, 0x01);
+  const RET = 0x00008067;
+  const br = (f3, r1, r2, lbl) => { fixups.push([ws.length, f3, r1, r2, lbl]); emit(0x63); };
+  const tailCall = (dst) => {
+    const off = ws.length * 4;
+    const loc = `.Lt${tailSeq++}`;
+    locals.push([loc, off]);
+    emit(0x00000297, 0x00028067); // auipc t0, 0; jalr x0, 0(t0)
+    relas.push([off, dst, 23, 0]);     // R_RISCV_PCREL_HI20
+    relas.push([off + 4, loc, 24, 0]); // R_RISCV_PCREL_LO12_I
+  };
+  const fnStart = (nm) => ({ nm, start: ws.length * 4 });
+  const fnEnd = (f) => { defs.push([f.nm, f.start, ws.length * 4 - f.start]); };
+  // Load 0x5A45444249 into t1(x6); check reg via t0(x5)
+  const loadTagT1 = () => emit(
+    addi(6, 0, 0x5a4), slli(6, 6, 12), addi(6, 6, 0x544), slli(6, 6, 12),
+    addi(6, 6, 0x424), slli(6, 6, 4), addi(6, 6, 9),
+  );
+  const checkTag = (reg, lbl) => { emit(srli(5, reg, 24)); br(0, 5, 6, lbl); };
+
+  for (const [fn, dst] of [
+    ["s1_int_from_lit_str", "rtu_bi_from_lit_str"],
+    ["s1_int_to_dec", "rtu_bi_to_dec"],
+    ["s1_int_pow", "rtu_bi_pow"],
+    ["s1_int_return_main", "rtu_bi_return_main"],
+    ["s1_bi_box_if_reserved", "rtu_bi_box_if_reserved"],
+  ]) { const f = fnStart(fn); tailCall(dst); fnEnd(f); }
+  {
+    const f = fnStart("s1_int_dup");
+    loadTagT1(); checkTag(10, "dup_s"); emit(RET);
+    label("dup_s"); tailCall("rtu_bi_dup"); fnEnd(f);
+  }
+  {
+    const f = fnStart("s1_int_drop");
+    loadTagT1(); checkTag(10, "drop_s"); emit(addi(10, 0, 0), RET);
+    label("drop_s"); tailCall("rtu_bi_drop"); fnEnd(f);
+  }
+  { // add
+    const f = fnStart("s1_int_add_slow");
+    loadTagT1(); checkTag(10, "add_s"); checkTag(11, "add_s");
+    emit(add(7, 10, 11), slti(28, 11, 0), slt(29, 7, 10)); br(1, 28, 29, "add_s");
+    checkTag(7, "add_s"); emit(addi(10, 7, 0), RET);
+    label("add_s"); tailCall("rtu_bi_add"); fnEnd(f);
+  }
+  { // sub
+    const f = fnStart("s1_int_sub_slow");
+    loadTagT1(); checkTag(10, "sub_s"); checkTag(11, "sub_s");
+    emit(sub(7, 10, 11), slti(28, 11, 0), slt(29, 10, 7)); br(1, 28, 29, "sub_s");
+    checkTag(7, "sub_s"); emit(addi(10, 7, 0), RET);
+    label("sub_s"); tailCall("rtu_bi_sub"); fnEnd(f);
+  }
+  { // mul
+    const f = fnStart("s1_int_mul_slow");
+    loadTagT1(); checkTag(10, "mul_s"); checkTag(11, "mul_s");
+    emit(mul(7, 10, 11), mulh(28, 10, 11), srai(29, 7, 63)); br(1, 28, 29, "mul_s");
+    checkTag(7, "mul_s"); emit(addi(10, 7, 0), RET);
+    label("mul_s"); tailCall("rtu_bi_mul"); fnEnd(f);
+  }
+  { // neg
+    const f = fnStart("s1_int_neg_slow");
+    loadTagT1(); checkTag(10, "neg_s");
+    emit(addi(28, 0, 1), slli(28, 28, 63)); br(0, 10, 28, "neg_s");
+    emit(sub(7, 0, 10)); checkTag(7, "neg_s"); emit(addi(10, 7, 0), RET);
+    label("neg_s"); tailCall("rtu_bi_neg"); fnEnd(f);
+  }
+  { // div
+    const f = fnStart("s1_int_div_slow");
+    loadTagT1(); checkTag(10, "div_s"); checkTag(11, "div_s");
+    br(1, 11, 0, "div_nz"); emit(addi(10, 0, 0), RET);
+    label("div_nz"); emit(addi(28, 0, -1)); br(1, 11, 28, "div_go");
+    emit(addi(28, 0, 1), slli(28, 28, 63)); br(0, 10, 28, "div_s");
+    label("div_go"); emit(divr(7, 10, 11)); checkTag(7, "div_s"); emit(addi(10, 7, 0), RET);
+    label("div_s"); tailCall("rtu_bi_div"); fnEnd(f);
+  }
+  { // mod
+    const f = fnStart("s1_int_mod_slow");
+    loadTagT1(); checkTag(10, "mod_s"); checkTag(11, "mod_s");
+    br(1, 11, 0, "mod_nz"); emit(addi(10, 0, 0), RET);
+    label("mod_nz"); emit(addi(28, 0, -1)); br(1, 11, 28, "mod_go");
+    emit(addi(28, 0, 1), slli(28, 28, 63)); br(1, 10, 28, "mod_go");
+    emit(addi(10, 0, 0), RET);
+    label("mod_go"); emit(remr(7, 10, 11)); checkTag(7, "mod_s"); emit(addi(10, 7, 0), RET);
+    label("mod_s"); tailCall("rtu_bi_mod"); fnEnd(f);
+  }
+  { // cmp
+    const f = fnStart("s1_int_cmp_slow");
+    loadTagT1(); checkTag(10, "cmp_s"); checkTag(11, "cmp_s");
+    emit(addi(28, 0, 4)); br(1, 12, 28, "rc_ne"); emit(sub(10, 10, 11), sltiu(10, 10, 1), RET);
+    label("rc_ne"); emit(addi(28, 0, 5)); br(1, 12, 28, "rc_lt"); emit(sub(10, 10, 11), sltu(10, 0, 10), RET);
+    label("rc_lt"); emit(addi(28, 0, 12)); br(1, 12, 28, "rc_ge"); emit(slt(10, 10, 11), RET);
+    label("rc_ge"); emit(addi(28, 0, 13)); br(1, 12, 28, "rc_le"); emit(slt(10, 10, 11), xori(10, 10, 1), RET);
+    label("rc_le"); emit(addi(28, 0, 14)); br(1, 12, 28, "rc_gt"); emit(slt(10, 11, 10), xori(10, 10, 1), RET);
+    label("rc_gt"); emit(addi(28, 0, 15)); br(1, 12, 28, "rc_def"); emit(slt(10, 11, 10), RET);
+    label("rc_def"); emit(addi(10, 0, 0), RET);
+    label("cmp_s"); tailCall("rtu_bi_cmp"); fnEnd(f);
+  }
+  for (const [fn, dst, op] of [
+    ["s1_int_bitand", "rtu_bi_and", "and"],
+    ["s1_int_bitor", "rtu_bi_or", "or"],
+    ["s1_int_bitxor", "rtu_bi_xor", "xor"],
+  ]) {
+    const f = fnStart(fn); const sl = `${op}_s`;
+    loadTagT1(); checkTag(10, sl); checkTag(11, sl);
+    emit(op === "and" ? andr(7, 10, 11) : op === "or" ? orr(7, 10, 11) : xorr(7, 10, 11));
+    checkTag(7, sl); emit(addi(10, 7, 0), RET);
+    label(sl); tailCall(dst); fnEnd(f);
+  }
+  { // shl
+    const f = fnStart("s1_int_shl");
+    loadTagT1(); checkTag(10, "shl_s"); checkTag(11, "shl_s");
+    br(0, 10, 0, "shl_ret0"); br(0, 11, 0, "shl_ret0");
+    emit(addi(28, 0, 63)); br(7, 11, 28, "shl_s"); // bgeu a1, 63
+    emit(sll(7, 10, 11), sra(28, 7, 11)); br(1, 28, 10, "shl_s");
+    checkTag(7, "shl_s"); emit(addi(10, 7, 0), RET);
+    label("shl_ret0"); emit(RET);
+    label("shl_s"); tailCall("rtu_bi_shl"); fnEnd(f);
+  }
+  { // shr
+    const f = fnStart("s1_int_shr");
+    loadTagT1(); checkTag(10, "shr_s"); checkTag(11, "shr_s");
+    br(4, 11, 0, "shr_s"); // blt a1, 0
+    emit(addi(28, 0, 63)); br(6, 11, 28, "shr_go"); // bltu a1, 63
+    emit(srai(10, 10, 63), RET);
+    label("shr_go"); emit(sra(7, 10, 11)); checkTag(7, "shr_s"); emit(addi(10, 7, 0), RET);
+    label("shr_s"); tailCall("rtu_bi_shr"); fnEnd(f);
+  }
+  for (const [wi, f3, r1, r2, lbl] of fixups) {
+    if (!labels.has(lbl)) throw new Error(`RV64 unresolved label: ${lbl}`);
+    const d = labels.get(lbl) - wi * 4;
+    ws[wi] = (
+      (((d >> 12) & 1) << 31) |
+      (((d >> 5) & 0x3f) << 25) |
+      (r2 << 20) |
+      (r1 << 15) |
+      (f3 << 12) |
+      (((d >> 1) & 0xf) << 8) |
+      (((d >> 11) & 1) << 7) |
+      0x63
+    ) >>> 0;
+  }
+  return { text: wordsToBuf(ws), defs, relas, locals };
+}
+
+// --- x86_64 assembler with label patching (SysV & Win64) ---
+function makeX64Asm(pfx, brRelType, signedRelType) {
+  const bs = [];
+  const defs = [];
+  const relocs = [];
+  const labels = new Map();
+  const fixups = [];
+  const emit = (...xs) => { for (const b of xs) bs.push(b & 0xff); };
+  const label = (nm) => { labels.set(nm, bs.length); };
+  const fnStart = (nm) => ({ nm: pfx + nm, start: bs.length });
+  const fnEnd = (f) => { defs.push([f.nm, f.start, bs.length - f.start]); };
+  const tailCall = (dst) => {
+    emit(0xe9);
+    const off = bs.length;
+    emit(0, 0, 0, 0);
+    relocs.push([off, pfx + dst, brRelType, true]);
+  };
+  const leaRip = (symNm) => {
+    emit(0x48, 0x8d, 0x05);
+    const off = bs.length;
+    emit(0, 0, 0, 0);
+    relocs.push([off, pfx + symNm, signedRelType, true]);
+  };
+  const jcc32 = (op2, lbl) => { emit(0x0f, op2); fixups.push([bs.length, lbl]); emit(0, 0, 0, 0); };
+  const jmp32 = (lbl) => { emit(0xe9); fixups.push([bs.length, lbl]); emit(0, 0, 0, 0); };
+  const loadTagR11 = () => emit(0x49, 0xbb, 0x49, 0x42, 0x44, 0x45, 0x5a, 0, 0, 0);
+  const checkTagRax = (lbl) => { emit(0x49, 0x89, 0xc2, 0x49, 0xc1, 0xea, 0x18, 0x4d, 0x39, 0xda); jcc32(0x84, lbl); };
+  const finish = () => {
+    const buf = Buffer.from(bs);
+    for (const [off, lbl] of fixups) {
+      if (!labels.has(lbl)) throw new Error(`X64 unresolved label: ${lbl}`);
+      buf.writeInt32LE(labels.get(lbl) - (off + 4), off);
+    }
+    return { text: buf, defs, relocs };
+  };
+  return { emit, label, fnStart, fnEnd, tailCall, leaRip, jcc32, jmp32, loadTagR11, checkTagRax, finish };
+}
+
+function buildX64BiTramps(isWin64, pfx, brRelType) {
+  const x = makeX64Asm(pfx, brRelType, 0);
+  const checkArg0 = (lbl) => {
+    x.emit(...(isWin64 ? [0x49, 0x89, 0xca] : [0x49, 0x89, 0xfa]), 0x49, 0xc1, 0xea, 0x18, 0x4d, 0x39, 0xda);
+    x.jcc32(0x84, lbl);
+  };
+  const checkArg1 = (lbl) => {
+    x.emit(...(isWin64 ? [0x49, 0x89, 0xd2] : [0x49, 0x89, 0xf2]), 0x49, 0xc1, 0xea, 0x18, 0x4d, 0x39, 0xda);
+    x.jcc32(0x84, lbl);
+  };
+  const movRaxArg0 = () => x.emit(...(isWin64 ? [0x48, 0x89, 0xc8] : [0x48, 0x89, 0xf8]));
+
+  for (const [fn, dst] of [
+    ["s1_int_from_lit_str", "rtu_bi_from_lit_str"],
+    ["s1_int_to_dec", "rtu_bi_to_dec"],
+    ["s1_int_pow", "rtu_bi_pow"],
+    ["s1_int_return_main", "rtu_bi_return_main"],
+    ["s1_bi_box_if_reserved", "rtu_bi_box_if_reserved"],
+  ]) { const f = x.fnStart(fn); x.tailCall(dst); x.fnEnd(f); }
+  {
+    const f = x.fnStart("s1_int_dup");
+    x.loadTagR11(); checkArg0("dup_s"); movRaxArg0(); x.emit(0xc3);
+    x.label("dup_s"); x.tailCall("rtu_bi_dup"); x.fnEnd(f);
+  }
+  {
+    const f = x.fnStart("s1_int_drop");
+    x.loadTagR11(); checkArg0("drop_s"); x.emit(0x31, 0xc0, 0xc3);
+    x.label("drop_s"); x.tailCall("rtu_bi_drop"); x.fnEnd(f);
+  }
+  for (const [fn, dst, op] of [
+    ["s1_int_add_slow", "rtu_bi_add", "add"],
+    ["s1_int_sub_slow", "rtu_bi_sub", "sub"],
+    ["s1_int_mul_slow", "rtu_bi_mul", "mul"],
+  ]) {
+    const f = x.fnStart(fn); const sl = `${op}_s`;
+    x.loadTagR11(); checkArg0(sl); checkArg1(sl); movRaxArg0();
+    if (op === "add") x.emit(...(isWin64 ? [0x48, 0x01, 0xd0] : [0x48, 0x01, 0xf0]));
+    else if (op === "sub") x.emit(...(isWin64 ? [0x48, 0x29, 0xd0] : [0x48, 0x29, 0xf0]));
+    else x.emit(...(isWin64 ? [0x48, 0x0f, 0xaf, 0xc2] : [0x48, 0x0f, 0xaf, 0xc6]));
+    x.jcc32(0x80, sl); // jo
+    x.checkTagRax(sl); x.emit(0xc3);
+    x.label(sl); x.tailCall(dst); x.fnEnd(f);
+  }
+  { // neg
+    const f = x.fnStart("s1_int_neg_slow");
+    x.loadTagR11(); checkArg0("neg_s"); movRaxArg0();
+    x.emit(0x48, 0xf7, 0xd8); x.jcc32(0x80, "neg_s");
+    x.checkTagRax("neg_s"); x.emit(0xc3);
+    x.label("neg_s"); x.tailCall("rtu_bi_neg"); x.fnEnd(f);
+  }
+  { // div
+    const f = x.fnStart("s1_int_div_slow");
+    x.loadTagR11(); checkArg0("div_s"); checkArg1("div_s");
+    x.emit(0x31, 0xc0, ...(isWin64 ? [0x48, 0x85, 0xd2] : [0x48, 0x85, 0xf6]));
+    x.jcc32(0x85, "div_nz"); x.emit(0xc3);
+    x.label("div_nz");
+    x.emit(...(isWin64 ? [0x48, 0x83, 0xfa, 0xff] : [0x48, 0x83, 0xfe, 0xff]));
+    x.jcc32(0x85, "div_go");
+    x.emit(0x49, 0xba, 0, 0, 0, 0, 0, 0, 0, 0x80, ...(isWin64 ? [0x4c, 0x39, 0xd1] : [0x4c, 0x39, 0xd7]));
+    x.jcc32(0x84, "div_s");
+    x.label("div_go");
+    if (isWin64) {
+      x.emit(0x49, 0x89, 0xd1, 0x48, 0x89, 0xc8, 0x48, 0x99, 0x49, 0xf7, 0xf9); // r9=rdx; rax=rcx; cqo; idiv r9
+      x.checkTagRax("div_rest"); x.emit(0xc3);
+      x.label("div_rest"); x.emit(0x4c, 0x89, 0xca); // rdx=r9
+    } else {
+      x.emit(0x48, 0x89, 0xf8, 0x48, 0x99, 0x48, 0xf7, 0xfe);
+      x.checkTagRax("div_s"); x.emit(0xc3);
+    }
+    x.label("div_s"); x.tailCall("rtu_bi_div"); x.fnEnd(f);
+  }
+  { // mod
+    const f = x.fnStart("s1_int_mod_slow");
+    x.loadTagR11(); checkArg0("mod_s"); checkArg1("mod_s");
+    x.emit(0x31, 0xc0, ...(isWin64 ? [0x48, 0x85, 0xd2] : [0x48, 0x85, 0xf6]));
+    x.jcc32(0x85, "mod_nz"); x.emit(0xc3);
+    x.label("mod_nz");
+    x.emit(...(isWin64 ? [0x48, 0x83, 0xfa, 0xff] : [0x48, 0x83, 0xfe, 0xff]));
+    x.jcc32(0x85, "mod_go");
+    x.emit(0x49, 0xba, 0, 0, 0, 0, 0, 0, 0, 0x80, ...(isWin64 ? [0x4c, 0x39, 0xd1] : [0x4c, 0x39, 0xd7]));
+    x.jcc32(0x85, "mod_go"); x.emit(0xc3);
+    x.label("mod_go");
+    if (isWin64) {
+      x.emit(0x49, 0x89, 0xd1, 0x48, 0x89, 0xc8, 0x48, 0x99, 0x49, 0xf7, 0xf9, 0x48, 0x89, 0xd0);
+      x.checkTagRax("mod_rest"); x.emit(0xc3);
+      x.label("mod_rest"); x.emit(0x4c, 0x89, 0xca);
+    } else {
+      x.emit(0x48, 0x89, 0xf8, 0x48, 0x99, 0x48, 0xf7, 0xfe, 0x48, 0x89, 0xd0);
+      x.checkTagRax("mod_s"); x.emit(0xc3);
+    }
+    x.label("mod_s"); x.tailCall("rtu_bi_mod"); x.fnEnd(f);
+  }
+  { // cmp
+    const f = x.fnStart("s1_int_cmp_slow");
+    x.loadTagR11(); checkArg0("cmp_s"); checkArg1("cmp_s");
+    x.emit(0x31, 0xc0);
+    const cmpArgs = isWin64 ? [0x48, 0x39, 0xd1] : [0x48, 0x39, 0xf7];
+    const cases = [[4, 0x94, "xc_eq"], [5, 0x95, "xc_ne"], [12, 0x9c, "xc_lt"], [13, 0x9d, "xc_ge"], [14, 0x9e, "xc_le"], [15, 0x9f, "xc_gt"]];
+    for (let i = 0; i < cases.length; i++) {
+      const [cc, setOp, nm] = cases[i];
+      const nxt = i + 1 < cases.length ? cases[i + 1][2] : "xc_def";
+      x.label(nm);
+      x.emit(...(isWin64 ? [0x41, 0x83, 0xf8, cc] : [0x83, 0xfa, cc]));
+      x.jcc32(0x85, nxt);
+      x.emit(...cmpArgs, 0x0f, setOp, 0xc0, 0xc3);
+    }
+    x.label("xc_def"); x.emit(0xc3);
+    x.label("cmp_s"); x.tailCall("rtu_bi_cmp"); x.fnEnd(f);
+  }
+  for (const [fn, dst, op] of [
+    ["s1_int_bitand", "rtu_bi_and", "and"],
+    ["s1_int_bitor", "rtu_bi_or", "or"],
+    ["s1_int_bitxor", "rtu_bi_xor", "xor"],
+  ]) {
+    const f = x.fnStart(fn); const sl = `${op}_s`;
+    x.loadTagR11(); checkArg0(sl); checkArg1(sl); movRaxArg0();
+    if (op === "and") x.emit(...(isWin64 ? [0x48, 0x21, 0xd0] : [0x48, 0x21, 0xf0]));
+    else if (op === "or") x.emit(...(isWin64 ? [0x48, 0x09, 0xd0] : [0x48, 0x09, 0xf0]));
+    else x.emit(...(isWin64 ? [0x48, 0x31, 0xd0] : [0x48, 0x31, 0xf0]));
+    x.checkTagRax(sl); x.emit(0xc3);
+    x.label(sl); x.tailCall(dst); x.fnEnd(f);
+  }
+  { // shl
+    const f = x.fnStart("s1_int_shl");
+    x.loadTagR11(); checkArg0("shl_s"); checkArg1("shl_s");
+    x.emit(...(isWin64 ? [0x48, 0x85, 0xc9] : [0x48, 0x85, 0xff])); x.jcc32(0x84, "shl_ret0");
+    x.emit(...(isWin64 ? [0x48, 0x85, 0xd2] : [0x48, 0x85, 0xf6])); x.jcc32(0x84, "shl_ret0");
+    x.emit(...(isWin64 ? [0x48, 0x83, 0xfa, 0x3f] : [0x48, 0x83, 0xfe, 0x3f])); x.jcc32(0x83, "shl_s"); // jae
+    if (isWin64) {
+      x.emit(0x49, 0x89, 0xc9, 0x48, 0x89, 0xc8, 0x48, 0x89, 0xd1); // r9=rcx; rax=rcx; rcx=rdx
+      x.emit(0x48, 0xd3, 0xe0, 0x49, 0x89, 0xc2, 0x49, 0xd3, 0xfa, 0x4c, 0x89, 0xc9); // shl rax,cl; r10=rax; sar r10,cl; rcx=r9
+      x.emit(0x49, 0x39, 0xca); x.jcc32(0x85, "shl_s"); // cmp r10, rcx
+    } else {
+      x.emit(0x48, 0x89, 0xf8, 0x48, 0x89, 0xf1, 0x48, 0xd3, 0xe0);
+      x.emit(0x49, 0x89, 0xc2, 0x49, 0xd3, 0xfa, 0x49, 0x39, 0xfa); x.jcc32(0x85, "shl_s");
+    }
+    x.checkTagRax("shl_s"); x.emit(0xc3);
+    x.label("shl_ret0"); movRaxArg0(); x.emit(0xc3);
+    x.label("shl_s"); x.tailCall("rtu_bi_shl"); x.fnEnd(f);
+  }
+  { // shr
+    const f = x.fnStart("s1_int_shr");
+    x.loadTagR11(); checkArg0("shr_s"); checkArg1("shr_s");
+    x.emit(...(isWin64 ? [0x48, 0x85, 0xd2] : [0x48, 0x85, 0xf6])); x.jcc32(0x88, "shr_s"); // js
+    movRaxArg0();
+    x.emit(...(isWin64 ? [0x48, 0x83, 0xfa, 0x3f] : [0x48, 0x83, 0xfe, 0x3f])); x.jcc32(0x82, "shr_go"); // jb
+    x.emit(0x48, 0xc1, 0xf8, 0x3f, 0xc3);
+    x.label("shr_go");
+    if (isWin64) {
+      x.emit(0x49, 0x89, 0xc9, 0x48, 0x89, 0xd1, 0x48, 0xd3, 0xf8, 0x4c, 0x89, 0xc9);
+    } else {
+      x.emit(0x48, 0x89, 0xf1, 0x48, 0xd3, 0xf8);
+    }
+    x.checkTagRax("shr_s"); x.emit(0xc3);
+    x.label("shr_s"); x.tailCall("rtu_bi_shr"); x.fnEnd(f);
+  }
+  return x.finish();
+}
+
+function buildX64PrimsExt(isWin64, pfx, brRelType, signedRelType) {
+  const x = makeX64Asm(pfx, brRelType, signedRelType);
+  {
+    const f = x.fnStart("__rt_empty_arr_ptr");
+    x.leaRip("g_z13_empty_arr"); x.emit(0x48, 0x83, 0xc0, 0x10, 0xc3); x.fnEnd(f);
+  }
+  {
+    const f = x.fnStart("__rt_empty_str_ptr");
+    x.leaRip("g_z13_empty_str"); x.emit(0x48, 0x83, 0xc0, 0x10, 0xc3); x.fnEnd(f);
+  }
+  { const f = x.fnStart("s1_f64_to_bits"); x.emit(0x66, 0x48, 0x0f, 0x7e, 0xc0, 0xc3); x.fnEnd(f); }
+  {
+    const f = x.fnStart("s1_f64_from_bits");
+    x.emit(...(isWin64 ? [0x66, 0x48, 0x0f, 0x6e, 0xc1, 0xc3] : [0x66, 0x48, 0x0f, 0x6e, 0xc7, 0xc3]));
+    x.fnEnd(f);
+  }
+  {
+    const f = x.fnStart("__rt_i64_to_f64");
+    x.emit(...(isWin64 ? [0xf2, 0x48, 0x0f, 0x2a, 0xc1, 0xc3] : [0xf2, 0x48, 0x0f, 0x2a, 0xc7, 0xc3]));
+    x.fnEnd(f);
+  }
+  {
+    const f = x.fnStart("__rt_syscall6");
+    if (isWin64) {
+      // Win64: rcx=nr, rdx=a0, r8=a1, r9=a2, [rsp+40]=a3 -> rax=nr, rcx=a0, rdx=a1, r8=a2, r9=a3
+      x.emit(0x48, 0x89, 0xc8, 0x48, 0x89, 0xd1, 0x4c, 0x89, 0xc2, 0x4d, 0x89, 0xc8, 0x4c, 0x8b, 0x4c, 0x24, 0x28);
+    } else {
+      // SysV: rdi=nr, rsi=a0, rdx=a1, rcx=a2, r8=a3, r9=a4, [rsp+8]=a5
+      x.emit(0x48, 0x89, 0xf8, 0x48, 0x89, 0xf7, 0x48, 0x89, 0xd6, 0x48, 0x89, 0xca, 0x4c, 0x89, 0xc1, 0x4d, 0x89, 0xc8, 0x4c, 0x8b, 0x4c, 0x24, 0x08);
+    }
+    x.emit(0x48, 0x83, 0xf8, 9); x.jcc32(0x85, "xs_munmap");
+    if (!isWin64) {
+      x.emit(0x48, 0x83, 0xf9, 34); x.jcc32(0x85, "xs_mmap_go");
+      x.emit(0xb9, 0x02, 0x10, 0x00, 0x00); // mov ecx, 0x1002 (MAP_PRIVATE|MAP_ANON)
+      x.label("xs_mmap_go");
+    }
+    x.tailCall("__rt_sys_mmap");
+    x.label("xs_munmap"); x.emit(0x48, 0x83, 0xf8, 11); x.jcc32(0x85, "xs_mprot"); x.tailCall("__rt_sys_munmap");
+    x.label("xs_mprot"); x.emit(0x48, 0x83, 0xf8, 10); x.jcc32(0x85, "xs_write"); x.tailCall("__rt_sys_mprotect");
+    x.label("xs_write"); x.emit(0x48, 0x83, 0xf8, 1); x.jcc32(0x85, isWin64 ? "xs_exit" : "xs_read"); x.tailCall("__rt_sys_write");
+    if (!isWin64) {
+      x.label("xs_read"); x.emit(0x48, 0x85, 0xc0); x.jcc32(0x85, "xs_close"); x.tailCall("__rt_sys_read");
+      x.label("xs_close"); x.emit(0x48, 0x83, 0xf8, 3); x.jcc32(0x85, "xs_exit"); x.tailCall("__rt_sys_close");
+    }
+    x.label("xs_exit"); x.emit(0x48, 0x3d, 231, 0, 0, 0); x.jcc32(0x85, "xs_yield"); x.tailCall("__rt_sys_exit_group");
+    x.label("xs_yield"); x.emit(0x48, 0x83, 0xf8, 24); x.jcc32(0x85, "xs_enosys"); x.tailCall("__rt_sched_yield");
+    x.label("xs_enosys"); x.emit(0x48, 0xc7, 0xc0, 0xda, 0xff, 0xff, 0xff, 0xc3); // mov rax, -38; ret
+    x.fnEnd(f);
+  }
+  {
+    const f = x.fnStart(isWin64 ? "__chkstk" : "__chkstk_darwin");
+    x.emit(0x51, 0x50, 0x48, 0x8d, 0x4c, 0x24, 0x18); // push rcx; push rax; lea rcx, [rsp+24]
+    x.emit(0x48, 0x3d, 0x00, 0x10, 0x00, 0x00); x.jcc32(0x82, "xchk_done"); // cmp rax, 0x1000; jb done
+    x.label("xchk_loop");
+    x.emit(0x48, 0x81, 0xe9, 0x00, 0x10, 0x00, 0x00, 0x48, 0x85, 0x09); // sub rcx, 0x1000; test [rcx], rcx
+    x.emit(0x48, 0x2d, 0x00, 0x10, 0x00, 0x00, 0x48, 0x3d, 0x00, 0x10, 0x00, 0x00); // sub rax, 0x1000; cmp rax, 0x1000
+    x.jcc32(0x87, "xchk_loop"); // ja loop
+    x.label("xchk_done");
+    x.emit(0x48, 0x29, 0xc1, 0x48, 0x85, 0x09, 0x58, 0x59, 0xc3); // sub rcx, rax; test [rcx], rcx; pop rax; pop rcx; ret
+    x.fnEnd(f);
+  }
+  return x.finish();
+}
+
+if (targetId === "aarch64-linux") {
+  const tr = buildArm64BiTramps("", 282);
+  writeElf64TextObj(trampOut, 183, 0, tr.text, tr.defs, tr.relocs.map(([o, n, t]) => [o, n, t, 0]));
+  process.exit(0);
+}
+if (targetId === "riscv64-linux") {
+  const tr = buildRv64BiTramps();
+  writeElf64TextObj(trampOut, 243, 4, tr.text, tr.defs, tr.relas, tr.locals);
+  process.exit(0);
+}
+if (targetId === "x86_64-macos") {
+  const tr = buildX64BiTramps(false, "_", 2);
+  writeMacho64TextObj(trampOut, 0x01000007, 3, tr.text, tr.defs, tr.relocs);
+  if (primsExtOut) {
+    const pe = buildX64PrimsExt(false, "_", 2, 1);
+    writeMacho64TextObj(primsExtOut, 0x01000007, 3, pe.text, pe.defs, pe.relocs);
+  }
+  process.exit(0);
+}
+if (targetId === "aarch64-macos") {
+  const tr = buildArm64BiTramps("_", 2);
+  writeMacho64TextObj(trampOut, 0x0100000c, 0, tr.text, tr.defs, tr.relocs);
+  if (primsExtOut) {
+    const pe = buildArm64PrimsExt(true, "_", 2, 3, 4);
+    writeMacho64TextObj(primsExtOut, 0x0100000c, 0, pe.text, pe.defs, pe.relocs);
+  }
+  process.exit(0);
+}
+if (targetId === "x86_64-windows") {
+  const tr = buildX64BiTramps(true, "", 4);
+  writeCoff64TextObj(trampOut, 0x8664, tr.text, tr.defs, tr.relocs);
+  if (primsExtOut) {
+    const pe = buildX64PrimsExt(true, "", 4, 4);
+    writeCoff64TextObj(primsExtOut, 0x8664, pe.text, pe.defs, pe.relocs);
+  }
+  process.exit(0);
+}
+if (targetId === "aarch64-windows") {
+  const tr = buildArm64BiTramps("", 3);
+  writeCoff64TextObj(trampOut, 0xaa64, tr.text, tr.defs, tr.relocs);
+  if (primsExtOut) {
+    const pe = buildArm64PrimsExt(false, "", 3, 4, 6);
+    writeCoff64TextObj(primsExtOut, 0xaa64, pe.text, pe.defs, pe.relocs);
+  }
+  process.exit(0);
+}
+throw new Error(`emit_cross_z20a_tramp_and_prims_ext_objs: unsupported target ${targetId}`);
+NODE
+}
+
 stage_pure_rt_bundle_cross_target() {
   local target_id="$1"
   local compiler_bin="$2"
@@ -2842,6 +3847,142 @@ function redefineDefinedElf64Syms(objPath, pairs) {
   return true;
 }
 
+function redefineDefinedMacho64Syms(objPath, pairs) {
+  if (pairs.length === 0) return true;
+  const orig = fs.readFileSync(objPath);
+  if (orig.length < 32 || orig.readUInt32LE(0) !== 0xfeedfacf) return false;
+  const ncmds = orig.readUInt32LE(16);
+  const sizeofcmds = orig.readUInt32LE(20);
+  let symCmdOff = -1;
+  let off = 32;
+  const endCmds = Math.min(orig.length, 32 + sizeofcmds);
+  for (let i = 0; i < ncmds && off + 8 <= endCmds; i++) {
+    const cmd = orig.readUInt32LE(off);
+    const sz = orig.readUInt32LE(off + 4);
+    if (sz < 8 || off + sz > endCmds) break;
+    if (cmd === 0x02 && sz >= 24) { symCmdOff = off; break; }
+    off += sz;
+  }
+  if (symCmdOff < 0) return false;
+  const symOff = orig.readUInt32LE(symCmdOff + 8);
+  const nsyms = orig.readUInt32LE(symCmdOff + 12);
+  const strOff = orig.readUInt32LE(symCmdOff + 16);
+  const strSz = orig.readUInt32LE(symCmdOff + 20);
+  if (strOff + strSz !== orig.length) return false;
+  const renameMap = new Map(pairs);
+  const out = Buffer.from(orig);
+  const extraStrs = [];
+  let curStrLen = strSz;
+  const newOffs = new Map();
+  let changed = false;
+  for (let i = 0; i < nsyms; i++) {
+    const nlOff = symOff + i * 16;
+    const nType = out.readUInt8(nlOff + 4);
+    const nSect = out.readUInt8(nlOff + 5);
+    if ((nType & 0x0e) !== 0x0e || nSect === 0) continue; // defined N_SECT only
+    const nStrx = out.readUInt32LE(nlOff);
+    let end = strOff + nStrx;
+    while (end < strOff + strSz && orig[end] !== 0) end++;
+    const nm = orig.toString("utf8", strOff + nStrx, end);
+    const dst = renameMap.get(nm);
+    if (!dst) continue;
+    let dstOff = newOffs.get(dst);
+    if (dstOff === undefined) {
+      dstOff = curStrLen;
+      const b = Buffer.from(dst + "\0", "utf8");
+      extraStrs.push(b);
+      curStrLen += b.length;
+      newOffs.set(dst, dstOff);
+    }
+    out.writeUInt32LE(dstOff, nlOff);
+    changed = true;
+  }
+  if (!changed) return true;
+  out.writeUInt32LE(curStrLen, symCmdOff + 20);
+  fs.writeFileSync(objPath, Buffer.concat([out, ...extraStrs]));
+  return true;
+}
+
+function patchCoff64Syms(objPath, allRedefPairs, localizeSet, defRedefPairs) {
+  const orig = fs.readFileSync(objPath);
+  if (orig.length < 20) return false;
+  const mach = orig.readUInt16LE(0);
+  if (mach !== 0x8664 && mach !== 0xaa64) return false;
+  const symOff = orig.readUInt32LE(8);
+  const nsyms = orig.readUInt32LE(12);
+  const strOff = symOff + nsyms * 18;
+  if (strOff + 4 > orig.length) return false;
+  const strSz = orig.readUInt32LE(strOff);
+  if (strOff + strSz !== orig.length) return false;
+  const allMap = new Map(allRedefPairs);
+  const defMap = new Map(defRedefPairs);
+  const out = Buffer.from(orig);
+  const extraStrs = [];
+  let curStrLen = strSz;
+  const newOffs = new Map();
+  let changed = false;
+  const writeName = (off, dst) => {
+    const nb = Buffer.from(dst, "utf8");
+    if (nb.length <= 8) {
+      out.fill(0, off, off + 8);
+      nb.copy(out, off);
+    } else {
+      let dstOff = newOffs.get(dst);
+      if (dstOff === undefined) {
+        dstOff = curStrLen;
+        const b = Buffer.from(dst + "\0", "utf8");
+        extraStrs.push(b);
+        curStrLen += b.length;
+        newOffs.set(dst, dstOff);
+      }
+      out.writeUInt32LE(0, off);
+      out.writeUInt32LE(dstOff, off + 4);
+    }
+    changed = true;
+  };
+  for (let i = 0; i < nsyms; i++) {
+    const off = symOff + i * 18;
+    const sec = out.readInt16LE(off + 12);
+    const cls = out.readUInt8(off + 16);
+    const aux = out.readUInt8(off + 17);
+    let nm;
+    if (orig.readUInt32LE(off) === 0) {
+      const sRel = orig.readUInt32LE(off + 4);
+      let end = strOff + sRel;
+      while (end < strOff + strSz && orig[end] !== 0) end++;
+      nm = orig.toString("utf8", strOff + sRel, end);
+    } else {
+      let end = off;
+      while (end < off + 8 && orig[end] !== 0) end++;
+      nm = orig.toString("utf8", off, end);
+    }
+    let curNm = nm;
+    if (allMap.has(curNm)) {
+      curNm = allMap.get(curNm);
+      writeName(off, curNm);
+    }
+    let localized = false;
+    if (sec > 0 && cls === 2 && localizeSet.has(curNm)) {
+      out.writeUInt8(3, off + 16); // IMAGE_SYM_CLASS_STATIC
+      localized = true;
+      changed = true;
+    }
+    if (!localized && sec > 0 && defMap.has(curNm)) {
+      curNm = defMap.get(curNm);
+      writeName(off, curNm);
+    }
+    i += aux;
+  }
+  if (!changed) return true;
+  if (extraStrs.length > 0) {
+    out.writeUInt32LE(curStrLen, strOff);
+    fs.writeFileSync(objPath, Buffer.concat([out, ...extraStrs]));
+  } else {
+    fs.writeFileSync(objPath, out);
+  }
+  return true;
+}
+
 function discoverOptionalRuntimeUnits(dirPath) {
   if (!fs.existsSync(dirPath) || !fs.statSync(dirPath).isDirectory()) return [];
   const entries = fs.readdirSync(dirPath).filter((f) => f.endsWith(".zed")).sort();
@@ -2911,19 +4052,26 @@ async function mapPool(items, concurrency, fn) {
   fs.copyFileSync(path.join(tier0Dir, "zed_start.o"), startO);
   const primsO = path.join(objDir, "z20a_prims.o");
   const trampO = path.join(objDir, "z20a_bi_trampolines.o");
+  const needPrimsExt = targetId.endsWith("-macos") || targetId.endsWith("-windows");
+  const primsExtO = needPrimsExt ? path.join(objDir, "z20a_prims_ext.o") : "";
   fs.copyFileSync(path.join(tier0Dir, "z20a_prims.o"), primsO);
-  fs.copyFileSync(path.join(tier0Dir, "z20a_bi_trampolines.o"), trampO);
+  await run(
+    ["bash", "-c", 'ZED_BUILD_RELEASE_SOURCE_ONLY=1 source "$1" && emit_cross_z20a_tramp_and_prims_ext_objs "$2" "$3" "$4"', "_", path.join(repoRoot, "scripts/build_pure_zed_release.sh"), targetId, trampO, primsExtO],
+    repoRoot,
+  );
 
   if (tier0Only) {
-    const allMembers = [path.basename(primsO), path.basename(trampO)];
+    const allMembers = [path.basename(primsO), ...(needPrimsExt ? [path.basename(primsExtO)] : []), path.basename(trampO)];
     await run([arBin, "rcs", finalAr, ...allMembers], objDir);
     console.log(`==> Built cross-target Tier-0 pure-Zed archive (${targetId}): members=${allMembers.length} (${fs.statSync(finalAr).size} bytes)`);
     return;
   }
 
-  if (!objcopyBin) throw new Error("missing llvm-objcopy/objcopy for cross-target pure-Zed runtime compilation");
+  const isCoff = targetId.endsWith("-windows");
+  if (!isCoff && !objcopyBin) throw new Error("missing llvm-objcopy/objcopy for cross-target pure-Zed runtime compilation");
 
   const pfx = targetId.endsWith("-macos") ? "_" : "";
+  const primsHasBiZero = (await nmDefined(primsO)).has(`${pfx}g_s1_bigint_zero`);
   const isFile = (p) => fs.existsSync(p) && fs.statSync(p).isFile();
   const isDir = (p) => fs.existsSync(p) && fs.statSync(p).isDirectory();
   const gapDiscovered = discoverOptionalRuntimeUnits(gapDir);
@@ -3053,35 +4201,51 @@ async function mapPool(items, concurrency, fn) {
         if (!ownDeclared.has(s) && s !== `${pfx}_start` && s !== `${pfx}main`) toLoc.add(s);
       }
     }
-    if (entryRedefs.length > 0) {
-      const ocEnt = [objcopyBin];
-      for (const [oldS, newS] of entryRedefs) ocEnt.push("--redefine-sym", `${oldS}=${newS}`);
-      ocEnt.push(outO);
-      await run(ocEnt);
-    }
-    if (toLoc.size > 0) {
-      const lf = path.join(objDir, `${oname}.localize`);
-      fs.writeFileSync(lf, [...toLoc].sort().join("\n") + "\n", "utf8");
-      await run([objcopyBin, `--localize-symbols=${lf}`, outO]);
-    }
     const bareRedefs = [...redefMap.entries()].filter(([oldS]) => postEntryDefs.has(oldS) && !toLoc.has(oldS));
-    if (bareRedefs.length > 0 && !redefineDefinedElf64Syms(outO, bareRedefs)) {
-      const oc = [objcopyBin];
-      for (const [oldS, newS] of bareRedefs) oc.push("--redefine-sym", `${oldS}=${newS}`);
-      oc.push(outO);
-      await run(oc);
-    }
-    if (
+    const needBiZeroPatch =
       (oname === "z13_slab_rc.o" ||
         oname === "z20a_bigint_abi.o" ||
         oname === "z20a_bigint_bit_abi.o" ||
+        oname === "z20d_gap_s1_gap_map_borrow.o" ||
         oname === "z20d_gap_s1_gap_par_pool.o") &&
-      (await nmDefined(primsO)).has(`${pfx}g_s1_bigint_zero`)
-    ) {
-      const uOut = await run([nmBin, "-u", outO]);
-      const biAct = `${pfx}g_s1_bigint_active`;
-      if (uOut.split(/\r?\n/).some((ln) => ln.trim().split(/\s+/).pop() === biAct)) {
-        await run([objcopyBin, "--redefine-sym", `${biAct}=${pfx}g_s1_bigint_zero`, outO]);
+      primsHasBiZero;
+    const biAct = `${pfx}g_s1_bigint_active`;
+    const biZero = `${pfx}g_s1_bigint_zero`;
+
+    if (isCoff) {
+      const allRedefs = [...entryRedefs];
+      if (needBiZeroPatch) {
+        const uOut = await run([nmBin, "-u", outO]);
+        if (uOut.split(/\r?\n/).some((ln) => ln.trim().split(/\s+/).pop() === biAct)) {
+          allRedefs.push([biAct, biZero]);
+        }
+      }
+      if (!patchCoff64Syms(outO, allRedefs, toLoc, bareRedefs)) {
+        throw new Error(`patchCoff64Syms failed on ${outO}`);
+      }
+    } else {
+      if (entryRedefs.length > 0) {
+        const ocEnt = [objcopyBin];
+        for (const [oldS, newS] of entryRedefs) ocEnt.push("--redefine-sym", `${oldS}=${newS}`);
+        ocEnt.push(outO);
+        await run(ocEnt);
+      }
+      if (toLoc.size > 0) {
+        const lf = path.join(objDir, `${oname}.localize`);
+        fs.writeFileSync(lf, [...toLoc].sort().join("\n") + "\n", "utf8");
+        await run([objcopyBin, `--localize-symbols=${lf}`, outO]);
+      }
+      if (bareRedefs.length > 0 && !redefineDefinedElf64Syms(outO, bareRedefs) && !redefineDefinedMacho64Syms(outO, bareRedefs)) {
+        const oc = [objcopyBin];
+        for (const [oldS, newS] of bareRedefs) oc.push("--redefine-sym", `${oldS}=${newS}`);
+        oc.push(outO);
+        await run(oc);
+      }
+      if (needBiZeroPatch) {
+        const uOut = await run([nmBin, "-u", outO]);
+        if (uOut.split(/\r?\n/).some((ln) => ln.trim().split(/\s+/).pop() === biAct)) {
+          await run([objcopyBin, "--redefine-sym", `${biAct}=${biZero}`, outO]);
+        }
       }
     }
     return oname;
@@ -3094,7 +4258,13 @@ async function mapPool(items, concurrency, fn) {
     ["bash", "-c", 'ZED_BUILD_RELEASE_SOURCE_ONLY=1 source "$1" && emit_zabi_rt_ctx_v1_obj "$2" "$3"', "_", path.join(repoRoot, "scripts/build_pure_zed_release.sh"), targetId, rtCtxO],
     repoRoot,
   );
-  const allMembers = [...compiledMembers, path.basename(primsO), path.basename(trampO), path.basename(rtCtxO)];
+  const allMembers = [
+    ...compiledMembers,
+    path.basename(primsO),
+    ...(needPrimsExt ? [path.basename(primsExtO)] : []),
+    path.basename(trampO),
+    path.basename(rtCtxO),
+  ];
   await run([arBin, "rcs", finalAr, ...allMembers], objDir);
   console.log(
     `==> Built cross-target unified pure-Zed archive (${targetId}): ` +
