@@ -1,0 +1,469 @@
+//! Call-site parameter type inference for locally bound untyped lambdas and unannotated local functions
+//! (`PortCaps = []`, Item 56).
+//!
+//! When a bound lambda `f = (x) -> x` or unannotated local function `id(x) = x` still has `#any` parameters
+//! after contextual and body-operator inference, scans unshadowed calls to it in the enclosing block, unifies
+//! argument types across call sites, and reports `E_TYPE_MISMATCH` if call sites disagree.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import intern.interner.{SymId, interner_resolve_or_empty};
+import syntax.ast.{arena_block_stmts_no_tail, arena_block_tail, arena_decl, arena_expr, arena_stmt};
+import syntax.ast.decl_annot.{BindTarget};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.ids.{ExprId, StmtId};
+import stage1_driver.lam_ret_body.{eval_lam_body_ret_ty};
+import stage1_driver.lam_ret_guards.{
+    LamEnv,
+    lam_env_bind,
+    lam_lookup_ident_ty,
+    lam_method_arg_pts,
+    lam_pass_expr_inner,
+    lam_resolve_opt_s1,
+    lam_resolve_params_tys,
+    lam_unwrap_ann,
+    lam_unwrap_decl_id,
+};
+import stage1_driver.lam_ret_methods.{fresh_nested_env};
+import stage1_driver.lam_ret_ops.{lam_split_failures};
+import stage1_driver.lam_ret_pat.{
+    lam_bind_for_gen,
+    lam_bind_loop_init,
+    lam_bind_pat,
+    lam_bind_targets,
+    lam_env_init,
+    lam_stmt_bind_parts,
+};
+import stage1_driver.lam_ret_want.{find_want_pos, unwrap_single_non_atom};
+import stage1_driver.lower_call_typecheck.{s1_type_is_concrete_non_any, s1_types_sound_compat};
+import stage1_driver.lower_frames.{BlockStepFrame, LowerFrame, LowerRo, LowerVal};
+import stage1_driver.lower_int_fit.{is_int_ty};
+import stage1_driver.s1_types.{S1Type, s1_expand_alias, s1_type_describe};
+import stage1_driver.static_range_check_decl.{expr_children};
+import stage1_driver.types.{CompileErr, ModuleEnv, err_check};
+
+local MAX_CS_DEPTH = 32;
+
+local rn(ro: LowerRo, s: SymId) -> Utf8String = interner_resolve_or_empty(ro.it, s);
+
+/// Scan state accumulating inferred parameter types and the first type-conflict error.
+local struct CsAcc { pts: [S1Type], err: CompileErr | #none }
+
+local struct CsCfg { fn_name: Utf8String, pns: [Utf8String], orig_pts: [S1Type] }
+
+local unwrap_name_expr(ro: LowerRo, eid: ExprId) -> Utf8String {
+    cur = loop {
+        initial .e = eid;
+        initial .go = true;
+        while .go;
+        nxt = lam_pass_expr_inner(ro, .e);
+        if nxt >= 0 {
+            .e' = nxt;
+        } else {
+            .go' = false;
+        }
+    }.e;
+    match arena_expr(ro.arena, cur) { #name(s) -> rn(ro, s), _ -> "" }
+}
+
+local targets_shadow(ro: LowerRo, tgs: [BindTarget], fnm: Utf8String) -> bool = loop k {
+    initial .hit = false;
+    while k < tgs.len && !.hit;
+    .hit' = match tgs[k] { #name(s) -> rn(ro, s) == fnm, _ -> false };
+}.hit;
+
+local merge_callsite_ty(me: ModuleEnv, prev: S1Type, got: S1Type) -> S1Type | #conflict {
+    al = me.aliases;
+    (ep, eg) = (s1_expand_alias(al, prev), s1_expand_alias(al, got));
+    if eg is #any { prev } else if ep is #any { got } else if prev == got || ep == eg { prev } else {
+        match (ep, eg) {
+            (#array(#any), #array(_)) -> got,
+            (#array(_), #array(#any)) -> prev,
+            (#set(#any), #set(_)) -> got,
+            (#set(_), #set(#any)) -> prev,
+            (#map(#any, #any), #map(_, _)) -> got,
+            (#map(_, _), #map(#any, #any)) -> prev,
+            _ -> if is_int_ty(ep) && is_int_ty(eg) { if ep == eg then prev else #int } else {
+                g_to_p = s1_types_sound_compat(me, got, prev);
+                p_to_g = s1_types_sound_compat(me, prev, got);
+                if g_to_p && p_to_g {
+                    if s1_type_is_concrete_non_any(me, got) && !s1_type_is_concrete_non_any(me, prev) {
+                        got
+                    } else { prev }
+                } else if g_to_p { prev } else if p_to_g { got } else { #conflict }
+            },
+        }
+    }
+}
+
+local record_param_ty(
+    me: ModuleEnv,
+    cfg: CsCfg,
+    acc: CsAcc,
+    pi: int,
+    got: S1Type,
+) -> CsAcc = if !(acc.err is #none)
+    || pi < 0
+    || pi >= acc.pts.len
+    || pi >= cfg.orig_pts.len
+    || pi >= cfg.pns.len
+    || !(cfg.orig_pts[pi] is #any)
+    || got is #any { acc } else {
+    prev = acc.pts[pi];
+    pnm = cfg.pns[pi];
+    match merge_callsite_ty(me, prev, got) {
+        #conflict -> acc with {
+            err = err_check(
+                "E_TYPE_MISMATCH: conflicting argument types for parameter `"
+                    ++ pnm
+                    ++ "` of `"
+                    ++ cfg.fn_name
+                    ++ "`: `"
+                    ++ s1_type_describe(prev)
+                    ++ "` vs `"
+                    ++ s1_type_describe(got)
+                    ++ "`",
+            ),
+        },
+        merged -> acc with { pts = for k in 0..<acc.pts.len { if k == pi then merged else acc.pts[k] } },
+    }
+};
+
+local arg_param_idx(ro: LowerRo, pns: [Utf8String], args: [CallArg], j: int, off: int) -> int = if j < 0
+    || j >= args.len { j + off } else {
+    match args[j].label {
+        #none -> j + off,
+        ls -> {
+            lnm = rn(ro, ls);
+            hit = loop k {
+                initial .i = -1;
+                while k < pns.len && .i < 0;
+                .i' = if pns[k] == lnm then k else -1;
+            }.i;
+            if hit >= 0 then hit else j + off
+        },
+    }
+};
+
+local eval_call_arg_ty(ro: LowerRo, env: LamEnv, arg: CallArg) -> S1Type = match arg.value {
+    #none -> match arg.label { #none -> #any, ls -> lam_lookup_ident_ty(ro, env, rn(ro, ls)) },
+    ve -> eval_lam_body_ret_ty(ro, env, ve),
+};
+
+local apply_fn_expect(me: ModuleEnv, cfg: CsCfg, acc: CsAcc, fty: S1Type) -> CsAcc = match s1_expand_alias(
+    me.aliases,
+    unwrap_single_non_atom(me.aliases, fty),
+) {
+    #fn(wpts, _) -> if wpts.len != cfg.pns.len { acc } else {
+        loop k {
+            initial .a = acc;
+            while k < wpts.len && .a.err is #none;
+            .a' = record_param_ty(me, cfg, .a, k, wpts[k]);
+        }.a
+    },
+    _ -> acc,
+};
+
+local record_call_args(
+    ro: LowerRo,
+    env: LamEnv,
+    cfg: CsCfg,
+    acc: CsAcc,
+    args: [CallArg],
+    off: int,
+) -> CsAcc = loop j {
+    initial .a = acc;
+    while j < args.len && .a.err is #none;
+    pi = arg_param_idx(ro, cfg.pns, args, j, off);
+    .a' = record_param_ty(ro.mod_env, cfg, .a, pi, eval_call_arg_ty(ro, env, args[j]));
+}.a;
+
+local scan_call_cb_args(
+    ro: LowerRo,
+    cfg: CsCfg,
+    acc: CsAcc,
+    callee_nm: Utf8String,
+    args: [CallArg],
+) -> CsAcc {
+    me = ro.mod_env;
+    fidx = me.fn_by_name.get(callee_nm) else #notFound -> -1;
+    if fidx < 0 || fidx >= me.fns.len || me.fns[fidx].arity != args.len { acc } else {
+        sig = me.fns[fidx];
+        loop j {
+            initial .a = acc;
+            while j < args.len && .a.err is #none;
+            is_fn = match args[j].value {
+                #none -> match args[j].label { #none -> false, ls -> rn(ro, ls) == cfg.fn_name },
+                ve -> unwrap_name_expr(ro, ve) == cfg.fn_name,
+            };
+            if is_fn {
+                pi = arg_param_idx(ro, sig.param_names, args, j, 0);
+                if pi >= 0 && pi < sig.param_types.len {
+                    .a' = apply_fn_expect(me, cfg, .a, sig.param_types[pi]);
+                }
+            }
+        }.a
+    }
+}
+
+local scan_stmts(
+    ro: LowerRo,
+    env0: LamEnv,
+    cfg: CsCfg,
+    acc0: CsAcc,
+    stmts: [StmtId],
+    start: int,
+    tail: ExprId | #none,
+    d: int,
+) -> CsAcc {
+    st = loop i {
+        initial .idx = start;
+        initial .e = env0;
+        initial .a = acc0;
+        initial .stop = false;
+        while .idx < stmts.len && !.stop && .a.err is #none;
+        sid = gi(stmts, .idx, -1);
+        .idx' = .idx + 1;
+        match lam_stmt_bind_parts(ro, sid) {
+            (tgs, ty_opt, val_eid) -> {
+                a1 = scan_expr(ro, .e, cfg, .a, val_eid, d - 1);
+                a2 = if tgs.len == 1 && !(ty_opt is #none) && unwrap_name_expr(ro, val_eid) == cfg.fn_name {
+                    apply_fn_expect(ro.mod_env, cfg, a1, lam_resolve_opt_s1(ro, ty_opt))
+                } else { a1 };
+                .a' = a2;
+                if targets_shadow(ro, tgs, cfg.fn_name) {
+                    .stop' = true;
+                } else {
+                    vty = eval_lam_body_ret_ty(ro, .e, val_eid);
+                    .e' = lam_bind_targets(ro, .e, sid, tgs, ty_opt, val_eid, vty);
+                }
+            },
+            #none -> match arena_stmt(ro.arena, sid) {
+                #decl(did) -> match arena_decl(ro.arena, lam_unwrap_decl_id(ro, did)) {
+                    #function(f) -> {
+                        fnm = rn(ro, f.name);
+                        if fnm == cfg.fn_name {
+                            .stop' = true;
+                        } else {
+                            (fpns, fpts) = lam_resolve_params_tys(ro, f.params, []);
+                            if !fpns.any((p: Utf8String) -> p == cfg.fn_name) {
+                                fe = fresh_nested_env(.e.loc, fpns, fpts);
+                                .a' = scan_expr(ro, fe, cfg, .a, f.body, d - 1);
+                            }
+                            frt = lam_resolve_opt_s1(ro, f.ret_ty);
+                            .e' = lam_env_bind(.e, fnm, #fn(fpts, frt), -1);
+                        }
+                    },
+                    _ -> {},
+                },
+                (#expr(ee) | #tail(ee) | #while(ee) | #until(ee)) -> {
+                    .a' = scan_expr(ro, .e, cfg, .a, ee, d - 1);
+                },
+                #push(sp) -> {
+                    .a' = scan_expr(ro, .e, cfg, .a, sp.value, d - 1);
+                },
+                #return(es) -> {
+                    .a' = loop k {
+                        initial .ra = .a;
+                        while k < es.len && .ra.err is #none;
+                        .ra' = scan_expr(ro, .e, cfg, .ra, gi(es, k, -1), d - 1);
+                    }.ra;
+                },
+                #initial(si) -> {
+                    .a' = scan_expr(ro, .e, cfg, .a, si.value, d - 1);
+                    sh = match si.target {
+                        #typed(t) -> rn(ro, t.name) == cfg.fn_name,
+                        #names(ns) -> ns.any((s: SymId) -> rn(ro, s) == cfg.fn_name),
+                        _ -> false,
+                    };
+                    if sh {
+                        .stop' = true;
+                    } else {
+                        .e' = lam_bind_loop_init(ro, .e, si, eval_lam_body_ret_ty(ro, .e, si.value));
+                    }
+                },
+                _ -> {},
+            },
+        }
+    };
+    if st.stop || !(st.a.err is #none) { st.a } else {
+        match tail { #none -> st.a, te -> scan_expr(ro, st.e, cfg, st.a, te, d - 1) }
+    }
+}
+
+local scan_expr(ro: LowerRo, env: LamEnv, cfg: CsCfg, acc: CsAcc, eid: ExprId, d: int) -> CsAcc = if d <= 0
+    || eid < 0
+    || !(acc.err is #none) { acc } else {
+    me = ro.mod_env;
+    match arena_expr(ro.arena, eid) {
+        #call(c) -> {
+            cnm = unwrap_name_expr(ro, c.callee);
+            a1 = if cnm == cfg.fn_name && c.args.len == cfg.pns.len {
+                record_call_args(ro, env, cfg, acc, c.args, 0)
+            } else if cnm != "" { scan_call_cb_args(ro, cfg, acc, cnm, c.args) } else { acc };
+            a2 = scan_expr(ro, env, cfg, a1, c.callee, d - 1);
+            loop j {
+                initial .a = a2;
+                while j < c.args.len && .a.err is #none;
+                .a' = match c.args[j].value { #none -> .a, ve -> scan_expr(ro, env, cfg, .a, ve, d - 1) };
+            }.a
+        },
+        #methodCall(mc) -> {
+            a0 = scan_expr(ro, env, cfg, acc, mc.receiver, d - 1);
+            mnm = rn(ro, mc.method);
+            rty = eval_lam_body_ret_ty(ro, env, mc.receiver);
+            r_in = lam_split_failures(me.aliases, rty)[0];
+            a1 = if mnm == cfg.fn_name && 1 + mc.args.len == cfg.pns.len {
+                a_r = record_param_ty(me, cfg, a0, 0, rty);
+                record_call_args(ro, env, cfg, a_r, mc.args, 1)
+            } else { a0 };
+            loop j {
+                initial .a = a1;
+                initial .ts: [S1Type] = [];
+                while j < mc.args.len && .a.err is #none;
+                is_fn = match mc.args[j].value {
+                    #none -> match mc.args[j].label { #none -> false, ls -> rn(ro, ls) == cfg.fn_name },
+                    ve -> unwrap_name_expr(ro, ve) == cfg.fn_name,
+                };
+                a_cb = if is_fn {
+                    cpts = lam_method_arg_pts(me, r_in, mnm, j, mc.args.len, .ts);
+                    if cpts.len == cfg.pns.len { apply_fn_expect(me, cfg, .a, #fn(cpts, #any)) } else { .a }
+                } else { .a };
+                .a' = match mc.args[j].value {
+                    #none -> a_cb,
+                    ve -> scan_expr(ro, env, cfg, a_cb, ve, d - 1),
+                };
+                .ts' = .ts.push(eval_call_arg_ty(ro, env, mc.args[j]));
+            }.a
+        },
+        #block(blk) -> scan_stmts(
+            ro,
+            env,
+            cfg,
+            acc,
+            arena_block_stmts_no_tail(ro.arena, blk),
+            0,
+            arena_block_tail(ro.arena, blk),
+            d - 1,
+        ),
+        #lambda(lam) -> {
+            (lpns, lpts) = lam_resolve_params_tys(ro, lam.params, []);
+            if lpns.any((p: Utf8String) -> p == cfg.fn_name) { acc } else {
+                scan_expr(ro, fresh_nested_env(env.loc, lpns, lpts), cfg, acc, lam.body, d - 1)
+            }
+        },
+        #match(em) -> {
+            a0 = scan_expr(ro, env, cfg, acc, em.scrutinee, d - 1);
+            sty = eval_lam_body_ret_ty(ro, env, em.scrutinee);
+            loop k {
+                initial .a = a0;
+                while k < em.arms.len && .a.err is #none;
+                arm = em.arms[k];
+                e1 = lam_bind_pat(ro, env, sty, arm.pat, Set());
+                if !e1.loc.contains(cfg.fn_name) || env.loc.contains(cfg.fn_name) {
+                    a_g = match arm.guard { #none -> .a, ge -> scan_expr(ro, e1, cfg, .a, ge, d - 1) };
+                    .a' = scan_expr(ro, e1, cfg, a_g, arm.body, d - 1);
+                }
+            }.a
+        },
+        #for(ef) -> {
+            st = loop k {
+                initial .e = env;
+                initial .a = acc;
+                initial .sh = false;
+                while k < ef.gens.len && .a.err is #none;
+                g = ef.gens[k];
+                .a' = scan_expr(ro, .e, cfg, .a, g.iter, d - 1);
+                if g.binders.any(
+                    (b: BindTarget) -> match b { #name(s) -> rn(ro, s) == cfg.fn_name, _ -> false },
+                ) {
+                    .sh' = true;
+                } else {
+                    .e' = lam_bind_for_gen(ro, .e, g, eval_lam_body_ret_ty(ro, .e, g.iter));
+                }
+            };
+            if st.sh || !(st.a.err is #none) { st.a } else {
+                a1 = match ef.guard { #none -> st.a, ge -> scan_expr(ro, st.e, cfg, st.a, ge, d - 1) };
+                scan_expr(ro, st.e, cfg, a1, ef.body, d - 1)
+            }
+        },
+        #loop(lp) -> match arena_expr(ro.arena, lp.body) {
+            #block(blk) -> {
+                sh = match lp.step_var { #none -> false, s -> rn(ro, s) == cfg.fn_name };
+                if sh { acc } else {
+                    e1 = match lp.step_var { #none -> env, s -> lam_env_bind(env, rn(ro, s), #int, -1) };
+                    scan_stmts(
+                        ro,
+                        e1,
+                        cfg,
+                        acc,
+                        arena_block_stmts_no_tail(ro.arena, blk),
+                        0,
+                        arena_block_tail(ro.arena, blk),
+                        d - 1,
+                    )
+                }
+            },
+            _ -> acc,
+        },
+        _ -> {
+            ch = expr_children(ro.arena, eid);
+            loop k {
+                initial .a = acc;
+                while k < ch.len && .a.err is #none;
+                .a' = scan_expr(ro, env, cfg, .a, gi(ch, k, -1), d - 1);
+            }.a
+        },
+    }
+};
+
+local find_bound_lam_scope(ro: LowerRo, frames: [LowerFrame], eid: ExprId) -> (Utf8String, BlockStepFrame)
+    | #none = if eid >= 0 {
+    pos = find_want_pos(frames);
+    if pos.steps.len == 0 && pos.idx >= 0 && pos.idx < frames.len {
+        match frames[pos.idx] {
+            #afterBind(ab) -> if ab.targets.len == 1 && ab.ty is #none {
+                match ab.targets[0] { #name(s) -> (rn(ro, s), ab.rest), _ -> #none }
+            } else { #none },
+            _ -> #none,
+        }
+    } else { #none }
+} else if eid <= -2 && frames.len > 0 {
+    match frames[frames.len - 1] {
+        #blockStep(bf) -> match arena_decl(ro.arena, -(eid + 2)) {
+            #function(f) -> (rn(ro, f.name), bf),
+            _ -> #none,
+        },
+        _ -> #none,
+    }
+} else { #none };
+
+/// Infers remaining `#any` parameter types of a locally bound lambda or unannotated local function from its
+/// unshadowed call sites in the remaining enclosing block, returning `CompileErr` on conflicting call sites.
+infer_bound_lam_params_from_calls(
+    ro: LowerRo,
+    frames: [LowerFrame],
+    outer_env: Map(Utf8String, LowerVal),
+    eid: ExprId,
+    pns: [Utf8String],
+    pts0: [S1Type],
+) -> [S1Type] | CompileErr = match find_bound_lam_scope(ro, frames, eid) {
+    #none -> pts0,
+    (fn_name, bf) -> if fn_name == "" { pts0 } else {
+        env0 = lam_env_init(ro, outer_env, outer_env.keys(), -1, [], []);
+        env1 = lam_env_bind(env0, fn_name, #fn(pts0, #any), -1);
+        cfg = CsCfg(fn_name:, pns:, orig_pts: pts0);
+        res = scan_stmts(
+            ro,
+            env1,
+            cfg,
+            CsAcc(pts: pts0, err: #none),
+            bf.stmts,
+            bf.idx,
+            bf.tail,
+            MAX_CS_DEPTH,
+        );
+        match res.err { #err(e) -> #err(e), #none -> res.pts }
+    },
+};

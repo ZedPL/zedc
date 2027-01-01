@@ -9,6 +9,7 @@ import stage1_driver.ir_build.{irb_close_block, irb_emit, irb_emit_call_word_imm
 import stage1_driver.ir_opt_loop_tco_guard.{self_tail_args_match};
 import stage1_driver.lower_agg.{make_struct_agg};
 import stage1_driver.lower_box.{
+    box_val_to_word_env,
     lookup_struct_layout,
     s1_struct_is_scalarized,
     unbox_word_to_val,
@@ -16,13 +17,61 @@ import stage1_driver.lower_box.{
 };
 import stage1_driver.lower_foreign_call.{emit_foreign_fn_call};
 import stage1_driver.lower_call_typecheck.{cs_call_imm_for_sig};
-import stage1_driver.lower_frames.{AggVal, Emit, LowerVal};
+import stage1_driver.lower_frames.{AggVal, Emit, LowerRo, LowerVal};
 import stage1_driver.lower_ret.{emit_mark_pair_fields};
 import stage1_driver.lower_tco_guard.{sibling_tail_ok};
 import stage1_driver.rc_lower.{emit_mark_tagged_ty, emit_mark_word_ty};
 import stage1_driver.s1_tvar.{s1_sig_has_tvar, s1_subst_tvar, s1_type_has_tvar, s1_unify_call_tvars};
 import stage1_driver.s1_types.{S1Type, s1_assignable_env, s1_type_is_tagged};
-import stage1_driver.types.{CompileErr, FnSig, ModuleEnv};
+import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, empty_fn_sig, err_check};
+
+/// Emits a resolved call and retypes any generic `#tvar` return value in one step.
+emit_resolved_retype_raw(
+    me: ModuleEnv,
+    ctx: (bool, S1Type, int),
+    em: Emit,
+    sig: FnSig,
+    avs: [LowerVal],
+    flat: [int],
+    fl: (bool, bool),
+) -> (Emit, LowerVal, bool) | CompileErr = match emit_resolved_fn_call_raw(me, ctx, em, sig, flat, fl) {
+    #err(e) -> #err(e),
+    (em1, val, termed) -> match retype_generic_call_val(me, sig, avs, em1, val, termed) {
+        (e2, rv2) -> (e2, rv2, termed),
+    },
+};
+
+/// Checks cross-module visibility for a resolved method [fidx] (`S197`).
+check_method_vis_aux(ro: LowerRo, fidx: int, mnm: Utf8String) -> FnSig | CompileErr {
+    fns = ro.mod_env.fns;
+    sig = if fidx >= 0 && fidx < fns.len then fns[fidx] else empty_fn_sig();
+    if sig.is_local && sig.unit_idx != ro.unit_idx {
+        err_check("cannot call local method `" ++ mnm ++ "` from another module")
+    } else { sig }
+}
+
+/// Unwraps a statically total guarded array `.set` result `#tagged(_, np, [T] | #outOfBounds)`.
+unwrap_total_arr_set_aux(
+    me: ModuleEnv,
+    idx_total: bool,
+    method: Utf8String,
+    recv0: LowerVal,
+    em1: Emit,
+    rv: LowerVal,
+) -> (Emit, LowerVal) = if idx_total && method == "set" && recv0 is #arr(_, _, _) {
+    match rv {
+        #tagged(_, np, #union(ms)) -> if ms.len == 2 && ms[1] is #atom("outOfBounds") {
+            match ms[0] {
+                #array(ety2) -> (
+                    Emit(b: emit_mark_word_ty(me, em1.b, np, #array(ety2)), exts: em1.exts),
+                    #arr(np, ety2, -1),
+                ),
+                _ -> (em1, rv),
+            }
+        } else { (em1, rv) },
+        _ -> (em1, rv),
+    }
+} else { (em1, rv) };
 
 local emit_direct_call(em: Emit, sym_idx: int, flat_args: [int], ret_ir_ty: int, im: int) -> (Emit, int) {
     (b1, astart, alen) = irb_push_call_args(em.b, flat_args);
@@ -113,7 +162,7 @@ emit_resolved_fn_call_raw(
                     cs_im,
                 );
                 rv = match rt {
-                    #record(_, _) -> #boxed(c, rt),
+                    (#record(_, _) | #genericStruct(_, _)) -> #boxed(c, rt),
                     #array(ety) -> #arr(c, ety, -1),
                     _ -> #val(c, rt),
                 };
@@ -126,7 +175,9 @@ emit_resolved_fn_call_raw(
 local retype_tvar_val(me: ModuleEnv, em: Emit, rv: LowerVal, raw: S1Type, inst: S1Type) -> (
     Emit,
     LowerVal,
-) = if !s1_type_has_tvar(raw) || inst is #any || inst is #tvar(_) { (em, rv) } else if raw is #tvar(_) {
+) = if !s1_type_has_tvar(raw) || inst is #any { (em, rv) } else if inst is #tvar(_) {
+    match rv { #val(w, _) -> (em, #val(w, inst)), _ -> (em, rv) }
+} else if raw is #tvar(_) {
     match rv {
         #val(w, _) -> unbox_word_to_val(me, em with { b = emit_mark_word_ty(me, em.b, w, inst) }, w, inst),
         _ -> (em, rv),
@@ -158,4 +209,21 @@ retype_generic_call_val(
         #err(_) -> (em, val),
         sub -> retype_tvar_val(me, em, val, sig.ret_type, s1_subst_tvar(sub, sig.ret_type)),
     }
+};
+
+/// Looks up a method `Type.m` on a struct, generic struct, or alias receiver value.
+lookup_method_fidx_aux(me: ModuleEnv, r0: LowerVal, m: Utf8String) -> int | #notFound = match val_type_of(
+    r0,
+) {
+    (#struct(sn) | #genericStruct(sn, _)) -> me.methods.get(sn ++ "." ++ m),
+    #alias(an) -> me.methods.get(an ++ "." ++ m),
+    _ -> #notFound,
+};
+
+/// Boxes an aggregate `#tuple` return value from a user method call into a `#boxed` word.
+box_tuple_val_aux(me: ModuleEnv, em: Emit, val: LowerVal) -> (Emit, LowerVal) | CompileErr = match val {
+    #agg(ag) -> if ag.ty is #tuple(_) {
+        match box_val_to_word_env(me, em, val) { #err(e) -> #err(e), (eb, bp) -> (eb, #boxed(bp, ag.ty)) }
+    } else { (em, val) },
+    _ -> (em, val),
 };
