@@ -31827,11 +31827,23 @@ def keypathShowSinglePass (segs : List Bytes) : Bytes :=
 def keypathShowIter (segs : List Bytes) : Bytes :=
   iterAccum [[91], concatSep [44, 32] segs, [93]]
 
-def writeElseHandleSinglePass (hdr body : Bytes) : Bytes :=
-  concatEmpty [hdr, [32, 123, 32], body, [32, 125]]
+/-- The body and optional handler are decimal region IDs. Each arm is the complete
+escaped arm fragment, including its initial space, produced by the arm writer. -/
+def writeElseHandleSinglePass (body : Bytes) (arms : List Bytes) (dflt : Option Bytes) : Bytes :=
+  let target := match dflt with
+    | none => "none".toUTF8.data.toList
+    | some id => [114] ++ id
+  concatEmpty (["(else-handle r".toUTF8.data.toList, body, " (arms".toUTF8.data.toList] ++
+    arms ++ [") (default ".toUTF8.data.toList, target, "))".toUTF8.data.toList])
 
-def writeElseHandleIter (hdr body : Bytes) : Bytes :=
-  iterAccum [hdr, [32, 123, 32], body, [32, 125]]
+/-- The body and optional handler are decimal region IDs. Each arm is the complete
+escaped arm fragment, including its initial space, produced by the arm writer. -/
+def writeElseHandleIter (body : Bytes) (arms : List Bytes) (dflt : Option Bytes) : Bytes :=
+  let target := match dflt with
+    | none => "none".toUTF8.data.toList
+    | some id => [114] ++ id
+  iterAccum (["(else-handle r".toUTF8.data.toList, body, " (arms".toUTF8.data.toList] ++
+    arms ++ [") (default ".toUTF8.data.toList, target, "))".toUTF8.data.toList])
 
 /-- Theorem 1: Left-fold accumulation with prefix `acc` equals `acc ++ parts.flatten`. -/
 theorem foldl_append_eq_flatten (acc : Bytes) (parts : List Bytes) :
@@ -31910,9 +31922,15 @@ info: 'ZedVerify.ZirTextCodecLinear.keypath_show_equiv' depends on axioms: [prop
 #guard_msgs in
 #print axioms ZedVerify.ZirTextCodecLinear.keypath_show_equiv
 
-/-- Theorem 7: `write_else_handle_text` single-pass equals iterative formatting. -/
-theorem write_else_handle_equiv (hdr body : Bytes) :
-    writeElseHandleSinglePass hdr body = writeElseHandleIter hdr body :=
+example : writeElseHandleSinglePass [48] [] none =
+    "(else-handle r0 (arms) (default none))".toUTF8.data.toList := by decide
+
+example : writeElseHandleSinglePass [48] [" (arm \"eTag\" r4)".toUTF8.data.toList] (some [53]) =
+    "(else-handle r0 (arms (arm \"eTag\" r4)) (default r5))".toUTF8.data.toList := by decide
+
+/-- Theorem 7: Joining the writer's body, arm fragments and default agrees with appending them in order. -/
+theorem write_else_handle_equiv (body : Bytes) (arms : List Bytes) (dflt : Option Bytes) :
+    writeElseHandleSinglePass body arms dflt = writeElseHandleIter body arms dflt :=
   concat_empty_equiv_iter _
 
 /--
@@ -31921,11 +31939,16 @@ info: 'ZedVerify.ZirTextCodecLinear.write_else_handle_equiv' depends on axioms: 
 #guard_msgs in
 #print axioms ZedVerify.ZirTextCodecLinear.write_else_handle_equiv
 
-/-- Theorem 8: `write_else_handle_text` output byte length is `hdr.length + body.length + 5`. -/
-theorem write_else_handle_byte_len (hdr body : Bytes) :
-    (writeElseHandleSinglePass hdr body).length = hdr.length + body.length + 5 := by
-  simp [writeElseHandleSinglePass, concat_empty_byte_len]
-  omega
+/-- Theorem 8: The encoding adds 33 fixed punctuation bytes plus the selected default target. -/
+theorem write_else_handle_byte_len (body : Bytes) (arms : List Bytes) (dflt : Option Bytes) :
+    (writeElseHandleSinglePass body arms dflt).length =
+      33 + body.length + (arms.map List.length).sum +
+        (match dflt with | none => 4 | some id => 1 + id.length) := by
+  have fixed : "(else-handle r".utf8ByteSize = 14 ∧
+      " (arms".utf8ByteSize = 6 ∧ ") (default ".utf8ByteSize = 11 ∧
+      "))".utf8ByteSize = 2 ∧ "none".utf8ByteSize = 4 := by decide
+  cases dflt <;> simp [writeElseHandleSinglePass, concat_empty_byte_len, List.sum_append,
+    fixed.1, fixed.2.1, fixed.2.2.1, fixed.2.2.2.1, fixed.2.2.2.2] <;> omega
 
 /--
 info: 'ZedVerify.ZirTextCodecLinear.write_else_handle_byte_len' depends on axioms: [propext, Quot.sound]
