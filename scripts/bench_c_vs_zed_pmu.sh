@@ -1266,18 +1266,22 @@ measure_binary_scale() {
                     echo "${vllc%%|*}" >> "$llc_list"
                 else
                     if [[ "$HAVE_L1_EVENT" -eq 1 ]]; then
-                        if run_perf_stat_strict "$L1_EVENT" "$csv" "$bin" "$arg_str"; then
-                            local vl1
-                            vl1="$(parse_perf_csv_val "$csv" 'L1-dcache-load-misses')"
-                            echo "${vl1%%|*}" >> "$l1_list"
+                        if ! run_perf_stat_strict "$L1_EVENT" "$csv" "$bin" "$arg_str"; then
+                            M_PMU_ERR=2
+                            return 2
                         fi
+                        local vl1
+                        vl1="$(parse_perf_csv_val "$csv" 'L1-dcache-load-misses')"
+                        echo "${vl1%%|*}" >> "$l1_list"
                     fi
                     if [[ -n "$LLC_EVENT" ]]; then
-                        if run_perf_stat_strict "$LLC_EVENT" "$csv" "$bin" "$arg_str"; then
-                            local vllc
-                            vllc="$(parse_perf_csv_val "$csv" "${LLC_EVENT%%:*}")"
-                            echo "${vllc%%|*}" >> "$llc_list"
+                        if ! run_perf_stat_strict "$LLC_EVENT" "$csv" "$bin" "$arg_str"; then
+                            M_PMU_ERR=2
+                            return 2
                         fi
+                        local vllc
+                        vllc="$(parse_perf_csv_val "$csv" "${LLC_EVENT%%:*}")"
+                        echo "${vllc%%|*}" >> "$llc_list"
                     fi
                 fi
                 s=$((s + 1))
