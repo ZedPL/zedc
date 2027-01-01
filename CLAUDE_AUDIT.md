@@ -13,7 +13,8 @@ checks and the leak check switched on.
 
 Severity: P0 wrong answer or memory error; P1 supported feature broken; P2 edge case; P3 editorial.
 
-Items 11 to 13, 16, 20 to 27, 28 to 33 and 36 need the runtime archive rebuilt as well as the compiler.
+Items 11 to 13, 16, 20 to 27, 28 to 33, 36, 53, 55, 61, 74, 101b, 102 and 119
+need the runtime archive rebuilt as well as the compiler.
 
 The merge of `main` lost parts of items 2 and 5; `2245eee6d` restored them.
 
@@ -1113,6 +1114,38 @@ RED with a compiler from before that fix: 40047 and 40045 page faults. GREEN aft
 - Limits: the lines stay in memory until the program ends. Invalid UTF-8 is still not reported (item 119). The
   Windows version of `s1_verify_live_zero` does not release the list. The runtime archive must be rebuilt.
 
+### 119. Stop with an error when standard input is not valid UTF-8 (P2) - `691679343`
+
+- Location: `ug_stdin_lines` in `zed/prelude/rt_unified_pure/rt_unified_stdin.zed`.
+- Cause: the function split the bytes into lines without checking them, so a `Utf8String` from `m.stdin` could hold
+  invalid text. `06-ports-capabilities-and-units.md` says that `m.stdin` validates its input as UTF-8.
+- Fix: check the whole input once with `gl_valid_utf8`. Invalid input ends the program with status 1 and the message
+  `standard input: invalid UTF-8`, which is what `s1_stdin_lines`, the function the specification names, does.
+- RED: `test_claude_p119_stdin_utf8_rtg.sh` failed 14 of 22 checks; the seven kinds of invalid input were accepted
+  at both levels.
+- Tests: all 22 pass at `-O0` and `-O3`, including the first and last code points of each sequence length. p102 and
+  the corpus programs give the same results as before.
+- Changed behavior: programs that read input in another encoding through `m.stdin` now stop.
+- Limits: the runtime archive must be rebuilt.
+
+### 120. Reject the history of a loop instead of returning 0 (P0) - `4c92895f6`
+
+- Location: `finish_field_or_prop` in `stage1_driver/lower_agg.zed`, `finish_val_prop` in `lower_rt_coll.zed`,
+  `lower_read_facet_expr` in `lower_sym_ref.zed`.
+- Cause: `run::frames` and `run::len` on the result of a `loop` are not implemented, but two fallbacks accepted the
+  names `frames` and `len`: on a record they gave the constant 0, and on a number a field read at slot 0. So
+  `run::len`, `run::frames[t]` and the lookback `w::frames[t - 1]` built and gave 0 or unrelated values. When the loop
+  returned a list, `run::len` was the length of the list.
+- Fix: `::frames`, and `::len` on a `loop` or on a name bound to one, are rejected with the new error
+  `E_LOOP_HISTORY`, which names the workaround. The two fallbacks are gone, so `.len` on a record without that
+  field, on a number, on a truth value and on a function is an error.
+- RED: `test_claude_p120_loop_history_rtg.sh` failed 12 of 24 checks; each wrong use was accepted.
+- Tests: all 24 pass at `-O0` and `-O3`.
+- Changed behavior: `zed/corpus/15-spreadsheet.zed`, which printed wrong output, no longer builds. The same holds for
+  `zed/tests/loops_gen/frames_lookback.zed` (0 of its 4 tests passed) and `loop_exits.zed` (4 of 5).
+- Limits: the feature itself is still missing (item 121). `::len` of a loop result that went through a function call
+  or a data structure is not recognized and is the length of the value.
+
 ### 4, 18. Fixed on `main` in `44cfb81c6`
 
 - 4: `main` with a `Utf8String`, `bool`, `f64`, `u128`, list or tuple result was accepted and exited with an unrelated
@@ -1185,7 +1218,8 @@ comparisons ran the programs without input and missed these failures. All four a
 - `04`: prints `2` where the expected output has `2.0`, see item 101.
 - `07-json-parser`: now rejected, because its recursive grammar has no codec (item 96). Before, it built and
   printed wrong output.
-- `15-spreadsheet`: item 102. `19-bank-ledger`: item 103.
+- `15-spreadsheet`: now rejected, because it reads the history of a loop (items 120 and 121).
+- `19-bank-ledger`: correct since item 103.
 
 ### 68. `zedc fmt --check` prints the name of a missing file twice (P3)
 
@@ -1301,11 +1335,15 @@ types the result as the original map (`lam_ret_methods.zed:248`). Since item 103
 type already contains them; on every other map the failing edit is dropped without an error. Proposed fix: widen the
 result type. An analysis for this exists in `zed/selfhost/check/coll_ops/patch_splice.zed` but nothing calls it.
 
-### 119. `m.stdin` accepts invalid UTF-8 (P2)
+### 121. The history of a loop is specified but not built (P1)
 
-`06-ports-capabilities-and-units.md` says that `m.stdin` validates its input as UTF-8. The native runtime splits the
-bytes into lines and does not check them, so a `Utf8String` can hold invalid text. Proposed fix: check the input once
-in `ug_stdin_lines` and stop with the message that `s1_stdin_lines` already uses.
+`run::frames[t]`, `run::len` of a loop and the lookback form `w::frames[t - k].x` are described in
+`03-core-calculus-and-semantics/04-generations-and-recursion.md`, and
+`04-type-system-and-verification/04-facets-units-and-security.md` says that they are "Enforced & lowered
+end-to-end". The compiler has no lowering for them. Since item 120 they are an error; before, they gave 0 or an empty
+value. `zed/tests/loops_gen/frames_lookback.zed` passed 0 of its 4 tests. Code under `zed/selfhost/check/gen` and
+`zed/selfhost/check/elab/lower_gen` handles them, but no shipped program calls it. Proposed fix: rewrite such a loop to
+keep a hidden list of its steps and a step counter, or change the specification.
 
 ### 122. Test files without `main` that fail or do not compile (P2)
 
