@@ -204,6 +204,8 @@ zedc pin <PATH> [--check] [--repin]
 
 Execute inline `test { ... }` / `test reject` suites, property tests, mutation tests, hardening probes, proof replay, and optional `1x -> 8x` PMU scaling benchmarks.
 
+The tests are compiled like `zedc build` compiles a program (optimization level from `ZED_OPT_LEVEL`, default `2`), and each test runs in its own process with the reference-count and leak checks on. A false result, a leak, a crash, or a stack overflow fails only that test; a compile error in one test fails the whole file. `--compile-only` compiles the tests and does not run them.
+
 ```text
 zedc test <FILE> [OPTIONS]
 ```

@@ -1,0 +1,144 @@
+//! Lowering of calls to `@foreign` functions under the C calling convention.
+//!
+//! C leaves the upper bits of a register undefined when a value is narrower than 64 bits, and passes `float`
+//! in the low half of a float register. Zed keeps narrow integers extended to 64 bits and holds an `f32` as
+//! the bits of the equal `f64`, so arguments and results are converted here.
+
+PortCaps = [];
+
+import bytes_util.{gi};
+import ir.{IR_AND, IR_OR, TY_I64};
+import stage1_driver.ir_build.{irb_const_i64, irb_emit};
+import stage1_driver.ir_build_ext.{irb_emit_call_indirect};
+import stage1_driver.lower_box.{emit_rt_call, emit_rt_call_f64};
+import stage1_driver.lower_box_aux.{cabi_extend_word, cabi_word_type};
+import stage1_driver.lower_float_ieee.{emit_bits_to_f64, emit_f64_to_bits};
+import stage1_driver.lower_frames.{Emit, LowerVal};
+import stage1_driver.lower_union.{s1_lookup_struct_layout, s1_struct_is_scalarized_impl};
+import stage1_driver.rc_lower.{emit_mark_foreign_ret};
+import stage1_driver.s1_types.{S1Type, s1_type_describe, s1_type_is_tagged};
+import stage1_driver.types.{CompileErr, FnSig, ModuleEnv, err_check};
+
+local MASK32 = 4294967295;
+
+/// Upper half of a register that holds an `f32`. RISC-V requires these bits set; x86-64 and ARM64 ignore
+/// them.
+local F32_REG_HIGH = -4294967296;
+
+/// Returns arity `0..=13` for `__rt_raw_call0..13` raw indirect-call intrinsics, else `-1`.
+local raw_call_arity(sym: Utf8String) -> int {
+    n = sym.byte_len;
+    if n != 14 && n != 15 || !sym.starts_with("__rt_raw_call") { -1 } else if n == 14 {
+        d = sym.byte_at(13) else #outOfBounds -> @sentinel -1;
+        if d >= 48 && d <= 57 then d - 48 else -1
+    } else {
+        d0 = sym.byte_at(13) else #outOfBounds -> @sentinel -1;
+        d1 = sym.byte_at(14) else #outOfBounds -> @sentinel -1;
+        if d0 == 49 && d1 >= 48 && d1 <= 51 then 10 + d1 - 48 else -1
+    }
+}
+
+/// Number of argument words that a parameter of type [ty] takes in a direct call.
+local param_words(me: ModuleEnv, ty: S1Type) -> int = if s1_type_is_tagged(ty) { 2 } else {
+    match ty {
+        #intW(128, _) -> 2,
+        #struct(sn) -> {
+            sl = s1_lookup_struct_layout(me, sn);
+            if sl.name != "" && s1_struct_is_scalarized_impl(sl) then sl.fields.len else 1
+        },
+        _ -> 1,
+    }
+};
+
+/// Converts the `f32` arguments in [flat] from `f64` bits to a C `float` in a float register.
+local emit_f32_args(me: ModuleEnv, em: Emit, sig: FnSig, flat: [int]) -> (Emit, [int]) {
+    st = loop k {
+        initial .em = em;
+        initial .out: [int] = [];
+        initial .pos = 0;
+        while k < sig.param_types.len;
+        ty = cabi_word_type(me, sig.param_types[k]);
+        n = param_words(me, sig.param_types[k]);
+        .pos' = .pos + n;
+        if ty is #floatW("f32") && n == 1 {
+            (e1, w) = emit_rt_call(me.fns.len, .em, "s1_ecs_f64_bits_to_f32_bits", [gi(flat, .pos, 0)]);
+            (b2, hi) = irb_const_i64(e1.b, F32_REG_HIGH);
+            (b3, bits) = irb_emit(b2, IR_OR, TY_I64, w, hi, 0, 0, 0);
+            (e4, fv) = emit_bits_to_f64(me.fns.len, Emit(b: b3, exts: e1.exts), bits);
+            (.em', .out') = (e4, .out.push(fv));
+        } else {
+            .out' = .out ++ flat.slice(.pos, .pos + n);
+        }
+    };
+    (st.em, st.out ++ flat.slice(st.pos, flat.len))
+}
+
+/// Emits the C call and returns its result as one Zed word (or a float register when [sig] returns `f64`).
+/// The middle value is the result as the call left it.
+local emit_c_call(me: ModuleEnv, em: Emit, sig: FnSig, flat: [int]) -> (Emit, int, int) {
+    (fc, sym) = (me.fns.len, sig.foreign_c_name);
+    ty = cabi_word_type(me, sig.ret_type);
+    match ty {
+        #f64 -> {
+            (e1, fv) = emit_rt_call_f64(fc, em, sym, flat);
+            if s1_type_is_tagged(sig.ret_type) {
+                (e2, w) = emit_f64_to_bits(fc, e1, fv);
+                (e2, w, w)
+            } else { (e1, fv, fv) }
+        },
+        #floatW("f32") -> {
+            (e1, fv) = emit_rt_call_f64(fc, em, sym, flat);
+            (e2, bits) = emit_f64_to_bits(fc, e1, fv);
+            (b3, mask) = irb_const_i64(e2.b, MASK32);
+            (b4, lo) = irb_emit(b3, IR_AND, TY_I64, bits, mask, 0, 0, 0);
+            (e5, w) = emit_rt_call(fc, Emit(b: b4, exts: e2.exts), "s1_ecs_f32_bits_to_f64_bits", [lo]);
+            (e5, w, w)
+        },
+        _ -> {
+            (e1, raw) = emit_rt_call(fc, em, sym, flat);
+            (b2, w) = cabi_extend_word(e1.b, raw, if sig.foreign_ret_i32 then #intW(32, true) else ty);
+            (Emit(b: b2, exts: e1.exts), raw, w)
+        },
+    }
+}
+
+/// Describes the first parameter or result of [sig] whose float format has no C register form here, or `""`.
+local unsupported_float(me: ModuleEnv, sig: FnSig) -> Utf8String {
+    tys = sig.param_types.push(sig.ret_type);
+    loop k {
+        initial .bad = "";
+        while k < tys.len && .bad == "";
+        .bad' = match cabi_word_type(me, tys[k]) {
+            #floatW("f32") -> "",
+            #floatW(w) -> s1_type_describe(#floatW(w)),
+            _ -> "",
+        };
+    }.bad
+}
+
+/// Emits a call of the `@foreign` function [sig] with argument words [flat_args].
+emit_foreign_fn_call(me: ModuleEnv, em: Emit, sig: FnSig, flat_args: [int]) -> (Emit, LowerVal) | CompileErr {
+    ar = raw_call_arity(sig.foreign_c_name);
+    bad = unsupported_float(me, sig);
+    if ar >= 0 && flat_args.len == ar + 1 {
+        cargs = flat_args.slice(1, flat_args.len);
+        (b1, rv) = irb_emit_call_indirect(em.b, gi(flat_args, 0, 0), cargs, TY_I64);
+        (Emit(b: b1, exts: em.exts), #val(rv, sig.ret_type))
+    } else if bad != "" {
+        err_check(
+            "E_C_ABI: `@foreign` function `"
+                ++ sig.name
+                ++ "` takes or returns `"
+                ++ bad
+                ++ "`, which cannot be passed to C; use `f32` or `f64`",
+        )
+    } else {
+        (em1, cargs) = emit_f32_args(me, em, sig, flat_args);
+        (em2, raw, res) = emit_c_call(me, em1, sig, cargs);
+        (b3, lv) = if s1_type_is_tagged(sig.ret_type) {
+            (bt, z) = irb_const_i64(em2.b, 0);
+            (bt, #tagged(z, res, sig.ret_type))
+        } else { (em2.b, #val(res, sig.ret_type)) };
+        (Emit(b: emit_mark_foreign_ret(me, b3, raw, lv), exts: em2.exts), lv)
+    }
+}
