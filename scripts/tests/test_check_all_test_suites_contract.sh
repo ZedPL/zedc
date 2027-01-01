@@ -220,7 +220,7 @@ F_UNCALLED_FAIL="$TMP_ROOT/uncalled_test_fail.zed"
 cat > "$F_UNCALLED_FAIL" <<'EOF'
 PortCaps = [];
 // MOCK_MAIN_RC=0
-// MOCK_TEST_FN=test_forgotten_bug:0
+// MOCK_TEST_FN=zed$entry$test_forgotten_bug:0
 test_forgotten_bug() -> bool = false;
 main() -> int = 0;
 EOF

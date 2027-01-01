@@ -2074,6 +2074,16 @@ def discover_defined_text_symbols(obj_path):
     return syms
 
 
+def match_test_symbols(names, symbols):
+    matched = {}
+    for name in names:
+        for symbol in (name, f"zed$entry${name}"):
+            if symbol in symbols:
+                matched[name] = symbol
+                break
+    return matched
+
+
 def write_contract_harness_c(harness_c_path, has_main, main_contract, expected_exit, test_fn_syms):
     lines = [
         "#include <stdint.h>",
@@ -2082,8 +2092,12 @@ def write_contract_harness_c(harness_c_path, has_main, main_contract, expected_e
     ]
     if has_main:
         lines.append("extern int64_t zed_main(int64_t m);")
-    for fn in test_fn_syms:
-        lines.append(f"extern int64_t {fn}(void);")
+    for fn, symbol in test_fn_syms.items():
+        if symbol == fn:
+            lines.append(f"extern int64_t {fn}(void);")
+        else:
+            asm = "_" + symbol if is_macos_target else symbol
+            lines.append(f'extern int64_t {fn}(void) __asm__("{asm}");')
     lines.append("int main(int argc, char **argv) {")
     lines.append("    s1_init_argv(argc, argv);")
     if has_main:
@@ -2120,12 +2134,12 @@ def write_contract_harness_c(harness_c_path, has_main, main_contract, expected_e
 
 
 def write_contract_harness_zed(harness_zed_path, has_main, main_contract, expected_exit, test_fn_syms):
-    lines = ["PortCaps = [];"]
+    lines = ["PortCaps = [#foreign];"]
     if has_main:
         lines.append('@foreign("c", "__zed_user_main")')
         lines.append("local raw_user_main: (m: int) -> int;")
-    for idx_fn, fn in enumerate(test_fn_syms):
-        lines.append(f'@foreign("c", "{fn}")')
+    for idx_fn, symbol in enumerate(test_fn_syms.values()):
+        lines.append(f'@foreign("c", "{symbol}")')
         lines.append(f"local raw_test_fn_{idx_fn}: () -> int;")
     lines.append("main() -> int {")
     checks = []
@@ -2248,11 +2262,11 @@ def run_native_item(item):
         if not os.path.isfile(obj_path) or os.path.getsize(obj_path) <= 0:
             return (idx, "EMIT_FAIL", f"emit-obj exited 0 without producing non-empty object: {obj_path}")
 
-        extra_test_fns = []
+        extra_test_fns = {}
         use_custom_harness = False
         if can_run_test_fns:
             defined_syms = discover_defined_text_symbols(obj_path)
-            extra_test_fns = [fn for fn in c["pub_test_fns"] if fn in defined_syms]
+            extra_test_fns = match_test_symbols(c["pub_test_fns"], defined_syms)
             if not extra_test_fns:
                 return (
                     idx,
@@ -2269,7 +2283,7 @@ def run_native_item(item):
                     candidate_fns = c["uncalled_test_fns"]
             if candidate_fns:
                 defined_syms = discover_defined_text_symbols(obj_path)
-                extra_test_fns = [fn for fn in candidate_fns if fn in defined_syms]
+                extra_test_fns = match_test_symbols(candidate_fns, defined_syms)
             if main_contract == "ambiguous" and not extra_test_fns:
                 return (
                     idx,
