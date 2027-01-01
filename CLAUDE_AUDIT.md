@@ -729,6 +729,67 @@ RED with a compiler from before that fix: 40047 and 40045 page faults. GREEN aft
 - Test: `scripts/tests/test_claude_p82_wasm_box_field_retain_rtg.sh`.
 - Limits: none known.
 
+### 74. Containers built by generic functions own their elements (P0) - `f844a4605`
+
+- Location: every place that stores a word of type `T` in a container: list literal, `push`, `fold`, `loop`,
+  `for`, `map`, `scan`, map and indexed definitions, joins, `where`, structs, tuples, closures
+  (`lower_agg.zed`, `lower_for.zed`, `lower_coll_ext.zed`, `lower_box_tuple.zed`, `rc_lower.zed` and others),
+  and the wasm32 runtime's list `push` and `set` (`wasm_rt_embed_arr.zed`).
+- Cause: the "elements are counted references" flag was computed from the static type. For a type parameter
+  that gave a constant 0, so the container neither kept its elements alive nor released them. `mk(x: T) -> [T]
+  = [x]` called with text returned a list whose element was freed after the first read: the second read
+  printed other data. Structs, tuples and closures leaked instead. One cause, three symptoms: use after free
+  (item 74), leaks in generic functions (item 75) and the O3-only leak of a generic repeat, which this branch
+  had introduced (item 77). On wasm32, `push` and `set` also ignored the list's own flag, unlike the native
+  runtime.
+- Fix: new `rc_word_flag.zed`. For a word of unknown type the flag is computed at run time from the word
+  itself (`s1_word_rc_flag`, `s1_words_rc_flag`), with the test `s1_any_rc_dup` already uses. Known types are
+  unchanged. wasm32 `push` and `set` now merge the caller's flag with the list's flag and store the result, as
+  native does.
+- RED: 118 of the 350 checks of the new test fail before (wrong text, exit 86 for a leak, exit 134 on wasm32).
+- Test: `scripts/tests/test_claude_p74_generic_container_ownership_rtg.sh`: 18 ways to build a container, 5
+  element types (integers are the negative control), O0 and O3, strict reference counts and leak check, native
+  and wasm32.
+- Limits: the runtime archive must be rebuilt (two new symbols). A native integer of unknown type that equals
+  the address of a live object is taken for a reference, as in `s1_any_rc_dup` before. On wasm32, where
+  addresses are small numbers, that would be likely, so there the element is kept alive for good and never
+  freed: no wrong data, but such elements are not reclaimed. Structs of more than 48 words built in generic
+  functions can still leak. List building in a generic function costs about 11% more instructions.
+
+### 84. Accept generic functions in `zedc check` (P1) - `ac2a85714`
+
+- Location: `zed/selfhost/bins/zedc_host/host_type_check.zed`, `zed/selfhost/zedc_full/boot_type_check.zed`
+  and `zed/selfhost/zedc_full/builtin_type_names.zed`.
+- Cause: the unknown-type check of `zedc check` accepted a single-letter type parameter only inside a generic
+  struct. Generic functions declare no parameters (`id(x: T) -> T = x;`), so the letter was reported as an
+  unknown type, although `zedc build` accepts the same program and the specification
+  (`design/02-lexical-and-syntax/01-lexical-structure.md`) defines it as a type variable.
+- Fix: new module `signature_types.zed` lists the types written in a function's own signature. The letters
+  found there are type variables in scope for that function's signature and body, and nowhere else.
+- RED: `id(x: T) -> T = x;` passed `zedc build` and failed `zedc check` with an unknown-type error, on v35 and
+  on this branch before the fix.
+- Test: `scripts/tests/test_claude_p84_check_generic_functions_rtg.sh` (14 cases: generic functions, lists,
+  function types, bodies, imported functions; negative controls: a misspelled type, a letter that the
+  signature does not contain, a letter in a constant). Before: 7 fail. After: 14 pass.
+- Limits: type variables of the form `T1` are in the specification but are still rejected by the lowering.
+
+### 66. Check long `+`, `++` and `else if` chains without copying the work lists (P2) - `49750cd0c`
+
+- Location: `zed/selfhost/stage1_driver/`: `static_check.zed`, `static_check_aux.zed`, `static_ext.zed`,
+  `static_ext_calls.zed`, `static_ext_elem.zed`, `check_int_ranges.zed`.
+- Cause: the unit check of a binary operator inferred both operands again at every level of the chain, each
+  time with an empty cache, so a chain of n terms cost n^2. `is_unbound_exposed_block` copied its work list at
+  every step.
+- Fix: a chain of binary operators is checked once from its innermost operand outward, with one inference
+  cache for the whole chain; the inference function takes and returns that cache. The work list is now popped
+  in the form that keeps its reference count at 1.
+- RED (retired instructions, 8 times the input): `+` 49.9x, `++` 52.3x, `else if` 103.8x on v35.
+  After: 14.0x, 13.1x, 35.3x.
+- Test: `scripts/tests/test_claude_p69_check_chain_scaling_rtg.sh`, with negative controls showing that unit
+  errors at the start, middle and end of a chain are still reported.
+- Limits: still more than proportional. The remaining cost is in other walkers that copy their work lists
+  (audit item 78), so the test's limits are 20x, 20x and 45x, not the 9.5x target.
+
 ### 4, 18. Fixed on `main` in `44cfb81c6`
 
 - 4: `main` with a `Utf8String`, `bool`, `f64`, `u128`, list or tuple result was accepted and exited with an unrelated
@@ -785,15 +846,13 @@ Zed in the prelude.
   disagree. Rejecting `#any` in `serializeText` alone is not enough: the empty list `[]` also has the type
   `[#any]` and must still print.
 
-### 66. The time `zedc check` needs grows with the square of the length of an operator chain (P2)
+### 78. `zedc check` time still grows faster than the length of an operator chain (P2)
 
-- Measured (instructions): `n + n + ...` with 250, 500 and 1000 terms takes 14.5, 57 and 226 billion; `&&` is the
-  same; `++` takes 7.5, 28.8 and 113.6 billion; an `else if` chain of 250, 500, 1000 and 2000 branches takes 1.9,
-  7.2, 32.7 and 178 billion. The unmodified v35 compiler behaves the same way.
-- Cause (from reading the code): the range and unit checks compute facts about the whole left operand again at
-  every operator. See `eval_expr_iv_meta` in `static_range_eval.zed`, `proven_div` in
-  `s5_div_check_facts.zed` and `check_bin_ctx` in `static_check_aux.zed`.
-- Proposed fix: compute the facts of a chain once, from the innermost operand outward.
+Item 66 removed the largest quadratic steps. What is left is in checker passes that keep their work list in a
+list and copy it on each step (`fn_needs_unit_scan`, `check_s80_extra_calls`, `run_df_wl`, `run_worklist`, `scan_fx`
+and others), and in the lowering of long `&&` chains. Measured for 8 times the length: `+` 14.0 times the
+instructions, `++` 13.1, `else if` 35.3. The target is 9.5. Proposed fix: pop from the end of a list that has one
+owner, as in item 70.
 
 ### 67. Six programs in `zed/corpus` do not build (P2)
 
@@ -818,3 +877,13 @@ They fail on v35 and on this branch. `variants/20-taint-error` is meant to fail 
   reports the same.
 - Releases are built from `zed/selfhost/bins/zedc_cross/main.zed`, which builds.
 - Proposed fix: delete `cross_main.zed` if nothing uses it; otherwise handle the failure in `common.zed`.
+
+### 87. An unannotated generic function that compares its parameters is rejected (P2)
+
+`same(x: T, y: T) = x == y;` fails with "expected `int` in comparison lhs, got `T`"; with `-> bool` it builds.
+v35 does the same. Proposed fix: let the result inference treat a comparison as `bool` for type variables too.
+
+### 88. Calls of functions that take a generic struct and return its field type are rejected (P1)
+
+`get(b: Box(T)) -> T = b.v;` and `Box.get() -> T = this.v;` fail at the call with "expected `int`, got `T`".
+v35 does the same. Proposed fix: bind `T` from the type arguments of the struct when the call is typed.
