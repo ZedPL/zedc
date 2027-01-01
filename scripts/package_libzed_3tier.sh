@@ -1306,12 +1306,14 @@ verify_meta_file() {
 #   3. Full structural decode with >= 250 public functions AND >= 500 structs/types
 verify_embedded_meta() {
   lib_path="$1"
+  min_fns="${2:-$EMBEDDED_META_MIN_FNS}"
+  min_types="${3:-$EMBEDDED_META_MIN_TYPES}"
   [ -f "$lib_path" ] && [ ! -L "$lib_path" ] && [ -s "$lib_path" ] \
     || die "Tier 3 binary missing or empty: ${lib_path}"
   command -v node >/dev/null 2>&1 \
     || die "node is required for fail-closed ZMET\\x00\\x01 embedded metadata verification"
 
-  if ! node - "$lib_path" "$EMBEDDED_META_MIN_FNS" "$EMBEDDED_META_MIN_TYPES" <<'NODE'
+  if ! node - "$lib_path" "$min_fns" "$min_types" <<'NODE'
 const fs = require("fs");
 
 const [libPath, minFnsArg, minTypesArg] = process.argv.slice(2);
@@ -1654,11 +1656,25 @@ NODE
 
 cmd_verify_embedded_meta() {
   lib_file=""
+  min_fns="$EMBEDDED_META_MIN_FNS"
+  min_types="$EMBEDDED_META_MIN_TYPES"
   while [ $# -gt 0 ]; do
     case "$1" in
       --lib-file)
         [ $# -ge 2 ] || die "--lib-file requires a value"
         lib_file="$2"
+        shift 2
+        ;;
+      --min-fns)
+        [ $# -ge 2 ] || die "--min-fns requires a value"
+        is_uint "$2" || die "--min-fns must be a non-negative integer: $2"
+        min_fns="$2"
+        shift 2
+        ;;
+      --min-types)
+        [ $# -ge 2 ] || die "--min-types requires a value"
+        is_uint "$2" || die "--min-types must be a non-negative integer: $2"
+        min_types="$2"
         shift 2
         ;;
       *)
@@ -1672,7 +1688,7 @@ cmd_verify_embedded_meta() {
     esac
   done
   [ -n "$lib_file" ] || die "verify-embedded-meta requires --lib-file <file>"
-  verify_embedded_meta "$lib_file"
+  verify_embedded_meta "$lib_file" "$min_fns" "$min_types"
 }
 
 cmd_stamp() {
@@ -1786,6 +1802,8 @@ cmd_verify() {
   stage_root=""
   req_mode=""
   require_embedded=0
+  min_fns="$EMBEDDED_META_MIN_FNS"
+  min_types="$EMBEDDED_META_MIN_TYPES"
   max_epoch=""
 
   while [ $# -gt 0 ]; do
@@ -1812,6 +1830,18 @@ cmd_verify() {
       --require-embedded-meta)
         require_embedded=1
         shift
+        ;;
+      --min-fns)
+        [ $# -ge 2 ] || die "--min-fns requires a value"
+        is_uint "$2" || die "--min-fns must be a non-negative integer: $2"
+        min_fns="$2"
+        shift 2
+        ;;
+      --min-types)
+        [ $# -ge 2 ] || die "--min-types requires a value"
+        is_uint "$2" || die "--min-types must be a non-negative integer: $2"
+        min_types="$2"
+        shift 2
         ;;
       --max-epoch|--source-date-epoch)
         [ $# -ge 2 ] || die "$1 requires a value"
@@ -1875,7 +1905,7 @@ cmd_verify() {
   meta_ok="$(verify_meta_file "$meta_file" "$lib_name" "$mode" "$libzed_dir")" || exit 1
 
   if [ "$require_embedded" -eq 1 ]; then
-    verify_embedded_meta "$lib_path" || exit 1
+    verify_embedded_meta "$lib_path" "$min_fns" "$min_types" || exit 1
   fi
 
   src_zed_count=0

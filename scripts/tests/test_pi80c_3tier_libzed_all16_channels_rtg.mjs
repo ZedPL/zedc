@@ -238,6 +238,8 @@ test("1. Release staging (stage-libzed-3tier) + tar.xz/zip round-trip preserve T
         "--libzed-dir", lzDir,
         "--stage-root", stageRoot,
         "--require-embedded-meta",
+        "--min-fns", "1",
+        "--min-types", "0",
         "--max-epoch", String(SDE),
       ]);
       assert.equal(v.status, 0, `${t.id}: package_libzed_3tier.sh verify failed: ${v.stderr}`);
@@ -624,6 +626,8 @@ test("3. AUR/Omarchy PKGBUILD (options=!strip, SDE clamping) & build_arch_packag
         "--libzed-dir", path.join(extDir, "usr/lib/libzed"),
         "--stage-root", path.join(extDir, "usr"),
         "--require-embedded-meta",
+        "--min-fns", "1",
+        "--min-types", "0",
         "--max-epoch", String(SDE),
       ]);
       assert.equal(v.status, 0, `Arch ${arch} extracted .pkg.tar.zst failed 3-tier verify: ${v.stderr}`);

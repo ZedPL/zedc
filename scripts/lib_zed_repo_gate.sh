@@ -110,23 +110,27 @@ local to_hex(xs: [int]) -> Utf8String = loop i {
     .acc' = .acc ++ hex_nib(shr(b, 4)) ++ hex_nib(bitAnd(b, 15));
 }.acc;
 
-main() -> Utf8String = match emit_target_bundle_bytes("${target_id}", ${emit_stubs}) {
-    #unsupportedTarget(m) -> "ERR:" ++ m,
-    (b is CrossTargetBundle) -> {
-        st_part = loop i {
-            initial .acc = "";
-            while i < b.stubs.len;
-            st = b.stubs[i];
-            bs = loop j {
-                initial .bs: [int] = [];
-                while j < st.content.byte_len;
-                .bs' = .bs.push(st.content.byte_at(j) else #outOfBounds -> @sentinel 0);
-            }.bs;
-            .acc' = .acc ++ "|" ++ st.file_name ++ "=" ++ to_hex(bs);
-        }.acc;
-        "OK:" ++ to_hex(b.start_obj) ++ ":" ++ to_hex(b.prims_obj) ++ ":" ++ to_hex(b.tramp_obj) ++ st_part
-    },
-};
+main(m: MainArgs) -> int {
+    out = match emit_target_bundle_bytes("${target_id}", ${emit_stubs}) {
+        #unsupportedTarget(m_err) -> "ERR:" ++ m_err,
+        b -> {
+            st_part = loop i {
+                initial .acc = "";
+                while i < b.stubs.len;
+                st = b.stubs[i];
+                bs = loop j {
+                    initial .bs: [int] = [];
+                    while j < st.content.byte_len;
+                    .bs' = .bs.push(st.content.byte_at(j) else #outOfBounds -> @sentinel 0);
+                }.bs;
+                .acc' = .acc ++ "|" ++ st.file_name ++ "=" ++ to_hex(bs);
+            }.acc;
+            "OK:" ++ to_hex(b.start_obj) ++ ":" ++ to_hex(b.prims_obj) ++ ":" ++ to_hex(b.tramp_obj) ++ st_part
+        },
+    };
+    m.stdout <- out ++ "\n";
+    0
+}
 EOF
   local raw="" rc=0
   raw="$(cd "$repo_root" && "$comp" run --verified-only "$tmp_zed" 2>&1)" || rc=$?

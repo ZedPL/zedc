@@ -123,10 +123,10 @@ resolve_source_tag() {
     esac
   fi
   if [ -f "$REPO_ROOT/flake.nix" ]; then
-    ver="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$REPO_ROOT/flake.nix" | head -n 1)"
+    ver="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$REPO_ROOT/flake.nix" | awk 'NR==1{p=$0} END{if(p!="") print p}')"
   fi
   if [ -z "$ver" ] && [ -f "$VERSION_INFO_ZED" ]; then
-    ver="$(sed -n 's/^ZED_TOOL_VERSION:[[:space:]]*Utf8String[[:space:]]*=[[:space:]]*"\([^"]*\)";.*/\1/p' "$VERSION_INFO_ZED" | head -n 1)"
+    ver="$(sed -n 's/^ZED_TOOL_VERSION:[[:space:]]*Utf8String[[:space:]]*=[[:space:]]*"\([^"]*\)";.*/\1/p' "$VERSION_INFO_ZED" | awk 'NR==1{p=$0} END{if(p!="") print p}')"
   fi
   if [ -n "$ver" ]; then
     printf 'v%s\n' "${ver#v}"
@@ -4788,10 +4788,24 @@ emit_libzed_tier3_artifact() {
   mkdir -p "$(dirname "$out_lib")"
 
   local entry_zed=""
-  if [ -n "$src_dir" ] && [ -f "${src_dir}/lib.zed" ]; then
-    entry_zed="${src_dir}/lib.zed"
-  elif [ -n "$src_dir" ]; then
-    entry_zed="$(find "$src_dir" -type f -name '*.zed' ! -path '*/tests/*' ! -name '*_test.zed' ! -name '*_tests.zed' | LC_ALL=C sort | head -n 1)"
+  if [ -n "$src_dir" ]; then
+    case "$target_id" in
+      wasm32*)
+        if [ -f "${src_dir}/lib_wasi.zed" ]; then
+          entry_zed="${src_dir}/lib_wasi.zed"
+        elif [ -f "${src_dir}/lib.zed" ]; then
+          entry_zed="${src_dir}/lib.zed"
+        fi
+        ;;
+      *)
+        if [ -f "${src_dir}/lib.zed" ]; then
+          entry_zed="${src_dir}/lib.zed"
+        fi
+        ;;
+    esac
+    if [ -z "$entry_zed" ]; then
+      entry_zed="$(find "$src_dir" -type f -name '*.zed' ! -path '*/tests/*' ! -name '*_test.zed' ! -name '*_tests.zed' | LC_ALL=C sort | awk 'NR==1{p=$0} END{if(p!="") print p}')"
+    fi
   fi
   [ -n "$entry_zed" ] && [ -f "$entry_zed" ] \
     || die "emit_libzed_tier3_artifact: missing libzed .zed entry under '${src_dir}' (Node/C99 stubs removed)"
@@ -5351,7 +5365,7 @@ cmd_build_native() {
   fi
 
   boot_emit_mode="$(detect_emit_obj_mode "$bootstrap_bin" "$target_id")"
-  seed_version="$("$bootstrap_bin" --version 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
+  seed_version="$("$bootstrap_bin" --version 2>/dev/null | awk 'NR==1{gsub(/\r/,""); p=$0} END{if(p!="") print p}' || true)"
 
   local staged_pure_ar="" staged_pure_start=""
   stage_pure_rt_bundle "$stage_dir" "$bootstrap_bin" "" "$pure_rt_archive" "$pure_start_obj" 0 "$target_id"
@@ -6458,7 +6472,7 @@ cmd_build_wasi() {
     local wasi_sha256 host_seed_sha256 host_seed_ver
     wasi_sha256="$(sha256_file "$out_wasm" | tr '[:upper:]' '[:lower:]')"
     host_seed_sha256="$(sha256_file "$host_zedc" | tr '[:upper:]' '[:lower:]')"
-    host_seed_ver="$("$host_zedc" --version 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
+    host_seed_ver="$("$host_zedc" --version 2>/dev/null | awk 'NR==1{gsub(/\r/,""); p=$0} END{if(p!="") print p}' || true)"
     record_bootstrap_seed_provenance \
       "${out_wasm}.seed.json" \
       "$host_tgt" "wasm32-wasip1" "$tag_name" \
@@ -6816,7 +6830,7 @@ cmd_build_stage1() {
     fi
   fi
   boot_emit_mode="$(detect_emit_obj_mode "$bootstrap_bin" "$target_id")"
-  seed_version="$("$bootstrap_bin" --version 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
+  seed_version="$("$bootstrap_bin" --version 2>/dev/null | awk 'NR==1{gsub(/\r/,""); p=$0} END{if(p!="") print p}' || true)"
 
   local pure_rt_stage="$build_dir/pure_rt_stage"
   _CLEANUP_SRC_STAGE="$build_dir"
@@ -6866,8 +6880,8 @@ cmd_check_version_sync() {
   [ -f "$flake_file" ] || die "flake.nix not found: ${flake_file}"
   [ -f "$version_file" ] || die "version_info.zed not found: ${version_file}"
   local flake_ver zed_ver
-  flake_ver="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$flake_file" | head -n 1)"
-  zed_ver="$(sed -n 's/^ZED_TOOL_VERSION:[[:space:]]*Utf8String[[:space:]]*=[[:space:]]*"\([^"]*\)";.*/\1/p' "$version_file" | head -n 1)"
+  flake_ver="$(sed -n 's/^[[:space:]]*version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$flake_file" | awk 'NR==1{p=$0} END{if(p!="") print p}')"
+  zed_ver="$(sed -n 's/^ZED_TOOL_VERSION:[[:space:]]*Utf8String[[:space:]]*=[[:space:]]*"\([^"]*\)";.*/\1/p' "$version_file" | awk 'NR==1{p=$0} END{if(p!="") print p}')"
   [ -n "$flake_ver" ] || die "could not extract version from ${flake_file}"
   [ -n "$zed_ver" ] || die "could not extract ZED_TOOL_VERSION from ${version_file}"
   validate_release_tag "$flake_ver" >/dev/null
@@ -7886,7 +7900,7 @@ NODE
   }
 
   local stage0_ver
-  stage0_ver="$("$stage0" --version 2>/dev/null | head -n 1 | tr -d '\r\n' || true)"
+  stage0_ver="$("$stage0" --version 2>/dev/null | awk 'NR==1{gsub(/\r/,""); p=$0} END{if(p!="") print p}' || true)"
 
   local boot_libzed_dir=""
   for cand in \
