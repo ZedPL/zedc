@@ -2312,14 +2312,13 @@ def run_native_item(item):
             return (idx, "MISSING_TEST_EXPORT", "no exported symbol for " + ", ".join(missing))
 
         if zero_c_shim:
-            user_objs = [obj_path]
+            if kind == "runnable_main":
+                if not objcopy_bin:
+                    return (idx, "LINK_FAIL", "objcopy is required for custom contract harness in --zero-c-shim mode")
+                p_oc = run_with_timeout([objcopy_bin, "--redefine-sym", "zed_main=__zed_user_main", obj_path])
+                if p_oc.returncode != 0:
+                    return (idx, "LINK_FAIL", f"objcopy redefine failed: {(p_oc.stdout + p_oc.stderr).strip()[:200]}")
             if use_custom_harness:
-                if kind == "runnable_main":
-                    if not objcopy_bin:
-                        return (idx, "LINK_FAIL", "objcopy is required for custom contract harness in --zero-c-shim mode")
-                    p_oc = run_with_timeout([objcopy_bin, "--redefine-sym", "zed_main=__zed_user_main", obj_path])
-                    if p_oc.returncode != 0:
-                        return (idx, "LINK_FAIL", f"objcopy redefine failed: {(p_oc.stdout + p_oc.stderr).strip()[:200]}")
                 write_contract_harness_zed(
                     harness_zed,
                     has_main=(kind == "runnable_main"),
@@ -2333,7 +2332,9 @@ def run_native_item(item):
                 if p_he.returncode != 0:
                     out = (p_he.stdout + "\n" + p_he.stderr).strip()
                     return (idx, "LINK_FAIL", f"pure-Zed harness emit-obj failed: {out[:200]}")
-                user_objs = [harness_o, obj_path]
+                entry_obj = harness_o
+            else:
+                entry_obj = shared_zero_obj
             link_cmd = [
                 ld_bin,
                 "-static",
@@ -2342,7 +2343,8 @@ def run_native_item(item):
                 "-e",
                 "_start",
                 pure_start_obj,
-                *user_objs,
+                entry_obj,
+                obj_path,
                 "--start-group",
                 pure_rt_archive,
                 "--end-group",
@@ -2422,6 +2424,19 @@ failures = []
 if action in ("check_only", "run_tests", "run_rtg"):
     work_items = [(i, classified[i]) for i in sorted(selected_indices)]
     worker_fn = run_check_item if action == "check_only" else run_native_item
+    # Check the full main return value before the OS truncates it to an exit byte.
+    # All ordinary zero-convention mains can reuse one compiled checker.
+    shared_zero_obj = os.path.join(work_dir, "zero_contract.o")
+    if zero_c_shim and is_native_run_action and any(
+        item["kind"] == "runnable_main"
+        and (effective_exit_conv == "zero" or item["main_contract"] == "exit_zero")
+        for _, item in work_items
+    ):
+        shared_src = os.path.join(work_dir, "zero_contract.zed")
+        write_contract_harness_zed(shared_src, True, "exit_zero", 0, {})
+        result = run_with_timeout(build_emit_cmd(emit_obj_mode, shared_src, shared_zero_obj))
+        if result.returncode != 0 or not os.path.isfile(shared_zero_obj):
+            sys.exit(f"ERROR: could not build zero-exit contract harness: {result.stdout}{result.stderr}")
     with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as ex:
         for idx, status, detail in ex.map(worker_fn, work_items):
             outcomes[idx] = (status, detail)
