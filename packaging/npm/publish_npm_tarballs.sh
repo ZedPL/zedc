@@ -116,8 +116,17 @@ publish_if_missing() {
 
 if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
   if [ "$DRY_RUN" -eq 0 ]; then
-    printf '//registry.npmjs.org/:_authToken=%s\n' "$NODE_AUTH_TOKEN" > ~/.npmrc
-    chmod 600 ~/.npmrc
+    original_config="${npm_config_userconfig:-${NPM_CONFIG_USERCONFIG:-$HOME/.npmrc}}"
+    temp_config="$(mktemp "${TMPDIR:-/tmp}/zedpl-npmrc.XXXXXX")"
+    trap 'rm -f -- "$temp_config"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+    if [ -f "$original_config" ]; then
+      cat "$original_config" > "$temp_config"
+    fi
+    printf '\n//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}\n' >> "$temp_config"
+    export npm_config_userconfig="$temp_config" NPM_CONFIG_USERCONFIG="$temp_config"
     npm install -g "npm@${NPM_STAGE_VERSION}" # `npm stage` requires npm 12+
   fi
   for tgz in "${PLATFORM_TGZS[@]}"; do
