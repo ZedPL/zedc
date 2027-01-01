@@ -258,21 +258,14 @@ console.log(`==> Citation audit PASS (${checkedFiles} file(s), ${checkedSyms} he
 NODE_CITATIONS
 }
 
-cleanup_self_test() {
-  if [ -d /tmp/zed_lean_selftest ]; then
-    rm -rf --one-file-system --preserve-root=all /tmp/zed_lean_selftest
-  fi
-}
-
-run_self_test() {
+run_self_test() (
   local checker="${SCRIPT_DIR}/check_lean_proofs.sh"
-  cleanup_self_test
-  mkdir -p /tmp/zed_lean_selftest
-  local tmp_dir="/tmp/zed_lean_selftest"
+  local tmp_dir
+  tmp_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_lean_selftest.XXXXXXXX")"
+  trap 'rm -rf --one-file-system --preserve-root=all -- "${tmp_dir}"' EXIT
   trap 'exit 129' HUP
   trap 'exit 130' INT
   trap 'exit 143' TERM
-  trap cleanup_self_test EXIT
 
   local pass=0 fail=0
 
@@ -684,7 +677,7 @@ L4EOF
 
   echo "==> Self-test summary: PASS=${pass}, FAIL=${fail}"
   [ "${fail}" -eq 0 ]
-}
+)
 
 if [ "${SELF_TEST}" -eq 1 ]; then
   run_self_test
