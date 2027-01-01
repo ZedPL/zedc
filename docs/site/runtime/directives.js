@@ -258,14 +258,25 @@ export function writeBindingValue(code, varName, newExpr) {
  * strips those directive lines from `visibleCode` before displaying to the user.
  */
 export function parseDirectives(rawSource) {
-  const lines = String(rawSource ?? '').split('\n');
+  const source = String(rawSource ?? '');
+  const lines = source.split('\n');
+  const commentStarts = new Set(tokenizeSource(source)
+    .filter((tok) => tok.cls === 'comment')
+    .map((tok) => tok.start));
   const controls = [];
   const outputs = [];
   const visible = [];
 
+  let lineStart = 0;
   for (const line of lines) {
-    const trimmed = line.trim();
-    const ctrlMatch = /^\/\/\s*@control\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)(.*)$/.exec(trimmed);
+    const trimmed = line.trimStart();
+    const firstToken = lineStart + line.length - trimmed.length;
+    lineStart += line.length + 1;
+    if (!trimmed.startsWith('//') || !commentStarts.has(firstToken)) {
+      visible.push(line);
+      continue;
+    }
+    const ctrlMatch = /^\/\/\s*@control\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)(.*)$/.exec(trimmed.trimEnd());
     if (ctrlMatch) {
       const [, name, kind, rest] = ctrlMatch;
       const attrs = parseAttrMap(rest);
@@ -284,7 +295,7 @@ export function parseDirectives(rawSource) {
       continue;
     }
 
-    const outMatch = /^\/\/\s*@output\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)(.*)$/.exec(trimmed);
+    const outMatch = /^\/\/\s*@output\s+([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z_][A-Za-z0-9_]*)(.*)$/.exec(trimmed.trimEnd());
     if (outMatch) {
       const [, name, display, rest] = outMatch;
       const attrs = parseAttrMap(rest);
