@@ -830,12 +830,13 @@ detect_emit_obj_mode() {
   probe_obj="$probe_dir/probe.o"
   printf 'main() -> int = 0;\n' > "$probe_src"
 
-  local -a emit_args=() build_args=() build_tgt_args=() direct_isa_args=()
+  local -a host_emit_args=() host_build_args=() emit_args=() build_args=() build_tgt_args=() direct_isa_args=()
   local direct_isa_mode=""
-  if [ "$eff_target" = "$host_tgt" ] && [ "$eff_target" = "x86_64-linux" ]; then
-    emit_args=(emit-obj "$probe_src" "$probe_obj")
-    build_args=(build --emit-obj "$probe_src" -o "$probe_obj")
-  else
+  if [ "$eff_target" = "$host_tgt" ]; then
+    host_emit_args=(emit-obj "$probe_src" "$probe_obj")
+    host_build_args=(build --emit-obj "$probe_src" -o "$probe_obj")
+  fi
+  if [ "$eff_target" != "x86_64-linux" ] || [ "$eff_target" != "$host_tgt" ]; then
     emit_args=(emit-obj --target "$eff_target" "$probe_src" "$probe_obj")
     build_args=(build --emit-obj --target "$eff_target" "$probe_src" -o "$probe_obj")
     build_tgt_args=(build --target "$eff_target" "$probe_src" -o "$probe_obj")
@@ -845,19 +846,44 @@ detect_emit_obj_mode() {
     esac
   fi
 
-  if "$compiler_bin" "${emit_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
-    if verify_probe_object_abi "$probe_obj" "$eff_target"; then
-      mode="emit-obj"
-    else
-      abi_mismatch=1
+  if [ -z "$mode" ] && [ "${#host_emit_args[@]}" -gt 0 ]; then
+    rm -f "$probe_obj"
+    if "$compiler_bin" "${host_emit_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
+      if verify_probe_object_abi "$probe_obj" "$eff_target"; then
+        mode="emit-obj"
+      else
+        abi_mismatch=1
+      fi
     fi
   fi
 
-  if [ -z "$mode" ]; then
+  if [ -z "$mode" ] && [ "${#host_build_args[@]}" -gt 0 ]; then
+    rm -f "$probe_obj"
+    if "$compiler_bin" "${host_build_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
+      if verify_probe_object_abi "$probe_obj" "$eff_target"; then
+        mode="build-emit-obj"
+      else
+        abi_mismatch=1
+      fi
+    fi
+  fi
+
+  if [ -z "$mode" ] && [ "${#emit_args[@]}" -gt 0 ]; then
+    rm -f "$probe_obj"
+    if "$compiler_bin" "${emit_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
+      if verify_probe_object_abi "$probe_obj" "$eff_target"; then
+        mode="emit-obj-target"
+      else
+        abi_mismatch=1
+      fi
+    fi
+  fi
+
+  if [ -z "$mode" ] && [ "${#build_args[@]}" -gt 0 ]; then
     rm -f "$probe_obj"
     if "$compiler_bin" "${build_args[@]}" >/dev/null 2>&1 && [ -s "$probe_obj" ]; then
       if verify_probe_object_abi "$probe_obj" "$eff_target"; then
-        mode="build-emit-obj"
+        mode="build-emit-obj-target"
       else
         abi_mismatch=1
       fi
@@ -2165,7 +2191,7 @@ link_stage_binary_zero_c_shim() {
         ld_args+=(/usr/lib/libSystem.B.dylib)
       else
         mac_stub_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_macos_tbd.XXXXXX")"
-        bash "$REPO_ROOT/scripts/lib_zed_repo_gate.sh" run emit-cross-rt -- --target "$target_id" --out-dir "$mac_stub_dir" --emit-sys-stubs >/dev/null
+        ZED_COMPILER="${ZED_COMPILER:-${bootstrap_bin:-}}" bash "$REPO_ROOT/scripts/lib_zed_repo_gate.sh" run emit-cross-rt -- --target "$target_id" --out-dir "$mac_stub_dir" --emit-sys-stubs >/dev/null
         ld_args+=("${mac_stub_dir}/libSystem.B.tbd")
       fi
       ld_args+=(-o "$out_exe")
@@ -2194,7 +2220,7 @@ link_stage_binary_zero_c_shim() {
       fi
       if [ "$have_sdk_libs" -eq 0 ]; then
         win_stub_dir="$(mktemp -d "${TMPDIR:-/tmp}/zed_win_implibs.XXXXXX")"
-        bash "$REPO_ROOT/scripts/lib_zed_repo_gate.sh" run emit-cross-rt -- --target "$target_id" --out-dir "$win_stub_dir" --emit-sys-stubs >/dev/null
+        ZED_COMPILER="${ZED_COMPILER:-${bootstrap_bin:-}}" bash "$REPO_ROOT/scripts/lib_zed_repo_gate.sh" run emit-cross-rt -- --target "$target_id" --out-dir "$win_stub_dir" --emit-sys-stubs >/dev/null
         local _stem
         for _stem in kernel32 ws2_32 bcrypt; do
           "$ld_bin" "/def:${win_stub_dir}/${_stem}.def" "/machine:${win_mach}" "/out:${win_stub_dir}/${_stem}.lib" >/dev/null
@@ -2499,6 +2525,7 @@ async function mapPool(items, concurrency, fn) {
   await run(
     ["bash", path.join(repoRoot, "scripts/lib_zed_repo_gate.sh"), "run", "emit-cross-rt", "--", "--target", targetId, "--out-dir", tier0Dir],
     repoRoot,
+    { ...process.env, ZED_COMPILER: compiler },
   );
   fs.copyFileSync(path.join(tier0Dir, "zed_start.o"), startO);
   const primsO = path.join(objDir, "z20a_prims.o");
@@ -2557,13 +2584,17 @@ async function mapPool(items, concurrency, fn) {
     const outO = path.join(objDir, oname);
     const unitEnv = RAW_I64_RT_UNITS.has(oname) ? { ...compEnv, ZED_RT_RAW_I64: "1" } : compEnv;
     if (emitMode === "build-emit-obj") {
+      await run([compiler, "build", "--emit-obj", zpath, "-o", outO], repoRoot, unitEnv);
+    } else if (emitMode === "build-emit-obj-target") {
       await run([compiler, "build", "--emit-obj", "--target", targetId, zpath, "-o", outO], repoRoot, unitEnv);
     } else if (emitMode === "build-target-obj") {
       await run([compiler, "build", "--target", targetId, zpath, "-o", outO], repoRoot, unitEnv);
     } else if (emitMode === "emit-arm64" || emitMode === "emit-riscv64") {
       await run([compiler, emitMode, zpath, outO], repoRoot, unitEnv);
-    } else {
+    } else if (emitMode === "emit-obj-target") {
       await run([compiler, "emit-obj", "--target", targetId, zpath, outO], repoRoot, unitEnv);
+    } else {
+      await run([compiler, "emit-obj", zpath, outO], repoRoot, unitEnv);
     }
 
     const defs = await nmDefined(outO);
@@ -2920,8 +2951,18 @@ const compEnv = makeCompilerEnv();
 async function emitPackedElf64(zedRel, fnName, exactLen, runnerZed, outObj) {
   const src = fs.readFileSync(path.join(repoRoot, zedRel), "utf8");
   fs.writeFileSync(runnerZed, `${src}\nmain() -> int = ${fnName}();\n`, "utf8");
-  const out = (await run([compiler, "run", runnerZed], repoRoot, compEnv)).trim();
-  const mRes = out.match(/(?:ok:\s*(?:main\(\)\s*=>\s*|run\s+result=)|^)(-?\d+)$/m);
+  let out = "";
+  const voOut = await new Promise((resolve) => {
+    execFile(compiler, ["run", "--verified-only", runnerZed], { cwd: repoRoot, env: compEnv, maxBuffer: 64 * 1024 * 1024 }, (_err, stdout) => {
+      resolve((stdout || "").trim());
+    });
+  });
+  if (/(?:ok:\s*(?:main\(\)\s*=>\s*|run\s+result=)|^)(-?\d+)(?:\s+engine=\S+)?$/m.test(voOut)) {
+    out = voOut;
+  } else {
+    out = (await run([compiler, "run", runnerZed], repoRoot, compEnv)).trim();
+  }
+  const mRes = out.match(/(?:ok:\s*(?:main\(\)\s*=>\s*|run\s+result=)|^)(-?\d+)(?:\s+engine=\S+)?$/m);
   if (!mRes) throw new Error(`unexpected pure-Zed emitter output for ${zedRel}: ${JSON.stringify(out)}`);
   const packedVal = BigInt(mRes[1]);
   const raw = bigIntToLittleEndianBytes(packedVal);
@@ -3338,18 +3379,24 @@ emit_boot_obj() {
   local -a emit_args=()
   case "$emit_mode" in
     emit-obj)
-      if [ "$target_id" = "$host_tgt" ] && { [ "$target_id" = "x86_64-linux" ] || [ "$hermetic" = "1" ]; }; then
+      if [ "$target_id" = "$host_tgt" ] || [ "$hermetic" = "1" ]; then
         emit_args=(emit-obj "$boot_main_path" "$out_obj")
       else
         emit_args=(emit-obj --target "$target_id" "$boot_main_path" "$out_obj")
       fi
       ;;
+    emit-obj-target)
+      emit_args=(emit-obj --target "$target_id" "$boot_main_path" "$out_obj")
+      ;;
     build-emit-obj)
-      if [ "$target_id" = "$host_tgt" ] && { [ "$target_id" = "x86_64-linux" ] || [ "$hermetic" = "1" ]; }; then
+      if [ "$target_id" = "$host_tgt" ] || [ "$hermetic" = "1" ]; then
         emit_args=(build --emit-obj "$boot_main_path" -o "$out_obj")
       else
         emit_args=(build --emit-obj --target "$target_id" "$boot_main_path" -o "$out_obj")
       fi
+      ;;
+    build-emit-obj-target)
+      emit_args=(build --emit-obj --target "$target_id" "$boot_main_path" -o "$out_obj")
       ;;
     build-target-obj)
       emit_args=(build --target "$target_id" "$boot_main_path" -o "$out_obj")
@@ -3535,10 +3582,337 @@ detect_cpu_jobs() {
   fi
 }
 
+stamp_staged_host_profile_and_backend() {
+  local target_id="$1"
+  local stage_zedc_full="$2"
+  local stage_bins="$3"
+  local profile_var="" emit_import="" emit_call="" is_x64_opt="false" elf_mach=""
+
+  case "$target_id" in
+    x86_64-linux) return 0 ;;
+    aarch64-linux)
+      profile_var="#aarch64Linux"
+      emit_import="import stage1_driver.arm64_elf64_emit.{emit_units_arm64_elf64};"
+      emit_call="emit_units_arm64_elf64(all_fns, opt, exts, rd)"
+      elf_mach="183"
+      ;;
+    riscv64-linux)
+      profile_var=""
+      emit_import="import stage1_driver.riscv64_elf64_emit.{emit_units_riscv64_elf64};"
+      emit_call="emit_units_riscv64_elf64(all_fns, opt, exts, rd)"
+      elf_mach="243"
+      ;;
+    x86_64-macos)
+      profile_var="#x86_64Macos"
+      emit_import="import stage1_driver.target_obj_router.{route_ir_to_target_obj};"
+      emit_call="route_ir_to_target_obj(#x64MacosMacho, all_fns, opt, exts, rd)"
+      is_x64_opt="true"
+      ;;
+    aarch64-macos)
+      profile_var="#aarch64Macos"
+      emit_import="import stage1_driver.target_obj_router_emit.{emit_arm64_macho64_units};"
+      emit_call="emit_arm64_macho64_units(all_fns, opt, exts, rd)"
+      ;;
+    x86_64-windows)
+      profile_var="#x86_64Windows"
+      emit_import="import stage1_driver.target_obj_router.{route_ir_to_target_obj};"
+      emit_call="route_ir_to_target_obj(#x64WindowsCoff, all_fns, opt, exts, rd)"
+      is_x64_opt="false"
+      ;;
+    aarch64-windows)
+      profile_var="#aarch64Windows"
+      emit_import="import stage1_driver.target_obj_router_emit.{emit_arm64_coff64_units};"
+      emit_call="emit_arm64_coff64_units(all_fns, opt, exts, rd)"
+      ;;
+    wasm32-wasi|wasm32-wasip1|wasm32-standalone|wasm32)
+      profile_var="#wasm32"
+      ;;
+    *) return 0 ;;
+  esac
+
+  if [ -n "$profile_var" ] && [ -f "$REPO_ROOT/zed/selfhost/zedc_full/host_only_dispatch.zed" ]; then
+    rm -f "$stage_zedc_full/host_only_dispatch.zed"
+    cp "$REPO_ROOT/zed/selfhost/zedc_full/host_only_dispatch.zed" "$stage_zedc_full/host_only_dispatch.zed"
+    sed -i.bak "s|^compiled_host_profile() -> HostProfile = #x86_64Linux;|compiled_host_profile() -> HostProfile = ${profile_var};|" \
+      "$stage_zedc_full/host_only_dispatch.zed"
+    rm -f "$stage_zedc_full/host_only_dispatch.zed.bak"
+  fi
+
+  if [ -z "$emit_import" ]; then
+    return 0
+  fi
+
+  if [ -d "$stage_bins/zedc_host" ] && [ -f "$REPO_ROOT/zed/selfhost/bins/zedc_host/host_x64_emit.zed" ]; then
+    rm -f "$stage_bins/zedc_host/host_x64_emit.zed"
+    cat > "$stage_bins/zedc_host/host_x64_emit.zed" <<EOF
+//! Staged single-target host backend for ${target_id} (100% statically tree-shaken).
+
+PortCaps = [];
+
+import bytes_util.{si};
+import ir.{IrFunc};
+import opt.lowzir_peep.bool_dag_synth.{bool_dag_build_table};
+import opt.lowzir_peep.string_hash_inline.{RodataStrEntry};
+import stage1_driver.check_infer_v4_ext.{v4_optimize_workspace};
+import stage1_driver.closure_plan.{FnRefPlan, plan_workspace_closures};
+import stage1_driver.compiler_lower_par.{emit_all_fnref_thunks_par_flat};
+import stage1_driver.compiler_static_gate as csg;
+import stage1_driver.ir_opt_lowzir_canon.{optimize_lowzir_canon_fn_no_outline};
+import stage1_driver.ir_opt_pipeline.{optimize_workspace_full_for_target_jobs};
+import stage1_driver.ir_opt_pipeline_par.{plan_ir_funcs_for_jobs, run_par_ir_fn_transform_plan};
+import stage1_driver.ir_opt_v4_inline_batch.{fast_opt_workspace_tier};
+import stage1_driver.ir_opt_wave_l3_peep.{optimize_wave_l3_peep_with_table, wave_l3_peep_config_default};
+import stage1_driver.lower_cli_args.{maybe_wrap_cli_main_ir};
+import stage1_driver.lower_expr.{lower_closure_to_ir_full_ws};
+import stage1_driver.lower_frames.{ExtPool, PendingClosure, UnitView, ext_pool_intern, ext_pool_new};
+import stage1_driver.lower_main_exit.{check_entry_main_ret_type};
+import stage1_driver.mod_graph.{WorkspaceEnv, build_workspace_env};
+import stage1_driver.rodata.{RodataPool, rodata_pool_new};
+import stage1_driver.s1_incr_cache.{IncrCacheStats, cache_resolve_jobs};
+import stage1_driver.s1_incr_cache_io as cio;
+import stage1_driver.types.{CheckSummary, CompileErr, FnSig, compile_err_message};
+${emit_import}
+
+local struct DrainOut { irs: [IrFunc], pres: [int], exts: ExtPool, rd: RodataPool }
+
+local drain_wave_seq(
+    ws: WorkspaceEnv, uviews: [UnitView], wave: [PendingClosure],
+    irs0: [IrFunc], pres0: [int], exts0: ExtPool, rd0: RodataPool,
+) -> ([IrFunc], [int], [PendingClosure], ExtPool, RodataPool) | CompileErr {
+    st = loop k {
+        initial .irs = irs0; initial .pres = pres0; initial .nxt: [PendingClosure] = [];
+        initial .exts = exts0; initial .rd = rd0; initial .err: CompileErr | #none = #none;
+        while k < wave.len && .err is #none;
+        pc = wave[k];
+        match csg.validate_pending_closure(ws, pc) {
+            #err(e) -> { .err' = #err(e); },
+            (unit, cs) -> match lower_closure_to_ir_full_ws(
+                unit.arena, unit.it, unit.scope, pc, uviews, .exts, .rd,
+            ) {
+                #err(e) -> { .err' = #err(e); },
+                out -> {
+                    (.irs', .pres') = (
+                        .irs.set(pc.sym_idx, out.irf) else #outOfBounds -> @sentinel .irs,
+                        si(.pres, pc.sym_idx, 1),
+                    );
+                    (.exts', .rd', .nxt') = (out.exts, out.rd, csg.push_pending_closures(.nxt, out.closures));
+                },
+            },
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> (st.irs, st.pres, st.nxt, st.exts, st.rd) }
+}
+
+local drain_pending_closures(
+    ws: WorkspaceEnv, uviews: [UnitView], irs0: [IrFunc], pres0: [int],
+    q0: [PendingClosure], exts0: ExtPool, rd0: RodataPool,
+) -> DrainOut | CompileErr {
+    st = loop {
+        initial .irs = irs0; initial .pres = pres0; initial .wave = q0;
+        initial .exts = exts0; initial .rd = rd0; initial .err: CompileErr | #none = #none;
+        while .wave.len > 0 && .err is #none;
+        match csg.lower_closure_wave_par_flat(ws, uviews, .wave, .irs, .pres, .exts, .rd) {
+            #err(e) -> { .err' = #err(e); },
+            (irs1, pres1, nxt, ex1, rd1) -> { (.irs', .pres', .wave', .exts', .rd') = (irs1, pres1, nxt, ex1, rd1); },
+            #useSeq -> match drain_wave_seq(ws, uviews, .wave, .irs, .pres, .exts, .rd) {
+                #err(e) -> { .err' = #err(e); },
+                (irs1, pres1, nxt, ex1, rd1) -> { (.irs', .pres', .wave', .exts', .rd') = (irs1, pres1, nxt, ex1, rd1); },
+            },
+        };
+    };
+    match st.err { #err(e) -> #err(e), #none -> DrainOut(irs: st.irs, pres: st.pres, exts: st.exts, rd: st.rd) }
+}
+
+local emit_all_fnref_thunks(
+    ws: WorkspaceEnv, fnrefs: [FnRefPlan], irs0: [IrFunc], pres0: [int], exts0: ExtPool, rd0: RodataPool,
+) -> DrainOut | CompileErr = match emit_all_fnref_thunks_par_flat(ws, fnrefs, irs0, pres0, exts0, rd0) {
+    #err(e) -> #err(e),
+    (irs, pres, exts, rd) -> DrainOut(irs:, pres:, exts:, rd:),
+};
+
+lower_host_workspace_fns(ws0: WorkspaceEnv) -> ([FnSig], [IrFunc], ExtPool, RodataPool) | CompileErr {
+    orig_fc = ws0.fns.len;
+    plan = plan_workspace_closures(ws0);
+    match csg.lower_workspace_user_fns_flat(plan.ws, orig_fc, ext_pool_new(), rodata_pool_new()) {
+        #err(e) -> #err(e),
+        uf -> match drain_pending_closures(uf.ws, uf.uviews, uf.irs, uf.pres, uf.queue, uf.exts, uf.rd) {
+            #err(e) -> #err(e),
+            dr -> match emit_all_fnref_thunks(uf.ws, plan.fnrefs, dr.irs, dr.pres, dr.exts, dr.rd) {
+                #err(e) -> #err(e),
+                tk -> match csg.verify_ordered_irs_flat(uf.ws.fns, orig_fc, tk.irs, tk.pres) {
+                    #err(e) -> #err(e),
+                    ordered -> match maybe_wrap_cli_main_ir(uf.ws, uf.ws.fns, ordered, tk.exts, tk.rd) {
+                        #err(e) -> #err(e),
+                        (fns2, irs2, exts2, rd2) -> {
+                            fc2 = fns2.len;
+                            e1 = if exts2.by_name.contains("s1_arr_get_unchecked") {
+                                ext_pool_intern(exts2, fc2, "s1_arr_get_unchecked_borrowed")[0]
+                            } else { exts2 };
+                            e2 = if e1.by_name.contains("s1_arr_get_checked") {
+                                ext_pool_intern(e1, fc2, "s1_arr_get_checked_borrowed")[0]
+                            } else { e1 };
+                            (fns2, irs2, e2, rd2)
+                        },
+                    },
+                },
+            },
+        },
+    }
+}
+
+local rodata_entries_from_pool(rd: RodataPool) -> [RodataStrEntry] {
+    ks = rd.str_offs.keys();
+    raw = loop i {
+        initial .out: [RodataStrEntry] = [];
+        while i < ks.len;
+        k = ks[i];
+        .out' = match rd.str_offs.get(k) {
+            #notFound -> .out,
+            off -> .out.push(RodataStrEntry(rodata_id: off, text: k, safe_8b_read: true)),
+        };
+    }.out;
+    raw.sortWith((a, b) -> if a.rodata_id < b.rodata_id then -1 else if a.rodata_id > b.rodata_id then 1 else 0)
+}
+
+local opt_host_l2_l3_par(s2: [IrFunc], en: [Utf8String], rd: RodataPool, jobs: int) -> [IrFunc] {
+    fc = s2.len;
+    plan = plan_ir_funcs_for_jobs(s2, jobs);
+    cfg = wave_l3_peep_config_default() with { rodata_strs = rodata_entries_from_pool(rd) };
+    bdt = bool_dag_build_table();
+    run_par_ir_fn_transform_plan(
+        s2, plan,
+        (fi: int, f0: IrFunc) -> {
+            f1 = optimize_lowzir_canon_fn_no_outline(f0, fc, en)[0];
+            (optimize_wave_l3_peep_with_table(f1, fc, en, cfg, bdt)[0], fi * 0, 0, 0, 0)
+        },
+    )[0]
+}
+
+local compile_native_target_core(
+    sources: Map(Utf8String, Utf8String), entry_name: Utf8String,
+    jobs_in: int, opt_tier: int, exe_mode: bool,
+) -> ([int[0..=255]], IncrCacheStats) | CompileErr {
+    jobs = if jobs_in > 0 then jobs_in else cache_resolve_jobs();
+    match build_workspace_env(sources, entry_name) {
+        #err(e) -> #err(e),
+        ws -> match (if exe_mode then check_entry_main_ret_type(ws) else #ok) {
+            #err(e) -> #err(e),
+            #ok -> match csg.run_workspace_static_checks(ws) {
+                #err(e) -> #err(e),
+                #ok -> match lower_host_workspace_fns(ws) {
+                    #err(e) -> #err(e),
+                    (all_fns, irs, exts, rd) -> {
+                        opt = if opt_tier <= 1 {
+                            fast_opt_workspace_tier(irs, exts, opt_tier)
+                        } else {
+                            s1 = optimize_workspace_full_for_target_jobs(all_fns, irs, exts, ${is_x64_opt}, jobs);
+                            s2 = v4_optimize_workspace(all_fns, s1, exts);
+                            opt_host_l2_l3_par(s2, exts.names, rd, jobs)
+                        };
+                        match ${emit_call} {
+                            #err(e) -> #err(e),
+                            bs -> (bs, cio.IncrCacheStats(hits: 0, misses: 0, corrupt_recompiled: 0, bypassed: true, ws_fast_hit: false)),
+                        }
+                    },
+                },
+            },
+        },
+    }
+}
+
+compile_host_x64_elf64_at_root(
+    sources: Map(Utf8String, Utf8String), entry_name: Utf8String, _zfc_root: Utf8String,
+    jobs_in: int, opt_tier: int,
+) -> ([int[0..=255]], IncrCacheStats) | CompileErr = compile_native_target_core(sources, entry_name, jobs_in, opt_tier, false);
+
+compile_host_x64_exe_elf64_at_root(
+    sources: Map(Utf8String, Utf8String), entry_name: Utf8String, _zfc_root: Utf8String,
+    jobs_in: int, opt_tier: int,
+) -> ([int[0..=255]], IncrCacheStats) | CompileErr = compile_native_target_core(sources, entry_name, jobs_in, opt_tier, true);
+
+compile_host_x64_elf64_obj(
+    sources: Map(Utf8String, Utf8String), entry_name: Utf8String, _no_cache: bool,
+    jobs_in: int, opt_tier: int,
+) -> #ok([int[0..=255]]) | #err(Utf8String) = match compile_native_target_core(sources, entry_name, jobs_in, opt_tier, false) {
+    #err(d) -> #err(compile_err_message(#err(d))),
+    (bs, _) -> #ok(bs),
+};
+
+compile_host_x64_exe_elf64_obj(
+    sources: Map(Utf8String, Utf8String), entry_name: Utf8String, _no_cache: bool,
+    jobs_in: int, opt_tier: int,
+) -> #ok([int[0..=255]]) | #err(Utf8String) = match compile_native_target_core(sources, entry_name, jobs_in, opt_tier, true) {
+    #err(d) -> #err(compile_err_message(#err(d))),
+    (bs, _) -> #ok(bs),
+};
+
+validate_host_checked_ir(ws: WorkspaceEnv, all_fns: [FnSig], irs: [IrFunc]) -> CheckSummary
+    | CompileErr = csg.validate_checked_ir_par(ws, all_fns, irs);
+
+check_host_stage1_ir_ws(ws: WorkspaceEnv) -> CheckSummary | CompileErr =
+    match csg.run_workspace_static_checks(ws) {
+        #err(e) -> #err(e),
+        #ok -> match lower_host_workspace_fns(ws) {
+            #err(e) -> #err(e),
+            (all_fns, irs, _, _) -> validate_host_checked_ir(ws, all_fns, irs),
+        },
+    };
+
+check_host_stage1_ir(sources: Map(Utf8String, Utf8String), entry_name: Utf8String) -> CheckSummary
+    | CompileErr = match build_workspace_env(sources, entry_name) {
+    #err(e) -> #err(e),
+    ws -> check_host_stage1_ir_ws(ws),
+};
+EOF
+  fi
+
+  if [ -n "$elf_mach" ] && [ -f "$REPO_ROOT/zed/selfhost/bins/zedc_host/host_link_aux.zed" ]; then
+    rm -f "$stage_bins/zedc_host/host_link_aux.zed"
+    cp "$REPO_ROOT/zed/selfhost/bins/zedc_host/host_link_aux.zed" "$stage_bins/zedc_host/host_link_aux.zed"
+    sed -i.bak "s|zsle.audit_zero_shim_linked_elf64(bytes)|zsle.audit_zero_shim_linked_elf64_for_machine(bytes, ${elf_mach})|" \
+      "$stage_bins/zedc_host/host_link_aux.zed"
+    rm -f "$stage_bins/zedc_host/host_link_aux.zed.bak"
+  elif [ -z "$elf_mach" ] && [ -f "$REPO_ROOT/zed/selfhost/bins/zedc_host/host_build_run.zed" ]; then
+    rm -f "$stage_bins/zedc_host/host_build_run.zed"
+    cp "$REPO_ROOT/zed/selfhost/bins/zedc_host/host_build_run.zed" "$stage_bins/zedc_host/host_build_run.zed"
+    node - "$stage_bins/zedc_host/host_build_run.zed" "$target_id" <<'NODE'
+const fs = require("node:fs");
+const [file, tgt] = process.argv.slice(2);
+let txt = fs.readFileSync(file, "utf8");
+txt = txt.replace(
+  'import bins.zedc_host.host_link_aux as aux;',
+  'import bins.zedc_cross.cross_link_rt_io.{link_cross_exe_with_staged_rt};\nimport bins.zedc_host.host_link_aux as aux;',
+);
+const re = /local link_host_x64_exe\(opts: HostBuildOpts, obj_bytes: \[int\[0\.\.=255\]\], raw_argv: \[Str\]\) -> HostCliOut \{[\s\S]*?\n\}/;
+if (!re.test(txt)) { console.error("failed to patch link_host_x64_exe"); process.exit(1); }
+const repl = `local link_host_x64_exe(opts: HostBuildOpts, obj_bytes: [int[0..=255]], _raw_argv: [Str]) -> HostCliOut {
+    _ = hio.host_os_mkdir_parents(opts.out_path);
+    match link_cross_exe_with_staged_rt("${tgt}", obj_bytes, "org.zedpl.app") {
+        #err(d) -> host_out_fail(HB_ERR, "error: " ++ compile_err_message(#err(d)) ++ "\\n"),
+        eb -> if opts.size_budget > 0 && eb.len > opts.size_budget {
+            host_out_fail(HB_ERR, "error: emitted binary exceeds --max-size-bytes\\n")
+        } else {
+            match hio.host_os_write_bin_atomic(opts.out_path, eb) {
+                #err(wm) -> host_out_fail(HB_ERR, "error: " ++ wm ++ "\\n"),
+                #ok -> {
+                    _ = hio.host_os_chmod_exec(opts.out_path);
+                    emit_ok_msg(opts, "ok: built " ++ span_int_to_dec(eb.len) ++ " bytes to " ++ opts.out_path ++ "\\n")
+                },
+            }
+        },
+    }
+}`;
+txt = txt.replace(re, repl);
+fs.writeFileSync(file, txt, "utf8");
+NODE
+  fi
+}
+
 stage_versioned_source_tree() {
   local tag_name="$1"
   local parent_dir="$2"
   local commit_stamp="${3:-$(resolve_build_commit)}"
+  local target_id="${4:-x86_64-linux}"
   local stage_root="$parent_dir/src_stage"
   local stage_zed="$stage_root/zed"
   local stage_selfhost="$stage_zed/selfhost"
@@ -3604,6 +3978,7 @@ stage_versioned_source_tree() {
     cp "$CLI_PARSE_FLAGS_ZED" "$stage_zedc_full/cli_parse_flags.zed"
     sync_zedc_full_build_commit "$commit_stamp" "$stage_zedc_full/cli_parse_flags.zed"
   fi
+  stamp_staged_host_profile_and_backend "$target_id" "$stage_zedc_full" "$stage_bins"
   printf '%s\n' "$stage_root"
 }
 
@@ -4609,7 +4984,7 @@ cmd_build_native() {
   local expected_commit
   expected_commit="$(resolve_build_commit)"
   _CLEANUP_SRC_STAGE="$build_dir/src_stage"
-  staged_src="$(stage_versioned_source_tree "$tag_name" "$build_dir" "$expected_commit")"
+  staged_src="$(stage_versioned_source_tree "$tag_name" "$build_dir" "$expected_commit" "$target_id")"
   staged_boot_main="$staged_src/zed/selfhost/zedc_full/boot_main.zed"
   if [ "$build_mode" = "bins" ]; then
     staged_host_main="$staged_src/zed/selfhost/bins/zedc_host/main.zed"
@@ -6066,7 +6441,7 @@ cmd_build_stage1() {
   local staged_pure_start="$pure_rt_stage/lib/zed/rt/zed_start.o"
 
   local staged_src staged_s1_main
-  staged_src="$(stage_versioned_source_tree "$tag_name" "$build_dir" "$expected_commit")"
+  staged_src="$(stage_versioned_source_tree "$tag_name" "$build_dir" "$expected_commit" "$target_id")"
   staged_s1_main="$staged_src/zed/selfhost/stage1_driver/main.zed"
   check_zero_c_shim_precompile_symbols "$staged_pure_ar" "$staged_pure_start" --target "$target_id" "$staged_s1_main"
 

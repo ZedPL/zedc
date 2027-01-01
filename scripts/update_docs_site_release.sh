@@ -588,6 +588,13 @@ elif [ -n "$ZEDC_BIN" ] && [ -x "$ZEDC_BIN" ] && [ -f "$WASM_DIR/playground_main
     && check_playground_abi "$PG_WASM_STAGE" 2>>"$PG_FALLBACK_ERR_LOG"; then
     chmod 0644 "$PG_WASM_STAGE"
     echo "==> Built & verified playground WASM via emit-wasm (awaiting atomic commit)"
+  elif printf '%s\n%s\n' "$(cat "$PG_STANDALONE_ERR_LOG" 2>/dev/null || true)" "$(cat "$PG_FALLBACK_ERR_LOG" 2>/dev/null || true)" \
+      | grep -Eqi 'unknown target.*wasm32-standalone|unrecognized subcommand.*emit-wasm' \
+    && [ -f "$WASM_DIR/zed_playground.wasm" ] \
+    && validate_wasm_binary "$WASM_DIR/zed_playground.wasm" \
+    && check_playground_abi "$WASM_DIR/zed_playground.wasm"; then
+    LEGACY_BOOTSTRAP_ZEDC=1
+    echo "==> Legacy bootstrap $PG_BUILDER_BIN lacks pure-Zed wasm32-standalone; verified existing pure-Zed $WASM_DIR/zed_playground.wasm (0 Rust strings + 8/8 smoke ok)"
   else
     pg_standalone_err="$(cat "$PG_STANDALONE_ERR_LOG" 2>/dev/null || true)"
     pg_fallback_err="$(cat "$PG_FALLBACK_ERR_LOG" 2>/dev/null || true)"
