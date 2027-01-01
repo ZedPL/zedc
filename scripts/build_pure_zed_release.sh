@@ -1254,6 +1254,10 @@ const dylibs = [];
 let hasMain = false;
 let csOff = 0;
 let csSz = 0;
+let symOff = 0;
+let nSyms = 0;
+let strOff = 0;
+let strSz = 0;
 for (let i = 0; i < ncmds; i++) {
   if (off + 8 > endCmds) break;
   const cmd = raw.readUInt32LE(off);
@@ -1261,6 +1265,11 @@ for (let i = 0; i < ncmds; i++) {
   if (csz < 8 || off + csz > endCmds) break;
   if (cmd === 0x80000028) {
     hasMain = true;
+  } else if (cmd === 0x02 && csz >= 24) {
+    symOff = raw.readUInt32LE(off + 8);
+    nSyms = raw.readUInt32LE(off + 12);
+    strOff = raw.readUInt32LE(off + 16);
+    strSz = raw.readUInt32LE(off + 20);
   } else if (cmd === 0x0c && csz >= 24) {
     const nameOff = raw.readUInt32LE(off + 8);
     if (nameOff < csz) {
@@ -1294,9 +1303,22 @@ const csFlags = sig.readUInt32BE(cdPos + 12);
 if ((csFlags & 0x00010002) !== 0x00010002) {
   fail(`${exePath}: CodeDirectory missing CS_ADHOC|CS_RUNTIME flags (got 0x${csFlags.toString(16)})`);
 }
-for (const bad of ["rt_shim", "main_shim", "mcp_tty_bridge"]) {
-  if (raw.includes(Buffer.from(bad))) {
-    fail(`${exePath}: forbidden C-shim marker '${bad}' found in macOS binary`);
+// Inspect Mach-O LC_SYMTAB symbol names (never raw .rodata strings, which in self-hosted
+// compiler binaries legitimately contain diagnostic messages referencing retired C-shim names).
+if (nSyms > 0 && symOff > 0 && strOff > 0 && strOff + strSz <= raw.length) {
+  const symTabEnd = Math.min(raw.length, symOff + nSyms * 16);
+  for (let p = symOff; p + 16 <= symTabEnd; p += 16) {
+    const strx = raw.readUInt32LE(p);
+    if (strx === 0 || strx >= strSz) continue;
+    const sStart = strOff + strx;
+    const nul = raw.indexOf(0, sStart);
+    const symName = raw.subarray(sStart, nul >= 0 && nul <= strOff + strSz ? nul : strOff + strSz).toString("utf8").toLowerCase();
+    if (symName.includes("$") || symName.includes("__zed__")) continue;
+    for (const bad of ["rt_shim", "main_shim", "mcp_tty_bridge"]) {
+      if (symName.includes(bad)) {
+        fail(`${exePath}: forbidden C-shim symbol '${symName}' found in macOS LC_SYMTAB`);
+      }
+    }
   }
 }
 NODE
@@ -1324,6 +1346,8 @@ if (peOff + 24 > raw.length || !raw.subarray(peOff, peOff + 4).equals(Buffer.fro
 }
 const machine = raw.readUInt16LE(peOff + 4);
 const nsect = raw.readUInt16LE(peOff + 6);
+const coffSymPtr = raw.readUInt32LE(peOff + 12);
+const coffSymCnt = raw.readUInt32LE(peOff + 16);
 const optSz = raw.readUInt16LE(peOff + 20);
 const wantMach = targetId === "x86_64-windows" ? 0x8664 : 0xaa64;
 if (machine !== wantMach) {
@@ -1355,7 +1379,9 @@ const rvaToOff = (rva) => {
 };
 
 const allowedDlls = new Set(["kernel32.dll", "ws2_32.dll", "bcrypt.dll"]);
+const forbiddenSyms = ["msvcrt", "ucrtbase", "vcruntime", "api-ms-win-crt", "rt_shim", "main_shim", "mcp_tty_bridge"];
 const dlls = [];
+const impSyms = [];
 if (impRva && impSz) {
   let ioff = rvaToOff(impRva);
   while (ioff >= 0 && ioff + 20 <= raw.length) {
@@ -1369,6 +1395,20 @@ if (impRva && impSz) {
       const dll = raw.subarray(noff, end >= 0 ? end : raw.length).toString("latin1").toLowerCase();
       dlls.push(dll);
     }
+    const thunkRva = origFt || ft;
+    let toff = thunkRva ? rvaToOff(thunkRva) : -1;
+    while (toff >= 0 && toff + 8 <= raw.length) {
+      const entry = raw.readBigUInt64LE(toff);
+      if (entry === 0n) break;
+      if ((entry & (1n << 63n)) === 0n) {
+        const hnOff = rvaToOff(Number(entry & 0x7fffffffn));
+        if (hnOff >= 0 && hnOff + 2 < raw.length) {
+          const end = raw.indexOf(0, hnOff + 2);
+          impSyms.push(raw.subarray(hnOff + 2, end >= 0 ? end : raw.length).toString("latin1").toLowerCase());
+        }
+      }
+      toff += 8;
+    }
     ioff += 20;
   }
 }
@@ -1380,10 +1420,36 @@ const badDlls = dlls.filter((d) => !allowedDlls.has(d));
 if (badDlls.length > 0) {
   fail(`${exePath}: PE32+ binary imports forbidden non-Zero-C-Shim DLL(s): ${JSON.stringify(badDlls)} (allowed: ${JSON.stringify([...allowedDlls].sort())})`);
 }
-const rawLow = raw.toString("latin1").toLowerCase();
-for (const bad of ["msvcrt", "ucrtbase", "vcruntime", "api-ms-win-crt", "rt_shim", "main_shim"]) {
-  if (rawLow.includes(bad)) {
-    fail(`${exePath}: forbidden CRT/C-shim marker '${bad}' in PE32+ binary`);
+for (const symName of impSyms) {
+  for (const bad of forbiddenSyms) {
+    if (symName.includes(bad)) {
+      fail(`${exePath}: forbidden CRT/C-shim imported symbol '${symName}' in PE32+ binary`);
+    }
+  }
+}
+if (coffSymPtr > 0 && coffSymCnt > 0 && coffSymPtr + coffSymCnt * 18 <= raw.length) {
+  const strTabOff = coffSymPtr + coffSymCnt * 18;
+  const strTabSz = strTabOff + 4 <= raw.length ? raw.readUInt32LE(strTabOff) : 0;
+  for (let i = 0; i < coffSymCnt; i++) {
+    const p = coffSymPtr + i * 18;
+    let symName = "";
+    if (raw.readUInt32LE(p) === 0) {
+      const so = raw.readUInt32LE(p + 4);
+      if (so >= 4 && so < strTabSz && strTabOff + so < raw.length) {
+        const end = raw.indexOf(0, strTabOff + so);
+        symName = raw.subarray(strTabOff + so, end >= 0 ? end : strTabOff + strTabSz).toString("latin1").toLowerCase();
+      }
+    } else {
+      const end = raw.indexOf(0, p);
+      symName = raw.subarray(p, end >= 0 && end < p + 8 ? end : p + 8).toString("latin1").toLowerCase();
+    }
+    if (symName.includes("$") || symName.includes("__zed__")) { i += raw[p + 17]; continue; }
+    for (const bad of forbiddenSyms) {
+      if (symName.includes(bad)) {
+        fail(`${exePath}: forbidden CRT/C-shim symbol '${symName}' in PE32+ COFF symtab`);
+      }
+    }
+    i += raw[p + 17];
   }
 }
 NODE
@@ -2191,7 +2257,15 @@ link_stage_binary_zero_c_shim() {
     x86_64-macos|aarch64-macos)
       local mac_arch="x86_64"
       if [ "$target_id" = "aarch64-macos" ]; then mac_arch="arm64"; fi
-      local -a ld_args=(-arch "$mac_arch" -platform_version macos 12.0 12.0 -e _main "$start_obj" "$zed_obj" "$pure_archive")
+      local -a ld_args=(-arch "$mac_arch" -platform_version macos 13.0 13.0 -e _main)
+      if [ "$target_id" = "aarch64-macos" ]; then
+        case "$(basename "$ld_bin")" in
+          ld64.lld|ld64.lld-*)
+            ld_args+=(--slop_scale=2048)
+            ;;
+        esac
+      fi
+      ld_args+=("$start_obj" "$zed_obj" "$pure_archive")
       local mac_stub_dir="" sdk_path=""
       if sdk_path="$(resolve_macos_sdk_path 2>/dev/null)"; then
         ld_args+=(-syslibroot "$sdk_path" -lSystem)

@@ -1,0 +1,425 @@
+//! Multi-section ARM64 Windows COFF64 (`0xAA64`) emitter with `.text` chunk splitting (`<= 32 MiB` per chunk
+//! so `lld-link` converges ARM64 `BL`/`B` range-extension thunks) and `IMAGE_SCN_LNK_NRELOC_OVFL` relocation
+//! overflow headers for both `.text` chunks and `.pdata` (`PortCaps = []`).
+
+PortCaps = [];
+
+import bytes_util as bu;
+import macho64_helpers.{macho_to_u8_bytes};
+import span.types.{span_int_to_dec};
+import stage1_driver.arm64_bridge.{Arm64RegAlloc};
+import stage1_driver.target_obj_router_helpers as rh;
+import stage1_driver.types.{CompileErr, err_backend};
+
+/// Default per-`.text` COFF section chunk cap (`32 MiB`, well within `±128 MiB` ARM64 `BL`/`B` reach).
+ARM64_COFF_TEXT_CHUNK_LIMIT = 0x02000000;
+
+/// COFF 16-bit `NumberOfRelocations` overflow sentinel (`0xFFFF`, paired with `IMAGE_SCN_LNK_NRELOC_OVFL`).
+ARM64_COFF_NRELOC_MAX = 0xFFFF;
+
+local ARM64_COFF_NRELOC_OVFL = 0x01000000;
+
+local ARM64_COFF_SCN_TEXT = 0x60300020;
+
+local ARM64_COFF_SCN_RDATA = 0x40400040;
+
+local ARM64_COFF_SCN_SEH = 0x40300040;
+
+local ARM64_COFF_MAX_SECTIONS = 32767;
+
+/// Compiled multi-function ARM64 code/relocation/register-allocation bundle for Mach-O 64 and COFF64.
+struct Arm64Bundle {
+    code: [int],
+    foffs: [int],
+    flens: [int],
+    fnames: [Utf8String],
+    exts: [Utf8String],
+    roffs: [int],
+    rtypes: [int],
+    rsyms: [int],
+    radds: [int],
+    ras: [Arm64RegAlloc],
+}
+
+local struct ChunkPlan { ok: bool, bounds: [int], fn_chunk: [int] }
+
+local struct RelocIndex { ok: bool, rel_c: [int], counts: [int], r_lo: [int], r_hi: [int] }
+
+local struct SehData { pd: [int], xd: [int], pr: [int], prc: int, xdo: [int] }
+
+local struct ChunkLayout { pos: int, pads: [int], raw_offs: [int], rel_offs: [int] }
+
+local coff_name8(b: [int], nm: Utf8String) -> [int] {
+    lim = if nm.byte_len < 8 then nm.byte_len else 8;
+    bu.push_zeros(
+        loop i {
+            initial .o = b;
+            while i < lim && i < nm.byte_len;
+            .o*.push(nm.byte_at(i));
+        }.o,
+        8 - lim,
+    )
+}
+
+local coff_shdr(b: [int], nm: Utf8String, rsz: int, ro: int, relo: int, rc: int, fl: int) -> [int] {
+    ov = rc >= ARM64_COFF_NRELOC_MAX;
+    b0 = bu.push_u32(bu.push_u32(bu.push_u32(coff_name8(b, nm), 0), 0), rsz);
+    b1 = bu.push_u32(bu.push_u32(bu.push_u32(b0, if rsz > 0 then ro else 0), if rc > 0 then relo else 0), 0);
+    bu.push_u32(
+        bu.push_u16(bu.push_u16(b1, if ov then ARM64_COFF_NRELOC_MAX else rc), 0),
+        if ov then bitOr(fl, ARM64_COFF_NRELOC_OVFL) else fl,
+    )
+}
+
+local rel_table_bytes(rc: int) -> int = if rc >= ARM64_COFF_NRELOC_MAX then (rc + 1) * 10 else rc * 10;
+
+local append_slice_ints(dst: [int], src: [int], lo: int, hi: int) -> [int] = if lo == 0 && hi == src.len {
+    bu.append_ints(dst, src)
+} else {
+    st = loop {
+        initial .i = lo;
+        initial .out = dst;
+        while .i + 4 <= hi;
+        b0 = bu.gi(src, .i, 0);
+        b1 = bu.gi(src, .i + 1, 0);
+        b2 = bu.gi(src, .i + 2, 0);
+        b3 = bu.gi(src, .i + 3, 0);
+        .out' = .out.push(b0).push(b1).push(b2).push(b3);
+        .i' = .i + 4;
+    };
+    loop {
+        initial .i = st.i;
+        initial .out = st.out;
+        while .i < hi;
+        .out*.push(bu.gi(src, .i, 0));
+        .i' = .i + 1;
+    }.out
+};
+
+local arm64_seh_entry(flen: int, ra: Arm64RegAlloc) -> (bool, [int], [int]) {
+    (ws, fu, gprs, fps) = (flen div 4, ra.frame_bytes div 16, ra.callee_gprs.len, ra.callee_fps.len);
+    ok_sz = ra.out_stack_bytes == 0 && ra.frame_bytes <= 504 && ws <= 2047 && fu <= 511;
+    if ok_sz && gprs <= 10 && fps != 1 && fps <= 8 {
+        rf = if fps == 0 then 0 else fps - 1;
+        p0 = bitOr(1, bitOr(shl(ws, 2), shl(rf, 13)));
+        pk = bitOr(p0, bitOr(shl(gprs, 16), bitOr(shl(fu, 23), 0x00600000)));
+        (true, bu.push_u32(bu.push_u32([], 0), pk), [])
+    } else {
+        (fo, go, fpo) = (ra.fp_lr_off, ra.save_gpr_off, ra.save_fp_off);
+        xd = rh.arm64_nonpacked_xdata(ws, fu, fo, go, fpo, ra.callee_gprs, ra.callee_fps);
+        (false, bu.push_u32(bu.push_u32([], 0), 0), xd)
+    }
+}
+
+/// Partitions `[0..code_len)` into `K >= 1` contiguous `.text` chunks at function boundaries `foffs`.
+local partition_arm64_chunks(code_len: int, foffs: [int], flens: [int], limit: int) -> ChunkPlan {
+    if code_len < 0 || limit <= 0 { ChunkPlan(ok: false, bounds: [], fn_chunk: []) } else if foffs.len == 0 {
+        ChunkPlan(ok: true, bounds: [0, code_len], fn_chunk: [])
+    } else {
+        st = loop i {
+            initial .ok = true;
+            initial .bounds: [int] = [0];
+            initial .fn_chunk: [int] = [];
+            initial .cur_start = 0;
+            initial .cur_idx = 0;
+            initial .cur_has_fn = false;
+            initial .prev_end = 0;
+            while i < foffs.len && .ok;
+            (fo, fl) = (bu.gi(foffs, i, -1), bu.gi(flens, i, -1));
+            if fo < 0 || fl < 0 || fo + fl > code_len || i > 0 && fo < .prev_end {
+                .ok' = false;
+            } else {
+                fe = if i + 1 < foffs.len then bu.gi(foffs, i + 1, code_len) else code_len;
+                if fe < fo + fl || fe > code_len {
+                    .ok' = false;
+                } else {
+                    need_split = .cur_has_fn && fo > .cur_start && fe - .cur_start > limit;
+                    next_idx = if need_split then .cur_idx + 1 else .cur_idx;
+                    next_start = if need_split then fo else .cur_start;
+                    .bounds' = if need_split then .bounds.push(fo) else .bounds;
+                    .fn_chunk' = .fn_chunk.push(next_idx);
+                    .cur_start' = next_start;
+                    .cur_idx' = next_idx;
+                    .cur_has_fn' = true;
+                    .prev_end' = fo + fl;
+                }
+            }
+        };
+        if !st.ok { ChunkPlan(ok: false, bounds: [], fn_chunk: []) } else {
+            ChunkPlan(ok: true, bounds: st.bounds.push(code_len), fn_chunk: st.fn_chunk)
+        }
+    }
+}
+
+/// Assigns every relocation in [b] to its owning `.text` chunk via `O(log K)` binary search.
+local index_chunk_relocs(b: Arm64Bundle, bounds: [int], k: int) -> RelocIndex {
+    m = b.roffs.len;
+    tot_syms = b.foffs.len + b.exts.len;
+    st = loop i {
+        initial .ok = true;
+        initial .rel_c: [int] = [];
+        initial .counts = bu.fill_ints(k, 0);
+        initial .r_lo = bu.fill_ints(k, m);
+        initial .r_hi = bu.fill_ints(k, 0);
+        while i < m && .ok;
+        (ro, rs) = (bu.gi(b.roffs, i, -1), bu.gi(b.rsyms, i, -2));
+        c = if k == 1 { if ro >= 0 && ro + 4 <= b.code.len then 0 else -1 } else {
+            bu.bsearch_sorted_bucket(bounds, k, 0, ro)
+        };
+        if c < 0 || ro + 4 > bu.gi(bounds, c + 1, 0) || rs < -1 || rs >= tot_syms {
+            .ok' = false;
+        } else {
+            .rel_c*.push(c);
+            .counts' = bu.inc_i(.counts, c);
+            if i < bu.gi(.r_lo, c, m) {
+                .r_lo' = bu.si(.r_lo, c, i);
+            }
+            .r_hi' = bu.si(.r_hi, c, i + 1);
+        }
+    };
+    RelocIndex(ok: st.ok, rel_c: st.rel_c, counts: st.counts, r_lo: st.r_lo, r_hi: st.r_hi)
+}
+
+local collect_ro_offs(b: Arm64Bundle) -> ([int], Map(int, int)) {
+    st = loop i {
+        initial .o: [int] = [];
+        initial .m: Map(int, int) = Map();
+        while i < b.roffs.len;
+        (rs, ad) = (bu.gi(b.rsyms, i, 0), bu.gi(b.radds, i, 0));
+        if rs == -1 && ad > 0 && !.m.contains(ad) {
+            .m' = .m.set(ad, .o.len);
+            .o*.push(ad);
+        }
+    };
+    (st.o, st.m)
+}
+
+local build_arm64_seh(b: Arm64Bundle, fn_base: int, xd_base: int) -> SehData {
+    st = loop i {
+        initial .pd: [int] = [];
+        initial .xd: [int] = [];
+        initial .pr: [int] = [];
+        initial .prc = 0;
+        initial .xdo: [int] = [];
+        while i < b.foffs.len && i < b.ras.len;
+        (pk, p8, xe) = arm64_seh_entry(bu.gi(b.flens, i, 4), b.ras[i]);
+        (po, .pd') = (.pd.len, bu.append_ints(.pd, p8));
+        r0 = rh.coff_emit_reloc(.pr, po, fn_base + i, 2);
+        if pk {
+            (.pr', .prc') = (r0, .prc + 1);
+        } else {
+            xs = xd_base + .xdo.len;
+            .xdo*.push(.xd.len);
+            .xd' = bu.append_ints(.xd, xe);
+            (.pr', .prc') = (rh.coff_emit_reloc(r0, po + 4, xs, 2), .prc + 2);
+        }
+    };
+    SehData(pd: st.pd, xd: st.xd, pr: st.pr, prc: st.prc, xdo: st.xdo)
+}
+
+local emit_chunk_relocs(
+    buf0: [int],
+    b: Arm64Bundle,
+    c: int,
+    c_start: int,
+    rc: int,
+    r_lo: int,
+    r_hi: int,
+    rel_c: [int],
+    k: int,
+    fn_base: int,
+    ro_base: int,
+    ro_len: int,
+    ro_map: Map(int, int),
+) -> [int] {
+    buf1 = if rc >= ARM64_COFF_NRELOC_MAX then rh.coff_emit_reloc(buf0, rc + 1, 0, 0) else buf0;
+    loop {
+        initial .i = r_lo;
+        initial .out = buf1;
+        while .i < r_hi;
+        if bu.gi(rel_c, .i, -1) == c {
+            (ro, rt) = (bu.gi(b.roffs, .i, 0), bu.gi(b.rtypes, .i, 0));
+            (rs, ad) = (bu.gi(b.rsyms, .i, 0), bu.gi(b.radds, .i, 0));
+            crt = if rt == 283 || rt == 282 then 3 else if rt == 275 then 4 else 6;
+            sidx = if rs != -1 { fn_base + rs } else if ad <= 0 { k } else {
+                ro_base + (ro_map.get(ad) else #notFound -> @sentinel ro_len)
+            };
+            .out' = rh.coff_emit_reloc(.out, ro - c_start, sidx, crt);
+        }
+        .i' = .i + 1;
+    }.out
+}
+
+local emit_coff_symtab(b: Arm64Bundle, plan: ChunkPlan, k: int, ro_offs: [int], xdo: [int]) -> (
+    [int],
+    [int],
+) {
+    sec_t = loop c {
+        initial .sy: [int] = [];
+        initial .st = bu.push_u32([], 4);
+        while c < k;
+        (.sy', .st') = rh.coff_emit_sym(.sy, .st, ".text", 0, c + 1, 0, 3, 0);
+    };
+    (s1, t1) = rh.coff_emit_sym(sec_t.sy, sec_t.st, ".rdata$2", 0, k + 1, 0, 3, 0);
+    (s2, t2) = rh.coff_emit_sym(s1, t1, ".pdata", 0, k + 2, 0, 3, 0);
+    (s3, t3) = rh.coff_emit_sym(s2, t2, ".xdata", 0, k + 3, 0, 3, 0);
+    fn_s = loop i {
+        initial .sy = s3;
+        initial .st = t3;
+        while i < b.foffs.len;
+        c = bu.gi(plan.fn_chunk, i, 0);
+        val = bu.gi(b.foffs, i, 0) - bu.gi(plan.bounds, c, 0);
+        (.sy', .st') = rh.coff_emit_sym(.sy, .st, b.fnames[i], val, 1 + c, 0x20, 2, 0);
+    };
+    (se, te) = rh.coff_emit_sym_list(fn_s.sy, fn_s.st, b.exts, [], 0, 0, 2);
+    ro_nms: [Utf8String] = for j in 0..<ro_offs.len { "$R" ++ span_int_to_dec(j) };
+    xd_nms: [Utf8String] = for j in 0..<xdo.len { "$X" ++ span_int_to_dec(j) };
+    (sr, tr) = rh.coff_emit_sym_list(se, te, ro_nms, ro_offs, k + 1, 0, 3);
+    (sx, tx) = rh.coff_emit_sym_list(sr, tr, xd_nms, xdo, k + 3, 0, 3);
+    (sx, bu.patch_i32(tx, 0, tx.len))
+}
+
+local compute_text_layout(hdr_end: int, bounds: [int], counts: [int], k: int) -> ChunkLayout {
+    st = loop c {
+        initial .pos = hdr_end;
+        initial .pads: [int] = [];
+        initial .raw_offs: [int] = [];
+        initial .rel_offs: [int] = [];
+        while c < k;
+        pad = bu.align_pad(.pos, 16);
+        ro = .pos + pad;
+        rsz = bu.gi(bounds, c + 1, 0) - bu.gi(bounds, c, 0);
+        relo = ro + rsz;
+        .pads*.push(pad);
+        .raw_offs*.push(ro);
+        .rel_offs*.push(relo);
+        .pos' = relo + rel_table_bytes(bu.gi(counts, c, 0));
+    };
+    ChunkLayout(pos: st.pos, pads: st.pads, raw_offs: st.raw_offs, rel_offs: st.rel_offs)
+}
+
+local pack_arm64_coff64_chunks(
+    b: Arm64Bundle,
+    rodata: [int],
+    plan: ChunkPlan,
+    ridx: RelocIndex,
+    seh: SehData,
+    ro_offs: [int],
+    ro_map: Map(int, int),
+    k: int,
+    fn_base: int,
+    ro_base: int,
+    xd_base: int,
+) -> [int[0..=255]] | CompileErr {
+    nsec = k + 3;
+    lay = compute_text_layout(20 + nsec * 40, plan.bounds, ridx.counts, k);
+    r_pad = bu.align_pad(lay.pos, 16);
+    r_off = lay.pos + r_pad;
+    after_r = r_off + rodata.len;
+    p_pad = bu.align_pad(after_r, 4);
+    p_off = after_r + p_pad;
+    pr_off = p_off + seh.pd.len;
+    after_pr = pr_off + rel_table_bytes(seh.prc);
+    x_pad = bu.align_pad(after_pr, 4);
+    x_off = after_pr + x_pad;
+    sym_off = x_off + seh.xd.len;
+    if !bu.fits_u32(sym_off) { err_backend("ARM64 COFF64 object exceeds 4 GiB offset limit") } else {
+        (sx, strs) = emit_coff_symtab(b, plan, k, ro_offs, seh.xdo);
+        sym_cnt = xd_base + seh.xdo.len;
+        fh0 = bu.push_u32(bu.push_u32(bu.push_u16(bu.push_u16([], 0xAA64), nsec), 0), sym_off);
+        fh = bu.push_u16(bu.push_u16(bu.push_u32(fh0, sym_cnt), 0), 0);
+        sh_t = loop c {
+            initial .o = fh;
+            while c < k;
+            rsz = bu.gi(plan.bounds, c + 1, 0) - bu.gi(plan.bounds, c, 0);
+            .o' = coff_shdr(
+                .o,
+                ".text",
+                rsz,
+                bu.gi(lay.raw_offs, c, 0),
+                bu.gi(lay.rel_offs, c, 0),
+                bu.gi(ridx.counts, c, 0),
+                ARM64_COFF_SCN_TEXT,
+            );
+        }.o;
+        sh1 = coff_shdr(sh_t, ".rdata$2", rodata.len, r_off, 0, 0, ARM64_COFF_SCN_RDATA);
+        sh2 = coff_shdr(sh1, ".pdata", seh.pd.len, p_off, pr_off, seh.prc, ARM64_COFF_SCN_SEH);
+        sh3 = coff_shdr(sh2, ".xdata", seh.xd.len, x_off, 0, 0, ARM64_COFF_SCN_SEH);
+        b_txt = loop c {
+            initial .o = sh3;
+            while c < k;
+            c_start = bu.gi(plan.bounds, c, 0);
+            c_end = bu.gi(plan.bounds, c + 1, 0);
+            o1 = append_slice_ints(bu.push_zeros(.o, bu.gi(lay.pads, c, 0)), b.code, c_start, c_end);
+            .o' = emit_chunk_relocs(
+                o1,
+                b,
+                c,
+                c_start,
+                bu.gi(ridx.counts, c, 0),
+                bu.gi(ridx.r_lo, c, 0),
+                bu.gi(ridx.r_hi, c, 0),
+                ridx.rel_c,
+                k,
+                fn_base,
+                ro_base,
+                ro_offs.len,
+                ro_map,
+            );
+        }.o;
+        b_ro = bu.append_ints(bu.push_zeros(b_txt, r_pad), rodata);
+        b_pd = bu.append_ints(bu.push_zeros(b_ro, p_pad), seh.pd);
+        b_pr0 = if seh.prc >= ARM64_COFF_NRELOC_MAX { rh.coff_emit_reloc(b_pd, seh.prc + 1, 0, 0) } else {
+            b_pd
+        };
+        b_pr = bu.append_ints(b_pr0, seh.pr);
+        b_xd = bu.append_ints(bu.push_zeros(b_pr, x_pad), seh.xd);
+        if b_xd.len != sym_off { err_backend("ARM64 COFF64 layout offset mismatch") } else {
+            out = macho_to_u8_bytes(bu.append_ints(bu.append_ints(b_xd, sx), strs));
+            if out.len == 0 then err_backend("ARM64 COFF64 packer rejected object") else out
+        }
+    }
+}
+
+/// Emits Windows `aarch64-windows` COFF64 `.obj` (`0xAA64`) with configurable `.text` [chunk_limit] bytes.
+emit_arm64_coff64_with_limit(b: Arm64Bundle, rodata: [int], chunk_limit: int) -> [int[0..=255]] | CompileErr {
+    if chunk_limit <= 0 { err_backend("ARM64 COFF64 text chunk limit must be positive") } else if b.foffs.len
+        != b.flens.len
+        || b.foffs.len != b.fnames.len {
+        err_backend("ARM64 COFF64 function metadata length mismatch")
+    } else if b.roffs.len != b.rtypes.len || b.roffs.len != b.rsyms.len || b.roffs.len != b.radds.len {
+        err_backend("ARM64 COFF64 relocation metadata length mismatch")
+    } else {
+        plan = partition_arm64_chunks(b.code.len, b.foffs, b.flens, chunk_limit);
+        k = plan.bounds.len - 1;
+        if !plan.ok || k < 1 || k + 3 > ARM64_COFF_MAX_SECTIONS {
+            err_backend("ARM64 COFF64 invalid function bounds or section count overflow")
+        } else {
+            ridx = index_chunk_relocs(b, plan.bounds, k);
+            if !ridx.ok { err_backend("ARM64 COFF64 relocation offset or symbol index out of range") } else {
+                (ro_offs, ro_map) = collect_ro_offs(b);
+                fn_base = k + 3;
+                ro_base = fn_base + b.foffs.len + b.exts.len;
+                xd_base = ro_base + ro_offs.len;
+                seh = build_arm64_seh(b, fn_base, xd_base);
+                pack_arm64_coff64_chunks(
+                    b,
+                    rodata,
+                    plan,
+                    ridx,
+                    seh,
+                    ro_offs,
+                    ro_map,
+                    k,
+                    fn_base,
+                    ro_base,
+                    xd_base,
+                )
+            }
+        }
+    }
+}
+
+/// Emits Windows `aarch64-windows` COFF64 `.obj` (`0xAA64`) using default `32 MiB` `.text` chunk splitting.
+emit_arm64_coff64(b: Arm64Bundle, rodata: [int]) -> [int[0..=255]]
+    | CompileErr = emit_arm64_coff64_with_limit(b, rodata, ARM64_COFF_TEXT_CHUNK_LIMIT);
