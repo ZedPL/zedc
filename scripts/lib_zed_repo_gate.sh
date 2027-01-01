@@ -6,9 +6,9 @@ set -euo pipefail
 
 _zed_gate_repo_root() {
   if [ -n "${REPO_ROOT:-}" ] && [ -d "${REPO_ROOT}/zed/selfhost/tooling" ]; then
-    printf '%s\n' "${REPO_ROOT}"
+    (cd "$REPO_ROOT" && pwd -P)
   else
-    cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd
+    cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P
   fi
 }
 
@@ -28,7 +28,7 @@ _zed_gate_build_cached() {
   local bin_name="$2"
   local repo_root comp cache_dir out_bin obj_file ld_bin rt_a start_o sib_rt
   repo_root="$(_zed_gate_repo_root)"
-  cache_dir="${ZED_REPO_GATE_CACHE:-${TMPDIR:-/tmp}/zed_repo_gate_cache}"
+  cache_dir="${ZED_REPO_GATE_CACHE:-${TMPDIR:-/tmp}/zed_repo_gate_cache}/${repo_root#/}"
   out_bin="${cache_dir}/${bin_name}"
 
   if [ -x "$out_bin" ] && [ "$out_bin" -nt "$src_zed" ]; then
