@@ -828,7 +828,7 @@ fmt_int() {
         return
     fi
     awk -v n="$v" 'BEGIN {
-        s = sprintf("%d", n)
+        s = n
         neg = ""
         if (substr(s, 1, 1) == "-") { neg = "-"; s = substr(s, 2) }
         out = ""
