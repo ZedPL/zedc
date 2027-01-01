@@ -2237,6 +2237,380 @@ link_stage_binary_zero_c_shim() {
   esac
 }
 
+# Emits pure-Zed relocatable object z20d_rt_ctx.o defining __rt_zabi_ctx_v1_ptr() -> &g_zed_rt_ctx_v1
+# (immutable 160-byte ZedRtContextV1 struct with relocated pointers to all 14 real host s1_* callbacks)
+# for ELF64 (x86_64/aarch64/riscv64), Mach-O 64 (x86_64/aarch64), and COFF64 (x86_64/aarch64).
+emit_zabi_rt_ctx_v1_obj() {
+  local target_id="$1"
+  local out_path="$2"
+  command -v node >/dev/null 2>&1 || die "node required to emit z20d_rt_ctx.o"
+  node - "$target_id" "$out_path" <<'NODE'
+const fs = require("node:fs");
+
+const [targetId, outPath] = process.argv.slice(2);
+const CB_NAMES = [
+  "s1_box_alloc",
+  "s1_box_alloc_big",
+  "s1_heap_alloc",
+  "s1_rc_inc",
+  "s1_rc_dup",
+  "s1_rc_drop",
+  "s1_str_from_bytes",
+  "s1_str_from_raw",
+  "s1_bytes_from_raw",
+  "s1_str_concat",
+  "s1_arr_new",
+  "s1_arr_push_rc",
+  "s1_arr_len",
+  "s1_live_objects",
+];
+
+function alignUp(v, a) {
+  const r = v % a;
+  return r === 0 ? v : v + (a - r);
+}
+
+function wordsToBuf(ws) {
+  const b = Buffer.alloc(ws.length * 4);
+  for (let i = 0; i < ws.length; i += 1) b.writeUInt32LE(ws[i] >>> 0, i * 4);
+  return b;
+}
+
+// 160-byte ZedRtContextV1 image (header populated; 14 callback slots at +48..+152 filled by linker relocs).
+const ctxData = Buffer.alloc(160);
+ctxData.writeBigUInt64LE(0x5a41424931000001n, 0);  // ZED_RT_CTX_V1_MAGIC
+ctxData.writeBigUInt64LE(1n, 8);                    // version = 1
+ctxData.writeBigUInt64LE(160n, 16);                 // struct_size = 160
+ctxData.writeBigUInt64LE(1n, 24);                   // rc_layout_version = 1
+ctxData.writeBigUInt64LE(16n, 32);                  // rc_hdr_bytes = 16
+ctxData.writeBigUInt64LE(0n, 40);                   // flags = 0
+
+if (targetId.endsWith("-linux")) {
+  const arch = targetId.startsWith("aarch64") ? "arm64" : targetId.startsWith("riscv64") ? "riscv64" : "x86_64";
+  const eMachine = arch === "x86_64" ? 62 : arch === "arm64" ? 183 : 243;
+  const eFlags = arch === "riscv64" ? 4 : 0;
+  const text = arch === "x86_64"
+    ? Buffer.from([0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3])
+    : arch === "arm64"
+      ? wordsToBuf([0x90000000, 0x91000000, 0xd65f03c0])
+      : wordsToBuf([0x00000517, 0x00050513, 0x00008067]);
+
+  function packSym(noff, info, other, shndx, val, sz) {
+    const b = Buffer.alloc(24);
+    b.writeUInt32LE(noff, 0);
+    b.writeUInt8(info, 4);
+    b.writeUInt8(other, 5);
+    b.writeUInt16LE(shndx, 6);
+    b.writeBigUInt64LE(BigInt(val), 8);
+    b.writeBigUInt64LE(BigInt(sz), 16);
+    return b;
+  }
+  function packRela(offset, symIdx, rType, addend) {
+    const b = Buffer.alloc(24);
+    b.writeBigUInt64LE(BigInt(offset), 0);
+    b.writeBigUInt64LE((BigInt(symIdx) << 32n) | BigInt(rType >>> 0), 8);
+    b.writeBigInt64LE(BigInt(addend), 16);
+    return b;
+  }
+
+  const strParts = [Buffer.from([0])];
+  let strLen = 1;
+  function addStr(s) {
+    const off = strLen;
+    const nb = Buffer.concat([Buffer.from(s, "ascii"), Buffer.from([0])]);
+    strParts.push(nb);
+    strLen += nb.length;
+    return off;
+  }
+
+  // Local syms: [0]=NULL, [1]=SECTION .data.rel.ro (sec 2), optional [2]=.Lctx (riscv64)
+  const localSyms = [
+    packSym(0, 0, 0, 0, 0, 0),
+    packSym(0, 3, 0, 2, 0, 0),
+  ];
+  if (arch === "riscv64") {
+    localSyms.push(packSym(addStr(".Lctx"), 0, 0, 1, 0, 0));
+  }
+  const firstGlobal = localSyms.length;
+  const gSyms = [
+    packSym(addStr("__rt_zabi_ctx_v1_ptr"), 18, 0, 1, 0, text.length),
+  ];
+  const cbSymStart = firstGlobal + gSyms.length;
+  for (const cb of CB_NAMES) {
+    gSyms.push(packSym(addStr(cb), 16, 0, 0, 0, 0)); // STB_GLOBAL, STT_NOTYPE, SHN_UNDEF
+  }
+  const symtab = Buffer.concat([...localSyms, ...gSyms]);
+  const strtab = Buffer.concat(strParts);
+
+  const relaText = arch === "x86_64"
+    ? packRela(3, 1, 2, -4)
+    : arch === "arm64"
+      ? Buffer.concat([packRela(0, 1, 275, 0), packRela(4, 1, 277, 0)])
+      : Buffer.concat([packRela(0, 1, 23, 0), packRela(4, 2, 24, 0)]);
+  const abs64Type = arch === "x86_64" ? 1 : arch === "arm64" ? 257 : 2;
+  const relaData = Buffer.concat(
+    CB_NAMES.map((_, i) => packRela(48 + i * 8, cbSymStart + i, abs64Type, 0)),
+  );
+
+  const shnames = ["", ".text", ".data.rel.ro", ".rela.text", ".rela.data.rel.ro", ".symtab", ".strtab", ".shstrtab", ".note.GNU-stack"];
+  const shstrParts = [];
+  const shOffs = [];
+  let shstrLen = 0;
+  for (const nm of shnames) {
+    shOffs.push(shstrLen);
+    const nb = Buffer.concat([Buffer.from(nm, "ascii"), Buffer.from([0])]);
+    shstrParts.push(nb);
+    shstrLen += nb.length;
+  }
+  const shstrtab = Buffer.concat(shstrParts);
+
+  const parts = [Buffer.alloc(64)];
+  let cur = 64;
+  function app(b) { parts.push(b); cur += b.length; }
+  function pad(a) { const r = cur % a; if (r !== 0) app(Buffer.alloc(a - r)); }
+  pad(16); const textOff = cur; app(text);
+  pad(16); const dataOff = cur; app(ctxData);
+  pad(8);  const rtOff = cur; app(relaText);
+  pad(8);  const rdOff = cur; app(relaData);
+  pad(8);  const symOff = cur; app(symtab);
+  const strOff = cur; app(strtab);
+  const shstrOff = cur; app(shstrtab);
+  pad(8);  const shOff = cur;
+
+  const eh = parts[0];
+  Buffer.from([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]).copy(eh, 0);
+  eh.writeUInt16LE(1, 16);
+  eh.writeUInt16LE(eMachine, 18);
+  eh.writeUInt32LE(1, 20);
+  eh.writeBigUInt64LE(BigInt(shOff), 40);
+  eh.writeUInt32LE(eFlags, 48);
+  eh.writeUInt16LE(64, 52);
+  eh.writeUInt16LE(64, 58);
+  eh.writeUInt16LE(9, 60);
+  eh.writeUInt16LE(7, 62);
+
+  function shdr(noff, typ, flg, off, sz, lnk, inf, alg, esz) {
+    const b = Buffer.alloc(64);
+    b.writeUInt32LE(noff, 0);
+    b.writeUInt32LE(typ, 4);
+    b.writeBigUInt64LE(BigInt(flg), 8);
+    b.writeBigUInt64LE(BigInt(off), 24);
+    b.writeBigUInt64LE(BigInt(sz), 32);
+    b.writeUInt32LE(lnk, 40);
+    b.writeUInt32LE(inf, 44);
+    b.writeBigUInt64LE(BigInt(alg), 48);
+    b.writeBigUInt64LE(BigInt(esz), 56);
+    return b;
+  }
+  const shdrs = Buffer.concat([
+    shdr(shOffs[0], 0, 0, 0, 0, 0, 0, 0, 0),
+    shdr(shOffs[1], 1, 6, textOff, text.length, 0, 0, 16, 0),
+    shdr(shOffs[2], 1, 3, dataOff, ctxData.length, 0, 0, 16, 0),
+    shdr(shOffs[3], 4, 64, rtOff, relaText.length, 5, 1, 8, 24),
+    shdr(shOffs[4], 4, 64, rdOff, relaData.length, 5, 2, 8, 24),
+    shdr(shOffs[5], 2, 0, symOff, symtab.length, 6, firstGlobal, 8, 24),
+    shdr(shOffs[6], 3, 0, strOff, strtab.length, 0, 0, 1, 0),
+    shdr(shOffs[7], 3, 0, shstrOff, shstrtab.length, 0, 0, 1, 0),
+    shdr(shOffs[8], 1, 0, shOff, 0, 0, 0, 1, 0),
+  ]);
+  fs.writeFileSync(outPath, Buffer.concat([...parts, shdrs]));
+  process.exit(0);
+}
+
+if (targetId.endsWith("-macos")) {
+  const isArm = targetId.startsWith("aarch64");
+  const cputype = isArm ? 0x0100000c : 0x01000007;
+  const cpusubtype = isArm ? 0 : 3;
+  const text = isArm
+    ? wordsToBuf([0x90000000, 0x91000000, 0xd65f03c0])
+    : Buffer.from([0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3]);
+
+  const nsects = 2; // (__TEXT,__text), (__DATA_CONST,__const)
+  const segCmdSize = 72 + nsects * 80;
+  const sizeofcmds = segCmdSize + 24 + 24;
+  const textOff = alignUp(32 + sizeofcmds, 16);
+  const dataOff = alignUp(textOff + text.length, 16);
+  const fileEnd = dataOff + ctxData.length;
+  const filesize = fileEnd - textOff;
+  const dataVm = dataOff - textOff;
+
+  // Syms: [0]=___rt_zabi_ctx_v1_ptr (0x0f, sec=1, 0), [1]=_g_zed_rt_ctx_v1 (0x1f PEXT, sec=2, dataVm), [2..15]=_s1_* (0x01 UNDEF)
+  const syms = [
+    ["___rt_zabi_ctx_v1_ptr", 0x0f, 1, 0],
+    ["_g_zed_rt_ctx_v1",      0x1f, 2, dataVm],
+    ...CB_NAMES.map((cb) => ["_" + cb, 0x01, 0, 0]),
+  ];
+
+  function packRel(off, symIdx, pcrel, rlen, rtype) {
+    const b = Buffer.alloc(8);
+    b.writeInt32LE(off, 0);
+    const info = (symIdx & 0xffffff) | ((pcrel ? 1 : 0) << 24) | ((rlen & 3) << 25) | (1 << 27) | ((rtype & 0xf) << 28);
+    b.writeUInt32LE(info >>> 0, 4);
+    return b;
+  }
+  const textRel = isArm
+    ? Buffer.concat([packRel(0, 1, 1, 2, 3), packRel(4, 1, 0, 2, 4)])
+    : packRel(3, 1, 1, 2, 1);
+  const nTextRel = isArm ? 2 : 1;
+  const dataRel = Buffer.concat(
+    CB_NAMES.map((_, i) => packRel(48 + i * 8, 2 + i, 0, 3, 0)), // UNSIGNED 8-byte ptr reloc
+  );
+
+  const textRelOff = alignUp(fileEnd, 8);
+  const dataRelOff = alignUp(textRelOff + textRel.length, 8);
+  const symOff = alignUp(dataRelOff + dataRel.length, 8);
+
+  const strParts = [Buffer.from([0])];
+  let strLen = 1;
+  const nlParts = [];
+  for (const [nm, nt, ns, nv] of syms) {
+    const noff = strLen;
+    const nb = Buffer.concat([Buffer.from(nm, "ascii"), Buffer.from([0])]);
+    strParts.push(nb);
+    strLen += nb.length;
+    const nl = Buffer.alloc(16);
+    nl.writeUInt32LE(noff, 0);
+    nl.writeUInt8(nt, 4);
+    nl.writeUInt8(ns, 5);
+    nl.writeBigUInt64LE(BigInt(nv), 8);
+    nlParts.push(nl);
+  }
+  const nlBs = Buffer.concat(nlParts);
+  const strBs = Buffer.concat(strParts);
+  const strOff = symOff + nlBs.length;
+
+  function f16(s) { const b = Buffer.alloc(16); Buffer.from(s, "ascii").copy(b, 0, 0, Math.min(16, s.length)); return b; }
+  function sect64(sn, sg, addr, sz, off, al, roff, nrel, flg) {
+    const b = Buffer.alloc(80);
+    f16(sn).copy(b, 0); f16(sg).copy(b, 16);
+    b.writeBigUInt64LE(BigInt(addr), 32); b.writeBigUInt64LE(BigInt(sz), 40);
+    b.writeUInt32LE(off, 48); b.writeUInt32LE(al, 52);
+    b.writeUInt32LE(roff, 56); b.writeUInt32LE(nrel, 60); b.writeUInt32LE(flg >>> 0, 64);
+    return b;
+  }
+
+  const hdr = Buffer.alloc(32);
+  hdr.writeUInt32LE(0xfeedfacf, 0); hdr.writeUInt32LE(cputype >>> 0, 4);
+  hdr.writeUInt32LE(cpusubtype >>> 0, 8); hdr.writeUInt32LE(1, 12);
+  hdr.writeUInt32LE(3, 16); hdr.writeUInt32LE(sizeofcmds, 20);
+
+  const seg = Buffer.alloc(72);
+  seg.writeUInt32LE(0x19, 0); seg.writeUInt32LE(segCmdSize, 4);
+  seg.writeBigUInt64LE(BigInt(filesize), 32);
+  seg.writeBigUInt64LE(BigInt(textOff), 40); seg.writeBigUInt64LE(BigInt(filesize), 48);
+  seg.writeUInt32LE(7, 56); seg.writeUInt32LE(7, 60); seg.writeUInt32LE(nsects, 64);
+
+  const sText = sect64("__text", "__TEXT", 0, text.length, textOff, 4, textRelOff, nTextRel, 0x80000400);
+  const sData = sect64("__const", "__DATA_CONST", dataVm, ctxData.length, dataOff, 4, dataRelOff, CB_NAMES.length, 0);
+
+  const bv = Buffer.alloc(24);
+  bv.writeUInt32LE(0x32, 0); bv.writeUInt32LE(24, 4); bv.writeUInt32LE(1, 8);
+  bv.writeUInt32LE(0x000d0000, 12); bv.writeUInt32LE(0x000e0000, 16);
+
+  const st = Buffer.alloc(24);
+  st.writeUInt32LE(0x02, 0); st.writeUInt32LE(24, 4);
+  st.writeUInt32LE(symOff, 8); st.writeUInt32LE(syms.length, 12);
+  st.writeUInt32LE(strOff, 16); st.writeUInt32LE(strBs.length, 20);
+
+  const parts = [hdr, seg, sText, sData, bv, st];
+  let cur = 32 + sizeofcmds;
+  function padTo(t) { if (t > cur) { parts.push(Buffer.alloc(t - cur)); cur = t; } }
+  padTo(textOff); parts.push(text); cur += text.length;
+  padTo(dataOff); parts.push(ctxData); cur += ctxData.length;
+  padTo(textRelOff); parts.push(textRel); cur += textRel.length;
+  padTo(dataRelOff); parts.push(dataRel); cur += dataRel.length;
+  padTo(symOff); parts.push(nlBs); cur += nlBs.length;
+  parts.push(strBs);
+  fs.writeFileSync(outPath, Buffer.concat(parts));
+  process.exit(0);
+}
+
+if (targetId.endsWith("-windows")) {
+  const isArm = targetId.startsWith("aarch64");
+  const machine = isArm ? 0xaa64 : 0x8664;
+  const text = isArm
+    ? wordsToBuf([0x90000000, 0x91000000, 0xd65f03c0])
+    : Buffer.from([0x48, 0x8d, 0x05, 0, 0, 0, 0, 0xc3]);
+
+  const syms = [
+    ["__rt_zabi_ctx_v1_ptr", 1, 0, true],
+    ["g_zed_rt_ctx_v1",      2, 0, false],
+    ...CB_NAMES.map((cb) => [cb, 0, 0, false]),
+  ];
+  function packRel(off, symIdx, rt) {
+    const b = Buffer.alloc(10);
+    b.writeUInt32LE(off, 0); b.writeUInt32LE(symIdx, 4); b.writeUInt16LE(rt, 8);
+    return b;
+  }
+  const textRel = isArm
+    ? Buffer.concat([packRel(0, 1, 4), packRel(4, 1, 6)])
+    : packRel(3, 1, 4);
+  const nTextRel = isArm ? 2 : 1;
+  const dataRel = Buffer.concat(
+    CB_NAMES.map((_, i) => packRel(48 + i * 8, 2 + i, 1)), // IMAGE_REL_{AMD64,ARM64}_ADDR64 = 1
+  );
+
+  const nsects = 2; // .text, .rdata
+  const textOff = alignUp(20 + nsects * 40, 16);
+  const textRelOff = alignUp(textOff + text.length, 4);
+  const dataOff = alignUp(textRelOff + textRel.length, 16);
+  const dataRelOff = alignUp(dataOff + ctxData.length, 4);
+  const symOff = alignUp(dataRelOff + dataRel.length, 4);
+
+  const strParts = [Buffer.alloc(4)];
+  let strLen = 4;
+  const symParts = [];
+  for (const [nm, sec, val, isFn] of syms) {
+    const s = Buffer.alloc(18);
+    const nb = Buffer.from(nm, "ascii");
+    if (nb.length <= 8) {
+      nb.copy(s, 0);
+    } else {
+      s.writeUInt32LE(0, 0); s.writeUInt32LE(strLen, 4);
+      const nul = Buffer.concat([nb, Buffer.from([0])]);
+      strParts.push(nul); strLen += nul.length;
+    }
+    s.writeUInt32LE(val, 8); s.writeUInt16LE(sec, 12);
+    s.writeUInt16LE(isFn ? 0x20 : 0, 14);
+    s.writeUInt8(2, 16);
+    symParts.push(s);
+  }
+  strParts[0].writeUInt32LE(strLen, 0);
+  const symBs = Buffer.concat(symParts);
+  const strBs = Buffer.concat(strParts);
+
+  const hdr = Buffer.alloc(20);
+  hdr.writeUInt16LE(machine, 0); hdr.writeUInt16LE(nsects, 2);
+  hdr.writeUInt32LE(symOff, 8); hdr.writeUInt32LE(syms.length, 12);
+
+  function coffSec(nm, sz, off, roff, nrel, chars) {
+    const b = Buffer.alloc(40);
+    Buffer.from(nm, "ascii").copy(b, 0, 0, Math.min(8, nm.length));
+    b.writeUInt32LE(sz, 16); b.writeUInt32LE(off, 20);
+    b.writeUInt32LE(roff, 24); b.writeUInt16LE(nrel, 32);
+    b.writeUInt32LE(chars >>> 0, 36);
+    return b;
+  }
+  const sText = coffSec(".text", text.length, textOff, textRelOff, nTextRel, 0x60500020);
+  const sRdata = coffSec(".rdata", ctxData.length, dataOff, dataRelOff, CB_NAMES.length, 0x40500040);
+
+  const parts = [hdr, sText, sRdata];
+  let cur = 20 + nsects * 40;
+  function padTo(t) { if (t > cur) { parts.push(Buffer.alloc(t - cur)); cur = t; } }
+  padTo(textOff); parts.push(text); cur += text.length;
+  padTo(textRelOff); parts.push(textRel); cur += textRel.length;
+  padTo(dataOff); parts.push(ctxData); cur += ctxData.length;
+  padTo(dataRelOff); parts.push(dataRel); cur += dataRel.length;
+  padTo(symOff); parts.push(symBs); cur += symBs.length;
+  parts.push(strBs);
+  fs.writeFileSync(outPath, Buffer.concat(parts));
+  process.exit(0);
+}
+
+throw new Error(`emit_zabi_rt_ctx_v1_obj: unsupported target ${targetId}`);
+NODE
+}
+
 stage_pure_rt_bundle_cross_target() {
   local target_id="$1"
   local compiler_bin="$2"
@@ -2708,7 +3082,12 @@ async function mapPool(items, concurrency, fn) {
 
   const maxWorkers = requestedJobs > 0 ? requestedJobs : Math.min(8, (os.cpus() || []).length || 4);
   const compiledMembers = await mapPool(jobs, maxWorkers, compileOne);
-  const allMembers = [...compiledMembers, path.basename(primsO), path.basename(trampO)];
+  const rtCtxO = path.join(objDir, "z20d_rt_ctx.o");
+  await run(
+    ["bash", "-c", 'ZED_BUILD_RELEASE_SOURCE_ONLY=1 source "$1" && emit_zabi_rt_ctx_v1_obj "$2" "$3"', "_", path.join(repoRoot, "scripts/build_pure_zed_release.sh"), targetId, rtCtxO],
+    repoRoot,
+  );
+  const allMembers = [...compiledMembers, path.basename(primsO), path.basename(trampO), path.basename(rtCtxO)];
   await run([arBin, "rcs", finalAr, ...allMembers], objDir);
   console.log(
     `==> Built cross-target unified pure-Zed archive (${targetId}): ` +
@@ -3321,7 +3700,12 @@ async function runPool(tasks, concurrency) {
   const maxWorkers = requestedJobs > 0 ? requestedJobs : Math.min(8, (os.cpus() || []).length || 4);
   const res = await runPool(tasks, maxWorkers);
   const compiledMembers = res.slice(0, jobs.length);
-  const allMembers = [...compiledMembers, path.basename(ttyO), path.basename(primsO), path.basename(trampO)];
+  const rtCtxO = path.join(objDir, "z20d_rt_ctx.o");
+  await run(
+    ["bash", "-c", 'ZED_BUILD_RELEASE_SOURCE_ONLY=1 source "$1" && emit_zabi_rt_ctx_v1_obj "x86_64-linux" "$2"', "_", path.join(repoRoot, "scripts/build_pure_zed_release.sh"), rtCtxO],
+    repoRoot,
+  );
+  const allMembers = [...compiledMembers, path.basename(ttyO), path.basename(primsO), path.basename(trampO), path.basename(rtCtxO)];
   if (valgrindSlab) allMembers.push(path.basename(vgReqO));
 
   await run(["ar", "rcs", finalAr, ...allMembers], objDir);

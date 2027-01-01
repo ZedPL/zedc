@@ -105,7 +105,7 @@ fi
 [ ! -e "${PREFIX_DIR}/bin/lib" ] || die "forbidden ${PREFIX_DIR}/bin/lib directory was created"
 
 echo "==> [2/7] Staging realistic <prefix>/bin/ + <prefix>/lib/zed/backends/ (12 ELF .so plugins)"
-bash "$BUILDER" --out-dir "$PREFIX_DIR" --format elf --cc "$CC_BIN" --quiet
+bash "$BUILDER" --out-dir "$PREFIX_DIR" --format elf --zero-c-shim --compiler "$ZED_COMPILER" --ld "$LD_BIN" --quiet
 
 [ -d "$BACKEND_DIR" ] || die "missing staged backend directory: $BACKEND_DIR"
 [ ! -e "${PREFIX_DIR}/bin/lib" ] || die "forbidden bin/lib directory found under prefix"
@@ -340,9 +340,14 @@ console.log("    OK: all 12 .wasm modules passed WebAssembly.validate + exact 4-
 JS
 
 # Optional cross-format smoke checks for --format macho and --format pe when LLVM cross-linkers exist.
-if command -v clang >/dev/null 2>&1 && command -v ld64.lld >/dev/null 2>&1; then
+CROSS_COMPILER="$ZED_COMPILER"
+if [ -x "$(dirname "$ZED_COMPILER")/zedc-cross" ]; then
+  CROSS_COMPILER="$(dirname "$ZED_COMPILER")/zedc-cross"
+fi
+if command -v ld64.lld >/dev/null 2>&1 && "$CROSS_COMPILER" emit-obj --target x86_64-macos "${REPO_ROOT}/zed/backend/zabi_v1/zabi_v1_plugin_abi.zed" "${TMP_ROOT}/chk_mac.o" >/dev/null 2>&1; then
+  rm -f "${TMP_ROOT}/chk_mac.o"
   MACHO_PREFIX="${TMP_ROOT}/macho_prefix"
-  bash "$BUILDER" --out-dir "$MACHO_PREFIX" --format macho --quiet
+  bash "$BUILDER" --out-dir "$MACHO_PREFIX" --format macho --zero-c-shim --compiler "$CROSS_COMPILER" --quiet
   MACHO_COUNT="$(find "${MACHO_PREFIX}/lib/zed/backends" -maxdepth 1 -type f -name '*.dylib' | wc -l | tr -d ' ')"
   [ "$MACHO_COUNT" -eq 12 ] || die "expected 12 .dylib plugins for --format macho, got ${MACHO_COUNT}"
   if command -v llvm-objdump >/dev/null 2>&1; then
@@ -356,9 +361,10 @@ if command -v clang >/dev/null 2>&1 && command -v ld64.lld >/dev/null 2>&1; then
   echo "    OK: bonus --format macho built & verified all 12 .dylib plugins (exact 3 exports each)"
 fi
 
-if command -v clang >/dev/null 2>&1 && command -v lld-link >/dev/null 2>&1; then
+if command -v lld-link >/dev/null 2>&1 && "$CROSS_COMPILER" emit-obj --target x86_64-windows "${REPO_ROOT}/zed/backend/zabi_v1/zabi_v1_plugin_abi.zed" "${TMP_ROOT}/chk_pe.o" >/dev/null 2>&1; then
+  rm -f "${TMP_ROOT}/chk_pe.o"
   PE_PREFIX="${TMP_ROOT}/pe_prefix"
-  bash "$BUILDER" --out-dir "$PE_PREFIX" --format pe --quiet
+  bash "$BUILDER" --out-dir "$PE_PREFIX" --format pe --zero-c-shim --compiler "$CROSS_COMPILER" --quiet
   PE_COUNT="$(find "${PE_PREFIX}/lib/zed/backends" -maxdepth 1 -type f -name '*.dll' | wc -l | tr -d ' ')"
   [ "$PE_COUNT" -eq 12 ] || die "expected 12 .dll plugins for --format pe, got ${PE_COUNT}"
   if command -v llvm-readobj >/dev/null 2>&1; then
