@@ -1984,14 +1984,16 @@ def run_with_timeout(cmd, env=None):
         return subprocess.run(
             [timeout_bin, "--kill-after=5", str(timeout_secs)] + cmd,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             env=env,
         )
     try:
         return subprocess.run(
             cmd,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             env=env,
             timeout=timeout_secs,
         )
