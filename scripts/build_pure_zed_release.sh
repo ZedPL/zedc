@@ -4256,7 +4256,12 @@ package_release_archive() {
     if command -v zip >/dev/null 2>&1; then
       (cd "$stage_parent" && zip -qr "$archive_path" "$stage_base")
     elif command -v pwsh >/dev/null 2>&1; then
-      pwsh -NoProfile -Command "Compress-Archive -Path '${stage_dir}' -DestinationPath '${archive_path}' -Force"
+      ZED_ZIP_STAGE="$stage_dir" ZED_ZIP_OUT="$archive_path" pwsh -NoProfile -Command '
+        $ErrorActionPreference = "Stop"
+        [System.IO.Compression.ZipFile]::CreateFromDirectory(
+          $env:ZED_ZIP_STAGE, $env:ZED_ZIP_OUT,
+          [System.IO.Compression.CompressionLevel]::Optimal, $true)
+      '
     elif command -v node >/dev/null 2>&1; then
       node - "$stage_parent" "$stage_base" "$archive_path" <<'NODE'
 const fs = require("node:fs");
