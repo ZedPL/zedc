@@ -114,5 +114,18 @@ check unused_get 2 <<'EOF'
     r = ({ _ = db.put("k", s); x = db.get("k"); _ = db.get("k"); _ = db.put("k2", "b"); db.len }) with store("@DIR@/unused.kv") else (#storeOpenFailed | #storeCommitFailed) -> -1;
 EOF
 
+# #31: a store that cannot be written is reported, and a block that only reads creates no file.
+check unwritable -2 <<'EOF'
+    r = ({ _ = db.put("k", s); db.len }) with store("@DIR@/missing/f.kv") else { #storeOpenFailed -> -1, #storeCommitFailed -> -2 };
+EOF
+
+check read_only 0 <<'EOF'
+    r = ({ c = db.len; c }) with store("@DIR@/read_only.kv") else #storeOpenFailed -> -1;
+EOF
+
+for opt in 0 3; do
+  if [ -e "$WORK/O$opt/read_only.kv" ]; then fail "read_only -O$opt: the block created a file"; fi
+done
+
 echo "failures: $FAILS (files in $WORK)"
 [ "$FAILS" -eq 0 ]
