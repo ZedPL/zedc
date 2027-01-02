@@ -14,10 +14,11 @@
     `unflatten_lower_val`, `assign_primed_var`, `lookup_loop_val`)
   - `zed/selfhost/stage1_driver/lower_box.zed` (`box_val_to_word_env`,
     `unbox_word_to_val`)
-  - `zed/selfhost/stage1_driver/lower_expr.zed` (`norm_one_primed`,
-    `normalize_loop_primed_shapes`)
+  - `zed/selfhost/stage1_driver/lower_loop_hist_f3.zed` (`norm_one_primed`,
+    `normalize_loop_primed_shapes_f3`)
   - `zed/selfhost/stage1_driver/lower_loop_util.zed` (`build_next_loop_vregs`,
-    `bind_loop_vals`, `wire_loop_exit_phis`, `emit_until_split`)
+    `bind_loop_vals`, `emit_until_split`)
+  - `zed/selfhost/stage1_driver/lower_loop_hist_exit.zed` (`wire_loop_exit_phis`)
   - `zed/selfhost/stage1_driver/lower_steps_loop.zed` (`open_loop_header`,
     `flatten_all_vals`, `step_loop_body_done`)
   - `zed/selfhost/stage1_driver/record_canon.zed` (`canon_record_slots`)

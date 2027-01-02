@@ -20,10 +20,10 @@
           else if system == "aarch64-darwin" then "aarch64-macos"
           else throw "Unsupported Nix system: ${system}";
         bootstrapHashes = {
-          x86_64-linux = "41d89ed71c24fe728e33bbf251fc7a5741ae2110ea6f1fa3f8f28dce066c531a";
-          aarch64-linux = "963715e55330174e864210b51da4686f98524abc8bf2d91f2fe5fd6069afc336";
-          x86_64-macos = "ceba1188a496b878cedb0df4fe7f9215bbfa3bea73ec1613ede4d06b15e2095e";
-          aarch64-macos = "b9557f94b8df76114805bfdfc212dc5c589d90912eebff30b50b81ca66e2c3d2";
+          x86_64-linux = "43342802f30d6f384133392c89f0d2272c68dc309ea47a90eb5fa8413a0ac297";
+          aarch64-linux = "30f8d1e484b0942dd552157622c9b45c42d51a151c314e6071a11a595b992bc0";
+          x86_64-macos = "59c90e2efd47f4e4e4be2ce878c91d884c140b7a5d1cc2db25d366361a0f9b74";
+          aarch64-macos = "ac274790a3c4a5d37abad03895091776f047818f7b3b16203ee356d8935f86da";
         };
         bootstrapSha256 = bootstrapHashes.${targetId};
         bootstrapBinRaw = pkgs.fetchurl {

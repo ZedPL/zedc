@@ -329,12 +329,12 @@ pinned_bootstrap_sha256() {
     v0.9.0:aarch64-macos)  echo "8f733aa7fa909dacd48fea2ca631bce135a4cca8805e644078a8f6f5359ba79e" ;;
     v0.9.0:x86_64-windows) echo "8144b2efd0c16fa5360e3d2812abcac6e8a7d7068e2e8a2342e0b84857dbf81a" ;;
     v0.9.0:aarch64-windows) echo "b0cceb77ff777d8d91c76551953b4c2870e1f431364be9dd9322e8dc90a22dd0" ;;
-    bootstrap-v0.9.1-seed:x86_64-linux)   echo "41d89ed71c24fe728e33bbf251fc7a5741ae2110ea6f1fa3f8f28dce066c531a" ;;
-    bootstrap-v0.9.1-seed:aarch64-linux)  echo "963715e55330174e864210b51da4686f98524abc8bf2d91f2fe5fd6069afc336" ;;
-    bootstrap-v0.9.1-seed:x86_64-macos)   echo "ceba1188a496b878cedb0df4fe7f9215bbfa3bea73ec1613ede4d06b15e2095e" ;;
-    bootstrap-v0.9.1-seed:aarch64-macos)  echo "b9557f94b8df76114805bfdfc212dc5c589d90912eebff30b50b81ca66e2c3d2" ;;
-    bootstrap-v0.9.1-seed:x86_64-windows) echo "fb268f2a9b5f8f60260992f13df3792f0d122b074b45639a016b6c5a467f8e3c" ;;
-    bootstrap-v0.9.1-seed:aarch64-windows) echo "5ef4d6ae11b0919e1ea4f1919bc3802e1a9b56f398ccbc8118e50ecb3c917275" ;;
+    bootstrap-v0.9.1-seed:x86_64-linux)   echo "43342802f30d6f384133392c89f0d2272c68dc309ea47a90eb5fa8413a0ac297" ;;
+    bootstrap-v0.9.1-seed:aarch64-linux)  echo "30f8d1e484b0942dd552157622c9b45c42d51a151c314e6071a11a595b992bc0" ;;
+    bootstrap-v0.9.1-seed:x86_64-macos)   echo "59c90e2efd47f4e4e4be2ce878c91d884c140b7a5d1cc2db25d366361a0f9b74" ;;
+    bootstrap-v0.9.1-seed:aarch64-macos)  echo "ac274790a3c4a5d37abad03895091776f047818f7b3b16203ee356d8935f86da" ;;
+    bootstrap-v0.9.1-seed:x86_64-windows) echo "426da1c306e84e35abdaab76cae5b353cc695ee29a3e44c4d60f887f175230f2" ;;
+    bootstrap-v0.9.1-seed:aarch64-windows) echo "a110612687715b53280c295a2bb6c7e683a7cd7ba570d87bf18923d6a1f5e54c" ;;
     *) return 1 ;;
   esac
 }
@@ -6638,22 +6638,36 @@ emit_libzed_tier3_artifact() {
 
   local dylib_builder="$compiler_bin"
   if [ -n "$compiler_bin" ]; then
-    local sib_dir
+    local sib_dir real_bin real_dir
     sib_dir="$(dirname "$compiler_bin")"
+    real_bin="$(readlink -f "$compiler_bin" 2>/dev/null || printf '%s' "$compiler_bin")"
+    real_dir="$(dirname "$real_bin")"
     if [ -x "${sib_dir}/zedc-cross" ]; then
       dylib_builder="${sib_dir}/zedc-cross"
     elif [ -x "${sib_dir}/zedc-cross.exe" ]; then
       dylib_builder="${sib_dir}/zedc-cross.exe"
+    elif [ -x "${real_dir}/zedc-cross" ]; then
+      dylib_builder="${real_dir}/zedc-cross"
+    elif [ -x "${real_dir}/zedc-cross.exe" ]; then
+      dylib_builder="${real_dir}/zedc-cross.exe"
+    elif [ -x "${HOME}/.local/bin/zedc-cross" ]; then
+      dylib_builder="${HOME}/.local/bin/zedc-cross"
+    elif command -v zedc-cross >/dev/null 2>&1; then
+      dylib_builder="$(command -v zedc-cross)"
     fi
   fi
   [ -n "$dylib_builder" ] && [ -x "$dylib_builder" ] \
     || die "emit_libzed_tier3_artifact: real pure-Zed compiler binary required to compile Tier 3 libzed for ${target_id} (Node/C99 stubs removed)"
 
+  local target_args=(--target "$target_id")
+  if ! "$dylib_builder" --help 2>/dev/null | grep -Fq -- "--target"; then
+    target_args=()
+  fi
   if [ -n "$ld_override" ]; then
-    ZED_LD="$ld_override" "$dylib_builder" build --emit=dylib --target "$target_id" "$entry_zed" -o "$out_lib" \
+    ZED_LD="$ld_override" "$dylib_builder" build --emit=dylib ${target_args[@]+"${target_args[@]}"} "$entry_zed" -o "$out_lib" \
       || die "emit_libzed_tier3_artifact: pure-Zed build --emit=dylib failed for ${target_id}"
   else
-    "$dylib_builder" build --emit=dylib --target "$target_id" "$entry_zed" -o "$out_lib" \
+    "$dylib_builder" build --emit=dylib ${target_args[@]+"${target_args[@]}"} "$entry_zed" -o "$out_lib" \
       || die "emit_libzed_tier3_artifact: pure-Zed build --emit=dylib failed for ${target_id}"
   fi
   case "$target_id" in
@@ -8443,7 +8457,7 @@ cmd_stage_backends() {
 cmd_stage_wasi_bundle() {
   local tag_name="" zedc_wasm="" cross_wasm="" stage_dir="" out_dir="$REPO_ROOT/dist/out"
   local package_archive=0 seed_json="" libzed_dir="" require_libzed=0 skip_libzed=0
-  local compiler_bin="${ZED_EMIT_ZIR_BIN:-${ZED_COMPILER:-}}"
+  local compiler_bin="${ZED_EMIT_ZIR_BIN:-${ZED_COMPILER:-${ZEDC:-}}}"
   while [ $# -gt 0 ]; do
     case "$1" in
       --tag) tag_name="$2"; shift 2 ;;

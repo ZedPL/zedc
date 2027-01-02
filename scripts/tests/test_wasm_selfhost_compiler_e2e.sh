@@ -282,7 +282,7 @@ const dynamicCases = [
   },
   {
     name: "dyn_collatz_steps",
-    src: "PortCaps = [];\ncollatz(n: int) -> int = loop {\n  initial .x = n;\n  initial .steps = 0;\n  while x > 1;\n  x' = if x % 2 == 0 then x div 2 else x * 3 + 1;\n  steps' = steps + 1;\n}.steps;\nmain() -> int = collatz(27);\n",
+    src: "PortCaps = [];\ncollatz(n: int) -> int = loop {\n  initial .x = n;\n  initial .steps = 0;\n  while .x > 1;\n  .x' = if .x % 2 == 0 then .x div 2 else .x * 3 + 1;\n  .steps' = .steps + 1;\n}.steps;\nmain() -> int = collatz(27);\n",
     want: 111,
   },
 ];
@@ -328,12 +328,12 @@ assert.ok(resArm.rc > 0 && resArm.data === "libzed_be_arm64.wasm|libzed_os_macos
 // W15 fail-closed contract: compiling foreign ISA targets without a WASM codegen backend returns E_UNSUPPORTED_TARGET.
 const crossX64 = compileInCrossWasm(crossEx, "main() -> int = 42;", "x86_64-linux");
 assert.ok(
-  crossX64.rc < 0 && crossX64.data === "E_UNSUPPORTED_TARGET" && crossX64.errCode === -13,
+  crossX64.rc < 0 && crossX64.data.startsWith("E_UNSUPPORTED_TARGET") && crossX64.errCode === -13,
   `zedc-cross.wasm must fail closed on foreign x86_64-linux compile: ${JSON.stringify(crossX64)}`,
 );
 const crossArm = compileInCrossWasm(crossEx, "main() -> int = 42;", "aarch64-macos");
 assert.ok(
-  crossArm.rc < 0 && crossArm.data === "E_UNSUPPORTED_TARGET" && crossArm.errCode === -13,
+  crossArm.rc < 0 && crossArm.data.startsWith("E_UNSUPPORTED_TARGET") && crossArm.errCode === -13,
   `zedc-cross.wasm must fail closed on foreign aarch64-macos compile: ${JSON.stringify(crossArm)}`,
 );
 

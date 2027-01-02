@@ -162,8 +162,8 @@ stats(n: <b>int</b>) -&gt; <b>int</b> {
 
 ### Mutating Method Calls (`inst*.method(...)`) and Pure-Method Desugaring
 
-> **Deprecation notice (scheduled for removal in release 0.9.2):** The `inst*.method(...)` /
-> `.inst*.method(...)` shorthand is **deprecated and scheduled to be removed in release 0.9.2**
+> **Deprecation notice (scheduled for removal in a future release):** The `inst*.method(...)` /
+> `.inst*.method(...)` shorthand is **deprecated and scheduled to be removed in a future release**
 > in favor of explicit primed updates (`inst' = inst.method(...)`, `.inst' = .inst.method(...)`,
 > or `(inst', val) = inst.method(...)`). New code should write explicit primed updates directly.
 

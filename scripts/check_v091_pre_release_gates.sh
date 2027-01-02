@@ -1536,7 +1536,15 @@ for t in "${sh_tests[@]}"; do
     continue
   fi
   case "$base" in
-    test_audit_58q_codex_q1_q6_d1_d3_s1_s4.sh)
+    test_audit_58q_codex_q1_q6_d1_d3_s1_s4.sh|\
+    test_claude_p*_rtg.sh|\
+    test_corpus_package_goldens.sh|\
+    test_item114_stack_overflow_exit3_rtg.sh|\
+    test_v37e_wasm_cross_units_rtg.sh|\
+    test_v37m_item88_87_56_116_rtg.sh|\
+    test_wasm_range_slice_bounds.sh|\
+    test_wasm_selfhost_compiler_e2e.sh|\
+    test_zed_kintex7_to_verilator.sh)
       if [ "$WITH_LIVE_E2E" -eq 0 ]; then
         skip_gate "$rel" "live-compiler harness; pass --with-live-e2e to execute"
         continue

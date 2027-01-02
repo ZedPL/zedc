@@ -253,27 +253,27 @@ local read_src(path: Utf8String) -> Utf8String | #ioErr = match readFile(path) {
 local dump_hex_arr(arr: [int]) -> int {
     n = arr.len;
     bad = loop {
-        initial .off = 0;
+        initial off = 0;
         initial .err = 0;
-        while off < n && err == 0;
+        while off < n && .err == 0;
         end = if off + 256 < n then off + 256 else n;
         st = loop {
-            initial .i = off;
+            initial i = off;
             initial .eb = 0;
             initial .parts: [Utf8String] = [];
-            while i < end && eb == 0;
+            while i < end && .eb == 0;
             b = arr[i] else #outOfBounds -> -1;
             if b < 0 || b > 255 {
-                eb' = 1;
+                .eb' = 1;
             } else {
                 hi = b div 16;
                 lo = b mod 16;
-                parts' = parts.push(HEX.slice(hi, hi + 1) ++ HEX.slice(lo, lo + 1));
+                .parts' = .parts.push(HEX.slice(hi, hi + 1) ++ HEX.slice(lo, lo + 1));
             }
             i' = i + 1;
         };
         if st.eb != 0 {
-            err' = 1;
+            .err' = 1;
         } else {
             _ = writeStdout(st.parts.concat(""));
         }

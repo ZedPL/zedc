@@ -7,8 +7,10 @@
   Mirrors:
     - zed/selfhost/stage1_driver/lower_match.zed
         (`step_match_arm`, tag-dispatch decision chains, arm narrowing)
+    - zed/selfhost/stage1_driver/lower_box_aux.zed
+        (`lbt_rt_call_aux`, tuple / tagged-atom runtime helper emission)
     - zed/selfhost/stage1_driver/lower_box_tuple.zed
-        (`lbt_rt_call`, tuple / tagged-atom payload coercion & unboxing)
+        (tuple / tagged-atom payload coercion & unboxing)
     - zed/selfhost/stage1_driver/ir_opt_escape_sroa.zed
         (`optimize_escape_sroa_fn`, non-escaping box & tuple scalarization)
     - zed/selfhost/stage1_driver/ir_opt_sroa_rc.zed

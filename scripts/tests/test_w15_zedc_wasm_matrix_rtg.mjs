@@ -234,27 +234,27 @@ local read_src(path: Utf8String) -> Utf8String | #ioErr = match readFile(path) {
 local dump_hex(arr: [int]) -> int {
     n = arr.len;
     bad = loop {
-        initial .off = 0;
+        initial off = 0;
         initial .err = 0;
-        while off < n && err == 0;
+        while off < n && .err == 0;
         end = if off + 256 < n then off + 256 else n;
         st = loop {
-            initial .i = off;
+            initial i = off;
             initial .eb = 0;
             initial .parts: [Utf8String] = [];
-            while i < end && eb == 0;
+            while i < end && .eb == 0;
             b = arr[i] else #outOfBounds -> -1;
             if b < 0 || b > 255 {
-                eb' = 1;
+                .eb' = 1;
             } else {
                 hi = b div 16;
                 lo = b mod 16;
-                parts' = parts.push(HEX.slice(hi, hi + 1) ++ HEX.slice(lo, lo + 1));
+                .parts' = .parts.push(HEX.slice(hi, hi + 1) ++ HEX.slice(lo, lo + 1));
             }
             i' = i + 1;
         };
         if st.eb != 0 {
-            err' = 1;
+            .err' = 1;
         } else {
             _ = writeStdout(st.parts.concat(""));
         }
@@ -394,8 +394,8 @@ try {
     initial .a = 0;
     initial .b = 1;
     while i < n;
-    a' = b;
-    b' = a + b;
+    .a' = .b;
+    .b' = .a + .b;
 }.a;
 main() -> int = fib(10);
 `,
@@ -403,14 +403,14 @@ main() -> int = fib(10);
     },
     {
       name: 'gcd_simultaneous',
-      src: `gcd(x: int, y: int) -> int = loop {
+      src: `my_gcd(x: int, y: int) -> int = loop {
     initial .a = x;
     initial .b = y;
-    while b != 0;
-    a' = b;
-    b' = a mod b;
+    while .b > 0;
+    .a' = .b;
+    .b' = .a mod .b;
 }.a;
-main() -> int = gcd(48, 36);
+main() -> int = my_gcd(48, 36);
 `,
       want: 12n,
     },
@@ -453,7 +453,7 @@ main() -> int = safe_div(5, 0) + safe_div(-7, 2);
       src: `pow10(n: int) -> int = loop i {
     initial .p = 1;
     while i < n;
-    p' = p * 10;
+    .p' = .p * 10;
 }.p;
 main() -> int = pow10(18);
 `,
@@ -550,7 +550,7 @@ main() -> int = f(1) * 100 + f(0);
       src: `pow10(n: int) -> int = loop i {
     initial .p = 1;
     while i < n;
-    p' = p * 10;
+    .p' = .p * 10;
 }.p;
 main() -> int = pow10(25);
 `,
@@ -610,7 +610,7 @@ main() -> int = pow10(25);
     {
       name: 'utf8_return_type',
       src: 'main() -> Utf8String = 5;\n',
-      wantCode: 'E_UNSUPPORTED_TYPE',
+      wantCode: 'E_TYPE_MISMATCH',
     },
     {
       name: 'chained_cmp',
@@ -623,9 +623,9 @@ main() -> int = pow10(25);
       wantCode: 'E_IF_THEN_MISSING_ELSE',
     },
     {
-      name: 'string_literal_unsupported',
+      name: 'string_literal_type_mismatch',
       src: 'main() -> int = "hello";\n',
-      wantCode: 'E_UNSUPPORTED_SYNTAX',
+      wantCode: 'E_TYPE_MISMATCH',
     },
     {
       name: 'array_literal_unsupported',
@@ -633,9 +633,9 @@ main() -> int = pow10(25);
       wantCode: 'E_UNSUPPORTED_SYNTAX',
     },
     {
-      name: 'float_literal_unsupported',
+      name: 'float_literal_type_mismatch',
       src: 'main() -> int = 1.5;\n',
-      wantCode: 'E_UNSUPPORTED_SYNTAX',
+      wantCode: 'E_TYPE_MISMATCH',
     },
     {
       name: 'import_unsupported',
@@ -855,6 +855,8 @@ main() -> int = pow10(25);
       hostWasmPath,
       '--cross-wasm',
       crossWasmPath,
+      '--compiler',
+      ZEDC,
       '--stage-dir',
       okStageDir,
     ],
