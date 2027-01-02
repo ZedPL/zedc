@@ -329,12 +329,12 @@ pinned_bootstrap_sha256() {
     v0.9.0:aarch64-macos)  echo "8f733aa7fa909dacd48fea2ca631bce135a4cca8805e644078a8f6f5359ba79e" ;;
     v0.9.0:x86_64-windows) echo "8144b2efd0c16fa5360e3d2812abcac6e8a7d7068e2e8a2342e0b84857dbf81a" ;;
     v0.9.0:aarch64-windows) echo "b0cceb77ff777d8d91c76551953b4c2870e1f431364be9dd9322e8dc90a22dd0" ;;
-    bootstrap-v0.9.1-seed:x86_64-linux)   echo "3e9a0ef5baa8ae8d1bd5ed36047ff238327c33f44c8f5af0ec4ff9049e07058a" ;;
-    bootstrap-v0.9.1-seed:aarch64-linux)  echo "80ad0b9566a0aea1d35afcbb9d7fb60c21e022549b4d08bb8eda7242dae34469" ;;
-    bootstrap-v0.9.1-seed:x86_64-macos)   echo "0d29d67cac57885b792b8cb948d28094bed13b767b39af0d1d422ef0ef68cbe1" ;;
-    bootstrap-v0.9.1-seed:aarch64-macos)  echo "63650c59b6632a87a02ed61186c9e4fae465b702cc5a09e26473939e9ddb5490" ;;
-    bootstrap-v0.9.1-seed:x86_64-windows) echo "41135e5297b86ffcfc92593b24cf3606f1907bd08046d84b5bbec24f8236811d" ;;
-    bootstrap-v0.9.1-seed:aarch64-windows) echo "ee07d52d3dccb29f363673c0fed008dd3e63a9e86f9658c1eab9f5eeaa46cb86" ;;
+    bootstrap-v0.9.1-seed:x86_64-linux)   echo "fb2248d44121e98666366df47b61a5a9893f6fe125478837f82dbe5b217585b4" ;;
+    bootstrap-v0.9.1-seed:aarch64-linux)  echo "7794f75b56b72a7017d0871aa2c5bfb3c75976447f9d6b866f56e23442ed2664" ;;
+    bootstrap-v0.9.1-seed:x86_64-macos)   echo "00646989cb643e6804953742119667bc7249dbc26c176c229566e3543084f5af" ;;
+    bootstrap-v0.9.1-seed:aarch64-macos)  echo "711a6e85fd017a475ff295ea8aff75521fa1269ed569102bf89dda4666e10751" ;;
+    bootstrap-v0.9.1-seed:x86_64-windows) echo "3c442cea90812874b4ce3fb841e8bcbf2b2924e52a27e95f1050b60058f4b938" ;;
+    bootstrap-v0.9.1-seed:aarch64-windows) echo "b6f184f112e1d779becc2a2910450d5b0b1c083a3e44e98afc67a50149846790" ;;
     *) return 1 ;;
   esac
 }
@@ -2490,7 +2490,7 @@ link_stage_binary_zero_c_shim() {
         bcr_lib="${win_stub_dir}/bcrypt.lib"
       fi
       "$ld_bin" "/machine:${win_mach}" /subsystem:console /nodefaultlib /entry:mainCRTStartup \
-        "$start_obj" "$zed_obj" "$pure_archive" "$k32_lib" "$ws2_lib" "$bcr_lib" "/out:${out_exe}"
+        /stack:16777216 "$start_obj" "$zed_obj" "$pure_archive" "$k32_lib" "$ws2_lib" "$bcr_lib" "/out:${out_exe}"
       [ -z "$win_stub_dir" ] || rm -rf -- "$win_stub_dir"
       verify_zero_c_shim_release_pe "$out_exe" "$target_id"
       ;;
@@ -4278,9 +4278,11 @@ function which(...names) {
   return null;
 }
 
-const arBin = which("llvm-ar", "ar");
-const nmBin = which("llvm-nm", "nm");
-const objcopyBin = which("llvm-objcopy", "objcopy");
+const archToolPfx = targetId === "riscv64-linux" ? "riscv64-linux-gnu-"
+  : (targetId === "aarch64-linux" ? "aarch64-linux-gnu-" : "");
+const arBin = which("llvm-ar", ...(archToolPfx ? [archToolPfx + "ar"] : []), "ar");
+const nmBin = which("llvm-nm", ...(archToolPfx ? [archToolPfx + "nm"] : []), "nm");
+const objcopyBin = which("llvm-objcopy", ...(archToolPfx ? [archToolPfx + "objcopy"] : []), "objcopy");
 if (!arBin || !nmBin) {
   throw new Error("missing llvm-ar/ar or llvm-nm/nm for cross-target pure-Zed runtime staging");
 }
@@ -7536,7 +7538,7 @@ collect_curated_smoke_tested_files() {
         [ -n "$f" ] || continue
         printf '%s\n' "$f"
         cnt=$((cnt + 1))
-      done < <(find "$dir" -maxdepth 1 -type f -name '*.zed' | LC_ALL=C sort)
+      done < <(find "$dir" -maxdepth 1 -type f -name '*.zed' ! -name '*_rtg_tests.zed' | LC_ALL=C sort)
       [ "$cnt" -gt 0 ] || die "Q2: smoke suite directory matched 0 files: $dir"
     done
     [ -d "zed/tests/diagnostics" ] || die "Q1: required diagnostics directory missing: zed/tests/diagnostics"
@@ -7555,7 +7557,7 @@ collect_curated_smoke_tested_files() {
         [ -n "$f" ] || continue
         printf '%s\n' "$f"
         cnt=$((cnt + 1))
-      done < <(find "$dir" -maxdepth 1 -type f -name '*.zed' | LC_ALL=C sort)
+      done < <(find "$dir" -maxdepth 1 -type f -name '*.zed' ! -name '*_rtg_tests.zed' | LC_ALL=C sort)
       [ "$cnt" -gt 0 ] || die "Q2: selfhost smoke directory matched 0 files: $dir"
     done
   ) | LC_ALL=C sort -u
@@ -7569,6 +7571,7 @@ collect_discovered_rtg_files() {
   (
     cd "$REPO_ROOT"
     for spec in \
+      "zed/tests:name:*_rtg_tests.zed" \
       "zed/selfhost:name:*_rtg_tests.zed" \
       "zed/backend:name:*_rtg_tests.zed" \
       "zed/lib:lib_all:*/tests/*_tests.zed"; do
@@ -8045,15 +8048,20 @@ cmd_test_suite() {
   run_suite_dir_check_and_test() {
     local dir="$1"
     local pattern="${2:-*.zed}"
+    local exclude_pat="${3:-}"
     [ -d "$dir" ] || die "expected curated smoke suite directory is missing: $dir"
     local count=0
     local suite
+    local -a find_cmd=(find "$dir" -maxdepth 1 -type f -name "$pattern")
+    if [ -n "$exclude_pat" ]; then
+      find_cmd+=(! -name "$exclude_pat")
+    fi
     while IFS= read -r suite; do
       [ -n "$suite" ] || continue
       run_tool_timeout "$bin" check --deny-warnings --dot-assign "$suite"
       run_nonzero_test_file "$suite"
       count=$((count + 1))
-    done < <(find "$dir" -maxdepth 1 -type f -name "$pattern" | LC_ALL=C sort)
+    done < <("${find_cmd[@]}" | LC_ALL=C sort)
     [ "$count" -gt 0 ] || die "Q2 fail-closed: curated smoke suite directory ran 0 files: ${dir} (${pattern})"
     echo "  [smoke-suite] ${dir} (${pattern}): ${count} files checked+tested"
     total_suite_files=$((total_suite_files + count))
@@ -8126,7 +8134,7 @@ cmd_test_suite() {
     echo "==> Running curated release smoke language and selfhost suites..."
     local suite_dir lang_dirs_run=0
     for suite_dir in "${RELEASE_SMOKE_LANG_DIRS[@]}"; do
-      run_suite_dir_check_and_test "$suite_dir" "*.zed"
+      run_suite_dir_check_and_test "$suite_dir" "*.zed" "*_rtg_tests.zed"
       lang_dirs_run=$((lang_dirs_run + 1))
     done
     [ "$lang_dirs_run" -gt 0 ] || die "Q2 fail-closed: language smoke loop ran 0 directories"

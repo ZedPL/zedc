@@ -283,6 +283,7 @@ make_fake_q1_repo() {
   printf 'main() -> int = 0;\n' > "$r/zed/lib/lattices/tests/extra_tests.zed"
   printf 'main() -> int = 0;\n' > "$r/zed/corpus/01-sample.zed"
   printf 'main() -> int = 0;\n' > "$r/zed/tests/top_test.zed"
+  printf 'main() -> int = 0;\n' > "$r/zed/tests/sample_rtg_tests.zed"
   printf 'main() -> int = 0;\n' > "$r/zed/tests/cross_os_isa/syscalls_and_intrinsics_test.zed"
   printf 'main() -> int = 0;\n' > "$r/zed/tests/diagnostics/repaired_sample.zed"
   for d in syntax types_domains loops_gen parallel_rc stage_pe ad_calculus effects_caps effects_caps/granted_ports bench_pmu bench_pmu/port_harness selfhost_suite selfhost_bench_suite pure_zed_gap_closure pure_zed_pre_retire_parity; do

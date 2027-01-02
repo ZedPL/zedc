@@ -5,6 +5,7 @@
 #   P40 (HIGH): packaging/mise-asdf/bin/install verify_cmd_version must compare $2 of line 1
 #               across all 3 real zedc/zedc-cross --version formats (not $NF)
 set -euo pipefail
+unset ZED_LIBZED_DIR
 
 REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 FLAKE_NIX="${REPO_ROOT}/flake.nix"

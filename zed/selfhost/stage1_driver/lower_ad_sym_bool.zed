@@ -1,0 +1,440 @@
+//! Exact symbolic Boolean & bit-word normal-form transformations (`nnf`, `dnf`, `cnf`, `anf`, `collect`)
+//! and direct Low-ZIR bitwise SSA emission (`PortCaps = []`) for `stage1_driver`.
+
+PortCaps = [];
+
+import intern.interner.{StringInterner, interner_resolve_or_empty};
+import ir.{IR_AND, IR_OR, IR_XOR};
+import syntax.ast.{AstArena, arena_expr};
+import syntax.ast.expr_ops.{CallArg};
+import syntax.ast.ids.{ExprId};
+import stage1_driver.ir_build.{irb_const_i64};
+import stage1_driver.ir_build_ext.{irb_emit_bitop_checked};
+import stage1_driver.lower_ad_sym_alg.{sym_arg_at, sym_find_fn};
+import stage1_driver.lower_ad_sym_emit_int.{sym_lv_vreg};
+import stage1_driver.lower_frames.{Emit, LowerRo, LowerVal, Machine};
+import stage1_driver.types.{CompileErr, err_lower, parse_int_lit_signed};
+
+local type Str = Utf8String;
+
+local type CE = CompileErr;
+
+/// Symbolic bitwise/Boolean expression node for normal-form lowering.
+local type BNode = #bConst(int)
+    | #bVar(Str)
+    | #bNot(int)
+    | #bAnd(int, int)
+    | #bOr(int, int)
+    | #bXor(int, int);
+
+local struct BAst { nodes: [BNode] }
+
+/// Returns `true` iff [nm] names a symbolic Boolean/bit-word normal-form builtin.
+is_sym_bool_nf_builtin(nm: Str) -> bool = nm == "nnf"
+    || nm == "anf"
+    || nm == "dnf"
+    || nm == "cnf"
+    || nm == "collect";
+
+local ba_get(ba: BAst, id: int) -> BNode = ba.nodes[id] else #outOfBounds -> @sentinel #bConst(0);
+
+local ba_push(ba: BAst, nd: BNode) -> (BAst, int) = (BAst(nodes: ba.nodes.push(nd)), ba.nodes.len);
+
+local ba_not(ba: BAst, u: int) -> (BAst, int) = match ba_get(ba, u) {
+    #bConst(k) -> ba_push(ba, #bConst(bitXor(-1, k))),
+    #bNot(x) -> (ba, x),
+    _ -> ba_push(ba, #bNot(u)),
+};
+
+local ba_and(ba: BAst, u: int, v: int) -> (BAst, int) = if u == v { (ba, u) } else {
+    match (ba_get(ba, u), ba_get(ba, v)) {
+        (#bConst(0), _) -> ba_push(ba, #bConst(0)),
+        (_, #bConst(0)) -> ba_push(ba, #bConst(0)),
+        (#bConst(-1), _) -> (ba, v),
+        (_, #bConst(-1)) -> (ba, u),
+        (#bConst(a), #bConst(b)) -> ba_push(ba, #bConst(bitAnd(a, b))),
+        _ -> ba_push(ba, #bAnd(u, v)),
+    }
+};
+
+local ba_or(ba: BAst, u: int, v: int) -> (BAst, int) = if u == v { (ba, u) } else {
+    match (ba_get(ba, u), ba_get(ba, v)) {
+        (#bConst(0), _) -> (ba, v),
+        (_, #bConst(0)) -> (ba, u),
+        (#bConst(-1), _) -> ba_push(ba, #bConst(-1)),
+        (_, #bConst(-1)) -> ba_push(ba, #bConst(-1)),
+        (#bConst(a), #bConst(b)) -> ba_push(ba, #bConst(bitOr(a, b))),
+        _ -> ba_push(ba, #bOr(u, v)),
+    }
+};
+
+local ba_xor(ba: BAst, u: int, v: int) -> (BAst, int) = if u == v { ba_push(ba, #bConst(0)) } else {
+    match (ba_get(ba, u), ba_get(ba, v)) {
+        (#bConst(0), _) -> (ba, v),
+        (_, #bConst(0)) -> (ba, u),
+        (#bConst(a), #bConst(b)) -> ba_push(ba, #bConst(bitXor(a, b))),
+        _ -> ba_push(ba, #bXor(u, v)),
+    }
+};
+
+local lift_bool_expr(a: AstArena, it: StringInterner, ba: BAst, eid: ExprId, d: int) -> (BAst, int)
+    | CE = if d <= 0 { err_lower("E_AD_UNSUPPORTED: boolean symbolic depth exceeded") } else {
+    match arena_expr(a, eid) {
+        #int(s) -> match parse_int_lit_signed(interner_resolve_or_empty(it, s), false) {
+            #badInt -> err_lower("E_AD_UNSUPPORTED: invalid int literal in bool normal form"),
+            v -> ba_push(ba, #bConst(v)),
+        },
+        #bool(flag) -> ba_push(ba, #bConst(if flag then 1 else 0)),
+        #name(s) -> ba_push(ba, #bVar(interner_resolve_or_empty(it, s))),
+        #annotated(an) -> lift_bool_expr(a, it, ba, an.expr, d - 1),
+        #tuple(es) -> if es.len == 1 { lift_bool_expr(a, it, ba, es[0], d - 1) } else {
+            err_lower("E_AD_UNSUPPORTED: tuple in bool normal form")
+        },
+        #unary(un) -> if un.op is #neg {
+            match arena_expr(a, un.operand) {
+                #int(s) -> match parse_int_lit_signed(interner_resolve_or_empty(it, s), true) {
+                    #badInt -> err_lower("E_AD_UNSUPPORTED: invalid neg literal"),
+                    v -> ba_push(ba, #bConst(v)),
+                },
+                _ -> err_lower("E_AD_UNSUPPORTED: unary neg in bool normal form"),
+            }
+        } else {
+            match lift_bool_expr(a, it, ba, un.operand, d - 1) {
+                #err(e) -> #err(e),
+                (b1, u) -> ba_not(b1, u),
+            }
+        },
+        #call(cl) -> match arena_expr(a, cl.callee) {
+            #name(s) -> {
+                cn = interner_resolve_or_empty(it, s);
+                if cn == "bitNot" && cl.args.len == 1 {
+                    match lift_bool_expr(a, it, ba, sym_arg_at(cl.args, 0), d - 1) {
+                        #err(e) -> #err(e),
+                        (b1, u) -> ba_not(b1, u),
+                    }
+                } else if (cn == "bitAnd" || cn == "bitOr" || cn == "bitXor") && cl.args.len == 2 {
+                    match lift_bool_expr(a, it, ba, sym_arg_at(cl.args, 0), d - 1) {
+                        #err(e) -> #err(e),
+                        (b1, l) -> match lift_bool_expr(a, it, b1, sym_arg_at(cl.args, 1), d - 1) {
+                            #err(e) -> #err(e),
+                            (b2, r) -> if cn == "bitAnd" { ba_and(b2, l, r) } else if cn == "bitOr" {
+                                ba_or(b2, l, r)
+                            } else { ba_xor(b2, l, r) },
+                        },
+                    }
+                } else { err_lower("E_AD_UNSUPPORTED: unsupported call `" ++ cn ++ "` in bool normal form") }
+            },
+            _ -> err_lower("E_AD_UNSUPPORTED: dynamic callee in bool normal form"),
+        },
+        _ -> err_lower("E_AD_UNSUPPORTED: unsupported expr in bool normal form"),
+    }
+};
+
+local lift_bool_callable(a: AstArena, it: StringInterner, fn_eid: ExprId) -> (BAst, int, [Str])
+    | CE = match arena_expr(a, fn_eid) {
+    #name(s) -> match sym_find_fn(a, it, interner_resolve_or_empty(it, s)) {
+        #none -> err_lower("E_AD_UNSUPPORTED: unknown bool callable"),
+        df -> {
+            pnms = for i in 0..<df.params.len { interner_resolve_or_empty(it, df.params[i].name) };
+            match lift_bool_expr(a, it, BAst(nodes: []), df.body, 64) {
+                #err(e) -> #err(e),
+                (ba, rid) -> (ba, rid, pnms),
+            }
+        },
+    },
+    #lambda(lam) -> {
+        pnms = for i in 0..<lam.params.len { interner_resolve_or_empty(it, lam.params[i].name) };
+        match lift_bool_expr(a, it, BAst(nodes: []), lam.body, 64) {
+            #err(e) -> #err(e),
+            (ba, rid) -> (ba, rid, pnms),
+        }
+    },
+    _ -> err_lower("E_AD_UNSUPPORTED: expected callable for bool normal form"),
+};
+
+local to_nnf(ba: BAst, id: int, neg: bool, d: int) -> (BAst, int) = if d <= 0 {
+    if neg then ba_not(ba, id) else (ba, id)
+} else {
+    match ba_get(ba, id) {
+        #bConst(k) -> ba_push(ba, #bConst(if neg then bitXor(-1, k) else k)),
+        #bVar(_) -> if neg then ba_not(ba, id) else (ba, id),
+        #bNot(u) -> to_nnf(ba, u, !neg, d - 1),
+        #bAnd(l, r) -> {
+            (b1, nl) = to_nnf(ba, l, neg, d - 1);
+            (b2, nr) = to_nnf(b1, r, neg, d - 1);
+            if neg then ba_or(b2, nl, nr) else ba_and(b2, nl, nr)
+        },
+        #bOr(l, r) -> {
+            (b1, nl) = to_nnf(ba, l, neg, d - 1);
+            (b2, nr) = to_nnf(b1, r, neg, d - 1);
+            if neg then ba_and(b2, nl, nr) else ba_or(b2, nl, nr)
+        },
+        #bXor(l, r) -> {
+            (b1, a1) = to_nnf(ba, l, false, d - 1);
+            (b2, na1) = to_nnf(b1, l, true, d - 1);
+            (b3, a2) = to_nnf(b2, r, false, d - 1);
+            (b4, na2) = to_nnf(b3, r, true, d - 1);
+            if !neg {
+                (b5, t1) = ba_and(b4, a1, na2);
+                (b6, t2) = ba_and(b5, na1, a2);
+                ba_or(b6, t1, t2)
+            } else {
+                (b5, t1) = ba_and(b4, a1, a2);
+                (b6, t2) = ba_and(b5, na1, na2);
+                ba_or(b6, t1, t2)
+            }
+        },
+    }
+};
+
+local dist_and_over_or(ba: BAst, u: int, v: int, d: int) -> (BAst, int) = if d <= 0 {
+    ba_and(ba, u, v)
+} else {
+    match ba_get(ba, u) {
+        #bOr(a, b) -> {
+            (b1, l) = dist_and_over_or(ba, a, v, d - 1);
+            (b2, r) = dist_and_over_or(b1, b, v, d - 1);
+            ba_or(b2, l, r)
+        },
+        _ -> match ba_get(ba, v) {
+            #bOr(a, b) -> {
+                (b1, l) = dist_and_over_or(ba, u, a, d - 1);
+                (b2, r) = dist_and_over_or(b1, u, b, d - 1);
+                ba_or(b2, l, r)
+            },
+            _ -> ba_and(ba, u, v),
+        },
+    }
+};
+
+local to_dnf(ba: BAst, id: int, d: int) -> (BAst, int) = if d <= 0 { (ba, id) } else {
+    match ba_get(ba, id) {
+        #bOr(l, r) -> {
+            (b1, dl) = to_dnf(ba, l, d - 1);
+            (b2, dr) = to_dnf(b1, r, d - 1);
+            ba_or(b2, dl, dr)
+        },
+        #bAnd(l, r) -> {
+            (b1, dl) = to_dnf(ba, l, d - 1);
+            (b2, dr) = to_dnf(b1, r, d - 1);
+            dist_and_over_or(b2, dl, dr, d - 1)
+        },
+        _ -> (ba, id),
+    }
+};
+
+local dist_or_over_and(ba: BAst, u: int, v: int, d: int) -> (BAst, int) = if d <= 0 { ba_or(ba, u, v) } else {
+    match ba_get(ba, u) {
+        #bAnd(a, b) -> {
+            (b1, l) = dist_or_over_and(ba, a, v, d - 1);
+            (b2, r) = dist_or_over_and(b1, b, v, d - 1);
+            ba_and(b2, l, r)
+        },
+        _ -> match ba_get(ba, v) {
+            #bAnd(a, b) -> {
+                (b1, l) = dist_or_over_and(ba, u, a, d - 1);
+                (b2, r) = dist_or_over_and(b1, u, b, d - 1);
+                ba_and(b2, l, r)
+            },
+            _ -> ba_or(ba, u, v),
+        },
+    }
+};
+
+local to_cnf(ba: BAst, id: int, d: int) -> (BAst, int) = if d <= 0 { (ba, id) } else {
+    match ba_get(ba, id) {
+        #bAnd(l, r) -> {
+            (b1, cl) = to_cnf(ba, l, d - 1);
+            (b2, cr) = to_cnf(b1, r, d - 1);
+            ba_and(b2, cl, cr)
+        },
+        #bOr(l, r) -> {
+            (b1, cl) = to_cnf(ba, l, d - 1);
+            (b2, cr) = to_cnf(b1, r, d - 1);
+            dist_or_over_and(b2, cl, cr, d - 1)
+        },
+        _ -> (ba, id),
+    }
+};
+
+local dist_and_over_xor(ba: BAst, u: int, v: int, d: int) -> (BAst, int) = if d <= 0 {
+    ba_and(ba, u, v)
+} else {
+    match ba_get(ba, u) {
+        #bXor(a, b) -> {
+            (b1, l) = dist_and_over_xor(ba, a, v, d - 1);
+            (b2, r) = dist_and_over_xor(b1, b, v, d - 1);
+            ba_xor(b2, l, r)
+        },
+        _ -> match ba_get(ba, v) {
+            #bXor(a, b) -> {
+                (b1, l) = dist_and_over_xor(ba, u, a, d - 1);
+                (b2, r) = dist_and_over_xor(b1, u, b, d - 1);
+                ba_xor(b2, l, r)
+            },
+            _ -> ba_and(ba, u, v),
+        },
+    }
+};
+
+local to_anf(ba: BAst, id: int, d: int) -> (BAst, int) = if d <= 0 { (ba, id) } else {
+    match ba_get(ba, id) {
+        #bNot(u) -> {
+            (b1, au) = to_anf(ba, u, d - 1);
+            (b2, m1) = ba_push(b1, #bConst(-1));
+            ba_xor(b2, m1, au)
+        },
+        #bAnd(l, r) -> {
+            (b1, al) = to_anf(ba, l, d - 1);
+            (b2, ar) = to_anf(b1, r, d - 1);
+            dist_and_over_xor(b2, al, ar, d - 1)
+        },
+        #bXor(l, r) -> {
+            (b1, al) = to_anf(ba, l, d - 1);
+            (b2, ar) = to_anf(b1, r, d - 1);
+            ba_xor(b2, al, ar)
+        },
+        #bOr(l, r) -> {
+            (b1, al) = to_anf(ba, l, d - 1);
+            (b2, ar) = to_anf(b1, r, d - 1);
+            (b3, x) = ba_xor(b2, al, ar);
+            (b4, p) = dist_and_over_xor(b3, al, ar, d - 1);
+            ba_xor(b4, x, p)
+        },
+        _ -> (ba, id),
+    }
+};
+
+local bnode_eq(ba: BAst, u: int, v: int) -> bool = u == v
+    || match (ba_get(ba, u), ba_get(ba, v)) {
+        (#bConst(a), #bConst(b)) -> a == b,
+        (#bVar(a), #bVar(b)) -> a == b,
+        _ -> false,
+    };
+
+local to_collect(ba: BAst, id: int, d: int) -> (BAst, int) = if d <= 0 { (ba, id) } else {
+    match ba_get(ba, id) {
+        #bOr(l, r) -> {
+            (b1, cl) = to_collect(ba, l, d - 1);
+            (b2, cr) = to_collect(b1, r, d - 1);
+            match (ba_get(b2, cl), ba_get(b2, cr)) {
+                (#bAnd(a, b), #bAnd(c, e)) -> if bnode_eq(b2, a, c) {
+                    (b3, o) = ba_or(b2, b, e);
+                    ba_and(b3, a, o)
+                } else if bnode_eq(b2, a, e) {
+                    (b3, o) = ba_or(b2, b, c);
+                    ba_and(b3, a, o)
+                } else if bnode_eq(b2, b, c) {
+                    (b3, o) = ba_or(b2, a, e);
+                    ba_and(b3, b, o)
+                } else if bnode_eq(b2, b, e) {
+                    (b3, o) = ba_or(b2, a, c);
+                    ba_and(b3, b, o)
+                } else { ba_or(b2, cl, cr) },
+                _ -> ba_or(b2, cl, cr),
+            }
+        },
+        #bAnd(l, r) -> {
+            (b1, cl) = to_collect(ba, l, d - 1);
+            (b2, cr) = to_collect(b1, r, d - 1);
+            ba_and(b2, cl, cr)
+        },
+        #bXor(l, r) -> {
+            (b1, cl) = to_collect(ba, l, d - 1);
+            (b2, cr) = to_collect(b1, r, d - 1);
+            ba_xor(b2, cl, cr)
+        },
+        #bNot(u) -> {
+            (b1, cu) = to_collect(ba, u, d - 1);
+            ba_not(b1, cu)
+        },
+        _ -> (ba, id),
+    }
+};
+
+local emit_bool_ir(em: Emit, ba: BAst, id: int, vm: Map(Str, int), mm: Map(int, int)) -> (
+    Emit,
+    int,
+    Map(int, int),
+)
+    | CE = match mm.get(id) {
+    #notFound -> {
+        res: (Emit, int, Map(int, int)) | CE = match ba_get(ba, id) {
+            #bConst(k) -> {
+                (b1, v) = irb_const_i64(em.b, k);
+                (Emit(b: b1, exts: em.exts), v, mm)
+            },
+            #bVar(nm) -> match vm.get(nm) {
+                #notFound -> err_lower("E_AD_UNSUPPORTED: free variable `" ++ nm ++ "` in bool normal form"),
+                v -> (em, v, mm),
+            },
+            #bNot(u) -> match emit_bool_ir(em, ba, u, vm, mm) {
+                #err(e) -> #err(e),
+                (e1, vu, m1) -> {
+                    (b1, m_one) = irb_const_i64(e1.b, -1);
+                    (b2, r) = irb_emit_bitop_checked(b1, IR_XOR, vu, m_one);
+                    (Emit(b: b2, exts: e1.exts), r, m1)
+                },
+            },
+            (#bAnd(l, r) | #bOr(l, r) | #bXor(l, r)) -> match emit_bool_ir(em, ba, l, vm, mm) {
+                #err(e) -> #err(e),
+                (e1, vl, m1) -> match emit_bool_ir(e1, ba, r, vm, m1) {
+                    #err(e) -> #err(e),
+                    (e2, vr, m2) -> {
+                        op = match ba_get(ba, id) { #bAnd(_, _) -> IR_AND, #bOr(_, _) -> IR_OR, _ -> IR_XOR };
+                        (b1, rv) = irb_emit_bitop_checked(e2.b, op, vl, vr);
+                        (Emit(b: b1, exts: e2.exts), rv, m2)
+                    },
+                },
+            },
+        };
+        match res { #err(e) -> #err(e), (eo, vo, mo) -> (eo, vo, mo.set(id, vo)) }
+    },
+    hit -> (em, hit, mm),
+};
+
+/// Lowers symbolic Boolean/bit-word normal-form call (`nnf`/`anf`/`dnf`/`cnf`/`collect`) to Low-ZIR SSA IR.
+lower_sym_bool_nf_call(ro: LowerRo, m: Machine, cname: Str, args: [CallArg], avs: [LowerVal]) -> Machine
+    | CE {
+    fn_eid = sym_arg_at(args, 0);
+    if fn_eid < 0 { err_lower("E_AD_UNSUPPORTED: missing function argument for `" ++ cname ++ "`") } else {
+        match lift_bool_callable(ro.arena, ro.it, fn_eid) {
+            #err(e) -> #err(e),
+            (ba0, rid0, pnms) -> if avs.len != 1 + pnms.len {
+                err_lower("E_AD_ARITY: `" ++ cname ++ "` expects f and exact parameter count")
+            } else {
+                vbuild = loop i {
+                    initial .vm: Map(Str, int) = Map();
+                    initial .err: CE | #none = #none;
+                    while i < pnms.len && .err is #none;
+                    (.vm', .err') = match sym_lv_vreg(avs[1 + i] else #outOfBounds -> @sentinel #void, #int) {
+                        #err(e) -> (.vm, #err(e)),
+                        v -> (.vm.set(pnms[i], v), .err),
+                    };
+                };
+                match vbuild.err {
+                    #err(e) -> #err(e),
+                    #none -> {
+                        (ba1, r1) = if cname == "nnf" {
+                            to_nnf(ba0, rid0, false, 32)
+                        } else if cname == "dnf" {
+                            (bn, rn) = to_nnf(ba0, rid0, false, 32);
+                            to_dnf(bn, rn, 16)
+                        } else if cname == "cnf" {
+                            (bn, rn) = to_nnf(ba0, rid0, false, 32);
+                            to_cnf(bn, rn, 16)
+                        } else if cname == "anf" { to_anf(ba0, rid0, 20) } else { to_collect(ba0, rid0, 32) };
+                        em0 = Emit(b: m.st.b, exts: m.st.exts);
+                        match emit_bool_ir(em0, ba1, r1, vbuild.vm, Map()) {
+                            #err(e) -> #err(e),
+                            (em1, rv, _) -> m with {
+                                st = m.st with { b = em1.b, exts = em1.exts },
+                                vals = m.vals.push(#val(rv, #int)),
+                            },
+                        }
+                    },
+                }
+            },
+        }
+    }
+}

@@ -1118,19 +1118,24 @@ ZEDEOF
       cat > "$clean_work/use_libzed_val.zed" <<'ZEDEOF'
 import libzed.core.hash.{fnv1a_64_mix_int};
 
-main() -> int = if fnv1a_64_mix_int(1469598103934665603, 42) != 0 then 42 else 1;
+main(m: MainArgs) -> int {
+    if fnv1a_64_mix_int(1469598103934665603, 42) != 0 {
+        m.stdout <- "libzed-42\n";
+        0
+    } else { 1 }
+}
 ZEDEOF
       if [ -x "$clean_bundle/bin/zedi" ]; then
         local zedi_lz
-        zedi_lz="$(run_clean_env "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" zedi use_libzed_val.zed | tr -d '\r\n')"
-        [ "$zedi_lz" = "42" ] || die "clean-sandbox zedi use_libzed_val.zed printed '${zedi_lz}', expected '42'"
-        info "PASS: clean-sandbox zedi resolved default installed libzed (42)"
+        zedi_lz="$(run_clean_env "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" zedi use_libzed_val.zed | tr -d '\r')"
+        printf '%s\n' "$zedi_lz" | grep -qx "libzed-42" || die "clean-sandbox zedi use_libzed_val.zed printed '${zedi_lz}', expected line 'libzed-42'"
+        info "PASS: clean-sandbox zedi resolved default installed libzed (libzed-42)"
       fi
       if [ -x "$clean_bundle/bin/zedsh" ]; then
         local zedsh_lz
-        zedsh_lz="$(run_clean_env "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" zedsh use_libzed_val.zed | tr -d '\r\n')"
-        [ "$zedsh_lz" = "42" ] || die "clean-sandbox zedsh use_libzed_val.zed printed '${zedsh_lz}', expected '42'"
-        info "PASS: clean-sandbox zedsh resolved default installed libzed (42)"
+        zedsh_lz="$(run_clean_env "$clean_work" "$clean_path" "$clean_home" "$clean_tmp" zedsh use_libzed_val.zed | tr -d '\r')"
+        printf '%s\n' "$zedsh_lz" | grep -qx "libzed-42" || die "clean-sandbox zedsh use_libzed_val.zed printed '${zedsh_lz}', expected line 'libzed-42'"
+        info "PASS: clean-sandbox zedsh resolved default installed libzed (libzed-42)"
       fi
     fi
   fi
