@@ -169,7 +169,12 @@ zed_repo_gate_exec() {
     return $?
   fi
   if gate_bin="$(_zed_gate_build_cached "${repo_root}/zed/selfhost/tooling/zed_repo_gate.zed" "zed_repo_gate")"; then
-    "$gate_bin" "$@"
+    comp="$(_zed_gate_find_compiler || true)"
+    if [ -n "$comp" ]; then
+      ZED_COMPILER="${ZED_COMPILER:-$comp}" ZEDC="${ZEDC:-$comp}" "$gate_bin" "$@"
+    else
+      "$gate_bin" "$@"
+    fi
     return $?
   fi
   if comp="$(_zed_gate_find_compiler)"; then
@@ -180,7 +185,7 @@ zed_repo_gate_exec() {
       fi
       set -- run emit-cross-rt "$@"
     fi
-    (cd "$repo_root" && "$comp" run "zed/selfhost/tooling/zed_repo_gate.zed" -- "$@")
+    (cd "$repo_root" && ZED_COMPILER="${ZED_COMPILER:-$comp}" ZEDC="${ZEDC:-$comp}" "$comp" run "zed/selfhost/tooling/zed_repo_gate.zed" -- "$@")
     return $?
   fi
   echo "ERROR: zed_repo_gate unavailable (set ZED_REPO_GATE_BIN, put zed_repo_gate on PATH, or provide ZED_COMPILER/zedc)" >&2

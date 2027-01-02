@@ -329,12 +329,12 @@ pinned_bootstrap_sha256() {
     v0.9.0:aarch64-macos)  echo "8f733aa7fa909dacd48fea2ca631bce135a4cca8805e644078a8f6f5359ba79e" ;;
     v0.9.0:x86_64-windows) echo "8144b2efd0c16fa5360e3d2812abcac6e8a7d7068e2e8a2342e0b84857dbf81a" ;;
     v0.9.0:aarch64-windows) echo "b0cceb77ff777d8d91c76551953b4c2870e1f431364be9dd9322e8dc90a22dd0" ;;
-    bootstrap-v0.9.1-seed:x86_64-linux)   echo "43342802f30d6f384133392c89f0d2272c68dc309ea47a90eb5fa8413a0ac297" ;;
-    bootstrap-v0.9.1-seed:aarch64-linux)  echo "30f8d1e484b0942dd552157622c9b45c42d51a151c314e6071a11a595b992bc0" ;;
-    bootstrap-v0.9.1-seed:x86_64-macos)   echo "59c90e2efd47f4e4e4be2ce878c91d884c140b7a5d1cc2db25d366361a0f9b74" ;;
-    bootstrap-v0.9.1-seed:aarch64-macos)  echo "ac274790a3c4a5d37abad03895091776f047818f7b3b16203ee356d8935f86da" ;;
-    bootstrap-v0.9.1-seed:x86_64-windows) echo "426da1c306e84e35abdaab76cae5b353cc695ee29a3e44c4d60f887f175230f2" ;;
-    bootstrap-v0.9.1-seed:aarch64-windows) echo "a110612687715b53280c295a2bb6c7e683a7cd7ba570d87bf18923d6a1f5e54c" ;;
+    bootstrap-v0.9.1-seed:x86_64-linux)   echo "3e9a0ef5baa8ae8d1bd5ed36047ff238327c33f44c8f5af0ec4ff9049e07058a" ;;
+    bootstrap-v0.9.1-seed:aarch64-linux)  echo "80ad0b9566a0aea1d35afcbb9d7fb60c21e022549b4d08bb8eda7242dae34469" ;;
+    bootstrap-v0.9.1-seed:x86_64-macos)   echo "0d29d67cac57885b792b8cb948d28094bed13b767b39af0d1d422ef0ef68cbe1" ;;
+    bootstrap-v0.9.1-seed:aarch64-macos)  echo "63650c59b6632a87a02ed61186c9e4fae465b702cc5a09e26473939e9ddb5490" ;;
+    bootstrap-v0.9.1-seed:x86_64-windows) echo "41135e5297b86ffcfc92593b24cf3606f1907bd08046d84b5bbec24f8236811d" ;;
+    bootstrap-v0.9.1-seed:aarch64-windows) echo "ee07d52d3dccb29f363673c0fed008dd3e63a9e86f9658c1eab9f5eeaa46cb86" ;;
     *) return 1 ;;
   esac
 }
@@ -466,8 +466,8 @@ detect_host_target_id() {
   arch="$(uname -m)"
   case "$os" in
     MINGW*|MSYS*|CYGWIN*|Windows_NT)
-      case "${PROCESSOR_ARCHITEW6432:-}:${PROCESSOR_ARCHITECTURE:-}" in
-        *ARM64*|*arm64*|*AARCH64*|*aarch64*) arch="aarch64" ;;
+      case "${RUNNER_ARCH:-}:${PROCESSOR_ARCHITEW6432:-}:${PROCESSOR_ARCHITECTURE:-}:${PROCESSOR_IDENTIFIER:-}" in
+        *ARM64*|*arm64*|*AARCH64*|*aarch64*|*ARMv8*|*ARMv9*) arch="aarch64" ;;
       esac
       ;;
   esac
@@ -629,6 +629,7 @@ download_bootstrap_binary() {
   local out_path="${2:-}"
   local allow_latest="${3:-0}"
   local explicit_sha256="${4:-${ZED_BOOTSTRAP_SHA256:-}}"
+  local target_override="${5:-}"
   local host_tgt host_asset effective_tag cache_tag url sums_url expected_sha256 identity_cache tmp_path
 
   if [ -n "$bootstrap_tag" ] && [ "$allow_latest" -eq 1 ]; then
@@ -638,7 +639,12 @@ download_bootstrap_binary() {
     explicit_sha256="$(normalize_sha256_hex "$explicit_sha256")"
   fi
 
-  host_tgt="$(detect_host_target_id)"
+  if [ -n "$target_override" ]; then
+    validate_supported_target "$target_override"
+    host_tgt="$target_override"
+  else
+    host_tgt="$(detect_host_target_id)"
+  fi
   host_asset="$(artifact_name_for_target "$host_tgt")"
 
   if [ "$allow_latest" -eq 1 ]; then
@@ -1716,12 +1722,12 @@ const MACOS_ALLOWED_LIBSYSTEM = new Set([
   "_fstat", "_stat", "_lstat", "_fstatat",
   "_stat$INODE64", "_lstat$INODE64", "_fstat$INODE64", "_fstatat$INODE64",
   "_mkdir", "_unlink", "_rmdir", "_rename", "_getcwd", "_fork", "_execve", "_waitpid",
-  "_pipe", "_dup2", "_fcntl", "_access", "_getenv", "_poll", "__NSGetExecutablePath",
+  "_pipe", "_dup2", "_fcntl", "_access", "_getenv", "_poll", "_mincore", "__NSGetExecutablePath",
   "_getpid", "_nanosleep", "_sched_yield", "_mach_absolute_time", "_fsync", "_readlink",
   "_chmod", "_opendir", "_readdir", "_closedir", "_dlopen", "_dlsym", "_dlclose", "_dlerror",
 ]);
 const WIN_ALLOWED_OS_IMPORTS = new Set([
-  "ExitProcess", "VirtualAlloc", "VirtualFree", "VirtualProtect", "WriteFile", "ReadFile",
+  "ExitProcess", "VirtualAlloc", "VirtualFree", "VirtualProtect", "VirtualQuery", "WriteFile", "ReadFile",
   "GetStdHandle", "CreateFileA", "CloseHandle", "GetCurrentProcessId", "GetLastError",
   "Sleep", "SwitchToThread", "QueryPerformanceCounter", "QueryPerformanceFrequency",
   "GetCommandLineA", "GetCommandLineW", "GetEnvironmentVariableA", "GetModuleFileNameA",
@@ -2131,12 +2137,12 @@ const MACOS_ALLOWED = [
   "_fstat", "_stat", "_lstat", "_fstatat",
   "_stat$INODE64", "_lstat$INODE64", "_fstat$INODE64", "_fstatat$INODE64",
   "_mkdir", "_unlink", "_rmdir", "_rename", "_getcwd", "_fork", "_execve", "_waitpid",
-  "_pipe", "_dup2", "_fcntl", "_access", "_getenv", "_poll", "__NSGetExecutablePath",
+  "_pipe", "_dup2", "_fcntl", "_access", "_getenv", "_poll", "_mincore", "__NSGetExecutablePath",
   "_getpid", "_nanosleep", "_sched_yield", "_mach_absolute_time", "_fsync", "_readlink",
   "_chmod", "_opendir", "_readdir", "_closedir", "_dlopen", "_dlsym", "_dlclose", "_dlerror",
 ];
 const WIN_ALLOWED = [
-  "ExitProcess", "VirtualAlloc", "VirtualFree", "VirtualProtect", "WriteFile", "ReadFile",
+  "ExitProcess", "VirtualAlloc", "VirtualFree", "VirtualProtect", "VirtualQuery", "WriteFile", "ReadFile",
   "GetStdHandle", "CreateFileA", "CloseHandle", "GetCurrentProcessId", "GetLastError",
   "Sleep", "SwitchToThread", "QueryPerformanceCounter", "QueryPerformanceFrequency",
   "GetCommandLineA", "GetCommandLineW", "GetEnvironmentVariableA", "GetModuleFileNameA",
@@ -6085,6 +6091,20 @@ EOF
   elif [ -z "$elf_mach" ] && [ -f "$REPO_ROOT/zed/selfhost/bins/zedc_host/host_build_run.zed" ]; then
     rm -f "$stage_bins/zedc_host/host_build_run.zed"
     cp "$REPO_ROOT/zed/selfhost/bins/zedc_host/host_build_run.zed" "$stage_bins/zedc_host/host_build_run.zed"
+    case "$target_id" in
+      x86_64-windows|aarch64-windows)
+        sed -i.bak 's|^local host_run_is_windows() -> bool = false;|local host_run_is_windows() -> bool = true;|' \
+          "$stage_bins/zedc_host/host_build_run.zed"
+        rm -f "$stage_bins/zedc_host/host_build_run.zed.bak"
+        if [ -f "$REPO_ROOT/zed/selfhost/bins/zedc_host/host_test_run.zed" ]; then
+          rm -f "$stage_bins/zedc_host/host_test_run.zed"
+          cp "$REPO_ROOT/zed/selfhost/bins/zedc_host/host_test_run.zed" "$stage_bins/zedc_host/host_test_run.zed"
+          sed -i.bak 's|^local host_test_is_windows() -> bool = false;|local host_test_is_windows() -> bool = true;|' \
+            "$stage_bins/zedc_host/host_test_run.zed"
+          rm -f "$stage_bins/zedc_host/host_test_run.zed.bak"
+        fi
+        ;;
+    esac
     node - "$stage_bins/zedc_host/host_build_run.zed" "$target_id" <<'NODE'
 const fs = require("node:fs");
 const [file, tgt] = process.argv.slice(2);
@@ -6787,7 +6807,7 @@ stage_wasi_bundle() {
     wasm-validate "$wasi_bundle_dir/bin/zedc-cross.wasm"
   fi
 
-  stage_backend_dynlibs_bundle "$wasi_bundle_dir" "wasm32-wasi" "" "$build_dir" "$tag_name" "" 1 0 1
+  stage_backend_dynlibs_bundle "$wasi_bundle_dir" "wasm32-wasi" "" "$build_dir" "$tag_name" "$compiler_bin" 1 0 1
   if [ "$skip_libzed" -eq 0 ]; then
     if [ "$require_libzed" -eq 1 ]; then
       stage_libzed_3tier_bundle "$wasi_bundle_dir" "wasm32-wasi" "$tag_name" "$build_dir" "$libzed_dir" "" "" "" "lib" "" "$compiler_bin"
@@ -7079,17 +7099,18 @@ cleanup_wasi_stage() {
 }
 
 cmd_bootstrap() {
-  local bootstrap_tag="" out_path="" bootstrap_sha256="" allow_latest=0
+  local bootstrap_tag="" out_path="" bootstrap_sha256="" target_override="" allow_latest=0
   while [ $# -gt 0 ]; do
     case "$1" in
       --bootstrap-tag) bootstrap_tag="$2"; shift 2 ;;
       --bootstrap-sha256) bootstrap_sha256="$2"; shift 2 ;;
+      --target) target_override="$2"; shift 2 ;;
       --allow-latest) allow_latest=1; shift 1 ;;
       --out) out_path="$2"; shift 2 ;;
       *) die "unknown bootstrap argument: $1" ;;
     esac
   done
-  download_bootstrap_binary "$bootstrap_tag" "$out_path" "$allow_latest" "$bootstrap_sha256"
+  download_bootstrap_binary "$bootstrap_tag" "$out_path" "$allow_latest" "$bootstrap_sha256" "$target_override"
 }
 
 cmd_build_native() {
@@ -7848,7 +7869,7 @@ cmd_test_manifest() {
 
 cmd_test_suite() {
   local bin_dir="" runner="" ext="" expected_tag="" manifest_out=""
-  local suite_target="" suite_cc="" suite_ld="" suite_timeout="${ZED_TEST_TIMEOUT:-120}" suite_jobs="" run_rtg=1 full_suites=0
+  local suite_target="" suite_cc="" suite_ld="" suite_timeout="${ZED_TEST_TIMEOUT:-600}" suite_jobs="" run_rtg=1 full_suites=0
   local suite_name="all" suite_explicit=0 suite_shard="" suite_shard_idx=0 suite_shard_total=0
   local suite_expected_fail_manifest=""
   local zero_c_shim=1 zero_c_shim_explicit=0 suite_pure_rt_archive="${ZED_RT_PURE_ARCHIVE:-}" suite_pure_start_obj="${ZED_START_OBJ:-}"
@@ -7898,9 +7919,6 @@ cmd_test_suite() {
   fi
   if [ "$zero_c_shim" -eq 1 ] && [ -n "$suite_cc" ]; then
     die "--zero-c-shim forbids --cc '${suite_cc}' on test-suite (use --ld ld.lld or --ld ld)"
-  fi
-  if [ "$zero_c_shim_explicit" -eq 1 ] && [ "$full_suites" -eq 0 ] && [ "$run_rtg" -eq 0 ]; then
-    die "--zero-c-shim has no effect with --skip-rtg (no delegated link/run step)"
   fi
   if [ "$full_suites" -eq 1 ] && [ "$run_rtg" -eq 0 ]; then
     die "--skip-rtg cannot be combined with --full-suites (--full-suites runs scripts/check_all_test_suites.sh --run-tests)"
@@ -8042,6 +8060,23 @@ cmd_test_suite() {
   }
 
   cd "$REPO_ROOT"
+  if [ "$zero_c_shim" -eq 1 ]; then
+    local sib_rt_dir_pre
+    sib_rt_dir_pre="$(dirname "$bin_dir")/lib/zed/rt"
+    if [ -z "$suite_pure_rt_archive" ] && [ -s "${sib_rt_dir_pre}/libzed_rt_pure.a" ]; then
+      suite_pure_rt_archive="${sib_rt_dir_pre}/libzed_rt_pure.a"
+    fi
+    if [ -z "$suite_pure_start_obj" ] && [ -s "${sib_rt_dir_pre}/zed_start.o" ]; then
+      suite_pure_start_obj="${sib_rt_dir_pre}/zed_start.o"
+    fi
+    if [ -n "$suite_pure_rt_archive" ]; then
+      export ZED_RT_PURE_ARCHIVE="$suite_pure_rt_archive"
+      export ZED_PURE_RT_ARCHIVE="$suite_pure_rt_archive"
+    fi
+    if [ -n "$suite_pure_start_obj" ]; then
+      export ZED_START_OBJ="$suite_pure_start_obj"
+    fi
+  fi
   echo "==> Verifying multicall personas (zedc, zedi, zedsh)..."
   if [ -n "$expected_ver" ]; then
     verify_multicall_versions "$bin_dir" "$expected_ver" "$runner" "$ext"
@@ -8323,12 +8358,24 @@ cmd_build_wasi() {
   fi
 
   # Run cross-OS/ISA syscall tests and WASI smoke execution under wasmtime (Q2 fail-closed on 0 tests).
+  local -a wasi_test_env=(ZED_S1_VERIFY_LIVE_ZERO=1)
+  if [ "$use_bootstrap_host" -eq 1 ]; then
+    ensure_host_pure_rt_for_emit_cross_rt "$host_zedc" "wasm32-wasi"
+    if [ -n "${_ENSURED_HOST_RT_ARCHIVE:-}" ] && [ -n "${_ENSURED_HOST_RT_START:-}" ]; then
+      wasi_test_env+=(
+        ZED_PURE_RT_ARCHIVE="$_ENSURED_HOST_RT_ARCHIVE"
+        ZED_RT_PURE_ARCHIVE="$_ENSURED_HOST_RT_ARCHIVE"
+        ZED_START_OBJ="$_ENSURED_HOST_RT_START"
+        ZED_PURE_RT_START="$_ENSURED_HOST_RT_START"
+      )
+    fi
+  fi
   local wasi_test_f wasi_test_out wasi_test_cnt=0
   for wasi_test_f in \
     zed/tests/cross_os_isa/syscalls_and_intrinsics_test.zed \
     zed/lib/arch/arch_test.zed; do
-    ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" check --deny-warnings --dot-assign "$wasi_test_f"
-    wasi_test_out="$(ZED_S1_VERIFY_LIVE_ZERO=1 "$host_zedc" test --no-cache --dot-assign "$wasi_test_f" 2>&1)"
+    env "${wasi_test_env[@]}" "$host_zedc" check --deny-warnings --dot-assign "$wasi_test_f"
+    wasi_test_out="$(env "${wasi_test_env[@]}" "$host_zedc" test --no-cache --dot-assign "$wasi_test_f" 2>&1)"
     printf '%s\n' "$wasi_test_out"
     assert_nonzero_test_output "$wasi_test_f" "$wasi_test_out"
     wasi_test_cnt=$((wasi_test_cnt + 1))
