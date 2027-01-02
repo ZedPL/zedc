@@ -5840,6 +5840,14 @@ stamp_staged_host_profile_and_backend() {
     rm -f "$stage_zedc_full/host_only_dispatch.zed.bak"
   fi
 
+  if [ "$target_id" != "x86_64-linux" ] && [ -f "$REPO_ROOT/zed/selfhost/zedc_full/ws_eval_jit_x64.zed" ]; then
+    rm -f "$stage_zedc_full/ws_eval_jit_x64.zed"
+    cp "$REPO_ROOT/zed/selfhost/zedc_full/ws_eval_jit_x64.zed" "$stage_zedc_full/ws_eval_jit_x64.zed"
+    sed -i.bak "s|^local jit_x64_host_supported() -> bool = true;|local jit_x64_host_supported() -> bool = false;|" \
+      "$stage_zedc_full/ws_eval_jit_x64.zed"
+    rm -f "$stage_zedc_full/ws_eval_jit_x64.zed.bak"
+  fi
+
   if [ -z "$emit_import" ]; then
     return 0
   fi
@@ -6085,9 +6093,9 @@ txt = txt.replace(
   'import bins.zedc_host.host_link_aux as aux;',
   'import bins.zedc_cross.cross_link_rt_io.{link_cross_exe_with_staged_rt};\nimport bins.zedc_host.host_link_aux as aux;',
 );
-const re = /local link_host_x64_exe\(opts: HostBuildOpts, obj_bytes: \[int\[0\.\.=255\]\], raw_argv: \[Str\]\) -> HostCliOut \{[\s\S]*?\n\}/;
+const re = /(?:local )?link_host_x64_exe\(opts: HostBuildOpts, obj_bytes: \[int\[0\.\.=255\]\], raw_argv: \[Str\]\) -> HostCliOut \{[\s\S]*?\n\}/;
 if (!re.test(txt)) { console.error("failed to patch link_host_x64_exe"); process.exit(1); }
-const repl = `local link_host_x64_exe(opts: HostBuildOpts, obj_bytes: [int[0..=255]], _raw_argv: [Str]) -> HostCliOut {
+const repl = `link_host_x64_exe(opts: HostBuildOpts, obj_bytes: [int[0..=255]], _raw_argv: [Str]) -> HostCliOut {
     _ = hio.host_os_mkdir_parents(opts.out_path);
     match link_cross_exe_with_staged_rt("${tgt}", obj_bytes, "org.zedpl.app") {
         #err(d) -> host_out_fail(HB_ERR, "error: " ++ compile_err_message(#err(d)) ++ "\\n"),
